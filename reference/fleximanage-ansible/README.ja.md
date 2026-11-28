@@ -3,6 +3,8 @@
 公式 flexiManage backend（v6.3.37）を、Docker を使わずホスト上に直接構築・
 削除するためのプレイブック。
 
+English version: [README.md](README.md)
+
 ## 前提
 
 - Ubuntu 24.04 相当のホスト

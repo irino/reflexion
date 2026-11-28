@@ -1,6 +1,6 @@
 ---
-# 公式 flexiManage backend をホスト上に直接構築する（Docker不使用）
-# 2026-11-28 のホスト直接実行スパイク（~/flexiwan-native/README.md）の手順をコード化したもの。
+# Build the official flexiManage backend directly on the host (no Docker).
+# This codifies the procedure of the 2026-11-28 host-native run (see ~/flexiwan-native/README.md).
 - name: flexiwan-native setup
   hosts: localhost
   gather_facts: false
@@ -12,7 +12,7 @@
     no_proxy: "{{ lookup('env', 'no_proxy') }}"
     NO_PROXY: "{{ lookup('env', 'NO_PROXY') }}"
   tasks:
-    - name: プレフィックス配下のディレクトリ
+    - name: Directories under the prefix
       ansible.builtin.file:
         path: "{{ flexiwan_prefix }}/{{ item }}"
         state: directory
@@ -29,13 +29,13 @@
         - mongo/db2
         - mongo/db3
 
-    - name: redis-server を apt で導入
+    - name: Install redis-server via apt
       ansible.builtin.apt:
         name: redis-server
         state: present
         update_cache: true
 
-    - name: MongoDB サーバの .deb を取得
+    - name: Download the MongoDB server .deb
       ansible.builtin.get_url:
         url: "{{ mongo_deb_url }}"
         dest: "{{ flexiwan_prefix }}/dl/mongodb-org-server_{{ mongo_version }}_amd64.deb"
@@ -46,12 +46,12 @@
       delay: 5
       until: dl_result is succeeded
 
-    - name: MongoDB サーバを .deb から導入
+    - name: Install the MongoDB server from the .deb
       ansible.builtin.apt:
         deb: "{{ flexiwan_prefix }}/dl/mongodb-org-server_{{ mongo_version }}_amd64.deb"
         state: present
 
-    - name: Node.js の tarball を取得
+    - name: Download the Node.js tarball
       ansible.builtin.get_url:
         url: "{{ node_tarball_url }}"
         dest: "{{ flexiwan_prefix }}/dl/node-v{{ node_version }}-linux-x64.tar.xz"
@@ -62,7 +62,7 @@
       delay: 5
       until: dl_result is succeeded
 
-    - name: Node.js をプレフィックス内に展開
+    - name: Extract Node.js into the prefix
       ansible.builtin.unarchive:
         src: "{{ flexiwan_prefix }}/dl/node-v{{ node_version }}-linux-x64.tar.xz"
         dest: "{{ flexiwan_prefix }}/node"
@@ -71,7 +71,7 @@
           - --strip-components=1
           - --no-same-owner
 
-    - name: mailpit の tarball を取得
+    - name: Download the mailpit tarball
       ansible.builtin.get_url:
         url: "{{ mailpit_tarball_url }}"
         dest: "{{ flexiwan_prefix }}/dl/mailpit-linux-amd64.tar.gz"
@@ -82,7 +82,7 @@
       delay: 5
       until: dl_result is succeeded
 
-    - name: mailpit をプレフィックス内に展開
+    - name: Extract mailpit into the prefix
       ansible.builtin.unarchive:
         src: "{{ flexiwan_prefix }}/dl/mailpit-linux-amd64.tar.gz"
         dest: "{{ flexiwan_prefix }}/bin"
@@ -90,14 +90,14 @@
         extra_opts:
           - --no-same-owner
 
-    # gitlab のアーカイブはリダイレクト先の都合で get_url（urllib）が
-    # IncompleteRead で失敗するため、この取得だけ curl を使う（スパイク時の実績方式）
-    - name: 公式 fleximanage ソースを取得
+    # get_url (urllib) fails on the gitlab archive because of its redirect
+    # target (IncompleteRead), so this one download uses curl instead.
+    - name: Download the official fleximanage source
       ansible.builtin.command:
         cmd: "curl -fSL --retry 3 -o {{ flexiwan_prefix }}/dl/fleximanage-dev.tar.gz {{ fleximanage_archive_url }}"
         creates: "{{ flexiwan_prefix }}/dl/fleximanage-dev.tar.gz"
 
-    - name: 公式ソースを app/ に展開
+    - name: Extract the official source into app/
       ansible.builtin.unarchive:
         src: "{{ flexiwan_prefix }}/dl/fleximanage-dev.tar.gz"
         dest: "{{ flexiwan_prefix }}/app"
@@ -106,7 +106,7 @@
           - --strip-components=1
           - --no-same-owner
 
-    - name: backend の依存を npm install（ホスト上で実行。コンテナ内では行わない）
+    - name: Install backend dependencies with npm (on the host, not in a container)
       ansible.builtin.command:
         cmd: "{{ flexiwan_prefix }}/node/bin/npm install --no-audit --no-fund --maxsockets 5"
         chdir: "{{ flexiwan_prefix }}/app/backend"
@@ -114,19 +114,19 @@
       environment:
         npm_config_strict_ssl: "false"
 
-    - name: configs.js の local.flexiwan.com を localhost に置換（/etc/hosts が書けない環境向け）
+    - name: Replace local.flexiwan.com with localhost in configs.js (for environments where /etc/hosts is not writable)
       ansible.builtin.replace:
         path: "{{ flexiwan_prefix }}/app/backend/configs.js"
         regexp: 'local\.flexiwan\.com'
         replace: 'localhost'
 
-    - name: 証明書ディレクトリを用意
+    - name: Create the certificate directory
       ansible.builtin.file:
         path: "{{ flexiwan_prefix }}/app/backend/bin/cert.localhost"
         state: directory
         mode: "0750"
 
-    - name: localhost 用の自己署名証明書を生成
+    - name: Generate a self-signed certificate for localhost
       ansible.builtin.command:
         cmd: >-
           openssl req -x509 -newkey rsa:2048 -nodes
@@ -136,14 +136,14 @@
           -addext subjectAltName=DNS:localhost,IP:127.0.0.1
         creates: "{{ flexiwan_prefix }}/app/backend/bin/cert.localhost/certificate.pem"
 
-    - name: mongod の設定ファイルを配置
+    - name: Deploy the mongod configuration files
       ansible.builtin.template:
         src: mongod.conf.j2
         dest: "{{ flexiwan_prefix }}/mongo/mongod{{ item }}.conf"
         mode: "0640"
       loop: [1, 2, 3]
 
-    - name: 起動・停止スクリプトと RS ユーティリティを配置
+    - name: Deploy the start/stop scripts and replica set utilities
       ansible.builtin.template:
         src: "{{ item.src }}"
         dest: "{{ flexiwan_prefix }}/{{ item.dest }}"
@@ -154,12 +154,12 @@
         - { src: rs-init.js.j2, dest: rs-init.js, mode: "0640" }
         - { src: rs-status.js.j2, dest: rs-status.js, mode: "0640" }
 
-    - name: 全サービスを起動（start.sh は冪等）
+    - name: Start all services (start.sh is idempotent)
       ansible.builtin.command:
         cmd: "{{ flexiwan_prefix }}/start.sh"
       register: start_result
       changed_when: false
 
-    - name: 起動結果
+    - name: Startup result
       ansible.builtin.debug:
         msg: "{{ start_result.stdout_lines }}"

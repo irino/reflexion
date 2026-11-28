@@ -1,4 +1,4 @@
-// レプリカセットの状態表示（PRIMARY がいれば exit 0 相当の出力）
+// Print the replica set status (the output lists the PRIMARY once one is elected).
 const { MongoClient } = require('{{ flexiwan_prefix }}/app/backend/node_modules/mongodb');
 (async () => {
   const client = await MongoClient.connect('mongodb://localhost:{{ mongo_base_port }}', { useNewUrlParser: true, useUnifiedTopology: true });

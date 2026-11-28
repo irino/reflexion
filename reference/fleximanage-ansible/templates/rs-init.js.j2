@@ -1,4 +1,4 @@
-// レプリカセット rs の初期化（backend の mongodb ドライバを使う。mongosh 不要）
+// Initialize the replica set "rs" (uses the backend's mongodb driver; mongosh is not required).
 const { MongoClient } = require('{{ flexiwan_prefix }}/app/backend/node_modules/mongodb');
 (async () => {
   const client = await MongoClient.connect('mongodb://localhost:{{ mongo_base_port }}', { useNewUrlParser: true, useUnifiedTopology: true });
