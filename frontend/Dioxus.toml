@@ -1,0 +1,5 @@
+[application]
+name = "reflexion-frontend"
+
+[web.app]
+title = "reflexion"
