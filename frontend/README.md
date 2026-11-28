@@ -15,7 +15,8 @@ before the Rust backend replaces it.
 - Organization list, creation, and default-organization selection
 - Registration token list (values masked) and token creation; a
   freshly created token is shown in full once
-- Member list
+- Member list and member invitation
+- Tunnel list (active tunnels of the default organization)
 
 Navigation is in-memory state, not a router.
 

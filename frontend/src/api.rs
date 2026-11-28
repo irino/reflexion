@@ -16,8 +16,9 @@
 //! authenticate user requests.
 
 use crate::models::{
-    ApproveDeviceRequest, Device, LoginRequest, LoginResponse, Member, Organization,
-    OrganizationRequest, SelectOrganizationRequest, Token, TokenRequest,
+    ApproveDeviceRequest, Device, InviteMemberRequest, InviteMemberResponse, LoginRequest,
+    LoginResponse, Member, Organization, OrganizationRequest, SelectOrganizationRequest, Token,
+    TokenRequest, Tunnel,
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -235,6 +236,28 @@ impl ApiClient {
     /// Lists the memberships visible to the logged-in user.
     pub async fn list_members(&mut self) -> Result<Vec<Member>, ApiError> {
         self.get_json("/api/members").await
+    }
+
+    /// Invites a new member (`POST /api/members`).
+    ///
+    /// The backend creates an unverified user (or reuses an existing
+    /// one), attaches the requested membership and mails an invitation.
+    /// It requires the inviting user to have a default organization.
+    pub async fn invite_member(
+        &mut self,
+        invite: &InviteMemberRequest,
+    ) -> Result<InviteMemberResponse, ApiError> {
+        self.request_json(reqwest::Method::POST, "/api/members", Some(invite))
+            .await
+    }
+
+    /// Lists the active tunnels of the user's default organization.
+    ///
+    /// Endpoint devices are populated by the backend. Like the device
+    /// list, this endpoint answers HTTP 500 while the user has no
+    /// default organization.
+    pub async fn list_tunnels(&mut self) -> Result<Vec<Tunnel>, ApiError> {
+        self.get_json("/api/tunnels").await
     }
 
     /// Joins a path onto the base URL. `path` must start with `/`.

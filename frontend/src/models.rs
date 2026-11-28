@@ -175,6 +175,91 @@ pub struct Member {
     pub account_name: Option<String>,
 }
 
+/// One endpoint of a [`Tunnel`]: the device document the backend
+/// populates into the tunnel response (only the fields the UI uses are
+/// modelled).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct TunnelEndpoint {
+    /// Backend-assigned identifier (`_id` in the API).
+    #[serde(rename = "_id")]
+    pub id: String,
+    /// Device name, if populated.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Device host name, if populated.
+    #[serde(default)]
+    pub hostname: Option<String>,
+}
+
+/// A tunnel between two devices of one organization.
+///
+/// `GET /api/tunnels` returns the active tunnels of the user's default
+/// organization with both endpoint devices populated.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Tunnel {
+    /// Backend-assigned identifier (`_id` in the API).
+    #[serde(rename = "_id")]
+    pub id: String,
+    /// Identifier of the organization the tunnel belongs to.
+    #[serde(default)]
+    pub org: Option<String>,
+    /// Tunnel number used to derive the tunnel parameters.
+    #[serde(default)]
+    pub num: Option<i64>,
+    /// Whether the tunnel is in use (not deleted).
+    #[serde(default, rename = "isActive")]
+    pub is_active: Option<bool>,
+    /// Encryption method: `"none"`, `"psk"` or `"ikev2"`.
+    #[serde(default, rename = "encryptionMethod")]
+    pub encryption_method: Option<String>,
+    /// First endpoint device, populated by the backend.
+    #[serde(default, rename = "deviceA")]
+    pub device_a: Option<TunnelEndpoint>,
+    /// Second endpoint device, populated by the backend.
+    #[serde(default, rename = "deviceB")]
+    pub device_b: Option<TunnelEndpoint>,
+}
+
+/// Payload sent to `POST /api/members` to invite a member.
+///
+/// The backend requires the inviter to have a default organization.
+/// `user_role` must be `"owner"`, `"manager"` or `"viewer"`, and
+/// `"owner"` is only valid when `user_permission_to` is `"account"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct InviteMemberRequest {
+    /// E-mail address of the invited user (also their login name).
+    pub email: String,
+    /// First name of the invited user.
+    #[serde(rename = "userFirstName")]
+    pub user_first_name: String,
+    /// Last name of the invited user.
+    #[serde(rename = "userLastName")]
+    pub user_last_name: String,
+    /// Job title of the invited user.
+    #[serde(rename = "userJobTitle")]
+    pub user_job_title: String,
+    /// Membership scope: `"account"`, `"group"` or `"organization"`.
+    #[serde(rename = "userPermissionTo")]
+    pub user_permission_to: String,
+    /// Role within the scope: `"owner"`, `"manager"` or `"viewer"`.
+    #[serde(rename = "userRole")]
+    pub user_role: String,
+    /// Scope target: account or organization identifier, or group name.
+    #[serde(rename = "userEntity")]
+    pub user_entity: String,
+}
+
+/// Body of a successful member invitation response.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct InviteMemberResponse {
+    /// First name of the invited user.
+    pub name: String,
+    /// E-mail address of the invited user.
+    pub email: String,
+    /// Status text reported by the backend (for example `"user invited"`).
+    pub status: String,
+}
+
 /// Masks a secret for display, keeping only a short prefix.
 ///
 /// Tokens longer than eight characters are shown as their first eight
@@ -282,6 +367,58 @@ mod tests {
         assert_eq!(member.account_name.as_deref(), Some("AnsibleTest"));
         assert_eq!(member.organization_name, None);
         assert_eq!(member.role.as_deref(), Some("owner"));
+    }
+
+    #[test]
+    fn tunnel_parses_populated_shape() {
+        let body = r#"{
+            "_id": "t1",
+            "org": "o1",
+            "num": 3,
+            "isActive": true,
+            "encryptionMethod": "psk",
+            "deviceA": {"_id": "d1", "name": "edge-1", "hostname": "edge-1.local"},
+            "deviceB": {"_id": "d2", "name": "edge-2"}
+        }"#;
+        let tunnel: Tunnel = serde_json::from_str(body).unwrap();
+        assert_eq!(tunnel.num, Some(3));
+        assert_eq!(
+            tunnel
+                .device_a
+                .as_ref()
+                .map(|device| device.name.as_deref()),
+            Some(Some("edge-1"))
+        );
+        assert_eq!(
+            tunnel
+                .device_b
+                .as_ref()
+                .map(|device| device.hostname.clone()),
+            Some(None)
+        );
+    }
+
+    #[test]
+    fn invite_member_payload_uses_backend_field_names() {
+        let invite = serde_json::to_value(InviteMemberRequest {
+            email: "new@example.com".to_string(),
+            user_first_name: "New".to_string(),
+            user_last_name: "User".to_string(),
+            user_job_title: "Engineer".to_string(),
+            user_permission_to: "organization".to_string(),
+            user_role: "viewer".to_string(),
+            user_entity: "o1".to_string(),
+        })
+        .unwrap();
+        assert_eq!(invite["userPermissionTo"], "organization");
+        assert_eq!(invite["userRole"], "viewer");
+        assert_eq!(invite["userEntity"], "o1");
+
+        let response: InviteMemberResponse = serde_json::from_str(
+            r#"{"name":"New","email":"new@example.com","status":"user invited"}"#,
+        )
+        .unwrap();
+        assert_eq!(response.status, "user invited");
     }
 
     #[test]

@@ -6,7 +6,8 @@
 //! - the device list, a device detail view and device approval,
 //! - organization listing, creation and default-organization selection,
 //! - registration token listing and creation,
-//! - the member list.
+//! - the member list and member invitation,
+//! - the tunnel list.
 //!
 //! Navigation is a simple in-memory view state rather than a router:
 //! the slice is a reference client for checking backend compatibility, and
@@ -30,6 +31,8 @@ enum View {
     Tokens,
     /// Member list.
     Members,
+    /// Tunnel list.
+    Tunnels,
 }
 
 /// Builds an authenticated client for a stored session.
@@ -179,6 +182,7 @@ fn Shell(session: Signal<Option<Session>>, active: Session) -> Element {
             NavButton { view, target: View::Organizations, label: "Organizations" }
             NavButton { view, target: View::Tokens, label: "Tokens" }
             NavButton { view, target: View::Members, label: "Members" }
+            NavButton { view, target: View::Tunnels, label: "Tunnels" }
         }
         main {
             match view.read().clone() {
@@ -189,6 +193,7 @@ fn Shell(session: Signal<Option<Session>>, active: Session) -> Element {
                 },
                 View::Tokens => rsx! { TokenList { active: active.clone() } },
                 View::Members => rsx! { MemberList { active: active.clone() } },
+                View::Tunnels => rsx! { TunnelList { active: active.clone() } },
             }
         }
     }
@@ -531,18 +536,63 @@ fn TokenList(active: Session) -> Element {
     }
 }
 
-/// Member list: users and their role within the account, a group or an
-/// organization.
+/// Member list with an invitation form: users and their role within
+/// the account, a group or an organization.
 #[component]
 fn MemberList(active: Session) -> Element {
+    let mut email = use_signal(String::new);
+    let mut first_name = use_signal(String::new);
+    let mut last_name = use_signal(String::new);
+    let mut job_title = use_signal(String::new);
+    let mut scope = use_signal(|| "organization".to_string());
+    let mut role = use_signal(|| "viewer".to_string());
+    let mut entity = use_signal(String::new);
+    let mut message = use_signal(|| Option::<String>::None);
+    let mut invited = use_signal(|| Option::<String>::None);
     let client = client_for(&active);
-    let members = use_resource(move || {
+    let mut members = use_resource(move || {
         let mut client = client.clone();
         async move { client.list_members().await }
     });
 
+    let invite = {
+        let active = active.clone();
+        move |event: FormEvent| {
+            event.prevent_default();
+            let mut client = client_for(&active);
+            let request = crate::models::InviteMemberRequest {
+                email: email.read().clone(),
+                user_first_name: first_name.read().clone(),
+                user_last_name: last_name.read().clone(),
+                user_job_title: job_title.read().clone(),
+                user_permission_to: scope.read().clone(),
+                user_role: role.read().clone(),
+                user_entity: entity.read().clone(),
+            };
+            message.set(None);
+            spawn(async move {
+                match client.invite_member(&request).await {
+                    Ok(response) => {
+                        invited.set(Some(format!(
+                            "{} ({}) — {}",
+                            response.name, response.email, response.status
+                        )));
+                        members.restart();
+                    }
+                    Err(problem) => message.set(Some(problem.to_string())),
+                }
+            });
+        }
+    };
+
     rsx! {
         h2 { "Members" }
+        if let Some(text) = message.read().clone() {
+            p { class: "error", "{text}" }
+        }
+        if let Some(text) = invited.read().clone() {
+            p { "Invited: {text}" }
+        }
         match &*members.read() {
             None => rsx! { p { "Loading..." } },
             Some(Err(problem)) => rsx! { p { class: "error", "{problem}" } },
@@ -576,6 +626,119 @@ fn MemberList(active: Session) -> Element {
                                     }
                                 }
                                 td { {member.role.clone().unwrap_or_default()} }
+                            }
+                        }
+                    }
+                }
+            },
+        }
+        form { class: "card", onsubmit: invite,
+            h3 { "Invite member" }
+            label { "E-mail"
+                input {
+                    value: "{email}",
+                    oninput: move |event| email.set(event.value()),
+                }
+            }
+            label { "First name"
+                input {
+                    value: "{first_name}",
+                    oninput: move |event| first_name.set(event.value()),
+                }
+            }
+            label { "Last name"
+                input {
+                    value: "{last_name}",
+                    oninput: move |event| last_name.set(event.value()),
+                }
+            }
+            label { "Job title"
+                input {
+                    value: "{job_title}",
+                    oninput: move |event| job_title.set(event.value()),
+                }
+            }
+            label { "Scope"
+                select {
+                    value: "{scope}",
+                    onchange: move |event| scope.set(event.value()),
+                    option { value: "account", "Account" }
+                    option { value: "group", "Group" }
+                    option { value: "organization", "Organization" }
+                }
+            }
+            label { "Role"
+                select {
+                    value: "{role}",
+                    onchange: move |event| role.set(event.value()),
+                    option { value: "owner", "Owner (account scope only)" }
+                    option { value: "manager", "Manager" }
+                    option { value: "viewer", "Viewer" }
+                }
+            }
+            label { "Entity (account/organization ID, or group name)"
+                input {
+                    value: "{entity}",
+                    oninput: move |event| entity.set(event.value()),
+                }
+            }
+            button { r#type: "submit", "Invite" }
+        }
+    }
+}
+
+/// Tunnel list: the active tunnels of the default organization, with
+/// both endpoint devices named.
+#[component]
+fn TunnelList(active: Session) -> Element {
+    let client = client_for(&active);
+    let tunnels = use_resource(move || {
+        let mut client = client.clone();
+        async move { client.list_tunnels().await }
+    });
+
+    rsx! {
+        h2 { "Tunnels" }
+        match &*tunnels.read() {
+            None => rsx! { p { "Loading..." } },
+            Some(Err(problem)) => rsx! { p { class: "error", "{problem}" } },
+            Some(Ok(list)) if list.is_empty() => rsx! { p { "No active tunnels." } },
+            Some(Ok(list)) => rsx! {
+                table {
+                    thead {
+                        tr {
+                            th { "Number" }
+                            th { "Device A" }
+                            th { "Device B" }
+                            th { "Encryption" }
+                            th { "Active" }
+                        }
+                    }
+                    tbody {
+                        for tunnel in list.iter() {
+                            tr {
+                                key: "{tunnel.id}",
+                                td { {tunnel.num.map(|num| num.to_string()).unwrap_or_default()} }
+                                td {
+                                    {
+                                        tunnel
+                                            .device_a
+                                            .as_ref()
+                                            .and_then(|device| device.name.clone())
+                                            .unwrap_or_default()
+                                    }
+                                }
+                                td {
+                                    {
+                                        tunnel
+                                            .device_b
+                                            .as_ref()
+                                            .and_then(|device| device.name.clone())
+                                            .unwrap_or_default()
+                                    }
+                                }
+                                td { {tunnel.encryption_method.clone().unwrap_or_default()} }
+                                td { {yes_no(tunnel.is_active)} }
                             }
                         }
                     }
