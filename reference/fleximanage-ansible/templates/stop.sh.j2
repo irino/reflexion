@@ -1,0 +1,15 @@
+#!/bin/bash
+# flexiwan-native の全プロセスを停止する（データは残る。再開は start.sh、Ansible生成）
+set -u
+P="{{ flexiwan_prefix }}"
+
+pkill -f "node ./bin/www" && echo "backend stopped"
+pkill -x mailpit && echo "mailpit stopped"
+redis-cli -p {{ redis_port }} shutdown nosave 2>/dev/null && echo "redis stopped"
+for i in 1 2 3; do
+  if [ -f "$P/mongo/mongod$i.pid" ]; then
+    kill "$(cat "$P/mongo/mongod$i.pid")" 2>/dev/null && echo "mongod$i stopping"
+  fi
+done
+sleep 5
+pgrep -x mongod > /dev/null && echo "mongod still running (shutdown in progress)" || echo "all mongod stopped"

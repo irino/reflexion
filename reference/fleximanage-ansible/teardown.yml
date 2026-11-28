@@ -1,0 +1,40 @@
+---
+# flexiwan-native 環境の完全削除。
+# 実行には明示的な確認が必須: -e confirm_teardown=yes
+- name: flexiwan-native teardown
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: 確認ガード
+      ansible.builtin.fail:
+        msg: "削除を実行するには -e confirm_teardown=yes を付けてください"
+      when: confirm_teardown | default('') != 'yes'
+
+    - name: 全プロセスを停止（stop.sh があれば使う）
+      ansible.builtin.command:
+        cmd: "{{ flexiwan_prefix }}/stop.sh"
+      failed_when: false
+      changed_when: false
+
+    - name: プロセスの残存を止める（保険）
+      ansible.builtin.shell: |
+        pkill -f "node ./bin/www" || true
+        pkill -x mailpit || true
+        pkill -x mongod || true
+        sleep 3
+      changed_when: false
+
+    - name: apt パッケージを purge
+      ansible.builtin.apt:
+        name:
+          - redis-server
+          - redis-tools
+          - mongodb-org-server
+        state: absent
+        purge: true
+        autoremove: true
+
+    - name: プレフィックスを削除
+      ansible.builtin.file:
+        path: "{{ flexiwan_prefix }}"
+        state: absent

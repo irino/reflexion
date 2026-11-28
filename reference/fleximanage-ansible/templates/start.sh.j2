@@ -1,0 +1,59 @@
+#!/bin/bash
+# flexiManage（公式backend）をホスト上で直接起動する（Docker不使用、Ansible生成）
+# 冪等: 起動済みのものは二重起動しない。初回はレプリカセット初期化も行う。
+set -u
+P="{{ flexiwan_prefix }}"
+
+# mongod x3
+for i in 1 2 3; do
+  port=$(( {{ mongo_base_port }} + i - 1 ))
+  if ! ss -tln | grep -q "127.0.0.1:$port"; then
+    mongod --config "$P/mongo/mongod$i.conf"
+  fi
+done
+
+# レプリカセット初期化（未初期化なら）
+if ! "$P/node/bin/node" "$P/rs-status.js" > /dev/null 2>&1; then
+  "$P/node/bin/node" "$P/rs-init.js"
+fi
+
+# プライマリ待ち（最大60秒）
+for i in $(seq 1 30); do
+  if "$P/node/bin/node" "$P/rs-status.js" 2>/dev/null | grep -q PRIMARY; then break; fi
+  sleep 2
+done
+
+# redis
+if ! redis-cli -p {{ redis_port }} ping > /dev/null 2>&1; then
+  redis-server --port {{ redis_port }} --daemonize yes --dir "$P/redis" \
+    --dbfilename dump.rdb --pidfile "$P/redis/redis.pid" --logfile "$P/redis/redis.log"
+fi
+
+# mailpit
+if ! ss -tln | grep -q ':{{ mailpit_smtp_port }}'; then
+  nohup "$P/bin/mailpit" --smtp 0.0.0.0:{{ mailpit_smtp_port }} --listen 0.0.0.0:{{ mailpit_ui_port }} \
+    > "$P/logs/mailpit.log" 2>&1 &
+fi
+
+# backend（execセッションから切り離すため setsid で起動）
+if ! pgrep -f "node ./bin/www" > /dev/null; then
+  cd "$P/app/backend"
+  MONGO_URL="mongodb://localhost:{{ mongo_base_port }},localhost:{{ mongo_base_port + 1 }},localhost:{{ mongo_base_port + 2 }}/flexiwan?replicaSet=rs" \
+  MONGO_ANALYTICS_URL="mongodb://localhost:{{ mongo_base_port }},localhost:{{ mongo_base_port + 1 }},localhost:{{ mongo_base_port + 2 }}/flexiwanAnalytics?replicaSet=rs" \
+  MONGO_BILLING_URL="mongodb://localhost:{{ mongo_base_port }},localhost:{{ mongo_base_port + 1 }},localhost:{{ mongo_base_port + 2 }}/flexibilling?replicaSet=rs" \
+  MONGO_VPN_URL="mongodb://localhost:{{ mongo_base_port }},localhost:{{ mongo_base_port + 1 }},localhost:{{ mongo_base_port + 2 }}/flexivpn?replicaSet=rs" \
+  REDIS_URL="redis://localhost:{{ redis_port }}" \
+  MAILER_HOST="127.0.0.1" MAILER_PORT="{{ mailpit_smtp_port }}" \
+  setsid nohup "$P/node/bin/node" ./bin/www > "$P/logs/backend.log" 2>&1 < /dev/null &
+fi
+
+# 待ち受け待ち（最大90秒）
+for i in $(seq 1 45); do
+  if curl -k -s -o /dev/null --max-time 5 https://localhost:{{ backend_https_port }}/; then
+    echo "backend is up: https://localhost:{{ backend_https_port }} (HTTP {{ backend_http_port }} / mailpit UI {{ mailpit_ui_port }})"
+    exit 0
+  fi
+  sleep 2
+done
+echo "backend did not come up in time; see $P/logs/backend.log"
+exit 1

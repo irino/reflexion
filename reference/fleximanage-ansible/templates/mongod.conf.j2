@@ -1,0 +1,18 @@
+storage:
+  dbPath: {{ flexiwan_prefix }}/mongo/db{{ item }}
+  wiredTiger:
+    engineConfig:
+      cacheSizeGB: 0.25
+systemLog:
+  destination: file
+  logAppend: true
+  path: {{ flexiwan_prefix }}/mongo/mongod{{ item }}.log
+net:
+  port: {{ mongo_base_port + item - 1 }}
+  bindIp: 127.0.0.1,127.0.1.1
+processManagement:
+  fork: true
+  pidFilePath: {{ flexiwan_prefix }}/mongo/mongod{{ item }}.pid
+  timeZoneInfo: /usr/share/zoneinfo
+replication:
+  replSetName: "rs"

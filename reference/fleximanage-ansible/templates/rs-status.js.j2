@@ -1,0 +1,8 @@
+// レプリカセットの状態表示（PRIMARY がいれば exit 0 相当の出力）
+const { MongoClient } = require('{{ flexiwan_prefix }}/app/backend/node_modules/mongodb');
+(async () => {
+  const client = await MongoClient.connect('mongodb://localhost:{{ mongo_base_port }}', { useNewUrlParser: true, useUnifiedTopology: true });
+  const status = await client.db('admin').command({ replSetGetStatus: 1 });
+  status.members.forEach(m => console.log(m.name, m.stateStr));
+  await client.close();
+})().catch(e => { console.error('ERR', e.message); process.exit(1); });
