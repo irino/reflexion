@@ -13,7 +13,7 @@
 //! the slice is a reference client for checking backend compatibility, and
 //! deep links are not a requirement yet.
 
-use crate::api::{ApiClient, DEFAULT_BASE_URL};
+use crate::api::{ApiClient, ApiError, DEFAULT_BASE_URL};
 use crate::models::mask_secret;
 use crate::session::{default_store, Session};
 use dioxus::prelude::*;
@@ -67,6 +67,23 @@ fn persist_rotated_session(
             session.set(Some(updated));
         }
     }
+}
+
+/// Ends the session when a fetch reports an authentication failure.
+///
+/// The backend's JWTs expire; without this, every screen would keep
+/// showing the raw 401 error instead of returning to the login form.
+fn expire_session_on_auth_error<T: 'static>(
+    session: Signal<Option<Session>>,
+    resource: Resource<Result<T, ApiError>>,
+) {
+    let mut session = session;
+    use_effect(move || {
+        if matches!(&*resource.read(), Some(Err(error)) if error.is_auth_error()) {
+            default_store().clear();
+            session.set(None);
+        }
+    });
 }
 
 /// Root component: shows the login screen until a session exists.
@@ -186,14 +203,16 @@ fn Shell(session: Signal<Option<Session>>, active: Session) -> Element {
         }
         main {
             match view.read().clone() {
-                View::Devices => rsx! { DeviceList { active: active.clone() } },
-                View::DeviceDetail(id) => rsx! { DeviceDetail { active: active.clone(), id } },
+                View::Devices => rsx! { DeviceList { session, active: active.clone() } },
+                View::DeviceDetail(id) => rsx! {
+                    DeviceDetail { session, active: active.clone(), id }
+                },
                 View::Organizations => rsx! {
                     OrganizationList { session, active: active.clone() }
                 },
-                View::Tokens => rsx! { TokenList { active: active.clone() } },
-                View::Members => rsx! { MemberList { active: active.clone() } },
-                View::Tunnels => rsx! { TunnelList { active: active.clone() } },
+                View::Tokens => rsx! { TokenList { session, active: active.clone() } },
+                View::Members => rsx! { MemberList { session, active: active.clone() } },
+                View::Tunnels => rsx! { TunnelList { session, active: active.clone() } },
             }
         }
     }
@@ -215,7 +234,7 @@ fn NavButton(view: Signal<View>, target: View, label: &'static str) -> Element {
 
 /// Device list with a link into the detail view.
 #[component]
-fn DeviceList(active: Session) -> Element {
+fn DeviceList(session: Signal<Option<Session>>, active: Session) -> Element {
     let view = use_context::<Signal<View>>();
     let mut view = view;
     let client = client_for(&active);
@@ -223,6 +242,7 @@ fn DeviceList(active: Session) -> Element {
         let mut client = client.clone();
         async move { client.list_devices().await }
     });
+    expire_session_on_auth_error(session, devices);
 
     rsx! {
         h2 { "Devices" }
@@ -274,7 +294,7 @@ fn DeviceList(active: Session) -> Element {
 /// Detail view of one device, with an approval action while the device
 /// is not approved yet.
 #[component]
-fn DeviceDetail(active: Session, id: String) -> Element {
+fn DeviceDetail(session: Signal<Option<Session>>, active: Session, id: String) -> Element {
     let view = use_context::<Signal<View>>();
     let mut view = view;
     let mut message = use_signal(|| Option::<String>::None);
@@ -285,6 +305,7 @@ fn DeviceDetail(active: Session, id: String) -> Element {
         let id = fetch_id.clone();
         async move { client.get_device(&id).await }
     });
+    expire_session_on_auth_error(session, device_resource);
 
     let approve = {
         let active = active.clone();
@@ -347,6 +368,7 @@ fn OrganizationList(session: Signal<Option<Session>>, active: Session) -> Elemen
         let mut client = client.clone();
         async move { client.list_organizations().await }
     });
+    expire_session_on_auth_error(session, organizations);
 
     let create = {
         let active = active.clone();
@@ -450,7 +472,7 @@ fn OrganizationList(session: Signal<Option<Session>>, active: Session) -> Elemen
 /// list are masked, while a freshly created token is shown in full once
 /// (it is the credential devices register with).
 #[component]
-fn TokenList(active: Session) -> Element {
+fn TokenList(session: Signal<Option<Session>>, active: Session) -> Element {
     let mut name = use_signal(String::new);
     let mut org = use_signal(String::new);
     let mut message = use_signal(|| Option::<String>::None);
@@ -460,6 +482,7 @@ fn TokenList(active: Session) -> Element {
         let mut client = client.clone();
         async move { client.list_tokens().await }
     });
+    expire_session_on_auth_error(session, tokens);
 
     let create = {
         let active = active.clone();
@@ -539,7 +562,7 @@ fn TokenList(active: Session) -> Element {
 /// Member list with an invitation form: users and their role within
 /// the account, a group or an organization.
 #[component]
-fn MemberList(active: Session) -> Element {
+fn MemberList(session: Signal<Option<Session>>, active: Session) -> Element {
     let mut email = use_signal(String::new);
     let mut first_name = use_signal(String::new);
     let mut last_name = use_signal(String::new);
@@ -554,6 +577,7 @@ fn MemberList(active: Session) -> Element {
         let mut client = client.clone();
         async move { client.list_members().await }
     });
+    expire_session_on_auth_error(session, members);
 
     let invite = {
         let active = active.clone();
@@ -690,12 +714,13 @@ fn MemberList(active: Session) -> Element {
 /// Tunnel list: the active tunnels of the default organization, with
 /// both endpoint devices named.
 #[component]
-fn TunnelList(active: Session) -> Element {
+fn TunnelList(session: Signal<Option<Session>>, active: Session) -> Element {
     let client = client_for(&active);
     let tunnels = use_resource(move || {
         let mut client = client.clone();
         async move { client.list_tunnels().await }
     });
+    expire_session_on_auth_error(session, tunnels);
 
     rsx! {
         h2 { "Tunnels" }

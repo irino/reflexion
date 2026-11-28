@@ -10,7 +10,9 @@ before the Rust backend replaces it.
 - Login with a configurable backend base URL (default
   `https://localhost:3443`); the session persists in browser local
   storage (web build) and adopts the JWT whenever the backend rotates
-  it (`Refresh-JWT` response header)
+  it (`Refresh-JWT` response header). When a request fails with
+  HTTP 401 (expired token), the session is dropped and the UI returns
+  to the login form
 - Device list and detail view, including device approval
 - Organization list, creation, and default-organization selection
 - Registration token list (values masked) and token creation; a

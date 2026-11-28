@@ -60,6 +60,15 @@ impl fmt::Display for ApiError {
 
 impl std::error::Error for ApiError {}
 
+impl ApiError {
+    /// Whether the error means the session is no longer authenticated
+    /// (HTTP 401), so the UI should drop the session and ask the user
+    /// to log in again.
+    pub fn is_auth_error(&self) -> bool {
+        matches!(self, ApiError::Http { status: 401, .. })
+    }
+}
+
 impl From<reqwest::Error> for ApiError {
     fn from(error: reqwest::Error) -> Self {
         if let Some(status) = error.status() {
@@ -352,6 +361,21 @@ mod tests {
         assert_eq!(client.token(), None);
         client.set_token("jwt");
         assert_eq!(client.token(), Some("jwt"));
+    }
+
+    #[test]
+    fn auth_error_detection_matches_only_401() {
+        assert!(ApiError::Http {
+            status: 401,
+            message: String::new(),
+        }
+        .is_auth_error());
+        assert!(!ApiError::Http {
+            status: 500,
+            message: String::new(),
+        }
+        .is_auth_error());
+        assert!(!ApiError::MissingToken.is_auth_error());
     }
 
     #[test]

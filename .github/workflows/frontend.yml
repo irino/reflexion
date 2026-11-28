@@ -35,3 +35,17 @@ jobs:
         run: cargo doc --no-deps
       - name: WebAssembly build
         run: cargo build --target wasm32-unknown-unknown
+
+  desktop:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install WebKit/GTK system libraries
+        working-directory: .
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev librsvg2-dev
+      - name: Desktop build check
+        run: cargo check --features desktop --all-targets
