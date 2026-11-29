@@ -16,12 +16,13 @@
 //! authenticate user requests.
 
 use crate::models::{
-    ApproveDeviceRequest, Device, InviteMemberRequest, InviteMemberResponse, LoginRequest,
-    LoginResponse, Member, Organization, OrganizationRequest, SelectOrganizationRequest, Token,
-    TokenRequest, Tunnel,
+    Account, ApproveDeviceRequest, Device, InviteMemberRequest, InviteMemberResponse, LoginRequest,
+    LoginResponse, Member, OrgSummary, Organization, OrganizationRequest, RegisterRequest,
+    SelectOrganizationRequest, Token, TokenRequest, Tunnel,
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
+use serde_json::Value;
 use std::fmt;
 
 /// Base URL used when the user does not configure another backend.
@@ -91,6 +92,21 @@ pub struct ApiClient {
     token: Option<String>,
     allow_invalid_certs: bool,
     http: reqwest::Client,
+}
+
+/// Extracts a rotated JWT from a `Refresh-JWT` response header.
+///
+/// The backend's auth middleware sets the header to an *empty* string
+/// on responses that do not rotate the token; adopting that literally
+/// would erase the session token and fail every following request
+/// with 401, so empty values are ignored.
+fn rotated_token(header: Option<&reqwest::header::HeaderValue>) -> Option<String> {
+    let value = header?.to_str().ok()?.trim();
+    if value.is_empty() {
+        None
+    } else {
+        Some(value.to_string())
+    }
 }
 
 impl ApiClient {
@@ -306,24 +322,24 @@ impl ApiClient {
         }
         let response = request.send().await?;
         let status = response.status();
-        if let Some(token) = response
-            .headers()
-            .get("refresh-jwt")
-            .and_then(|value| value.to_str().ok())
-        {
-            self.token = Some(token.to_owned());
+        if let Some(token) = rotated_token(response.headers().get("refresh-jwt")) {
+            self.token = Some(token);
         }
+        let text = response.text().await.unwrap_or_default();
         if !status.is_success() {
-            let message = response.text().await.unwrap_or_default();
             return Err(ApiError::Http {
                 status: status.as_u16(),
-                message,
+                message: text,
             });
         }
-        response
-            .json()
-            .await
-            .map_err(|error| ApiError::Decode(error.to_string()))
+        // Some endpoints (notably DELETEs) answer with an empty body
+        // on success; treat that as a JSON null instead of an error.
+        let text = if text.trim().is_empty() {
+            "null"
+        } else {
+            &text
+        };
+        serde_json::from_str(text).map_err(|error| ApiError::Decode(error.to_string()))
     }
 }
 
@@ -339,6 +355,229 @@ fn build_http_client(allow_invalid_certs: bool) -> reqwest::Client {
     #[cfg(target_arch = "wasm32")]
     let _ = allow_invalid_certs;
     builder.build().unwrap_or_else(|_| reqwest::Client::new())
+}
+
+impl ApiClient {
+    /// Fetches an arbitrary JSON document (`GET`, full `/api/...`
+    /// path). Used for the loosely-typed collections whose schemas
+    /// are large and nested (policies, configurations, statistics).
+    pub async fn get_value(&mut self, path: &str) -> Result<Value, ApiError> {
+        self.get_json(path).await
+    }
+
+    /// Fetches a JSON array of loosely-typed documents (`GET`).
+    pub async fn list_values(&mut self, path: &str) -> Result<Vec<Value>, ApiError> {
+        let value: Value = self.get_json(path).await?;
+        match value {
+            Value::Array(items) => Ok(items),
+            other => Err(ApiError::Decode(format!(
+                "expected a JSON array, got {other}"
+            ))),
+        }
+    }
+
+    /// Sends a DELETE request and decodes the JSON body, if any.
+    pub async fn delete_value(&mut self, path: &str) -> Result<(), ApiError> {
+        let _: Value = self
+            .request_json(reqwest::Method::DELETE, path, None::<&serde_json::Value>)
+            .await?;
+        Ok(())
+    }
+
+    /// Backend version from `GET /api/version`.
+    pub async fn get_version(&mut self) -> Result<String, ApiError> {
+        let value: Value = self.get_json("/api/version").await?;
+        value
+            .get("version")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or(ApiError::MissingToken)
+    }
+
+    /// Lists the accounts the user belongs to (`GET /api/accounts`).
+    pub async fn list_accounts(&mut self) -> Result<Vec<Account>, ApiError> {
+        self.get_json("/api/accounts").await
+    }
+
+    /// Selects the active account (`POST /api/accounts/select`).
+    ///
+    /// Like organization selection this rotates the JWT; the client
+    /// adopts the new token automatically (see `request_json`).
+    pub async fn select_account(&mut self, account_id: &str) -> Result<Value, ApiError> {
+        let body = serde_json::json!({ "account": account_id });
+        self.request_json(reqwest::Method::POST, "/api/accounts/select", Some(&body))
+            .await
+    }
+
+    /// Organization summary counters
+    /// (`GET /api/organizations/summary`).
+    pub async fn organization_summary(&mut self) -> Result<OrgSummary, ApiError> {
+        self.get_json("/api/organizations/summary").await
+    }
+
+    /// Fetches one organization (`GET /api/organizations/{id}`).
+    pub async fn get_organization(&mut self, id: &str) -> Result<Organization, ApiError> {
+        self.get_json(&format!("/api/organizations/{id}")).await
+    }
+
+    /// Deletes an organization (`DELETE /api/organizations/{id}`).
+    pub async fn delete_organization(&mut self, id: &str) -> Result<(), ApiError> {
+        self.delete_value(&format!("/api/organizations/{id}")).await
+    }
+
+    /// Fetches one organization token (`GET /api/tokens/{id}`).
+    pub async fn get_token(&mut self, id: &str) -> Result<Token, ApiError> {
+        self.get_json(&format!("/api/tokens/{id}")).await
+    }
+
+    /// Deletes an organization token (`DELETE /api/tokens/{id}`).
+    pub async fn delete_token(&mut self, id: &str) -> Result<(), ApiError> {
+        self.delete_value(&format!("/api/tokens/{id}")).await
+    }
+
+    /// Deletes a member / invitation (`DELETE /api/members/{id}`).
+    pub async fn delete_member(&mut self, id: &str) -> Result<(), ApiError> {
+        self.delete_value(&format!("/api/members/{id}")).await
+    }
+
+    /// Creates an API access token (`POST /api/accesstokens`) using
+    /// the same permission triple as member invitations. The response
+    /// contains the generated key, which the UI shows once.
+    pub async fn create_access_token(
+        &mut self,
+        name: &str,
+        permission_to: &str,
+        role: &str,
+        entity: &str,
+    ) -> Result<Value, ApiError> {
+        let body = serde_json::json!({
+            "name": name,
+            "accessKeyPermissionTo": permission_to,
+            "accessKeyRole": role,
+            "accessKeyEntity": entity,
+        });
+        self.request_json(reqwest::Method::POST, "/api/accesstokens", Some(&body))
+            .await
+    }
+
+    /// Notification settings for one organization
+    /// (`GET /api/notificationsConf?org={id}`). The endpoint requires
+    /// exactly one of org / account / group as a query parameter.
+    pub async fn notifications_conf(&mut self, org_id: &str) -> Result<Value, ApiError> {
+        self.get_json(&format!("/api/notificationsConf?org={org_id}"))
+            .await
+    }
+
+    /// Marks a notification as resolved
+    /// (`PUT /api/notifications/{id}` with `{resolve: true}`).
+    pub async fn resolve_notification(&mut self, id: &str, org_id: &str) -> Result<(), ApiError> {
+        let body = serde_json::json!({ "resolve": true });
+        let _: Value = self
+            .request_json(
+                reqwest::Method::PUT,
+                &format!("/api/notifications/{id}?org={org_id}"),
+                Some(&body),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Creates a path label (`POST /api/pathlabels`); `label_type` is
+    /// `DIA` or `Tunnel` and all of name / description / color are
+    /// required by the backend.
+    pub async fn create_path_label(
+        &mut self,
+        name: &str,
+        description: &str,
+        color: &str,
+        label_type: &str,
+    ) -> Result<Value, ApiError> {
+        let body = serde_json::json!({
+            "name": name,
+            "description": description,
+            "color": color,
+            "type": label_type,
+        });
+        self.request_json(reqwest::Method::POST, "/api/pathlabels", Some(&body))
+            .await
+    }
+
+    /// Deletes a device (`DELETE /api/devices/{id}`).
+    pub async fn delete_device(&mut self, id: &str) -> Result<(), ApiError> {
+        self.delete_value(&format!("/api/devices/{id}")).await
+    }
+
+    /// Applies pending configuration to a device
+    /// (`POST /api/devices/{id}/apply`).
+    pub async fn apply_device(&mut self, id: &str) -> Result<Value, ApiError> {
+        self.request_json(
+            reqwest::Method::POST,
+            &format!("/api/devices/{id}/apply"),
+            None::<&serde_json::Value>,
+        )
+        .await
+    }
+
+    /// Static routes of a device (`GET /api/devices/{id}/staticroutes`).
+    pub async fn list_static_routes(&mut self, id: &str) -> Result<Vec<Value>, ApiError> {
+        self.list_values(&format!("/api/devices/{id}/staticroutes"))
+            .await
+    }
+
+    /// Adds a static route to a device
+    /// (`POST /api/devices/{id}/staticroutes`).
+    pub async fn create_static_route(
+        &mut self,
+        id: &str,
+        destination: &str,
+        gateway: &str,
+        ifname: &str,
+        metric: &str,
+    ) -> Result<Value, ApiError> {
+        let body = serde_json::json!({
+            "destination": destination,
+            "gateway": gateway,
+            "ifname": ifname,
+            "metric": metric,
+        });
+        self.request_json(
+            reqwest::Method::POST,
+            &format!("/api/devices/{id}/staticroutes"),
+            Some(&body),
+        )
+        .await
+    }
+
+    /// Deletes a static route from a device
+    /// (`DELETE /api/devices/{id}/staticroutes/{route}`).
+    pub async fn delete_static_route(&mut self, id: &str, route: &str) -> Result<(), ApiError> {
+        self.delete_value(&format!("/api/devices/{id}/staticroutes/{route}"))
+            .await
+    }
+
+    /// Registers a new user account (`POST /api/users/register`).
+    ///
+    /// This endpoint does not need a JWT.
+    pub async fn register(&mut self, request: &RegisterRequest) -> Result<(), ApiError> {
+        let _: Value = self
+            .request_json(reqwest::Method::POST, "/api/users/register", Some(request))
+            .await?;
+        Ok(())
+    }
+
+    /// Verifies a registered account with the id and token from the
+    /// verification email (`POST /api/users/verify-account`).
+    pub async fn verify_account(&mut self, id: &str, token: &str) -> Result<(), ApiError> {
+        let body = serde_json::json!({ "id": id, "token": token });
+        let _: Value = self
+            .request_json(
+                reqwest::Method::POST,
+                "/api/users/verify-account",
+                Some(&body),
+            )
+            .await?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -361,6 +600,18 @@ mod tests {
         assert_eq!(client.token(), None);
         client.set_token("jwt");
         assert_eq!(client.token(), Some("jwt"));
+    }
+
+    #[test]
+    fn rotated_token_ignores_empty_header() {
+        use reqwest::header::HeaderValue;
+        assert_eq!(rotated_token(None), None);
+        assert_eq!(rotated_token(Some(&HeaderValue::from_static(""))), None);
+        assert_eq!(rotated_token(Some(&HeaderValue::from_static("  "))), None);
+        assert_eq!(
+            rotated_token(Some(&HeaderValue::from_static("a.b.c"))),
+            Some("a.b.c".to_string())
+        );
     }
 
     #[test]

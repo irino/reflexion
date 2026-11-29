@@ -23,6 +23,10 @@ for i in $(seq 1 30); do
   sleep 2
 done
 
+# Seed the default notifications settings document (required for
+# organization creation; idempotent)
+"$P/node/bin/node" "$P/seed-notifications.js" >> "$P/logs/seed.log" 2>&1 || true
+
 # redis
 if ! redis-cli -p {{ redis_port }} ping > /dev/null 2>&1; then
   redis-server --port {{ redis_port }} --daemonize yes --dir "$P/redis" \

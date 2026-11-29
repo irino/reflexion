@@ -18,6 +18,14 @@ pub struct Session {
     pub token: String,
     /// Display name of the logged-in user.
     pub user_name: String,
+    /// Identifier of the organization selected as default, when known.
+    ///
+    /// A few endpoints (notification settings, notification updates)
+    /// take the organization as an explicit parameter, so the UI
+    /// remembers which organization was created or selected. Sessions
+    /// stored before this field existed load with `None`.
+    #[serde(default)]
+    pub org_id: Option<String>,
 }
 
 /// Storage backend for the login [`Session`].
@@ -124,6 +132,7 @@ mod tests {
             base_url: "https://localhost:3443".to_string(),
             token: "header.payload.signature".to_string(),
             user_name: "Ansible".to_string(),
+            org_id: None,
         }
     }
 
@@ -137,6 +146,14 @@ mod tests {
 
         store.clear();
         assert_eq!(store.load(), None);
+    }
+
+    #[test]
+    fn legacy_session_without_org_id_still_loads() {
+        // Sessions persisted before org_id existed must not be dropped.
+        let raw = r#"{"base_url":"https://localhost:3443","token":"t","user_name":"A"}"#;
+        let parsed: Session = serde_json::from_str(raw).unwrap();
+        assert_eq!(parsed.org_id, None);
     }
 
     #[test]

@@ -7,18 +7,38 @@ before the Rust backend replaces it.
 
 ## Current scope
 
+The screens cover the management surface of the official backend's
+OpenAPI (91 paths):
+
 - Login with a configurable backend base URL (default
   `https://localhost:3443`); the session persists in browser local
   storage (web build) and adopts the JWT whenever the backend rotates
   it (`Refresh-JWT` response header). When a request fails with
   HTTP 401 (expired token), the session is dropped and the UI returns
   to the login form
-- Device list and detail view, including device approval
-- Organization list, creation, and default-organization selection
-- Registration token list (values masked) and token creation; a
+- Registration and e-mail verification (`/api/users/register`,
+  `/api/users/verify-account`)
+- Summary dashboard (device / tunnel counters of the default
+  organization)
+- Device list and detail view: approval, configuration apply,
+  deletion, static routes (list / add / delete) and JSON views of
+  configuration, status, health, statistics, tunnels and logs
+- Organization list, creation, default-organization selection and
+  deletion
+- Registration token list (values masked), creation and deletion; a
   freshly created token is shown in full once
-- Member list and member invitation
+- Member list, member invitation and member removal
 - Tunnel list (active tunnels of the default organization)
+- Accounts and account selection; API access tokens (list, create,
+  delete)
+- Notifications (list and resolve) and per-organization notification
+  settings
+- Path labels (list, create, delete)
+- Loosely-typed collections shown by name with a raw-JSON detail
+  view: IPsec peers, device jobs, path selection (multi-link)
+  policies, firewall policies, QoS policies, application
+  identifications, VRRP groups, the app store catalog, installed
+  applications and invoices
 
 Navigation is in-memory state, not a router.
 
@@ -41,6 +61,25 @@ Verified against the official backend (v6.3.37) on 2026-11-28:
 - `GET /api/members` flattens related documents: fields selected with
   dotted paths (`user.name`, `organization._id`) arrive as flat keys
   with a double underscore (`user_name`, `organization__id`).
+- The auth middleware sets `Refresh-JWT` to an **empty string** on
+  responses that do not rotate the token. The client ignores empty
+  values; adopting one literally would erase the session token and
+  fail every following request with 401.
+- Several DELETE endpoints answer with an empty body on success; the
+  client treats an empty 2xx body as JSON `null`.
+- Creating an organization on a self-hosted database requires the
+  system-wide `Default notifications settings` document (see the
+  Ansible seed script under `reference/fleximanage-ansible`); without
+  it, organization creation fails with `reading 'rules'`.
+- `GET /api/notificationsConf` requires exactly one of `org`,
+  `account` or `group` as a query parameter; the UI passes the
+  selected organization.
+- Known backend quirks in this build (surfaced as errors by the UI):
+  `GET /api/jobs` fails its own response validation
+  (`response should NOT have a body`), `GET /api/qosPolicies` fails
+  response schema validation, `GET /api/appidentifications` expects
+  provisioned data, and `GET /api/invoices` requires a billing-system
+  link that self-hosted accounts do not have.
 
 ## Development
 

@@ -1,22 +1,33 @@
 //! Dioxus components for the reflexion frontend.
 //!
-//! The first vertical slices cover:
+//! The screens cover the management surface of the official
+//! backend's OpenAPI:
 //!
-//! - login against a configurable backend base URL,
-//! - the device list, a device detail view and device approval,
-//! - organization listing, creation and default-organization selection,
-//! - registration token listing and creation,
-//! - the member list and member invitation,
-//! - the tunnel list.
+//! - login, registration and e-mail verification,
+//! - an organization summary (dashboard counters),
+//! - the device list, a device detail view with configuration,
+//!   status, health, statistics and static routes, device approval,
+//!   configuration apply and deletion,
+//! - organization listing, creation, default-organization selection
+//!   and deletion,
+//! - registration token listing, creation and deletion,
+//! - the member list, member invitation and member removal,
+//! - the tunnel list,
+//! - accounts and account selection, API access tokens,
+//! - notifications and per-organization notification settings,
+//! - path labels, IPsec peers, device jobs, invoices,
+//! - policy collections (path selection, firewall, QoS,
+//!   application identifications), VRRP groups and the app store.
 //!
 //! Navigation is a simple in-memory view state rather than a router:
 //! the slice is a reference client for checking backend compatibility, and
 //! deep links are not a requirement yet.
 
 use crate::api::{ApiClient, ApiError, DEFAULT_BASE_URL};
-use crate::models::mask_secret;
+use crate::models::{doc_id, doc_str, doc_title, mask_secret};
 use crate::session::{default_store, Session};
 use dioxus::prelude::*;
+use serde_json::Value;
 
 /// Which screen the shell is showing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +44,20 @@ enum View {
     Members,
     /// Tunnel list.
     Tunnels,
+    /// Organization summary dashboard.
+    Summary,
+    /// Account list.
+    Accounts,
+    /// API access token list.
+    AccessTokens,
+    /// Notification list.
+    Notifications,
+    /// Notification settings for the selected organization.
+    NotificationSettings,
+    /// Path label list.
+    PathLabels,
+    /// A loosely-typed collection screen (peers, jobs, policies, ...).
+    DocList(DocKind),
 }
 
 /// Builds an authenticated client for a stored session.
@@ -62,10 +87,37 @@ fn persist_rotated_session(
                 base_url: current.base_url.clone(),
                 token: token.to_string(),
                 user_name: current.user_name.clone(),
+                org_id: current.org_id.clone(),
             };
             default_store().save(&updated);
             session.set(Some(updated));
         }
+    }
+}
+
+/// Persists the session after an organization was created or
+/// selected as the default: remembers the organization id (needed by
+/// the notification endpoints) in addition to any rotated JWT.
+fn persist_org_selection(
+    session: Signal<Option<Session>>,
+    client: &ApiClient,
+    current: &Session,
+    org_id: &str,
+) {
+    let mut session = session;
+    let token = client
+        .token()
+        .map(str::to_string)
+        .unwrap_or_else(|| current.token.clone());
+    let updated = Session {
+        base_url: current.base_url.clone(),
+        token,
+        user_name: current.user_name.clone(),
+        org_id: Some(org_id.to_string()),
+    };
+    if updated != *current {
+        default_store().save(&updated);
+        session.set(Some(updated));
     }
 }
 
@@ -116,6 +168,11 @@ fn LoginScreen(session: Signal<Option<Session>>) -> Element {
     let mut base_url = use_signal(|| DEFAULT_BASE_URL.to_string());
     let mut error = use_signal(|| Option::<String>::None);
     let mut busy = use_signal(|| false);
+    let mut show_register = use_signal(|| false);
+
+    if *show_register.read() {
+        return rsx! { RegisterScreen { base_url, show_register } };
+    }
 
     let onsubmit = move |event: FormEvent| {
         event.prevent_default();
@@ -134,6 +191,7 @@ fn LoginScreen(session: Signal<Option<Session>>) -> Element {
                         base_url: target,
                         token: client.token().unwrap_or_default().to_string(),
                         user_name: response.name,
+                        org_id: None,
                     };
                     default_store().save(&stored);
                     session.set(Some(stored));
@@ -174,6 +232,16 @@ fn LoginScreen(session: Signal<Option<Session>>) -> Element {
             button { r#type: "submit", disabled: *busy.read(),
                 if *busy.read() { "Logging in..." } else { "Log in" }
             }
+            p {
+                a {
+                    href: "#",
+                    onclick: move |event: MouseEvent| {
+                        event.prevent_default();
+                        show_register.set(true);
+                    },
+                    "Create account"
+                }
+            }
         }
     }
 }
@@ -195,11 +263,27 @@ fn Shell(session: Signal<Option<Session>>, active: Session) -> Element {
             button { onclick: logout, "Log out" }
         }
         nav { class: "bar",
+            NavButton { view, target: View::Summary, label: "Summary" }
             NavButton { view, target: View::Devices, label: "Devices" }
-            NavButton { view, target: View::Organizations, label: "Organizations" }
-            NavButton { view, target: View::Tokens, label: "Tokens" }
-            NavButton { view, target: View::Members, label: "Members" }
             NavButton { view, target: View::Tunnels, label: "Tunnels" }
+            NavButton { view, target: View::DocList(DocKind::Peers), label: "Peers" }
+            NavButton { view, target: View::PathLabels, label: "Path labels" }
+            NavButton { view, target: View::DocList(DocKind::MlPolicies), label: "Path policies" }
+            NavButton { view, target: View::DocList(DocKind::FirewallPolicies), label: "Firewall" }
+            NavButton { view, target: View::DocList(DocKind::QosPolicies), label: "QoS" }
+            NavButton { view, target: View::DocList(DocKind::AppIdentifications), label: "App IDs" }
+            NavButton { view, target: View::DocList(DocKind::Vrrp), label: "VRRP" }
+            NavButton { view, target: View::DocList(DocKind::AppStore), label: "App store" }
+            NavButton { view, target: View::DocList(DocKind::PurchasedApps), label: "Installed apps" }
+            NavButton { view, target: View::DocList(DocKind::Jobs), label: "Jobs" }
+            NavButton { view, target: View::Notifications, label: "Notifications" }
+            NavButton { view, target: View::NotificationSettings, label: "Notification settings" }
+            NavButton { view, target: View::Organizations, label: "Organizations" }
+            NavButton { view, target: View::Members, label: "Members" }
+            NavButton { view, target: View::Tokens, label: "Tokens" }
+            NavButton { view, target: View::AccessTokens, label: "Access tokens" }
+            NavButton { view, target: View::Accounts, label: "Accounts" }
+            NavButton { view, target: View::DocList(DocKind::Invoices), label: "Invoices" }
         }
         main {
             match view.read().clone() {
@@ -213,6 +297,21 @@ fn Shell(session: Signal<Option<Session>>, active: Session) -> Element {
                 View::Tokens => rsx! { TokenList { session, active: active.clone() } },
                 View::Members => rsx! { MemberList { session, active: active.clone() } },
                 View::Tunnels => rsx! { TunnelList { session, active: active.clone() } },
+                View::Summary => rsx! { SummaryScreen { session, active: active.clone() } },
+                View::Accounts => rsx! { AccountList { session, active: active.clone() } },
+                View::AccessTokens => rsx! {
+                    AccessTokenScreen { session, active: active.clone() }
+                },
+                View::Notifications => rsx! {
+                    NotificationList { session, active: active.clone() }
+                },
+                View::NotificationSettings => rsx! {
+                    NotificationSettings { session, active: active.clone() }
+                },
+                View::PathLabels => rsx! { PathLabelScreen { session, active: active.clone() } },
+                View::DocList(kind) => rsx! {
+                    DocListScreen { session, active: active.clone(), kind }
+                },
             }
         }
     }
@@ -348,6 +447,7 @@ fn DeviceDetail(session: Signal<Option<Session>>, active: Session, id: String) -
                 if device.is_approved != Some(true) {
                     button { onclick: approve, "Approve device" }
                 }
+                DeviceSections { session, active: active.clone(), id: device.id.clone() }
             },
         }
     }
@@ -381,8 +481,8 @@ fn OrganizationList(session: Signal<Option<Session>>, active: Session) -> Elemen
             message.set(None);
             spawn(async move {
                 match client.create_organization(&org_name, &org_group).await {
-                    Ok(_) => {
-                        persist_rotated_session(session, &client, &stored);
+                    Ok(created) => {
+                        persist_org_selection(session, &client, &stored, &created.id);
                         organizations.restart();
                     }
                     Err(problem) => message.set(Some(problem.to_string())),
@@ -425,12 +525,32 @@ fn OrganizationList(session: Signal<Option<Session>>, active: Session) -> Elemen
                                             move |_| {
                                                 let mut client = client_for(&active);
                                                 let org_id = org_id.clone();
+                                                message.set(None);
+                                                spawn(async move {
+                                                    match client.delete_organization(&org_id).await {
+                                                        Ok(()) => organizations.restart(),
+                                                        Err(problem) => {
+                                                            message.set(Some(problem.to_string()))
+                                                        }
+                                                    }
+                                                });
+                                            }
+                                        },
+                                        "Delete"
+                                    }
+                                    button {
+                                        onclick: {
+                                            let active = active.clone();
+                                            let org_id = org.id.clone();
+                                            move |_| {
+                                                let mut client = client_for(&active);
+                                                let org_id = org_id.clone();
                                                 let stored = active.clone();
                                                 message.set(None);
                                                 spawn(async move {
                                                     match client.select_organization(&org_id).await {
                                                         Ok(_) => {
-                                                            persist_rotated_session(session, &client, &stored);
+                                                            persist_org_selection(session, &client, &stored, &org_id);
                                                             organizations.restart();
                                                         }
                                                         Err(problem) => {
@@ -524,6 +644,7 @@ fn TokenList(session: Signal<Option<Session>>, active: Session) -> Element {
                             th { "Token" }
                             th { "Organization" }
                             th { "Created" }
+                            th {}
                         }
                     }
                     tbody {
@@ -534,6 +655,28 @@ fn TokenList(session: Signal<Option<Session>>, active: Session) -> Element {
                                 td { {mask_secret(&token.token)} }
                                 td { {token.org.clone().unwrap_or_default()} }
                                 td { {token.created_at.clone().unwrap_or_default()} }
+                                td {
+                                    button {
+                                        onclick: {
+                                            let active = active.clone();
+                                            let token_id = token.id.clone();
+                                            move |_| {
+                                                let mut client = client_for(&active);
+                                                let token_id = token_id.clone();
+                                                message.set(None);
+                                                spawn(async move {
+                                                    match client.delete_token(&token_id).await {
+                                                        Ok(()) => tokens.restart(),
+                                                        Err(problem) => {
+                                                            message.set(Some(problem.to_string()))
+                                                        }
+                                                    }
+                                                });
+                                            }
+                                        },
+                                        "Delete"
+                                    }
+                                }
                             }
                         }
                     }
@@ -630,6 +773,7 @@ fn MemberList(session: Signal<Option<Session>>, active: Session) -> Element {
                             th { "Scope" }
                             th { "Group / Organization" }
                             th { "Role" }
+                            th {}
                         }
                     }
                     tbody {
@@ -650,6 +794,28 @@ fn MemberList(session: Signal<Option<Session>>, active: Session) -> Element {
                                     }
                                 }
                                 td { {member.role.clone().unwrap_or_default()} }
+                                td {
+                                    button {
+                                        onclick: {
+                                            let active = active.clone();
+                                            let member_id = member.id.clone();
+                                            move |_| {
+                                                let mut client = client_for(&active);
+                                                let member_id = member_id.clone();
+                                                message.set(None);
+                                                spawn(async move {
+                                                    match client.delete_member(&member_id).await {
+                                                        Ok(()) => members.restart(),
+                                                        Err(problem) => {
+                                                            message.set(Some(problem.to_string()))
+                                                        }
+                                                    }
+                                                });
+                                            }
+                                        },
+                                        "Remove"
+                                    }
+                                }
                             }
                         }
                     }
@@ -804,5 +970,1047 @@ mod tests {
         assert_eq!(yes_no(Some(true)), "yes");
         assert_eq!(yes_no(Some(false)), "no");
         assert_eq!(yes_no(None), "-");
+    }
+}
+
+/// Pretty-printed JSON rendering for loosely-typed API documents.
+#[component]
+fn JsonView(value: Value) -> Element {
+    let text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
+    rsx! { pre { class: "json", "{text}" } }
+}
+
+/// The loosely-typed collections that share one list screen.
+///
+/// Policies, peers, jobs and store entries have large nested schemas;
+/// the reference UI lists them by name and shows the full document on
+/// demand instead of modelling every property.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DocKind {
+    /// IPsec peers (`/api/peers`).
+    Peers,
+    /// Device jobs (`/api/jobs`).
+    Jobs,
+    /// Path selection (multi-link) policies (`/api/mlpolicies`).
+    MlPolicies,
+    /// Firewall policies (`/api/firewallpolicies`).
+    FirewallPolicies,
+    /// QoS policies (`/api/qosPolicies`).
+    QosPolicies,
+    /// Application identifications (`/api/appidentifications`).
+    AppIdentifications,
+    /// VRRP groups (`/api/vrrp`).
+    Vrrp,
+    /// App store catalog (`/api/appstore`).
+    AppStore,
+    /// Purchased / installed applications (`/api/appstore/purchased`).
+    PurchasedApps,
+    /// Billing invoices (`/api/invoices`).
+    Invoices,
+}
+
+impl DocKind {
+    /// Screen title.
+    fn title(self) -> &'static str {
+        match self {
+            DocKind::Peers => "Peers (IPsec)",
+            DocKind::Jobs => "Device jobs",
+            DocKind::MlPolicies => "Path selection policies",
+            DocKind::FirewallPolicies => "Firewall policies",
+            DocKind::QosPolicies => "QoS policies",
+            DocKind::AppIdentifications => "Application identifications",
+            DocKind::Vrrp => "VRRP groups",
+            DocKind::AppStore => "App store",
+            DocKind::PurchasedApps => "Installed applications",
+            DocKind::Invoices => "Invoices",
+        }
+    }
+
+    /// List endpoint (full `/api/...` path).
+    fn path(self) -> &'static str {
+        match self {
+            DocKind::Peers => "/api/peers",
+            DocKind::Jobs => "/api/jobs",
+            DocKind::MlPolicies => "/api/mlpolicies",
+            DocKind::FirewallPolicies => "/api/firewallpolicies",
+            DocKind::QosPolicies => "/api/qosPolicies",
+            DocKind::AppIdentifications => "/api/appidentifications",
+            DocKind::Vrrp => "/api/vrrp",
+            DocKind::AppStore => "/api/appstore",
+            DocKind::PurchasedApps => "/api/appstore/purchased",
+            DocKind::Invoices => "/api/invoices",
+        }
+    }
+
+    /// Whether entries can be deleted (`DELETE {path}/{id}`).
+    fn deletable(self) -> bool {
+        !matches!(self, DocKind::AppStore | DocKind::Invoices)
+    }
+}
+
+/// Generic list screen for the [`DocKind`] collections: title, a
+/// detail toggle that shows the raw document, and deletion where the
+/// API supports it.
+#[component]
+fn DocListScreen(session: Signal<Option<Session>>, active: Session, kind: DocKind) -> Element {
+    let mut message = use_signal(|| Option::<String>::None);
+    let mut selected = use_signal(|| Option::<Value>::None);
+    let client = client_for(&active);
+    let mut docs = use_resource(move || {
+        let mut client = client.clone();
+        async move { client.list_values(kind.path()).await }
+    });
+    expire_session_on_auth_error(session, docs);
+
+    rsx! {
+        h2 { "{kind.title()}" }
+        if let Some(text) = message.read().clone() {
+            p { class: "error", "{text}" }
+        }
+        match &*docs.read() {
+            None => rsx! { p { "Loading..." } },
+            Some(Err(problem)) => rsx! { p { class: "error", "{problem}" } },
+            Some(Ok(list)) if list.is_empty() => rsx! { p { "Nothing here yet." } },
+            Some(Ok(list)) => rsx! {
+                table {
+                    thead {
+                        tr {
+                            th { "Name" }
+                            th { "Detail" }
+                            th { "Status" }
+                            th {}
+                        }
+                    }
+                    tbody {
+                        for doc in list.iter() {
+                            tr {
+                                key: "{doc_title(doc)}",
+                                td { "{doc_title(doc)}" }
+                                td { {doc_str(doc, &["description", "type", "to"]).unwrap_or_default().to_string()} }
+                                td { {doc_str(doc, &["status", "state"]).unwrap_or_default().to_string()} }
+                                td {
+                                    button {
+                                        onclick: {
+                                            let doc = doc.clone();
+                                            move |_| selected.set(Some(doc.clone()))
+                                        },
+                                        "JSON"
+                                    }
+                                    if kind.deletable() {
+                                        if let Some(id) = doc_id(doc) {
+                                            button {
+                                                onclick: {
+                                                    let active = active.clone();
+                                                    let id = id.to_string();
+                                                    move |_| {
+                                                        let mut client = client_for(&active);
+                                                        let path = format!("{}/{}", kind.path(), id);
+                                                        message.set(None);
+                                                        spawn(async move {
+                                                            match client.delete_value(&path).await {
+                                                                Ok(()) => docs.restart(),
+                                                                Err(problem) => {
+                                                                    message.set(Some(problem.to_string()))
+                                                                }
+                                                            }
+                                                        });
+                                                    }
+                                                },
+                                                "Delete"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(doc) = selected.read().clone() {
+                    JsonView { value: doc }
+                }
+            },
+        }
+    }
+}
+
+/// Dashboard: organization summary counters.
+#[component]
+fn SummaryScreen(session: Signal<Option<Session>>, active: Session) -> Element {
+    let client = client_for(&active);
+    let summary = use_resource(move || {
+        let mut client = client.clone();
+        async move { client.organization_summary().await }
+    });
+    expire_session_on_auth_error(session, summary);
+
+    rsx! {
+        h2 { "Summary" }
+        match &*summary.read() {
+            None => rsx! { p { "Loading..." } },
+            Some(Err(problem)) => rsx! { p { class: "error", "{problem}" } },
+            Some(Ok(summary)) => rsx! {
+                table {
+                    tbody {
+                        tr {
+                            th { "Devices" }
+                            td {
+                                "{summary.devices.connected} connected / {summary.devices.approved} approved / {summary.devices.running} running / {summary.devices.total} total"
+                            }
+                        }
+                        tr {
+                            th { "Tunnels" }
+                            td {
+                                "{summary.tunnels.connected} connected / {summary.tunnels.total} total"
+                            }
+                        }
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Account list with account selection (switches the active account
+/// and rotates the JWT, like organization selection).
+#[component]
+fn AccountList(session: Signal<Option<Session>>, active: Session) -> Element {
+    let mut message = use_signal(|| Option::<String>::None);
+    let client = client_for(&active);
+    let mut accounts = use_resource(move || {
+        let mut client = client.clone();
+        async move { client.list_accounts().await }
+    });
+    expire_session_on_auth_error(session, accounts);
+
+    rsx! {
+        h2 { "Accounts" }
+        if let Some(text) = message.read().clone() {
+            p { class: "error", "{text}" }
+        }
+        match &*accounts.read() {
+            None => rsx! { p { "Loading..." } },
+            Some(Err(problem)) => rsx! { p { class: "error", "{problem}" } },
+            Some(Ok(list)) if list.is_empty() => rsx! { p { "No accounts." } },
+            Some(Ok(list)) => rsx! {
+                table {
+                    thead {
+                        tr {
+                            th { "Name" }
+                            th { "ID" }
+                            th { "MFA forced" }
+                            th {}
+                        }
+                    }
+                    tbody {
+                        for account in list.iter() {
+                            tr {
+                                key: "{account.id}",
+                                td { "{account.name}" }
+                                td { "{account.id}" }
+                                td { {yes_no(account.force_mfa)} }
+                                td {
+                                    button {
+                                        onclick: {
+                                            let active = active.clone();
+                                            let account_id = account.id.clone();
+                                            move |_| {
+                                                let mut client = client_for(&active);
+                                                let account_id = account_id.clone();
+                                                let stored = active.clone();
+                                                message.set(None);
+                                                spawn(async move {
+                                                    match client.select_account(&account_id).await {
+                                                        Ok(_) => {
+                                                            persist_rotated_session(session, &client, &stored);
+                                                            accounts.restart();
+                                                        }
+                                                        Err(problem) => {
+                                                            message.set(Some(problem.to_string()))
+                                                        }
+                                                    }
+                                                });
+                                            }
+                                        },
+                                        "Select"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// API access tokens: list, create (the key is shown once) and delete.
+///
+/// Creation uses the same permission triple as member invitations:
+/// a scope (`account` / `group` / `organization`), a role and the
+/// scoped entity (account id, group name or organization id).
+#[component]
+fn AccessTokenScreen(session: Signal<Option<Session>>, active: Session) -> Element {
+    let mut name = use_signal(String::new);
+    let mut scope = use_signal(|| "account".to_string());
+    let mut role = use_signal(|| "owner".to_string());
+    let mut entity = use_signal(String::new);
+    let mut message = use_signal(|| Option::<String>::None);
+    let mut created_key = use_signal(|| Option::<String>::None);
+    let client = client_for(&active);
+    let mut keys = use_resource(move || {
+        let mut client = client.clone();
+        async move { client.list_values("/api/accesstokens").await }
+    });
+    expire_session_on_auth_error(session, keys);
+
+    let create = {
+        let active = active.clone();
+        move |event: FormEvent| {
+            event.prevent_default();
+            let mut client = client_for(&active);
+            let (n, s, r, e) = (
+                name.read().clone(),
+                scope.read().clone(),
+                role.read().clone(),
+                entity.read().clone(),
+            );
+            message.set(None);
+            spawn(async move {
+                match client.create_access_token(&n, &s, &r, &e).await {
+                    Ok(doc) => {
+                        created_key.set(doc_str(&doc, &["token"]).map(str::to_string));
+                        keys.restart();
+                    }
+                    Err(problem) => message.set(Some(problem.to_string())),
+                }
+            });
+        }
+    };
+
+    rsx! {
+        h2 { "Access tokens (API keys)" }
+        if let Some(text) = message.read().clone() {
+            p { class: "error", "{text}" }
+        }
+        if let Some(key) = created_key.read().clone() {
+            p { "Created access key: {key} (shown once; store it safely)" }
+        }
+        match &*keys.read() {
+            None => rsx! { p { "Loading..." } },
+            Some(Err(problem)) => rsx! { p { class: "error", "{problem}" } },
+            Some(Ok(list)) if list.is_empty() => rsx! { p { "No access tokens yet." } },
+            Some(Ok(list)) => rsx! {
+                table {
+                    thead {
+                        tr {
+                            th { "Name" }
+                            th { "Scope" }
+                            th { "Role" }
+                            th { "Valid" }
+                            th {}
+                        }
+                    }
+                    tbody {
+                        for doc in list.iter() {
+                            tr {
+                                key: "{doc_title(doc)}",
+                                td { "{doc_title(doc)}" }
+                                td { {doc_str(doc, &["to"]).unwrap_or_default().to_string()} }
+                                td { {doc_str(doc, &["role"]).unwrap_or_default().to_string()} }
+                                td { {doc.get("isValid").and_then(Value::as_bool).map(|v| if v { "yes" } else { "no" }).unwrap_or_default().to_string()} }
+                                td {
+                                    if let Some(id) = doc_id(doc) {
+                                        button {
+                                            onclick: {
+                                                let active = active.clone();
+                                                let id = id.to_string();
+                                                move |_| {
+                                                    let mut client = client_for(&active);
+                                                    let path = format!("/api/accesstokens/{id}");
+                                                    message.set(None);
+                                                    spawn(async move {
+                                                        match client.delete_value(&path).await {
+                                                            Ok(()) => keys.restart(),
+                                                            Err(problem) => {
+                                                                message.set(Some(problem.to_string()))
+                                                            }
+                                                        }
+                                                    });
+                                                }
+                                            },
+                                            "Delete"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+        }
+        form { class: "card", onsubmit: create,
+            h3 { "Create access token" }
+            label { "Name"
+                input {
+                    value: "{name}",
+                    oninput: move |event| name.set(event.value()),
+                }
+            }
+            label { "Scope"
+                select {
+                    value: "{scope}",
+                    oninput: move |event| scope.set(event.value()),
+                    option { value: "account", "account" }
+                    option { value: "group", "group" }
+                    option { value: "organization", "organization" }
+                }
+            }
+            label { "Role"
+                select {
+                    value: "{role}",
+                    oninput: move |event| role.set(event.value()),
+                    option { value: "owner", "owner" }
+                    option { value: "manager", "manager" }
+                    option { value: "viewer", "viewer" }
+                }
+            }
+            label { "Entity (account id, group name or organization id)"
+                input {
+                    value: "{entity}",
+                    oninput: move |event| entity.set(event.value()),
+                }
+            }
+            button { r#type: "submit", "Create" }
+        }
+    }
+}
+
+/// Notification list with a resolve action. Resolving needs the
+/// organization id as an explicit parameter, taken from the session's
+/// selected organization.
+#[component]
+fn NotificationList(session: Signal<Option<Session>>, active: Session) -> Element {
+    let mut message = use_signal(|| Option::<String>::None);
+    let client = client_for(&active);
+    let mut notifications = use_resource(move || {
+        let mut client = client.clone();
+        async move { client.list_values("/api/notifications").await }
+    });
+    expire_session_on_auth_error(session, notifications);
+    let org_id = active.org_id.clone();
+
+    rsx! {
+        h2 { "Notifications" }
+        if org_id.is_none() {
+            p { "Select an organization first (Organizations screen) to resolve notifications." }
+        }
+        if let Some(text) = message.read().clone() {
+            p { class: "error", "{text}" }
+        }
+        match &*notifications.read() {
+            None => rsx! { p { "Loading..." } },
+            Some(Err(problem)) => rsx! { p { class: "error", "{problem}" } },
+            Some(Ok(list)) if list.is_empty() => rsx! { p { "No notifications." } },
+            Some(Ok(list)) => rsx! {
+                table {
+                    thead {
+                        tr {
+                            th { "Time" }
+                            th { "Title" }
+                            th { "Severity" }
+                            th { "Status" }
+                            th {}
+                        }
+                    }
+                    tbody {
+                        for doc in list.iter() {
+                            tr {
+                                key: "{doc_title(doc)}",
+                                td { {doc_str(doc, &["time", "createdAt"]).unwrap_or_default().to_string()} }
+                                td { "{doc_title(doc)}" }
+                                td { {doc_str(doc, &["severity"]).unwrap_or_default().to_string()} }
+                                td { {doc_str(doc, &["status"]).unwrap_or_default().to_string()} }
+                                td {
+                                    if let (Some(id), Some(org)) = (doc_id(doc), org_id.clone()) {
+                                        button {
+                                            onclick: {
+                                                let active = active.clone();
+                                                let id = id.to_string();
+                                                move |_| {
+                                                    let mut client = client_for(&active);
+                                                    let id = id.clone();
+                                                    let org = org.clone();
+                                                    message.set(None);
+                                                    spawn(async move {
+                                                        match client.resolve_notification(&id, &org).await {
+                                                            Ok(()) => notifications.restart(),
+                                                            Err(problem) => {
+                                                                message.set(Some(problem.to_string()))
+                                                            }
+                                                        }
+                                                    });
+                                                }
+                                            },
+                                            "Resolve"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Notification settings of the selected organization: the rule set
+/// returned by `GET /api/notificationsConf?org=...`.
+#[component]
+fn NotificationSettings(session: Signal<Option<Session>>, active: Session) -> Element {
+    let org_id = active.org_id.clone();
+    let client = client_for(&active);
+    let conf = use_resource(move || {
+        let mut client = client.clone();
+        let org_id = org_id.clone();
+        async move {
+            match org_id {
+                Some(id) => client.notifications_conf(&id).await,
+                None => Err(ApiError::MissingToken),
+            }
+        }
+    });
+    expire_session_on_auth_error(session, conf);
+
+    rsx! {
+        h2 { "Notification settings" }
+        if active.org_id.is_none() {
+            p { "Select an organization first (Organizations screen)." }
+        }
+        match &*conf.read() {
+            None => rsx! { p { "Loading..." } },
+            Some(Err(problem)) => rsx! { p { class: "error", "{problem}" } },
+            Some(Ok(value)) => rsx! { JsonView { value: value.clone() } },
+        }
+    }
+}
+
+/// Path labels: list, create and delete. Labels group tunnels and
+/// direct-internet links for path selection.
+#[component]
+fn PathLabelScreen(session: Signal<Option<Session>>, active: Session) -> Element {
+    let mut name = use_signal(String::new);
+    let mut description = use_signal(String::new);
+    let mut color = use_signal(|| "#3366cc".to_string());
+    let mut label_type = use_signal(|| "Tunnel".to_string());
+    let mut message = use_signal(|| Option::<String>::None);
+    let client = client_for(&active);
+    let mut labels = use_resource(move || {
+        let mut client = client.clone();
+        async move { client.list_values("/api/pathlabels").await }
+    });
+    expire_session_on_auth_error(session, labels);
+
+    let create = {
+        let active = active.clone();
+        move |event: FormEvent| {
+            event.prevent_default();
+            let mut client = client_for(&active);
+            let (n, d, c, t) = (
+                name.read().clone(),
+                description.read().clone(),
+                color.read().clone(),
+                label_type.read().clone(),
+            );
+            message.set(None);
+            spawn(async move {
+                match client.create_path_label(&n, &d, &c, &t).await {
+                    Ok(_) => labels.restart(),
+                    Err(problem) => message.set(Some(problem.to_string())),
+                }
+            });
+        }
+    };
+
+    rsx! {
+        h2 { "Path labels" }
+        if let Some(text) = message.read().clone() {
+            p { class: "error", "{text}" }
+        }
+        match &*labels.read() {
+            None => rsx! { p { "Loading..." } },
+            Some(Err(problem)) => rsx! { p { class: "error", "{problem}" } },
+            Some(Ok(list)) if list.is_empty() => rsx! { p { "No path labels yet." } },
+            Some(Ok(list)) => rsx! {
+                table {
+                    thead {
+                        tr {
+                            th { "Name" }
+                            th { "Description" }
+                            th { "Color" }
+                            th { "Type" }
+                            th {}
+                        }
+                    }
+                    tbody {
+                        for doc in list.iter() {
+                            tr {
+                                key: "{doc_title(doc)}",
+                                td { "{doc_title(doc)}" }
+                                td { {doc_str(doc, &["description"]).unwrap_or_default().to_string()} }
+                                td { {doc_str(doc, &["color"]).unwrap_or_default().to_string()} }
+                                td { {doc_str(doc, &["type"]).unwrap_or_default().to_string()} }
+                                td {
+                                    if let Some(id) = doc_id(doc) {
+                                        button {
+                                            onclick: {
+                                                let active = active.clone();
+                                                let id = id.to_string();
+                                                move |_| {
+                                                    let mut client = client_for(&active);
+                                                    let path = format!("/api/pathlabels/{id}");
+                                                    message.set(None);
+                                                    spawn(async move {
+                                                        match client.delete_value(&path).await {
+                                                            Ok(()) => labels.restart(),
+                                                            Err(problem) => {
+                                                                message.set(Some(problem.to_string()))
+                                                            }
+                                                        }
+                                                    });
+                                                }
+                                            },
+                                            "Delete"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+        }
+        form { class: "card", onsubmit: create,
+            h3 { "Create path label" }
+            label { "Name"
+                input {
+                    value: "{name}",
+                    oninput: move |event| name.set(event.value()),
+                }
+            }
+            label { "Description"
+                input {
+                    value: "{description}",
+                    oninput: move |event| description.set(event.value()),
+                }
+            }
+            label { "Color"
+                input {
+                    value: "{color}",
+                    oninput: move |event| color.set(event.value()),
+                }
+            }
+            label { "Type"
+                select {
+                    value: "{label_type}",
+                    oninput: move |event| label_type.set(event.value()),
+                    option { value: "Tunnel", "Tunnel" }
+                    option { value: "DIA", "DIA" }
+                }
+            }
+            button { r#type: "submit", "Create" }
+        }
+    }
+}
+
+/// One lazily-loaded JSON section of the device detail screen
+/// (configuration, status, health, statistics, logs, ...).
+#[component]
+fn DeviceJsonSection(
+    session: Signal<Option<Session>>,
+    active: Session,
+    title: &'static str,
+    path: String,
+) -> Element {
+    let client = client_for(&active);
+    let data = use_resource(move || {
+        let mut client = client.clone();
+        let path = path.clone();
+        async move { client.get_value(&path).await }
+    });
+    expire_session_on_auth_error(session, data);
+
+    rsx! {
+        h3 { "{title}" }
+        match &*data.read() {
+            None => rsx! { p { "Loading..." } },
+            Some(Err(problem)) => rsx! { p { class: "error", "{problem}" } },
+            Some(Ok(value)) => rsx! { JsonView { value: value.clone() } },
+        }
+    }
+}
+
+/// Device detail extras: apply / delete actions, static routes and
+/// the JSON sub-resources of a device.
+#[component]
+fn DeviceSections(session: Signal<Option<Session>>, active: Session, id: String) -> Element {
+    let view = use_context::<Signal<View>>();
+    let mut view = view;
+    let mut message = use_signal(|| Option::<String>::None);
+    let mut destination = use_signal(String::new);
+    let mut gateway = use_signal(String::new);
+    let mut ifname = use_signal(String::new);
+    let mut metric = use_signal(String::new);
+    let client = client_for(&active);
+    let routes_client = client.clone();
+    let device_id = id.clone();
+    let mut routes = use_resource(move || {
+        let mut client = routes_client.clone();
+        let device_id = device_id.clone();
+        async move { client.list_static_routes(&device_id).await }
+    });
+    expire_session_on_auth_error(session, routes);
+
+    let apply = {
+        let active = active.clone();
+        let id = id.clone();
+        move |_| {
+            let mut client = client_for(&active);
+            let id = id.clone();
+            message.set(None);
+            spawn(async move {
+                match client.apply_device(&id).await {
+                    Ok(_) => message.set(Some("Configuration apply requested.".to_string())),
+                    Err(problem) => message.set(Some(problem.to_string())),
+                }
+            });
+        }
+    };
+
+    let delete = {
+        let active = active.clone();
+        let id = id.clone();
+        move |_| {
+            let mut client = client_for(&active);
+            let id = id.clone();
+            message.set(None);
+            spawn(async move {
+                match client.delete_device(&id).await {
+                    Ok(()) => view.set(View::Devices),
+                    Err(problem) => message.set(Some(problem.to_string())),
+                }
+            });
+        }
+    };
+
+    let add_route = {
+        let active = active.clone();
+        let id = id.clone();
+        move |event: FormEvent| {
+            event.prevent_default();
+            let mut client = client_for(&active);
+            let id = id.clone();
+            let (d, g, i, m) = (
+                destination.read().clone(),
+                gateway.read().clone(),
+                ifname.read().clone(),
+                metric.read().clone(),
+            );
+            message.set(None);
+            spawn(async move {
+                match client.create_static_route(&id, &d, &g, &i, &m).await {
+                    Ok(_) => routes.restart(),
+                    Err(problem) => message.set(Some(problem.to_string())),
+                }
+            });
+        }
+    };
+
+    rsx! {
+        div { class: "bar",
+            button { onclick: apply, "Apply configuration" }
+            button { onclick: delete, "Delete device" }
+        }
+        if let Some(text) = message.read().clone() {
+            p { "{text}" }
+        }
+        h3 { "Static routes" }
+        match &*routes.read() {
+            None => rsx! { p { "Loading..." } },
+            Some(Err(problem)) => rsx! { p { class: "error", "{problem}" } },
+            Some(Ok(list)) if list.is_empty() => rsx! { p { "No static routes." } },
+            Some(Ok(list)) => rsx! {
+                table {
+                    thead {
+                        tr {
+                            th { "Destination" }
+                            th { "Gateway" }
+                            th { "Interface" }
+                            th { "Metric" }
+                            th {}
+                        }
+                    }
+                    tbody {
+                        for route in list.iter() {
+                            tr {
+                                key: "{doc_title(route)}",
+                                td { {doc_str(route, &["destination"]).unwrap_or_default().to_string()} }
+                                td { {doc_str(route, &["gateway"]).unwrap_or_default().to_string()} }
+                                td { {doc_str(route, &["ifname"]).unwrap_or_default().to_string()} }
+                                td { {doc_str(route, &["metric"]).unwrap_or_default().to_string()} }
+                                td {
+                                    if let Some(route_id) = doc_id(route) {
+                                        button {
+                                            onclick: {
+                                                let active = active.clone();
+                                                let device = id.clone();
+                                                let route_id = route_id.to_string();
+                                                move |_| {
+                                                    let mut client = client_for(&active);
+                                                    let (device, route_id) = (device.clone(), route_id.clone());
+                                                    message.set(None);
+                                                    spawn(async move {
+                                                        match client.delete_static_route(&device, &route_id).await {
+                                                            Ok(()) => routes.restart(),
+                                                            Err(problem) => {
+                                                                message.set(Some(problem.to_string()))
+                                                            }
+                                                        }
+                                                    });
+                                                }
+                                            },
+                                            "Delete"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+        }
+        form { class: "card", onsubmit: add_route,
+            h4 { "Add static route" }
+            label { "Destination (CIDR)"
+                input {
+                    value: "{destination}",
+                    oninput: move |event| destination.set(event.value()),
+                }
+            }
+            label { "Gateway"
+                input {
+                    value: "{gateway}",
+                    oninput: move |event| gateway.set(event.value()),
+                }
+            }
+            label { "Interface"
+                input {
+                    value: "{ifname}",
+                    oninput: move |event| ifname.set(event.value()),
+                }
+            }
+            label { "Metric"
+                input {
+                    value: "{metric}",
+                    oninput: move |event| metric.set(event.value()),
+                }
+            }
+            button { r#type: "submit", "Add route" }
+        }
+        DeviceJsonSection {
+            session,
+            active: active.clone(),
+            title: "Configuration",
+            path: format!("/api/devices/{id}/configuration"),
+        }
+        DeviceJsonSection {
+            session,
+            active: active.clone(),
+            title: "Status",
+            path: format!("/api/devices/{id}/status"),
+        }
+        DeviceJsonSection {
+            session,
+            active: active.clone(),
+            title: "Health",
+            path: format!("/api/devices/{id}/health"),
+        }
+        DeviceJsonSection {
+            session,
+            active: active.clone(),
+            title: "Statistics",
+            path: format!("/api/devices/{id}/statistics"),
+        }
+        DeviceJsonSection {
+            session,
+            active: active.clone(),
+            title: "Tunnels",
+            path: format!("/api/devices/{id}/tunnels"),
+        }
+        DeviceJsonSection {
+            session,
+            active,
+            title: "Logs",
+            path: format!("/api/devices/{id}/logs"),
+        }
+    }
+}
+
+/// Registration and e-mail verification forms.
+///
+/// Registration creates the account and an unverified user; the
+/// backend mails a verification link carrying the user id and a
+/// token, which the second form submits to
+/// `POST /api/users/verify-account`.
+#[component]
+fn RegisterScreen(base_url: Signal<String>, show_register: Signal<bool>) -> Element {
+    let mut show_register = show_register;
+    let mut email = use_signal(String::new);
+    let mut password = use_signal(String::new);
+    let mut first_name = use_signal(String::new);
+    let mut last_name = use_signal(String::new);
+    let mut job_title = use_signal(String::new);
+    let mut account_name = use_signal(String::new);
+    let mut country = use_signal(String::new);
+    let mut verify_id = use_signal(String::new);
+    let mut verify_token = use_signal(String::new);
+    let mut message = use_signal(|| Option::<String>::None);
+    let mut error = use_signal(|| Option::<String>::None);
+
+    let register = {
+        move |event: FormEvent| {
+            event.prevent_default();
+            let target = base_url.read().clone();
+            let fields = (
+                email.read().clone(),
+                password.read().clone(),
+                first_name.read().clone(),
+                last_name.read().clone(),
+                job_title.read().clone(),
+                account_name.read().clone(),
+                country.read().clone(),
+            );
+            error.set(None);
+            spawn(async move {
+                let mut client = ApiClient::with_options(target, true);
+                let request = crate::models::RegisterRequest {
+                    email: fields.0,
+                    password: fields.1,
+                    user_first_name: fields.2,
+                    user_last_name: fields.3,
+                    user_job_title: fields.4,
+                    account_name: fields.5,
+                    country: fields.6,
+                };
+                match client.register(&request).await
+                {
+                    Ok(()) => message.set(Some(
+                        "Registered. Open the verification link in your e-mail, then enter its id and token below."
+                            .to_string(),
+                    )),
+                    Err(problem) => error.set(Some(problem.to_string())),
+                }
+            });
+        }
+    };
+
+    let verify = {
+        move |event: FormEvent| {
+            event.prevent_default();
+            let target = base_url.read().clone();
+            let (id, token) = (verify_id.read().clone(), verify_token.read().clone());
+            error.set(None);
+            spawn(async move {
+                let mut client = ApiClient::with_options(target, true);
+                match client.verify_account(&id, &token).await {
+                    Ok(()) => {
+                        message.set(Some("Account verified. You can log in now.".to_string()))
+                    }
+                    Err(problem) => error.set(Some(problem.to_string())),
+                }
+            });
+        }
+    };
+
+    rsx! {
+        form { class: "card", onsubmit: register,
+            h2 { "Create account" }
+            label { "E-mail"
+                input {
+                    value: "{email}",
+                    oninput: move |event| email.set(event.value()),
+                }
+            }
+            label { "Password"
+                input {
+                    r#type: "password",
+                    value: "{password}",
+                    oninput: move |event| password.set(event.value()),
+                }
+            }
+            label { "First name"
+                input {
+                    value: "{first_name}",
+                    oninput: move |event| first_name.set(event.value()),
+                }
+            }
+            label { "Last name"
+                input {
+                    value: "{last_name}",
+                    oninput: move |event| last_name.set(event.value()),
+                }
+            }
+            label { "Job title"
+                input {
+                    value: "{job_title}",
+                    oninput: move |event| job_title.set(event.value()),
+                }
+            }
+            label { "Account (company) name"
+                input {
+                    value: "{account_name}",
+                    oninput: move |event| account_name.set(event.value()),
+                }
+            }
+            label { "Country"
+                input {
+                    value: "{country}",
+                    oninput: move |event| country.set(event.value()),
+                }
+            }
+            button { r#type: "submit", "Register" }
+        }
+        form { class: "card", onsubmit: verify,
+            h3 { "Verify account" }
+            label { "User id (from the verification link)"
+                input {
+                    value: "{verify_id}",
+                    oninput: move |event| verify_id.set(event.value()),
+                }
+            }
+            label { "Token (from the verification link)"
+                input {
+                    value: "{verify_token}",
+                    oninput: move |event| verify_token.set(event.value()),
+                }
+            }
+            button { r#type: "submit", "Verify" }
+        }
+        if let Some(text) = message.read().clone() {
+            p { "{text}" }
+        }
+        if let Some(text) = error.read().clone() {
+            p { class: "error", "{text}" }
+        }
+        p {
+            a {
+                href: "#",
+                onclick: move |event: MouseEvent| {
+                    event.prevent_default();
+                    show_register.set(false);
+                },
+                "Back to login"
+            }
+        }
     }
 }

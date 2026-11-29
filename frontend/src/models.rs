@@ -7,6 +7,7 @@
 //! default to `None` when the backend omits them.
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 /// Credentials sent to `POST /api/users/login`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -439,5 +440,171 @@ mod tests {
         assert_eq!(mask_secret("0123456789abcdef"), "01234567…");
         assert_eq!(mask_secret("short"), "*****");
         assert_eq!(mask_secret(""), "*");
+    }
+}
+
+/// An account as returned by `GET /api/accounts` (list projection:
+/// only the id, name and MFA flag are included).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Account {
+    /// Account id (`_id` in the API document).
+    #[serde(rename = "_id")]
+    pub id: String,
+    /// Account (company) name.
+    pub name: String,
+    /// Whether the account forces multi-factor authentication.
+    #[serde(rename = "forceMfa", default)]
+    pub force_mfa: Option<bool>,
+}
+
+/// Organization summary counters from `GET /api/organizations/summary`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct OrgSummary {
+    /// Device counters.
+    #[serde(default)]
+    pub devices: SummaryDevices,
+    /// Tunnel counters.
+    #[serde(default)]
+    pub tunnels: SummaryTunnels,
+}
+
+/// Device counters inside [`OrgSummary`].
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct SummaryDevices {
+    /// Devices currently connected.
+    #[serde(default)]
+    pub connected: u64,
+    /// Devices approved by an administrator.
+    #[serde(default)]
+    pub approved: u64,
+    /// Devices whose router is running.
+    #[serde(default)]
+    pub running: u64,
+    /// Devices in a warning state.
+    #[serde(default)]
+    pub warning: u64,
+    /// Total devices.
+    #[serde(default)]
+    pub total: u64,
+}
+
+/// Tunnel counters inside [`OrgSummary`].
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct SummaryTunnels {
+    /// Tunnels currently connected.
+    #[serde(default)]
+    pub connected: u64,
+    /// Tunnels in a warning state.
+    #[serde(default)]
+    pub warning: u64,
+    /// Tunnels in an unknown state.
+    #[serde(default)]
+    pub unknown: u64,
+    /// Total tunnels.
+    #[serde(default)]
+    pub total: u64,
+}
+
+/// Extracts a display string from a loosely-typed API document.
+///
+/// Several collections (policies, peers, jobs, store entries) have
+/// large nested schemas; the reference UI lists them by their most
+/// identifying fields instead of modelling every property. The first
+/// non-empty of `keys` wins.
+pub fn doc_str<'a>(doc: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|key| doc.get(key)?.as_str())
+}
+
+/// Best-effort title for a loosely-typed API document: its `name`,
+/// then `title`, then its `_id`.
+pub fn doc_title(doc: &Value) -> String {
+    doc_str(doc, &["name", "title"])
+        .or_else(|| doc_str(doc, &["_id"]))
+        .unwrap_or("(unnamed)")
+        .to_string()
+}
+
+/// The `_id` of a loosely-typed API document, if present.
+pub fn doc_id(doc: &Value) -> Option<&str> {
+    doc_str(doc, &["_id"])
+}
+
+/// Body of `POST /api/users/register`.
+///
+/// Field names follow the backend's register handler, which mixes
+/// plain names (`email`, `password`) with prefixed ones
+/// (`userFirstName`, `accountName`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RegisterRequest {
+    /// Login e-mail address; also becomes the user name.
+    pub email: String,
+    /// Initial password (validated by the backend's password policy).
+    pub password: String,
+    /// First name of the user.
+    #[serde(rename = "userFirstName")]
+    pub user_first_name: String,
+    /// Last name of the user.
+    #[serde(rename = "userLastName")]
+    pub user_last_name: String,
+    /// Job title of the user (required by the backend).
+    #[serde(rename = "userJobTitle")]
+    pub user_job_title: String,
+    /// Name of the account (company) to create.
+    #[serde(rename = "accountName")]
+    pub account_name: String,
+    /// Country of the account (required by the backend).
+    pub country: String,
+}
+
+#[cfg(test)]
+mod completion_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn account_list_projection_parses() {
+        let raw = json!([{ "_id": "abc", "name": "ProbeCo", "forceMfa": false }]);
+        let accounts: Vec<Account> = serde_json::from_value(raw).unwrap();
+        assert_eq!(accounts[0].id, "abc");
+        assert_eq!(accounts[0].force_mfa, Some(false));
+    }
+
+    #[test]
+    fn org_summary_parses() {
+        let raw = json!({
+            "devices": { "connected": 1, "approved": 2, "running": 1, "warning": 0, "total": 3 },
+            "tunnels": { "connected": 4, "warning": 0, "unknown": 1, "total": 5 },
+            "traffic": []
+        });
+        let summary: OrgSummary = serde_json::from_value(raw).unwrap();
+        assert_eq!(summary.devices.total, 3);
+        assert_eq!(summary.tunnels.connected, 4);
+    }
+
+    #[test]
+    fn register_request_uses_backend_field_names() {
+        let request = RegisterRequest {
+            email: "a@example.com".to_string(),
+            password: "secret".to_string(),
+            user_first_name: "A".to_string(),
+            user_last_name: "B".to_string(),
+            user_job_title: "Engineer".to_string(),
+            account_name: "Co".to_string(),
+            country: "JP".to_string(),
+        };
+        let value = serde_json::to_value(&request).unwrap();
+        assert_eq!(value["userFirstName"], "A");
+        assert_eq!(value["userJobTitle"], "Engineer");
+        assert_eq!(value["accountName"], "Co");
+    }
+
+    #[test]
+    fn doc_helpers_pick_identifying_fields() {
+        let doc = json!({ "_id": "id1", "title": "Hello", "status": "ok" });
+        assert_eq!(doc_title(&doc), "Hello");
+        assert_eq!(doc_id(&doc), Some("id1"));
+        assert_eq!(doc_str(&doc, &["missing", "status"]), Some("ok"));
+        let bare = json!({ "_id": "id2" });
+        assert_eq!(doc_title(&bare), "id2");
     }
 }

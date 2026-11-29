@@ -153,6 +153,7 @@
         - { src: stop.sh.j2, dest: stop.sh, mode: "0750" }
         - { src: rs-init.js.j2, dest: rs-init.js, mode: "0640" }
         - { src: rs-status.js.j2, dest: rs-status.js, mode: "0640" }
+        - { src: seed-notifications.js.j2, dest: seed-notifications.js, mode: "0640" }
 
     - name: Start all services (start.sh is idempotent)
       ansible.builtin.command:
