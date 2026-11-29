@@ -150,12 +150,16 @@ pub fn App() -> Element {
 
     rsx! {
         style { "{APP_CSS}" }
-        div { class: "page",
-            h1 { "reflexion" }
-            match session.read().clone() {
-                Some(active) => rsx! { Shell { session, active } },
-                None => rsx! { LoginScreen { session } },
-            }
+        match session.read().clone() {
+            Some(active) => rsx! { Shell { session, active } },
+            None => rsx! {
+                div { class: "auth-page",
+                    div { class: "auth-card",
+                        h1 { class: "brand", "reflexion" }
+                        LoginScreen { session }
+                    }
+                }
+            },
         }
     }
 }
@@ -246,7 +250,13 @@ fn LoginScreen(session: Signal<Option<Session>>) -> Element {
     }
 }
 
-/// Authenticated shell: header, navigation and the current view.
+/// Authenticated shell: a sidebar with the navigation grouped after
+/// the official flexiWAN UI (Home, Account, Users, Inventory,
+/// Traffic Optimization, Security, High-Availability, App Store,
+/// Troubleshoot), the signed-in user with the logout action at the
+/// bottom, and the current view in the content area. The official
+/// Dashboards and About groups have no screens in this client, so
+/// they are omitted rather than shown empty.
 #[component]
 fn Shell(session: Signal<Option<Session>>, active: Session) -> Element {
     let view = use_context_provider(|| Signal::new(View::Devices));
@@ -258,34 +268,66 @@ fn Shell(session: Signal<Option<Session>>, active: Session) -> Element {
     };
 
     rsx! {
-        header { class: "bar",
-            span { "Logged in as {active.user_name} ({active.base_url})" }
-            button { onclick: logout, "Log out" }
-        }
-        nav { class: "bar",
-            NavButton { view, target: View::Summary, label: "Summary" }
-            NavButton { view, target: View::Devices, label: "Devices" }
-            NavButton { view, target: View::Tunnels, label: "Tunnels" }
-            NavButton { view, target: View::DocList(DocKind::Peers), label: "Peers" }
-            NavButton { view, target: View::PathLabels, label: "Path labels" }
-            NavButton { view, target: View::DocList(DocKind::MlPolicies), label: "Path policies" }
-            NavButton { view, target: View::DocList(DocKind::FirewallPolicies), label: "Firewall" }
-            NavButton { view, target: View::DocList(DocKind::QosPolicies), label: "QoS" }
-            NavButton { view, target: View::DocList(DocKind::AppIdentifications), label: "App IDs" }
-            NavButton { view, target: View::DocList(DocKind::Vrrp), label: "VRRP" }
-            NavButton { view, target: View::DocList(DocKind::AppStore), label: "App store" }
-            NavButton { view, target: View::DocList(DocKind::PurchasedApps), label: "Installed apps" }
-            NavButton { view, target: View::DocList(DocKind::Jobs), label: "Jobs" }
-            NavButton { view, target: View::Notifications, label: "Notifications" }
-            NavButton { view, target: View::NotificationSettings, label: "Notification settings" }
-            NavButton { view, target: View::Organizations, label: "Organizations" }
-            NavButton { view, target: View::Members, label: "Members" }
-            NavButton { view, target: View::Tokens, label: "Tokens" }
-            NavButton { view, target: View::AccessTokens, label: "Access tokens" }
-            NavButton { view, target: View::Accounts, label: "Accounts" }
-            NavButton { view, target: View::DocList(DocKind::Invoices), label: "Invoices" }
-        }
-        main {
+        div { class: "shell",
+            aside { class: "sidebar",
+                div { class: "sidebar-brand", "reflexion" }
+                nav { class: "sidebar-nav",
+                    div { class: "nav-group",
+                        h3 { class: "nav-group-title", "Home" }
+                        NavButton { view, target: View::Summary, label: "Summary" }
+                    }
+                    div { class: "nav-group",
+                        h3 { class: "nav-group-title", "Account" }
+                        NavButton { view, target: View::Accounts, label: "Accounts" }
+                        NavButton { view, target: View::AccessTokens, label: "Access tokens" }
+                        NavButton { view, target: View::NotificationSettings, label: "Notification settings" }
+                    }
+                    div { class: "nav-group",
+                        h3 { class: "nav-group-title", "Users" }
+                        NavButton { view, target: View::Members, label: "Members" }
+                        NavButton { view, target: View::Tokens, label: "Tokens" }
+                    }
+                    div { class: "nav-group",
+                        h3 { class: "nav-group-title", "Inventory" }
+                        NavButton { view, target: View::Devices, label: "Devices" }
+                        NavButton { view, target: View::Organizations, label: "Organizations" }
+                    }
+                    div { class: "nav-group",
+                        h3 { class: "nav-group-title", "Traffic Optimization" }
+                        NavButton { view, target: View::Tunnels, label: "Tunnels" }
+                        NavButton { view, target: View::PathLabels, label: "Path labels" }
+                        NavButton { view, target: View::DocList(DocKind::QosPolicies), label: "QoS" }
+                    }
+                    div { class: "nav-group",
+                        h3 { class: "nav-group-title", "Security" }
+                        NavButton { view, target: View::DocList(DocKind::FirewallPolicies), label: "Firewall" }
+                        NavButton { view, target: View::DocList(DocKind::MlPolicies), label: "Path policies" }
+                        NavButton { view, target: View::DocList(DocKind::AppIdentifications), label: "App IDs" }
+                    }
+                    div { class: "nav-group",
+                        h3 { class: "nav-group-title", "High-Availability" }
+                        NavButton { view, target: View::DocList(DocKind::Vrrp), label: "VRRP" }
+                        NavButton { view, target: View::DocList(DocKind::Peers), label: "Peers" }
+                    }
+                    div { class: "nav-group",
+                        h3 { class: "nav-group-title", "App Store" }
+                        NavButton { view, target: View::DocList(DocKind::AppStore), label: "App store" }
+                        NavButton { view, target: View::DocList(DocKind::PurchasedApps), label: "Installed apps" }
+                    }
+                    div { class: "nav-group",
+                        h3 { class: "nav-group-title", "Troubleshoot" }
+                        NavButton { view, target: View::DocList(DocKind::Jobs), label: "Jobs" }
+                        NavButton { view, target: View::Notifications, label: "Notifications" }
+                        NavButton { view, target: View::DocList(DocKind::Invoices), label: "Invoices" }
+                    }
+                }
+                div { class: "sidebar-user",
+                    span { class: "user-name", "{active.user_name}" }
+                    span { class: "user-url", "{active.base_url}" }
+                    button { onclick: logout, "Log out" }
+                }
+            }
+            main { class: "content",
             match view.read().clone() {
                 View::Devices => rsx! { DeviceList { session, active: active.clone() } },
                 View::DeviceDetail(id) => rsx! {
@@ -313,15 +355,22 @@ fn Shell(session: Signal<Option<Session>>, active: Session) -> Element {
                     DocListScreen { session, active: active.clone(), kind }
                 },
             }
+            }
         }
     }
 }
 
-/// One navigation button; highlighted when its view is active.
+/// One navigation button; highlighted when its view is active. The
+/// device detail view counts as part of the device list, so the
+/// sidebar keeps the Devices entry highlighted there.
 #[component]
 fn NavButton(view: Signal<View>, target: View, label: &'static str) -> Element {
     let mut view = view;
-    let is_active = *view.read() == target;
+    let is_active = {
+        let current = view.read();
+        *current == target
+            || (target == View::Devices && matches!(&*current, View::DeviceDetail(_)))
+    };
     rsx! {
         button {
             class: if is_active { "nav active" } else { "nav" },
@@ -518,7 +567,7 @@ fn OrganizationList(session: Signal<Option<Session>>, active: Session) -> Elemen
                                 td { {org.description.clone().unwrap_or_default()} }
                                 td { {org.group.clone().unwrap_or_default()} }
                                 td {
-                                    button {
+                                    button { class: "danger",
                                         onclick: {
                                             let active = active.clone();
                                             let org_id = org.id.clone();
@@ -656,7 +705,7 @@ fn TokenList(session: Signal<Option<Session>>, active: Session) -> Element {
                                 td { {token.org.clone().unwrap_or_default()} }
                                 td { {token.created_at.clone().unwrap_or_default()} }
                                 td {
-                                    button {
+                                    button { class: "danger",
                                         onclick: {
                                             let active = active.clone();
                                             let token_id = token.id.clone();
@@ -795,7 +844,7 @@ fn MemberList(session: Signal<Option<Session>>, active: Session) -> Element {
                                 }
                                 td { {member.role.clone().unwrap_or_default()} }
                                 td {
-                                    button {
+                                    button { class: "danger",
                                         onclick: {
                                             let active = active.clone();
                                             let member_id = member.id.clone();
@@ -948,18 +997,15 @@ fn yes_no(value: Option<bool>) -> &'static str {
     }
 }
 
-/// Minimal styling for the reference UI.
-const APP_CSS: &str = r#"
-body { font-family: system-ui, sans-serif; margin: 2rem; }
-.page { max-width: 60rem; margin: 0 auto; }
-.card { display: flex; flex-direction: column; gap: 0.75rem; max-width: 24rem; }
-.card label { display: flex; flex-direction: column; gap: 0.25rem; }
-.bar { display: flex; gap: 0.75rem; align-items: center; margin-bottom: 1rem; }
-.nav.active { font-weight: bold; }
-.error { color: #b00020; }
-table { border-collapse: collapse; }
-th, td { border: 1px solid #ccc; padding: 0.35rem 0.6rem; text-align: left; }
-"#;
+/// The application stylesheet (`assets/main.css`).
+///
+/// The sheet is compiled into the binary rather than served as a
+/// separate asset: the `asset!` pipeline would make the styles depend
+/// on the Dioxus CLI's asset handling, while the reference client is
+/// also bundled by hand (cargo + wasm-bindgen) and run inside the
+/// desktop WebView. An inlined `<style>` element behaves identically
+/// on both targets and needs no network access.
+const APP_CSS: &str = include_str!("../assets/main.css");
 
 #[cfg(test)]
 mod tests {
@@ -1098,7 +1144,7 @@ fn DocListScreen(session: Signal<Option<Session>>, active: Session, kind: DocKin
                                     }
                                     if kind.deletable() {
                                         if let Some(id) = doc_id(doc) {
-                                            button {
+                                            button { class: "danger",
                                                 onclick: {
                                                     let active = active.clone();
                                                     let id = id.to_string();
@@ -1320,7 +1366,7 @@ fn AccessTokenScreen(session: Signal<Option<Session>>, active: Session) -> Eleme
                                 td { {doc.get("isValid").and_then(Value::as_bool).map(|v| if v { "yes" } else { "no" }).unwrap_or_default().to_string()} }
                                 td {
                                     if let Some(id) = doc_id(doc) {
-                                        button {
+                                        button { class: "danger",
                                             onclick: {
                                                 let active = active.clone();
                                                 let id = id.to_string();
@@ -1562,7 +1608,7 @@ fn PathLabelScreen(session: Signal<Option<Session>>, active: Session) -> Element
                                 td { {doc_str(doc, &["type"]).unwrap_or_default().to_string()} }
                                 td {
                                     if let Some(id) = doc_id(doc) {
-                                        button {
+                                        button { class: "danger",
                                             onclick: {
                                                 let active = active.clone();
                                                 let id = id.to_string();
@@ -1729,7 +1775,7 @@ fn DeviceSections(session: Signal<Option<Session>>, active: Session, id: String)
     rsx! {
         div { class: "bar",
             button { onclick: apply, "Apply configuration" }
-            button { onclick: delete, "Delete device" }
+            button { class: "danger", onclick: delete, "Delete device" }
         }
         if let Some(text) = message.read().clone() {
             p { "{text}" }
@@ -1760,7 +1806,7 @@ fn DeviceSections(session: Signal<Option<Session>>, active: Session, id: String)
                                 td { {doc_str(route, &["metric"]).unwrap_or_default().to_string()} }
                                 td {
                                     if let Some(route_id) = doc_id(route) {
-                                        button {
+                                        button { class: "danger",
                                             onclick: {
                                                 let active = active.clone();
                                                 let device = id.clone();

@@ -1,0 +1,444 @@
+/* reflexion frontend stylesheet.
+ *
+ * Single-file, dependency-free styling: no web fonts and no external
+ * requests, so the same sheet works for the web build and inside the
+ * desktop WebView while offline. The file is compiled into the binary
+ * (see `APP_CSS` in src/app.rs), which keeps both targets free of any
+ * asset-serving assumptions.
+ *
+ * Layout: a dark sidebar with grouped navigation next to a light
+ * content area, modelled on the official flexiWAN management UI.
+ */
+
+:root {
+    --bg: #f4f6f8;
+    --surface: #ffffff;
+    --border: #d9dee4;
+    --border-soft: #e6ebef;
+    --text: #1c2530;
+    --muted: #5c6a76;
+    --accent: #0b6bcb;
+    --accent-hover: #095aa9;
+    --danger: #c62828;
+    --danger-border: #e5b4b4;
+    --danger-bg: #fdecec;
+    --sidebar-bg: #16222e;
+    --sidebar-bg-deep: #101922;
+    --sidebar-text: #c9d4de;
+    --sidebar-muted: #7f93a6;
+    --sidebar-line: rgba(255, 255, 255, 0.12);
+}
+
+*,
+*::before,
+*::after {
+    box-sizing: border-box;
+}
+
+body {
+    margin: 0;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.45;
+}
+
+a {
+    color: var(--accent);
+}
+
+/* ---------- application shell ---------- */
+
+.shell {
+    display: flex;
+    min-height: 100vh;
+}
+
+.sidebar {
+    flex: 0 0 16rem;
+    width: 16rem;
+    height: 100vh;
+    position: sticky;
+    top: 0;
+    display: flex;
+    flex-direction: column;
+    background: linear-gradient(180deg, var(--sidebar-bg), var(--sidebar-bg-deep));
+    color: var(--sidebar-text);
+}
+
+.sidebar-brand {
+    padding: 1.1rem 1rem 0.9rem;
+    font-size: 1.3rem;
+    font-weight: 700;
+    letter-spacing: 0.02em;
+    color: #ffffff;
+}
+
+.sidebar-nav {
+    flex: 1;
+    overflow-y: auto;
+    padding: 0.25rem 0.75rem 1rem;
+}
+
+.nav-group {
+    margin-bottom: 1.1rem;
+}
+
+.nav-group-title {
+    margin: 0 0.45rem 0.35rem;
+    font-size: 0.72rem;
+    font-weight: 600;
+    letter-spacing: 0.09em;
+    text-transform: uppercase;
+    color: var(--sidebar-muted);
+}
+
+.sidebar .nav {
+    display: block;
+    width: 100%;
+    margin: 0.1rem 0;
+    padding: 0.45rem 0.55rem;
+    border: none;
+    border-radius: 0.375rem;
+    background: transparent;
+    color: var(--sidebar-text);
+    font-size: 0.93rem;
+    text-align: left;
+    cursor: pointer;
+}
+
+.sidebar .nav:hover {
+    background: rgba(255, 255, 255, 0.07);
+    color: #ffffff;
+}
+
+.sidebar .nav.active {
+    background: var(--accent);
+    color: #ffffff;
+    font-weight: 600;
+}
+
+.sidebar-user {
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+    padding: 0.9rem 1rem 1.1rem;
+    border-top: 1px solid var(--sidebar-line);
+    font-size: 0.85rem;
+}
+
+.sidebar-user .user-name {
+    color: #ffffff;
+    font-weight: 600;
+}
+
+.sidebar-user .user-url {
+    color: var(--sidebar-muted);
+    word-break: break-all;
+}
+
+.sidebar-user button {
+    align-self: flex-start;
+    margin-top: 0.35rem;
+    padding: 0.4rem 0.85rem;
+    border: 1px solid rgba(255, 255, 255, 0.35);
+    border-radius: 0.375rem;
+    background: transparent;
+    color: #e6edf3;
+    cursor: pointer;
+}
+
+.sidebar-user button:hover {
+    background: rgba(255, 255, 255, 0.1);
+}
+
+.content {
+    flex: 1;
+    min-width: 0;
+    padding: 1.5rem 2rem 3rem;
+}
+
+.content > * {
+    max-width: 75rem;
+}
+
+.content h2 {
+    margin: 0 0 1rem;
+    padding-bottom: 0.55rem;
+    border-bottom: 1px solid var(--border);
+    font-size: 1.4rem;
+}
+
+.content h3 {
+    margin: 1.5rem 0 0.6rem;
+    font-size: 1.1rem;
+}
+
+/* ---------- login / registration ---------- */
+
+.auth-page {
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 1.5rem 1rem;
+    background: linear-gradient(160deg, var(--sidebar-bg), var(--sidebar-bg-deep));
+}
+
+.auth-card {
+    width: min(26rem, 94vw);
+    max-height: 94vh;
+    overflow-y: auto;
+    padding: 1.8rem 2rem 1.6rem;
+    border-radius: 0.75rem;
+    background: var(--surface);
+    box-shadow: 0 1.2rem 3rem rgba(0, 0, 0, 0.35);
+}
+
+.auth-card .brand {
+    margin: 0 0 1.2rem;
+    font-size: 1.6rem;
+    text-align: center;
+}
+
+.auth-card .card {
+    max-width: none;
+    margin-top: 0;
+    padding: 0;
+    border: none;
+    background: transparent;
+}
+
+.auth-card form.card + form.card {
+    margin-top: 1.4rem;
+    padding-top: 1.4rem;
+    border-top: 1px solid var(--border-soft);
+}
+
+/* ---------- forms ---------- */
+
+.card {
+    display: flex;
+    flex-direction: column;
+    gap: 0.8rem;
+    max-width: 30rem;
+    margin-top: 1.5rem;
+    padding: 1.1rem 1.25rem 1.25rem;
+    border: 1px solid var(--border);
+    border-radius: 0.5rem;
+    background: var(--surface);
+}
+
+.card h3,
+.card h4 {
+    margin: 0;
+}
+
+.card label {
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+    font-size: 0.9rem;
+    font-weight: 500;
+}
+
+.card input,
+.card select {
+    padding: 0.5rem 0.6rem;
+    border: 1px solid var(--border);
+    border-radius: 0.375rem;
+    background: var(--surface);
+    color: var(--text);
+    font: inherit;
+    font-weight: 400;
+}
+
+.card input:focus,
+.card select:focus {
+    border-color: var(--accent);
+    outline: 2px solid rgba(11, 107, 203, 0.35);
+    outline-offset: 0;
+}
+
+.card button[type="submit"] {
+    align-self: flex-start;
+}
+
+/* ---------- buttons ---------- */
+
+button {
+    padding: 0.45rem 0.9rem;
+    border: 1px solid var(--border);
+    border-radius: 0.375rem;
+    background: var(--surface);
+    color: var(--text);
+    font: inherit;
+    font-size: 0.92rem;
+    cursor: pointer;
+}
+
+button:hover {
+    border-color: #b7c1cb;
+    background: #eef2f5;
+}
+
+button:disabled {
+    opacity: 0.6;
+    cursor: default;
+}
+
+button[type="submit"] {
+    border-color: var(--accent);
+    background: var(--accent);
+    color: #ffffff;
+    font-weight: 600;
+}
+
+button[type="submit"]:hover {
+    border-color: var(--accent-hover);
+    background: var(--accent-hover);
+}
+
+button.danger {
+    border-color: var(--danger-border);
+    color: var(--danger);
+}
+
+button.danger:hover {
+    border-color: var(--danger);
+    background: var(--danger-bg);
+}
+
+td button {
+    margin-right: 0.4rem;
+    padding: 0.3rem 0.65rem;
+    font-size: 0.88rem;
+}
+
+td button:last-child {
+    margin-right: 0;
+}
+
+/* Action row above the device sub-resources. */
+.bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.6rem;
+    align-items: center;
+    margin: 1rem 0;
+}
+
+/* ---------- tables ---------- */
+
+table {
+    width: 100%;
+    border-collapse: collapse;
+    border: 1px solid var(--border);
+    border-radius: 0.5rem;
+    background: var(--surface);
+}
+
+th,
+td {
+    padding: 0.5rem 0.75rem;
+    border-bottom: 1px solid var(--border-soft);
+    text-align: left;
+    vertical-align: top;
+}
+
+thead th {
+    border-bottom: 2px solid var(--border);
+    background: #edf1f4;
+    font-size: 0.88rem;
+}
+
+tbody tr:nth-child(even) {
+    background: #f7f9fb;
+}
+
+tbody tr:hover {
+    background: #edf4fc;
+}
+
+tbody tr:last-child th,
+tbody tr:last-child td {
+    border-bottom: none;
+}
+
+/* Label/value tables (device detail, summary): the header cell is a
+ * row label rather than a column title. */
+tbody th {
+    width: 12rem;
+    background: #f7f9fb;
+    color: var(--muted);
+    font-weight: 600;
+}
+
+tbody tr:hover th {
+    background: #edf4fc;
+}
+
+/* ---------- messages and JSON ---------- */
+
+.error {
+    padding: 0.6rem 0.8rem;
+    border: 1px solid #f0c1c1;
+    border-radius: 0.375rem;
+    background: var(--danger-bg);
+    color: #b00020;
+}
+
+pre.json {
+    padding: 1rem;
+    border-radius: 0.5rem;
+    background: var(--sidebar-bg);
+    color: #d7e3ee;
+    font-size: 0.82rem;
+    line-height: 1.45;
+    overflow-x: auto;
+}
+
+/* ---------- narrow screens ---------- */
+
+@media (max-width: 56rem) {
+    .shell {
+        flex-direction: column;
+    }
+
+    .sidebar {
+        flex: none;
+        width: auto;
+        height: auto;
+        position: static;
+    }
+
+    .sidebar-nav {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0 1.25rem;
+        overflow-y: visible;
+    }
+
+    .sidebar .nav {
+        width: auto;
+    }
+
+    .sidebar-user {
+        flex-direction: row;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.5rem 0.75rem;
+    }
+
+    .sidebar-user button {
+        margin-top: 0;
+    }
+
+    .content {
+        padding: 1rem 1rem 2rem;
+    }
+
+    tbody th {
+        width: auto;
+    }
+}

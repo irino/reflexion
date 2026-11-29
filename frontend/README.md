@@ -42,6 +42,14 @@ OpenAPI (91 paths):
 
 Navigation is in-memory state, not a router.
 
+The presentation follows the official flexiWAN management UI: a dark
+sidebar groups the screens (Home, Account, Users, Inventory, Traffic
+Optimization, Security, High-Availability, App Store, Troubleshoot)
+next to the content area, and the login screen is a centered card.
+Styling lives in the single dependency-free stylesheet
+`assets/main.css`, which is compiled into the binary, so the web and
+desktop builds render identically without any external requests.
+
 ## Backend behaviour this client relies on
 
 Verified against the official backend (v6.3.37) on 2026-11-28:
