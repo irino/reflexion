@@ -552,8 +552,19 @@ pub struct RegisterRequest {
     /// Name of the account (company) to create.
     #[serde(rename = "accountName")]
     pub account_name: String,
-    /// Country of the account (required by the backend).
+    /// Country of the account as a 2-letter code (required by the
+    /// backend; the golden master adopts the aikonlee validation).
     pub country: String,
+    /// Company size, digits/dash/plus (required by the backend).
+    #[serde(rename = "companySize")]
+    pub company_size: String,
+    /// Service type of the company (required by the backend).
+    #[serde(rename = "serviceType")]
+    pub service_type: String,
+    /// Number of sites planned, as a digit string (required by the
+    /// backend; serialized as `numSites`).
+    #[serde(rename = "numSites")]
+    pub num_sites: String,
 }
 
 #[cfg(test)]
@@ -591,11 +602,17 @@ mod completion_tests {
             user_job_title: "Engineer".to_string(),
             account_name: "Co".to_string(),
             country: "JP".to_string(),
+            company_size: "1-10".to_string(),
+            service_type: "Network services".to_string(),
+            num_sites: "3".to_string(),
         };
         let value = serde_json::to_value(&request).unwrap();
         assert_eq!(value["userFirstName"], "A");
         assert_eq!(value["userJobTitle"], "Engineer");
         assert_eq!(value["accountName"], "Co");
+        assert_eq!(value["companySize"], "1-10");
+        assert_eq!(value["serviceType"], "Network services");
+        assert_eq!(value["numSites"], "3");
     }
 
     #[test]

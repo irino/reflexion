@@ -1918,6 +1918,9 @@ fn RegisterScreen(base_url: Signal<String>, show_register: Signal<bool>) -> Elem
     let mut job_title = use_signal(String::new);
     let mut account_name = use_signal(String::new);
     let mut country = use_signal(String::new);
+    let mut company_size = use_signal(String::new);
+    let mut service_type = use_signal(String::new);
+    let mut num_sites = use_signal(String::new);
     let mut verify_id = use_signal(String::new);
     let mut verify_token = use_signal(String::new);
     let mut message = use_signal(|| Option::<String>::None);
@@ -1935,6 +1938,9 @@ fn RegisterScreen(base_url: Signal<String>, show_register: Signal<bool>) -> Elem
                 job_title.read().clone(),
                 account_name.read().clone(),
                 country.read().clone(),
+                company_size.read().clone(),
+                service_type.read().clone(),
+                num_sites.read().clone(),
             );
             error.set(None);
             spawn(async move {
@@ -1947,6 +1953,9 @@ fn RegisterScreen(base_url: Signal<String>, show_register: Signal<bool>) -> Elem
                     user_job_title: fields.4,
                     account_name: fields.5,
                     country: fields.6,
+                    company_size: fields.7,
+                    service_type: fields.8,
+                    num_sites: fields.9,
                 };
                 match client.register(&request).await
                 {
@@ -2018,10 +2027,29 @@ fn RegisterScreen(base_url: Signal<String>, show_register: Signal<bool>) -> Elem
                     oninput: move |event| account_name.set(event.value()),
                 }
             }
-            label { "Country"
+            label { "Country (2-letter code)"
                 input {
                     value: "{country}",
+                    maxlength: "2",
                     oninput: move |event| country.set(event.value()),
+                }
+            }
+            label { "Company size"
+                input {
+                    value: "{company_size}",
+                    oninput: move |event| company_size.set(event.value()),
+                }
+            }
+            label { "Service type"
+                input {
+                    value: "{service_type}",
+                    oninput: move |event| service_type.set(event.value()),
+                }
+            }
+            label { "Number of sites"
+                input {
+                    value: "{num_sites}",
+                    oninput: move |event| num_sites.set(event.value()),
                 }
             }
             button { r#type: "submit", "Register" }
