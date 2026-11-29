@@ -1,0 +1,22 @@
+aikonlee: 151 ops / 96 paths
+official: 143 ops / 91 paths
+
+== ops only in aikonlee ==
+  DELETE /linkmonitors/{id}  (linkmonitorsIdDELETE)
+  DELETE /tunnels/{tunnelId}  (tunnelsDELETE)
+  GET /devices/{id}/cpu-optimization  (devicesIdCpuOptimizationGET)
+  GET /linkmonitors  (linkmonitorsGET)
+  GET /linkmonitors/{id}  (linkmonitorsIdGET)
+  POST /linkmonitors  (linkmonitorsPOST)
+  PUT /devices/{id}/hardware  (devicesIdHardwarePUT)
+  PUT /linkmonitors/{id}  (linkmonitorsIdPUT)
+
+== ops only in official ==
+
+== same path+method, different operationId ==
+
+schemas: aikonlee 169, official 166
+== schemas only in aikonlee == ['CpuOptimization', 'LinkMonitor', 'LinkMonitorRequest']
+== schemas only in official == []
+
+== shared schemas with required/properties differences ==

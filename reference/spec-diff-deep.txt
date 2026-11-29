@@ -1,0 +1,6 @@
+deep diffs in shared structure: 5
+  paths./members.get.parameters: list len 2 -> 5
+  paths./qosPolicies/{id}.put.responses.400.content: only in aikonlee
+  paths./tokens.get.parameters: list len 3 -> 4
+  schemas.Interface.properties.devId.nullable: only in aikonlee
+  schemas.Interface.properties.parentDevId.nullable: only in aikonlee
