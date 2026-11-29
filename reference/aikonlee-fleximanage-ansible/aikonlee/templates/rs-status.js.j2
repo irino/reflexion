@@ -1,0 +1,9 @@
+// Print replica-set member states (used by start.sh to wait for a
+// PRIMARY). Exits non-zero when the set is not initialized.
+const { MongoClient } = require('{{ aikonlee_prefix }}/app/backend/node_modules/mongodb');
+(async () => {
+  const client = await MongoClient.connect('mongodb://localhost:{{ mongo_base_port }}', { serverSelectionTimeoutMS: 3000, directConnection: true });
+  const status = await client.db('admin').command({ replSetGetStatus: 1 });
+  status.members.forEach(m => console.log(m.name, m.stateStr));
+  await client.close();
+})().catch(e => { console.error('ERR', e.message); process.exit(1); });

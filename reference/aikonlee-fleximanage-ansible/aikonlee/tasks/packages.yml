@@ -1,0 +1,163 @@
+---
+# Install every dependency component from apt packages.
+# Node.js and MongoDB use their vendors' apt repositories where the
+# Ubuntu archive cannot provide them; everything is a .deb managed by
+# apt either way, and no tarballs are unpacked into the system.
+- name: Prerequisites and Redis from the Ubuntu archive
+  ansible.builtin.apt:
+    name:
+      - ca-certificates
+      - curl
+      - git
+      - gnupg
+      - openssl
+      - redis-server
+    state: present
+    update_cache: true
+
+- name: MongoDB apt repository key
+  ansible.builtin.get_url:
+    url: "{{ mongo_key_url }}"
+    dest: /usr/share/keyrings/mongodb-server-8.0.asc
+    mode: "0644"
+    timeout: 120
+  register: dl_result
+  retries: 5
+  delay: 5
+  until: dl_result is succeeded
+
+- name: MongoDB apt repository
+  ansible.builtin.apt_repository:
+    repo: "deb [ signed-by=/usr/share/keyrings/mongodb-server-8.0.asc ] https://repo.mongodb.org/apt/ubuntu {{ mongo_suite }}/mongodb-org/{{ mongo_version_major }} multiverse"
+    filename: mongodb-org-8.0
+    state: present
+    update_cache: false
+
+- name: Refresh the apt cache until the MongoDB candidate is visible
+  ansible.builtin.shell: |
+    set -o pipefail
+    apt-get update -qq 2>/dev/null | tail -1
+    apt-cache madison mongodb-org-server | grep . > /dev/null
+  args:
+    executable: /bin/bash
+  register: mongo_cache
+  retries: 10
+  delay: 15
+  until: mongo_cache.rc == 0
+  changed_when: false
+
+- name: MongoDB server from MongoDB's apt repository
+  ansible.builtin.apt:
+    name: mongodb-org-server
+    state: present
+    update_cache: true
+    update_cache_retries: 10
+    update_cache_retry_max_delay: 30
+  # The package is a ~45 MB download; retry the whole install so a
+  # transient fetch failure does not abort the playbook.
+  register: mongo_install
+  retries: 5
+  delay: 15
+  until: mongo_install is succeeded
+
+- name: NodeSource apt repository key
+  ansible.builtin.get_url:
+    url: "{{ nodesource_key_url }}"
+    dest: /usr/share/keyrings/nodesource.asc
+    mode: "0644"
+    timeout: 120
+  register: dl_result
+  retries: 5
+  delay: 5
+  until: dl_result is succeeded
+  when: node_from == "nodesource"
+
+- name: NodeSource apt repository
+  ansible.builtin.apt_repository:
+    repo: "deb [ signed-by=/usr/share/keyrings/nodesource.asc ] https://deb.nodesource.com/node_22.x {{ nodesource_suite }} main"
+    filename: nodesource
+    state: present
+  when: node_from == "nodesource"
+
+- name: Refresh the apt cache until the Node 22 candidate is visible
+  ansible.builtin.shell: |
+    set -o pipefail
+    apt-get update -qq 2>/dev/null | tail -1
+    apt-cache madison nodejs | grep -E '\| +22\.' > /dev/null
+  args:
+    executable: /bin/bash
+  register: node_cache
+  retries: 10
+  delay: 15
+  until: node_cache.rc == 0
+  changed_when: false
+  when: node_from == "nodesource"
+
+- name: Resolve the exact Node 22 version to install
+  ansible.builtin.shell: |
+    set -o pipefail
+    apt-cache madison nodejs | awk -F'|' '$2 ~ /^ *22\./ && !found {v = $2; found = 1} END {gsub(/ /, "", v); print v}'
+  args:
+    executable: /bin/bash
+  register: node22_version_cmd
+  changed_when: false
+  when: node_from == "nodesource"
+
+- name: Read the installed Node version (if any)
+  ansible.builtin.command: dpkg-query -W -f={{ '${Version}' }} nodejs
+  register: node_installed_cmd
+  changed_when: false
+  failed_when: false
+  when: node_from == "nodesource"
+
+# Installed with apt-get directly, by exact version. The apt module
+# is not used for this package: it accepts neither a glob ("22.*")
+# nor, in every environment, a downgrade to an exact version, and a
+# plain "present" install would silently keep a newer preinstalled
+# Node (e.g. 24.x) that violates the backend's engines range.
+- name: Node.js 22 from NodeSource (bundles its own npm)
+  ansible.builtin.command:
+    cmd: "apt-get install -y --allow-downgrades nodejs={{ node22_version_cmd.stdout | trim }}"
+  register: node_install
+  retries: 5
+  delay: 15
+  until: node_install.rc == 0
+  when:
+    - node_from == "nodesource"
+    - (node_installed_cmd.stdout | trim) != (node22_version_cmd.stdout | trim)
+
+- name: Node.js and npm from the Ubuntu archive
+  ansible.builtin.apt:
+    name:
+      - nodejs
+      - npm
+    state: present
+    update_cache: true
+  when: node_from == "distro"
+
+# The packaged units would bind the default ports with default data
+# directories. This environment runs its own instances from the prefix
+# (see templates/), so keep the packaged units off.
+- name: Stop and disable the packaged mongod and redis units
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    state: stopped
+    enabled: false
+  loop:
+    - mongod
+    - redis-server
+  failed_when: false
+  when: manage_systemd | bool
+
+- name: Show installed component versions
+  ansible.builtin.shell: |
+    echo "node: $(node --version)"
+    echo "npm: $(npm --version)"
+    echo "mongod: $(mongod --version | head -1)"
+    echo "redis: $(redis-server --version)"
+  register: versions
+  changed_when: false
+
+- name: Versions
+  ansible.builtin.debug:
+    msg: "{{ versions.stdout_lines }}"

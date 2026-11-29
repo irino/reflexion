@@ -1,0 +1,102 @@
+---
+# Shared setup: prefix layout, source checkout, backend dependencies,
+# certificates, service scripts, first start. Binaries (node, mongod,
+# redis-server) come from the system packages installed by packages.yml.
+- name: Prefix directories
+  ansible.builtin.file:
+    path: "{{ aikonlee_prefix }}/{{ item }}"
+    state: directory
+    mode: "0750"
+  loop:
+    - ""
+    - dl
+    - app
+    - bin
+    - logs
+    - redis
+    - mongo/db1
+    - mongo/db2
+    - mongo/db3
+
+- name: Download mailpit (the only non-apt component; single static binary)
+  ansible.builtin.get_url:
+    url: "{{ mailpit_tarball_url }}"
+    dest: "{{ aikonlee_prefix }}/dl/mailpit-linux-amd64.tar.gz"
+    mode: "0640"
+    timeout: 120
+  register: dl_result
+  retries: 5
+  delay: 5
+  until: dl_result is succeeded
+
+- name: Unpack mailpit into the prefix
+  ansible.builtin.unarchive:
+    src: "{{ aikonlee_prefix }}/dl/mailpit-linux-amd64.tar.gz"
+    dest: "{{ aikonlee_prefix }}/bin"
+    creates: "{{ aikonlee_prefix }}/bin/mailpit"
+    extra_opts:
+      - --no-same-owner
+
+- name: Check out the aikonlee fork at the pinned commit
+  ansible.builtin.git:
+    repo: "{{ aikonlee_repo_url }}"
+    dest: "{{ aikonlee_prefix }}/app"
+    version: "{{ aikonlee_commit }}"
+    update: false
+    # The submodules (backend/billing, client, vpnportal) point at
+    # private GitLab repositories over SSH and are separate products;
+    # the backend runs without them, so do not fetch them.
+    recursive: false
+
+- name: Install the backend dependencies with the system npm
+  ansible.builtin.command:
+    cmd: "npm install --no-audit --no-fund --maxsockets 5"
+    chdir: "{{ aikonlee_prefix }}/app/backend"
+    creates: "{{ aikonlee_prefix }}/app/backend/node_modules/express"
+  environment:
+    npm_config_strict_ssl: "false"
+
+- name: Certificate directory
+  ansible.builtin.file:
+    path: "{{ aikonlee_prefix }}/certs"
+    state: directory
+    mode: "0750"
+
+- name: Generate a self-signed certificate for localhost
+  ansible.builtin.command:
+    cmd: >-
+      openssl req -x509 -newkey rsa:2048 -nodes
+      -keyout {{ aikonlee_prefix }}/certs/domain.key
+      -out {{ aikonlee_prefix }}/certs/certificate.pem
+      -days 3650 -subj /CN=localhost
+      -addext subjectAltName=DNS:localhost,IP:127.0.0.1
+    creates: "{{ aikonlee_prefix }}/certs/certificate.pem"
+
+- name: mongod configuration files
+  ansible.builtin.template:
+    src: mongod.conf.j2
+    dest: "{{ aikonlee_prefix }}/mongo/mongod{{ item }}.conf"
+    mode: "0640"
+  loop: [1, 2, 3]
+
+- name: Start/stop scripts and replica-set utilities
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "{{ aikonlee_prefix }}/{{ item.dest }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { src: start.sh.j2, dest: start.sh, mode: "0750" }
+    - { src: stop.sh.j2, dest: stop.sh, mode: "0750" }
+    - { src: rs-init.js.j2, dest: rs-init.js, mode: "0640" }
+    - { src: rs-status.js.j2, dest: rs-status.js, mode: "0640" }
+    - { src: seed-notifications.js.j2, dest: seed-notifications.js, mode: "0640" }
+
+- name: Start all services (start.sh is idempotent)
+  ansible.builtin.command:
+    cmd: "{{ aikonlee_prefix }}/start.sh"
+  register: start_result
+  changed_when: false
+
+- name: Start result
+  ansible.builtin.debug:
+    msg: "{{ start_result.stdout_lines }}"

@@ -1,0 +1,56 @@
+---
+# Remove the aikonlee backend environment.
+# Requires explicit confirmation: -e confirm_teardown=yes
+# By default only the prefix is removed. The apt packages are shared
+# system components and are kept; pass -e purge_packages=yes to also
+# purge the MongoDB server package and the vendor apt repositories
+# (Node.js and Redis packages are never purged by this playbook).
+- name: flexiwan-aikonlee teardown
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Confirmation guard
+      ansible.builtin.fail:
+        msg: "Pass -e confirm_teardown=yes to run the teardown"
+      when: confirm_teardown | default('') != 'yes'
+
+    - name: Stop all processes (via stop.sh when present)
+      ansible.builtin.command:
+        cmd: "{{ aikonlee_prefix }}/stop.sh"
+      failed_when: false
+      changed_when: false
+
+    - name: Stop any leftovers (pidfiles first, then this stack's ports)
+      ansible.builtin.shell: |
+        for f in "{{ aikonlee_prefix }}/backend.pid" "{{ aikonlee_prefix }}/mailpit.pid"; do
+          [ -f "$f" ] && kill "$(cat "$f")" 2>/dev/null || true
+        done
+        redis-cli -p {{ redis_port }} shutdown nosave 2>/dev/null || true
+        pkill -f "{{ aikonlee_prefix }}/mongo/mongod" || true
+        sleep 3
+      changed_when: false
+
+    - name: Purge the MongoDB package and vendor repositories (opt-in)
+      when: purge_packages | default('') == 'yes'
+      block:
+        - name: Purge mongodb-org-server
+          ansible.builtin.apt:
+            name: mongodb-org-server
+            state: absent
+            purge: true
+            autoremove: true
+
+        - name: Remove vendor apt repositories and keys
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: absent
+          loop:
+            - /etc/apt/sources.list.d/mongodb-org-8.0.list
+            - /etc/apt/sources.list.d/nodesource.list
+            - /usr/share/keyrings/mongodb-server-8.0.asc
+            - /usr/share/keyrings/nodesource.asc
+
+    - name: Remove the prefix
+      ansible.builtin.file:
+        path: "{{ aikonlee_prefix }}"
+        state: absent

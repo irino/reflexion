@@ -1,0 +1,9 @@
+---
+# Ubuntu 24.04 (noble) specifics.
+# Node.js: Ubuntu 24.04 ships Node 18, which does not satisfy the
+# backend's engines (>=22.22.2 <23), so Node 22 comes from the NodeSource
+# apt repository (still a normal .deb installed by apt).
+node_from: "nodesource"
+# MongoDB: MongoDB's own apt repository, noble suite (native for
+# 24.04; the 8.0 series is the one that publishes a noble suite).
+mongo_suite: "noble"

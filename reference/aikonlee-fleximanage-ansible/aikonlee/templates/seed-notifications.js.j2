@@ -1,0 +1,49 @@
+// Seed the system-wide "Default notifications settings" document.
+//
+// Organization creation reads the default notification rules from a
+// notificationsConf document with this exact name (in the aikonlee
+// backend: notifications/notifications.js getDefaultNotificationsSettings,
+// called from services/OrganizationsService.js). Self-hosted databases
+// do not have it, and organization creation fails with "Cannot read
+// properties of undefined (reading 'rules')" until it is inserted. The
+// document lives in the `notifications` collection (the
+// notificationsConf model is registered under that name). Idempotent:
+// does nothing when the document already exists.
+const { MongoClient } = require('{{ aikonlee_prefix }}/app/backend/node_modules/mongodb');
+(async () => {
+  const uri = 'mongodb://localhost:{{ mongo_base_port }},localhost:{{ mongo_base_port + 1 }},localhost:{{ mongo_base_port + 2 }}/flexiwan?replicaSet=rs';
+  const client = await MongoClient.connect(uri);
+  const col = client.db('flexiwan').collection('notifications');
+  const existing = await col.findOne({ name: 'Default notifications settings' });
+  if (existing) {
+    console.log('default notifications settings already seeded');
+    await client.close();
+    return;
+  }
+  await col.insertOne({
+    name: 'Default notifications settings',
+    rules: {
+      'Device connection': {},
+      'Running router': {},
+      'Link/Tunnel round trip time': {},
+      'Link/Tunnel default drop rate': {},
+      'Device memory usage': {},
+      'Hard drive usage': {},
+      Temperature: {},
+      'Software update': {},
+      'Internet connection': {},
+      'Link status': {},
+      'Missing interface ip': {},
+      'Tunnel connection': {},
+      'Pending tunnel': {},
+      'Failed self-healing': {},
+      'Static route state': {}
+    },
+    signedToCritical: [],
+    signedToWarning: [],
+    signedToDaily: [],
+    webHookSettings: { webhookURL: '', sendCriticalAlerts: false }
+  });
+  console.log('default notifications settings seeded');
+  await client.close();
+})().catch(e => { console.error('ERR', e.message); process.exit(1); });

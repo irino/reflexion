@@ -1,0 +1,13 @@
+---
+# Ubuntu 26.04 (resolute) specifics.
+# Node.js: Ubuntu 26.04's own archive ships nodejs 22.22.1, which is
+# what .nvmrc asks for ("22"). package.json engines asks for >=22.22.2;
+# the distro package is one patch release below that, and npm treats
+# engines as advisory (warning only), so the distro package is used to
+# keep the system purely on distribution packages. Set node_from to
+# "nodesource" if strict engines compliance is ever required.
+node_from: "distro"
+# MongoDB: not in the Ubuntu archive, and MongoDB does not publish a
+# resolute suite yet, so the noble suite of MongoDB 8.0 from MongoDB's
+# apt repository is used.
+mongo_suite: "noble"

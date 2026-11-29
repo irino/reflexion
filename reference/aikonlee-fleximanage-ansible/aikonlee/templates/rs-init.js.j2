@@ -1,0 +1,25 @@
+// Initialize the "rs" replica set using the backend's own mongodb
+// driver (v6), so no mongosh installation is needed.
+const { MongoClient } = require('{{ aikonlee_prefix }}/app/backend/node_modules/mongodb');
+(async () => {
+  // directConnection is required here: before initiation the mongod
+  // reports itself as an RSGhost, which normal server selection
+  // refuses, so the initiate command could never be reached.
+  const client = await MongoClient.connect('mongodb://localhost:{{ mongo_base_port }}', { directConnection: true });
+  const admin = client.db('admin');
+  try {
+    const status = await admin.command({ replSetGetStatus: 1 });
+    console.log('already initialized, set=' + status.set);
+  } catch (e) {
+    const res = await admin.command({ replSetInitiate: { _id: 'rs', members: [
+      { _id: 0, host: 'localhost:{{ mongo_base_port }}' },
+      { _id: 1, host: 'localhost:{{ mongo_base_port + 1 }}' },
+      { _id: 2, host: 'localhost:{{ mongo_base_port + 2 }}' }
+    ] } });
+    console.log('initiate:', JSON.stringify(res));
+  }
+  await new Promise(r => setTimeout(r, 6000));
+  const status = await admin.command({ replSetGetStatus: 1 });
+  status.members.forEach(m => console.log(m.name, m.stateStr));
+  await client.close();
+})().catch(e => { console.error('ERR', e.message); process.exit(1); });

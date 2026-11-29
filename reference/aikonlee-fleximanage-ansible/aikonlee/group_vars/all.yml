@@ -1,0 +1,45 @@
+---
+# Common variables for the aikonlee/fleximanage backend environment.
+# Everything lives under one prefix so this environment can coexist with
+# the official-backend environment (~/flexiwan-native, ansible/ one level
+# up) and can be removed by deleting the prefix.
+aikonlee_prefix: "{{ lookup('ansible.builtin.env', 'HOME') }}/flexiwan-aikonlee"
+
+# Source: the aikonlee fork, pinned to the commit that was diffed against
+# the official v6.3.37 (see ../../aikonlee-vs-upstream-diff.md).
+aikonlee_repo_url: "https://github.com/aikonlee/fleximanage.git"
+aikonlee_commit: "0fc7616b8a2ffdb1044efb2184d85429dd794e4e"
+
+# MongoDB 8.0 from MongoDB's own apt repository (MongoDB is not in the
+# Ubuntu archive). 8.0 is the series that supports Ubuntu 24.04 (the
+# 7.0 repo has no noble suite), it is what the fork's operator runs in
+# production (8.0.15), and the backend's mongodb driver 6 supports it.
+# The suite is set per-OS in vars/*.yml: MongoDB does not publish a
+# resolute suite yet, so 26.04 uses the noble suite as well.
+mongo_version_major: "8.0"
+mongo_key_url: "https://www.mongodb.org/static/pgp/server-8.0.asc"
+mongo_base_port: 37017
+
+# Node.js 22 repo for the Ubuntu 24.04 playbook (Ubuntu 24.04's own
+# nodejs is 18.x, too old for this backend's engines >=22.22.2 <23).
+# NodeSource no longer publishes per-codename suites; the single
+# "nodistro" suite serves all current Debian/Ubuntu releases.
+nodesource_key_url: "https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key"
+nodesource_suite: "nodistro"
+
+# mailpit is the only non-apt component: no distribution package exists.
+# It is a single static binary kept inside the prefix; it only serves as
+# the local SMTP catcher for account-verification mail.
+mailpit_version: "1.34.0"
+mailpit_tarball_url: "https://github.com/axllent/mailpit/releases/download/v{{ mailpit_version }}/mailpit-linux-amd64.tar.gz"
+
+# Ports are offset from the official environment so both can run at once.
+redis_port: 7379
+mailpit_smtp_port: 1125
+mailpit_ui_port: 8125
+backend_http_port: 4000
+backend_https_port: 4443
+
+# Set to false when running the playbooks where systemd is not PID 1
+# (for example inside a container used for verification).
+manage_systemd: true

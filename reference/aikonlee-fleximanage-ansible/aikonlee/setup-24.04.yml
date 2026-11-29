@@ -1,0 +1,22 @@
+---
+# Set up the aikonlee/fleximanage backend on Ubuntu 24.04 (noble),
+# directly on the host (no Docker). Dependencies come from apt
+# packages: Ubuntu archive + NodeSource (Node 22) + MongoDB's repo.
+- name: flexiwan-aikonlee setup (Ubuntu 24.04)
+  hosts: localhost
+  gather_facts: false
+  environment:
+    http_proxy: "{{ lookup('env', 'http_proxy') }}"
+    https_proxy: "{{ lookup('env', 'https_proxy') }}"
+    HTTP_PROXY: "{{ lookup('env', 'HTTP_PROXY') }}"
+    HTTPS_PROXY: "{{ lookup('env', 'HTTPS_PROXY') }}"
+    no_proxy: "{{ lookup('env', 'no_proxy') }}"
+    NO_PROXY: "{{ lookup('env', 'NO_PROXY') }}"
+  vars_files:
+    - vars/24.04.yml
+  tasks:
+    - name: Install dependency packages
+      ansible.builtin.include_tasks: tasks/packages.yml
+
+    - name: Set up the environment under the prefix
+      ansible.builtin.include_tasks: tasks/main.yml
