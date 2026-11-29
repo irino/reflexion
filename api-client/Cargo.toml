@@ -1,0 +1,15 @@
+[package]
+name = "reflexion-api-client"
+version = "0.1.0"
+edition = "2021"
+description = "Rust client for the flexiWAN-compatible Northbound API, following the reflexion golden master"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
