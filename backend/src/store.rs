@@ -1,0 +1,903 @@
+//! Storage layer (Phase 1c decision): sqlx with runtime queries
+//! and a hand-written repository, one typed pool per backend
+//! (`PgPool` / `SqlitePool`) behind a single store type — no
+//! `AnyPool`, whose `Json<Value>` support is incomplete.
+//!
+//! Documents follow the project's PostgreSQL + JSONB design:
+//! extracted key columns (ids, the login name, the account link,
+//! the user state) plus one JSON payload column carrying the rest
+//! of the document, mirroring the MongoDB shapes. On SQLite the
+//! payload column is TEXT holding the same JSON.
+//!
+//! Dialect differences are confined to the spots marked
+//! DIALECT, as the Phase 1c spike predicted: the payload column
+//! type in the DDL, and the placeholder style (`?` vs `$n`).
+
+use serde_json::Value;
+use sqlx::{PgPool, Row, SqlitePool};
+
+/// A user document as the auth flows need it.
+#[derive(Debug, Clone)]
+pub struct UserRecord {
+    /// 24-hex identifier (Mongo ObjectId shape).
+    pub id: String,
+    /// Login name (the account e-mail address).
+    pub username: String,
+    /// Owning account identifier.
+    pub account_id: String,
+    /// `unverified` or `verified`.
+    pub state: String,
+    /// The rest of the document: profile fields, the
+    /// passport-local-mongoose `hash`/`salt` pair, the verification
+    /// token, flags.
+    pub payload: Value,
+}
+
+/// An account document.
+#[derive(Debug, Clone)]
+pub struct AccountRecord {
+    /// 24-hex identifier.
+    pub id: String,
+    /// Account (company) name.
+    pub name: String,
+    /// The rest of the document.
+    pub payload: Value,
+}
+
+/// The store: one typed pool per supported backend.
+#[derive(Debug, Clone)]
+pub enum Store {
+    /// Embedded SQLite (single-binary form).
+    Sqlite(SqlitePool),
+    /// PostgreSQL with JSONB payloads.
+    Postgres(PgPool),
+}
+
+impl Store {
+    /// Connects from a database URL: `postgres://…` selects
+    /// PostgreSQL, anything else is treated as a SQLite URL
+    /// (`sqlite://file.db`, `sqlite::memory:`).
+    pub async fn connect(url: &str) -> Result<Store, sqlx::Error> {
+        if url.starts_with("postgres://") || url.starts_with("postgresql://") {
+            Ok(Store::Postgres(PgPool::connect(url).await?))
+        } else {
+            Ok(Store::Sqlite(SqlitePool::connect(url).await?))
+        }
+    }
+
+    fn is_postgres(&self) -> bool {
+        matches!(self, Store::Postgres(_))
+    }
+
+    /// Placeholder for parameter `index` (1-based) in this
+    /// backend's dialect. DIALECT.
+    fn ph(&self, index: usize) -> String {
+        if self.is_postgres() {
+            format!("${index}")
+        } else {
+            "?".to_string()
+        }
+    }
+
+    /// Creates the tables when missing. DIALECT: the payload
+    /// column is JSONB on PostgreSQL, TEXT on SQLite.
+    pub async fn init_schema(&self) -> Result<(), sqlx::Error> {
+        let payload_type = if self.is_postgres() { "JSONB" } else { "TEXT" };
+        let accounts = format!(
+            "CREATE TABLE IF NOT EXISTS accounts (
+                id TEXT PRIMARY KEY, name TEXT NOT NULL, payload {payload_type} NOT NULL)"
+        );
+        let users = format!(
+            "CREATE TABLE IF NOT EXISTS users (
+                id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE,
+                account_id TEXT NOT NULL, state TEXT NOT NULL, payload {payload_type} NOT NULL)"
+        );
+        match self {
+            Store::Sqlite(pool) => {
+                sqlx::query(&accounts).execute(pool).await?;
+                sqlx::query(&users).execute(pool).await?;
+            }
+            Store::Postgres(pool) => {
+                sqlx::query(&accounts).execute(pool).await?;
+                sqlx::query(&users).execute(pool).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Inserts an account.
+    pub async fn insert_account(&self, account: &AccountRecord) -> Result<(), sqlx::Error> {
+        let sql = format!(
+            "INSERT INTO accounts (id, name, payload) VALUES ({}, {}, {})",
+            self.ph(1),
+            self.ph(2),
+            self.ph(3)
+        );
+        let payload = account.payload.to_string();
+        match self {
+            Store::Sqlite(pool) => {
+                sqlx::query(&sql)
+                    .bind(&account.id)
+                    .bind(&account.name)
+                    .bind(&payload)
+                    .execute(pool)
+                    .await?;
+            }
+            Store::Postgres(pool) => {
+                sqlx::query(&sql)
+                    .bind(&account.id)
+                    .bind(&account.name)
+                    .bind(&payload)
+                    .execute(pool)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Payload column read expression: JSONB needs a text cast on
+    /// PostgreSQL; SQLite stores the JSON as TEXT already. DIALECT.
+    fn payload_expr(&self) -> &'static str {
+        if self.is_postgres() {
+            "payload::text AS payload"
+        } else {
+            "payload"
+        }
+    }
+
+    /// Fetches an account by id.
+    pub async fn get_account(&self, id: &str) -> Result<Option<AccountRecord>, sqlx::Error> {
+        let sql = format!(
+            "SELECT id, name, {} FROM accounts WHERE id = {}",
+            self.payload_expr(),
+            self.ph(1)
+        );
+        match self {
+            Store::Sqlite(pool) => {
+                let row = sqlx::query(&sql).bind(id).fetch_optional(pool).await?;
+                Ok(row.map(|row| AccountRecord {
+                    id: row.get("id"),
+                    name: row.get("name"),
+                    payload: parse_payload(&row.get::<String, _>("payload")),
+                }))
+            }
+            Store::Postgres(pool) => {
+                let row = sqlx::query(&sql).bind(id).fetch_optional(pool).await?;
+                Ok(row.map(|row| AccountRecord {
+                    id: row.get("id"),
+                    name: row.get("name"),
+                    payload: parse_payload(&row.get::<String, _>("payload")),
+                }))
+            }
+        }
+    }
+
+    /// Inserts a user.
+    pub async fn insert_user(&self, user: &UserRecord) -> Result<(), sqlx::Error> {
+        let sql = format!(
+            "INSERT INTO users (id, username, account_id, state, payload)
+             VALUES ({}, {}, {}, {}, {})",
+            self.ph(1),
+            self.ph(2),
+            self.ph(3),
+            self.ph(4),
+            self.ph(5)
+        );
+        let payload = user.payload.to_string();
+        match self {
+            Store::Sqlite(pool) => {
+                sqlx::query(&sql)
+                    .bind(&user.id)
+                    .bind(&user.username)
+                    .bind(&user.account_id)
+                    .bind(&user.state)
+                    .bind(&payload)
+                    .execute(pool)
+                    .await?;
+            }
+            Store::Postgres(pool) => {
+                sqlx::query(&sql)
+                    .bind(&user.id)
+                    .bind(&user.username)
+                    .bind(&user.account_id)
+                    .bind(&user.state)
+                    .bind(&payload)
+                    .execute(pool)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Fetches a user by login name.
+    pub async fn get_user_by_username(
+        &self,
+        username: &str,
+    ) -> Result<Option<UserRecord>, sqlx::Error> {
+        let sql = format!(
+            "SELECT id, username, account_id, state, {} FROM users WHERE username = {}",
+            self.payload_expr(),
+            self.ph(1)
+        );
+        match self {
+            Store::Sqlite(pool) => {
+                let row = sqlx::query(&sql)
+                    .bind(username)
+                    .fetch_optional(pool)
+                    .await?;
+                Ok(row.map(|row| {
+                    user_from_parts(
+                        row.get("id"),
+                        row.get("username"),
+                        row.get("account_id"),
+                        row.get("state"),
+                        &row.get::<String, _>("payload"),
+                    )
+                }))
+            }
+            Store::Postgres(pool) => {
+                let row = sqlx::query(&sql)
+                    .bind(username)
+                    .fetch_optional(pool)
+                    .await?;
+                Ok(row.map(|row| {
+                    user_from_parts(
+                        row.get("id"),
+                        row.get("username"),
+                        row.get("account_id"),
+                        row.get("state"),
+                        &row.get::<String, _>("payload"),
+                    )
+                }))
+            }
+        }
+    }
+
+    /// Fetches a user by id.
+    pub async fn get_user_by_id(&self, id: &str) -> Result<Option<UserRecord>, sqlx::Error> {
+        let sql = format!(
+            "SELECT id, username, account_id, state, {} FROM users WHERE id = {}",
+            self.payload_expr(),
+            self.ph(1)
+        );
+        match self {
+            Store::Sqlite(pool) => {
+                let row = sqlx::query(&sql).bind(id).fetch_optional(pool).await?;
+                Ok(row.map(|row| {
+                    user_from_parts(
+                        row.get("id"),
+                        row.get("username"),
+                        row.get("account_id"),
+                        row.get("state"),
+                        &row.get::<String, _>("payload"),
+                    )
+                }))
+            }
+            Store::Postgres(pool) => {
+                let row = sqlx::query(&sql).bind(id).fetch_optional(pool).await?;
+                Ok(row.map(|row| {
+                    user_from_parts(
+                        row.get("id"),
+                        row.get("username"),
+                        row.get("account_id"),
+                        row.get("state"),
+                        &row.get::<String, _>("payload"),
+                    )
+                }))
+            }
+        }
+    }
+
+    /// Updates a user's state and payload (verification flow).
+    pub async fn update_user(&self, user: &UserRecord) -> Result<(), sqlx::Error> {
+        let sql = format!(
+            "UPDATE users SET state = {}, payload = {} WHERE id = {}",
+            self.ph(1),
+            self.ph(2),
+            self.ph(3)
+        );
+        let payload = user.payload.to_string();
+        match self {
+            Store::Sqlite(pool) => {
+                sqlx::query(&sql)
+                    .bind(&user.state)
+                    .bind(&payload)
+                    .bind(&user.id)
+                    .execute(pool)
+                    .await?;
+            }
+            Store::Postgres(pool) => {
+                sqlx::query(&sql)
+                    .bind(&user.state)
+                    .bind(&payload)
+                    .bind(&user.id)
+                    .execute(pool)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn user_from_parts(
+    id: String,
+    username: String,
+    account_id: String,
+    state: String,
+    payload_text: &str,
+) -> UserRecord {
+    UserRecord {
+        id,
+        username,
+        account_id,
+        state,
+        payload: parse_payload(payload_text),
+    }
+}
+
+fn parse_payload(text: &str) -> Value {
+    serde_json::from_str(text).unwrap_or(Value::Null)
+}
+
+/// An organization document.
+#[derive(Debug, Clone)]
+pub struct OrganizationRecord {
+    /// 24-hex identifier.
+    pub id: String,
+    /// Owning account identifier.
+    pub account_id: String,
+    /// Organization name.
+    pub name: String,
+    /// The rest of the document (group, description, ...).
+    pub payload: Value,
+}
+
+/// A membership: one user's membership in one organization.
+#[derive(Debug, Clone)]
+pub struct MemberRecord {
+    /// 24-hex identifier.
+    pub id: String,
+    /// Organization identifier.
+    pub org_id: String,
+    /// User identifier.
+    pub user_id: String,
+    /// The rest of the document (role, group, ...).
+    pub payload: Value,
+}
+
+/// A device registration token.
+#[derive(Debug, Clone)]
+pub struct TokenRecord {
+    /// 24-hex identifier.
+    pub id: String,
+    /// Owning account identifier.
+    pub account_id: String,
+    /// Organization the token registers devices into.
+    pub org_id: String,
+    /// Token name.
+    pub name: String,
+    /// The rest of the document (the token value, timestamps).
+    pub payload: Value,
+}
+
+impl Store {
+    /// Creates the resource tables (organizations, members,
+    /// tokens) when missing.
+    pub async fn init_resource_schema(&self) -> Result<(), sqlx::Error> {
+        let payload_type = if self.is_postgres() { "JSONB" } else { "TEXT" };
+        let ddl = [
+            format!(
+                "CREATE TABLE IF NOT EXISTS organizations (
+                    id TEXT PRIMARY KEY, account_id TEXT NOT NULL,
+                    name TEXT NOT NULL, payload {payload_type} NOT NULL)"
+            ),
+            format!(
+                "CREATE TABLE IF NOT EXISTS members (
+                    id TEXT PRIMARY KEY, org_id TEXT NOT NULL,
+                    user_id TEXT NOT NULL, payload {payload_type} NOT NULL)"
+            ),
+            format!(
+                "CREATE TABLE IF NOT EXISTS tokens (
+                    id TEXT PRIMARY KEY, account_id TEXT NOT NULL,
+                    org_id TEXT NOT NULL, name TEXT NOT NULL,
+                    payload {payload_type} NOT NULL)"
+            ),
+        ];
+        for sql in &ddl {
+            match self {
+                Store::Sqlite(pool) => {
+                    sqlx::query(sql).execute(pool).await?;
+                }
+                Store::Postgres(pool) => {
+                    sqlx::query(sql).execute(pool).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Inserts an organization.
+    pub async fn insert_organization(&self, org: &OrganizationRecord) -> Result<(), sqlx::Error> {
+        let sql = format!(
+            "INSERT INTO organizations (id, account_id, name, payload) VALUES ({}, {}, {}, {})",
+            self.ph(1),
+            self.ph(2),
+            self.ph(3),
+            self.ph(4)
+        );
+        let payload = org.payload.to_string();
+        match self {
+            Store::Sqlite(pool) => {
+                sqlx::query(&sql)
+                    .bind(&org.id)
+                    .bind(&org.account_id)
+                    .bind(&org.name)
+                    .bind(&payload)
+                    .execute(pool)
+                    .await?;
+            }
+            Store::Postgres(pool) => {
+                sqlx::query(&sql)
+                    .bind(&org.id)
+                    .bind(&org.account_id)
+                    .bind(&org.name)
+                    .bind(&payload)
+                    .execute(pool)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Lists the organizations of one account.
+    pub async fn list_organizations(
+        &self,
+        account_id: &str,
+    ) -> Result<Vec<OrganizationRecord>, sqlx::Error> {
+        let sql = format!(
+            "SELECT id, account_id, name, {} FROM organizations WHERE account_id = {} ORDER BY name",
+            self.payload_expr(),
+            self.ph(1)
+        );
+        match self {
+            Store::Sqlite(pool) => {
+                let rows = sqlx::query(&sql).bind(account_id).fetch_all(pool).await?;
+                Ok(rows
+                    .into_iter()
+                    .map(|row| OrganizationRecord {
+                        id: row.get("id"),
+                        account_id: row.get("account_id"),
+                        name: row.get("name"),
+                        payload: parse_payload(&row.get::<String, _>("payload")),
+                    })
+                    .collect())
+            }
+            Store::Postgres(pool) => {
+                let rows = sqlx::query(&sql).bind(account_id).fetch_all(pool).await?;
+                Ok(rows
+                    .into_iter()
+                    .map(|row| OrganizationRecord {
+                        id: row.get("id"),
+                        account_id: row.get("account_id"),
+                        name: row.get("name"),
+                        payload: parse_payload(&row.get::<String, _>("payload")),
+                    })
+                    .collect())
+            }
+        }
+    }
+
+    /// Fetches one organization by id.
+    pub async fn get_organization(
+        &self,
+        id: &str,
+    ) -> Result<Option<OrganizationRecord>, sqlx::Error> {
+        let sql = format!(
+            "SELECT id, account_id, name, {} FROM organizations WHERE id = {}",
+            self.payload_expr(),
+            self.ph(1)
+        );
+        let map = |row: (String, String, String, String)| OrganizationRecord {
+            id: row.0,
+            account_id: row.1,
+            name: row.2,
+            payload: parse_payload(&row.3),
+        };
+        match self {
+            Store::Sqlite(pool) => {
+                let row = sqlx::query(&sql).bind(id).fetch_optional(pool).await?;
+                Ok(row.map(|row| {
+                    map((
+                        row.get("id"),
+                        row.get("account_id"),
+                        row.get("name"),
+                        row.get::<String, _>("payload"),
+                    ))
+                }))
+            }
+            Store::Postgres(pool) => {
+                let row = sqlx::query(&sql).bind(id).fetch_optional(pool).await?;
+                Ok(row.map(|row| {
+                    map((
+                        row.get("id"),
+                        row.get("account_id"),
+                        row.get("name"),
+                        row.get::<String, _>("payload"),
+                    ))
+                }))
+            }
+        }
+    }
+
+    /// Deletes one organization and its memberships.
+    pub async fn delete_organization(&self, id: &str) -> Result<(), sqlx::Error> {
+        let members_sql = format!("DELETE FROM members WHERE org_id = {}", self.ph(1));
+        let org_sql = format!("DELETE FROM organizations WHERE id = {}", self.ph(1));
+        match self {
+            Store::Sqlite(pool) => {
+                sqlx::query(&members_sql).bind(id).execute(pool).await?;
+                sqlx::query(&org_sql).bind(id).execute(pool).await?;
+            }
+            Store::Postgres(pool) => {
+                sqlx::query(&members_sql).bind(id).execute(pool).await?;
+                sqlx::query(&org_sql).bind(id).execute(pool).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Inserts a membership.
+    pub async fn insert_member(&self, member: &MemberRecord) -> Result<(), sqlx::Error> {
+        let sql = format!(
+            "INSERT INTO members (id, org_id, user_id, payload) VALUES ({}, {}, {}, {})",
+            self.ph(1),
+            self.ph(2),
+            self.ph(3),
+            self.ph(4)
+        );
+        let payload = member.payload.to_string();
+        match self {
+            Store::Sqlite(pool) => {
+                sqlx::query(&sql)
+                    .bind(&member.id)
+                    .bind(&member.org_id)
+                    .bind(&member.user_id)
+                    .bind(&payload)
+                    .execute(pool)
+                    .await?;
+            }
+            Store::Postgres(pool) => {
+                sqlx::query(&sql)
+                    .bind(&member.id)
+                    .bind(&member.org_id)
+                    .bind(&member.user_id)
+                    .bind(&payload)
+                    .execute(pool)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Lists the memberships of one organization.
+    pub async fn list_members(&self, org_id: &str) -> Result<Vec<MemberRecord>, sqlx::Error> {
+        let sql = format!(
+            "SELECT id, org_id, user_id, {} FROM members WHERE org_id = {}",
+            self.payload_expr(),
+            self.ph(1)
+        );
+        match self {
+            Store::Sqlite(pool) => {
+                let rows = sqlx::query(&sql).bind(org_id).fetch_all(pool).await?;
+                Ok(rows
+                    .into_iter()
+                    .map(|row| MemberRecord {
+                        id: row.get("id"),
+                        org_id: row.get("org_id"),
+                        user_id: row.get("user_id"),
+                        payload: parse_payload(&row.get::<String, _>("payload")),
+                    })
+                    .collect())
+            }
+            Store::Postgres(pool) => {
+                let rows = sqlx::query(&sql).bind(org_id).fetch_all(pool).await?;
+                Ok(rows
+                    .into_iter()
+                    .map(|row| MemberRecord {
+                        id: row.get("id"),
+                        org_id: row.get("org_id"),
+                        user_id: row.get("user_id"),
+                        payload: parse_payload(&row.get::<String, _>("payload")),
+                    })
+                    .collect())
+            }
+        }
+    }
+
+    /// Deletes one membership by id.
+    pub async fn delete_member(&self, id: &str) -> Result<(), sqlx::Error> {
+        let sql = format!("DELETE FROM members WHERE id = {}", self.ph(1));
+        match self {
+            Store::Sqlite(pool) => {
+                sqlx::query(&sql).bind(id).execute(pool).await?;
+            }
+            Store::Postgres(pool) => {
+                sqlx::query(&sql).bind(id).execute(pool).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Inserts a registration token.
+    pub async fn insert_token(&self, token: &TokenRecord) -> Result<(), sqlx::Error> {
+        let sql = format!(
+            "INSERT INTO tokens (id, account_id, org_id, name, payload) VALUES ({}, {}, {}, {}, {})",
+            self.ph(1),
+            self.ph(2),
+            self.ph(3),
+            self.ph(4),
+            self.ph(5)
+        );
+        let payload = token.payload.to_string();
+        match self {
+            Store::Sqlite(pool) => {
+                sqlx::query(&sql)
+                    .bind(&token.id)
+                    .bind(&token.account_id)
+                    .bind(&token.org_id)
+                    .bind(&token.name)
+                    .bind(&payload)
+                    .execute(pool)
+                    .await?;
+            }
+            Store::Postgres(pool) => {
+                sqlx::query(&sql)
+                    .bind(&token.id)
+                    .bind(&token.account_id)
+                    .bind(&token.org_id)
+                    .bind(&token.name)
+                    .bind(&payload)
+                    .execute(pool)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Lists the registration tokens of one account.
+    pub async fn list_tokens(&self, account_id: &str) -> Result<Vec<TokenRecord>, sqlx::Error> {
+        let sql = format!(
+            "SELECT id, account_id, org_id, name, {} FROM tokens WHERE account_id = {} ORDER BY name",
+            self.payload_expr(),
+            self.ph(1)
+        );
+        match self {
+            Store::Sqlite(pool) => {
+                let rows = sqlx::query(&sql).bind(account_id).fetch_all(pool).await?;
+                Ok(rows
+                    .into_iter()
+                    .map(|row| TokenRecord {
+                        id: row.get("id"),
+                        account_id: row.get("account_id"),
+                        org_id: row.get("org_id"),
+                        name: row.get("name"),
+                        payload: parse_payload(&row.get::<String, _>("payload")),
+                    })
+                    .collect())
+            }
+            Store::Postgres(pool) => {
+                let rows = sqlx::query(&sql).bind(account_id).fetch_all(pool).await?;
+                Ok(rows
+                    .into_iter()
+                    .map(|row| TokenRecord {
+                        id: row.get("id"),
+                        account_id: row.get("account_id"),
+                        org_id: row.get("org_id"),
+                        name: row.get("name"),
+                        payload: parse_payload(&row.get::<String, _>("payload")),
+                    })
+                    .collect())
+            }
+        }
+    }
+
+    /// Deletes one registration token by id.
+    pub async fn delete_token(&self, id: &str) -> Result<(), sqlx::Error> {
+        let sql = format!("DELETE FROM tokens WHERE id = {}", self.ph(1));
+        match self {
+            Store::Sqlite(pool) => {
+                sqlx::query(&sql).bind(id).execute(pool).await?;
+            }
+            Store::Postgres(pool) => {
+                sqlx::query(&sql).bind(id).execute(pool).await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A managed device (flexiEdge) document.
+#[derive(Debug, Clone)]
+pub struct DeviceRecord {
+    /// 24-hex identifier.
+    pub id: String,
+    /// Owning organization identifier.
+    pub org_id: String,
+    /// Device name.
+    pub name: String,
+    /// The rest of the document (approval, connection state,
+    /// versions, configuration, ...).
+    pub payload: Value,
+}
+
+impl Store {
+    /// Creates the devices table when missing.
+    pub async fn init_device_schema(&self) -> Result<(), sqlx::Error> {
+        let payload_type = if self.is_postgres() { "JSONB" } else { "TEXT" };
+        let sql = format!(
+            "CREATE TABLE IF NOT EXISTS devices (
+                id TEXT PRIMARY KEY, org_id TEXT NOT NULL,
+                name TEXT NOT NULL, payload {payload_type} NOT NULL)"
+        );
+        match self {
+            Store::Sqlite(pool) => {
+                sqlx::query(&sql).execute(pool).await?;
+            }
+            Store::Postgres(pool) => {
+                sqlx::query(&sql).execute(pool).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Inserts a device.
+    pub async fn insert_device(&self, device: &DeviceRecord) -> Result<(), sqlx::Error> {
+        let sql = format!(
+            "INSERT INTO devices (id, org_id, name, payload) VALUES ({}, {}, {}, {})",
+            self.ph(1),
+            self.ph(2),
+            self.ph(3),
+            self.ph(4)
+        );
+        let payload = device.payload.to_string();
+        match self {
+            Store::Sqlite(pool) => {
+                sqlx::query(&sql)
+                    .bind(&device.id)
+                    .bind(&device.org_id)
+                    .bind(&device.name)
+                    .bind(&payload)
+                    .execute(pool)
+                    .await?;
+            }
+            Store::Postgres(pool) => {
+                sqlx::query(&sql)
+                    .bind(&device.id)
+                    .bind(&device.org_id)
+                    .bind(&device.name)
+                    .bind(&payload)
+                    .execute(pool)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Fetches one device by id.
+    pub async fn get_device(&self, id: &str) -> Result<Option<DeviceRecord>, sqlx::Error> {
+        let sql = format!(
+            "SELECT id, org_id, name, {} FROM devices WHERE id = {}",
+            self.payload_expr(),
+            self.ph(1)
+        );
+        let map = |id: String, org_id: String, name: String, payload: String| DeviceRecord {
+            id,
+            org_id,
+            name,
+            payload: parse_payload(&payload),
+        };
+        match self {
+            Store::Sqlite(pool) => {
+                let row = sqlx::query(&sql).bind(id).fetch_optional(pool).await?;
+                Ok(row.map(|row| {
+                    map(
+                        row.get("id"),
+                        row.get("org_id"),
+                        row.get("name"),
+                        row.get::<String, _>("payload"),
+                    )
+                }))
+            }
+            Store::Postgres(pool) => {
+                let row = sqlx::query(&sql).bind(id).fetch_optional(pool).await?;
+                Ok(row.map(|row| {
+                    map(
+                        row.get("id"),
+                        row.get("org_id"),
+                        row.get("name"),
+                        row.get::<String, _>("payload"),
+                    )
+                }))
+            }
+        }
+    }
+
+    /// Lists the devices of one organization.
+    pub async fn list_devices(&self, org_id: &str) -> Result<Vec<DeviceRecord>, sqlx::Error> {
+        let sql = format!(
+            "SELECT id, org_id, name, {} FROM devices WHERE org_id = {} ORDER BY name",
+            self.payload_expr(),
+            self.ph(1)
+        );
+        match self {
+            Store::Sqlite(pool) => {
+                let rows = sqlx::query(&sql).bind(org_id).fetch_all(pool).await?;
+                Ok(rows
+                    .into_iter()
+                    .map(|row| DeviceRecord {
+                        id: row.get("id"),
+                        org_id: row.get("org_id"),
+                        name: row.get("name"),
+                        payload: parse_payload(&row.get::<String, _>("payload")),
+                    })
+                    .collect())
+            }
+            Store::Postgres(pool) => {
+                let rows = sqlx::query(&sql).bind(org_id).fetch_all(pool).await?;
+                Ok(rows
+                    .into_iter()
+                    .map(|row| DeviceRecord {
+                        id: row.get("id"),
+                        org_id: row.get("org_id"),
+                        name: row.get("name"),
+                        payload: parse_payload(&row.get::<String, _>("payload")),
+                    })
+                    .collect())
+            }
+        }
+    }
+
+    /// Replaces a device's name and payload.
+    pub async fn update_device(&self, device: &DeviceRecord) -> Result<(), sqlx::Error> {
+        let sql = format!(
+            "UPDATE devices SET name = {}, payload = {} WHERE id = {}",
+            self.ph(1),
+            self.ph(2),
+            self.ph(3)
+        );
+        let payload = device.payload.to_string();
+        match self {
+            Store::Sqlite(pool) => {
+                sqlx::query(&sql)
+                    .bind(&device.name)
+                    .bind(&payload)
+                    .bind(&device.id)
+                    .execute(pool)
+                    .await?;
+            }
+            Store::Postgres(pool) => {
+                sqlx::query(&sql)
+                    .bind(&device.name)
+                    .bind(&payload)
+                    .bind(&device.id)
+                    .execute(pool)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Deletes one device by id.
+    pub async fn delete_device(&self, id: &str) -> Result<(), sqlx::Error> {
+        let sql = format!("DELETE FROM devices WHERE id = {}", self.ph(1));
+        match self {
+            Store::Sqlite(pool) => {
+                sqlx::query(&sql).bind(id).execute(pool).await?;
+            }
+            Store::Postgres(pool) => {
+                sqlx::query(&sql).bind(id).execute(pool).await?;
+            }
+        }
+        Ok(())
+    }
+}

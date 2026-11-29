@@ -1,0 +1,385 @@
+//! Configuration loading compatible with the Node backends'
+//! `configs.js` (both the aikonlee fork and the official v6.3.37).
+//!
+//! Compatibility contract (Phase 3 design decision, 2026-11-29):
+//!
+//! - The same key names are used (`httpPort`, `captchaEnforced`,
+//!   `userTokenSecretKey`, ...). Defaults are the union of both
+//!   versions' defaults, with the fork's values winning where they
+//!   differ, because the fork is the project's reference version.
+//! - Environment variables override values exactly as the Node
+//!   backends do: a set of dedicated names (`USER_SECRET_KEY` for
+//!   `userTokenSecretKey`, `DEVICE_SECRET_KEY` for
+//!   `deviceTokenSecretKey`, `AGENT_BROKER_URL` for `agentBroker`,
+//!   `REST_SERVER_URL`, `UI_SERVER_URL`, `MONGO_URL`, `REDIS_URL`,
+//!   `HTTP_PORT`, `HTTPS_PORT`, `MAILER_PROVIDER`) plus the fork's
+//!   generic rule — any key may be overridden by its UPPER_SNAKE_CASE
+//!   form (`userTokenExpiration` → `USER_TOKEN_EXPIRATION`).
+//! - An optional JSON overlay file carries the same key names,
+//!   either flat or nested per profile (`default`, `development`,
+//!   `testing`, `production`, `hosted`, `manage`), mirroring the
+//!   `configs.js` structure. The active profile is chosen by
+//!   `NODE_ENV`, as in the Node backends. `configs.js` itself is
+//!   JavaScript and cannot be parsed; the overlay is its JSON twin.
+//! - Unknown keys are accepted and ignored (both versions define
+//!   keys the other lacks, and this backend does not implement every
+//!   subsystem yet); missing keys fall back to the defaults. Legacy
+//!   keys that have no Rust counterpart yet (`mongoUrl`, `redisUrl`,
+//!   billing keys, ...) parse without error.
+//! - Rust-specific keys use the same conventions: `databaseUrl`
+//!   (env `DATABASE_URL`) selects the store — a `postgres://` URL
+//!   for PostgreSQL + JSONB, or a `sqlite:` URL for the embedded
+//!   single-binary form.
+//!
+//! The effective captcha policy mirrors the fork's
+//! `getClientConfig()`: captcha counts as enforced when the profile
+//! is production *or* `captchaEnforced` is set.
+
+use serde_json::{Map, Value};
+use std::collections::HashMap;
+
+/// Dedicated environment variable names that do not follow the
+/// generic UPPER_SNAKE_CASE rule, taken from both `configs.js`
+/// versions.
+const ENV_ALIASES: &[(&str, &str)] = &[
+    ("userTokenSecretKey", "USER_SECRET_KEY"),
+    ("deviceTokenSecretKey", "DEVICE_SECRET_KEY"),
+    ("agentBroker", "AGENT_BROKER_URL"),
+    ("restServerUrl", "REST_SERVER_URL"),
+    ("uiServerUrl", "UI_SERVER_URL"),
+    ("mongoUrl", "MONGO_URL"),
+    ("mongoAnalyticsUrl", "MONGO_ANALYTICS_URL"),
+    ("redisUrl", "REDIS_URL"),
+    ("httpPort", "HTTP_PORT"),
+    ("httpsPort", "HTTPS_PORT"),
+    ("mailerProvider", "MAILER_PROVIDER"),
+];
+
+/// Converts a camelCase config key to its generic UPPER_SNAKE_CASE
+/// environment variable name (`userTokenExpiration` →
+/// `USER_TOKEN_EXPIRATION`).
+fn generic_env_name(key: &str) -> String {
+    let mut out = String::with_capacity(key.len() + 4);
+    for ch in key.chars() {
+        if ch.is_ascii_uppercase() {
+            out.push('_');
+        }
+        out.push(ch.to_ascii_uppercase());
+    }
+    out
+}
+
+/// The merged configuration: defaults, overlaid with the JSON file
+/// (default section, then the active profile's section), overlaid
+/// with environment variables.
+#[derive(Debug, Clone)]
+pub struct Config {
+    values: Map<String, Value>,
+    profile: String,
+}
+
+impl Config {
+    /// Builds a configuration from explicit sources. `file` is the
+    /// parsed JSON overlay (or `None`), `env` the environment to
+    /// consult for overrides. This is the testable core of
+    /// [`Config::load`].
+    pub fn from_sources(file: Option<&Value>, env: &HashMap<String, String>) -> Config {
+        let profile = env
+            .get("NODE_ENV")
+            .cloned()
+            .unwrap_or_else(|| "development".to_string());
+        let mut values = Self::defaults();
+        if let Some(file) = file.and_then(Value::as_object) {
+            if let Some(defaults) = file.get("default").and_then(Value::as_object) {
+                merge(&mut values, defaults);
+            }
+            if let Some(section) = file.get(&profile).and_then(Value::as_object) {
+                merge(&mut values, section);
+            }
+            // A flat overlay (no profile sections) applies directly.
+            if !file.contains_key("default") && !file.contains_key(&profile) {
+                merge(&mut values, file);
+            }
+        }
+        // Environment overrides: dedicated aliases first, then the
+        // generic rule for every known key.
+        let keys: Vec<String> = values.keys().cloned().collect();
+        for key in keys {
+            let alias = ENV_ALIASES
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, env_name)| *env_name);
+            let generic = generic_env_name(&key);
+            for env_name in alias
+                .iter()
+                .copied()
+                .chain(std::iter::once(generic.as_str()))
+            {
+                if let Some(raw) = env.get(env_name) {
+                    values.insert(key.clone(), coerce_like(values.get(&key), raw));
+                    break;
+                }
+            }
+        }
+        Config { values, profile }
+    }
+
+    /// Loads the configuration from the process environment and the
+    /// JSON overlay file named by `REFLEXION_CONFIG` (default
+    /// `./configs.json`, silently skipped when absent).
+    pub fn load() -> Config {
+        let env: HashMap<String, String> = std::env::vars().collect();
+        let path = env
+            .get("REFLEXION_CONFIG")
+            .cloned()
+            .unwrap_or_else(|| "configs.json".to_string());
+        let file = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok());
+        Self::from_sources(file.as_ref(), &env)
+    }
+
+    /// The active profile (`NODE_ENV`, default `development`).
+    pub fn profile(&self) -> &str {
+        &self.profile
+    }
+
+    /// Raw access to any key, including ones without a typed getter.
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        self.values.get(key)
+    }
+
+    /// String value of `key`, accepting numbers/booleans in their
+    /// textual form (environment overrides arrive as strings).
+    pub fn get_string(&self, key: &str) -> Option<String> {
+        match self.values.get(key)? {
+            Value::String(text) => Some(text.clone()),
+            Value::Number(num) => Some(num.to_string()),
+            Value::Bool(flag) => Some(flag.to_string()),
+            _ => None,
+        }
+    }
+
+    /// Boolean value of `key`; the strings `"true"`/`"false"` (the
+    /// form environment overrides take) are honoured.
+    pub fn get_bool(&self, key: &str) -> Option<bool> {
+        match self.values.get(key)? {
+            Value::Bool(flag) => Some(*flag),
+            Value::String(text) => match text.as_str() {
+                "true" => Some(true),
+                "false" => Some(false),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Integer value of `key`; numeric strings are parsed.
+    pub fn get_u64(&self, key: &str) -> Option<u64> {
+        match self.values.get(key)? {
+            Value::Number(num) => num.as_u64(),
+            Value::String(text) => text.parse().ok(),
+            _ => None,
+        }
+    }
+
+    /// HTTP listen port (`httpPort`, default 3000).
+    pub fn http_port(&self) -> u16 {
+        self.get_u64("httpPort").unwrap_or(3000) as u16
+    }
+
+    /// HTTPS listen port (`httpsPort`, default 3443).
+    pub fn https_port(&self) -> u16 {
+        self.get_u64("httpsPort").unwrap_or(3443) as u16
+    }
+
+    /// Secret used to sign user JWTs (`userTokenSecretKey`).
+    pub fn user_token_secret(&self) -> String {
+        self.get_string("userTokenSecretKey")
+            .unwrap_or_else(|| "CHANGE_ME_IN_PRODUCTION".to_string())
+    }
+
+    /// Access-token lifetime in seconds (`userTokenExpiration`).
+    pub fn user_token_expiration(&self) -> u64 {
+        self.get_u64("userTokenExpiration").unwrap_or(300)
+    }
+
+    /// Refresh-token lifetime in seconds
+    /// (`userRefreshTokenExpiration`).
+    pub fn user_refresh_token_expiration(&self) -> u64 {
+        self.get_u64("userRefreshTokenExpiration")
+            .unwrap_or(604_800)
+    }
+
+    /// Turnstile secret key (`captchaKey`); empty when unset.
+    pub fn captcha_key(&self) -> String {
+        self.get_string("captchaKey").unwrap_or_default()
+    }
+
+    /// Turnstile site key (`captchaSiteKey`); empty when unset.
+    pub fn captcha_site_key(&self) -> String {
+        self.get_string("captchaSiteKey").unwrap_or_default()
+    }
+
+    /// Whether captcha verification is effectively enforced,
+    /// mirroring the fork's `getClientConfig()`: always in the
+    /// production profile, otherwise per `captchaEnforced`.
+    pub fn captcha_enforced(&self) -> bool {
+        self.profile == "production" || self.get_bool("captchaEnforced").unwrap_or(false)
+    }
+
+    /// Database URL (`databaseUrl` / `DATABASE_URL`). Defaults to
+    /// an embedded SQLite file so the binary runs standalone.
+    pub fn database_url(&self) -> String {
+        self.get_string("databaseUrl")
+            .unwrap_or_else(|| "sqlite://reflexion.db".to_string())
+    }
+
+    /// Union of both `configs.js` versions' defaults for the keys
+    /// this backend understands so far. The fork's values win where
+    /// the versions differ (it is the reference version); keys only
+    /// the official version defines are kept as accepted legacy.
+    fn defaults() -> Map<String, Value> {
+        let mut map = Map::new();
+        let mut put = |key: &str, value: Value| {
+            map.insert(key.to_string(), value);
+        };
+        put("httpPort", Value::from(3000));
+        put("httpsPort", Value::from(3443));
+        put("listenHost", Value::from(""));
+        put("userTokenSecretKey", Value::from("CHANGE_ME_IN_PRODUCTION"));
+        put(
+            "deviceTokenSecretKey",
+            Value::from("CHANGE_ME_IN_PRODUCTION"),
+        );
+        put("userTokenExpiration", Value::from(300));
+        put("userRefreshTokenExpiration", Value::from(604_800));
+        put("userIpReqRateLimit", Value::from(300));
+        put("captchaKey", Value::from(""));
+        put("captchaSiteKey", Value::from(""));
+        // The fork defaults captchaEnforced to true; the official
+        // version has no such key (and never enforced a captcha on
+        // login). The fork is the reference version, so true wins;
+        // operators coming from the official backend get the
+        // production rule above plus an explicit CAPTCHA_ENFORCED
+        // override, and enforcement without a captchaKey is a
+        // configuration error surfaced at startup.
+        put("captchaEnforced", Value::from(true));
+        put("allowUsersRegistration", Value::from(true));
+        put("mailerProvider", Value::from("smtp"));
+        put("databaseUrl", Value::from("sqlite://reflexion.db"));
+        map
+    }
+}
+
+/// Shallow-merges `overlay` into `base` (later keys win), matching
+/// how `configs.js` combines its profile sections.
+fn merge(base: &mut Map<String, Value>, overlay: &Map<String, Value>) {
+    for (key, value) in overlay {
+        base.insert(key.clone(), value.clone());
+    }
+}
+
+/// Coerces an environment string to the JSON type of the value it
+/// overrides, so `HTTP_PORT=4000` stays a number and
+/// `CAPTCHA_ENFORCED=false` a boolean.
+fn coerce_like(current: Option<&Value>, raw: &str) -> Value {
+    match current {
+        Some(Value::Bool(_)) => match raw {
+            "true" => Value::Bool(true),
+            "false" => Value::Bool(false),
+            _ => Value::String(raw.to_string()),
+        },
+        Some(Value::Number(_)) => raw
+            .parse::<i64>()
+            .map(Value::from)
+            .unwrap_or_else(|_| Value::String(raw.to_string())),
+        _ => Value::String(raw.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn env(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn defaults_match_the_fork() {
+        let config = Config::from_sources(None, &env(&[]));
+        assert_eq!(config.http_port(), 3000);
+        assert_eq!(config.https_port(), 3443);
+        assert_eq!(config.user_token_expiration(), 300);
+        assert!(config.captcha_enforced());
+        assert_eq!(config.profile(), "development");
+    }
+
+    #[test]
+    fn generic_env_override_uses_upper_snake_case() {
+        let config = Config::from_sources(
+            None,
+            &env(&[("USER_TOKEN_EXPIRATION", "900"), ("HTTP_PORT", "4000")]),
+        );
+        assert_eq!(config.user_token_expiration(), 900);
+        assert_eq!(config.http_port(), 4000);
+    }
+
+    #[test]
+    fn dedicated_alias_wins_for_the_token_secret() {
+        let config = Config::from_sources(None, &env(&[("USER_SECRET_KEY", "s3cret")]));
+        assert_eq!(config.user_token_secret(), "s3cret");
+    }
+
+    #[test]
+    fn captcha_enforced_env_override_coerces_to_bool() {
+        let config = Config::from_sources(None, &env(&[("CAPTCHA_ENFORCED", "false")]));
+        assert!(!config.captcha_enforced());
+        assert_eq!(config.get_bool("captchaEnforced"), Some(false));
+    }
+
+    #[test]
+    fn production_profile_forces_captcha() {
+        let config = Config::from_sources(
+            None,
+            &env(&[("NODE_ENV", "production"), ("CAPTCHA_ENFORCED", "false")]),
+        );
+        assert!(config.captcha_enforced());
+    }
+
+    #[test]
+    fn json_overlay_applies_default_then_profile_sections() {
+        let file = json!({
+            "default": {"httpPort": 3100, "captchaSiteKey": "site-key"},
+            "production": {"httpPort": 3200}
+        });
+        let dev = Config::from_sources(Some(&file), &env(&[]));
+        assert_eq!(dev.http_port(), 3100);
+        assert_eq!(dev.captcha_site_key(), "site-key");
+        let prod = Config::from_sources(Some(&file), &env(&[("NODE_ENV", "production")]));
+        assert_eq!(prod.http_port(), 3200);
+    }
+
+    #[test]
+    fn unknown_and_legacy_keys_are_accepted() {
+        let file = json!({"mongoUrl": "mongodb://example", "someForkOnlyKey": 42});
+        let config = Config::from_sources(Some(&file), &env(&[]));
+        assert_eq!(
+            config.get_string("mongoUrl").as_deref(),
+            Some("mongodb://example")
+        );
+        assert_eq!(config.get_u64("someForkOnlyKey"), Some(42));
+    }
+
+    #[test]
+    fn database_url_uses_the_generic_env_rule() {
+        let config =
+            Config::from_sources(None, &env(&[("DATABASE_URL", "postgres://db/reflexion")]));
+        assert_eq!(config.database_url(), "postgres://db/reflexion");
+    }
+}

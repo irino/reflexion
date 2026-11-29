@@ -1,0 +1,642 @@
+//! Resource endpoints: organizations, members, registration
+//! tokens and the (still empty) device list — the post-login
+//! surface the Phase 2 frontend exercises first.
+//!
+//! Behavioural notes, from the measured Node backends:
+//! - Organization creation and selection answer **201** and return
+//!   a rotated JWT in the `Refresh-JWT` header; creation also makes
+//!   the organization the user's default.
+//! - `GET /api/devices`, `GET /api/members` and friends fail with
+//!   HTTP 500 while the user has no default organization.
+//! - Organization creation on the Node backend depends on a seeded
+//!   `Default notifications settings` document (a missing seed is
+//!   the measured `reading 'rules'` 500). That dependency is an
+//!   artifact of the Node implementation, not of the API contract,
+//!   so this backend creates organizations atomically without it.
+
+use crate::app::{api_error, authenticate, internal_error, AppState};
+use crate::auth;
+use crate::store::{MemberRecord, OrganizationRecord, TokenRecord, UserRecord};
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+type ApiResult<T> = Result<T, (StatusCode, Json<Value>)>;
+
+/// Loads the caller's user record.
+async fn current_user(state: &AppState, headers: &HeaderMap) -> ApiResult<UserRecord> {
+    let claims = authenticate(state, headers)?;
+    state
+        .store
+        .get_user_by_id(&claims.user_id)
+        .await
+        .map_err(internal_error)?
+        .ok_or_else(|| api_error(StatusCode::UNAUTHORIZED, "Invalid token"))
+}
+
+/// The user's default organization id, if one is selected.
+fn default_org(user: &UserRecord) -> Option<String> {
+    user.payload
+        .get("defaultOrg")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+/// Sets the user's default organization and persists it.
+async fn set_default_org(
+    state: &AppState,
+    user: &mut UserRecord,
+    org_id: Option<&str>,
+) -> ApiResult<()> {
+    if let Some(obj) = user.payload.as_object_mut() {
+        match org_id {
+            Some(id) => {
+                obj.insert("defaultOrg".to_string(), json!(id));
+            }
+            None => {
+                obj.remove("defaultOrg");
+            }
+        }
+    }
+    state.store.update_user(user).await.map_err(internal_error)
+}
+
+/// Renders an organization document (`_id`, `name`, payload fields).
+fn org_doc(org: &OrganizationRecord) -> Value {
+    let mut doc = org.payload.clone();
+    if let Some(obj) = doc.as_object_mut() {
+        obj.insert("_id".to_string(), json!(org.id));
+        obj.insert("name".to_string(), json!(org.name));
+        obj.insert("account".to_string(), json!(org.account_id));
+    }
+    doc
+}
+
+/// Issues the rotated access token returned by organization
+/// creation/selection and attaches it to the response.
+fn with_rotated_token(state: &AppState, user: &UserRecord, org: &OrganizationRecord) -> Response {
+    let mut response = (StatusCode::CREATED, Json(org_doc(org))).into_response();
+    let account_name = String::new();
+    if let Ok(token) = auth::issue_access_token(
+        &state.config.user_token_secret(),
+        &user.id,
+        &user.username,
+        user.payload
+            .get("admin")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        Some(org.id.clone()),
+        Some(org.name.clone()),
+        Some(user.account_id.clone()),
+        Some(account_name).filter(|name| !name.is_empty()),
+        state.config.user_token_expiration(),
+    ) {
+        if let Ok(value) = token.parse() {
+            response.headers_mut().insert("Refresh-JWT", value);
+        }
+    }
+    response
+}
+
+/// `GET /api/organizations` — the account's organizations.
+pub async fn list_organizations(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let user = current_user(&state, &headers).await?;
+    let orgs = state
+        .store
+        .list_organizations(&user.account_id)
+        .await
+        .map_err(internal_error)?;
+    let docs: Vec<Value> = orgs.iter().map(org_doc).collect();
+    Ok(Json(json!(docs)).into_response())
+}
+
+/// Organization creation payload (golden master
+/// `OrganizationRequest`; `group` is required by the backend).
+#[derive(Debug, Deserialize)]
+pub struct CreateOrgBody {
+    /// Organization name.
+    pub name: String,
+    /// Group name.
+    pub group: String,
+}
+
+/// `POST /api/organizations` — creates an organization, makes the
+/// caller a member and the organization their default.
+pub async fn create_organization(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<CreateOrgBody>,
+) -> ApiResult<Response> {
+    let mut user = current_user(&state, &headers).await?;
+    let org = OrganizationRecord {
+        id: auth::new_id(),
+        account_id: user.account_id.clone(),
+        name: body.name.clone(),
+        payload: json!({ "name": body.name, "group": body.group }),
+    };
+    state
+        .store
+        .insert_organization(&org)
+        .await
+        .map_err(internal_error)?;
+    state
+        .store
+        .insert_member(&MemberRecord {
+            id: auth::new_id(),
+            org_id: org.id.clone(),
+            user_id: user.id.clone(),
+            payload: json!({ "role": "admin", "group": body.group }),
+        })
+        .await
+        .map_err(internal_error)?;
+    set_default_org(&state, &mut user, Some(&org.id)).await?;
+    Ok(with_rotated_token(&state, &user, &org))
+}
+
+/// Organization selection payload.
+#[derive(Debug, Deserialize)]
+pub struct SelectOrgBody {
+    /// Organization id to make the default.
+    pub org: String,
+}
+
+/// `POST /api/organizations/select` — makes an existing
+/// organization the caller's default.
+pub async fn select_organization(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<SelectOrgBody>,
+) -> ApiResult<Response> {
+    let mut user = current_user(&state, &headers).await?;
+    let org = state
+        .store
+        .get_organization(&body.org)
+        .await
+        .map_err(internal_error)?
+        .filter(|org| org.account_id == user.account_id)
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "Organization not found"))?;
+    set_default_org(&state, &mut user, Some(&org.id)).await?;
+    Ok(with_rotated_token(&state, &user, &org))
+}
+
+/// `GET /api/organizations/summary` — dashboard counters for the
+/// default organization.
+pub async fn organization_summary(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let user = current_user(&state, &headers).await?;
+    let Some(org_id) = default_org(&user) else {
+        return Err(api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Organization not selected",
+        ));
+    };
+    let devices = state
+        .store
+        .list_devices(&org_id)
+        .await
+        .map_err(internal_error)?;
+    let total = devices.len();
+    let approved = devices
+        .iter()
+        .filter(|d| d.payload.get("isApproved").and_then(Value::as_bool) == Some(true))
+        .count();
+    let connected = devices
+        .iter()
+        .filter(|d| d.payload.get("isConnected").and_then(Value::as_bool) == Some(true))
+        .count();
+    Ok(Json(json!({
+        "devices": { "connected": connected, "approved": approved, "running": 0, "warning": 0, "total": total },
+        "tunnels": { "connected": 0, "warning": 0, "unknown": 0, "total": 0 },
+        "traffic": [],
+    }))
+    .into_response())
+}
+
+/// `GET /api/organizations/{id}`.
+pub async fn get_organization(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let user = current_user(&state, &headers).await?;
+    let org = state
+        .store
+        .get_organization(&id)
+        .await
+        .map_err(internal_error)?
+        .filter(|org| org.account_id == user.account_id)
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "Organization not found"))?;
+    Ok(Json(org_doc(&org)).into_response())
+}
+
+/// `DELETE /api/organizations/{id}`.
+pub async fn delete_organization(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let mut user = current_user(&state, &headers).await?;
+    let org = state
+        .store
+        .get_organization(&id)
+        .await
+        .map_err(internal_error)?
+        .filter(|org| org.account_id == user.account_id)
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "Organization not found"))?;
+    state
+        .store
+        .delete_organization(&org.id)
+        .await
+        .map_err(internal_error)?;
+    if default_org(&user).as_deref() == Some(org.id.as_str()) {
+        set_default_org(&state, &mut user, None).await?;
+    }
+    Ok(StatusCode::OK.into_response())
+}
+
+/// `GET /api/members` — memberships of the default organization,
+/// in the backends' flattened join shape.
+pub async fn list_members(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let user = current_user(&state, &headers).await?;
+    let Some(org_id) = default_org(&user) else {
+        return Err(api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Organization not selected",
+        ));
+    };
+    let org = state
+        .store
+        .get_organization(&org_id)
+        .await
+        .map_err(internal_error)?;
+    let members = state
+        .store
+        .list_members(&org_id)
+        .await
+        .map_err(internal_error)?;
+    let mut docs = Vec::new();
+    for member in &members {
+        let member_user = state
+            .store
+            .get_user_by_id(&member.user_id)
+            .await
+            .map_err(internal_error)?;
+        let (name, email) = match &member_user {
+            Some(u) => {
+                let first = u
+                    .payload
+                    .get("firstName")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let last = u
+                    .payload
+                    .get("lastName")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                (
+                    format!("{first} {last}").trim().to_string(),
+                    u.username.clone(),
+                )
+            }
+            None => (String::new(), String::new()),
+        };
+        docs.push(json!({
+            "_id": member.id,
+            "user__id": member.user_id,
+            "user_name": name,
+            "user_email": email,
+            "to": email,
+            "role": member.payload.get("role").cloned().unwrap_or(Value::Null),
+            "group": member.payload.get("group").cloned().unwrap_or(Value::Null),
+            "organization__id": org_id,
+            "organization_name": org.as_ref().map(|o| o.name.clone()).unwrap_or_default(),
+        }));
+    }
+    Ok(Json(json!(docs)).into_response())
+}
+
+/// `DELETE /api/members/{id}`.
+pub async fn delete_member(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let _user = current_user(&state, &headers).await?;
+    state
+        .store
+        .delete_member(&id)
+        .await
+        .map_err(internal_error)?;
+    Ok(StatusCode::OK.into_response())
+}
+
+/// Renders a registration-token document.
+fn token_doc(token: &TokenRecord) -> Value {
+    let mut doc = token.payload.clone();
+    if let Some(obj) = doc.as_object_mut() {
+        obj.insert("_id".to_string(), json!(token.id));
+        obj.insert("name".to_string(), json!(token.name));
+        obj.insert("org".to_string(), json!(token.org_id));
+    }
+    doc
+}
+
+/// `GET /api/tokens` — the account's device registration tokens.
+pub async fn list_tokens(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let user = current_user(&state, &headers).await?;
+    let tokens = state
+        .store
+        .list_tokens(&user.account_id)
+        .await
+        .map_err(internal_error)?;
+    let docs: Vec<Value> = tokens.iter().map(token_doc).collect();
+    Ok(Json(json!(docs)).into_response())
+}
+
+/// Token creation payload; the token value is server-generated.
+#[derive(Debug, Deserialize)]
+pub struct CreateTokenBody {
+    /// Token name.
+    pub name: String,
+    /// Organization id.
+    pub org: String,
+}
+
+/// `POST /api/tokens`.
+pub async fn create_token(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<CreateTokenBody>,
+) -> ApiResult<Response> {
+    let user = current_user(&state, &headers).await?;
+    let org = state
+        .store
+        .get_organization(&body.org)
+        .await
+        .map_err(internal_error)?
+        .filter(|org| org.account_id == user.account_id)
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "Organization not found"))?;
+    let value = format!("{}{}", auth::new_id(), auth::new_id());
+    let token = TokenRecord {
+        id: auth::new_id(),
+        account_id: user.account_id.clone(),
+        org_id: org.id.clone(),
+        name: body.name.clone(),
+        payload: json!({
+            "name": body.name,
+            "token": value,
+            "org": org.id,
+            "createdAt": iso_now(),
+        }),
+    };
+    state
+        .store
+        .insert_token(&token)
+        .await
+        .map_err(internal_error)?;
+    Ok((StatusCode::CREATED, Json(token_doc(&token))).into_response())
+}
+
+/// `DELETE /api/tokens/{id}`.
+pub async fn delete_token(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let _user = current_user(&state, &headers).await?;
+    state
+        .store
+        .delete_token(&id)
+        .await
+        .map_err(internal_error)?;
+    Ok(StatusCode::OK.into_response())
+}
+
+/// Renders a device document (`_id`, `name`, `org`, payload).
+fn device_doc(device: &crate::store::DeviceRecord) -> Value {
+    let mut doc = device.payload.clone();
+    if let Some(obj) = doc.as_object_mut() {
+        obj.insert("_id".to_string(), json!(device.id));
+        obj.insert("name".to_string(), json!(device.name));
+        obj.insert("org".to_string(), json!(device.org_id));
+    }
+    doc
+}
+
+/// `GET /api/devices` — the default organization's devices.
+/// Fails with HTTP 500 while no default organization is selected
+/// (measured Node behaviour).
+pub async fn list_devices(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let user = current_user(&state, &headers).await?;
+    let Some(org_id) = default_org(&user) else {
+        return Err(api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Organization not selected",
+        ));
+    };
+    let devices = state
+        .store
+        .list_devices(&org_id)
+        .await
+        .map_err(internal_error)?;
+    let docs: Vec<Value> = devices.iter().map(device_doc).collect();
+    Ok(Json(json!(docs)).into_response())
+}
+
+/// Loads a device of the caller's account by id.
+async fn visible_device(
+    state: &AppState,
+    user: &UserRecord,
+    id: &str,
+) -> ApiResult<crate::store::DeviceRecord> {
+    let device = state
+        .store
+        .get_device(id)
+        .await
+        .map_err(internal_error)?
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "Device not found"))?;
+    let org = state
+        .store
+        .get_organization(&device.org_id)
+        .await
+        .map_err(internal_error)?;
+    match org {
+        Some(org) if org.account_id == user.account_id => Ok(device),
+        _ => Err(api_error(StatusCode::NOT_FOUND, "Device not found")),
+    }
+}
+
+/// `GET /api/devices/{id}`.
+pub async fn get_device(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let user = current_user(&state, &headers).await?;
+    let device = visible_device(&state, &user, &id).await?;
+    Ok(Json(device_doc(&device)).into_response())
+}
+
+/// `PUT /api/devices/{id}` — merges the request body into the
+/// device document (approval sends `{isApproved: true}`).
+pub async fn update_device(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> ApiResult<Response> {
+    let user = current_user(&state, &headers).await?;
+    let mut device = visible_device(&state, &user, &id).await?;
+    if let (Some(doc), Some(patch)) = (device.payload.as_object_mut(), body.as_object()) {
+        for (key, value) in patch {
+            doc.insert(key.clone(), value.clone());
+        }
+    }
+    if let Some(name) = device.payload.get("name").and_then(Value::as_str) {
+        device.name = name.to_string();
+    }
+    state
+        .store
+        .update_device(&device)
+        .await
+        .map_err(internal_error)?;
+    Ok(Json(device_doc(&device)).into_response())
+}
+
+/// `DELETE /api/devices/{id}`.
+pub async fn delete_device(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let user = current_user(&state, &headers).await?;
+    let device = visible_device(&state, &user, &id).await?;
+    state
+        .store
+        .delete_device(&device.id)
+        .await
+        .map_err(internal_error)?;
+    Ok(StatusCode::OK.into_response())
+}
+
+/// `POST /api/devices/{id}/apply` — applies pending configuration.
+/// Until the agent channel exists (Phase 4) there is nothing to
+/// push, so the current document is returned unchanged.
+pub async fn apply_device(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let user = current_user(&state, &headers).await?;
+    let device = visible_device(&state, &user, &id).await?;
+    Ok(Json(device_doc(&device)).into_response())
+}
+
+/// Current UTC time as an ISO-8601 string (seconds precision).
+fn iso_now() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.000Z",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+/// Days-from-epoch → (year, month, day), Howard Hinnant's
+/// algorithm.
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// Account selection payload.
+#[derive(Debug, Deserialize)]
+pub struct SelectAccountBody {
+    /// Account id to make the active one.
+    pub account: String,
+}
+
+/// `POST /api/accounts/select` — makes an account the caller's
+/// active account; answers 201 with a rotated JWT, like
+/// organization selection.
+pub async fn select_account(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<SelectAccountBody>,
+) -> ApiResult<Response> {
+    let user = current_user(&state, &headers).await?;
+    let account = state
+        .store
+        .get_account(&body.account)
+        .await
+        .map_err(internal_error)?
+        .filter(|account| account.id == user.account_id)
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "Account not found"))?;
+    let mut doc = account.payload.clone();
+    if let Some(obj) = doc.as_object_mut() {
+        obj.insert("_id".to_string(), json!(account.id));
+        obj.insert("name".to_string(), json!(account.name));
+    }
+    let mut response = (StatusCode::CREATED, Json(doc)).into_response();
+    // Carry the current default organization into the new token
+    // when it belongs to this account.
+    let (org_id, org_name) = match default_org(&user) {
+        Some(id) => match state.store.get_organization(&id).await {
+            Ok(Some(org)) if org.account_id == account.id => (Some(org.id), Some(org.name)),
+            _ => (None, None),
+        },
+        None => (None, None),
+    };
+    if let Ok(token) = auth::issue_access_token(
+        &state.config.user_token_secret(),
+        &user.id,
+        &user.username,
+        user.payload
+            .get("admin")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        org_id,
+        org_name,
+        Some(account.id.clone()),
+        Some(account.name.clone()),
+        state.config.user_token_expiration(),
+    ) {
+        if let Ok(value) = token.parse() {
+            response.headers_mut().insert("Refresh-JWT", value);
+        }
+    }
+    Ok(response)
+}
