@@ -164,6 +164,113 @@ pub fn App() -> Element {
     }
 }
 
+/// Captcha policy learned from `GET /api/public/config`.
+///
+/// Until the policy is known the challenge is treated as enforced,
+/// mirroring the fork backend's own React client.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CaptchaPolicy {
+    /// The public configuration has been fetched (or the fetch failed;
+    /// a failed fetch means "not enforced", for the official backend,
+    /// which has no such endpoint).
+    ready: bool,
+    /// The backend requires a captcha token.
+    enforced: bool,
+}
+
+/// JavaScript driving the Cloudflare Turnstile widget: loads the
+/// Turnstile API once, renders the widget into `#turnstile-container`
+/// and forwards every token (or an empty string on expiry/error) to
+/// Rust through the eval channel. The site key arrives over the same
+/// channel.
+const TURNSTILE_JS: &str = r#"
+const sitekey = await dioxus.recv();
+if (!window.__reflexionTsLoad) {
+    window.__reflexionTsLoad = new Promise((resolve, reject) => {
+        const script = document.createElement('script');
+        script.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+        script.async = true;
+        script.onload = () => resolve();
+        script.onerror = () => reject(new Error('turnstile failed to load'));
+        document.head.appendChild(script);
+    });
+}
+await window.__reflexionTsLoad;
+const el = document.getElementById('turnstile-container');
+if (el && window.turnstile) {
+    if (window.__reflexionTsWidget !== undefined) {
+        try { window.turnstile.remove(window.__reflexionTsWidget); } catch (e) {}
+        window.__reflexionTsWidget = undefined;
+    }
+    el.innerHTML = '';
+    window.__reflexionTsWidget = window.turnstile.render(el, {
+        sitekey: sitekey,
+        callback: t => dioxus.send(t),
+        'expired-callback': () => dioxus.send(''),
+        'error-callback': () => dioxus.send(''),
+    });
+}
+"#;
+
+/// Cloudflare Turnstile challenge for the login and registration
+/// forms. Fetches the captcha policy from the backend's public
+/// configuration; when the backend enforces a captcha, renders the
+/// widget and keeps the current token in `token`. Changing
+/// `reset_key` re-renders the widget (tokens are single-use, so a
+/// failed attempt needs a fresh one). When the public configuration
+/// cannot be fetched — the official backend has no such endpoint —
+/// the captcha is treated as not enforced.
+#[component]
+fn TurnstileChallenge(
+    base_url: Signal<String>,
+    policy: Signal<CaptchaPolicy>,
+    token: Signal<String>,
+    reset_key: Signal<u32>,
+) -> Element {
+    let mut policy = policy;
+    let mut token = token;
+    use_effect(move || {
+        let generation = *reset_key.read();
+        let target = base_url.read().clone();
+        spawn(async move {
+            let mut client = ApiClient::with_options(target, true);
+            let config = client.public_config().await.ok();
+            let enforced = config.as_ref().is_some_and(|cfg| {
+                cfg.captcha_enforced
+                    .unwrap_or(cfg.captcha_site_key.is_some())
+            });
+            let site_key = config
+                .as_ref()
+                .and_then(|cfg| cfg.captcha_site_key.clone())
+                .filter(|key| !key.is_empty());
+            policy.set(CaptchaPolicy {
+                ready: true,
+                enforced,
+            });
+            if !enforced {
+                return;
+            }
+            let Some(site_key) = site_key else {
+                return;
+            };
+            token.set(String::new());
+            let mut eval = document::eval(TURNSTILE_JS);
+            if eval.send(site_key).is_err() {
+                return;
+            }
+            while let Ok(value) = eval.recv::<String>().await {
+                if *reset_key.read() != generation {
+                    break;
+                }
+                token.set(value);
+            }
+        });
+    });
+    rsx! {
+        div { id: "turnstile-container" }
+    }
+}
+
 /// Login form: backend base URL, user name and password.
 #[component]
 fn LoginScreen(session: Signal<Option<Session>>) -> Element {
@@ -173,6 +280,12 @@ fn LoginScreen(session: Signal<Option<Session>>) -> Element {
     let mut error = use_signal(|| Option::<String>::None);
     let mut busy = use_signal(|| false);
     let mut show_register = use_signal(|| false);
+    let captcha_policy = use_signal(|| CaptchaPolicy {
+        ready: false,
+        enforced: true,
+    });
+    let captcha_token = use_signal(String::new);
+    let mut captcha_reset = use_signal(|| 0_u32);
 
     if *show_register.read() {
         return rsx! { RegisterScreen { base_url, show_register } };
@@ -187,9 +300,17 @@ fn LoginScreen(session: Signal<Option<Session>>) -> Element {
         error.set(None);
         let credentials = (username.read().clone(), password.read().clone());
         let target = base_url.read().clone();
+        let captcha = {
+            let token = captcha_token.read().clone();
+            if token.is_empty() {
+                None
+            } else {
+                Some(token)
+            }
+        };
         spawn(async move {
             let mut client = ApiClient::with_options(target.clone(), true);
-            match client.login(&credentials.0, &credentials.1).await {
+            match client.login(&credentials.0, &credentials.1, captcha).await {
                 Ok(response) => {
                     let stored = Session {
                         base_url: target,
@@ -202,6 +323,10 @@ fn LoginScreen(session: Signal<Option<Session>>) -> Element {
                 }
                 Err(problem) => {
                     error.set(Some(problem.to_string()));
+                    // The captcha token was consumed by the attempt;
+                    // render a fresh widget for the next one.
+                    let next = *captcha_reset.read() + 1;
+                    captcha_reset.set(next);
                 }
             }
             busy.set(false);
@@ -230,10 +355,19 @@ fn LoginScreen(session: Signal<Option<Session>>) -> Element {
                     oninput: move |event| password.set(event.value()),
                 }
             }
+            TurnstileChallenge {
+                base_url,
+                policy: captcha_policy,
+                token: captcha_token,
+                reset_key: captcha_reset,
+            }
             if let Some(message) = error.read().clone() {
                 p { class: "error", "{message}" }
             }
-            button { r#type: "submit", disabled: *busy.read(),
+            button {
+                r#type: "submit",
+                disabled: *busy.read() || !captcha_policy.read().ready
+                    || (captcha_policy.read().enforced && captcha_token.read().is_empty()),
                 if *busy.read() { "Logging in..." } else { "Log in" }
             }
             p {
@@ -1921,6 +2055,12 @@ fn RegisterScreen(base_url: Signal<String>, show_register: Signal<bool>) -> Elem
     let mut company_size = use_signal(String::new);
     let mut service_type = use_signal(String::new);
     let mut num_sites = use_signal(String::new);
+    let captcha_policy = use_signal(|| CaptchaPolicy {
+        ready: false,
+        enforced: true,
+    });
+    let captcha_token = use_signal(String::new);
+    let mut captcha_reset = use_signal(|| 0_u32);
     let mut verify_id = use_signal(String::new);
     let mut verify_token = use_signal(String::new);
     let mut message = use_signal(|| Option::<String>::None);
@@ -1942,6 +2082,14 @@ fn RegisterScreen(base_url: Signal<String>, show_register: Signal<bool>) -> Elem
                 service_type.read().clone(),
                 num_sites.read().clone(),
             );
+            let captcha = {
+                let token = captcha_token.read().clone();
+                if token.is_empty() {
+                    None
+                } else {
+                    Some(token)
+                }
+            };
             error.set(None);
             spawn(async move {
                 let mut client = ApiClient::with_options(target, true);
@@ -1956,6 +2104,7 @@ fn RegisterScreen(base_url: Signal<String>, show_register: Signal<bool>) -> Elem
                     company_size: fields.7,
                     service_type: fields.8,
                     num_sites: fields.9,
+                    captcha,
                 };
                 match client.register(&request).await
                 {
@@ -1963,7 +2112,13 @@ fn RegisterScreen(base_url: Signal<String>, show_register: Signal<bool>) -> Elem
                         "Registered. Open the verification link in your e-mail, then enter its id and token below."
                             .to_string(),
                     )),
-                    Err(problem) => error.set(Some(problem.to_string())),
+                    Err(problem) => {
+                        error.set(Some(problem.to_string()));
+                        // The captcha token was consumed by the attempt;
+                        // render a fresh widget for the next one.
+                        let next = *captcha_reset.read() + 1;
+                        captcha_reset.set(next);
+                    }
                 }
             });
         }
@@ -2052,7 +2207,18 @@ fn RegisterScreen(base_url: Signal<String>, show_register: Signal<bool>) -> Elem
                     oninput: move |event| num_sites.set(event.value()),
                 }
             }
-            button { r#type: "submit", "Register" }
+            TurnstileChallenge {
+                base_url,
+                policy: captcha_policy,
+                token: captcha_token,
+                reset_key: captcha_reset,
+            }
+            button {
+                r#type: "submit",
+                disabled: !captcha_policy.read().ready
+                    || (captcha_policy.read().enforced && captcha_token.read().is_empty()),
+                "Register"
+            }
         }
         form { class: "card", onsubmit: verify,
             h3 { "Verify account" }

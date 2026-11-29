@@ -17,8 +17,8 @@
 
 use crate::models::{
     Account, ApproveDeviceRequest, Device, InviteMemberRequest, InviteMemberResponse, LoginRequest,
-    LoginResponse, Member, OrgSummary, Organization, OrganizationRequest, RegisterRequest,
-    SelectOrganizationRequest, Token, TokenRequest, Tunnel,
+    LoginResponse, Member, OrgSummary, Organization, OrganizationRequest, PublicConfig,
+    RegisterRequest, SelectOrganizationRequest, Token, TokenRequest, Tunnel,
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -162,10 +162,12 @@ impl ApiClient {
         &mut self,
         username: &str,
         password: &str,
+        captcha: Option<String>,
     ) -> Result<LoginResponse, ApiError> {
         let request = LoginRequest {
             username: username.to_string(),
             password: password.to_string(),
+            captcha,
         };
         let body: LoginResponse = self
             .request_json(reqwest::Method::POST, "/api/users/login", Some(&request))
@@ -174,6 +176,14 @@ impl ApiClient {
             return Err(ApiError::MissingToken);
         }
         Ok(body)
+    }
+
+    /// Fetches the public server configuration (`GET /api/public/config`),
+    /// which reports whether the backend enforces a captcha on login and
+    /// registration. The official backend has no such endpoint, so callers
+    /// treat an error as "captcha not enforced".
+    pub async fn public_config(&mut self) -> Result<PublicConfig, ApiError> {
+        self.get_json("/api/public/config").await
     }
 
     /// Lists all devices visible to the logged-in user.

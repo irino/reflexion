@@ -16,6 +16,26 @@ pub struct LoginRequest {
     pub username: String,
     /// Account password.
     pub password: String,
+    /// Cloudflare Turnstile token. Sent only when the backend enforces
+    /// a captcha (see [`PublicConfig`]); omitted otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub captcha: Option<String>,
+}
+
+/// Public server configuration from `GET /api/public/config`.
+///
+/// Served without authentication so the login and registration forms
+/// can learn whether the backend enforces a captcha. The official
+/// backend has no such endpoint; callers treat a failed fetch as
+/// "captcha not enforced".
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+pub struct PublicConfig {
+    /// Turnstile site key, when the backend has one configured.
+    #[serde(rename = "captchaSiteKey", default)]
+    pub captcha_site_key: Option<String>,
+    /// Whether login and registration require a captcha token.
+    #[serde(rename = "captchaEnforced", default)]
+    pub captcha_enforced: Option<bool>,
 }
 
 /// Body of a successful login response.
@@ -565,6 +585,10 @@ pub struct RegisterRequest {
     /// backend; serialized as `numSites`).
     #[serde(rename = "numSites")]
     pub num_sites: String,
+    /// Cloudflare Turnstile token. Sent only when the backend enforces
+    /// a captcha (see [`PublicConfig`]); omitted otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub captcha: Option<String>,
 }
 
 #[cfg(test)]
@@ -605,6 +629,7 @@ mod completion_tests {
             company_size: "1-10".to_string(),
             service_type: "Network services".to_string(),
             num_sites: "3".to_string(),
+            captcha: None,
         };
         let value = serde_json::to_value(&request).unwrap();
         assert_eq!(value["userFirstName"], "A");
@@ -613,6 +638,7 @@ mod completion_tests {
         assert_eq!(value["companySize"], "1-10");
         assert_eq!(value["serviceType"], "Network services");
         assert_eq!(value["numSites"], "3");
+        assert!(value.get("captcha").is_none());
     }
 
     #[test]
