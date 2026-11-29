@@ -1,0 +1,10 @@
+[package]
+name = "embed-system"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rusqlite = { version = "0.37" }
+
+[profile.release]
+debug = false
