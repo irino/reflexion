@@ -1,0 +1,2147 @@
+//! Generic document resources (Phase 3 completion): the
+//! golden master's long tail of organization- and
+//! account-scoped document collections — path labels, peers,
+//! link monitors, VRRP groups, the policy families,
+//! notifications and their configuration, access tokens,
+//! invoices, jobs, tunnels, the app store and application
+//! identifications — backed by the store's generic documents
+//! table.
+//!
+//! Conventions follow the shapes measured on the fork: list
+//! answers are arrays of the caller's scope, a create answers
+//! 201 with the stored document, documents carry `_id` (and
+//! `org` for organization-scoped ones), updates merge the
+//! request body's fields into the stored document, and a
+//! delete answers 200 with an empty body.
+//!
+//! Deliberate approximations, recorded in PLAN.md: policy
+//! `/meta` answers an empty object (the fork's field metadata
+//! is not reproduced), jobs are the records this backend
+//! persists for its own apply operations (its job queue is
+//! in-memory), and runtime device sub-resources that the fork
+//! proxies to the device answer through the Phase 4 channel
+//! only where a direct mapping exists.
+
+use crate::app::{api_error, internal_error, AppState};
+use crate::auth;
+use crate::resources::{current_user, default_org};
+use crate::store::{DocRecord, UserRecord};
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+type ApiResult<T> = Result<T, (StatusCode, Json<Value>)>;
+
+/// Which scope a collection belongs to.
+#[derive(Clone, Copy, PartialEq)]
+enum Scope {
+    /// Documents of the caller's default organization.
+    Org,
+    /// Documents of the caller's account.
+    Account,
+}
+
+/// Renders a stored document with its `_id` (and `org`).
+fn doc_json(doc: &DocRecord) -> Value {
+    let mut out = doc.payload.clone();
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("_id".to_string(), json!(doc.id));
+        if !doc.org_id.is_empty() {
+            obj.insert("org".to_string(), json!(doc.org_id));
+        }
+    }
+    out
+}
+
+/// Resolves the caller and the scope key for a collection.
+async fn scoped(
+    state: &AppState,
+    headers: &HeaderMap,
+    scope: Scope,
+) -> ApiResult<(UserRecord, String, String)> {
+    let user = current_user(state, headers).await?;
+    match scope {
+        Scope::Org => {
+            let org_id = default_org(&user).ok_or_else(|| {
+                api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Organization not selected",
+                )
+            })?;
+            Ok((user.clone(), org_id, user.account_id.clone()))
+        }
+        Scope::Account => {
+            let account_id = user.account_id.clone();
+            Ok((user, String::new(), account_id))
+        }
+    }
+}
+
+/// Lists one collection in the caller's scope.
+async fn list_coll(
+    state: &AppState,
+    headers: &HeaderMap,
+    collection: &str,
+    scope: Scope,
+) -> ApiResult<Response> {
+    let (_user, org_id, account_id) = scoped(state, headers, scope).await?;
+    let docs = state
+        .store
+        .list_docs(collection, &org_id, &account_id)
+        .await
+        .map_err(internal_error)?;
+    let out: Vec<Value> = docs.iter().map(doc_json).collect();
+    Ok(Json(json!(out)).into_response())
+}
+
+/// Creates a document in one collection; answers 201.
+async fn create_coll(
+    state: &AppState,
+    headers: &HeaderMap,
+    collection: &str,
+    scope: Scope,
+    mut body: Value,
+) -> ApiResult<Response> {
+    let (_user, org_id, account_id) = scoped(state, headers, scope).await?;
+    if !body.is_object() {
+        body = json!({ "value": body });
+    }
+    let doc = DocRecord {
+        id: auth::new_id(),
+        collection: collection.to_string(),
+        org_id,
+        account_id,
+        payload: body,
+    };
+    state.store.insert_doc(&doc).await.map_err(internal_error)?;
+    Ok((StatusCode::CREATED, Json(doc_json(&doc))).into_response())
+}
+
+/// Loads one document of a collection, checking the scope.
+async fn load_coll(
+    state: &AppState,
+    user: &UserRecord,
+    collection: &str,
+    scope: Scope,
+    id: &str,
+) -> ApiResult<DocRecord> {
+    let doc = state
+        .store
+        .get_doc(collection, id)
+        .await
+        .map_err(internal_error)?
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "Document not found"))?;
+    let visible = match scope {
+        Scope::Org => {
+            default_org(user)
+                .map(|org| org == doc.org_id)
+                .unwrap_or(false)
+                && doc.account_id == user.account_id
+        }
+        Scope::Account => doc.account_id == user.account_id,
+    };
+    if !visible {
+        return Err(api_error(StatusCode::NOT_FOUND, "Document not found"));
+    }
+    Ok(doc)
+}
+
+/// Answers one document of a collection.
+async fn get_coll(
+    state: &AppState,
+    headers: &HeaderMap,
+    collection: &str,
+    scope: Scope,
+    id: &str,
+) -> ApiResult<Response> {
+    let user = current_user(state, headers).await?;
+    let doc = load_coll(state, &user, collection, scope, id).await?;
+    Ok(Json(doc_json(&doc)).into_response())
+}
+
+/// Merges the body's fields into one document; answers it.
+async fn update_coll(
+    state: &AppState,
+    headers: &HeaderMap,
+    collection: &str,
+    scope: Scope,
+    id: &str,
+    body: Value,
+) -> ApiResult<Response> {
+    let user = current_user(state, headers).await?;
+    let mut doc = load_coll(state, &user, collection, scope, id).await?;
+    merge(&mut doc.payload, &body);
+    state
+        .store
+        .replace_doc(&doc)
+        .await
+        .map_err(internal_error)?;
+    Ok(Json(doc_json(&doc)).into_response())
+}
+
+/// Deletes one document; answers 200 with an empty body.
+async fn delete_coll(
+    state: &AppState,
+    headers: &HeaderMap,
+    collection: &str,
+    scope: Scope,
+    id: &str,
+) -> ApiResult<Response> {
+    let user = current_user(state, headers).await?;
+    let doc = load_coll(state, &user, collection, scope, id).await?;
+    state
+        .store
+        .delete_doc(collection, &doc.id)
+        .await
+        .map_err(internal_error)?;
+    Ok(StatusCode::OK.into_response())
+}
+
+/// Shallow-merges `body`'s fields into `target`.
+fn merge(target: &mut Value, body: &Value) {
+    if let (Some(t), Some(b)) = (target.as_object_mut(), body.as_object()) {
+        for (key, value) in b {
+            if key != "_id" && key != "org" {
+                t.insert(key.clone(), value.clone());
+            }
+        }
+    }
+}
+
+/// Reads a singleton document (the first of its collection in
+/// scope), answering `default` when none is stored.
+async fn singleton_get(
+    state: &AppState,
+    headers: &HeaderMap,
+    collection: &str,
+    scope: Scope,
+    default: Value,
+) -> ApiResult<Response> {
+    let (_user, org_id, account_id) = scoped(state, headers, scope).await?;
+    let docs = state
+        .store
+        .list_docs(collection, &org_id, &account_id)
+        .await
+        .map_err(internal_error)?;
+    match docs.into_iter().next() {
+        Some(doc) => Ok(Json(doc_json(&doc)).into_response()),
+        None => Ok(Json(default).into_response()),
+    }
+}
+
+/// Replaces a singleton document with the request body.
+async fn singleton_put(
+    state: &AppState,
+    headers: &HeaderMap,
+    collection: &str,
+    scope: Scope,
+    body: Value,
+) -> ApiResult<Response> {
+    let (_user, org_id, account_id) = scoped(state, headers, scope).await?;
+    let docs = state
+        .store
+        .list_docs(collection, &org_id, &account_id)
+        .await
+        .map_err(internal_error)?;
+    let doc = match docs.into_iter().next() {
+        Some(mut doc) => {
+            doc.payload = body;
+            state
+                .store
+                .replace_doc(&doc)
+                .await
+                .map_err(internal_error)?;
+            doc
+        }
+        None => {
+            let doc = DocRecord {
+                id: auth::new_id(),
+                collection: collection.to_string(),
+                org_id,
+                account_id,
+                payload: body,
+            };
+            state.store.insert_doc(&doc).await.map_err(internal_error)?;
+            doc
+        }
+    };
+    Ok(Json(doc_json(&doc)).into_response())
+}
+
+// ----------------------------------------------------------------
+// Path labels
+// ----------------------------------------------------------------
+
+/// `GET /api/pathlabels`.
+pub async fn list_pathlabels(State(s): State<Arc<AppState>>, h: HeaderMap) -> ApiResult<Response> {
+    list_coll(&s, &h, "pathlabels", Scope::Org).await
+}
+
+/// `POST /api/pathlabels`.
+pub async fn create_pathlabel(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Json(b): Json<Value>,
+) -> ApiResult<Response> {
+    create_coll(&s, &h, "pathlabels", Scope::Org, b).await
+}
+
+/// `GET /api/pathlabels/{id}`.
+pub async fn get_pathlabel(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    get_coll(&s, &h, "pathlabels", Scope::Org, &id).await
+}
+
+/// `PUT /api/pathlabels/{id}`.
+pub async fn update_pathlabel(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Json(b): Json<Value>,
+) -> ApiResult<Response> {
+    update_coll(&s, &h, "pathlabels", Scope::Org, &id, b).await
+}
+
+/// `DELETE /api/pathlabels/{id}`.
+pub async fn delete_pathlabel(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    delete_coll(&s, &h, "pathlabels", Scope::Org, &id).await
+}
+
+// ----------------------------------------------------------------
+// Peers
+// ----------------------------------------------------------------
+
+/// `GET /api/peers`.
+pub async fn list_peers(State(s): State<Arc<AppState>>, h: HeaderMap) -> ApiResult<Response> {
+    list_coll(&s, &h, "peers", Scope::Org).await
+}
+
+/// `POST /api/peers`.
+pub async fn create_peer(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Json(b): Json<Value>,
+) -> ApiResult<Response> {
+    create_coll(&s, &h, "peers", Scope::Org, b).await
+}
+
+/// `PUT /api/peers/{id}`.
+pub async fn update_peer(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Json(b): Json<Value>,
+) -> ApiResult<Response> {
+    update_coll(&s, &h, "peers", Scope::Org, &id, b).await
+}
+
+/// `DELETE /api/peers/{id}`.
+pub async fn delete_peer(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    delete_coll(&s, &h, "peers", Scope::Org, &id).await
+}
+
+// ----------------------------------------------------------------
+// Link monitors (the fork's addition over upstream)
+// ----------------------------------------------------------------
+
+/// `GET /api/linkmonitors`.
+pub async fn list_linkmonitors(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+) -> ApiResult<Response> {
+    list_coll(&s, &h, "linkmonitors", Scope::Org).await
+}
+
+/// `POST /api/linkmonitors`.
+pub async fn create_linkmonitor(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Json(b): Json<Value>,
+) -> ApiResult<Response> {
+    create_coll(&s, &h, "linkmonitors", Scope::Org, b).await
+}
+
+/// `GET /api/linkmonitors/{id}`.
+pub async fn get_linkmonitor(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    get_coll(&s, &h, "linkmonitors", Scope::Org, &id).await
+}
+
+/// `PUT /api/linkmonitors/{id}`.
+pub async fn update_linkmonitor(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Json(b): Json<Value>,
+) -> ApiResult<Response> {
+    update_coll(&s, &h, "linkmonitors", Scope::Org, &id, b).await
+}
+
+/// `DELETE /api/linkmonitors/{id}`.
+pub async fn delete_linkmonitor(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    delete_coll(&s, &h, "linkmonitors", Scope::Org, &id).await
+}
+
+// ----------------------------------------------------------------
+// VRRP groups
+// ----------------------------------------------------------------
+
+/// `GET /api/vrrp`.
+pub async fn list_vrrp(State(s): State<Arc<AppState>>, h: HeaderMap) -> ApiResult<Response> {
+    list_coll(&s, &h, "vrrp", Scope::Org).await
+}
+
+/// `POST /api/vrrp`.
+pub async fn create_vrrp(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Json(b): Json<Value>,
+) -> ApiResult<Response> {
+    create_coll(&s, &h, "vrrp", Scope::Org, b).await
+}
+
+/// `GET /api/vrrp/{id}`.
+pub async fn get_vrrp(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    get_coll(&s, &h, "vrrp", Scope::Org, &id).await
+}
+
+/// `PUT /api/vrrp/{id}`.
+pub async fn update_vrrp(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Json(b): Json<Value>,
+) -> ApiResult<Response> {
+    update_coll(&s, &h, "vrrp", Scope::Org, &id, b).await
+}
+
+/// `DELETE /api/vrrp/{id}`.
+pub async fn delete_vrrp(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    delete_coll(&s, &h, "vrrp", Scope::Org, &id).await
+}
+
+/// `GET /api/vrrp/deviceVrrpInterfaces` — the interfaces of
+/// the caller's devices that can carry VRRP. With no device
+/// runtime state this is the stored groups' interfaces.
+pub async fn vrrp_device_interfaces(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+) -> ApiResult<Response> {
+    let (_u, org_id, account_id) = scoped(&s, &h, Scope::Org).await?;
+    let docs = s
+        .store
+        .list_docs("vrrp", &org_id, &account_id)
+        .await
+        .map_err(internal_error)?;
+    let mut out = Vec::new();
+    for doc in &docs {
+        if let Some(interfaces) = doc.payload.get("interfaces").and_then(Value::as_array) {
+            out.extend(interfaces.iter().cloned());
+        }
+    }
+    Ok(Json(json!(out)).into_response())
+}
+
+/// `GET /api/vrrp/status` — runtime status per group; this
+/// backend keeps no VRRP runtime, so groups report their
+/// stored state or `Initialize`.
+pub async fn vrrp_status(State(s): State<Arc<AppState>>, h: HeaderMap) -> ApiResult<Response> {
+    let (_u, org_id, account_id) = scoped(&s, &h, Scope::Org).await?;
+    let docs = s
+        .store
+        .list_docs("vrrp", &org_id, &account_id)
+        .await
+        .map_err(internal_error)?;
+    let out: Vec<Value> = docs
+        .iter()
+        .map(|doc| {
+            json!({
+                "_id": doc.id,
+                "state": doc.payload.get("state").cloned().unwrap_or(json!("Initialize")),
+            })
+        })
+        .collect();
+    Ok(Json(json!(out)).into_response())
+}
+
+// ----------------------------------------------------------------
+// Policy families (firewall / ML / QoS): CRUD plus the fork's
+// /list and /meta companions.
+// ----------------------------------------------------------------
+
+macro_rules! policy_family {
+    ($collection:literal,
+     $list:ident, $create:ident, $get:ident, $update:ident, $delete:ident,
+     $list_view:ident, $meta:ident) => {
+        /// Lists the family's policies.
+        pub async fn $list(State(s): State<Arc<AppState>>, h: HeaderMap) -> ApiResult<Response> {
+            list_coll(&s, &h, $collection, Scope::Org).await
+        }
+        /// Creates one policy.
+        pub async fn $create(
+            State(s): State<Arc<AppState>>,
+            h: HeaderMap,
+            Json(b): Json<Value>,
+        ) -> ApiResult<Response> {
+            create_coll(&s, &h, $collection, Scope::Org, b).await
+        }
+        /// Answers one policy.
+        pub async fn $get(
+            State(s): State<Arc<AppState>>,
+            h: HeaderMap,
+            Path(id): Path<String>,
+        ) -> ApiResult<Response> {
+            get_coll(&s, &h, $collection, Scope::Org, &id).await
+        }
+        /// Updates one policy.
+        pub async fn $update(
+            State(s): State<Arc<AppState>>,
+            h: HeaderMap,
+            Path(id): Path<String>,
+            Json(b): Json<Value>,
+        ) -> ApiResult<Response> {
+            update_coll(&s, &h, $collection, Scope::Org, &id, b).await
+        }
+        /// Deletes one policy.
+        pub async fn $delete(
+            State(s): State<Arc<AppState>>,
+            h: HeaderMap,
+            Path(id): Path<String>,
+        ) -> ApiResult<Response> {
+            delete_coll(&s, &h, $collection, Scope::Org, &id).await
+        }
+        /// The fork's `/list` view: the same documents.
+        pub async fn $list_view(
+            State(s): State<Arc<AppState>>,
+            h: HeaderMap,
+        ) -> ApiResult<Response> {
+            list_coll(&s, &h, $collection, Scope::Org).await
+        }
+        /// The fork's `/meta` view: field metadata. Not
+        /// reproduced (see the module note); answers an empty
+        /// object, which the schema allows.
+        pub async fn $meta(State(s): State<Arc<AppState>>, h: HeaderMap) -> ApiResult<Response> {
+            let _ = current_user(&s, &h).await?;
+            Ok(Json(json!({})).into_response())
+        }
+    };
+}
+
+policy_family!(
+    "firewallpolicies",
+    list_firewallpolicies,
+    create_firewallpolicy,
+    get_firewallpolicy,
+    update_firewallpolicy,
+    delete_firewallpolicy,
+    list_firewallpolicies_view,
+    meta_firewallpolicies
+);
+policy_family!(
+    "mlpolicies",
+    list_mlpolicies,
+    create_mlpolicy,
+    get_mlpolicy,
+    update_mlpolicy,
+    delete_mlpolicy,
+    list_mlpolicies_view,
+    meta_mlpolicies
+);
+policy_family!(
+    "qospolicies",
+    list_qospolicies,
+    create_qospolicy,
+    get_qospolicy,
+    update_qospolicy,
+    delete_qospolicy,
+    list_qospolicies_view,
+    meta_qospolicies
+);
+
+/// `GET /api/qosTrafficMap` — the organization's QoS traffic
+/// map singleton (empty until first written).
+pub async fn get_qos_traffic_map(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+) -> ApiResult<Response> {
+    singleton_get(&s, &h, "qosTrafficMap", Scope::Org, json!({})).await
+}
+
+/// `PUT /api/qosTrafficMap`.
+pub async fn put_qos_traffic_map(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Json(b): Json<Value>,
+) -> ApiResult<Response> {
+    singleton_put(&s, &h, "qosTrafficMap", Scope::Org, b).await
+}
+
+// ----------------------------------------------------------------
+// Notifications and their configuration
+// ----------------------------------------------------------------
+
+/// `GET /api/notifications`.
+pub async fn list_notifications(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+) -> ApiResult<Response> {
+    list_coll(&s, &h, "notifications", Scope::Org).await
+}
+
+/// `PUT /api/notifications` — merges each given notification
+/// (an array of `{_id, ...}` updates, as the UI sends when
+/// marking notifications read).
+pub async fn update_notifications(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Json(b): Json<Value>,
+) -> ApiResult<Response> {
+    let user = current_user(&s, &h).await?;
+    let items: Vec<Value> = match &b {
+        Value::Array(items) => items.clone(),
+        Value::Object(_) => vec![b.clone()],
+        _ => Vec::new(),
+    };
+    for item in &items {
+        if let Some(id) = item.get("_id").and_then(Value::as_str) {
+            if let Ok(mut doc) = load_coll(&s, &user, "notifications", Scope::Org, id).await {
+                merge(&mut doc.payload, item);
+                s.store.replace_doc(&doc).await.map_err(internal_error)?;
+            }
+        }
+    }
+    list_coll(&s, &h, "notifications", Scope::Org).await
+}
+
+/// `DELETE /api/notifications` — clears the organization's
+/// notifications.
+pub async fn clear_notifications(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+) -> ApiResult<Response> {
+    let (_u, org_id, _a) = scoped(&s, &h, Scope::Org).await?;
+    s.store
+        .delete_docs("notifications", &org_id)
+        .await
+        .map_err(internal_error)?;
+    Ok(StatusCode::OK.into_response())
+}
+
+/// `PUT /api/notifications/{id}`.
+pub async fn update_notification(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Json(b): Json<Value>,
+) -> ApiResult<Response> {
+    update_coll(&s, &h, "notifications", Scope::Org, &id, b).await
+}
+
+/// `GET /api/notificationsConf` — the organization's
+/// notification settings singleton.
+pub async fn get_notifications_conf(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+) -> ApiResult<Response> {
+    singleton_get(&s, &h, "notificationsConf", Scope::Org, json!({})).await
+}
+
+/// `PUT /api/notificationsConf`.
+pub async fn put_notifications_conf(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Json(b): Json<Value>,
+) -> ApiResult<Response> {
+    singleton_put(&s, &h, "notificationsConf", Scope::Org, b).await
+}
+
+/// Reads one field of the notifications configuration
+/// singleton (`emails` / `webhooks`).
+async fn notifications_conf_field(
+    state: &AppState,
+    headers: &HeaderMap,
+    field: &str,
+) -> ApiResult<Response> {
+    let (_u, org_id, account_id) = scoped(state, headers, Scope::Org).await?;
+    let docs = state
+        .store
+        .list_docs("notificationsConf", &org_id, &account_id)
+        .await
+        .map_err(internal_error)?;
+    let value = docs
+        .into_iter()
+        .next()
+        .and_then(|doc| doc.payload.get(field).cloned())
+        .unwrap_or(json!({}));
+    Ok(Json(value).into_response())
+}
+
+/// Writes one field of the notifications configuration
+/// singleton.
+async fn put_notifications_conf_field(
+    state: &AppState,
+    headers: &HeaderMap,
+    field: &str,
+    body: Value,
+) -> ApiResult<Response> {
+    let (_u, org_id, account_id) = scoped(state, headers, Scope::Org).await?;
+    let docs = state
+        .store
+        .list_docs("notificationsConf", &org_id, &account_id)
+        .await
+        .map_err(internal_error)?;
+    let mut doc = match docs.into_iter().next() {
+        Some(doc) => doc,
+        None => DocRecord {
+            id: auth::new_id(),
+            collection: "notificationsConf".to_string(),
+            org_id,
+            account_id,
+            payload: json!({}),
+        },
+    };
+    if let Some(obj) = doc.payload.as_object_mut() {
+        obj.insert(field.to_string(), body);
+    }
+    if state
+        .store
+        .get_doc("notificationsConf", &doc.id)
+        .await
+        .map_err(internal_error)?
+        .is_some()
+    {
+        state
+            .store
+            .replace_doc(&doc)
+            .await
+            .map_err(internal_error)?;
+    } else {
+        state.store.insert_doc(&doc).await.map_err(internal_error)?;
+    }
+    let value = doc.payload.get(field).cloned().unwrap_or(json!({}));
+    Ok(Json(value).into_response())
+}
+
+/// `GET /api/notificationsConf/emails`.
+pub async fn get_notifications_emails(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+) -> ApiResult<Response> {
+    notifications_conf_field(&s, &h, "emails").await
+}
+
+/// `PUT /api/notificationsConf/emails`.
+pub async fn put_notifications_emails(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Json(b): Json<Value>,
+) -> ApiResult<Response> {
+    put_notifications_conf_field(&s, &h, "emails", b).await
+}
+
+/// `GET /api/notificationsConf/webhooks`.
+pub async fn get_notifications_webhooks(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+) -> ApiResult<Response> {
+    notifications_conf_field(&s, &h, "webhooks").await
+}
+
+/// `PUT /api/notificationsConf/webhooks`.
+pub async fn put_notifications_webhooks(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Json(b): Json<Value>,
+) -> ApiResult<Response> {
+    put_notifications_conf_field(&s, &h, "webhooks", b).await
+}
+
+/// `GET /api/notificationsConf/default` — the account-level
+/// default notification settings.
+pub async fn get_notifications_default(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+) -> ApiResult<Response> {
+    singleton_get(
+        &s,
+        &h,
+        "notificationsConfDefault",
+        Scope::Account,
+        json!({}),
+    )
+    .await
+}
+
+/// `PUT /api/notificationsConf/default`.
+pub async fn put_notifications_default(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Json(b): Json<Value>,
+) -> ApiResult<Response> {
+    singleton_put(&s, &h, "notificationsConfDefault", Scope::Account, b).await
+}
+
+// ----------------------------------------------------------------
+// Access tokens (user API keys), invoices, coupons
+// ----------------------------------------------------------------
+
+/// `GET /api/accesstokens`.
+pub async fn list_accesstokens(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+) -> ApiResult<Response> {
+    list_coll(&s, &h, "accesstokens", Scope::Account).await
+}
+
+/// `POST /api/accesstokens` — creates an API access token;
+/// the value is generated here, as the fork does.
+pub async fn create_accesstoken(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Json(b): Json<Value>,
+) -> ApiResult<Response> {
+    let mut body = if b.is_object() { b } else { json!({}) };
+    let value = format!("{}{}", auth::new_id(), auth::new_id());
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("token".to_string(), json!(value));
+    }
+    create_coll(&s, &h, "accesstokens", Scope::Account, body).await
+}
+
+/// `DELETE /api/accesstokens/{id}`.
+pub async fn delete_accesstoken(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    delete_coll(&s, &h, "accesstokens", Scope::Account, &id).await
+}
+
+/// `GET /api/invoices`.
+pub async fn list_invoices(State(s): State<Arc<AppState>>, h: HeaderMap) -> ApiResult<Response> {
+    list_coll(&s, &h, "invoices", Scope::Account).await
+}
+
+/// `POST /api/coupons`.
+pub async fn create_coupon(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Json(b): Json<Value>,
+) -> ApiResult<Response> {
+    create_coll(&s, &h, "coupons", Scope::Account, b).await
+}
+
+// ----------------------------------------------------------------
+// Jobs (records of this backend's own apply operations)
+// ----------------------------------------------------------------
+
+/// `GET /api/jobs`.
+pub async fn list_jobs(State(s): State<Arc<AppState>>, h: HeaderMap) -> ApiResult<Response> {
+    list_coll(&s, &h, "jobs", Scope::Org).await
+}
+
+/// `GET /api/jobs/{id}`.
+pub async fn get_job(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    get_coll(&s, &h, "jobs", Scope::Org, &id).await
+}
+
+/// `DELETE /api/jobs/{id}`.
+pub async fn delete_job(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    delete_coll(&s, &h, "jobs", Scope::Org, &id).await
+}
+
+/// Records a finished apply operation as a job document, so
+/// `GET /api/jobs` reflects the backend's own work. Called by
+/// the device apply handlers.
+pub(crate) async fn record_job(
+    state: &AppState,
+    user: &UserRecord,
+    org_id: &str,
+    device_id: &str,
+    method: &str,
+    status: &str,
+) -> String {
+    let doc = DocRecord {
+        id: auth::new_id(),
+        collection: "jobs".to_string(),
+        org_id: org_id.to_string(),
+        account_id: user.account_id.clone(),
+        payload: json!({
+            "device": device_id,
+            "method": method,
+            "status": status,
+        }),
+    };
+    let id = doc.id.clone();
+    let _ = state.store.insert_doc(&doc).await;
+    id
+}
+
+// ----------------------------------------------------------------
+// Tunnels (organization level)
+// ----------------------------------------------------------------
+
+/// `GET /api/tunnels`.
+pub async fn list_tunnels(State(s): State<Arc<AppState>>, h: HeaderMap) -> ApiResult<Response> {
+    list_coll(&s, &h, "tunnels", Scope::Org).await
+}
+
+/// `DELETE /api/tunnels/{tunnelId}`.
+pub async fn delete_tunnel(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    delete_coll(&s, &h, "tunnels", Scope::Org, &id).await
+}
+
+/// `PUT /api/tunnels/notifications` — tunnel notification
+/// settings (organization singleton).
+pub async fn put_tunnel_notifications(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Json(b): Json<Value>,
+) -> ApiResult<Response> {
+    singleton_put(&s, &h, "tunnelNotifications", Scope::Org, b).await
+}
+
+// ----------------------------------------------------------------
+// App store
+// ----------------------------------------------------------------
+
+/// `GET /api/appstore` — the catalog available to the
+/// account (empty until seeded).
+pub async fn list_appstore(State(s): State<Arc<AppState>>, h: HeaderMap) -> ApiResult<Response> {
+    list_coll(&s, &h, "appstoreCatalog", Scope::Account).await
+}
+
+/// `GET /api/appstore/purchased`.
+pub async fn list_purchased(State(s): State<Arc<AppState>>, h: HeaderMap) -> ApiResult<Response> {
+    list_coll(&s, &h, "appstorePurchased", Scope::Org).await
+}
+
+/// `POST /api/appstore/purchase/{id}` — purchases a catalog
+/// application into the organization.
+pub async fn purchase_app(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let user = current_user(&s, &h).await?;
+    let app = load_coll(&s, &user, "appstoreCatalog", Scope::Account, &id).await?;
+    let org_id = default_org(&user).ok_or_else(|| {
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Organization not selected",
+        )
+    })?;
+    let mut payload = app.payload.clone();
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("appId".to_string(), json!(id));
+        obj.insert("state".to_string(), json!("purchased"));
+    }
+    let doc = DocRecord {
+        id: auth::new_id(),
+        collection: "appstorePurchased".to_string(),
+        org_id,
+        account_id: user.account_id.clone(),
+        payload,
+    };
+    s.store.insert_doc(&doc).await.map_err(internal_error)?;
+    Ok((StatusCode::CREATED, Json(doc_json(&doc))).into_response())
+}
+
+/// `GET /api/appstore/purchased/{id}`.
+pub async fn get_purchased(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    get_coll(&s, &h, "appstorePurchased", Scope::Org, &id).await
+}
+
+/// `PUT /api/appstore/purchased/{id}`.
+pub async fn update_purchased(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Json(b): Json<Value>,
+) -> ApiResult<Response> {
+    update_coll(&s, &h, "appstorePurchased", Scope::Org, &id, b).await
+}
+
+/// `DELETE /api/appstore/purchased/{id}`.
+pub async fn delete_purchased(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    delete_coll(&s, &h, "appstorePurchased", Scope::Org, &id).await
+}
+
+/// `POST /api/appstore/purchased/{id}/action` — applies a
+/// lifecycle action (`install`, `uninstall`, ...) by storing
+/// it as the application's state.
+pub async fn purchased_action(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Json(b): Json<Value>,
+) -> ApiResult<Response> {
+    let user = current_user(&s, &h).await?;
+    let mut doc = load_coll(&s, &user, "appstorePurchased", Scope::Org, &id).await?;
+    let action = b
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if let Some(obj) = doc.payload.as_object_mut() {
+        obj.insert("state".to_string(), json!(action));
+    }
+    s.store.replace_doc(&doc).await.map_err(internal_error)?;
+    Ok(Json(doc_json(&doc)).into_response())
+}
+
+/// `GET /api/appstore/purchased/{id}/status`.
+pub async fn purchased_status(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let user = current_user(&s, &h).await?;
+    let doc = load_coll(&s, &user, "appstorePurchased", Scope::Org, &id).await?;
+    let status = doc
+        .payload
+        .get("state")
+        .cloned()
+        .unwrap_or(json!("unknown"));
+    Ok(Json(json!({ "status": status })).into_response())
+}
+
+// ----------------------------------------------------------------
+// Application identifications
+// ----------------------------------------------------------------
+
+/// `GET /api/appidentifications` — custom and imported
+/// application identifications of the organization.
+pub async fn list_appidentifications(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+) -> ApiResult<Response> {
+    list_coll(&s, &h, "appidentifications", Scope::Org).await
+}
+
+/// `POST /api/appidentifications` — creates a custom
+/// identification.
+pub async fn create_appidentification(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Json(mut b): Json<Value>,
+) -> ApiResult<Response> {
+    if let Some(obj) = b.as_object_mut() {
+        obj.entry("kind".to_string()).or_insert(json!("custom"));
+    }
+    create_coll(&s, &h, "appidentifications", Scope::Org, b).await
+}
+
+/// Loads an application identification of one kind.
+async fn load_appid(
+    state: &AppState,
+    user: &UserRecord,
+    id: &str,
+    kind: &str,
+) -> ApiResult<DocRecord> {
+    let doc = load_coll(state, user, "appidentifications", Scope::Org, id).await?;
+    let doc_kind = doc
+        .payload
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("custom");
+    if doc_kind != kind {
+        return Err(api_error(StatusCode::NOT_FOUND, "Document not found"));
+    }
+    Ok(doc)
+}
+
+/// `GET /api/appidentifications/custom/{id}`.
+pub async fn get_appid_custom(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let user = current_user(&s, &h).await?;
+    let doc = load_appid(&s, &user, &id, "custom").await?;
+    Ok(Json(doc_json(&doc)).into_response())
+}
+
+/// `PUT /api/appidentifications/custom/{id}`.
+pub async fn update_appid_custom(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Json(b): Json<Value>,
+) -> ApiResult<Response> {
+    let user = current_user(&s, &h).await?;
+    let mut doc = load_appid(&s, &user, &id, "custom").await?;
+    merge(&mut doc.payload, &b);
+    s.store.replace_doc(&doc).await.map_err(internal_error)?;
+    Ok(Json(doc_json(&doc)).into_response())
+}
+
+/// `GET /api/appidentifications/imported/{id}`.
+pub async fn get_appid_imported(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let user = current_user(&s, &h).await?;
+    let doc = load_appid(&s, &user, &id, "imported").await?;
+    Ok(Json(doc_json(&doc)).into_response())
+}
+
+/// `PUT /api/appidentifications/imported/{id}`.
+pub async fn update_appid_imported(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Json(b): Json<Value>,
+) -> ApiResult<Response> {
+    let user = current_user(&s, &h).await?;
+    let mut doc = load_appid(&s, &user, &id, "imported").await?;
+    merge(&mut doc.payload, &b);
+    s.store.replace_doc(&doc).await.map_err(internal_error)?;
+    Ok(Json(doc_json(&doc)).into_response())
+}
+
+/// `PUT /api/appidentifications/imported/{id}/reset` —
+/// marks an imported identification as back at its defaults.
+pub async fn reset_appid_imported(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let user = current_user(&s, &h).await?;
+    let mut doc = load_appid(&s, &user, &id, "imported").await?;
+    if let Some(obj) = doc.payload.as_object_mut() {
+        obj.insert("modified".to_string(), json!(false));
+    }
+    s.store.replace_doc(&doc).await.map_err(internal_error)?;
+    Ok(Json(doc_json(&doc)).into_response())
+}
+
+/// `GET /api/appidentifications/installed` — applications
+/// installed on the caller's devices; no runtime state is
+/// kept, so this answers an empty list.
+pub async fn list_appid_installed(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+) -> ApiResult<Response> {
+    let _ = current_user(&s, &h).await?;
+    Ok(Json(json!([])).into_response())
+}
+
+/// `DELETE /api/appidentifications/{id}`.
+pub async fn delete_appidentification(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    delete_coll(&s, &h, "appidentifications", Scope::Org, &id).await
+}
+
+// ----------------------------------------------------------------
+// Configuration, accounts, members, tokens (remaining verbs)
+// ----------------------------------------------------------------
+
+/// `GET /api/configuration/restServers` — the REST servers
+/// this backend is configured with.
+pub async fn list_rest_servers(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+) -> ApiResult<Response> {
+    let _ = current_user(&s, &h).await?;
+    let url = s.config.get_string("restServerUrl").unwrap_or_default();
+    let out = if url.is_empty() {
+        json!([])
+    } else {
+        json!([{ "name": "default", "url": url }])
+    };
+    Ok(Json(out).into_response())
+}
+
+/// Renders an account document.
+fn account_json(account: &crate::store::AccountRecord) -> Value {
+    let mut out = account.payload.clone();
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("_id".to_string(), json!(account.id));
+        obj.insert("name".to_string(), json!(account.name));
+    }
+    out
+}
+
+/// Loads the caller's own account by id.
+async fn own_account(
+    state: &AppState,
+    user: &UserRecord,
+    id: &str,
+) -> ApiResult<crate::store::AccountRecord> {
+    if id != user.account_id {
+        return Err(api_error(StatusCode::NOT_FOUND, "Account not found"));
+    }
+    state
+        .store
+        .get_account(id)
+        .await
+        .map_err(internal_error)?
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "Account not found"))
+}
+
+/// `GET /api/accounts/{id}`.
+pub async fn get_account(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let user = current_user(&s, &h).await?;
+    let account = own_account(&s, &user, &id).await?;
+    Ok(Json(account_json(&account)).into_response())
+}
+
+/// `PUT /api/accounts/{id}`.
+pub async fn update_account(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Json(b): Json<Value>,
+) -> ApiResult<Response> {
+    let user = current_user(&s, &h).await?;
+    let mut account = own_account(&s, &user, &id).await?;
+    if let Some(name) = b.get("name").and_then(Value::as_str) {
+        account.name = name.to_string();
+    }
+    merge(&mut account.payload, &b);
+    s.store
+        .update_account(&account)
+        .await
+        .map_err(internal_error)?;
+    Ok(Json(account_json(&account)).into_response())
+}
+
+/// `GET /api/accounts/{id}/subscription-status`.
+pub async fn account_subscription_status(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let user = current_user(&s, &h).await?;
+    let account = own_account(&s, &user, &id).await?;
+    let valid = account
+        .payload
+        .get("isSubscriptionValid")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    Ok(Json(json!({ "isSubscriptionValid": valid })).into_response())
+}
+
+/// Loads a member of the caller's account by id.
+async fn visible_member(
+    state: &AppState,
+    user: &UserRecord,
+    id: &str,
+) -> ApiResult<crate::store::MemberRecord> {
+    let member = state
+        .store
+        .get_member(id)
+        .await
+        .map_err(internal_error)?
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "Member not found"))?;
+    let org = state
+        .store
+        .get_organization(&member.org_id)
+        .await
+        .map_err(internal_error)?;
+    match org {
+        Some(org) if org.account_id == user.account_id => Ok(member),
+        _ => Err(api_error(StatusCode::NOT_FOUND, "Member not found")),
+    }
+}
+
+/// Renders a member document.
+fn member_json(member: &crate::store::MemberRecord) -> Value {
+    let mut out = member.payload.clone();
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("_id".to_string(), json!(member.id));
+        obj.insert("org".to_string(), json!(member.org_id));
+    }
+    out
+}
+
+/// `GET /api/members/{id}`.
+pub async fn get_member(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let user = current_user(&s, &h).await?;
+    let member = visible_member(&s, &user, &id).await?;
+    Ok(Json(member_json(&member)).into_response())
+}
+
+/// `PUT /api/members/{id}`.
+pub async fn update_member(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Json(b): Json<Value>,
+) -> ApiResult<Response> {
+    let user = current_user(&s, &h).await?;
+    let mut member = visible_member(&s, &user, &id).await?;
+    merge(&mut member.payload, &b);
+    s.store
+        .update_member(&member)
+        .await
+        .map_err(internal_error)?;
+    Ok(Json(member_json(&member)).into_response())
+}
+
+/// `GET /api/members/{id}/resetMfa` — clears the member's
+/// MFA enrollment, as the fork's endpoint does.
+pub async fn reset_member_mfa(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let user = current_user(&s, &h).await?;
+    let mut member = visible_member(&s, &user, &id).await?;
+    if let Some(obj) = member.payload.as_object_mut() {
+        obj.insert("mfaEnabled".to_string(), json!(false));
+        obj.remove("mfaSecret");
+    }
+    s.store
+        .update_member(&member)
+        .await
+        .map_err(internal_error)?;
+    Ok(Json(json!({})).into_response())
+}
+
+/// `GET /api/members/options/{type}` — the fork's static
+/// option lists for member forms.
+pub async fn member_options(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(kind): Path<String>,
+) -> ApiResult<Response> {
+    let _ = current_user(&s, &h).await?;
+    let out = match kind.as_str() {
+        "roles" => json!([
+            { "value": "admin", "label": "Admin" },
+            { "value": "user", "label": "User" },
+        ]),
+        "permissions" => json!([
+            { "value": "owner", "label": "Owner" },
+            { "value": "viewer", "label": "Viewer" },
+        ]),
+        _ => json!([]),
+    };
+    Ok(Json(out).into_response())
+}
+
+/// `PUT /api/tokens/{id}` — updates a registration token's
+/// editable fields (name).
+pub async fn update_token(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Json(b): Json<Value>,
+) -> ApiResult<Response> {
+    let user = current_user(&s, &h).await?;
+    let mut token = s
+        .store
+        .list_tokens(&user.account_id)
+        .await
+        .map_err(internal_error)?
+        .into_iter()
+        .find(|t| t.id == id)
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "Token not found"))?;
+    if let Some(name) = b.get("name").and_then(Value::as_str) {
+        token.name = name.to_string();
+    }
+    merge(&mut token.payload, &b);
+    s.store.update_token(&token).await.map_err(internal_error)?;
+    let mut out = token.payload.clone();
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("_id".to_string(), json!(token.id));
+        obj.insert("org".to_string(), json!(token.org_id));
+    }
+    Ok(Json(out).into_response())
+}
+
+// ----------------------------------------------------------------
+// Device sub-resources and bulk operations. Document-shaped
+// sub-resources live on the device document (as in the fork,
+// where static routes, DHCP servers and OSPF settings are
+// part of the device and reach the edge through sync);
+// runtime reads go through the Phase 4 channel.
+// ----------------------------------------------------------------
+
+use crate::resources::visible_device;
+
+/// Answers the device document after a sub-resource write.
+fn device_response(device: &crate::store::DeviceRecord) -> Response {
+    let mut out = device.payload.clone();
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("_id".to_string(), json!(device.id));
+        obj.insert("name".to_string(), json!(device.name));
+        obj.insert("org".to_string(), json!(device.org_id));
+    }
+    Json(out).into_response()
+}
+
+/// Persists a device after mutating its payload.
+async fn save_device(state: &AppState, device: &crate::store::DeviceRecord) -> ApiResult<Response> {
+    state
+        .store
+        .update_device(device)
+        .await
+        .map_err(internal_error)?;
+    Ok(device_response(device))
+}
+
+/// `PUT /api/devices/{id}/coords`.
+pub async fn update_device_coords(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Json(b): Json<Value>,
+) -> ApiResult<Response> {
+    let user = current_user(&s, &h).await?;
+    let mut device = visible_device(&s, &user, &id).await?;
+    let coords = b.get("coords").cloned().unwrap_or(b);
+    if let Some(obj) = device.payload.as_object_mut() {
+        obj.insert("coords".to_string(), coords);
+    }
+    save_device(&s, &device).await
+}
+
+/// `PUT /api/devices/{id}/hardware`.
+pub async fn update_device_hardware(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Json(b): Json<Value>,
+) -> ApiResult<Response> {
+    let user = current_user(&s, &h).await?;
+    let mut device = visible_device(&s, &user, &id).await?;
+    if let Some(obj) = device.payload.as_object_mut() {
+        let entry = obj.entry("hardware".to_string()).or_insert(json!({}));
+        merge(entry, &b);
+    }
+    save_device(&s, &device).await
+}
+
+/// `GET /api/devices/{id}/configuration` — the last
+/// configuration this backend applied to the device.
+pub async fn get_device_configuration(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let user = current_user(&s, &h).await?;
+    let device = visible_device(&s, &user, &id).await?;
+    let config = device
+        .payload
+        .get("lastAppliedConfig")
+        .cloned()
+        .unwrap_or(json!({}));
+    Ok(Json(config).into_response())
+}
+
+/// `GET /api/devices/{id}/cpu-optimization`.
+pub async fn get_device_cpu_optimization(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let user = current_user(&s, &h).await?;
+    let device = visible_device(&s, &user, &id).await?;
+    let value = device
+        .payload
+        .get("cpuOptimization")
+        .cloned()
+        .unwrap_or(json!({ "enabled": false }));
+    Ok(Json(value).into_response())
+}
+
+/// Reads a list field of the device document.
+fn device_list(device: &crate::store::DeviceRecord, field: &str) -> Vec<Value> {
+    device
+        .payload
+        .get(field)
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Writes a list field of the device document.
+fn set_device_list(device: &mut crate::store::DeviceRecord, field: &str, list: Vec<Value>) {
+    if let Some(obj) = device.payload.as_object_mut() {
+        obj.insert(field.to_string(), json!(list));
+    }
+}
+
+/// Finds an entry of a device list by its `id` field or by
+/// numeric index (the fork addresses static routes by id).
+fn entry_index(list: &[Value], key: &str) -> Option<usize> {
+    if let Ok(index) = key.parse::<usize>() {
+        if index < list.len() {
+            return Some(index);
+        }
+    }
+    list.iter()
+        .position(|entry| entry.get("id").and_then(Value::as_str) == Some(key))
+}
+
+/// `GET /api/devices/{id}/staticroutes`.
+pub async fn list_staticroutes(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let user = current_user(&s, &h).await?;
+    let device = visible_device(&s, &user, &id).await?;
+    Ok(Json(json!(device_list(&device, "staticRoutes"))).into_response())
+}
+
+/// `POST /api/devices/{id}/staticroutes`.
+pub async fn create_staticroute(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Json(mut b): Json<Value>,
+) -> ApiResult<Response> {
+    let user = current_user(&s, &h).await?;
+    let mut device = visible_device(&s, &user, &id).await?;
+    if let Some(obj) = b.as_object_mut() {
+        obj.entry("id".to_string()).or_insert(json!(auth::new_id()));
+    }
+    let mut list = device_list(&device, "staticRoutes");
+    list.push(b);
+    set_device_list(&mut device, "staticRoutes", list);
+    save_device(&s, &device).await
+}
+
+/// `DELETE /api/devices/{id}/staticroutes/{route}`.
+pub async fn delete_staticroute(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path((id, route)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    let user = current_user(&s, &h).await?;
+    let mut device = visible_device(&s, &user, &id).await?;
+    let mut list = device_list(&device, "staticRoutes");
+    match entry_index(&list, &route) {
+        Some(index) => {
+            list.remove(index);
+        }
+        None => return Err(api_error(StatusCode::NOT_FOUND, "Route not found")),
+    }
+    set_device_list(&mut device, "staticRoutes", list);
+    save_device(&s, &device).await
+}
+
+/// `PATCH /api/devices/{id}/staticroutes/{route}`.
+pub async fn update_staticroute(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path((id, route)): Path<(String, String)>,
+    Json(b): Json<Value>,
+) -> ApiResult<Response> {
+    let user = current_user(&s, &h).await?;
+    let mut device = visible_device(&s, &user, &id).await?;
+    let mut list = device_list(&device, "staticRoutes");
+    match entry_index(&list, &route) {
+        Some(index) => merge(&mut list[index], &b),
+        None => return Err(api_error(StatusCode::NOT_FOUND, "Route not found")),
+    }
+    set_device_list(&mut device, "staticRoutes", list);
+    save_device(&s, &device).await
+}
+
+/// `GET /api/devices/{id}/dhcp`.
+pub async fn list_dhcp(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let user = current_user(&s, &h).await?;
+    let device = visible_device(&s, &user, &id).await?;
+    Ok(Json(json!(device_list(&device, "dhcp"))).into_response())
+}
+
+/// `POST /api/devices/{id}/dhcp`.
+pub async fn create_dhcp(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Json(mut b): Json<Value>,
+) -> ApiResult<Response> {
+    let user = current_user(&s, &h).await?;
+    let mut device = visible_device(&s, &user, &id).await?;
+    if let Some(obj) = b.as_object_mut() {
+        obj.entry("id".to_string()).or_insert(json!(auth::new_id()));
+    }
+    let mut list = device_list(&device, "dhcp");
+    list.push(b);
+    set_device_list(&mut device, "dhcp", list);
+    save_device(&s, &device).await
+}
+
+/// Loads one DHCP entry of a device.
+async fn load_dhcp(
+    state: &AppState,
+    user: &UserRecord,
+    id: &str,
+    dhcp_id: &str,
+) -> ApiResult<(crate::store::DeviceRecord, Vec<Value>, usize)> {
+    let device = visible_device(state, user, id).await?;
+    let list = device_list(&device, "dhcp");
+    let index = entry_index(&list, dhcp_id)
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "DHCP server not found"))?;
+    Ok((device, list, index))
+}
+
+/// `GET /api/devices/{id}/dhcp/{dhcpId}`.
+pub async fn get_dhcp(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path((id, dhcp_id)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    let user = current_user(&s, &h).await?;
+    let (_device, list, index) = load_dhcp(&s, &user, &id, &dhcp_id).await?;
+    Ok(Json(list[index].clone()).into_response())
+}
+
+/// `PUT /api/devices/{id}/dhcp/{dhcpId}`.
+pub async fn update_dhcp(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path((id, dhcp_id)): Path<(String, String)>,
+    Json(b): Json<Value>,
+) -> ApiResult<Response> {
+    let user = current_user(&s, &h).await?;
+    let (mut device, mut list, index) = load_dhcp(&s, &user, &id, &dhcp_id).await?;
+    list[index] = b;
+    set_device_list(&mut device, "dhcp", list);
+    save_device(&s, &device).await
+}
+
+/// `PATCH /api/devices/{id}/dhcp/{dhcpId}`.
+pub async fn patch_dhcp(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path((id, dhcp_id)): Path<(String, String)>,
+    Json(b): Json<Value>,
+) -> ApiResult<Response> {
+    let user = current_user(&s, &h).await?;
+    let (mut device, mut list, index) = load_dhcp(&s, &user, &id, &dhcp_id).await?;
+    merge(&mut list[index], &b);
+    set_device_list(&mut device, "dhcp", list);
+    save_device(&s, &device).await
+}
+
+/// `DELETE /api/devices/{id}/dhcp/{dhcpId}`.
+pub async fn delete_dhcp(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path((id, dhcp_id)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    let user = current_user(&s, &h).await?;
+    let (mut device, mut list, index) = load_dhcp(&s, &user, &id, &dhcp_id).await?;
+    list.remove(index);
+    set_device_list(&mut device, "dhcp", list);
+    save_device(&s, &device).await
+}
+
+/// `GET /api/devices/{id}/routing/ospf`.
+pub async fn get_ospf(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let user = current_user(&s, &h).await?;
+    let device = visible_device(&s, &user, &id).await?;
+    let ospf = device
+        .payload
+        .get("routing")
+        .and_then(|r| r.get("ospf"))
+        .cloned()
+        .unwrap_or(json!({}));
+    Ok(Json(ospf).into_response())
+}
+
+/// `PUT /api/devices/{id}/routing/ospf`.
+pub async fn put_ospf(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Json(b): Json<Value>,
+) -> ApiResult<Response> {
+    let user = current_user(&s, &h).await?;
+    let mut device = visible_device(&s, &user, &id).await?;
+    if let Some(obj) = device.payload.as_object_mut() {
+        let routing = obj.entry("routing".to_string()).or_insert(json!({}));
+        if let Some(routing_obj) = routing.as_object_mut() {
+            routing_obj.insert("ospf".to_string(), b);
+        }
+    }
+    save_device(&s, &device).await
+}
+
+/// `GET /api/devices/{id}/tunnels` — the organization's
+/// tunnels that reference this device.
+pub async fn list_device_tunnels(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let user = current_user(&s, &h).await?;
+    let device = visible_device(&s, &user, &id).await?;
+    let docs = s
+        .store
+        .list_docs("tunnels", &device.org_id, &user.account_id)
+        .await
+        .map_err(internal_error)?;
+    let out: Vec<Value> = docs
+        .iter()
+        .filter(|doc| {
+            doc.payload.get("deviceId").and_then(Value::as_str) == Some(id.as_str())
+                || doc.payload.get("device").and_then(Value::as_str) == Some(id.as_str())
+        })
+        .map(doc_json)
+        .collect();
+    Ok(Json(json!(out)).into_response())
+}
+
+/// `GET /api/devices/latestVersions`.
+pub async fn latest_versions(State(s): State<Arc<AppState>>, h: HeaderMap) -> ApiResult<Response> {
+    let _ = current_user(&s, &h).await?;
+    // The latest version this backend speaks is the fork's
+    // protocol version (see `GET /api/version`).
+    Ok(Json(json!({
+        "agent": "6.5.1",
+        "device": "6.5.1",
+        "router": "6.5.1",
+    }))
+    .into_response())
+}
+
+/// `GET /api/devices/statistics` — aggregate counts over the
+/// default organization's devices.
+pub async fn devices_statistics(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+) -> ApiResult<Response> {
+    let (_u, org_id, _a) = scoped(&s, &h, Scope::Org).await?;
+    let devices = s
+        .store
+        .list_devices(&org_id)
+        .await
+        .map_err(internal_error)?;
+    let mut connected = 0usize;
+    let mut approved = 0usize;
+    for device in &devices {
+        if device
+            .payload
+            .get("isApproved")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            approved += 1;
+        }
+        let machine_id = device
+            .payload
+            .get("machineId")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if !machine_id.is_empty() && s.channels.is_connected(machine_id) {
+            connected += 1;
+        }
+    }
+    Ok(Json(json!({
+        "total": devices.len(),
+        "connected": connected,
+        "approved": approved,
+        "notApproved": devices.len() - approved,
+    }))
+    .into_response())
+}
+
+/// Stores an upgrade schedule on each addressed device.
+/// Body: `{devices: [ids], schedule: {...}}` (the schedule is
+/// also accepted at the top level).
+async fn store_upgrade_schedule(
+    state: &AppState,
+    user: &UserRecord,
+    body: &Value,
+    only_id: Option<&str>,
+) -> ApiResult<()> {
+    let schedule = body
+        .get("schedule")
+        .cloned()
+        .unwrap_or_else(|| body.clone());
+    let ids: Vec<String> = match only_id {
+        Some(id) => vec![id.to_string()],
+        None => body
+            .get("devices")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        item.as_str()
+                            .map(str::to_string)
+                            .or_else(|| item.get("id").and_then(Value::as_str).map(str::to_string))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+    };
+    for id in &ids {
+        let mut device = visible_device(state, user, id).await?;
+        if let Some(obj) = device.payload.as_object_mut() {
+            obj.insert("upgradeSchedule".to_string(), schedule.clone());
+        }
+        state
+            .store
+            .update_device(&device)
+            .await
+            .map_err(internal_error)?;
+    }
+    Ok(())
+}
+
+/// `POST /api/devices/upgdSched`.
+pub async fn create_upgrade_schedule(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Json(b): Json<Value>,
+) -> ApiResult<Response> {
+    let user = current_user(&s, &h).await?;
+    store_upgrade_schedule(&s, &user, &b, None).await?;
+    Ok((StatusCode::ACCEPTED, Json(json!({}))).into_response())
+}
+
+/// `POST /api/devices/{id}/upgdSched`.
+pub async fn create_device_upgrade_schedule(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Json(b): Json<Value>,
+) -> ApiResult<Response> {
+    let user = current_user(&s, &h).await?;
+    store_upgrade_schedule(&s, &user, &b, Some(&id)).await?;
+    Ok((StatusCode::ACCEPTED, Json(json!({}))).into_response())
+}
+
+/// `POST /api/devices/apply` — bulk apply. The body is the
+/// fork's DeviceCommand `{method, devices, meta}`; only the
+/// `sync` method exists. Answers the fork's shape
+/// `{ids, status, errorCodes}` with the recorded job ids.
+pub async fn apply_devices_bulk(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Json(b): Json<Value>,
+) -> ApiResult<Response> {
+    let user = current_user(&s, &h).await?;
+    let method = b
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if method != "sync" {
+        return Err(api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Apply method not found",
+        ));
+    }
+    let ids: Vec<String> = match b.get("devices") {
+        Some(Value::Object(devices)) => devices
+            .get("ids")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(|item| item.as_str().map(str::to_string))
+            .collect(),
+        _ => Vec::new(),
+    };
+    let mut job_ids = Vec::new();
+    for id in &ids {
+        let device = visible_device(&s, &user, id).await?;
+        let (job_id, _device) = crate::resources::apply_device_core(&s, &user, device).await?;
+        job_ids.push(job_id);
+    }
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "ids": job_ids,
+            "status": "completed",
+            "message": "",
+            "errorCodes": [],
+        })),
+    )
+        .into_response())
+}
+
+/// Forwards one job to a connected device through the
+/// channel; the fork's offline error when it is not.
+async fn forward_job(
+    state: &AppState,
+    device: &crate::store::DeviceRecord,
+    job: Value,
+) -> ApiResult<Value> {
+    let machine_id = device
+        .payload
+        .get("machineId")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if machine_id.is_empty() || !state.channels.is_connected(&machine_id) {
+        return Err(api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Device is not connected",
+        ));
+    }
+    let response = state
+        .channels
+        .send_job(&machine_id, job, std::time::Duration::from_secs(10))
+        .await
+        .map_err(|err| api_error(StatusCode::BAD_GATEWAY, &err))?;
+    let ok = match response.get("ok") {
+        Some(Value::Bool(v)) => *v,
+        Some(Value::Number(n)) => n.as_i64() == Some(1),
+        _ => false,
+    };
+    if !ok {
+        let message = response
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("device rejected the request")
+            .to_string();
+        return Err(api_error(StatusCode::BAD_GATEWAY, &message));
+    }
+    Ok(response.get("message").cloned().unwrap_or(json!({})))
+}
+
+/// `POST /api/devices/{id}/send` — sends a raw
+/// `{entity, message, params}` job to the device.
+pub async fn send_device_job(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Json(b): Json<Value>,
+) -> ApiResult<Response> {
+    let user = current_user(&s, &h).await?;
+    let device = visible_device(&s, &user, &id).await?;
+    let message = forward_job(&s, &device, b).await?;
+    Ok(Json(message).into_response())
+}
+
+/// `GET /api/devices/{id}/status`.
+pub async fn device_status(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let user = current_user(&s, &h).await?;
+    let device = visible_device(&s, &user, &id).await?;
+    let machine_id = device
+        .payload
+        .get("machineId")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if machine_id.is_empty() || !s.channels.is_connected(machine_id) {
+        return Ok(Json(json!({
+            "isConnected": false,
+            "state": "disconnected",
+        }))
+        .into_response());
+    }
+    let stats = forward_job(
+        &s,
+        &device,
+        json!({ "entity": "agent", "message": "get-device-stats", "params": {} }),
+    )
+    .await?;
+    let first = stats
+        .as_array()
+        .and_then(|entries| entries.first().cloned())
+        .unwrap_or(json!({}));
+    Ok(Json(json!({
+        "isConnected": true,
+        "state": first.get("state").cloned().unwrap_or(json!("running")),
+        "running": first.get("running").cloned().unwrap_or(json!(true)),
+    }))
+    .into_response())
+}
+
+/// `GET /api/devices/{id}/statistics` — the device's latest
+/// statistics entries, through the channel.
+pub async fn device_statistics(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let user = current_user(&s, &h).await?;
+    let device = visible_device(&s, &user, &id).await?;
+    let stats = forward_job(
+        &s,
+        &device,
+        json!({ "entity": "agent", "message": "get-device-stats", "params": {} }),
+    )
+    .await?;
+    Ok(Json(stats).into_response())
+}
+
+/// `GET /api/devices/{id}/health` — component versions from
+/// the device, shaped as a health document.
+pub async fn device_health(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let user = current_user(&s, &h).await?;
+    let device = visible_device(&s, &user, &id).await?;
+    let machine_id = device
+        .payload
+        .get("machineId")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if machine_id.is_empty() || !s.channels.is_connected(machine_id) {
+        return Ok(Json(json!({ "status": "unknown", "isConnected": false })).into_response());
+    }
+    let info = forward_job(
+        &s,
+        &device,
+        json!({ "entity": "agent", "message": "get-device-info", "params": {} }),
+    )
+    .await?;
+    Ok(Json(json!({
+        "status": "ok",
+        "isConnected": true,
+        "components": info.get("components").cloned().unwrap_or(json!({})),
+    }))
+    .into_response())
+}
+
+/// `DELETE /api/jobs` — removes the organization's job
+/// records.
+pub async fn clear_jobs(State(s): State<Arc<AppState>>, h: HeaderMap) -> ApiResult<Response> {
+    let (_u, org_id, _a) = scoped(&s, &h, Scope::Org).await?;
+    s.store
+        .delete_docs("jobs", &org_id)
+        .await
+        .map_err(internal_error)?;
+    Ok(StatusCode::OK.into_response())
+}
+
+/// `GET /api/tokens/{id}`.
+pub async fn get_token(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let user = current_user(&s, &h).await?;
+    let token = s
+        .store
+        .list_tokens(&user.account_id)
+        .await
+        .map_err(internal_error)?
+        .into_iter()
+        .find(|t| t.id == id)
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "Token not found"))?;
+    let mut out = token.payload.clone();
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("_id".to_string(), json!(token.id));
+        obj.insert("org".to_string(), json!(token.org_id));
+    }
+    Ok(Json(out).into_response())
+}
+
+/// `DELETE /api/devices` — bulk delete; the body carries
+/// `{ids: [...]}` (a bare array is also accepted).
+pub async fn delete_devices_bulk(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Json(b): Json<Value>,
+) -> ApiResult<Response> {
+    let user = current_user(&s, &h).await?;
+    let ids: Vec<String> = match &b {
+        Value::Array(items) => items
+            .iter()
+            .filter_map(|item| item.as_str().map(str::to_string))
+            .collect(),
+        Value::Object(obj) => obj
+            .get("ids")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    for id in &ids {
+        let device = visible_device(&s, &user, id).await?;
+        s.store
+            .delete_device(&device.id)
+            .await
+            .map_err(internal_error)?;
+    }
+    Ok(StatusCode::OK.into_response())
+}

@@ -23,6 +23,7 @@ async fn start() -> (String, Arc<LogMailer>, Arc<AppState>) {
     store.init_schema().await.unwrap();
     store.init_resource_schema().await.unwrap();
     store.init_device_schema().await.unwrap();
+    store.init_doc_schema().await.unwrap();
     let mailer = Arc::new(LogMailer::default());
     let state = Arc::new(AppState {
         config,
@@ -614,4 +615,514 @@ async fn registration_tokens_are_jwts_and_connect_registers_a_device() {
         .unwrap()
         .status();
     assert_eq!(status, reqwest::StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn remaining_resources_flow() {
+    let (base_url, mailer, _state) = start().await;
+    let mut client = Client::new(base_url.clone());
+    client
+        .register(&registration("frank@example.com"))
+        .await
+        .unwrap();
+    let (id, token) = verification_link_params(&mailer);
+    client
+        .verify_account(&VerifyAccountRequest { id, token })
+        .await
+        .unwrap();
+    client
+        .login(&LoginRequest {
+            username: "frank@example.com".to_string(),
+            password: "correct horse battery staple".to_string(),
+            captcha: None,
+        })
+        .await
+        .unwrap();
+    let jwt = client.token().unwrap().to_string();
+    let http = reqwest::Client::new();
+    let authed = |request: reqwest::RequestBuilder| request.bearer_auth(&jwt);
+
+    let org: serde_json::Value = authed(http.post(format!("{base_url}/api/organizations")))
+        .json(&serde_json::json!({ "name": "Fleet", "group": "default" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let org_id = org["_id"].as_str().unwrap().to_string();
+
+    // Path labels: full CRUD round-trip.
+    let created: serde_json::Value = authed(http.post(format!("{base_url}/api/pathlabels")))
+        .json(&serde_json::json!({ "name": "voice", "color": "red" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let label_id = created["_id"].as_str().unwrap().to_string();
+    assert_eq!(created["org"], org_id);
+    let labels: serde_json::Value = authed(http.get(format!("{base_url}/api/pathlabels")))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(labels.as_array().unwrap().len(), 1);
+    let updated: serde_json::Value =
+        authed(http.put(format!("{base_url}/api/pathlabels/{label_id}")))
+            .json(&serde_json::json!({ "color": "blue" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+    assert_eq!(updated["color"], "blue");
+    assert_eq!(updated["name"], "voice");
+    let status = authed(http.delete(format!("{base_url}/api/pathlabels/{label_id}")))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(status, reqwest::StatusCode::OK);
+    let labels: serde_json::Value = authed(http.get(format!("{base_url}/api/pathlabels")))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(labels.as_array().unwrap().len(), 0);
+
+    // Another account's scope is invisible: an unauthenticated
+    // call is a 401.
+    let status = http
+        .get(format!("{base_url}/api/pathlabels"))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(status, reqwest::StatusCode::UNAUTHORIZED);
+
+    // Policies: create, the /list view and /meta.
+    let policy: serde_json::Value = authed(http.post(format!("{base_url}/api/firewallpolicies")))
+        .json(&serde_json::json!({ "name": "allow-web" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let listed: serde_json::Value =
+        authed(http.get(format!("{base_url}/api/firewallpolicies/list")))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert_eq!(listed[0]["_id"], policy["_id"]);
+    let status = authed(http.get(format!("{base_url}/api/firewallpolicies/meta")))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(status, reqwest::StatusCode::OK);
+
+    // Notification settings: singleton round-trip and the
+    // emails field.
+    authed(http.put(format!("{base_url}/api/notificationsConf")))
+        .json(&serde_json::json!({ "notifyOnDeviceStatusChange": true }))
+        .send()
+        .await
+        .unwrap();
+    let conf: serde_json::Value = authed(http.get(format!("{base_url}/api/notificationsConf")))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(conf["notifyOnDeviceStatusChange"], true);
+    authed(http.put(format!("{base_url}/api/notificationsConf/emails")))
+        .json(&serde_json::json!({ "enabled": true, "to": ["ops@example.com"] }))
+        .send()
+        .await
+        .unwrap();
+    let emails: serde_json::Value =
+        authed(http.get(format!("{base_url}/api/notificationsConf/emails")))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+    assert_eq!(emails["enabled"], true);
+
+    // Access tokens carry a server-generated value.
+    let access: serde_json::Value = authed(http.post(format!("{base_url}/api/accesstokens")))
+        .json(&serde_json::json!({ "name": "ci" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(access["token"].as_str().unwrap().len(), 48);
+
+    // QoS traffic map singleton.
+    authed(http.put(format!("{base_url}/api/qosTrafficMap")))
+        .json(&serde_json::json!({ "map": { "voice": 5 } }))
+        .send()
+        .await
+        .unwrap();
+    let map: serde_json::Value = authed(http.get(format!("{base_url}/api/qosTrafficMap")))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(map["map"]["voice"], 5);
+
+    // VRRP: create, then the status view reports the group.
+    let vrrp: serde_json::Value = authed(http.post(format!("{base_url}/api/vrrp")))
+        .json(&serde_json::json!({ "name": "gw", "virtualIp": "10.0.0.1" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let vrrp_status: serde_json::Value = authed(http.get(format!("{base_url}/api/vrrp/status")))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(vrrp_status.as_array().unwrap().len(), 1);
+    assert_eq!(vrrp_status[0]["_id"], vrrp["_id"]);
+    assert_eq!(vrrp_status[0]["state"], "Initialize");
+
+    // Members: the creator's membership answers GET {id} and
+    // resetMfa.
+    let members: serde_json::Value = authed(http.get(format!("{base_url}/api/members")))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let member_id = members[0]["_id"].as_str().unwrap().to_string();
+    let member: serde_json::Value = authed(http.get(format!("{base_url}/api/members/{member_id}")))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(member["_id"], member_id);
+    let status = authed(http.get(format!("{base_url}/api/members/{member_id}/resetMfa")))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(status, reqwest::StatusCode::OK);
+
+    // Accounts: GET {id} and the subscription status.
+    let accounts: serde_json::Value = authed(http.get(format!("{base_url}/api/accounts")))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let account_id = accounts[0]["_id"].as_str().unwrap().to_string();
+    let subscription: serde_json::Value = authed(http.get(format!(
+        "{base_url}/api/accounts/{account_id}/subscription-status"
+    )))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(subscription["isSubscriptionValid"], true);
+
+    // A device, registered through the connect flow, for the
+    // job and sub-resource checks.
+    let reg_token: serde_json::Value = authed(http.post(format!("{base_url}/api/tokens")))
+        .json(&serde_json::json!({ "name": "fleet", "org": org_id }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    http.post(format!("{base_url}/api/connect/register"))
+        .json(&serde_json::json!({
+            "token": reg_token["token"],
+            "agent_version": "6.5.1",
+            "machine_id": "m-9",
+            "machine_name": "edge-9",
+            "interfaces": "[{\"devId\":\"pci:0000:00:00.00\"},{\"devId\":\"pci:0000:00:01.00\"}]",
+        }))
+        .send()
+        .await
+        .unwrap();
+    let devices: serde_json::Value = authed(http.get(format!("{base_url}/api/devices")))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let device_id = devices[0]["_id"].as_str().unwrap().to_string();
+
+    // Jobs start empty; an offline apply records a pending
+    // job; the bulk apply answers the fork's shape.
+    let jobs: serde_json::Value = authed(http.get(format!("{base_url}/api/jobs")))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(jobs.as_array().unwrap().len(), 0);
+    let status = authed(http.post(format!("{base_url}/api/devices/{device_id}/apply")))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(status, reqwest::StatusCode::OK);
+    let jobs: serde_json::Value = authed(http.get(format!("{base_url}/api/jobs")))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(jobs.as_array().unwrap().len(), 1);
+    assert_eq!(jobs[0]["status"], "pending");
+    let bulk: serde_json::Value = authed(http.post(format!("{base_url}/api/devices/apply")))
+        .json(&serde_json::json!({
+            "method": "sync",
+            "devices": { "ids": [device_id] },
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bulk["status"], "completed");
+    assert_eq!(bulk["ids"].as_array().unwrap().len(), 1);
+    let status = authed(http.post(format!("{base_url}/api/devices/apply")))
+        .json(&serde_json::json!({ "method": "bogus", "devices": { "ids": [] } }))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(status, reqwest::StatusCode::INTERNAL_SERVER_ERROR);
+
+    // Static routes live on the device document.
+    authed(http.post(format!("{base_url}/api/devices/{device_id}/staticroutes")))
+        .json(&serde_json::json!({ "destination": "10.1.0.0/24", "gateway": "10.0.0.254" }))
+        .send()
+        .await
+        .unwrap();
+    let routes: serde_json::Value =
+        authed(http.get(format!("{base_url}/api/devices/{device_id}/staticroutes")))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+    assert_eq!(routes.as_array().unwrap().len(), 1);
+    let route_id = routes[0]["id"].as_str().unwrap().to_string();
+    authed(http.delete(format!(
+        "{base_url}/api/devices/{device_id}/staticroutes/{route_id}"
+    )))
+    .send()
+    .await
+    .unwrap();
+    let routes: serde_json::Value =
+        authed(http.get(format!("{base_url}/api/devices/{device_id}/staticroutes")))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+    assert_eq!(routes.as_array().unwrap().len(), 0);
+
+    // Aggregate statistics and the offline status document.
+    let stats: serde_json::Value = authed(http.get(format!("{base_url}/api/devices/statistics")))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(stats["total"], 1);
+    assert_eq!(stats["connected"], 0);
+    let device_status: serde_json::Value =
+        authed(http.get(format!("{base_url}/api/devices/{device_id}/status")))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+    assert_eq!(device_status["isConnected"], false);
+    assert_eq!(device_status["state"], "disconnected");
+
+    // Tunnels list and the latest versions answer.
+    let tunnels: serde_json::Value = authed(http.get(format!("{base_url}/api/tunnels")))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(tunnels.as_array().unwrap().len(), 0);
+    let versions: serde_json::Value =
+        authed(http.get(format!("{base_url}/api/devices/latestVersions")))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+    assert_eq!(versions["agent"], "6.5.1");
+}
+
+#[tokio::test]
+async fn core_resource_completion_flow() {
+    let (base_url, mailer, _state) = start().await;
+    let mut client = Client::new(base_url.clone());
+    client
+        .register(&registration("heidi@example.com"))
+        .await
+        .unwrap();
+    let (id, token) = verification_link_params(&mailer);
+    client
+        .verify_account(&VerifyAccountRequest { id, token })
+        .await
+        .unwrap();
+    client
+        .login(&LoginRequest {
+            username: "heidi@example.com".to_string(),
+            password: "correct horse battery staple".to_string(),
+            captcha: None,
+        })
+        .await
+        .unwrap();
+    let jwt = client.token().unwrap().to_string();
+    let http = reqwest::Client::new();
+    let authed = |request: reqwest::RequestBuilder| request.bearer_auth(&jwt);
+
+    let org: serde_json::Value = authed(http.post(format!("{base_url}/api/organizations")))
+        .json(&serde_json::json!({ "name": "Ops", "group": "default" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let org_id = org["_id"].as_str().unwrap().to_string();
+
+    // Organization update renames and merges fields.
+    let updated: serde_json::Value =
+        authed(http.put(format!("{base_url}/api/organizations/{org_id}")))
+            .json(&serde_json::json!({ "name": "Operations", "description": "field ops" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+    assert_eq!(updated["name"], "Operations");
+    assert_eq!(updated["description"], "field ops");
+
+    // Member invite creates an invited membership for an
+    // unknown address and links an existing user.
+    let invited: serde_json::Value = authed(http.post(format!("{base_url}/api/members")))
+        .json(&serde_json::json!({ "username": "ivan@example.com", "role": "user" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(invited["user_email"], "ivan@example.com");
+    let members: serde_json::Value = authed(http.get(format!("{base_url}/api/members")))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(members.as_array().unwrap().len(), 2);
+
+    // Registration token: GET {id} answers the document.
+    let reg: serde_json::Value = authed(http.post(format!("{base_url}/api/tokens")))
+        .json(&serde_json::json!({ "name": "fleet", "org": org_id }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token_id = reg["_id"].as_str().unwrap().to_string();
+    let fetched: serde_json::Value = authed(http.get(format!("{base_url}/api/tokens/{token_id}")))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fetched["token"], reg["token"]);
+
+    // Bulk device delete removes the addressed devices.
+    http.post(format!("{base_url}/api/connect/register"))
+        .json(&serde_json::json!({
+            "token": reg["token"],
+            "agent_version": "6.5.1",
+            "machine_id": "m-11",
+            "machine_name": "edge-11",
+            "interfaces": "[{\"devId\":\"pci:0000:00:00.00\"},{\"devId\":\"pci:0000:00:01.00\"}]",
+        }))
+        .send()
+        .await
+        .unwrap();
+    let devices: serde_json::Value = authed(http.get(format!("{base_url}/api/devices")))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let device_id = devices[0]["_id"].as_str().unwrap().to_string();
+    let status = authed(http.delete(format!("{base_url}/api/devices")))
+        .json(&serde_json::json!({ "ids": [device_id] }))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(status, reqwest::StatusCode::OK);
+    let devices: serde_json::Value = authed(http.get(format!("{base_url}/api/devices")))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(devices.as_array().unwrap().len(), 0);
 }

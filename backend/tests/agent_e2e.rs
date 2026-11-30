@@ -33,6 +33,7 @@ async fn start() -> (String, Arc<LogMailer>, Arc<AppState>) {
     store.init_schema().await.unwrap();
     store.init_resource_schema().await.unwrap();
     store.init_device_schema().await.unwrap();
+    store.init_doc_schema().await.unwrap();
     let mailer = Arc::new(LogMailer::default());
     let state = Arc::new(AppState {
         config,

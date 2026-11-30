@@ -28,7 +28,7 @@ use std::sync::Arc;
 type ApiResult<T> = Result<T, (StatusCode, Json<Value>)>;
 
 /// Loads the caller's user record.
-async fn current_user(state: &AppState, headers: &HeaderMap) -> ApiResult<UserRecord> {
+pub(crate) async fn current_user(state: &AppState, headers: &HeaderMap) -> ApiResult<UserRecord> {
     let claims = authenticate(state, headers)?;
     state
         .store
@@ -39,7 +39,7 @@ async fn current_user(state: &AppState, headers: &HeaderMap) -> ApiResult<UserRe
 }
 
 /// The user's default organization id, if one is selected.
-fn default_org(user: &UserRecord) -> Option<String> {
+pub(crate) fn default_org(user: &UserRecord) -> Option<String> {
     user.payload
         .get("defaultOrg")
         .and_then(Value::as_str)
@@ -261,6 +261,121 @@ pub async fn delete_organization(
         set_default_org(&state, &mut user, None).await?;
     }
     Ok(StatusCode::OK.into_response())
+}
+
+/// `PUT /api/organizations/{id}`.
+pub async fn update_organization(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> ApiResult<Response> {
+    let user = current_user(&state, &headers).await?;
+    let mut org = state
+        .store
+        .get_organization(&id)
+        .await
+        .map_err(internal_error)?
+        .filter(|org| org.account_id == user.account_id)
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "Organization not found"))?;
+    if let Some(name) = body.get("name").and_then(Value::as_str) {
+        org.name = name.to_string();
+    }
+    if let Some(obj) = org.payload.as_object_mut() {
+        if let Some(fields) = body.as_object() {
+            for (key, value) in fields {
+                if key != "_id" {
+                    obj.insert(key.clone(), value.clone());
+                }
+            }
+        }
+    }
+    state
+        .store
+        .update_organization(&org)
+        .await
+        .map_err(internal_error)?;
+    Ok(Json(org_doc(&org)).into_response())
+}
+
+/// Member creation (invite) payload.
+#[derive(Debug, serde::Deserialize)]
+pub struct CreateMemberBody {
+    /// Invited user's e-mail address.
+    #[serde(default, alias = "email", alias = "user_email")]
+    pub username: Option<String>,
+    /// Role within the organization.
+    #[serde(default)]
+    pub role: Option<Value>,
+    /// Group within the organization.
+    #[serde(default)]
+    pub group: Option<Value>,
+}
+
+/// `POST /api/members` — adds a member to the default
+/// organization. An existing account user is linked; an
+/// unknown address creates an invited membership (the fork
+/// sends an invitation e-mail, which the log mailer records).
+pub async fn create_member(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<CreateMemberBody>,
+) -> ApiResult<Response> {
+    let user = current_user(&state, &headers).await?;
+    let Some(org_id) = default_org(&user) else {
+        return Err(api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Organization not selected",
+        ));
+    };
+    let username = body.username.clone().unwrap_or_default();
+    if username.is_empty() {
+        return Err(api_error(StatusCode::BAD_REQUEST, "User email is required"));
+    }
+    let existing = state
+        .store
+        .get_user_by_username(&username)
+        .await
+        .map_err(internal_error)?;
+    let (member_user_id, invited) = match &existing {
+        Some(found) => (found.id.clone(), false),
+        None => (auth::new_id(), true),
+    };
+    let member = crate::store::MemberRecord {
+        id: auth::new_id(),
+        org_id: org_id.clone(),
+        user_id: member_user_id,
+        payload: json!({
+            "role": body.role.clone().unwrap_or(json!("user")),
+            "group": body.group.clone().unwrap_or(json!("default")),
+            "invited": invited,
+        }),
+    };
+    state
+        .store
+        .insert_member(&member)
+        .await
+        .map_err(internal_error)?;
+    let org = state
+        .store
+        .get_organization(&org_id)
+        .await
+        .map_err(internal_error)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "_id": member.id,
+            "user__id": member.user_id,
+            "user_name": "",
+            "user_email": username,
+            "to": username,
+            "role": member.payload.get("role").cloned().unwrap_or(Value::Null),
+            "group": member.payload.get("group").cloned().unwrap_or(Value::Null),
+            "organization__id": org_id,
+            "organization_name": org.map(|o| o.name).unwrap_or_default(),
+        })),
+    )
+        .into_response())
 }
 
 /// `GET /api/members` — memberships of the default organization,
@@ -517,7 +632,7 @@ pub async fn list_devices(
 }
 
 /// Loads a device of the caller's account by id.
-async fn visible_device(
+pub(crate) async fn visible_device(
     state: &AppState,
     user: &UserRecord,
     id: &str,
@@ -598,13 +713,18 @@ pub async fn delete_device(
 /// successful apply and persisted on the device. While the
 /// device is offline the document is returned unchanged (the
 /// fork queues the job; queueing lands with the job store).
-pub async fn apply_device(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> ApiResult<Response> {
-    let user = current_user(&state, &headers).await?;
-    let mut device = visible_device(&state, &user, &id).await?;
+/// The apply core shared by the single-device and bulk
+/// handlers: forwards the sync job when the device is
+/// connected, bumps the stored configuration version,
+/// remembers the applied configuration, and records the
+/// operation as a job document (`pending` while the device
+/// is offline, `completed` once applied, `failed` when the
+/// device rejects it). Answers the job id and the device.
+pub(crate) async fn apply_device_core(
+    state: &AppState,
+    user: &UserRecord,
+    mut device: crate::store::DeviceRecord,
+) -> ApiResult<(String, crate::store::DeviceRecord)> {
     let machine_id = device
         .payload
         .get("machineId")
@@ -612,7 +732,10 @@ pub async fn apply_device(
         .unwrap_or_default()
         .to_string();
     if machine_id.is_empty() || !state.channels.is_connected(&machine_id) {
-        return Ok(Json(device_doc(&device)).into_response());
+        let job_id =
+            crate::generic::record_job(state, user, &device.org_id, &device.id, "sync", "pending")
+                .await;
+        return Ok((job_id, device));
     }
     let current_version = device
         .payload
@@ -626,7 +749,7 @@ pub async fn apply_device(
         "interfaces": device.payload.get("interfaces").cloned().unwrap_or(Value::Null),
     });
     // The real dispatcher shape: {entity, message, params}.
-    let job = json!({ "entity": "agent", "message": "sync-device", "params": config });
+    let job = json!({ "entity": "agent", "message": "sync-device", "params": config.clone() });
     let response = state
         .channels
         .send_job(&machine_id, job, std::time::Duration::from_secs(10))
@@ -645,16 +768,33 @@ pub async fn apply_device(
             .and_then(Value::as_str)
             .unwrap_or("device rejected the configuration")
             .to_string();
+        crate::generic::record_job(state, user, &device.org_id, &device.id, "sync", "failed").await;
         return Err(api_error(StatusCode::BAD_GATEWAY, &message));
     }
     if let Some(obj) = device.payload.as_object_mut() {
         obj.insert("configVersion".to_string(), json!(new_version));
+        obj.insert("lastAppliedConfig".to_string(), config);
     }
     state
         .store
         .update_device(&device)
         .await
         .map_err(internal_error)?;
+    let job_id =
+        crate::generic::record_job(state, user, &device.org_id, &device.id, "sync", "completed")
+            .await;
+    Ok((job_id, device))
+}
+
+/// `POST /api/devices/{id}/apply`.
+pub async fn apply_device(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let user = current_user(&state, &headers).await?;
+    let device = visible_device(&state, &user, &id).await?;
+    let (_job_id, device) = apply_device_core(&state, &user, device).await?;
     Ok(Json(device_doc(&device)).into_response())
 }
 

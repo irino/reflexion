@@ -998,3 +998,417 @@ impl Store {
         }
     }
 }
+
+/// One document of a generic resource collection (the Phase 3
+/// long tail: path labels, peers, policies, notifications and
+/// the other organization/account scoped document resources of
+/// the golden master). Documents live in a single table keyed
+/// by (collection, id); `org_id` / `account_id` carry the
+/// visibility scope (empty string when not applicable).
+#[derive(Debug, Clone)]
+pub struct DocRecord {
+    /// 24-hex identifier.
+    pub id: String,
+    /// Collection name (e.g. `pathlabels`).
+    pub collection: String,
+    /// Owning organization id, empty for account-scoped docs.
+    pub org_id: String,
+    /// Owning account id.
+    pub account_id: String,
+    /// The document itself (without `_id` / `org`).
+    pub payload: Value,
+}
+
+impl Store {
+    /// Creates the generic documents table when missing.
+    pub async fn init_doc_schema(&self) -> Result<(), sqlx::Error> {
+        let payload_type = if self.is_postgres() { "JSONB" } else { "TEXT" };
+        let ddl = format!(
+            "CREATE TABLE IF NOT EXISTS docs (
+                collection TEXT NOT NULL, id TEXT NOT NULL,
+                org_id TEXT NOT NULL, account_id TEXT NOT NULL,
+                payload {payload_type} NOT NULL,
+                PRIMARY KEY (collection, id))"
+        );
+        match self {
+            Store::Sqlite(pool) => {
+                sqlx::query(&ddl).execute(pool).await?;
+            }
+            Store::Postgres(pool) => {
+                sqlx::query(&ddl).execute(pool).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Inserts a generic document.
+    pub async fn insert_doc(&self, doc: &DocRecord) -> Result<(), sqlx::Error> {
+        let sql = format!(
+            "INSERT INTO docs (collection, id, org_id, account_id, payload) VALUES ({}, {}, {}, {}, {})",
+            self.ph(1),
+            self.ph(2),
+            self.ph(3),
+            self.ph(4),
+            self.ph(5)
+        );
+        let payload = doc.payload.to_string();
+        match self {
+            Store::Sqlite(pool) => {
+                sqlx::query(&sql)
+                    .bind(&doc.collection)
+                    .bind(&doc.id)
+                    .bind(&doc.org_id)
+                    .bind(&doc.account_id)
+                    .bind(&payload)
+                    .execute(pool)
+                    .await?;
+            }
+            Store::Postgres(pool) => {
+                sqlx::query(&sql)
+                    .bind(&doc.collection)
+                    .bind(&doc.id)
+                    .bind(&doc.org_id)
+                    .bind(&doc.account_id)
+                    .bind(&payload)
+                    .execute(pool)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Lists the documents of one collection in one scope:
+    /// by organization when `org_id` is non-empty, otherwise
+    /// by account.
+    pub async fn list_docs(
+        &self,
+        collection: &str,
+        org_id: &str,
+        account_id: &str,
+    ) -> Result<Vec<DocRecord>, sqlx::Error> {
+        let (scope_col, scope_val) = if org_id.is_empty() {
+            ("account_id", account_id)
+        } else {
+            ("org_id", org_id)
+        };
+        let sql = format!(
+            "SELECT collection, id, org_id, account_id, {} FROM docs WHERE collection = {} AND {scope_col} = {} ORDER BY id",
+            self.payload_expr(),
+            self.ph(1),
+            self.ph(2)
+        );
+        match self {
+            Store::Sqlite(pool) => {
+                let rows = sqlx::query(&sql)
+                    .bind(collection)
+                    .bind(scope_val)
+                    .fetch_all(pool)
+                    .await?;
+                Ok(rows
+                    .iter()
+                    .map(|row| DocRecord {
+                        collection: row.get("collection"),
+                        id: row.get("id"),
+                        org_id: row.get("org_id"),
+                        account_id: row.get("account_id"),
+                        payload: parse_payload(&row.get::<String, _>("payload")),
+                    })
+                    .collect())
+            }
+            Store::Postgres(pool) => {
+                let rows = sqlx::query(&sql)
+                    .bind(collection)
+                    .bind(scope_val)
+                    .fetch_all(pool)
+                    .await?;
+                Ok(rows
+                    .iter()
+                    .map(|row| DocRecord {
+                        collection: row.get("collection"),
+                        id: row.get("id"),
+                        org_id: row.get("org_id"),
+                        account_id: row.get("account_id"),
+                        payload: parse_payload(&row.get::<String, _>("payload")),
+                    })
+                    .collect())
+            }
+        }
+    }
+
+    /// Loads one generic document by collection and id.
+    pub async fn get_doc(
+        &self,
+        collection: &str,
+        id: &str,
+    ) -> Result<Option<DocRecord>, sqlx::Error> {
+        let sql = format!(
+            "SELECT collection, id, org_id, account_id, {} FROM docs WHERE collection = {} AND id = {}",
+            self.payload_expr(),
+            self.ph(1),
+            self.ph(2)
+        );
+        match self {
+            Store::Sqlite(pool) => {
+                let row = sqlx::query(&sql)
+                    .bind(collection)
+                    .bind(id)
+                    .fetch_optional(pool)
+                    .await?;
+                Ok(row.map(|row| DocRecord {
+                    collection: row.get("collection"),
+                    id: row.get("id"),
+                    org_id: row.get("org_id"),
+                    account_id: row.get("account_id"),
+                    payload: parse_payload(&row.get::<String, _>("payload")),
+                }))
+            }
+            Store::Postgres(pool) => {
+                let row = sqlx::query(&sql)
+                    .bind(collection)
+                    .bind(id)
+                    .fetch_optional(pool)
+                    .await?;
+                Ok(row.map(|row| DocRecord {
+                    collection: row.get("collection"),
+                    id: row.get("id"),
+                    org_id: row.get("org_id"),
+                    account_id: row.get("account_id"),
+                    payload: parse_payload(&row.get::<String, _>("payload")),
+                }))
+            }
+        }
+    }
+
+    /// Replaces the payload of one generic document.
+    pub async fn replace_doc(&self, doc: &DocRecord) -> Result<(), sqlx::Error> {
+        let sql = format!(
+            "UPDATE docs SET payload = {} WHERE collection = {} AND id = {}",
+            self.ph(1),
+            self.ph(2),
+            self.ph(3)
+        );
+        let payload = doc.payload.to_string();
+        match self {
+            Store::Sqlite(pool) => {
+                sqlx::query(&sql)
+                    .bind(&payload)
+                    .bind(&doc.collection)
+                    .bind(&doc.id)
+                    .execute(pool)
+                    .await?;
+            }
+            Store::Postgres(pool) => {
+                sqlx::query(&sql)
+                    .bind(&payload)
+                    .bind(&doc.collection)
+                    .bind(&doc.id)
+                    .execute(pool)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Deletes one generic document.
+    pub async fn delete_doc(&self, collection: &str, id: &str) -> Result<(), sqlx::Error> {
+        let sql = format!(
+            "DELETE FROM docs WHERE collection = {} AND id = {}",
+            self.ph(1),
+            self.ph(2)
+        );
+        match self {
+            Store::Sqlite(pool) => {
+                sqlx::query(&sql)
+                    .bind(collection)
+                    .bind(id)
+                    .execute(pool)
+                    .await?;
+            }
+            Store::Postgres(pool) => {
+                sqlx::query(&sql)
+                    .bind(collection)
+                    .bind(id)
+                    .execute(pool)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Deletes every document of a collection in one
+    /// organization (e.g. clearing notifications).
+    pub async fn delete_docs(&self, collection: &str, org_id: &str) -> Result<(), sqlx::Error> {
+        let sql = format!(
+            "DELETE FROM docs WHERE collection = {} AND org_id = {}",
+            self.ph(1),
+            self.ph(2)
+        );
+        match self {
+            Store::Sqlite(pool) => {
+                sqlx::query(&sql)
+                    .bind(collection)
+                    .bind(org_id)
+                    .execute(pool)
+                    .await?;
+            }
+            Store::Postgres(pool) => {
+                sqlx::query(&sql)
+                    .bind(collection)
+                    .bind(org_id)
+                    .execute(pool)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Store {
+    /// Loads one membership by id.
+    pub async fn get_member(&self, id: &str) -> Result<Option<MemberRecord>, sqlx::Error> {
+        let sql = format!(
+            "SELECT id, org_id, user_id, {} FROM members WHERE id = {}",
+            self.payload_expr(),
+            self.ph(1)
+        );
+        match self {
+            Store::Sqlite(pool) => {
+                let row = sqlx::query(&sql).bind(id).fetch_optional(pool).await?;
+                Ok(row.map(|row| MemberRecord {
+                    id: row.get("id"),
+                    org_id: row.get("org_id"),
+                    user_id: row.get("user_id"),
+                    payload: parse_payload(&row.get::<String, _>("payload")),
+                }))
+            }
+            Store::Postgres(pool) => {
+                let row = sqlx::query(&sql).bind(id).fetch_optional(pool).await?;
+                Ok(row.map(|row| MemberRecord {
+                    id: row.get("id"),
+                    org_id: row.get("org_id"),
+                    user_id: row.get("user_id"),
+                    payload: parse_payload(&row.get::<String, _>("payload")),
+                }))
+            }
+        }
+    }
+
+    /// Replaces a membership's payload.
+    pub async fn update_member(&self, member: &MemberRecord) -> Result<(), sqlx::Error> {
+        let sql = format!(
+            "UPDATE members SET payload = {} WHERE id = {}",
+            self.ph(1),
+            self.ph(2)
+        );
+        let payload = member.payload.to_string();
+        match self {
+            Store::Sqlite(pool) => {
+                sqlx::query(&sql)
+                    .bind(&payload)
+                    .bind(&member.id)
+                    .execute(pool)
+                    .await?;
+            }
+            Store::Postgres(pool) => {
+                sqlx::query(&sql)
+                    .bind(&payload)
+                    .bind(&member.id)
+                    .execute(pool)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Replaces a registration token's name and payload.
+    pub async fn update_token(&self, token: &TokenRecord) -> Result<(), sqlx::Error> {
+        let sql = format!(
+            "UPDATE tokens SET name = {}, payload = {} WHERE id = {}",
+            self.ph(1),
+            self.ph(2),
+            self.ph(3)
+        );
+        let payload = token.payload.to_string();
+        match self {
+            Store::Sqlite(pool) => {
+                sqlx::query(&sql)
+                    .bind(&token.name)
+                    .bind(&payload)
+                    .bind(&token.id)
+                    .execute(pool)
+                    .await?;
+            }
+            Store::Postgres(pool) => {
+                sqlx::query(&sql)
+                    .bind(&token.name)
+                    .bind(&payload)
+                    .bind(&token.id)
+                    .execute(pool)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Replaces an account's name and payload.
+    pub async fn update_account(&self, account: &AccountRecord) -> Result<(), sqlx::Error> {
+        let sql = format!(
+            "UPDATE accounts SET name = {}, payload = {} WHERE id = {}",
+            self.ph(1),
+            self.ph(2),
+            self.ph(3)
+        );
+        let payload = account.payload.to_string();
+        match self {
+            Store::Sqlite(pool) => {
+                sqlx::query(&sql)
+                    .bind(&account.name)
+                    .bind(&payload)
+                    .bind(&account.id)
+                    .execute(pool)
+                    .await?;
+            }
+            Store::Postgres(pool) => {
+                sqlx::query(&sql)
+                    .bind(&account.name)
+                    .bind(&payload)
+                    .bind(&account.id)
+                    .execute(pool)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Store {
+    /// Replaces an organization's name and payload.
+    pub async fn update_organization(&self, org: &OrganizationRecord) -> Result<(), sqlx::Error> {
+        let sql = format!(
+            "UPDATE organizations SET name = {}, payload = {} WHERE id = {}",
+            self.ph(1),
+            self.ph(2),
+            self.ph(3)
+        );
+        let payload = org.payload.to_string();
+        match self {
+            Store::Sqlite(pool) => {
+                sqlx::query(&sql)
+                    .bind(&org.name)
+                    .bind(&payload)
+                    .bind(&org.id)
+                    .execute(pool)
+                    .await?;
+            }
+            Store::Postgres(pool) => {
+                sqlx::query(&sql)
+                    .bind(&org.name)
+                    .bind(&payload)
+                    .bind(&org.id)
+                    .execute(pool)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+}

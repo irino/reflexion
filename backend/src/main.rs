@@ -19,6 +19,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     store.init_schema().await?;
     store.init_resource_schema().await?;
     store.init_device_schema().await?;
+    store.init_doc_schema().await?;
     let port = config.http_port();
     let state = AppState::new(config, store);
     let app = build_router(state);
