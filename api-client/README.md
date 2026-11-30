@@ -36,7 +36,7 @@ JSON error body), plus `Transport`, `Decode`, and `MissingToken`
 code and no regeneration step.**
 
 This is a deliberate, evidence-based decision. The Phase 1b spike
-(see `../api-client-spike/FINDINGS.md`) evaluated the two standard
+(see `../reference/api-client-spike/FINDINGS.md`) evaluated the two standard
 generation approaches against the golden master:
 
 - **progenitor** (full client) fails to generate from the spec as

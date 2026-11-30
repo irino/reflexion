@@ -2,7 +2,7 @@
 
 Date: 2026-11-29. Environment: Muse VM, Ubuntu 24.04, ~6 GB RAM /
 1.5 cores, rustc/cargo 1.99.1. All spike code lives under
-`db-spike/query/` and `db-spike/sqlite-embedding/` and is left in place.
+`reference/db-spike/query/` and `reference/db-spike/sqlite-embedding/` and is left in place.
 
 **Environment caveat (applies to both spikes):** no PostgreSQL server
 exists in this VM (`which psql postgres` → nothing, no postgresql

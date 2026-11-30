@@ -10,7 +10,7 @@
 //!
 //! Every type and the whole transport are hand-written; this crate
 //! contains no generated code. A Phase 1b spike (see
-//! `api-client-spike/FINDINGS.md` in the reflexion repository)
+//! `reference/api-client-spike/FINDINGS.md` in the reflexion repository)
 //! evaluated progenitor (full client generation) and typify (type
 //! generation) against the golden master: both fail to generate from
 //! the spec as published, and their output for the subsets that do
