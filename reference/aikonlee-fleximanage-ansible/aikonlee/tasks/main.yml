@@ -70,6 +70,9 @@
       -out {{ aikonlee_prefix }}/certs/certificate.pem
       -days 3650 -subj /CN=localhost
       -addext subjectAltName=DNS:localhost,IP:127.0.0.1
+      -addext basicConstraints=critical,CA:FALSE
+      -addext keyUsage=critical,digitalSignature,keyEncipherment
+      -addext extendedKeyUsage=serverAuth
     creates: "{{ aikonlee_prefix }}/certs/certificate.pem"
 
 - name: mongod configuration files
