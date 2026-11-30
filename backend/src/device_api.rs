@@ -293,6 +293,31 @@ pub async fn device_channel(
     if stored_token != Some(token.as_str()) || !approved {
         return Err(reject());
     }
+    // The fork polls connected devices for statistics on
+    // its statsPollPeriod (30s) and stores the answers in
+    // its analytics database; the statistics reads serve
+    // that store. One poll task per channel session.
+    {
+        let poll_state = state.clone();
+        let poll_device = device.clone();
+        tokio::spawn(async move {
+            let machine_id = poll_device
+                .payload
+                .get("machineId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                if !poll_state.channels.is_connected(&machine_id) {
+                    break;
+                }
+                crate::generic::poll_device_stats(&poll_state, &poll_device).await;
+            }
+        });
+    }
     let state = state.clone();
     Ok(ws.on_upgrade(move |socket| handle_socket(socket, state, device)))
 }

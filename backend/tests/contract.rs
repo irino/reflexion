@@ -1284,3 +1284,201 @@ async fn reads_without_a_selected_organization_return_empty_results() {
             .unwrap();
     assert_eq!(summary["devices"]["total"], 0);
 }
+
+/// The device runtime sub-resources against a device that
+/// never connects: the fork's disconnected shapes, the
+/// database-backed statistics, and the interface rules.
+#[tokio::test]
+async fn device_runtime_endpoints_offline() {
+    let (base_url, mailer, _state) = start().await;
+    let mut client = Client::new(base_url.clone());
+    client
+        .register(&registration("frank@example.com"))
+        .await
+        .unwrap();
+    let (id, token) = verification_link_params(&mailer);
+    client
+        .verify_account(&VerifyAccountRequest { id, token })
+        .await
+        .unwrap();
+    client
+        .login(&LoginRequest {
+            username: "frank@example.com".to_string(),
+            password: "correct horse battery staple".to_string(),
+            captcha: None,
+        })
+        .await
+        .unwrap();
+    let jwt = client.token().unwrap().to_string();
+    let http = reqwest::Client::new();
+    let org: serde_json::Value = http
+        .post(format!("{base_url}/api/organizations"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({ "name": "Runtime", "group": "default" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let org_id = org["_id"].as_str().unwrap().to_string();
+    let created: serde_json::Value = http
+        .post(format!("{base_url}/api/tokens"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({ "name": "runtime", "org": org_id }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let registration_token = created["token"].as_str().unwrap().to_string();
+    let connected: serde_json::Value = http
+        .post(format!("{base_url}/api/connect/register"))
+        .json(&serde_json::json!({
+            "token": registration_token,
+            "agent_version": "6.5.1",
+            "machine_id": "m-runtime",
+            "machine_name": "edge-runtime",
+            "interfaces": "[{\"devId\":\"0000:00:00.0\"},{\"devId\":\"0000:00:01.0\",\"deviceType\":\"lte\"}]",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let device_token = connected["deviceToken"].as_str().unwrap().to_string();
+    let devices: serde_json::Value = http
+        .get(format!("{base_url}/api/devices"))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let device_id = devices[0]["_id"].as_str().unwrap().to_string();
+    let get = |path: &str| {
+        http.get(format!("{base_url}{path}"))
+            .bearer_auth(&jwt)
+            .send()
+    };
+
+    // The proxied reads answer the disconnected envelope.
+    for (path, key) in [
+        (format!("/api/devices/{device_id}/routes"), "osRoutes"),
+        (format!("/api/devices/{device_id}/logs"), "logs"),
+        (format!("/api/devices/{device_id}/traces"), "traces"),
+    ] {
+        let body: serde_json::Value = get(&path).await.unwrap().json().await.unwrap();
+        assert_eq!(body["deviceStatus"], "disconnected", "{path}");
+        assert_eq!(body["error"], serde_json::Value::Null, "{path}");
+        assert_eq!(body[key], serde_json::json!([]), "{path}");
+    }
+
+    // The database-backed statistics start empty.
+    for path in [
+        format!("/api/devices/{device_id}/statistics"),
+        format!("/api/devices/{device_id}/tunnelstats"),
+    ] {
+        let body: serde_json::Value = get(&path).await.unwrap().json().await.unwrap();
+        assert_eq!(body, serde_json::json!([]), "{path}");
+    }
+
+    // BGP status serves the (empty) cache by default and
+    // refuses a live read from a disconnected device.
+    let bgp: serde_json::Value = get(&format!("/api/devices/{device_id}/bgp/status"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bgp["deviceStatus"], "unknown");
+    assert_eq!(bgp["status"], serde_json::Value::Null);
+    let status = get(&format!(
+        "/api/devices/{device_id}/bgp/status?getEdgeData=true"
+    ))
+    .await
+    .unwrap()
+    .status();
+    assert_eq!(status, reqwest::StatusCode::BAD_REQUEST);
+
+    // Recovery info comes from stored data.
+    let recovery: serde_json::Value = get(&format!("/api/devices/{device_id}/recoveryInfo"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(recovery["deviceToken"], device_token);
+    assert!(!recovery["server"].as_str().unwrap().is_empty());
+
+    // Interface status: unknown interface 404s, a non-LTE /
+    // WiFi interface is the fork's 500, and an LTE interface
+    // answers its cache / disconnected default.
+    let status = get(&format!("/api/devices/{device_id}/interfaces/nope/status"))
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
+    let plain: serde_json::Value = get(&format!(
+        "/api/devices/{device_id}/interfaces/0000:00:00.0/status"
+    ))
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(
+        plain["error"],
+        "Status request is supported for WiFi or LTE interfaces"
+    );
+    let lte: serde_json::Value = get(&format!(
+        "/api/devices/{device_id}/interfaces/0000:00:01.0/status?getEdgeData=true"
+    ))
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(lte["deviceStatus"], "disconnected");
+    assert_eq!(lte["status"]["connectivity"], false);
+
+    // Interface actions: validation failures are 500s, an
+    // LTE pin change on a disconnected device answers the
+    // disconnected envelope.
+    let action = |interface: &str, body: serde_json::Value| {
+        http.post(format!(
+            "{base_url}/api/devices/{device_id}/interfaces/{interface}/action"
+        ))
+        .bearer_auth(&jwt)
+        .json(&body)
+        .send()
+    };
+    let status = action("nope", serde_json::json!({ "op": "reset" }))
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
+    let refused: serde_json::Value = action("0000:00:00.0", serde_json::json!({ "op": "reset" }))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        refused["error"],
+        "You can't perform requested operation for this interface"
+    );
+    let pin: serde_json::Value = action(
+        "0000:00:01.0",
+        serde_json::json!({ "op": "pin", "params": {} }),
+    )
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(pin["deviceStatus"], "disconnected");
+}

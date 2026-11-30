@@ -514,6 +514,35 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/devices/{id}/health",
             get(crate::generic::device_health),
         )
+        .route(
+            "/api/devices/{id}/routes",
+            get(crate::generic::device_routes),
+        )
+        .route("/api/devices/{id}/logs", get(crate::generic::device_logs))
+        .route(
+            "/api/devices/{id}/traces",
+            get(crate::generic::device_traces),
+        )
+        .route(
+            "/api/devices/{id}/tunnelstats",
+            get(crate::generic::device_tunnelstats),
+        )
+        .route(
+            "/api/devices/{id}/bgp/status",
+            get(crate::generic::device_bgp_status),
+        )
+        .route(
+            "/api/devices/{id}/recoveryInfo",
+            get(crate::generic::device_recovery_info),
+        )
+        .route(
+            "/api/devices/{id}/interfaces/{interfaceId}/status",
+            get(crate::generic::device_interface_status),
+        )
+        .route(
+            "/api/devices/{id}/interfaces/{interfaceId}/action",
+            post(crate::generic::device_interface_action),
+        )
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             cors_middleware,

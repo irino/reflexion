@@ -233,6 +233,46 @@ async fn agent_registers_connects_and_applies() {
     assert_eq!(applied["configVersion"], 1);
     assert_eq!(applier.current_version().unwrap(), Some(1));
 
+    // The runtime reads proxy through the channel while the
+    // device is connected, in the fork's envelope shapes.
+    let logs: serde_json::Value = http
+        .get(format!("{base_url}/api/devices/{device_id}/logs"))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(logs["deviceStatus"], "connected");
+    assert_eq!(logs["logs"], serde_json::json!([]));
+    let routes: serde_json::Value = http
+        .get(format!("{base_url}/api/devices/{device_id}/routes"))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(routes["deviceStatus"], "connected");
+    assert_eq!(routes["osRoutes"], serde_json::json!([]));
+    // A statistics read polls once and stores the answer, so
+    // it answers aggregated rows (not the raw entries).
+    let statistics: serde_json::Value = http
+        .get(format!("{base_url}/api/devices/{device_id}/statistics"))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rows = statistics.as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["interface"], "All");
+    assert_eq!(rows[0]["rx_bps"], 0.0);
+
     // Disconnect marks the device offline again.
     agent_task.abort();
     wait_for_device_flag(&http, &base_url, &jwt, &device_id, "isConnected", false).await;

@@ -24,13 +24,14 @@
 
 use crate::app::{api_error, internal_error, AppState};
 use crate::auth;
-use crate::resources::{current_user, default_org};
+use crate::resources::{broker_entry, current_user, default_org};
 use crate::store::{DocRecord, UserRecord};
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 type ApiResult<T> = Result<T, (StatusCode, Json<Value>)>;
@@ -2032,6 +2033,9 @@ pub async fn device_status(
         json!({ "entity": "agent", "message": "get-device-stats", "params": {} }),
     )
     .await?;
+    if let Some(entries) = stats.as_array() {
+        store_device_stats(&s, &device, entries).await;
+    }
     let first = stats
         .as_array()
         .and_then(|entries| entries.first().cloned())
@@ -2044,22 +2048,29 @@ pub async fn device_status(
     .into_response())
 }
 
-/// `GET /api/devices/{id}/statistics` — the device's latest
-/// statistics entries, through the channel.
+/// `GET /api/devices/{id}/statistics` — per-interface rate
+/// rows aggregated from the stored statistics, the fork's
+/// `queryDeviceStats`. The fork serves this from its stats
+/// database (filled by the periodic poll), so a disconnected
+/// device still answers with its history; when the device is
+/// connected one fresh poll is taken and stored first.
 pub async fn device_statistics(
     State(s): State<Arc<AppState>>,
     h: HeaderMap,
     Path(id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
 ) -> ApiResult<Response> {
     let user = current_user(&s, &h).await?;
     let device = visible_device(&s, &user, &id).await?;
-    let stats = forward_job(
-        &s,
-        &device,
-        json!({ "entity": "agent", "message": "get-device-stats", "params": {} }),
-    )
-    .await?;
-    Ok(Json(stats).into_response())
+    poll_device_stats(&s, &device).await;
+    let entries = load_device_stats(&s, &device).await;
+    Ok(Json(aggregate_stats(
+        &entries,
+        query.get("ifnum").map(String::as_str),
+        parse_time_param(query.get("startTime")),
+        parse_time_param(query.get("endTime")),
+    ))
+    .into_response())
 }
 
 /// `GET /api/devices/{id}/health` — component versions from
@@ -2091,6 +2102,830 @@ pub async fn device_health(
         "components": info.get("components").cloned().unwrap_or(json!({})),
     }))
     .into_response())
+}
+
+// ----------------------------------------------------------------
+// Device runtime sub-resources: the reads the fork proxies to
+// the device over the channel (routes, logs, packet traces,
+// BGP status, interface status/actions), the database-backed
+// statistics, and the recovery info. Shapes and offline
+// behaviour follow the fork's DevicesService: a disconnected
+// device answers 200 with `deviceStatus: "disconnected"` and
+// empty data for the proxied reads, a device-side failure is
+// a 500 with the operation's fixed message, and a channel
+// timeout answers the fork's `handleRequestError` fallback
+// body. Deliberate approximations: the logs handler treats
+// every `filter` as a log filter (the fork's installed-app
+// lookup is not reproduced), and the LTE reset action records
+// and dispatches the job synchronously instead of queueing
+// it in a job broker.
+// ----------------------------------------------------------------
+
+/// Why a channel round trip produced no device message.
+enum ChannelFail {
+    /// The device answered with `ok` falsy.
+    Rejected(String),
+    /// No connection, or the device did not answer in time.
+    Unavailable,
+}
+
+/// Sends one channel job and returns the device's `message`.
+async fn channel_message(
+    state: &AppState,
+    device: &crate::store::DeviceRecord,
+    msg: Value,
+) -> Result<Value, ChannelFail> {
+    let machine_id = device
+        .payload
+        .get("machineId")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if machine_id.is_empty() || !state.channels.is_connected(machine_id) {
+        return Err(ChannelFail::Unavailable);
+    }
+    let response = state
+        .channels
+        .send_job(machine_id, msg, std::time::Duration::from_secs(10))
+        .await
+        .map_err(|_| ChannelFail::Unavailable)?;
+    let ok = match response.get("ok") {
+        Some(Value::Bool(v)) => *v,
+        Some(Value::Number(n)) => n.as_i64() == Some(1),
+        _ => false,
+    };
+    if !ok {
+        return Err(ChannelFail::Rejected(
+            response
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("device rejected the request")
+                .to_string(),
+        ));
+    }
+    Ok(response.get("message").cloned().unwrap_or(Value::Null))
+}
+
+fn device_connected(state: &AppState, device: &crate::store::DeviceRecord) -> bool {
+    let machine_id = device
+        .payload
+        .get("machineId")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    !machine_id.is_empty() && state.channels.is_connected(machine_id)
+}
+
+/// `GET /api/devices/{id}/routes` — the device's OS routes.
+pub async fn device_routes(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let user = current_user(&s, &h).await?;
+    let device = visible_device(&s, &user, &id).await?;
+    if !device_connected(&s, &device) {
+        return Ok(Json(json!({
+            "error": null, "deviceStatus": "disconnected",
+            "osRoutes": [], "vppRoutes": [],
+        }))
+        .into_response());
+    }
+    match channel_message(
+        &s,
+        &device,
+        json!({ "entity": "agent", "message": "get-device-os-routes" }),
+    )
+    .await
+    {
+        Ok(message) => Ok(Json(json!({
+            "error": null, "deviceStatus": "connected",
+            "osRoutes": message, "vppRoutes": [],
+        }))
+        .into_response()),
+        Err(ChannelFail::Rejected(_)) => Err(api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to get device routes",
+        )),
+        Err(ChannelFail::Unavailable) => Ok(Json(json!({
+            "deviceStatus": "connected", "osRoutes": [], "vppRoutes": [],
+        }))
+        .into_response()),
+    }
+}
+
+/// The fork's per-filter message for a failed logs request.
+fn logs_error_message(filter: &str) -> &'static str {
+    match filter {
+        "fwagent" => "Failed to get flexiEdge agent logs",
+        "syslog" => "Failed to get syslog logs",
+        "dhcp" => {
+            "Failed to get DHCP Server logs. Please verify DHCP Server is enabled on the device"
+        }
+        "vpp" => "Failed to get VPP logs",
+        "ospf" => "Failed to get OSPF logs",
+        "hostapd" => "Failed to get Hostapd logs",
+        "agentui" => "Failed to get flexiEdge UI logs",
+        "application_ids" => "Failed to get Application Identification logs",
+        _ => "Failed to get device logs",
+    }
+}
+
+/// `GET /api/devices/{id}/logs` — device log lines.
+pub async fn device_logs(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> ApiResult<Response> {
+    let user = current_user(&s, &h).await?;
+    let device = visible_device(&s, &user, &id).await?;
+    if !device_connected(&s, &device) {
+        return Ok(Json(json!({
+            "error": null, "deviceStatus": "disconnected", "logs": [],
+        }))
+        .into_response());
+    }
+    let filter = query.get("filter").cloned().unwrap_or_else(|| "all".into());
+    let lines = query.get("limit").cloned().unwrap_or_else(|| "100".into());
+    match channel_message(
+        &s,
+        &device,
+        json!({
+            "entity": "agent", "message": "get-device-logs",
+            "params": { "lines": lines, "filter": filter },
+        }),
+    )
+    .await
+    {
+        Ok(message) => Ok(Json(json!({
+            "error": null, "deviceStatus": "connected", "logs": message,
+        }))
+        .into_response()),
+        Err(ChannelFail::Rejected(_)) => Err(api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            logs_error_message(&filter),
+        )),
+        Err(ChannelFail::Unavailable) => {
+            Ok(Json(json!({ "deviceStatus": "connected", "logs": [] })).into_response())
+        }
+    }
+}
+
+/// `GET /api/devices/{id}/traces` — packet traces.
+pub async fn device_traces(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> ApiResult<Response> {
+    let user = current_user(&s, &h).await?;
+    let device = visible_device(&s, &user, &id).await?;
+    if !device_connected(&s, &device) {
+        return Ok(Json(json!({
+            "error": null, "deviceStatus": "disconnected", "traces": [],
+        }))
+        .into_response());
+    }
+    let packets: u64 = query
+        .get("packets")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(100);
+    let timeout: u64 = query
+        .get("timeout")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(5);
+    match channel_message(
+        &s,
+        &device,
+        json!({
+            "entity": "agent", "message": "get-device-packet-traces",
+            "params": { "packets": packets, "timeout": timeout },
+        }),
+    )
+    .await
+    {
+        Ok(message) => Ok(Json(json!({
+            "error": null, "deviceStatus": "connected", "traces": message,
+        }))
+        .into_response()),
+        Err(ChannelFail::Rejected(_)) => Err(api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to get device packet traces",
+        )),
+        Err(ChannelFail::Unavailable) => {
+            Ok(Json(json!({ "deviceStatus": "connected", "traces": [] })).into_response())
+        }
+    }
+}
+
+/// `GET /api/devices/{id}/recoveryInfo` — the device token
+/// and the broker it should connect to, from stored data.
+pub async fn device_recovery_info(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let user = current_user(&s, &h).await?;
+    let device = visible_device(&s, &user, &id).await?;
+    Ok(Json(json!({
+        "deviceToken": device.payload.get("deviceToken").cloned().unwrap_or(json!("")),
+        "server": broker_entry(&s.config),
+    }))
+    .into_response())
+}
+
+// ----------------------------------------------------------------
+// Stored device statistics (the fork's analytics database,
+// filled by its periodic `get-device-stats` poll).
+// ----------------------------------------------------------------
+
+const STATS_COLLECTION: &str = "devicestats";
+const CACHE_COLLECTION: &str = "devicecache";
+
+/// One counter's rate against the previous raw entry.
+fn stat_rate(current: f64, previous: Option<f64>, period: f64) -> f64 {
+    match previous {
+        Some(prev) if period > 0.0 => (current - prev) / period,
+        _ => 0.0,
+    }
+}
+
+fn counter(counters: &Value, key: &str) -> f64 {
+    counters.get(key).and_then(Value::as_f64).unwrap_or(0.0)
+}
+
+/// Converts raw agent statistics entries to the stored form
+/// (per-interface rates, the fork's DeviceStatus field
+/// mapping; interface keys carry `:` instead of `.`).
+fn convert_stats_entries(raw: &[Value], previous: Option<&Value>) -> Vec<Value> {
+    let mut prev = previous.cloned();
+    let mut converted = Vec::new();
+    for entry in raw {
+        let time = entry.get("utc").and_then(Value::as_i64).unwrap_or(0);
+        let period = entry
+            .get("period")
+            .and_then(Value::as_f64)
+            .filter(|p| *p > 0.0)
+            .unwrap_or_else(|| {
+                prev.as_ref()
+                    .and_then(|p| p.get("utc"))
+                    .and_then(Value::as_i64)
+                    .map(|t| (time - t) as f64)
+                    .unwrap_or(0.0)
+            });
+        let rates = |current: &Value, previous_set: Option<&Value>| {
+            json!({
+                "rx_bps": stat_rate(counter(current, "rx_bytes"),
+                    previous_set.map(|c| counter(c, "rx_bytes")), period),
+                "tx_bps": stat_rate(counter(current, "tx_bytes"),
+                    previous_set.map(|c| counter(c, "tx_bytes")), period),
+                "rx_pps": stat_rate(counter(current, "rx_pkts"),
+                    previous_set.map(|c| counter(c, "rx_pkts")), period),
+                "tx_pps": stat_rate(counter(current, "tx_pkts"),
+                    previous_set.map(|c| counter(c, "tx_pkts")), period),
+            })
+        };
+        let mut stats = serde_json::Map::new();
+        if let Some(ifaces) = entry.get("stats").and_then(Value::as_object) {
+            for (name, counters) in ifaces {
+                let prev_counters = prev
+                    .as_ref()
+                    .and_then(|p| p.get("stats"))
+                    .and_then(|set| set.get(name));
+                stats.insert(name.replace('.', ":"), rates(counters, prev_counters));
+            }
+        }
+        let mut tunnels = serde_json::Map::new();
+        if let Some(tuns) = entry.get("tunnel_stats").and_then(Value::as_object) {
+            for (name, counters) in tuns {
+                let prev_counters = prev
+                    .as_ref()
+                    .and_then(|p| p.get("tunnel_stats"))
+                    .and_then(|set| set.get(name));
+                let mut row = rates(counters, prev_counters);
+                if let Some(obj) = row.as_object_mut() {
+                    for key in ["status", "rtt", "drop_rate"] {
+                        if let Some(value) = counters.get(key) {
+                            obj.insert(key.to_string(), value.clone());
+                        }
+                    }
+                }
+                tunnels.insert(name.clone(), row);
+            }
+        }
+        converted.push(json!({ "time": time, "stats": stats, "tunnels": tunnels }));
+        prev = Some(entry.clone());
+    }
+    converted
+}
+
+/// Stores raw statistics entries for one device (best
+/// effort; called by the poll task and by reads that fetch).
+pub(crate) async fn store_device_stats(
+    state: &AppState,
+    device: &crate::store::DeviceRecord,
+    raw_entries: &[Value],
+) {
+    if raw_entries.is_empty() {
+        return;
+    }
+    let existing = state
+        .store
+        .get_doc(STATS_COLLECTION, &device.id)
+        .await
+        .ok()
+        .flatten();
+    let (mut entries, last_raw) = match &existing {
+        Some(doc) => (
+            doc.payload
+                .get("entries")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+            doc.payload.get("lastRaw").cloned(),
+        ),
+        None => (Vec::new(), None),
+    };
+    entries.extend(convert_stats_entries(raw_entries, last_raw.as_ref()));
+    if entries.len() > 1000 {
+        entries.drain(0..entries.len() - 1000);
+    }
+    let doc = DocRecord {
+        collection: STATS_COLLECTION.to_string(),
+        id: device.id.clone(),
+        org_id: device.org_id.clone(),
+        account_id: String::new(),
+        payload: json!({
+            "entries": entries,
+            "lastRaw": raw_entries.last().cloned().unwrap_or(Value::Null),
+        }),
+    };
+    let _ = if existing.is_some() {
+        state.store.replace_doc(&doc).await
+    } else {
+        state.store.insert_doc(&doc).await
+    };
+}
+
+/// The device's stored statistics entries.
+async fn load_device_stats(state: &AppState, device: &crate::store::DeviceRecord) -> Vec<Value> {
+    state
+        .store
+        .get_doc(STATS_COLLECTION, &device.id)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|doc| {
+            doc.payload
+                .get("entries")
+                .and_then(Value::as_array)
+                .cloned()
+        })
+        .unwrap_or_default()
+}
+
+/// Takes one `get-device-stats` poll when connected and
+/// stores the result (the statistics reads' data source).
+pub(crate) async fn poll_device_stats(state: &AppState, device: &crate::store::DeviceRecord) {
+    if !device_connected(state, device) {
+        return;
+    }
+    if let Ok(message) = channel_message(
+        state,
+        device,
+        json!({ "entity": "agent", "message": "get-device-stats", "params": {} }),
+    )
+    .await
+    {
+        if let Some(entries) = message.as_array() {
+            store_device_stats(state, device, entries).await;
+        }
+    }
+}
+
+/// A time-range query value: seconds, or milliseconds when
+/// the value is too large to be seconds.
+fn parse_time_param(value: Option<&String>) -> Option<i64> {
+    let parsed: i64 = value?.parse().ok()?;
+    Some(if parsed > 100_000_000_000 {
+        parsed / 1000
+    } else {
+        parsed
+    })
+}
+
+fn stats_in_range(time: i64, start: Option<i64>, end: Option<i64>) -> bool {
+    start.is_none_or(|s| time >= s) && end.is_none_or(|e| time <= e)
+}
+
+/// The fork's `queryDeviceStats` aggregation: one row per
+/// timestamp, rates summed over the selected interfaces.
+fn aggregate_stats(
+    entries: &[Value],
+    ifnum: Option<&str>,
+    start: Option<i64>,
+    end: Option<i64>,
+) -> Value {
+    let mut rows = Vec::new();
+    for entry in entries {
+        let time = entry.get("time").and_then(Value::as_i64).unwrap_or(0);
+        if !stats_in_range(time, start, end) {
+            continue;
+        }
+        let Some(stats) = entry.get("stats").and_then(Value::as_object) else {
+            continue;
+        };
+        let selected: Vec<&Value> = match ifnum {
+            Some(name) => match stats.get(&name.replace('.', ":")) {
+                Some(counters) => vec![counters],
+                None => continue,
+            },
+            None => stats.values().collect(),
+        };
+        let (mut rx_bps, mut tx_bps, mut rx_pps, mut tx_pps) = (0.0, 0.0, 0.0, 0.0);
+        for counters in selected {
+            rx_bps += counter(counters, "rx_bps");
+            tx_bps += counter(counters, "tx_bps");
+            rx_pps += counter(counters, "rx_pps");
+            tx_pps += counter(counters, "tx_pps");
+        }
+        rows.push(json!({
+            "time": time,
+            "interface": ifnum.unwrap_or("All"),
+            "rx_bps": rx_bps, "tx_bps": tx_bps,
+            "rx_pps": rx_pps, "tx_pps": tx_pps,
+        }));
+    }
+    rows.sort_by_key(|row| std::cmp::Reverse(row.get("time").and_then(Value::as_i64).unwrap_or(0)));
+    json!(rows)
+}
+
+/// `GET /api/devices/{id}/tunnelstats` — the fork's
+/// `queryDeviceTunnelStats` over the stored statistics.
+pub async fn device_tunnelstats(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> ApiResult<Response> {
+    let user = current_user(&s, &h).await?;
+    let device = visible_device(&s, &user, &id).await?;
+    let tunnelnum = query.get("tunnelnum").map(String::as_str);
+    let start = parse_time_param(query.get("startTime"));
+    let end = parse_time_param(query.get("endTime"));
+    let entries = load_device_stats(&s, &device).await;
+    let mut rows = Vec::new();
+    for entry in &entries {
+        let time = entry.get("time").and_then(Value::as_i64).unwrap_or(0);
+        if !stats_in_range(time, start, end) {
+            continue;
+        }
+        let Some(tunnels) = entry.get("tunnels").and_then(Value::as_object) else {
+            continue;
+        };
+        let selected: Vec<&Value> = match tunnelnum {
+            Some(name) => match tunnels.get(name) {
+                Some(counters) => vec![counters],
+                None => continue,
+            },
+            None => tunnels.values().collect(),
+        };
+        if selected.is_empty() {
+            continue;
+        }
+        let (mut rx_bps, mut tx_bps, mut rx_pps, mut tx_pps) = (0.0, 0.0, 0.0, 0.0);
+        let (mut drop_rate, mut rtt) = (0.0_f64, 0.0_f64);
+        let mut status: Option<Value> = None;
+        for counters in selected {
+            rx_bps += counter(counters, "rx_bps");
+            tx_bps += counter(counters, "tx_bps");
+            rx_pps += counter(counters, "rx_pps");
+            tx_pps += counter(counters, "tx_pps");
+            drop_rate = drop_rate.max(counter(counters, "drop_rate"));
+            rtt = rtt.max(counter(counters, "rtt"));
+            if let Some(value) = counters.get("status") {
+                status = Some(match (status, value) {
+                    (None, v) => v.clone(),
+                    (Some(a), v) => {
+                        if format!("{v}") < format!("{a}") {
+                            v.clone()
+                        } else {
+                            a
+                        }
+                    }
+                });
+            }
+        }
+        rows.push(json!({
+            "time": time,
+            "interface": tunnelnum.unwrap_or("All"),
+            "rx_bps": rx_bps, "tx_bps": tx_bps,
+            "rx_pps": rx_pps, "tx_pps": tx_pps,
+            "drop_rate": drop_rate, "rtt": rtt,
+            "status": status.unwrap_or(Value::Null),
+        }));
+    }
+    rows.sort_by_key(|row| std::cmp::Reverse(row.get("time").and_then(Value::as_i64).unwrap_or(0)));
+    Ok(Json(json!(rows)).into_response())
+}
+
+// ----------------------------------------------------------------
+// Cached live reads (BGP status, interface status): the fork
+// keeps the last answer in its device-status cache and
+// serves it when `getEdgeData` is not requested.
+// ----------------------------------------------------------------
+
+async fn load_cached(state: &AppState, key: &str) -> Option<Value> {
+    state
+        .store
+        .get_doc(CACHE_COLLECTION, key)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|doc| doc.payload.get("value").cloned())
+}
+
+async fn store_cached(
+    state: &AppState,
+    device: &crate::store::DeviceRecord,
+    key: &str,
+    value: &Value,
+) {
+    let existing = state
+        .store
+        .get_doc(CACHE_COLLECTION, key)
+        .await
+        .ok()
+        .flatten();
+    let doc = DocRecord {
+        collection: CACHE_COLLECTION.to_string(),
+        id: key.to_string(),
+        org_id: device.org_id.clone(),
+        account_id: String::new(),
+        payload: json!({ "value": value }),
+    };
+    let _ = if existing.is_some() {
+        state.store.replace_doc(&doc).await
+    } else {
+        state.store.insert_doc(&doc).await
+    };
+}
+
+/// `GET /api/devices/{id}/bgp/status`.
+pub async fn device_bgp_status(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> ApiResult<Response> {
+    let user = current_user(&s, &h).await?;
+    let device = visible_device(&s, &user, &id).await?;
+    if let Some(version) = device
+        .payload
+        .get("versions")
+        .and_then(|v| v.get("agent"))
+        .and_then(Value::as_str)
+    {
+        let mut parts = version.split('.');
+        let major: i64 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+        let minor: i64 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+        if major < 6 || (major == 6 && minor < 3) {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "Devices with a version lower than 6.3.X do not support the BGP status",
+            ));
+        }
+    }
+    let cache_key = format!("bgp:{}", device.id);
+    if query.get("getEdgeData").map(String::as_str) != Some("true") {
+        return Ok(Json(json!({
+            "error": null, "deviceStatus": "unknown",
+            "status": load_cached(&s, &cache_key).await.unwrap_or(Value::Null),
+        }))
+        .into_response());
+    }
+    if !device_connected(&s, &device) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "Device must be connected when getEdgeData is set",
+        ));
+    }
+    match channel_message(
+        &s,
+        &device,
+        json!({ "entity": "agent", "message": "get-bgp-status" }),
+    )
+    .await
+    {
+        Ok(message) => {
+            store_cached(&s, &device, &cache_key, &message).await;
+            Ok(Json(json!({
+                "error": null, "deviceStatus": "connected", "status": message,
+            }))
+            .into_response())
+        }
+        Err(ChannelFail::Rejected(_)) => Err(api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to get BGP status",
+        )),
+        Err(ChannelFail::Unavailable) => {
+            Ok(Json(json!({ "deviceStatus": "connected", "status": {} })).into_response())
+        }
+    }
+}
+
+/// Finds one interface of a device by the identifiers the
+/// API can carry (`_id`, `devId` or `name`).
+fn find_interface<'a>(
+    device: &'a crate::store::DeviceRecord,
+    interface_id: &str,
+) -> Option<&'a Value> {
+    device
+        .payload
+        .get("interfaces")
+        .and_then(Value::as_array)?
+        .iter()
+        .find(|iface| {
+            ["_id", "devId", "name"]
+                .iter()
+                .any(|key| iface.get(*key).and_then(Value::as_str) == Some(interface_id))
+        })
+}
+
+/// The fork's default LTE interface status.
+fn lte_default_status() -> Value {
+    json!({
+        "connectivity": false, "simStatus": "", "signals": {},
+        "hardwareInfo": {}, "packetServiceState": {}, "phoneNumber": "",
+        "systemInfo": {}, "defaultSettings": {}, "pinState": {},
+        "connectionState": "", "registrationNetworkState": {},
+        "state": null, "sim": {},
+    })
+}
+
+/// `GET /api/devices/{id}/interfaces/{interfaceId}/status` —
+/// defined by the fork for LTE and WiFi interfaces only.
+pub async fn device_interface_status(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path((id, interface_id)): Path<(String, String)>,
+    Query(query): Query<HashMap<String, String>>,
+) -> ApiResult<Response> {
+    let user = current_user(&s, &h).await?;
+    let device = visible_device(&s, &user, &id).await?;
+    let iface = find_interface(&device, &interface_id)
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "Device or Interface not found"))?;
+    let (verb, default_status) = match iface.get("deviceType").and_then(Value::as_str) {
+        Some("lte") => ("get-lte-info", lte_default_status()),
+        Some("wifi") => (
+            "get-wifi-info",
+            json!({ "clients": [], "accessPointStatus": false }),
+        ),
+        _ => {
+            return Err(api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Status request is supported for WiFi or LTE interfaces",
+            ))
+        }
+    };
+    let cache_key = format!("ifstatus:{}:{}", device.id, interface_id);
+    if query.get("getEdgeData").map(String::as_str) != Some("true") {
+        return Ok(Json(json!({
+            "error": null, "deviceStatus": "unknown",
+            "status": load_cached(&s, &cache_key).await.unwrap_or(Value::Null),
+        }))
+        .into_response());
+    }
+    if !device_connected(&s, &device) {
+        return Ok(Json(json!({
+            "error": null, "deviceStatus": "disconnected", "status": default_status,
+        }))
+        .into_response());
+    }
+    let dev_id = iface.get("devId").cloned().unwrap_or(json!(""));
+    match channel_message(
+        &s,
+        &device,
+        json!({ "entity": "agent", "message": verb, "params": { "dev_id": dev_id } }),
+    )
+    .await
+    {
+        Ok(message) => {
+            store_cached(&s, &device, &cache_key, &message).await;
+            Ok(Json(json!({
+                "error": null, "deviceStatus": "connected", "status": message,
+            }))
+            .into_response())
+        }
+        Err(ChannelFail::Rejected(_)) => Err(api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to get interface status",
+        )),
+        Err(ChannelFail::Unavailable) => Ok(Json(json!({
+            "deviceStatus": "connected", "status": default_status,
+        }))
+        .into_response()),
+    }
+}
+
+/// `POST /api/devices/{id}/interfaces/{interfaceId}/action` —
+/// the fork defines actions for LTE interfaces (`reset`,
+/// `pin`); other interface types fail its validation.
+pub async fn device_interface_action(
+    State(s): State<Arc<AppState>>,
+    h: HeaderMap,
+    Path((id, interface_id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> ApiResult<Response> {
+    let user = current_user(&s, &h).await?;
+    let device = visible_device(&s, &user, &id).await?;
+    let iface = find_interface(&device, &interface_id)
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "Device or Interface not found"))?;
+    if iface.get("deviceType").and_then(Value::as_str) != Some("lte") {
+        if iface.get("deviceType").and_then(Value::as_str) == Some("wifi") {
+            // The fork validates WiFi operations but defines
+            // no agent action for them.
+            return Ok(Json(json!({ "deviceStatus": "connected", "error": null })).into_response());
+        }
+        return Err(api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "You can't perform requested operation for this interface",
+        ));
+    }
+    let op = body.get("op").and_then(Value::as_str).unwrap_or("");
+    let mut params = body.get("params").cloned().unwrap_or(json!({}));
+    if let Some(obj) = params.as_object_mut() {
+        obj.insert(
+            "dev_id".to_string(),
+            iface.get("devId").cloned().unwrap_or(json!("")),
+        );
+    }
+    match op {
+        "reset" => {
+            // The fork queues a `reset-lte` job; the record
+            // is kept here and the task dispatched at once.
+            let job = DocRecord {
+                collection: "jobs".to_string(),
+                id: auth::new_id(),
+                org_id: device.org_id.clone(),
+                account_id: String::new(),
+                payload: json!({
+                    "title": "Reset LTE modem",
+                    "device": device.id,
+                    "method": "reset-lte",
+                    "status": "pending",
+                }),
+            };
+            s.store.insert_doc(&job).await.map_err(internal_error)?;
+            if device_connected(&s, &device) {
+                let _ = channel_message(
+                    &s,
+                    &device,
+                    json!({ "entity": "agent", "message": "reset-lte", "params": params }),
+                )
+                .await;
+            }
+            Ok((
+                StatusCode::ACCEPTED,
+                Json(json!({
+                    "method": "reset-lte",
+                    "data": {
+                        "device": device.id,
+                        "org": device.org_id,
+                        "shouldUpdateTunnel": false,
+                    },
+                })),
+            )
+                .into_response())
+        }
+        "pin" => {
+            if !device_connected(&s, &device) {
+                return Ok(
+                    Json(json!({ "error": null, "deviceStatus": "disconnected" })).into_response(),
+                );
+            }
+            match channel_message(
+                &s,
+                &device,
+                json!({ "entity": "agent", "message": "modify-lte-pin", "params": params }),
+            )
+            .await
+            {
+                Ok(_) => {
+                    Ok(Json(json!({ "deviceStatus": "connected", "error": null })).into_response())
+                }
+                Err(ChannelFail::Rejected(message)) => {
+                    Err(api_error(StatusCode::INTERNAL_SERVER_ERROR, &message))
+                }
+                Err(ChannelFail::Unavailable) => {
+                    Ok(Json(json!({ "deviceStatus": "connected" })).into_response())
+                }
+            }
+        }
+        _ => Err(api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "You can't perform requested operation for this interface",
+        )),
+    }
 }
 
 /// `DELETE /api/jobs` — removes the organization's job

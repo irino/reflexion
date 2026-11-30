@@ -217,6 +217,25 @@ fn handle_request(
                 Err(err) => request.err(err.to_string()),
             }
         }
+        // Runtime reads the management backend proxies to
+        // the device. The dummy data plane has nothing to
+        // report, so the answers are the empty shapes.
+        (Some("agent"), Some("get-device-os-routes")) => request.ok(json!([])),
+        (Some("agent"), Some("get-device-logs")) => request.ok(json!([])),
+        (Some("agent"), Some("get-device-packet-traces")) => request.ok(json!([])),
+        (Some("agent"), Some("get-bgp-status")) => request.ok(json!({})),
+        (Some("agent"), Some("get-lte-info")) => request.ok(json!({
+            "connectivity": false, "simStatus": "", "signals": {},
+            "hardwareInfo": {}, "packetServiceState": {}, "phoneNumber": "",
+            "systemInfo": {}, "defaultSettings": {}, "pinState": {},
+            "connectionState": "", "registrationNetworkState": {},
+            "state": null, "sim": {},
+        })),
+        (Some("agent"), Some("get-wifi-info")) => request.ok(json!({
+            "clients": [], "accessPointStatus": false,
+        })),
+        (Some("agent"), Some("reset-lte")) => request.ok(json!({})),
+        (Some("agent"), Some("modify-lte-pin")) => request.ok(json!({ "data": {} })),
         (Some("agent"), Some("start-router")) => match applier.set_router_running(true) {
             Ok(()) => request.ok(json!({})),
             Err(err) => request.err(err.to_string()),
@@ -271,6 +290,39 @@ mod handler_tests {
         assert_eq!(entries[0]["period"], 30);
         assert!(entries[0]["utc"].as_u64().unwrap() > 0);
         assert_eq!(entries[0]["state"], "stopped");
+    }
+
+    #[test]
+    fn runtime_reads_answer_the_empty_shapes() {
+        let dir = tempfile::tempdir().unwrap();
+        let applier = Applier::new(dir.path()).unwrap();
+        for (verb, expected) in [
+            ("get-device-os-routes", json!([])),
+            ("get-device-logs", json!([])),
+            ("get-device-packet-traces", json!([])),
+            ("get-bgp-status", json!({})),
+            (
+                "get-wifi-info",
+                json!({ "clients": [], "accessPointStatus": false }),
+            ),
+            ("reset-lte", json!({})),
+            ("modify-lte-pin", json!({ "data": {} })),
+        ] {
+            let response = handle_request(
+                &request(json!({ "entity": "agent", "message": verb })),
+                &applier,
+                30,
+            );
+            assert_eq!(response.msg.ok, 1, "{verb}");
+            assert_eq!(response.msg.message, expected, "{verb}");
+        }
+        let lte = handle_request(
+            &request(json!({ "entity": "agent", "message": "get-lte-info" })),
+            &applier,
+            30,
+        );
+        assert_eq!(lte.msg.ok, 1);
+        assert_eq!(lte.msg.message["connectivity"], false);
     }
 
     #[test]
