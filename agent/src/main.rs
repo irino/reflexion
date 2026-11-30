@@ -1,0 +1,180 @@
+//! `reflexion-agent` command line — the fwagent-facing surface:
+//!
+//! - `register --server URL --token TOKEN` — register this
+//!   device with the management server and persist the issued
+//!   device token.
+//! - `run` — hold the device channel open (reconnecting with
+//!   backoff), applying configurations and reporting statistics.
+//! - `status` — show the local registration state and the
+//!   applied configuration version.
+//! - `rollback` — restore the previous configuration.
+//!
+//! `--state-dir DIR` (default `/var/lib/reflexion-agent`) and
+//! `--machine-name NAME` (default: hostname) apply to all
+//! subcommands.
+
+use reflexion_agent::applier::Applier;
+use reflexion_agent::client;
+use reflexion_agent::config::{AgentConfig, Identity};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Duration;
+
+fn parse_options(args: &[String]) -> (Vec<String>, Vec<(String, String)>) {
+    let mut positional = Vec::new();
+    let mut options = Vec::new();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if let Some(name) = arg.strip_prefix("--") {
+            let value = iter.next().cloned().unwrap_or_default();
+            options.push((name.to_string(), value));
+        } else {
+            positional.push(arg.clone());
+        }
+    }
+    (positional, options)
+}
+
+fn option<'a>(options: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    options
+        .iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.as_str())
+}
+
+fn build_config(options: &[(String, String)]) -> AgentConfig {
+    let state_dir = option(options, "state-dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/var/lib/reflexion-agent"));
+    let machine_name = option(options, "machine-name")
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            std::fs::read_to_string("/etc/hostname")
+                .map(|text| text.trim().to_string())
+                .unwrap_or_else(|_| "reflexion-agent".to_string())
+        });
+    AgentConfig {
+        server: option(options, "server")
+            .unwrap_or("https://localhost:3443")
+            .to_string(),
+        machine_name,
+        state_dir,
+    }
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (positional, options) = parse_options(&args);
+    let config = build_config(&options);
+    match positional.first().map(String::as_str) {
+        Some("register") => {
+            let Some(token) = option(&options, "token") else {
+                eprintln!("register requires --token TOKEN");
+                return ExitCode::FAILURE;
+            };
+            match client::register(&config, token).await {
+                Ok(identity) => {
+                    println!("registered; broker: {}", identity.server);
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("registration failed: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some("run") => {
+            let Some(identity) = load_identity(&config) else {
+                return ExitCode::FAILURE;
+            };
+            let applier = match Applier::new(&config.state_dir) {
+                Ok(applier) => applier,
+                Err(err) => {
+                    eprintln!("cannot open state dir: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let broker = option(&options, "broker");
+            let mut backoff = Duration::from_secs(1);
+            loop {
+                match client::run(&config, &identity, &applier, broker).await {
+                    Ok(()) => {}
+                    Err(err) => eprintln!("channel error: {err}"),
+                }
+                eprintln!("reconnecting in {}s", backoff.as_secs());
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(60));
+            }
+        }
+        Some("status") => {
+            match Identity::load(&config.state_dir) {
+                Ok(Some(_)) => println!("registered: yes"),
+                Ok(None) => println!("registered: no"),
+                Err(err) => {
+                    eprintln!("cannot read identity: {err}");
+                    return ExitCode::FAILURE;
+                }
+            }
+            if let Ok(applier) = Applier::new(&config.state_dir) {
+                match applier.current_version() {
+                    Ok(Some(version)) => println!("applied config version: {version}"),
+                    Ok(None) => println!("applied config version: none"),
+                    Err(err) => println!("applied config version: unreadable ({err})"),
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Some("rollback") => {
+            let applier = match Applier::new(&config.state_dir) {
+                Ok(applier) => applier,
+                Err(err) => {
+                    eprintln!("cannot open state dir: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match applier.rollback() {
+                Ok(true) => {
+                    println!("rolled back to the previous configuration");
+                    ExitCode::SUCCESS
+                }
+                Ok(false) => {
+                    println!("no previous configuration to roll back to");
+                    ExitCode::FAILURE
+                }
+                Err(err) => {
+                    eprintln!("rollback failed: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some("version") | Some("--version") | Some("-V") => {
+            println!(
+                "reflexion-agent {} (protocol {})",
+                env!("CARGO_PKG_VERSION"),
+                reflexion_agent::PROTOCOL_VERSION
+            );
+            ExitCode::SUCCESS
+        }
+        _ => {
+            eprintln!(
+                "usage: reflexion-agent <register|run|status|rollback|version> [--server URL] [--token TOKEN] [--state-dir DIR] [--machine-name NAME] [--broker ADDR]"
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn load_identity(config: &AgentConfig) -> Option<Identity> {
+    match Identity::load(&config.state_dir) {
+        Ok(Some(identity)) => Some(identity),
+        Ok(None) => {
+            eprintln!("not registered; run `reflexion-agent register` first");
+            None
+        }
+        Err(err) => {
+            eprintln!("cannot read identity: {err}");
+            None
+        }
+    }
+}

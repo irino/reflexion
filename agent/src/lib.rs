@@ -1,0 +1,24 @@
+//! reflexion-agent: the Rust flexiEdge-side agent (Phase 4).
+//!
+//! The agent registers with a flexiManage-compatible backend
+//! using an organization registration token, then holds the
+//! device channel (WebSocket) open: it applies the
+//! configurations the backend pushes — transactionally, against
+//! a dummy target for now — and reports device statistics.
+//!
+//! The wire protocol is documented in [`protocol`], from the
+//! Node backend's own implementation.
+
+/// The device-protocol (agent API) version this agent
+/// implements: the flexiManage 6.5.1 line, per the project's
+/// golden master. This is what the agent presents to the
+/// backend — in the channel `User-Agent` and at registration —
+/// where the backend checks it against its own
+/// `agentApiVersion` window. It is deliberately *not* the crate
+/// version: the crate is 0.1.0, the protocol it speaks is 6.5.1.
+pub const PROTOCOL_VERSION: &str = "6.5.1";
+
+pub mod applier;
+pub mod client;
+pub mod config;
+pub mod protocol;

@@ -1,0 +1,121 @@
+//! Agent configuration and persisted identity.
+//!
+//! The agent keeps two files in its state directory:
+//! - `machine-id` — the device identity used in the channel URL,
+//!   created on first run when `/etc/machine-id` is unavailable.
+//! - `identity.json` — the registration result (`deviceToken` and
+//!   the broker `server` returned by `POST /api/connect`).
+
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Static agent configuration (CLI / environment supplied).
+#[derive(Debug, Clone)]
+pub struct AgentConfig {
+    /// Management server base URL, e.g. `https://manage:3443`.
+    pub server: String,
+    /// This machine's name, reported at registration.
+    pub machine_name: String,
+    /// State directory (identity, applied configuration).
+    pub state_dir: PathBuf,
+}
+
+impl AgentConfig {
+    /// This machine's id: `/etc/machine-id` when readable,
+    /// otherwise a persisted generated id from the state dir.
+    pub fn machine_id(&self) -> std::io::Result<String> {
+        if let Ok(text) = fs::read_to_string("/etc/machine-id") {
+            let id = text.trim();
+            if !id.is_empty() {
+                return Ok(id.to_string());
+            }
+        }
+        let path = self.state_dir.join("machine-id");
+        if let Ok(text) = fs::read_to_string(&path) {
+            return Ok(text.trim().to_string());
+        }
+        fs::create_dir_all(&self.state_dir)?;
+        let id = generate_machine_id();
+        fs::write(&path, &id)?;
+        Ok(id)
+    }
+}
+
+/// The registration result persisted after `POST /api/connect`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Identity {
+    /// The per-device JWT (`deviceToken` in the response).
+    #[serde(rename = "deviceToken")]
+    pub device_token: String,
+    /// The broker address (`host:port`) the channel connects to.
+    pub server: String,
+}
+
+impl Identity {
+    /// Loads the persisted identity, if registration has run.
+    pub fn load(state_dir: &Path) -> std::io::Result<Option<Identity>> {
+        let path = state_dir.join("identity.json");
+        match fs::read_to_string(&path) {
+            Ok(text) => serde_json::from_str(&text)
+                .map(Some)
+                .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Persists the identity (0600: it carries a credential).
+    pub fn store(&self, state_dir: &Path) -> std::io::Result<()> {
+        fs::create_dir_all(state_dir)?;
+        let path = state_dir.join("identity.json");
+        fs::write(&path, serde_json::to_string_pretty(self)?)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(())
+    }
+}
+
+/// Generates a 32-hex-character machine id from the system
+/// random source.
+fn generate_machine_id() -> String {
+    let mut buf = [0u8; 16];
+    if let Ok(bytes) = fs::read("/dev/urandom") {
+        buf.copy_from_slice(&bytes[..16]);
+    } else {
+        // Last-resort entropy: time + pid. Only reached when the
+        // machine has no /dev/urandom, which is not a real target.
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+            ^ u128::from(std::process::id());
+        buf.copy_from_slice(&seed.to_le_bytes());
+    }
+    buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identity_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = Identity {
+            device_token: "token".to_string(),
+            server: "manage:3443".to_string(),
+        };
+        identity.store(dir.path()).unwrap();
+        assert_eq!(Identity::load(dir.path()).unwrap(), Some(identity));
+    }
+
+    #[test]
+    fn missing_identity_is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(Identity::load(dir.path()).unwrap(), None);
+    }
+}

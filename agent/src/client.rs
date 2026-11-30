@@ -1,0 +1,318 @@
+//! The management-channel client: HTTP registration and the
+//! WebSocket run loop.
+
+use crate::applier::Applier;
+use crate::config::{AgentConfig, Identity};
+use crate::protocol::{parse_request, render_response, Request};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::json;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::Message;
+
+/// The agent's User-Agent product token. The backend requires a
+/// `User-Agent: <name>/<version>` header on the channel handshake
+/// and checks the version against its agent-API compatibility
+/// window, so the version presented here is the *protocol*
+/// version ([`crate::PROTOCOL_VERSION`]), not the crate version.
+pub fn user_agent() -> String {
+    format!("reflexion-agent/{}", crate::PROTOCOL_VERSION)
+}
+
+/// Registers this device with the management server
+/// (`POST /api/connect/register`) using an organization registration
+/// token and returns the persisted identity.
+///
+/// The request mirrors `backend/routes/connect.js`: `interfaces`
+/// travels as a JSON *string* and must be a non-empty array.
+/// The interface `devId` values are validated server-side; the
+/// single dummy interface sent here is a placeholder until real
+/// interface discovery lands.
+pub async fn register(
+    config: &AgentConfig,
+    registration_token: &str,
+) -> Result<Identity, Box<dyn std::error::Error + Send + Sync>> {
+    let machine_id = config.machine_id()?;
+    let interfaces = json!([{ "devId": "pci:0000:00:00.00", "name": "dummy0", "driver": "dummy" }, { "devId": "pci:0000:00:01.00", "name": "dummy1", "driver": "dummy" }]).to_string();
+    let body = json!({
+        "token": registration_token,
+        "machine_id": machine_id,
+        "machine_name": config.machine_name,
+        "ip_list": "127.0.0.1",
+        "interfaces": interfaces,
+        // The registration-time version check reads
+        // `agent_version` (newer field name; the backend
+        // normalizes it onto `fwagent_version`).
+        "agent_version": crate::PROTOCOL_VERSION,
+        "versions": { "agent": crate::PROTOCOL_VERSION },
+    });
+    let url = format!(
+        "{}/api/connect/register",
+        config.server.trim_end_matches('/')
+    );
+    let response = reqwest::Client::new()
+        .post(&url)
+        .header("User-Agent", user_agent())
+        .json(&body)
+        .send()
+        .await?;
+    if !response.status().is_success() {
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        return Err(format!("registration failed: {status}: {text}").into());
+    }
+    let identity: Identity = response.json().await?;
+    identity.store(&config.state_dir)?;
+    Ok(identity)
+}
+
+/// Runs the channel loop until the connection drops: answers
+/// backend requests (applying configurations through `applier`,
+/// serving the `get-device-stats` polls). The protocol has no
+/// device-initiated traffic — the backend polls for statistics
+/// and ignores unsolicited frames — so the loop only responds.
+///
+/// Returns the connection error so the caller can reconnect with
+/// backoff.
+pub async fn run(
+    config: &AgentConfig,
+    identity: &Identity,
+    applier: &Applier,
+    broker_override: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let machine_id = config.machine_id()?;
+    // The broker address returned at registration is either a
+    // bare host:port (production: the channel is wss) or a full
+    // ws:// / wss:// base URL. An explicit override wins — in
+    // development setups the channel may live on a different
+    // listener than the one registration advertised (the Node
+    // backend in its development profile serves the channel
+    // over plain ws on its HTTP port).
+    let broker = broker_override.unwrap_or(&identity.server);
+    let base = if broker.contains("://") {
+        broker.trim_end_matches('/').to_string()
+    } else {
+        format!("wss://{broker}")
+    };
+    let url = format!("{base}/{machine_id}?token={}", identity.device_token);
+    let mut request = url.into_client_request()?;
+    request
+        .headers_mut()
+        .insert("User-Agent", user_agent().parse()?);
+    // The backend's connection handler builds the request URL
+    // from the Origin header and throws for non-browser clients
+    // that omit it (live-verified against the fork: without an
+    // Origin header the upgraded socket is closed with a stray
+    // HTTP 401). Send the broker's own origin, as a browser
+    // connecting to the management UI would.
+    let origin = base
+        .replacen("wss://", "https://", 1)
+        .replacen("ws://", "http://", 1);
+    request.headers_mut().insert("Origin", origin.parse()?);
+    let (mut socket, _response) = tokio_tungstenite::connect_async(request).await?;
+    let mut last_stats_poll: Option<std::time::Instant> = None;
+    while let Some(frame) = socket.next().await {
+        match frame {
+            Ok(Message::Text(text)) => {
+                if let Ok(request) = parse_request(&text) {
+                    let now = std::time::Instant::now();
+                    let period = last_stats_poll
+                        .map(|then| now.duration_since(then).as_secs())
+                        .unwrap_or(0);
+                    if request.message() == Some("get-device-stats") {
+                        last_stats_poll = Some(now);
+                    }
+                    let response = handle_request(&request, applier, period);
+                    socket
+                        .send(Message::Text(render_response(&response).into()))
+                        .await?;
+                }
+            }
+            Ok(Message::Close(_)) => return Err("channel closed by the server".into()),
+            Err(err) => return Err(err.into()),
+            _ => {}
+        }
+    }
+    Err("channel closed by the server".into())
+}
+
+/// Answers one backend request, dispatched on the payload's
+/// `{entity, message}` pair (see [`crate::protocol`]):
+///
+/// - `agent/get-device-stats` — one stat entry in the shape the
+///   backend's validator requires (`ok`, `period`, `utc`, plus
+///   the dummy router's state).
+/// - `agent/sync-device` — the params are the new configuration;
+///   they are applied transactionally under a local version
+///   counter (the Node flow identifies configurations by hash,
+///   the applier by version).
+/// - `agent/start-router` / `agent/stop-router` — toggles the
+///   dummy router state.
+/// - anything else (the per-resource `modify-*` verbs) is
+///   answered `ok: 0`: a dummy target cannot apply incremental
+///   changes, and the job layer treats non-1 as failure, which
+///   is the truth.
+fn handle_request(
+    request: &Request,
+    applier: &Applier,
+    stats_period_secs: u64,
+) -> crate::protocol::Response {
+    match (request.entity(), request.message()) {
+        (Some("agent"), Some("get-device-info")) => {
+            // Sent by the backend immediately after the channel
+            // opens. The response is validated against a Joi
+            // schema: `device` is the device software version
+            // (X.Y.Z), `components` carries a semver `version`
+            // per component, and `network.interfaces` reports
+            // the interfaces the device knows about. An empty
+            // `reconfig` hash means "no local config change".
+            let info = json!({
+                "device": crate::PROTOCOL_VERSION,
+                "components": {
+                    "agent": { "version": crate::PROTOCOL_VERSION },
+                    "router": { "version": crate::PROTOCOL_VERSION },
+                    "vpp": { "version": crate::PROTOCOL_VERSION },
+                    "frr": { "version": crate::PROTOCOL_VERSION },
+                },
+                "network": { "interfaces": [
+                    { "devId": "pci:0000:00:00.00", "name": "dummy0", "link": "up" },
+                    { "devId": "pci:0000:00:01.00", "name": "dummy1", "link": "up" },
+                ]},
+                "reconfig": "",
+            });
+            request.ok(info)
+        }
+        (Some("agent"), Some("get-device-stats")) => {
+            // `stats` must always be present (possibly empty):
+            // the backend's updateUserDeviceStats calls
+            // Object.keys(entry.stats) unconditionally and the
+            // whole poll round fails without it (live-verified).
+            let entry = json!({
+                "ok": 1,
+                "period": stats_period_secs,
+                "utc": unix_now(),
+                "running": applier.router_running(),
+                "state": if applier.router_running() { "running" } else { "stopped" },
+                "stats": {
+                    "dummy0": { "rx_bytes": 0, "rx_pkts": 0, "tx_bytes": 0, "tx_pkts": 0 },
+                    "dummy1": { "rx_bytes": 0, "rx_pkts": 0, "tx_bytes": 0, "tx_pkts": 0 },
+                },
+                "tunnel_stats": {},
+            });
+            request.ok(json!([entry]))
+        }
+        (Some("agent"), Some("sync-device")) => {
+            let Some(params) = request.params() else {
+                return request.err("sync-device without params");
+            };
+            if !params.is_object() {
+                return request.err("sync-device params must be an object");
+            }
+            let mut config = params.clone();
+            let next_version = applier.current_version().ok().flatten().unwrap_or(0) + 1;
+            if let Some(obj) = config.as_object_mut() {
+                obj.insert("version".to_string(), json!(next_version));
+            }
+            match applier.apply(&config) {
+                Ok(version) => request.ok(json!({ "version": version })),
+                Err(err) => request.err(err.to_string()),
+            }
+        }
+        (Some("agent"), Some("start-router")) => match applier.set_router_running(true) {
+            Ok(()) => request.ok(json!({})),
+            Err(err) => request.err(err.to_string()),
+        },
+        (Some("agent"), Some("stop-router")) => match applier.set_router_running(false) {
+            Ok(()) => request.ok(json!({})),
+            Err(err) => request.err(err.to_string()),
+        },
+        _ => request.err(format!(
+            "unsupported: {}/{}",
+            request.entity().unwrap_or("<none>"),
+            request.message().unwrap_or("<none>")
+        )),
+    }
+}
+
+/// Current unix time in seconds.
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod handler_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    fn request(msg: Value) -> Request {
+        Request {
+            seq: json!("1:abcd1234"),
+            msg,
+            host_id: None,
+            jobid: None,
+        }
+    }
+
+    #[test]
+    fn stats_poll_answers_one_valid_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let applier = Applier::new(dir.path()).unwrap();
+        let response = handle_request(
+            &request(json!({ "entity": "agent", "message": "get-device-stats" })),
+            &applier,
+            30,
+        );
+        assert_eq!(response.msg.ok, 1);
+        let entries = response.msg.message.as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["ok"], 1);
+        assert_eq!(entries[0]["period"], 30);
+        assert!(entries[0]["utc"].as_u64().unwrap() > 0);
+        assert_eq!(entries[0]["state"], "stopped");
+    }
+
+    #[test]
+    fn sync_device_applies_params_with_a_local_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let applier = Applier::new(dir.path()).unwrap();
+        let response = handle_request(
+            &request(json!({
+                "entity": "agent", "message": "sync-device",
+                "params": { "requests": [] }
+            })),
+            &applier,
+            0,
+        );
+        assert_eq!(response.msg.ok, 1);
+        assert_eq!(applier.current_version().unwrap(), Some(1));
+    }
+
+    #[test]
+    fn start_and_stop_toggle_router_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let applier = Applier::new(dir.path()).unwrap();
+        let response = handle_request(
+            &request(json!({ "entity": "agent", "message": "start-router", "params": {} })),
+            &applier,
+            0,
+        );
+        assert_eq!(response.msg.ok, 1);
+        assert!(applier.router_running());
+    }
+
+    #[test]
+    fn incremental_verbs_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let applier = Applier::new(dir.path()).unwrap();
+        let response = handle_request(
+            &request(json!({
+                "entity": "interfaces", "message": "modify-interface", "params": {}
+            })),
+            &applier,
+            0,
+        );
+        assert_eq!(response.msg.ok, 0);
+    }
+}
