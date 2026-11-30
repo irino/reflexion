@@ -27,6 +27,8 @@ pub struct AppState {
     pub store: Store,
     /// Mail delivery for verification links.
     pub mailer: Arc<dyn Mailer>,
+    /// Live device channels (Phase 4).
+    pub channels: Arc<crate::device_api::ChannelRegistry>,
 }
 
 impl AppState {
@@ -36,6 +38,7 @@ impl AppState {
             config,
             store,
             mailer: Arc::new(LogMailer::default()),
+            channels: Arc::new(crate::device_api::ChannelRegistry::default()),
         })
     }
 }
@@ -83,6 +86,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             axum::routing::delete(crate::resources::delete_token),
         )
         .route("/api/devices", get(crate::resources::list_devices))
+        .route(
+            "/api/connect/register",
+            post(crate::device_api::connect_device),
+        )
+        .route("/{machine_id}", get(crate::device_api::device_channel))
         .route(
             "/api/devices/{id}",
             get(crate::resources::get_device)

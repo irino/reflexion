@@ -1,0 +1,238 @@
+//! End-to-end: the real Phase 4 agent crate against the Rust
+//! backend — register a user, create an organization and a
+//! registration token, let the agent register a device, approve
+//! it, watch it connect over the WebSocket channel, and push a
+//! configuration apply through the channel.
+
+use reflexion_agent::applier::Applier;
+use reflexion_agent::config::AgentConfig;
+use reflexion_backend::app::{build_router, AppState};
+use reflexion_backend::config::Config;
+use reflexion_backend::mail::LogMailer;
+use reflexion_backend::store::Store;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+async fn start() -> (String, Arc<LogMailer>, Arc<AppState>) {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let env: HashMap<String, String> = [
+        ("CAPTCHA_ENFORCED".to_string(), "false".to_string()),
+        (
+            "AGENT_BROKER_URL".to_string(),
+            format!("ws://127.0.0.1:{port}"),
+        ),
+    ]
+    .into_iter()
+    .collect();
+    let config = Config::from_sources(None, &env);
+    let store = Store::connect("sqlite::memory:").await.unwrap();
+    store.init_schema().await.unwrap();
+    store.init_resource_schema().await.unwrap();
+    store.init_device_schema().await.unwrap();
+    let mailer = Arc::new(LogMailer::default());
+    let state = Arc::new(AppState {
+        config,
+        store,
+        mailer: mailer.clone(),
+        channels: Arc::new(reflexion_backend::device_api::ChannelRegistry::default()),
+    });
+    let server_state = state.clone();
+    tokio::spawn(async move {
+        axum::serve(listener, build_router(server_state))
+            .await
+            .unwrap();
+    });
+    (format!("http://127.0.0.1:{port}"), mailer, state)
+}
+
+/// Registers + verifies + logs in a user and creates an
+/// organization; returns (JWT, org id).
+async fn user_and_org(
+    http: &reqwest::Client,
+    base_url: &str,
+    mailer: &LogMailer,
+) -> (String, String) {
+    http.post(format!("{base_url}/api/users/register"))
+        .json(&serde_json::json!({
+            "email": "frank@example.com",
+            "password": "correct horse battery staple",
+            "userFirstName": "Frank",
+            "userLastName": "Furter",
+            "userJobTitle": "Engineer",
+            "accountName": "Fleet Co",
+            "country": "DE",
+            "companySize": "1-10",
+            "serviceType": "Network services",
+            "numSites": "2",
+        }))
+        .send()
+        .await
+        .unwrap();
+    let outbox = mailer.outbox();
+    let body = &outbox[0].body;
+    let link = body
+        .lines()
+        .find(|line| line.contains("verify-account?"))
+        .expect("verification mail");
+    let query = link.split('?').nth(1).unwrap();
+    let mut id = String::new();
+    let mut token = String::new();
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=').unwrap();
+        match key {
+            "id" => id = value.to_string(),
+            "t" => token = value.to_string(),
+            _ => {}
+        }
+    }
+    http.post(format!("{base_url}/api/users/verify-account"))
+        .json(&serde_json::json!({ "id": id, "token": token }))
+        .send()
+        .await
+        .unwrap();
+    let login = http
+        .post(format!("{base_url}/api/users/login"))
+        .json(&serde_json::json!({
+            "username": "frank@example.com",
+            "password": "correct horse battery staple",
+        }))
+        .send()
+        .await
+        .unwrap();
+    let jwt = login
+        .headers()
+        .get("refresh-jwt")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let org: serde_json::Value = http
+        .post(format!("{base_url}/api/organizations"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({ "name": "Fleet", "group": "default" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    (jwt, org["_id"].as_str().unwrap().to_string())
+}
+
+async fn wait_for_device_flag(
+    http: &reqwest::Client,
+    base_url: &str,
+    jwt: &str,
+    device_id: &str,
+    flag: &str,
+    want: bool,
+) {
+    for _ in 0..50 {
+        let device: serde_json::Value = http
+            .get(format!("{base_url}/api/devices/{device_id}"))
+            .bearer_auth(jwt)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if device[flag] == want {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    panic!("device flag {flag} did not become {want}");
+}
+
+#[tokio::test]
+async fn agent_registers_connects_and_applies() {
+    let (base_url, mailer, _state) = start().await;
+    let http = reqwest::Client::new();
+    let (jwt, org_id) = user_and_org(&http, &base_url, &mailer).await;
+
+    // A registration token for the organization.
+    let created: serde_json::Value = http
+        .post(format!("{base_url}/api/tokens"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({ "name": "fleet", "org": org_id }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let registration_token = created["token"].as_str().unwrap().to_string();
+
+    // The agent registers.
+    let state_dir = tempfile::tempdir().unwrap();
+    let agent_config = AgentConfig {
+        server: base_url.clone(),
+        machine_name: "e2e-edge".to_string(),
+        state_dir: state_dir.path().to_path_buf(),
+    };
+    let identity = reflexion_agent::client::register(&agent_config, &registration_token)
+        .await
+        .expect("agent registration succeeds");
+    assert_eq!(identity.device_token.split('.').count(), 3);
+    assert!(identity.server.starts_with("ws://127.0.0.1:"));
+
+    // The device shows up, unapproved, under the agent's
+    // machine id.
+    let machine_id = agent_config.machine_id().unwrap();
+    let devices: serde_json::Value = http
+        .get(format!("{base_url}/api/devices"))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(devices.as_array().unwrap().len(), 1);
+    assert_eq!(devices[0]["machineId"], machine_id);
+    assert_eq!(devices[0]["isApproved"], false);
+    let device_id = devices[0]["_id"].as_str().unwrap().to_string();
+
+    // Before approval the channel refuses the agent.
+    let applier = Applier::new(state_dir.path()).unwrap();
+    let refused = reflexion_agent::client::run(&agent_config, &identity, &applier, None).await;
+    assert!(refused.is_err(), "unapproved devices cannot connect");
+
+    // Approve, then the agent connects and stays connected.
+    http.put(format!("{base_url}/api/devices/{device_id}"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({ "isApproved": true }))
+        .send()
+        .await
+        .unwrap();
+    let run_config = agent_config.clone();
+    let run_identity = identity.clone();
+    let run_applier = Applier::new(state_dir.path()).unwrap();
+    let agent_task = tokio::spawn(async move {
+        reflexion_agent::client::run(&run_config, &run_identity, &run_applier, None).await
+    });
+    wait_for_device_flag(&http, &base_url, &jwt, &device_id, "isConnected", true).await;
+
+    // Apply pushes a configuration over the channel; the agent
+    // applies version 1 transactionally.
+    let applied: serde_json::Value = http
+        .post(format!("{base_url}/api/devices/{device_id}/apply"))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(applied["configVersion"], 1);
+    assert_eq!(applier.current_version().unwrap(), Some(1));
+
+    // Disconnect marks the device offline again.
+    agent_task.abort();
+    wait_for_device_flag(&http, &base_url, &jwt, &device_id, "isConnected", false).await;
+}

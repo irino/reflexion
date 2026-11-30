@@ -28,6 +28,7 @@ async fn start() -> (String, Arc<LogMailer>, Arc<AppState>) {
         config,
         store,
         mailer: mailer.clone(),
+        channels: Arc::new(reflexion_backend::device_api::ChannelRegistry::default()),
     });
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
@@ -452,4 +453,165 @@ async fn device_lifecycle_and_summary_counts() {
         .unwrap()
         .status();
     assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn registration_tokens_are_jwts_and_connect_registers_a_device() {
+    let (base_url, mailer, _state) = start().await;
+    let mut client = Client::new(base_url.clone());
+    client
+        .register(&registration("erin@example.com"))
+        .await
+        .unwrap();
+    let (id, token) = verification_link_params(&mailer);
+    client
+        .verify_account(&VerifyAccountRequest { id, token })
+        .await
+        .unwrap();
+    client
+        .login(&LoginRequest {
+            username: "erin@example.com".to_string(),
+            password: "correct horse battery staple".to_string(),
+            captcha: None,
+        })
+        .await
+        .unwrap();
+    let jwt = client.token().unwrap().to_string();
+    let http = reqwest::Client::new();
+    let org: serde_json::Value = http
+        .post(format!("{base_url}/api/organizations"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({ "name": "Fleet", "group": "default" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let org_id = org["_id"].as_str().unwrap().to_string();
+    let created: serde_json::Value = http
+        .post(format!("{base_url}/api/tokens"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({ "name": "fleet", "org": org_id }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let registration_token = created["token"].as_str().unwrap().to_string();
+    assert_eq!(
+        registration_token.split('.').count(),
+        3,
+        "registration tokens are JWTs"
+    );
+
+    // A bad token is a 401.
+    let status = http
+        .post(format!("{base_url}/api/connect/register"))
+        .json(&serde_json::json!({
+            "token": "not-a-token",
+            "agent_version": "6.5.1",
+            "machine_id": "m-1",
+            "machine_name": "edge-x",
+            "interfaces": "[{\"devId\":\"0000:00:00.0\"}]",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(status, reqwest::StatusCode::UNAUTHORIZED);
+
+    // No interfaces is the fork's 500.
+    let status = http
+        .post(format!("{base_url}/api/connect/register"))
+        .json(&serde_json::json!({
+            "token": registration_token,
+            "agent_version": "6.5.1",
+            "machine_id": "m-1",
+            "machine_name": "edge-x",
+            "interfaces": "[]",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(status, reqwest::StatusCode::INTERNAL_SERVER_ERROR);
+
+    // The happy path issues a device token and creates an
+    // unapproved device.
+    let connected: serde_json::Value = http
+        .post(format!("{base_url}/api/connect/register"))
+        .json(&serde_json::json!({
+            "token": registration_token,
+            "agent_version": "6.5.1",
+            "machine_id": "m-1",
+            "machine_name": "edge-x",
+            "interfaces": "[{\"devId\":\"0000:00:00.0\"}]",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        connected["deviceToken"]
+            .as_str()
+            .unwrap()
+            .split('.')
+            .count(),
+        3
+    );
+    let devices: serde_json::Value = http
+        .get(format!("{base_url}/api/devices"))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(devices.as_array().unwrap().len(), 1);
+    assert_eq!(devices[0]["name"], "edge-x");
+    assert_eq!(devices[0]["isApproved"], false);
+    assert_eq!(devices[0]["machineId"], "m-1");
+
+    // The version window (agentApiVersion 6.0.0): major 5 or 6
+    // passes the gate, 0.1.0 is too low (403), 7.0.0 too high
+    // (400), and a missing version is invalid (400). The gate
+    // runs before token verification, so these use a fresh
+    // machine id and the valid token but fail at the gate.
+    for (version, want) in [
+        ("0.1.0", reqwest::StatusCode::FORBIDDEN),
+        ("7.0.0", reqwest::StatusCode::BAD_REQUEST),
+    ] {
+        let status = http
+            .post(format!("{base_url}/api/connect/register"))
+            .json(&serde_json::json!({
+                "token": registration_token,
+                "agent_version": version,
+                "machine_id": "m-2",
+                "machine_name": "edge-y",
+                "interfaces": "[{\"devId\":\"0000:00:00.0\"}]",
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(status, want, "agent_version {version}");
+    }
+    let status = http
+        .post(format!("{base_url}/api/connect/register"))
+        .json(&serde_json::json!({
+            "token": registration_token,
+            "machine_id": "m-2",
+            "machine_name": "edge-y",
+            "interfaces": "[{\"devId\":\"0000:00:00.0\"}]",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(status, reqwest::StatusCode::BAD_REQUEST);
 }

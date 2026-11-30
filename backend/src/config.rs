@@ -267,6 +267,16 @@ impl Config {
         put("captchaEnforced", Value::from(true));
         put("allowUsersRegistration", Value::from(true));
         put("mailerProvider", Value::from("smtp"));
+        // The fork's own default names its production broker,
+        // which is deployment-specific; the neutral default is
+        // this host. Entries are `host:port` (comma-separated in
+        // the AGENT_BROKER_URL env form, as in configs.js).
+        put("agentBroker", Value::from(vec!["localhost:3443"]));
+        // The management-side agent API version; device
+        // registrations and channel handshakes are checked
+        // against its compatibility window (this major or the
+        // previous one), as in the fork's versioning.js.
+        put("agentApiVersion", Value::from("6.0.0"));
         put("databaseUrl", Value::from("sqlite://reflexion.db"));
         map
     }
@@ -294,6 +304,13 @@ fn coerce_like(current: Option<&Value>, raw: &str) -> Value {
             .parse::<i64>()
             .map(Value::from)
             .unwrap_or_else(|_| Value::String(raw.to_string())),
+        // configs.js splits list-valued settings (agentBroker)
+        // on commas.
+        Some(Value::Array(_)) => Value::Array(
+            raw.split(',')
+                .map(|entry| Value::from(entry.trim()))
+                .collect(),
+        ),
         _ => Value::String(raw.to_string()),
     }
 }

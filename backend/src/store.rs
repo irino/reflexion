@@ -901,3 +901,100 @@ impl Store {
         Ok(())
     }
 }
+
+impl Store {
+    /// Finds a registration token of `org_id` by its secret value
+    /// (compared in Rust; token counts per org are small).
+    pub async fn find_token_by_value(
+        &self,
+        org_id: &str,
+        value: &str,
+    ) -> Result<Option<TokenRecord>, sqlx::Error> {
+        let tokens = self.list_tokens_by_org(org_id).await?;
+        Ok(tokens
+            .into_iter()
+            .find(|token| token.payload.get("token").and_then(Value::as_str) == Some(value)))
+    }
+
+    /// Lists the registration tokens of one organization.
+    pub async fn list_tokens_by_org(&self, org_id: &str) -> Result<Vec<TokenRecord>, sqlx::Error> {
+        let sql = format!(
+            "SELECT id, account_id, org_id, name, {} FROM tokens WHERE org_id = {}",
+            self.payload_expr(),
+            self.ph(1)
+        );
+        match self {
+            Store::Sqlite(pool) => {
+                let rows = sqlx::query(&sql).bind(org_id).fetch_all(pool).await?;
+                Ok(rows
+                    .into_iter()
+                    .map(|row| TokenRecord {
+                        id: row.get("id"),
+                        account_id: row.get("account_id"),
+                        org_id: row.get("org_id"),
+                        name: row.get("name"),
+                        payload: parse_payload(&row.get::<String, _>("payload")),
+                    })
+                    .collect())
+            }
+            Store::Postgres(pool) => {
+                let rows = sqlx::query(&sql).bind(org_id).fetch_all(pool).await?;
+                Ok(rows
+                    .into_iter()
+                    .map(|row| TokenRecord {
+                        id: row.get("id"),
+                        account_id: row.get("account_id"),
+                        org_id: row.get("org_id"),
+                        name: row.get("name"),
+                        payload: parse_payload(&row.get::<String, _>("payload")),
+                    })
+                    .collect())
+            }
+        }
+    }
+
+    /// Finds a device by its machine id (payload field), across
+    /// all organizations — machine ids are globally unique.
+    pub async fn find_device_by_machine_id(
+        &self,
+        machine_id: &str,
+    ) -> Result<Option<DeviceRecord>, sqlx::Error> {
+        let extract = if self.is_postgres() {
+            "payload ->> 'machineId'"
+        } else {
+            "json_extract(payload, '$.machineId')"
+        };
+        let sql = format!(
+            "SELECT id, org_id, name, {} FROM devices WHERE {} = {}",
+            self.payload_expr(),
+            extract,
+            self.ph(1)
+        );
+        match self {
+            Store::Sqlite(pool) => {
+                let row = sqlx::query(&sql)
+                    .bind(machine_id)
+                    .fetch_optional(pool)
+                    .await?;
+                Ok(row.map(|row| DeviceRecord {
+                    id: row.get("id"),
+                    org_id: row.get("org_id"),
+                    name: row.get("name"),
+                    payload: parse_payload(&row.get::<String, _>("payload")),
+                }))
+            }
+            Store::Postgres(pool) => {
+                let row = sqlx::query(&sql)
+                    .bind(machine_id)
+                    .fetch_optional(pool)
+                    .await?;
+                Ok(row.map(|row| DeviceRecord {
+                    id: row.get("id"),
+                    org_id: row.get("org_id"),
+                    name: row.get("name"),
+                    payload: parse_payload(&row.get::<String, _>("payload")),
+                }))
+            }
+        }
+    }
+}

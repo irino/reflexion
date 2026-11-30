@@ -5,6 +5,7 @@ pub mod app;
 pub mod auth;
 pub mod captcha;
 pub mod config;
+pub mod device_api;
 pub mod mail;
 pub mod resources;
 pub mod store;

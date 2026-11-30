@@ -342,6 +342,50 @@ pub async fn delete_member(
     Ok(StatusCode::OK.into_response())
 }
 
+/// The device-token signing secret from the configuration.
+pub(crate) fn device_secret(config: &crate::config::Config) -> String {
+    config
+        .get_string("deviceTokenSecretKey")
+        .unwrap_or_default()
+}
+
+/// The broker address advertised in registration tokens and
+/// `/api/connect` answers: the first `agentBroker` entry, in
+/// `https://host:port` form as the fork stores it on tokens.
+pub(crate) fn broker_server(config: &crate::config::Config) -> String {
+    let raw = match config.get("agentBroker") {
+        Some(Value::Array(entries)) => entries
+            .first()
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        Some(Value::String(entry)) => entry.clone(),
+        _ => String::new(),
+    };
+    if raw.is_empty() || raw.starts_with("http") {
+        raw
+    } else {
+        format!("https://{raw}")
+    }
+}
+
+/// The first `agentBroker` entry, verbatim — this is what
+/// `/api/connect` returns as `server` and what the agent builds
+/// the channel URL from (`host:port` in production, where the
+/// agent implies `wss://`; a full `ws://`/`wss://` base is also
+/// accepted by the agent).
+pub(crate) fn broker_entry(config: &crate::config::Config) -> String {
+    match config.get("agentBroker") {
+        Some(Value::Array(entries)) => entries
+            .first()
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        Some(Value::String(entry)) => entry.clone(),
+        _ => String::new(),
+    }
+}
+
 /// Renders a registration-token document.
 fn token_doc(token: &TokenRecord) -> Value {
     let mut doc = token.payload.clone();
@@ -391,7 +435,17 @@ pub async fn create_token(
         .map_err(internal_error)?
         .filter(|org| org.account_id == user.account_id)
         .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "Organization not found"))?;
-    let value = format!("{}{}", auth::new_id(), auth::new_id());
+    // The token value is a JWT signed with the device-token
+    // secret, carrying {org, account, server} — the shape
+    // POST /api/connect verifies (TokensService in the fork).
+    let server = broker_server(&state.config);
+    let claims = json!({
+        "org": org.id,
+        "account": user.account_id,
+        "server": server,
+    });
+    let value = auth::sign_device_claims(&device_secret(&state.config), &claims)
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Token signing failed"))?;
     let token = TokenRecord {
         id: auth::new_id(),
         account_id: user.account_id.clone(),
@@ -401,6 +455,7 @@ pub async fn create_token(
             "name": body.name,
             "token": value,
             "org": org.id,
+            "server": server,
             "createdAt": iso_now(),
         }),
     };
@@ -537,16 +592,69 @@ pub async fn delete_device(
     Ok(StatusCode::OK.into_response())
 }
 
-/// `POST /api/devices/{id}/apply` — applies pending configuration.
-/// Until the agent channel exists (Phase 4) there is nothing to
-/// push, so the current document is returned unchanged.
+/// `POST /api/devices/{id}/apply` — pushes the device's
+/// configuration over its channel and waits for the agent's
+/// answer. The configuration version is bumped on every
+/// successful apply and persisted on the device. While the
+/// device is offline the document is returned unchanged (the
+/// fork queues the job; queueing lands with the job store).
 pub async fn apply_device(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
     let user = current_user(&state, &headers).await?;
-    let device = visible_device(&state, &user, &id).await?;
+    let mut device = visible_device(&state, &user, &id).await?;
+    let machine_id = device
+        .payload
+        .get("machineId")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if machine_id.is_empty() || !state.channels.is_connected(&machine_id) {
+        return Ok(Json(device_doc(&device)).into_response());
+    }
+    let current_version = device
+        .payload
+        .get("configVersion")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let new_version = current_version + 1;
+    let config = json!({
+        "version": new_version,
+        "device": device.name,
+        "interfaces": device.payload.get("interfaces").cloned().unwrap_or(Value::Null),
+    });
+    // The real dispatcher shape: {entity, message, params}.
+    let job = json!({ "entity": "agent", "message": "sync-device", "params": config });
+    let response = state
+        .channels
+        .send_job(&machine_id, job, std::time::Duration::from_secs(10))
+        .await
+        .map_err(|err| api_error(StatusCode::BAD_GATEWAY, &err))?;
+    // The channel layer accepts ok === true or ok === 1; the
+    // agent answers with the integer form.
+    let ok = match response.get("ok") {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_i64() == Some(1),
+        _ => false,
+    };
+    if !ok {
+        let message = response
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("device rejected the configuration")
+            .to_string();
+        return Err(api_error(StatusCode::BAD_GATEWAY, &message));
+    }
+    if let Some(obj) = device.payload.as_object_mut() {
+        obj.insert("configVersion".to_string(), json!(new_version));
+    }
+    state
+        .store
+        .update_device(&device)
+        .await
+        .map_err(internal_error)?;
     Ok(Json(device_doc(&device)).into_response())
 }
 

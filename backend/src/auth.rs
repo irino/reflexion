@@ -207,6 +207,36 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Signs an arbitrary JSON claims object as a device-channel JWT
+/// (registration tokens and per-device tokens share the
+/// device-token secret in the Node backends).
+pub fn sign_device_claims(
+    secret: &str,
+    claims: &serde_json::Value,
+) -> Result<String, jsonwebtoken::errors::Error> {
+    encode(
+        &Header::default(),
+        claims,
+        &EncodingKey::from_secret(secret.as_bytes()),
+    )
+}
+
+/// Verifies a device-channel JWT and returns its claims object.
+pub fn verify_device_claims(
+    secret: &str,
+    token: &str,
+) -> Result<serde_json::Value, jsonwebtoken::errors::Error> {
+    let mut validation = Validation::default();
+    validation.required_spec_claims.clear();
+    validation.validate_exp = false;
+    let data = decode::<serde_json::Value>(
+        token,
+        &DecodingKey::from_secret(secret.as_bytes()),
+        &validation,
+    )?;
+    Ok(data.claims)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

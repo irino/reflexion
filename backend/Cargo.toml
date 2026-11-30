@@ -6,7 +6,8 @@ description = "Rust reimplementation of the flexiWAN fleximanage backend, API-co
 license = "Apache-2.0"
 
 [dependencies]
-axum = "0.8"
+axum = { version = "0.8", features = ["ws"] }
+futures-util = "0.3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -23,3 +24,5 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 
 [dev-dependencies]
 reflexion-api-client = { path = "../api-client" }
+reflexion-agent = { path = "../agent" }
+tempfile = "3"
