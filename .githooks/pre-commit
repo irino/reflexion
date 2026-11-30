@@ -1,0 +1,33 @@
+#!/bin/sh
+# reflexion quality gates: for every crate with staged changes, run
+# the same gates the crates were delivered with —
+#   cargo fmt --check
+#   cargo clippy --all-targets -- -D warnings
+#   cargo test
+#   cargo doc (warnings denied)
+#
+# Enable once per clone:
+#   git config core.hooksPath .githooks
+#
+# The spike records under reference/ are evidence, not maintained
+# code, so they never trigger the gates. Bypass in an emergency
+# with `git commit --no-verify`.
+set -eu
+
+staged=$(git diff --cached --name-only)
+
+run_gate() {
+    crate=$1
+    echo "== quality gate: $crate =="
+    (cd "$crate" \
+        && cargo fmt --check \
+        && cargo clippy --all-targets -- -D warnings \
+        && cargo test \
+        && RUSTDOCFLAGS="-D warnings" cargo doc --no-deps)
+}
+
+for crate in frontend api-client backend; do
+    case "$staged" in
+        *"$crate/"*) run_gate "$crate" ;;
+    esac
+done
