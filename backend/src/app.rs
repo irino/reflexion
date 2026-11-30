@@ -11,7 +11,8 @@ use crate::config::Config;
 use crate::mail::{LogMailer, Mail, Mailer};
 use crate::store::{AccountRecord, Store, UserRecord};
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -41,6 +42,102 @@ impl AppState {
             channels: Arc::new(crate::device_api::ChannelRegistry::default()),
         })
     }
+}
+
+/// Response headers the fork's CORS layer always exposes
+/// (routes/cors.js), so browser clients can read the rotated
+/// `Refresh-JWT` and the pagination counters.
+const CORS_EXPOSED_HEADERS: &str =
+    "Refresh-JWT, refresh-token, records-total, X-Total-Count, X-Offset, X-Limit";
+
+/// The configured CORS whitelist (`corsWhiteList`).
+fn cors_whitelist(config: &Config) -> Vec<String> {
+    match config.get("corsWhiteList") {
+        Some(Value::Array(entries)) => entries
+            .iter()
+            .filter_map(|entry| entry.as_str().map(str::to_string))
+            .collect(),
+        Some(Value::String(raw)) => raw
+            .split(',')
+            .map(|entry| entry.trim().to_string())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// CORS middleware mirroring the fork's routes/cors.js: an
+/// `Origin` on the whitelist is reflected in
+/// `Access-Control-Allow-Origin`, preflights are answered
+/// directly, and every other request passes through
+/// untouched (non-browser clients are unaffected).
+async fn cors_middleware(
+    State(state): State<Arc<AppState>>,
+    request: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let origin = request
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let allowed = origin
+        .as_deref()
+        .map(|origin| {
+            cors_whitelist(&state.config)
+                .iter()
+                .any(|entry| entry == origin)
+        })
+        .unwrap_or(false);
+    let is_preflight = request.method() == Method::OPTIONS
+        && request
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_REQUEST_METHOD);
+    if is_preflight {
+        let mut response = Response::new(axum::body::Body::empty());
+        *response.status_mut() = StatusCode::NO_CONTENT;
+        if allowed {
+            let headers = response.headers_mut();
+            if let Some(origin) = origin
+                .as_deref()
+                .and_then(|origin| HeaderValue::from_str(origin).ok())
+            {
+                headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+            }
+            headers.insert(
+                header::ACCESS_CONTROL_ALLOW_METHODS,
+                HeaderValue::from_static("GET,HEAD,PUT,PATCH,POST,DELETE"),
+            );
+            if let Some(requested) = request
+                .headers()
+                .get(header::ACCESS_CONTROL_REQUEST_HEADERS)
+                .cloned()
+            {
+                headers.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, requested);
+            }
+            headers.insert(
+                header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                HeaderValue::from_static(CORS_EXPOSED_HEADERS),
+            );
+            headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+        }
+        return response;
+    }
+    let mut response = next.run(request).await;
+    if allowed {
+        let headers = response.headers_mut();
+        if let Some(origin) = origin
+            .as_deref()
+            .and_then(|origin| HeaderValue::from_str(origin).ok())
+        {
+            headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+        }
+        headers.insert(
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            HeaderValue::from_static(CORS_EXPOSED_HEADERS),
+        );
+        headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+    }
+    response
 }
 
 /// Builds the full router.
@@ -417,6 +514,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/devices/{id}/health",
             get(crate::generic::device_health),
         )
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            cors_middleware,
+        ))
         .with_state(state)
 }
 

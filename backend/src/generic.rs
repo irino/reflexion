@@ -87,12 +87,24 @@ async fn list_coll(
     collection: &str,
     scope: Scope,
 ) -> ApiResult<Response> {
-    let (_user, org_id, account_id) = scoped(state, headers, scope).await?;
-    let docs = state
-        .store
-        .list_docs(collection, &org_id, &account_id)
-        .await
-        .map_err(internal_error)?;
+    let user = current_user(state, headers).await?;
+    // Reads aggregate over the caller's organizations when
+    // none is selected (see resources::read_org_ids); the
+    // account scope reads as before.
+    let org_ids = match scope {
+        Scope::Org => crate::resources::read_org_ids(state, &user).await,
+        Scope::Account => vec![String::new()],
+    };
+    let mut docs = Vec::new();
+    for org_id in &org_ids {
+        docs.extend(
+            state
+                .store
+                .list_docs(collection, org_id, &user.account_id)
+                .await
+                .map_err(internal_error)?,
+        );
+    }
     let out: Vec<Value> = docs.iter().map(doc_json).collect();
     Ok(Json(json!(out)).into_response())
 }
@@ -1778,12 +1790,16 @@ pub async fn devices_statistics(
     State(s): State<Arc<AppState>>,
     h: HeaderMap,
 ) -> ApiResult<Response> {
-    let (_u, org_id, _a) = scoped(&s, &h, Scope::Org).await?;
-    let devices = s
-        .store
-        .list_devices(&org_id)
-        .await
-        .map_err(internal_error)?;
+    let user = current_user(&s, &h).await?;
+    let mut devices = Vec::new();
+    for org_id in crate::resources::read_org_ids(&s, &user).await {
+        devices.extend(
+            s.store
+                .list_devices(&org_id)
+                .await
+                .map_err(internal_error)?,
+        );
+    }
     let mut connected = 0usize;
     let mut approved = 0usize;
     for device in &devices {

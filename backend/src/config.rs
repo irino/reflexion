@@ -45,6 +45,7 @@ const ENV_ALIASES: &[(&str, &str)] = &[
     ("userTokenSecretKey", "USER_SECRET_KEY"),
     ("deviceTokenSecretKey", "DEVICE_SECRET_KEY"),
     ("agentBroker", "AGENT_BROKER_URL"),
+    ("corsWhiteList", "CORS_WHITELIST"),
     ("restServerUrl", "REST_SERVER_URL"),
     ("uiServerUrl", "UI_SERVER_URL"),
     ("mongoUrl", "MONGO_URL"),
@@ -277,6 +278,18 @@ impl Config {
         // against its compatibility window (this major or the
         // previous one), as in the fork's versioning.js.
         put("agentApiVersion", Value::from("6.0.0"));
+        // The fork's CORS whitelist default (configs.js).
+        put(
+            "corsWhiteList",
+            Value::from(vec![
+                "http://manage.miwide.com:3000",
+                "https://manage.miwide.com:3443",
+                "http://localhost:3000",
+                "https://localhost:3443",
+                "http://0.0.0.0:3000",
+                "https://0.0.0.0:3443",
+            ]),
+        );
         put("databaseUrl", Value::from("sqlite://reflexion.db"));
         map
     }

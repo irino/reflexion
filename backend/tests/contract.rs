@@ -204,14 +204,20 @@ async fn organization_members_tokens_and_devices_flow() {
     let http = reqwest::Client::new();
     let authed = |request: reqwest::RequestBuilder| request.bearer_auth(&jwt);
 
-    // Devices fail with 500 while no default organization exists
-    // (measured Node behaviour).
-    let status = authed(http.get(format!("{base_url}/api/devices")))
+    // Devices read fine while no default organization exists:
+    // the fork's devicesGET resolves the caller's memberships
+    // (orgIdRequired=false), so a user without memberships
+    // gets an empty list. (An earlier revision of this test
+    // asserted a 500 here; the fork source does not produce
+    // one for UI tokens.)
+    let devices: serde_json::Value = authed(http.get(format!("{base_url}/api/devices")))
         .send()
         .await
         .unwrap()
-        .status();
-    assert_eq!(status, reqwest::StatusCode::INTERNAL_SERVER_ERROR);
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(devices, serde_json::json!([]));
 
     // Create an organization: 201, a rotated Refresh-JWT and the
     // organization document.
@@ -312,8 +318,8 @@ async fn organization_members_tokens_and_devices_flow() {
     assert_eq!(response.status(), reqwest::StatusCode::CREATED);
     assert!(response.headers().contains_key("refresh-jwt"));
 
-    // Deletes work; after the organization is gone the device list
-    // is back to the no-default-organization 500.
+    // Deletes work; after the organization is gone the device
+    // list is empty again (no memberships left to read over).
     let status = authed(http.delete(format!("{base_url}/api/tokens/{token_id}")))
         .send()
         .await
@@ -326,12 +332,14 @@ async fn organization_members_tokens_and_devices_flow() {
         .unwrap()
         .status();
     assert_eq!(status, reqwest::StatusCode::OK);
-    let status = authed(http.get(format!("{base_url}/api/devices")))
+    let devices: serde_json::Value = authed(http.get(format!("{base_url}/api/devices")))
         .send()
         .await
         .unwrap()
-        .status();
-    assert_eq!(status, reqwest::StatusCode::INTERNAL_SERVER_ERROR);
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(devices, serde_json::json!([]));
 }
 
 #[tokio::test]
@@ -1125,4 +1133,154 @@ async fn core_resource_completion_flow() {
         .await
         .unwrap();
     assert_eq!(devices.as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn cors_matches_the_fork_whitelist_behaviour() {
+    let (base_url, _mailer, _state) = start().await;
+    let http = reqwest::Client::new();
+
+    // A preflight from a whitelisted origin (the fork's
+    // default list) is answered with the reflected origin,
+    // the requested headers and the exposed response headers
+    // the login flow depends on (Refresh-JWT).
+    let response = http
+        .request(
+            reqwest::Method::OPTIONS,
+            format!("{base_url}/api/users/login"),
+        )
+        .header("Origin", "https://localhost:3443")
+        .header("Access-Control-Request-Method", "POST")
+        .header(
+            "Access-Control-Request-Headers",
+            "content-type,authorization",
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::NO_CONTENT);
+    assert_eq!(
+        response.headers()["access-control-allow-origin"],
+        "https://localhost:3443"
+    );
+    assert!(response.headers()["access-control-allow-headers"]
+        .to_str()
+        .unwrap()
+        .contains("authorization"));
+    assert!(response.headers()["access-control-expose-headers"]
+        .to_str()
+        .unwrap()
+        .contains("Refresh-JWT"));
+
+    // A plain request from a whitelisted origin carries the
+    // allow-origin and expose headers.
+    let response = http
+        .get(format!("{base_url}/api/version"))
+        .header("Origin", "https://localhost:3443")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.headers()["access-control-allow-origin"],
+        "https://localhost:3443"
+    );
+
+    // An origin outside the whitelist gets no allow-origin,
+    // on plain requests or preflights.
+    let response = http
+        .get(format!("{base_url}/api/version"))
+        .header("Origin", "https://evil.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert!(!response
+        .headers()
+        .contains_key("access-control-allow-origin"));
+    let response = http
+        .request(
+            reqwest::Method::OPTIONS,
+            format!("{base_url}/api/users/login"),
+        )
+        .header("Origin", "https://evil.example.com")
+        .header("Access-Control-Request-Method", "POST")
+        .send()
+        .await
+        .unwrap();
+    assert!(!response
+        .headers()
+        .contains_key("access-control-allow-origin"));
+
+    // Requests without an Origin are untouched.
+    let response = http
+        .get(format!("{base_url}/api/version"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert!(!response
+        .headers()
+        .contains_key("access-control-allow-origin"));
+}
+
+#[tokio::test]
+async fn reads_without_a_selected_organization_return_empty_results() {
+    // Fork parity (utils/membershipUtils): with no organization
+    // selected, UI reads aggregate over the caller's
+    // memberships — a user with none gets empty lists and zero
+    // counters, not a 500. (The Phase 2 frontend lands on the
+    // devices screen right after login.)
+    let (base_url, mailer, _state) = start().await;
+    let mut client = Client::new(base_url.clone());
+    client
+        .register(&registration("noorg@example.com"))
+        .await
+        .unwrap();
+    let (id, token) = verification_link_params(&mailer);
+    client
+        .verify_account(&VerifyAccountRequest { id, token })
+        .await
+        .unwrap();
+    let login = LoginRequest {
+        username: "noorg@example.com".to_string(),
+        password: "correct horse battery staple".to_string(),
+        captcha: None,
+    };
+    client.login(&login).await.unwrap();
+    let http = reqwest::Client::new();
+    let authed = |req: reqwest::RequestBuilder| req.bearer_auth(client.token().unwrap());
+
+    for path in [
+        "/api/devices",
+        "/api/members",
+        "/api/tunnels",
+        "/api/pathlabels",
+        "/api/devices/statistics",
+    ] {
+        let response = authed(http.get(format!("{base_url}{path}")))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::OK,
+            "GET {path} without an organization"
+        );
+    }
+    let devices: serde_json::Value = authed(http.get(format!("{base_url}/api/devices")))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(devices, serde_json::json!([]));
+    let summary: serde_json::Value =
+        authed(http.get(format!("{base_url}/api/organizations/summary")))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+    assert_eq!(summary["devices"]["total"], 0);
 }

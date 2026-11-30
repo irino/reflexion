@@ -46,6 +46,23 @@ pub(crate) fn default_org(user: &UserRecord) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The organizations a read may aggregate over, mirroring the
+/// fork's membership resolution (utils/membershipUtils): the
+/// selected organization when there is one, otherwise every
+/// organization the user is a member of (possibly none, in
+/// which case reads return empty results rather than an
+/// error). Writes keep requiring a selected organization.
+pub(crate) async fn read_org_ids(state: &AppState, user: &UserRecord) -> Vec<String> {
+    if let Some(org_id) = default_org(user) {
+        return vec![org_id];
+    }
+    state
+        .store
+        .member_org_ids(&user.id)
+        .await
+        .unwrap_or_default()
+}
+
 /// Sets the user's default organization and persists it.
 async fn set_default_org(
     state: &AppState,
@@ -193,17 +210,16 @@ pub async fn organization_summary(
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     let user = current_user(&state, &headers).await?;
-    let Some(org_id) = default_org(&user) else {
-        return Err(api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Organization not selected",
-        ));
-    };
-    let devices = state
-        .store
-        .list_devices(&org_id)
-        .await
-        .map_err(internal_error)?;
+    let mut devices = Vec::new();
+    for org_id in read_org_ids(&state, &user).await {
+        devices.extend(
+            state
+                .store
+                .list_devices(&org_id)
+                .await
+                .map_err(internal_error)?,
+        );
+    }
     let total = devices.len();
     let approved = devices
         .iter()
@@ -385,59 +401,56 @@ pub async fn list_members(
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     let user = current_user(&state, &headers).await?;
-    let Some(org_id) = default_org(&user) else {
-        return Err(api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Organization not selected",
-        ));
-    };
-    let org = state
-        .store
-        .get_organization(&org_id)
-        .await
-        .map_err(internal_error)?;
-    let members = state
-        .store
-        .list_members(&org_id)
-        .await
-        .map_err(internal_error)?;
+    let org_ids = read_org_ids(&state, &user).await;
     let mut docs = Vec::new();
-    for member in &members {
-        let member_user = state
+    for org_id in &org_ids {
+        let org = state
             .store
-            .get_user_by_id(&member.user_id)
+            .get_organization(org_id)
             .await
             .map_err(internal_error)?;
-        let (name, email) = match &member_user {
-            Some(u) => {
-                let first = u
-                    .payload
-                    .get("firstName")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let last = u
-                    .payload
-                    .get("lastName")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                (
-                    format!("{first} {last}").trim().to_string(),
-                    u.username.clone(),
-                )
-            }
-            None => (String::new(), String::new()),
-        };
-        docs.push(json!({
-            "_id": member.id,
-            "user__id": member.user_id,
-            "user_name": name,
-            "user_email": email,
-            "to": email,
-            "role": member.payload.get("role").cloned().unwrap_or(Value::Null),
-            "group": member.payload.get("group").cloned().unwrap_or(Value::Null),
-            "organization__id": org_id,
-            "organization_name": org.as_ref().map(|o| o.name.clone()).unwrap_or_default(),
-        }));
+        let members = state
+            .store
+            .list_members(org_id)
+            .await
+            .map_err(internal_error)?;
+        for member in &members {
+            let member_user = state
+                .store
+                .get_user_by_id(&member.user_id)
+                .await
+                .map_err(internal_error)?;
+            let (name, email) = match &member_user {
+                Some(u) => {
+                    let first = u
+                        .payload
+                        .get("firstName")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let last = u
+                        .payload
+                        .get("lastName")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    (
+                        format!("{first} {last}").trim().to_string(),
+                        u.username.clone(),
+                    )
+                }
+                None => (String::new(), String::new()),
+            };
+            docs.push(json!({
+                "_id": member.id,
+                "user__id": member.user_id,
+                "user_name": name,
+                "user_email": email,
+                "to": email,
+                "role": member.payload.get("role").cloned().unwrap_or(Value::Null),
+                "group": member.payload.get("group").cloned().unwrap_or(Value::Null),
+                "organization__id": org_id,
+                "organization_name": org.as_ref().map(|o| o.name.clone()).unwrap_or_default(),
+            }));
+        }
     }
     Ok(Json(json!(docs)).into_response())
 }
@@ -616,17 +629,16 @@ pub async fn list_devices(
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     let user = current_user(&state, &headers).await?;
-    let Some(org_id) = default_org(&user) else {
-        return Err(api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Organization not selected",
-        ));
-    };
-    let devices = state
-        .store
-        .list_devices(&org_id)
-        .await
-        .map_err(internal_error)?;
+    let mut devices = Vec::new();
+    for org_id in read_org_ids(&state, &user).await {
+        devices.extend(
+            state
+                .store
+                .list_devices(&org_id)
+                .await
+                .map_err(internal_error)?,
+        );
+    }
     let docs: Vec<Value> = devices.iter().map(device_doc).collect();
     Ok(Json(json!(docs)).into_response())
 }

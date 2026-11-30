@@ -614,6 +614,24 @@ impl Store {
         }
     }
 
+    /// Lists the organizations a user is a member of.
+    pub async fn member_org_ids(&self, user_id: &str) -> Result<Vec<String>, sqlx::Error> {
+        let sql = format!(
+            "SELECT DISTINCT org_id FROM members WHERE user_id = {}",
+            self.ph(1)
+        );
+        match self {
+            Store::Sqlite(pool) => {
+                let rows = sqlx::query(&sql).bind(user_id).fetch_all(pool).await?;
+                Ok(rows.into_iter().map(|row| row.get("org_id")).collect())
+            }
+            Store::Postgres(pool) => {
+                let rows = sqlx::query(&sql).bind(user_id).fetch_all(pool).await?;
+                Ok(rows.into_iter().map(|row| row.get("org_id")).collect())
+            }
+        }
+    }
+
     /// Deletes one membership by id.
     pub async fn delete_member(&self, id: &str) -> Result<(), sqlx::Error> {
         let sql = format!("DELETE FROM members WHERE id = {}", self.ph(1));
