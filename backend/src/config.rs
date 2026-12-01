@@ -268,6 +268,22 @@ impl Config {
         put("captchaEnforced", Value::from(true));
         put("allowUsersRegistration", Value::from(true));
         put("mailerProvider", Value::from("smtp"));
+        // The fork's SMTP settings (configs.js): a plain local
+        // server by default, no credentials.
+        put("mailerHost", Value::from("127.0.0.1"));
+        put("mailerPort", Value::from(25));
+        put("mailerUser", Value::from(""));
+        put("mailerPassword", Value::from(""));
+        // The fork's defaults name its vendor's domain
+        // (noreply@miwide.com); reflexion is not that vendor,
+        // so the defaults use the RFC 2606 documentation
+        // domain instead. Deployments set their own address.
+        put("mailerFromAddress", Value::from("noreply@example.com"));
+        put(
+            "mailerEnvelopeFromAddress",
+            Value::from("reflexion <noreply@example.com>"),
+        );
+        put("mailerBypassCert", Value::from(false));
         // The fork's own default names its production broker,
         // which is deployment-specific; the neutral default is
         // this host. Entries are `host:port` (comma-separated in

@@ -8,7 +8,7 @@
 use crate::auth::{self, Claims};
 use crate::captcha::{verify_captcha, CaptchaOutcome};
 use crate::config::Config;
-use crate::mail::{LogMailer, Mail, Mailer};
+use crate::mail::{Mail, Mailer};
 use crate::store::{AccountRecord, Store, UserRecord};
 use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
@@ -33,12 +33,14 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Builds the state with the log mailer (development default).
+    /// Builds the state with the configuration's mailer
+    /// (SMTP when so configured, the log mailer otherwise).
     pub fn new(config: Config, store: Store) -> Arc<AppState> {
+        let mailer = crate::mail::mailer_from_config(&config);
         Arc::new(AppState {
             config,
             store,
-            mailer: Arc::new(LogMailer::default()),
+            mailer,
             channels: Arc::new(crate::device_api::ChannelRegistry::default()),
         })
     }
