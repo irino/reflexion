@@ -1,5 +1,5 @@
 //! Translation of a device configuration into an edge plan
-//! (Phase 5, slices 1–5).
+//! (Phase 5, slices 1–6).
 //!
 //! The backend delivers configuration as a *request set*: the
 //! `requests` array of a `sync-device` payload, whose entries are
@@ -22,6 +22,8 @@
 //!   ACL plugin and NAT44 — in a deterministic textual form
 //!   (`acl ...`, `acl-apply ...`, `nat44 ...`). The applier
 //!   maps each line to the corresponding API call.
+//! - `host_config`: configuration text for host services
+//!   (the DHCP server), in the service's native syntax.
 //! - `notes`: decisions a human or the applier must know about
 //!   (deferred device types, DHCP direction, lifecycle verbs).
 //!
@@ -51,6 +53,9 @@ pub struct EdgePlan {
     /// VPP binary-API operations (ACL plugin, NAT44) in
     /// textual form, in application order.
     pub vpp_api: Vec<String>,
+    /// Configuration text for host services (DHCP), in
+    /// the service's native syntax.
+    pub host_config: Vec<String>,
     /// Notes for the operator / applier.
     pub notes: Vec<String>,
 }
@@ -88,6 +93,25 @@ struct Iface {
     /// First static IPv4 address (bare, no prefix), when
     /// the interface has one; NAT rules key off it.
     addr: Option<String>,
+    /// The same address in CIDR form, when present.
+    addr_cidr: Option<String>,
+    /// Whether the address was programmed on the
+    /// interface itself (false for switch members, whose
+    /// address lives on the bridge BVI).
+    addr_programmed: bool,
+}
+
+/// One LAN switch bridge built by `add-switch`, keyed by
+/// its BVI address. Member interfaces are the ones whose
+/// address equals the bridge address, as in the backend's
+/// bridge computation.
+struct Switch {
+    /// Bridge address (CIDR).
+    addr: String,
+    /// VPP bridge-domain id.
+    bridge: u64,
+    /// Member dev_ids already joined to the bridge.
+    joined: Vec<String>,
 }
 
 /// One route-map entry to render (see
@@ -153,6 +177,7 @@ struct Translator {
     ifaces: Vec<Iface>,
     vpp_cli: Vec<String>,
     vpp_api: Vec<String>,
+    host_config: Vec<String>,
     notes: Vec<String>,
     /// `interface <host>` FRR blocks, keyed by host name.
     frr_interfaces: Vec<(String, Vec<String>)>,
@@ -195,6 +220,10 @@ struct Translator {
     lan_nat_loopback_done: bool,
     /// The NAT44 interface feature lines have been emitted.
     nat_feature_done: bool,
+    /// Default VXLAN UDP port from `add-vxlan-config`.
+    vxlan_port: Option<u64>,
+    /// Switch bridges built so far.
+    switches: Vec<Switch>,
 }
 
 impl Default for Translator {
@@ -203,6 +232,7 @@ impl Default for Translator {
             ifaces: Vec::new(),
             vpp_cli: Vec::new(),
             vpp_api: Vec::new(),
+            host_config: Vec::new(),
             notes: Vec::new(),
             frr_interfaces: Vec::new(),
             frr_ospf: Vec::new(),
@@ -223,6 +253,8 @@ impl Default for Translator {
             tunnels: Vec::new(),
             lan_nat_loopback_done: false,
             nat_feature_done: false,
+            vxlan_port: None,
+            switches: Vec::new(),
         }
     }
 }
@@ -270,6 +302,14 @@ impl Translator {
         })?;
         let host_name = self.alloc_host();
         let dhcp = params.get("dhcp").and_then(Value::as_str) == Some("yes");
+        // An interface whose address equals a switch
+        // bridge's address is an L2 member of that bridge:
+        // the address lives on the BVI, not on the port.
+        let member_of = params
+            .get("addr")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .and_then(|addr| self.switches.iter().position(|switch| switch.addr == addr));
         if dhcp {
             // The address is acquired on the Linux side and
             // linux-nl syncs it into VPP — the reverse of the
@@ -277,7 +317,7 @@ impl Translator {
             self.notes.push(format!(
                 "add-interface {dev_id}: DHCP interface; address is learned on {host_name} and synced into VPP by linux-nl"
             ));
-        } else {
+        } else if member_of.is_none() {
             for key in ["addr", "addr6"] {
                 if let Some(addr) = params.get(key).and_then(Value::as_str) {
                     if !addr.is_empty() {
@@ -296,17 +336,29 @@ impl Translator {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        let addr = params
+        let addr_cidr = params
             .get("addr")
             .and_then(Value::as_str)
             .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        let addr = addr_cidr
+            .as_deref()
             .map(|value| strip_prefix(value).to_string());
+        let addr_programmed = !dhcp && member_of.is_none() && addr.is_some();
         self.ifaces.push(Iface {
             dev_id: dev_id.to_string(),
             host_name,
             iface_type,
             addr,
+            addr_cidr,
+            addr_programmed,
         });
+        if let Some(switch_idx) = member_of {
+            let bridge = self.switches[switch_idx].bridge;
+            self.vpp_cli
+                .push(format!("set interface l2 bridge {vpp_name} {bridge}"));
+            self.switches[switch_idx].joined.push(dev_id.to_string());
+        }
         Ok(())
     }
 
@@ -452,7 +504,15 @@ impl Translator {
         if let Some(port) = params.get("srcPort").and_then(Value::as_u64) {
             cmd.push_str(&format!(" src-port {port}"));
         }
-        if let Some(port) = params.get("dstPort").and_then(Value::as_u64) {
+        // The destination port falls back to the
+        // org-wide VXLAN port from add-vxlan-config when
+        // the tunnel request does not carry one (and that
+        // request preceded the tunnel in the set).
+        let dst_port = params
+            .get("dstPort")
+            .and_then(Value::as_u64)
+            .or(self.vxlan_port);
+        if let Some(port) = dst_port {
             cmd.push_str(&format!(" dst-port {port}"));
         }
         cmd.push_str(&format!(" vni {tunnel_id}"));
@@ -1601,6 +1661,227 @@ impl Translator {
         Ok(())
     }
 
+    /// `add-vxlan-config`: the org-wide default VXLAN
+    /// UDP port, used for tunnels whose request does
+    /// not carry explicit ports.
+    fn add_vxlan_config(&mut self, params: &Value) -> Result<(), EdgeError> {
+        let port = params
+            .get("port")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| EdgeError::Invalid("add-vxlan-config without a port".into()))?;
+        self.vxlan_port = Some(port);
+        self.notes.push(format!(
+            "add-vxlan-config: default VXLAN UDP port {port} applies to tunnels translated after this request"
+        ));
+        Ok(())
+    }
+
+    /// `add-switch`: one LAN bridge — a bridge domain
+    /// with a BVI loopback carrying the bridge address
+    /// (mirrored to Linux like the tunnel loopbacks).
+    /// Member interfaces are those whose address equals
+    /// the bridge address; members already translated
+    /// are joined here (an address programmed on the
+    /// port itself is removed first, since it lives on
+    /// the BVI), members translated later join in
+    /// `add-interface`.
+    fn add_switch(
+        &mut self,
+        params: &Value,
+        names: &HashMap<String, String>,
+    ) -> Result<(), EdgeError> {
+        let addr = str_field(params, "addr")?;
+        if self.switches.iter().any(|switch| switch.addr == addr) {
+            self.notes.push(format!(
+                "add-switch {addr}: bridge already built in this set"
+            ));
+            return Ok(());
+        }
+        let bridge = self.alloc_bridge();
+        let host = self.alloc_host();
+        let idx = self.loop_seq;
+        self.loop_seq += 1;
+        let name = format!("loop{idx}");
+        self.vpp_cli
+            .push(format!("create loopback interface instance {idx}"));
+        self.vpp_cli
+            .push(format!("set interface ip address {name} {addr}"));
+        self.vpp_cli.push(format!("set interface mtu 1500 {name}"));
+        self.vpp_cli
+            .push(format!("set interface l2 learn {name} disable"));
+        self.vpp_cli.push(format!("set interface state {name} up"));
+        self.vpp_cli
+            .push(format!("lcp create {name} host-if {host}"));
+        self.vpp_cli
+            .push(format!("set interface l2 bridge {name} {bridge} bvi"));
+        let mut joined = Vec::new();
+        let members: Vec<Iface> = self
+            .ifaces
+            .iter()
+            .filter(|iface| iface.addr_cidr.as_deref() == Some(addr))
+            .cloned()
+            .collect();
+        for member in &members {
+            let vpp_name = self.vpp_name_for(names, &member.dev_id, "add-switch")?;
+            if member.addr_programmed {
+                self.vpp_cli
+                    .push(format!("set interface ip address del {vpp_name} {addr}"));
+            }
+            self.vpp_cli
+                .push(format!("set interface l2 bridge {vpp_name} {bridge}"));
+            joined.push(member.dev_id.clone());
+        }
+        self.switches.push(Switch {
+            addr: addr.to_string(),
+            bridge,
+            joined,
+        });
+        Ok(())
+    }
+
+    /// `add-vrrp-group`: one VRRP virtual router on one
+    /// interface, via VPP's native VRRP plugin (the
+    /// original's mechanism). Interface tracking has no
+    /// plugin equivalent and is noted for the applier's
+    /// monitor.
+    fn add_vrrp_group(
+        &mut self,
+        params: &Value,
+        names: &HashMap<String, String>,
+    ) -> Result<(), EdgeError> {
+        let dev_id = str_field(params, "devId")?;
+        let vpp_name = self.vpp_name_for(names, dev_id, "add-vrrp-group")?;
+        let vr_id = params
+            .get("virtualRouterId")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| EdgeError::Invalid("add-vrrp-group without a virtualRouterId".into()))?;
+        let virtual_ip = str_field(params, "virtualIp")?;
+        let priority = params
+            .get("priority")
+            .and_then(Value::as_u64)
+            .unwrap_or(100);
+        let interval = params
+            .get("interval")
+            .and_then(Value::as_u64)
+            .unwrap_or(100);
+        let preempt = params
+            .get("preemption")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let accept = params
+            .get("acceptMode")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        self.vpp_api.push(format!(
+            "vrrp vr add interface {vpp_name} vr-id {vr_id} priority {priority} interval {interval} virtual-ip {virtual_ip} preempt {preempt} accept {accept}"
+        ));
+        if let Some(track) = params.get("trackInterfaces").and_then(Value::as_array) {
+            if !track.is_empty() {
+                self.notes.push(format!(
+                    "add-vrrp-group {vr_id}: tracking {} interface(s) is done by the applier's monitor",
+                    track.len()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// `add-dhcp-config`: one subnet stanza for the
+    /// host DHCP server (ISC dhcpd syntax, as on the
+    /// original edge), in the plan's host-config
+    /// section. The subnet is the interface's network;
+    /// static assignments become host stanzas.
+    fn add_dhcp_config(&mut self, params: &Value) -> Result<(), EdgeError> {
+        let dev_id = str_field(params, "interface")?;
+        let iface = self
+            .ifaces
+            .iter()
+            .find(|iface| iface.dev_id == dev_id)
+            .ok_or_else(|| {
+                EdgeError::Invalid(format!("add-dhcp-config for unknown interface {dev_id}"))
+            })?;
+        let cidr = iface.addr_cidr.clone().ok_or_else(|| {
+            EdgeError::Invalid(format!(
+                "add-dhcp-config: interface {dev_id} has no address in this set"
+            ))
+        })?;
+        let host_name = iface.host_name.clone();
+        let (value, prefix) = parse_ipv4_cidr(&cidr)?;
+        let mask: u32 = if prefix == 0 {
+            0
+        } else {
+            u32::MAX << (32 - prefix)
+        };
+        let range_start = str_field(params, "range_start")?;
+        let range_end = str_field(params, "range_end")?;
+        self.host_config
+            .push(format!("# dhcp server for {host_name} ({dev_id})"));
+        self.host_config.push(format!(
+            "subnet {} netmask {} {{",
+            format_ipv4(value & mask),
+            format_ipv4(mask)
+        ));
+        self.host_config
+            .push(format!(" range {range_start} {range_end};"));
+        let dns: Vec<String> = match params.get("dns") {
+            Some(Value::Array(items)) => items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect(),
+            Some(Value::String(single)) if !single.is_empty() => vec![single.clone()],
+            _ => Vec::new(),
+        };
+        if !dns.is_empty() {
+            self.host_config
+                .push(format!(" option domain-name-servers {};", dns.join(", ")));
+        }
+        if let Some(options) = params.get("options").and_then(Value::as_array) {
+            for option in options {
+                if let (Some(name), Some(value)) = (
+                    option.get("option").and_then(Value::as_str),
+                    option.get("value").and_then(Value::as_str),
+                ) {
+                    self.host_config.push(format!(" option {name} {value};"));
+                }
+            }
+        }
+        if let Some(lease) = params.get("defaultLeaseTime").and_then(Value::as_u64) {
+            self.host_config
+                .push(format!(" default-lease-time {lease};"));
+        }
+        if let Some(lease) = params.get("maxLeaseTime").and_then(Value::as_u64) {
+            self.host_config.push(format!(" max-lease-time {lease};"));
+        }
+        self.host_config.push("}".to_string());
+        if let Some(assignments) = params.get("mac_assign").and_then(Value::as_array) {
+            for assignment in assignments {
+                if let (Some(host), Some(mac), Some(ipv4)) = (
+                    assignment.get("host").and_then(Value::as_str),
+                    assignment.get("mac").and_then(Value::as_str),
+                    assignment.get("ipv4").and_then(Value::as_str),
+                ) {
+                    self.host_config.push(format!("host {host} {{"));
+                    self.host_config.push(format!(" hardware ethernet {mac};"));
+                    self.host_config.push(format!(" fixed-address {ipv4};"));
+                    self.host_config.push("}".to_string());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `add-lte`: LTE interfaces are Linux-owned (see
+    /// slice 1); the modem itself is configured on the
+    /// host, outside the plan.
+    fn add_lte(&mut self, params: &Value) -> Result<(), EdgeError> {
+        let dev_id = str_field(params, "dev_id")?;
+        self.notes.push(format!(
+            "add-lte {dev_id}: LTE interfaces are Linux-owned; the modem is configured on the host by the applier"
+        ));
+        Ok(())
+    }
+
     fn finish(mut self) -> EdgePlan {
         let mut frr_config = Vec::new();
         if !self.frr_prefix_lists.is_empty() {
@@ -1639,6 +1920,7 @@ impl Translator {
             vpp_cli: std::mem::take(&mut self.vpp_cli),
             frr_config,
             vpp_api: std::mem::take(&mut self.vpp_api),
+            host_config: std::mem::take(&mut self.host_config),
             notes: std::mem::take(&mut self.notes),
         }
     }
@@ -1904,6 +2186,16 @@ pub fn translate(
                     "{verb}: teardown is derived from the previous plan by the applier"
                 ))
             }
+            "add-vxlan-config" => translator.add_vxlan_config(&params)?,
+            "add-switch" => translator.add_switch(&params, names)?,
+            "add-vrrp-group" => translator.add_vrrp_group(&params, names)?,
+            "add-dhcp-config" => translator.add_dhcp_config(&params)?,
+            "add-lte" => translator.add_lte(&params)?,
+            "remove-switch" | "remove-vrrp-group" | "remove-dhcp-config" | "remove-lte" => {
+                translator.notes.push(format!(
+                    "{verb}: teardown is derived from the previous plan by the applier"
+                ))
+            }
             "start-router" => translator
                 .notes
                 .push("start-router: activation is performed by the applier".into()),
@@ -2006,9 +2298,9 @@ mod tests {
 
     #[test]
     fn unknown_verbs_fail_the_translation() {
-        let requests = vec![json!({"entity": "agent", "message": "add-dhcp-config", "params": {}})];
+        let requests = vec![json!({"entity": "agent", "message": "add-application", "params": {}})];
         let err = translate(&requests, &names()).unwrap_err();
-        assert_eq!(err, EdgeError::Unsupported("add-dhcp-config".to_string()));
+        assert_eq!(err, EdgeError::Unsupported("add-application".to_string()));
     }
 
     fn psk_tunnel() -> Value {
@@ -2453,6 +2745,105 @@ mod tests {
                 "multilink policy rule mlr1 priority 10 acl ml-mlr1 links label-a,label-b fallback by-destination order priority attach lan-rx override-default-route true",
             ]
         );
+    }
+
+    #[test]
+    fn translates_a_switch_bridge() {
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": "pci:0000:00:09.0", "deviceType": "dpdk", "type": "LAN",
+                "dhcp": "no", "addr": "192.168.2.1/24", "addr6": ""
+            }}),
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": "pci:0000:00:08.0", "deviceType": "dpdk", "type": "LAN",
+                "dhcp": "no", "addr": "192.168.2.1/24", "addr6": ""
+            }}),
+            json!({"entity": "agent", "message": "add-switch", "params": {"addr": "192.168.2.1/24"}}),
+        ];
+        let plan = translate(&requests, &names()).unwrap();
+        assert_eq!(
+            plan.vpp_cli,
+            vec![
+                "set interface ip address GigabitEthernet0/9/0 192.168.2.1/24",
+                "set interface state GigabitEthernet0/9/0 up",
+                "lcp create GigabitEthernet0/9/0 host-if vpp0",
+                "set interface ip address GigabitEthernet0/8/0 192.168.2.1/24",
+                "set interface state GigabitEthernet0/8/0 up",
+                "lcp create GigabitEthernet0/8/0 host-if vpp1",
+                "create loopback interface instance 0",
+                "set interface ip address loop0 192.168.2.1/24",
+                "set interface mtu 1500 loop0",
+                "set interface l2 learn loop0 disable",
+                "set interface state loop0 up",
+                "lcp create loop0 host-if vpp2",
+                "set interface l2 bridge loop0 1 bvi",
+                "set interface ip address del GigabitEthernet0/9/0 192.168.2.1/24",
+                "set interface l2 bridge GigabitEthernet0/9/0 1",
+                "set interface ip address del GigabitEthernet0/8/0 192.168.2.1/24",
+                "set interface l2 bridge GigabitEthernet0/8/0 1",
+            ]
+        );
+    }
+
+    #[test]
+    fn translates_dhcp_and_vrrp() {
+        let requests = vec![
+            lan_interface(),
+            wan_interface(),
+            json!({"entity": "agent", "message": "add-dhcp-config", "params": {
+                "interface": "pci:0000:00:09.0",
+                "range_start": "192.168.1.100", "range_end": "192.168.1.200",
+                "dns": ["192.168.1.1", "8.8.8.8"],
+                "options": [{"option": "domain-name", "value": "\"example.local\""}],
+                "mac_assign": [{"host": "printer", "mac": "aa:bb:cc:dd:ee:ff", "ipv4": "192.168.1.50"}],
+                "defaultLeaseTime": 3600
+            }}),
+            json!({"entity": "agent", "message": "add-vrrp-group", "params": {
+                "devId": "pci:0000:00:08.0", "virtualRouterId": 51,
+                "virtualIp": "203.0.113.1", "priority": 110, "interval": 100,
+                "preemption": true, "acceptMode": false
+            }}),
+        ];
+        let plan = translate(&requests, &names()).unwrap();
+        assert_eq!(
+            plan.host_config,
+            vec![
+                "# dhcp server for vpp0 (pci:0000:00:09.0)",
+                "subnet 192.168.1.0 netmask 255.255.255.0 {",
+                " range 192.168.1.100 192.168.1.200;",
+                " option domain-name-servers 192.168.1.1, 8.8.8.8;",
+                " option domain-name \"example.local\";",
+                " default-lease-time 3600;",
+                "}",
+                "host printer {",
+                " hardware ethernet aa:bb:cc:dd:ee:ff;",
+                " fixed-address 192.168.1.50;",
+                "}",
+            ]
+        );
+        assert_eq!(
+            plan.vpp_api,
+            vec![
+                "vrrp vr add interface GigabitEthernet0/8/0 vr-id 51 priority 110 interval 100 virtual-ip 203.0.113.1 preempt true accept false",
+            ]
+        );
+    }
+
+    #[test]
+    fn vxlan_config_supplies_the_default_tunnel_port() {
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-vxlan-config", "params": {"port": 4790}}),
+            json!({"entity": "agent", "message": "add-tunnel", "params": {
+                "tunnel-id": 2, "encryption-mode": "none",
+                "src": "203.0.113.2", "dst": "198.51.100.2",
+                "loopback-iface": {"addr": "10.100.0.2/31", "mac": "02:00:27:fd:00:02",
+                    "mtu": 1500, "routing": "ospf"}
+            }}),
+        ];
+        let plan = translate(&requests, &names()).unwrap();
+        assert!(plan.vpp_cli.contains(
+            &"create vxlan tunnel src 203.0.113.2 dst 198.51.100.2 dst-port 4790 vni 2".to_string()
+        ));
     }
 
     #[test]

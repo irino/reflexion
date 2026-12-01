@@ -212,6 +212,10 @@ async fn main() -> ExitCode {
                     for line in &plan.vpp_api {
                         println!("{line}");
                     }
+                    println!("# host config");
+                    for line in &plan.host_config {
+                        println!("{line}");
+                    }
                     println!("# notes");
                     for line in &plan.notes {
                         println!("{line}");
