@@ -1,5 +1,5 @@
 //! Translation of a device configuration into an edge plan
-//! (Phase 5, slice 1).
+//! (Phase 5, slices 1–3).
 //!
 //! The backend delivers configuration as a *request set*: the
 //! `requests` array of a `sync-device` payload, whose entries are
@@ -75,6 +75,33 @@ struct Iface {
     host_name: String,
 }
 
+/// One route-map entry to render (see
+/// `Translator::route_map_entry`).
+struct RouteMapEntry<'a> {
+    name: &'a str,
+    description: &'a str,
+    action: &'a str,
+    seq: u64,
+    acl: Option<&'a str>,
+    next_hop: &'a str,
+    custom: &'a [String],
+}
+
+/// One BGP neighbor, from `add-routing-bgp` or derived
+/// from a `routing: bgp` tunnel in the same set.
+struct BgpNeighbor {
+    ip: String,
+    remote_asn: u64,
+    secret: Option<String>,
+    keepalive: Option<u64>,
+    hold: Option<u64>,
+    multi_hop: u64,
+    inbound_filter: String,
+    outbound_filter: String,
+    send_community: Option<String>,
+    custom: Vec<String>,
+}
+
 /// One tunnel built by the request set, remembered so a
 /// `remove-tunnel` in the same set can tear it down.
 struct Tunnel {
@@ -91,7 +118,20 @@ struct Tunnel {
     /// IPsec SA ids, inbound (local-sa) and outbound
     /// (remote-sa); PSK mode only.
     sa_ids: Option<(u64, u64)>,
+    /// The routing loopback's address (`10.100.0.7/31`).
+    loop0_addr: String,
+    /// For `routing: bgp` tunnels, the peer's ASN from the
+    /// request (`bgp-remote-asn`); the neighbor itself is
+    /// emitted by `add-routing-bgp`.
+    bgp_remote_asn: Option<u64>,
 }
+
+/// Name prefix for the agent-internal FRR objects (the
+/// kernel-redistribution ACL and route-maps), mirroring the
+/// original agent's `frr.config_prefix` device setting. The
+/// exact prefix is a device-config value; confirm it against
+/// a live edge in Phase 6.
+const FRR_NAME_PREFIX: &str = "flexiwan";
 
 /// Mutable translation state for one request set.
 struct Translator {
@@ -104,6 +144,20 @@ struct Translator {
     frr_ospf: Vec<String>,
     /// Static route lines (`ip route ...`).
     frr_routes: Vec<String>,
+    /// `ip prefix-list ...` lines from routing filters.
+    frr_prefix_lists: Vec<String>,
+    /// Route-map blocks (filters, redistribution skeletons),
+    /// each self-terminated with `!`.
+    frr_route_maps: Vec<String>,
+    /// The ASN from `add-routing-bgp`, when present.
+    frr_bgp_asn: Option<u64>,
+    /// Lines for the `router bgp` block.
+    frr_bgp: Vec<String>,
+    /// The kernel-redistribution route-map skeleton has
+    /// been emitted (once per set).
+    bgp_skeleton_done: bool,
+    /// Verbatim global FRR lines (`add-routing-general`).
+    frr_general: Vec<String>,
     /// Any static route asked for OSPF redistribution.
     redistribute_static: bool,
     /// Next linux-cp host name number (`vpp<N>`), shared by
@@ -132,6 +186,12 @@ impl Default for Translator {
             frr_interfaces: Vec::new(),
             frr_ospf: Vec::new(),
             frr_routes: Vec::new(),
+            frr_prefix_lists: Vec::new(),
+            frr_route_maps: Vec::new(),
+            frr_bgp_asn: None,
+            frr_bgp: Vec::new(),
+            bgp_skeleton_done: false,
+            frr_general: Vec::new(),
             redistribute_static: false,
             host_seq: 0,
             loop_seq: 0,
@@ -391,6 +451,12 @@ impl Translator {
                 EdgeError::Invalid(format!("add-tunnel {tunnel_id} without loopback settings"))
             })?;
         let addr = str_field(lb, "addr")?;
+        let routing = lb.get("routing").and_then(Value::as_str).unwrap_or("ospf");
+        let bgp_remote_asn = if routing == "bgp" {
+            lb.get("bgp-remote-asn").and_then(Value::as_u64)
+        } else {
+            None
+        };
         let mac = params
             .get("loopback-iface")
             .and_then(|value| value.get("mac"))
@@ -434,6 +500,8 @@ impl Translator {
                     gre: None,
                     vxlan,
                     sa_ids: None,
+                    loop0_addr: addr.to_string(),
+                    bgp_remote_asn,
                 });
             }
             "psk" => {
@@ -498,6 +566,8 @@ impl Translator {
                     gre: Some(gre_name),
                     vxlan,
                     sa_ids: Some((local_id, remote_id)),
+                    loop0_addr: addr.to_string(),
+                    bgp_remote_asn,
                 });
             }
             "ikev2" => {
@@ -514,7 +584,6 @@ impl Translator {
 
         // Routing over the tunnel runs on the routing
         // loopback's Linux pair, as on the original edge.
-        let routing = lb.get("routing").and_then(Value::as_str).unwrap_or("ospf");
         match routing {
             "ospf" => {
                 let mut lines = vec![" ip ospf network point-to-point".to_string()];
@@ -530,7 +599,7 @@ impl Translator {
             }
             "bgp" => {
                 self.notes.push(format!(
-                    "add-tunnel {tunnel_id}: the BGP neighbor is configured by add-routing-bgp (a later slice)"
+                    "add-tunnel {tunnel_id}: the BGP neighbor for this tunnel is added by add-routing-bgp when it is part of the set"
                 ));
             }
             other => {
@@ -596,14 +665,386 @@ impl Translator {
         Ok(())
     }
 
+    /// `add-ospf`: the global OSPF settings (router-id,
+    /// BGP redistribution, custom lines) for the
+    /// `router ospf` block.
+    fn add_ospf(&mut self, params: &Value) {
+        if let Some(router_id) = params
+            .get("routerId")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+        {
+            self.frr_ospf.push(format!(" ospf router-id {router_id}"));
+        }
+        if params
+            .get("redistributeBgp")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            self.frr_ospf.push(" redistribute bgp".to_string());
+        }
+        for line in custom_lines(params) {
+            self.frr_ospf.push(format!(" {line}"));
+        }
+    }
+
+    /// `add-routing-general`: verbatim global FRR lines
+    /// (the request carries only `custom`).
+    fn add_routing_general(&mut self, params: &Value) {
+        self.frr_general.extend(custom_lines(params));
+    }
+
+    /// `add-routing-filter`: one routing filter becomes
+    /// prefix-lists plus a route-map, following the
+    /// original agent's grouping: rules are sorted by
+    /// priority, consecutive rules sharing action, next
+    /// hop and custom lines form one group (one
+    /// prefix-list and one route-map entry, sequences
+    /// 5, 10, ...), and the `0.0.0.0/0` rule becomes the
+    /// final, matchless entry. A filter without a
+    /// default rule is invalid, as on the original edge.
+    fn add_routing_filter(&mut self, params: &Value) -> Result<(), EdgeError> {
+        let name = str_field(params, "name")?;
+        let description = params
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let rules = params
+            .get("rules")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                EdgeError::Invalid(format!("add-routing-filter {name} without rules"))
+            })?;
+        struct Rule {
+            route: String,
+            action: String,
+            next_hop: String,
+            priority: u64,
+            custom: Vec<String>,
+        }
+        let mut parsed = Vec::new();
+        for rule in rules {
+            parsed.push(Rule {
+                route: str_field(rule, "route")?.to_string(),
+                action: rule
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("deny")
+                    .to_string(),
+                next_hop: rule
+                    .get("nextHop")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                priority: rule.get("priority").and_then(Value::as_u64).unwrap_or(0),
+                custom: custom_lines(rule),
+            });
+        }
+        parsed.sort_by_key(|rule| rule.priority);
+        let Some(default_pos) = parsed.iter().position(|rule| rule.route == "0.0.0.0/0") else {
+            return Err(EdgeError::Invalid(format!(
+                "routing filter {name} has no default (0.0.0.0/0) rule"
+            )));
+        };
+        let default_rule = parsed.remove(default_pos);
+        // (action, next hop, custom lines, routes)
+        let mut groups: Vec<(String, String, Vec<String>, Vec<String>)> = Vec::new();
+        for rule in parsed {
+            let can_group = matches!(
+                groups.last(),
+                Some((action, next_hop, custom, _))
+                    if *action == rule.action
+                        && *next_hop == rule.next_hop
+                        && *custom == rule.custom
+            );
+            if can_group {
+                groups.last_mut().unwrap().3.push(rule.route);
+            } else {
+                groups.push((rule.action, rule.next_hop, rule.custom, vec![rule.route]));
+            }
+        }
+        let mut seq = 5u64;
+        for (idx, (action, next_hop, custom, routes)) in groups.iter().enumerate() {
+            let acl = format!("rm_{name}_group_{idx}");
+            for route in routes {
+                self.frr_prefix_lists
+                    .push(format!("ip prefix-list {acl} permit {route}"));
+            }
+            self.route_map_entry(RouteMapEntry {
+                name,
+                description,
+                action,
+                seq,
+                acl: Some(&acl),
+                next_hop,
+                custom,
+            });
+            seq += 5;
+        }
+        self.route_map_entry(RouteMapEntry {
+            name,
+            description,
+            action: &default_rule.action,
+            seq,
+            acl: None,
+            next_hop: &default_rule.next_hop,
+            custom: &default_rule.custom,
+        });
+        Ok(())
+    }
+
+    /// Appends one route-map entry (header, description,
+    /// optional prefix-list match, optional next hop,
+    /// custom lines) to the plan's route-map blocks.
+    fn route_map_entry(&mut self, entry: RouteMapEntry<'_>) {
+        let frr_action = if entry.action == "allow" {
+            "permit"
+        } else {
+            "deny"
+        };
+        self.frr_route_maps.push(format!(
+            "route-map {} {frr_action} {}",
+            entry.name, entry.seq
+        ));
+        if !entry.description.is_empty() {
+            self.frr_route_maps
+                .push(format!(" description {}", entry.description));
+        }
+        if let Some(acl) = entry.acl {
+            self.frr_route_maps
+                .push(format!(" match ip address prefix-list {acl}"));
+        }
+        if !entry.next_hop.is_empty() {
+            self.frr_route_maps
+                .push(format!(" set ip next-hop {}", entry.next_hop));
+        }
+        for line in entry.custom {
+            self.frr_route_maps.push(format!(" {line}"));
+        }
+        self.frr_route_maps.push("!".to_string());
+    }
+
+    /// `add-routing-bgp`: the `router bgp` block,
+    /// following the original agent's vtysh sequence:
+    /// global knobs, neighbor definitions, then the IPv4
+    /// unicast address-family with the redistribution
+    /// skeleton, per-neighbor activation/filters and
+    /// networks. Neighbors of `routing: bgp` tunnels
+    /// built in the same set are appended automatically,
+    /// as the original agent appended its configured
+    /// tunnels.
+    fn add_routing_bgp(&mut self, params: &Value) -> Result<(), EdgeError> {
+        let asn = params
+            .get("localAsn")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| EdgeError::Invalid("add-routing-bgp without a localAsn".into()))?;
+        if let Some(existing) = self.frr_bgp_asn {
+            if existing != asn {
+                return Err(EdgeError::Invalid(format!(
+                    "add-routing-bgp with two different ASNs ({existing} and {asn})"
+                )));
+            }
+        }
+        self.frr_bgp_asn = Some(asn);
+        if !self.bgp_skeleton_done {
+            self.bgp_skeleton_done = true;
+            // The route-map the kernel redistribution in
+            // the address-family below points at. Its ACL
+            // accumulates prefixes at runtime; only the
+            // skeleton is configuration.
+            self.frr_route_maps.push(format!(
+                "route-map {FRR_NAME_PREFIX}-redist-bgp-rm permit 1"
+            ));
+            self.frr_route_maps.push(format!(
+                " match ip address {FRR_NAME_PREFIX}-redist-bgp-acl"
+            ));
+            self.frr_route_maps.push("!".to_string());
+        }
+        self.frr_bgp
+            .push(" bgp disable-ebgp-connected-route-check".to_string());
+        self.frr_bgp
+            .push(" no bgp ebgp-requires-policy".to_string());
+        if let Some(router_id) = params
+            .get("routerId")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+        {
+            self.frr_bgp.push(format!(" bgp router-id {router_id}"));
+        }
+        if params
+            .get("bestPathMultipathRelax")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            self.frr_bgp
+                .push(" bgp bestpath as-path multipath-relax".to_string());
+        }
+
+        let mut neighbors: Vec<BgpNeighbor> = Vec::new();
+        if let Some(list) = params.get("neighbors").and_then(Value::as_array) {
+            for neighbor in list {
+                neighbors.push(BgpNeighbor {
+                    ip: str_field(neighbor, "ip")?.to_string(),
+                    remote_asn: neighbor
+                        .get("remoteAsn")
+                        .and_then(Value::as_u64)
+                        .ok_or_else(|| {
+                            EdgeError::Invalid("bgp neighbor without a remoteAsn".into())
+                        })?,
+                    secret: neighbor
+                        .get("password")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_string),
+                    keepalive: neighbor
+                        .get("keepaliveInterval")
+                        .and_then(Value::as_u64)
+                        .or_else(|| params.get("keepaliveInterval").and_then(Value::as_u64)),
+                    hold: neighbor
+                        .get("holdInterval")
+                        .and_then(Value::as_u64)
+                        .or_else(|| params.get("holdInterval").and_then(Value::as_u64)),
+                    multi_hop: neighbor
+                        .get("multiHop")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(1),
+                    inbound_filter: neighbor
+                        .get("inboundFilter")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    outbound_filter: neighbor
+                        .get("outboundFilter")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    send_community: neighbor
+                        .get("sendCommunity")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_string),
+                    custom: custom_lines(neighbor),
+                });
+            }
+        }
+        for tunnel in &self.tunnels {
+            if let Some(remote_asn) = tunnel.bgp_remote_asn {
+                let (value, _) = parse_ipv4_cidr(&tunnel.loop0_addr)?;
+                neighbors.push(BgpNeighbor {
+                    ip: format_ipv4(value ^ 1),
+                    remote_asn,
+                    secret: None,
+                    keepalive: None,
+                    hold: None,
+                    multi_hop: 1,
+                    inbound_filter: String::new(),
+                    outbound_filter: String::new(),
+                    send_community: None,
+                    custom: Vec::new(),
+                });
+            }
+        }
+
+        for neighbor in &neighbors {
+            let ip = &neighbor.ip;
+            self.frr_bgp
+                .push(format!(" neighbor {ip} remote-as {}", neighbor.remote_asn));
+            self.frr_bgp
+                .push(format!(" neighbor {ip} disable-connected-check"));
+            self.frr_bgp.push(format!(
+                " neighbor {ip} ebgp-multihop {}",
+                neighbor.multi_hop
+            ));
+            if let Some(secret) = &neighbor.secret {
+                self.frr_bgp
+                    .push(format!(" neighbor {ip} password {secret}"));
+            }
+            if let (Some(keepalive), Some(hold)) = (neighbor.keepalive, neighbor.hold) {
+                self.frr_bgp
+                    .push(format!(" neighbor {ip} timers {keepalive} {hold}"));
+            }
+            for line in &neighbor.custom {
+                self.frr_bgp.push(format!(" {line}"));
+            }
+        }
+
+        self.frr_bgp
+            .push(" address-family ipv4 unicast".to_string());
+        self.frr_bgp.push(format!(
+            "  redistribute kernel route-map {FRR_NAME_PREFIX}-redist-bgp-rm"
+        ));
+        // The LAN NAT route-map itself is emitted by the
+        // NAT slice; the original agent always redistributes
+        // static routes through it.
+        self.frr_bgp.push(format!(
+            "  redistribute static route-map {FRR_NAME_PREFIX}-redist-lan-nat-rm"
+        ));
+        if params
+            .get("redistributeOspf")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            self.frr_bgp.push("  redistribute ospf".to_string());
+        }
+        for neighbor in &neighbors {
+            let ip = &neighbor.ip;
+            self.frr_bgp.push(format!("  neighbor {ip} activate"));
+            if !neighbor.inbound_filter.is_empty() {
+                self.frr_bgp.push(format!(
+                    "  neighbor {ip} route-map {} in",
+                    neighbor.inbound_filter
+                ));
+            }
+            if !neighbor.outbound_filter.is_empty() {
+                self.frr_bgp.push(format!(
+                    "  neighbor {ip} route-map {} out",
+                    neighbor.outbound_filter
+                ));
+            }
+            match &neighbor.send_community {
+                Some(kind) if kind != "all" => {
+                    self.frr_bgp
+                        .push(format!("  no neighbor {ip} send-community all"));
+                    self.frr_bgp
+                        .push(format!("  neighbor {ip} send-community {kind}"));
+                }
+                Some(_) => {
+                    self.frr_bgp
+                        .push(format!("  neighbor {ip} send-community all"));
+                }
+                None => {
+                    self.frr_bgp
+                        .push(format!("  no neighbor {ip} send-community all"));
+                }
+            }
+        }
+        if let Some(networks) = params.get("networks").and_then(Value::as_array) {
+            for network in networks {
+                let ipv4 = str_field(network, "ipv4")?;
+                self.frr_bgp.push(format!("  network {ipv4}"));
+            }
+        }
+        self.frr_bgp.push(" exit-address-family".to_string());
+        for line in custom_lines(params) {
+            self.frr_bgp.push(format!(" {line}"));
+        }
+        Ok(())
+    }
+
     fn finish(mut self) -> EdgePlan {
         let mut frr_config = Vec::new();
+        if !self.frr_prefix_lists.is_empty() {
+            frr_config.extend(self.frr_prefix_lists.iter().cloned());
+            frr_config.push("!".to_string());
+        }
+        frr_config.extend(self.frr_route_maps.iter().cloned());
         for (name, lines) in &self.frr_interfaces {
             frr_config.push(format!("interface {name}"));
             frr_config.extend(lines.iter().cloned());
             frr_config.push("!".to_string());
         }
-        if !self.frr_interfaces.is_empty() || self.redistribute_static {
+        if !self.frr_interfaces.is_empty() || self.redistribute_static || !self.frr_ospf.is_empty()
+        {
             frr_config.push("router ospf".to_string());
             if self.redistribute_static {
                 frr_config.push(" redistribute static".to_string());
@@ -611,8 +1052,17 @@ impl Translator {
             frr_config.extend(self.frr_ospf.iter().cloned());
             frr_config.push("!".to_string());
         }
+        if let Some(asn) = self.frr_bgp_asn {
+            frr_config.push(format!("router bgp {asn}"));
+            frr_config.extend(self.frr_bgp.iter().cloned());
+            frr_config.push("!".to_string());
+        }
         frr_config.extend(self.frr_routes.iter().cloned());
         if !self.frr_routes.is_empty() {
+            frr_config.push("!".to_string());
+        }
+        if !self.frr_general.is_empty() {
+            frr_config.extend(self.frr_general.iter().cloned());
             frr_config.push("!".to_string());
         }
         EdgePlan {
@@ -661,15 +1111,35 @@ fn parse_ipv4_cidr(addr: &str) -> Result<(u32, u8), EdgeError> {
     Ok((value, prefix))
 }
 
-fn format_ipv4_cidr(value: u32, prefix: u8) -> String {
+/// Formats a bare IPv4 address (no prefix length).
+fn format_ipv4(value: u32) -> String {
     format!(
-        "{}.{}.{}.{}/{}",
+        "{}.{}.{}.{}",
         (value >> 24) & 0xff,
         (value >> 16) & 0xff,
         (value >> 8) & 0xff,
-        value & 0xff,
-        prefix
+        value & 0xff
     )
+}
+
+fn format_ipv4_cidr(value: u32, prefix: u8) -> String {
+    format!("{}/{prefix}", format_ipv4(value))
+}
+
+/// The `custom` field of a routing request: raw FRR CLI
+/// lines, already split into an array by the backend.
+fn custom_lines(params: &Value) -> Vec<String> {
+    params
+        .get("custom")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Drops the `/prefix` from a CIDR string, for the commands
@@ -735,6 +1205,15 @@ pub fn translate(
             "remove-route" => translator.add_route(&params, true)?,
             "add-tunnel" | "modify-tunnel" => translator.add_tunnel(&params)?,
             "remove-tunnel" => translator.remove_tunnel(&params)?,
+            "add-ospf" => translator.add_ospf(&params),
+            "add-routing-general" => translator.add_routing_general(&params),
+            "add-routing-filter" => translator.add_routing_filter(&params)?,
+            "add-routing-bgp" | "modify-routing-bgp" => translator.add_routing_bgp(&params)?,
+            "remove-ospf" | "remove-routing-bgp" | "remove-routing-filter" => {
+                translator.notes.push(format!(
+                    "{verb}: teardown is derived from the previous plan by the applier"
+                ))
+            }
             "start-router" => translator
                 .notes
                 .push("start-router: activation is performed by the applier".into()),
@@ -985,6 +1464,137 @@ mod tests {
         assert_eq!(
             plan.vpp_cli.last().unwrap(),
             "delete loopback interface loop0"
+        );
+    }
+
+    #[test]
+    fn translates_global_ospf_and_general_lines() {
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-ospf", "params": {
+                "routerId": "1.1.1.1", "redistributeBgp": true,
+                "custom": ["log-adjacency-changes"]
+            }}),
+            json!({"entity": "agent", "message": "add-routing-general", "params": {
+                "custom": ["frr defaults traditional"]
+            }}),
+        ];
+        let plan = translate(&requests, &names()).unwrap();
+        assert_eq!(
+            plan.frr_config,
+            vec![
+                "router ospf",
+                " ospf router-id 1.1.1.1",
+                " redistribute bgp",
+                " log-adjacency-changes",
+                "!",
+                "frr defaults traditional",
+                "!",
+            ]
+        );
+    }
+
+    #[test]
+    fn translates_a_routing_filter() {
+        // The worked example from the original agent's
+        // routing-filter translation, with the rules
+        // deliberately shuffled to exercise the priority
+        // sort.
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-routing-filter", "params": {
+                "name": "test", "description": "Test filter",
+                "rules": [
+                    {"route": "5.5.5.5/24", "action": "allow", "nextHop": "", "priority": 3},
+                    {"route": "0.0.0.0/0", "action": "allow", "nextHop": "", "priority": 0},
+                    {"route": "5.5.5.5/32", "action": "deny", "nextHop": "", "priority": 2},
+                    {"route": "8.8.8.8/24", "action": "allow", "nextHop": "", "priority": 1}
+                ]
+            }}),
+        ];
+        let plan = translate(&requests, &names()).unwrap();
+        assert_eq!(
+            plan.frr_config,
+            vec![
+                "ip prefix-list rm_test_group_0 permit 8.8.8.8/24",
+                "ip prefix-list rm_test_group_1 permit 5.5.5.5/32",
+                "ip prefix-list rm_test_group_2 permit 5.5.5.5/24",
+                "!",
+                "route-map test permit 5",
+                " description Test filter",
+                " match ip address prefix-list rm_test_group_0",
+                "!",
+                "route-map test deny 10",
+                " description Test filter",
+                " match ip address prefix-list rm_test_group_1",
+                "!",
+                "route-map test permit 15",
+                " description Test filter",
+                " match ip address prefix-list rm_test_group_2",
+                "!",
+                "route-map test permit 20",
+                " description Test filter",
+                "!",
+            ]
+        );
+    }
+
+    #[test]
+    fn translates_bgp_with_a_tunnel_neighbor() {
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": "pci:0000:00:08.0", "deviceType": "dpdk", "type": "WAN",
+                "dhcp": "no", "addr": "203.0.113.2/30", "addr6": ""
+            }}),
+            json!({"entity": "agent", "message": "add-tunnel", "params": {
+                "tunnel-id": 5, "encryption-mode": "none",
+                "src": "203.0.113.2", "dst": "198.51.100.2",
+                "loopback-iface": {"addr": "10.100.0.9/31", "mac": "02:00:27:fd:00:09",
+                    "mtu": 1500, "routing": "bgp", "bgp-remote-asn": 65002}
+            }}),
+            json!({"entity": "agent", "message": "add-routing-bgp", "params": {
+                "routerId": "2.2.2.2", "localAsn": 65001,
+                "redistributeOspf": true, "bestPathMultipathRelax": true,
+                "networks": [{"ipv4": "192.168.0.0/24"}],
+                "neighbors": [{
+                    "ip": "203.0.113.1", "remoteAsn": 64496,
+                    "inboundFilter": "test", "outboundFilter": "",
+                    "holdInterval": 90, "keepaliveInterval": 30,
+                    "multiHop": 2, "sendCommunity": "standard", "custom": []
+                }]
+            }}),
+        ];
+        let plan = translate(&requests, &names()).unwrap();
+        assert_eq!(
+            plan.frr_config,
+            vec![
+                "route-map flexiwan-redist-bgp-rm permit 1",
+                " match ip address flexiwan-redist-bgp-acl",
+                "!",
+                "router bgp 65001",
+                " bgp disable-ebgp-connected-route-check",
+                " no bgp ebgp-requires-policy",
+                " bgp router-id 2.2.2.2",
+                " bgp bestpath as-path multipath-relax",
+                " neighbor 203.0.113.1 remote-as 64496",
+                " neighbor 203.0.113.1 disable-connected-check",
+                " neighbor 203.0.113.1 ebgp-multihop 2",
+                " neighbor 203.0.113.1 timers 30 90",
+                " neighbor 10.100.0.8 remote-as 65002",
+                " neighbor 10.100.0.8 disable-connected-check",
+                " neighbor 10.100.0.8 ebgp-multihop 1",
+                " address-family ipv4 unicast",
+                "  redistribute kernel route-map flexiwan-redist-bgp-rm",
+                "  redistribute static route-map flexiwan-redist-lan-nat-rm",
+                "  redistribute ospf",
+                "  neighbor 203.0.113.1 activate",
+                "  neighbor 203.0.113.1 route-map test in",
+                "  no neighbor 203.0.113.1 send-community all",
+                "  neighbor 203.0.113.1 send-community standard",
+                "  neighbor 10.100.0.8 activate",
+                "  no neighbor 10.100.0.8 send-community all",
+                "  network 192.168.0.0/24",
+                " exit-address-family",
+                "!",
+            ]
         );
     }
 
