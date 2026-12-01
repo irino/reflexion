@@ -1,5 +1,5 @@
 //! Translation of a device configuration into an edge plan
-//! (Phase 5, slices 1–3).
+//! (Phase 5, slices 1–4).
 //!
 //! The backend delivers configuration as a *request set*: the
 //! `requests` array of a `sync-device` payload, whose entries are
@@ -17,6 +17,11 @@
 //!   FIB through the kernel FIB and linux-cp, exactly as FRR's
 //!   routes did on the original flexiEdge through VPPSB
 //!   tap-inject (see `phase5-frr-vpp-sync-findings.md`).
+//! - `vpp_api`: operations the original agent performs
+//!   through the VPP binary API rather than the CLI — the
+//!   ACL plugin and NAT44 — in a deterministic textual form
+//!   (`acl ...`, `acl-apply ...`, `nat44 ...`). The applier
+//!   maps each line to the corresponding API call.
 //! - `notes`: decisions a human or the applier must know about
 //!   (deferred device types, DHCP direction, lifecycle verbs).
 //!
@@ -43,6 +48,9 @@ pub struct EdgePlan {
     pub vpp_cli: Vec<String>,
     /// Routing-daemon configuration lines (FRR text format).
     pub frr_config: Vec<String>,
+    /// VPP binary-API operations (ACL plugin, NAT44) in
+    /// textual form, in application order.
+    pub vpp_api: Vec<String>,
     /// Notes for the operator / applier.
     pub notes: Vec<String>,
 }
@@ -68,11 +76,18 @@ impl fmt::Display for EdgeError {
 impl std::error::Error for EdgeError {}
 
 /// One interface seen in the request set.
+#[derive(Clone)]
 struct Iface {
     /// Backend device id (PCI address).
     dev_id: String,
     /// Linux host name of the linux-cp pair (`vpp<N>`).
     host_name: String,
+    /// Backend interface type (`LAN`, `WAN`, ...), used by
+    /// the policy slices to pick attachment points.
+    iface_type: String,
+    /// First static IPv4 address (bare, no prefix), when
+    /// the interface has one; NAT rules key off it.
+    addr: Option<String>,
 }
 
 /// One route-map entry to render (see
@@ -137,6 +152,7 @@ const FRR_NAME_PREFIX: &str = "flexiwan";
 struct Translator {
     ifaces: Vec<Iface>,
     vpp_cli: Vec<String>,
+    vpp_api: Vec<String>,
     notes: Vec<String>,
     /// `interface <host>` FRR blocks, keyed by host name.
     frr_interfaces: Vec<(String, Vec<String>)>,
@@ -175,6 +191,10 @@ struct Translator {
     sa_seq: u64,
     /// Tunnels built so far, for same-set removal.
     tunnels: Vec<Tunnel>,
+    /// The LAN NAT loopback has been created.
+    lan_nat_loopback_done: bool,
+    /// The NAT44 interface feature lines have been emitted.
+    nat_feature_done: bool,
 }
 
 impl Default for Translator {
@@ -182,6 +202,7 @@ impl Default for Translator {
         Translator {
             ifaces: Vec::new(),
             vpp_cli: Vec::new(),
+            vpp_api: Vec::new(),
             notes: Vec::new(),
             frr_interfaces: Vec::new(),
             frr_ospf: Vec::new(),
@@ -200,6 +221,8 @@ impl Default for Translator {
             bridge_seq: 1,
             sa_seq: 100,
             tunnels: Vec::new(),
+            lan_nat_loopback_done: false,
+            nat_feature_done: false,
         }
     }
 }
@@ -268,9 +291,21 @@ impl Translator {
             .push(format!("set interface state {vpp_name} up"));
         self.vpp_cli
             .push(format!("lcp create {vpp_name} host-if {host_name}"));
+        let iface_type = params
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let addr = params
+            .get("addr")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(|value| strip_prefix(value).to_string());
         self.ifaces.push(Iface {
             dev_id: dev_id.to_string(),
             host_name,
+            iface_type,
+            addr,
         });
         Ok(())
     }
@@ -1031,6 +1066,360 @@ impl Translator {
         Ok(())
     }
 
+    /// Resolves a dev_id to its VPP interface name,
+    /// failing like `add-interface` does when the applier
+    /// did not resolve it.
+    fn vpp_name_for(
+        &self,
+        names: &HashMap<String, String>,
+        dev_id: &str,
+        context: &str,
+    ) -> Result<String, EdgeError> {
+        names.get(dev_id).cloned().ok_or_else(|| {
+            EdgeError::Invalid(format!(
+                "{context}: no VPP interface name resolved for dev_id {dev_id}"
+            ))
+        })
+    }
+
+    /// The static IPv4 address of an interface in the
+    /// set (NAT rules are keyed to it).
+    fn iface_addr(&self, dev_id: &str, context: &str) -> Result<String, EdgeError> {
+        self.ifaces
+            .iter()
+            .find(|iface| iface.dev_id == dev_id)
+            .and_then(|iface| iface.addr.clone())
+            .ok_or_else(|| {
+                EdgeError::Invalid(format!(
+                    "{context}: interface {dev_id} has no static address in this set"
+                ))
+            })
+    }
+
+    /// Emits the NAT44 interface feature lines once
+    /// (WAN interfaces out, LAN interfaces in).
+    fn nat_feature(&mut self, names: &HashMap<String, String>) -> Result<(), EdgeError> {
+        if self.nat_feature_done {
+            return Ok(());
+        }
+        self.nat_feature_done = true;
+        let ifaces = self.ifaces.clone();
+        for iface in &ifaces {
+            let direction = match iface.iface_type.as_str() {
+                "WAN" => Some("out"),
+                "LAN" => Some("in"),
+                _ => None,
+            };
+            if let Some(direction) = direction {
+                let vpp_name = self.vpp_name_for(names, &iface.dev_id, "nat44 feature")?;
+                self.vpp_api
+                    .push(format!("nat44 interface feature {vpp_name} {direction}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// `add-firewall-policy`: ACL plugin operations plus
+    /// NAT44 mappings, following the original agent:
+    /// outbound rules attach as ingress ACLs on LAN
+    /// interfaces (the rule's own interfaces when listed,
+    /// otherwise every LAN interface) and the chain ends
+    /// with a default-allow ACL; inbound rules attach as
+    /// ingress ACLs on their WAN interface, end with a
+    /// deny-all entry, and the portForward / nat1to1
+    /// groups additionally create NAT44 static mappings
+    /// keyed to the WAN interface's address.
+    ///
+    /// Rules classified by application (trafficId /
+    /// trafficTags) belong to the application-identification
+    /// machinery and are noted, not translated.
+    fn add_firewall_policy(
+        &mut self,
+        params: &Value,
+        names: &HashMap<String, String>,
+    ) -> Result<(), EdgeError> {
+        if let Some(rules) = params
+            .get("outbound")
+            .and_then(|outbound| outbound.get("rules"))
+            .and_then(Value::as_array)
+        {
+            let mut lan_targets: Vec<String> = Vec::new();
+            for rule in rules {
+                let id = rule.get("id").and_then(Value::as_str).unwrap_or("?");
+                let classification = rule.get("classification").cloned().unwrap_or(Value::Null);
+                if has_app_classification(&classification) {
+                    self.notes.push(format!(
+                        "add-firewall-policy rule {id}: application-classified rules are applied by the application-identification machinery, not the ACL plan"
+                    ));
+                    continue;
+                }
+                let permit = rule
+                    .get("action")
+                    .and_then(|action| action.get("permit"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let tag = format!("fw-{id}");
+                let src = classification.get("source").cloned().unwrap_or(Value::Null);
+                let dst = classification
+                    .get("destination")
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                for proto in acl_protocols(&dst) {
+                    self.vpp_api
+                        .push(acl_entry(&tag, permit, &src, &dst, proto));
+                }
+                let listed: Vec<String> = rule
+                    .get("action")
+                    .and_then(|action| action.get("interfaces"))
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let targets: Vec<String> = if listed.is_empty() {
+                    self.ifaces
+                        .iter()
+                        .filter(|iface| iface.iface_type == "LAN")
+                        .map(|iface| iface.dev_id.clone())
+                        .collect()
+                } else {
+                    listed
+                };
+                for dev_id in &targets {
+                    let vpp_name = self.vpp_name_for(names, dev_id, "add-firewall-policy")?;
+                    self.vpp_api
+                        .push(format!("acl-apply {vpp_name} input {tag}"));
+                    if !lan_targets.contains(&vpp_name) {
+                        lan_targets.push(vpp_name);
+                    }
+                }
+            }
+            if !lan_targets.is_empty() {
+                self.vpp_api.push(
+                    "acl fw-default-allow permit src any sport any dst any proto any dport any"
+                        .to_string(),
+                );
+                for vpp_name in &lan_targets {
+                    self.vpp_api
+                        .push(format!("acl-apply {vpp_name} input fw-default-allow"));
+                }
+            }
+        }
+
+        if let Some(inbound) = params.get("inbound").and_then(Value::as_object) {
+            let mut groups: Vec<&String> = inbound.keys().collect();
+            groups.sort();
+            for group in groups {
+                let rules = inbound[group]
+                    .get("rules")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                for rule in &rules {
+                    self.inbound_rule(group, rule, names)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// One inbound firewall rule (edge access, port
+    /// forwarding or 1:1 NAT).
+    fn inbound_rule(
+        &mut self,
+        group: &str,
+        rule: &Value,
+        names: &HashMap<String, String>,
+    ) -> Result<(), EdgeError> {
+        let id = rule.get("id").and_then(Value::as_str).unwrap_or("?");
+        let classification = rule.get("classification").cloned().unwrap_or(Value::Null);
+        let src = classification.get("source").cloned().unwrap_or(Value::Null);
+        let dst = classification
+            .get("destination")
+            .cloned()
+            .unwrap_or(Value::Null);
+        let ip_proto_port = dst.get("ipProtoPort").cloned().unwrap_or(Value::Null);
+        let dev_id = ip_proto_port
+            .get("interface")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty());
+        let action = rule.get("action").cloned().unwrap_or(Value::Null);
+        let tag = format!("fw-{id}");
+
+        // The WAN interfaces the rule attaches to: the
+        // named one, or every WAN interface in the set.
+        let targets: Vec<String> = match dev_id {
+            Some(dev_id) => vec![dev_id.to_string()],
+            None => self
+                .ifaces
+                .iter()
+                .filter(|iface| iface.iface_type == "WAN")
+                .map(|iface| iface.dev_id.clone())
+                .collect(),
+        };
+
+        match group {
+            "portForward" => {
+                let dev_id = dev_id.ok_or_else(|| {
+                    EdgeError::Invalid(format!(
+                        "add-firewall-policy rule {id}: portForward without an interface"
+                    ))
+                })?;
+                let ext_ip = self.iface_addr(dev_id, "add-firewall-policy")?;
+                let internal_ip = str_field(&action, "internalIP")?;
+                let internal_start = action
+                    .get("internalPortStart")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| {
+                        EdgeError::Invalid(format!(
+                            "add-firewall-policy rule {id}: portForward without internalPortStart"
+                        ))
+                    })?;
+                let ports = ip_proto_port
+                    .get("ports")
+                    .and_then(Value::as_str)
+                    .and_then(port_range)
+                    .ok_or_else(|| {
+                        EdgeError::Invalid(format!(
+                            "add-firewall-policy rule {id}: portForward without ports"
+                        ))
+                    })?;
+                let protocols = ip_proto_port
+                    .get("protocols")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|items| !items.is_empty())
+                    .unwrap_or_else(|| vec!["tcp".to_string(), "udp".to_string()]);
+                for protocol in &protocols {
+                    let Some(number) = proto_number(protocol) else {
+                        continue;
+                    };
+                    for port in ports.0..=ports.1 {
+                        let internal_port = internal_start + u64::from(port - ports.0);
+                        self.vpp_api.push(format!(
+                            "nat44 static-mapping proto {number} external {ext_ip}:{port} local {internal_ip}:{internal_port}"
+                        ));
+                    }
+                    self.vpp_api
+                        .push(acl_entry(&tag, true, &src, &dst, Some(number)));
+                }
+                self.nat_feature(names)?;
+            }
+            "nat1to1" => {
+                let dev_id = dev_id.ok_or_else(|| {
+                    EdgeError::Invalid(format!(
+                        "add-firewall-policy rule {id}: nat1to1 without an interface"
+                    ))
+                })?;
+                let ext_ip = self.iface_addr(dev_id, "add-firewall-policy")?;
+                let internal_ip = str_field(&action, "internalIP")?;
+                self.vpp_api.push(format!(
+                    "nat44 static-mapping local {internal_ip} external {ext_ip}"
+                ));
+                self.vpp_api.push(format!(
+                    "acl {tag} permit src any sport any dst {ext_ip}/32 proto any dport any"
+                ));
+                self.nat_feature(names)?;
+            }
+            _ => {
+                let permit = action
+                    .get("permit")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                for proto in acl_protocols(&dst) {
+                    self.vpp_api
+                        .push(acl_entry(&tag, permit, &src, &dst, proto));
+                }
+            }
+        }
+        // Every inbound chain ends with a deny-all entry,
+        // as on the original edge.
+        self.vpp_api.push(format!(
+            "acl {tag} deny src any sport any dst any proto any dport any"
+        ));
+        for target in &targets {
+            let vpp_name = self.vpp_name_for(names, target, "add-firewall-policy")?;
+            self.vpp_api
+                .push(format!("acl-apply {vpp_name} input {tag}"));
+        }
+        Ok(())
+    }
+
+    /// `add-lan-nat-policy`: the 1:1 prefix translations
+    /// of the LAN NAT policy. A dedicated loopback
+    /// (169.254.0.1/32, the original's address) anchors
+    /// the translations; the match/action pairs themselves
+    /// are API-level (match ACLs bound to NAT actions on
+    /// that loopback) and are emitted as `lan-nat` lines.
+    fn add_lan_nat_policy(
+        &mut self,
+        params: &Value,
+        names: &HashMap<String, String>,
+    ) -> Result<(), EdgeError> {
+        let rules = params
+            .get("nat44-1to1")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                EdgeError::Invalid("add-lan-nat-policy without nat44-1to1 rules".into())
+            })?;
+        if rules.is_empty() {
+            return Ok(());
+        }
+        if !self.lan_nat_loopback_done {
+            self.lan_nat_loopback_done = true;
+            let idx = self.loop_seq;
+            self.loop_seq += 1;
+            let name = format!("loop{idx}");
+            self.vpp_cli
+                .push(format!("create loopback interface instance {idx}"));
+            self.vpp_cli
+                .push(format!("set interface ip address {name} 169.254.0.1/32"));
+            self.vpp_cli.push(format!("set interface state {name} up"));
+            self.notes.push(
+                "add-lan-nat-policy: the action prefixes are advertised as static routes by the applier, as on the original edge"
+                    .to_string(),
+            );
+        }
+        for rule in rules {
+            if let Some(source) = rule.get("source") {
+                let matched = source.get("match").and_then(Value::as_str).unwrap_or("");
+                let action = source.get("action").and_then(Value::as_str).unwrap_or("");
+                if !matched.is_empty() && !action.is_empty() {
+                    let dev_id = str_field(source, "interface")?;
+                    let vpp_name = self.vpp_name_for(names, dev_id, "add-lan-nat-policy")?;
+                    self.vpp_api.push(format!(
+                        "lan-nat 1to1 src match {matched} action {action} interface {vpp_name}"
+                    ));
+                }
+            }
+            if let Some(destination) = rule.get("destination") {
+                let matched = destination
+                    .get("match")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let action = destination
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if !matched.is_empty() && !action.is_empty() {
+                    self.vpp_api
+                        .push(format!("lan-nat 1to1 dst match {matched} action {action}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn finish(mut self) -> EdgePlan {
         let mut frr_config = Vec::new();
         if !self.frr_prefix_lists.is_empty() {
@@ -1068,6 +1457,7 @@ impl Translator {
         EdgePlan {
             vpp_cli: std::mem::take(&mut self.vpp_cli),
             frr_config,
+            vpp_api: std::mem::take(&mut self.vpp_api),
             notes: std::mem::take(&mut self.notes),
         }
     }
@@ -1124,6 +1514,112 @@ fn format_ipv4(value: u32) -> String {
 
 fn format_ipv4_cidr(value: u32, prefix: u8) -> String {
     format!("{}/{prefix}", format_ipv4(value))
+}
+
+/// Parses a port range string (`80`, `8000-8010`) into
+/// an inclusive (first, last) pair.
+fn port_range(ports: &str) -> Option<(u16, u16)> {
+    let ports = ports.trim();
+    if ports.is_empty() {
+        return None;
+    }
+    match ports.split_once('-') {
+        Some((first, last)) => Some((first.trim().parse().ok()?, last.trim().parse().ok()?)),
+        None => {
+            let port: u16 = ports.parse().ok()?;
+            Some((port, port))
+        }
+    }
+}
+
+/// IP protocol numbers for the protocol names the
+/// backend sends in firewall classifications.
+fn proto_number(name: &str) -> Option<u16> {
+    match name.to_lowercase().as_str() {
+        "icmp" => Some(1),
+        "tcp" => Some(6),
+        "udp" => Some(17),
+        _ => None,
+    }
+}
+
+/// The protocols a firewall destination classification
+/// expands to: one ACL entry per protocol, or a single
+/// protocol-less entry when unrestricted.
+fn acl_protocols(dst: &Value) -> Vec<Option<u16>> {
+    let protocols = dst
+        .get("ipProtoPort")
+        .and_then(|value| value.get("protocols"))
+        .and_then(Value::as_array);
+    match protocols {
+        Some(list) if !list.is_empty() => {
+            let mapped: Vec<Option<u16>> = list
+                .iter()
+                .filter_map(Value::as_str)
+                .filter_map(proto_number)
+                .map(Some)
+                .collect();
+            if mapped.is_empty() {
+                vec![None]
+            } else {
+                mapped
+            }
+        }
+        _ => vec![None],
+    }
+}
+
+/// Whether a firewall classification selects traffic by
+/// application (trafficId / trafficTags) rather than by
+/// addresses and ports.
+fn has_app_classification(classification: &Value) -> bool {
+    for side in ["source", "destination"] {
+        if let Some(side) = classification.get(side) {
+            for key in ["trafficId", "trafficTags"] {
+                if side.get(key).is_some_and(|value| !value.is_null()) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Renders one ACL entry for the plan's API section.
+/// Absent match fields render as `any`. Entries sharing
+/// a tag form one ACL, in emission order.
+fn acl_entry(tag: &str, permit: bool, src: &Value, dst: &Value, proto: Option<u16>) -> String {
+    let ip_port = src.get("ipPort");
+    let src_ip = ip_port
+        .and_then(|value| value.get("ip"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("any");
+    let sport = ip_port
+        .and_then(|value| value.get("ports"))
+        .and_then(Value::as_str)
+        .and_then(port_range)
+        .map(|(first, last)| format!("{first}-{last}"))
+        .unwrap_or_else(|| "any".to_string());
+    let ip_proto_port = dst.get("ipProtoPort");
+    let dst_ip = ip_proto_port
+        .and_then(|value| value.get("ip"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("any");
+    let dport = ip_proto_port
+        .and_then(|value| value.get("ports"))
+        .and_then(Value::as_str)
+        .and_then(port_range)
+        .map(|(first, last)| format!("{first}-{last}"))
+        .unwrap_or_else(|| "any".to_string());
+    format!(
+        "acl {tag} {} src {src_ip} sport {sport} dst {dst_ip} proto {} dport {dport}",
+        if permit { "permit" } else { "deny" },
+        proto
+            .map(|number| number.to_string())
+            .unwrap_or_else(|| "any".to_string())
+    )
 }
 
 /// The `custom` field of a routing request: raw FRR CLI
@@ -1214,6 +1710,11 @@ pub fn translate(
                     "{verb}: teardown is derived from the previous plan by the applier"
                 ))
             }
+            "add-firewall-policy" => translator.add_firewall_policy(&params, names)?,
+            "add-lan-nat-policy" => translator.add_lan_nat_policy(&params, names)?,
+            "remove-firewall-policy" | "remove-lan-nat-policy" => translator.notes.push(format!(
+                "{verb}: teardown is derived from the previous plan by the applier"
+            )),
             "start-router" => translator
                 .notes
                 .push("start-router: activation is performed by the applier".into()),
@@ -1316,13 +1817,9 @@ mod tests {
 
     #[test]
     fn unknown_verbs_fail_the_translation() {
-        let requests =
-            vec![json!({"entity": "agent", "message": "add-firewall-policy", "params": {}})];
+        let requests = vec![json!({"entity": "agent", "message": "add-qos-policy", "params": {}})];
         let err = translate(&requests, &names()).unwrap_err();
-        assert_eq!(
-            err,
-            EdgeError::Unsupported("add-firewall-policy".to_string())
-        );
+        assert_eq!(err, EdgeError::Unsupported("add-qos-policy".to_string()));
     }
 
     fn psk_tunnel() -> Value {
@@ -1594,6 +2091,118 @@ mod tests {
                 "  network 192.168.0.0/24",
                 " exit-address-family",
                 "!",
+            ]
+        );
+    }
+
+    fn lan_interface() -> Value {
+        json!({"entity": "agent", "message": "add-interface", "params": {
+            "dev_id": "pci:0000:00:09.0", "deviceType": "dpdk", "type": "LAN",
+            "dhcp": "no", "addr": "192.168.1.1/24", "addr6": ""
+        }})
+    }
+
+    fn wan_interface() -> Value {
+        json!({"entity": "agent", "message": "add-interface", "params": {
+            "dev_id": "pci:0000:00:08.0", "deviceType": "dpdk", "type": "WAN",
+            "dhcp": "no", "addr": "203.0.113.2/30", "addr6": ""
+        }})
+    }
+
+    #[test]
+    fn translates_an_outbound_firewall_rule() {
+        let requests = vec![
+            lan_interface(),
+            wan_interface(),
+            json!({"entity": "agent", "message": "add-firewall-policy", "params": {
+                "id": "p1",
+                "outbound": {"rules": [{
+                    "id": "r1", "priority": 0,
+                    "classification": {
+                        "source": {"ipPort": {"ip": "192.168.1.0/24"}},
+                        "destination": {"ipProtoPort": {
+                            "ip": "203.0.113.0/24", "ports": "80", "protocols": ["tcp"]
+                        }}
+                    },
+                    "action": {"permit": false}
+                }]}
+            }}),
+        ];
+        let plan = translate(&requests, &names()).unwrap();
+        assert_eq!(
+            plan.vpp_api,
+            vec![
+                "acl fw-r1 deny src 192.168.1.0/24 sport any dst 203.0.113.0/24 proto 6 dport 80-80",
+                "acl-apply GigabitEthernet0/9/0 input fw-r1",
+                "acl fw-default-allow permit src any sport any dst any proto any dport any",
+                "acl-apply GigabitEthernet0/9/0 input fw-default-allow",
+            ]
+        );
+    }
+
+    #[test]
+    fn translates_port_forwarding() {
+        let requests = vec![
+            wan_interface(),
+            lan_interface(),
+            json!({"entity": "agent", "message": "add-firewall-policy", "params": {
+                "id": "p1",
+                "inbound": {"portForward": {"rules": [{
+                    "id": "pf1", "priority": 0,
+                    "classification": {
+                        "destination": {"ipProtoPort": {
+                            "interface": "pci:0000:00:08.0",
+                            "ports": "8080-8081", "protocols": ["tcp"]
+                        }}
+                    },
+                    "action": {"internalIP": "192.168.1.10", "internalPortStart": 80}
+                }]}}
+            }}),
+        ];
+        let plan = translate(&requests, &names()).unwrap();
+        assert_eq!(
+            plan.vpp_api,
+            vec![
+                "nat44 static-mapping proto 6 external 203.0.113.2:8080 local 192.168.1.10:80",
+                "nat44 static-mapping proto 6 external 203.0.113.2:8081 local 192.168.1.10:81",
+                "acl fw-pf1 permit src any sport any dst any proto 6 dport 8080-8081",
+                "nat44 interface feature GigabitEthernet0/8/0 out",
+                "nat44 interface feature GigabitEthernet0/9/0 in",
+                "acl fw-pf1 deny src any sport any dst any proto any dport any",
+                "acl-apply GigabitEthernet0/8/0 input fw-pf1",
+            ]
+        );
+    }
+
+    #[test]
+    fn translates_lan_nat() {
+        let requests = vec![
+            lan_interface(),
+            json!({"entity": "agent", "message": "add-lan-nat-policy", "params": {
+                "nat44-1to1": [{
+                    "source": {
+                        "interface": "pci:0000:00:09.0",
+                        "match": "10.0.0.0/24", "action": "100.64.0.0/24"
+                    },
+                    "destination": {"match": "100.64.1.0/24", "action": "10.0.1.0/24"}
+                }]
+            }}),
+        ];
+        let plan = translate(&requests, &names()).unwrap();
+        assert_eq!(
+            plan.vpp_api,
+            vec![
+                "lan-nat 1to1 src match 10.0.0.0/24 action 100.64.0.0/24 interface GigabitEthernet0/9/0",
+                "lan-nat 1to1 dst match 100.64.1.0/24 action 10.0.1.0/24",
+            ]
+        );
+        let tail = &plan.vpp_cli[plan.vpp_cli.len() - 3..];
+        assert_eq!(
+            tail,
+            [
+                "create loopback interface instance 0",
+                "set interface ip address loop0 169.254.0.1/32",
+                "set interface state loop0 up",
             ]
         );
     }

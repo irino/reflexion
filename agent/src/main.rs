@@ -208,6 +208,10 @@ async fn main() -> ExitCode {
                     for line in &plan.frr_config {
                         println!("{line}");
                     }
+                    println!("# vpp api");
+                    for line in &plan.vpp_api {
+                        println!("{line}");
+                    }
                     println!("# notes");
                     for line in &plan.notes {
                         println!("{line}");
