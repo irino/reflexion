@@ -21,4 +21,5 @@ pub const PROTOCOL_VERSION: &str = "6.5.1";
 pub mod applier;
 pub mod client;
 pub mod config;
+pub mod edge;
 pub mod protocol;

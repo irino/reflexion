@@ -8,6 +8,11 @@
 //! - `status` — show the local registration state and the
 //!   applied configuration version.
 //! - `rollback` — restore the previous configuration.
+//! - `plan FILE` — translate a sync-device request set (JSON:
+//!   a `{"requests": [...]}` object or a bare array) into the
+//!   edge plan it implies and print it. `--ifname DEV=VPPNAME`
+//!   supplies the dev_id → VPP interface name resolutions the
+//!   translation needs (repeatable).
 //!
 //! `--state-dir DIR` (default `/var/lib/reflexion-agent`) and
 //! `--machine-name NAME` (default: hostname) apply to all
@@ -148,6 +153,73 @@ async fn main() -> ExitCode {
                 }
             }
         }
+        Some("plan") => {
+            let Some(file) = positional.get(1) else {
+                eprintln!("plan requires a request-set JSON file");
+                return ExitCode::FAILURE;
+            };
+            let text = match std::fs::read_to_string(file) {
+                Ok(text) => text,
+                Err(err) => {
+                    eprintln!("cannot read {file}: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let parsed: Result<serde_json::Value, _> = serde_json::from_str(&text);
+            let requests = match parsed {
+                Ok(serde_json::Value::Array(items)) => items,
+                Ok(serde_json::Value::Object(mut map)) => match map.remove("requests") {
+                    Some(serde_json::Value::Array(items)) => items,
+                    _ => {
+                        eprintln!("{file}: expected a requests array");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                Ok(_) => {
+                    eprintln!("{file}: expected a requests array or an object with one");
+                    return ExitCode::FAILURE;
+                }
+                Err(err) => {
+                    eprintln!("{file}: invalid JSON: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let mut names = std::collections::HashMap::new();
+            for (key, value) in &options {
+                if key == "ifname" {
+                    match value.split_once('=') {
+                        Some((dev, name)) => {
+                            names.insert(dev.to_string(), name.to_string());
+                        }
+                        None => {
+                            eprintln!("--ifname expects DEV=VPPNAME, got {value}");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                }
+            }
+            match reflexion_agent::edge::translate(&requests, &names) {
+                Ok(plan) => {
+                    println!("# vpp cli");
+                    for line in &plan.vpp_cli {
+                        println!("{line}");
+                    }
+                    println!("# frr config");
+                    for line in &plan.frr_config {
+                        println!("{line}");
+                    }
+                    println!("# notes");
+                    for line in &plan.notes {
+                        println!("{line}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("cannot translate request set: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Some("version") | Some("--version") | Some("-V") => {
             println!(
                 "reflexion-agent {} (protocol {})",
@@ -158,7 +230,7 @@ async fn main() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: reflexion-agent <register|run|status|rollback|version> [--server URL] [--token TOKEN] [--state-dir DIR] [--machine-name NAME] [--broker ADDR]"
+                "usage: reflexion-agent <register|run|status|rollback|plan|version> [--server URL] [--token TOKEN] [--state-dir DIR] [--machine-name NAME] [--broker ADDR]"
             );
             ExitCode::FAILURE
         }
