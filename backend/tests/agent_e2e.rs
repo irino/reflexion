@@ -14,6 +14,34 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Connects the store for a test: in-memory SQLite by
+/// default, or a throwaway PostgreSQL database when
+/// REFLEXION_TEST_DATABASE_URL points at a PG server (its
+/// path names a maintenance database, e.g.
+/// postgres://postgres@127.0.0.1:5432/postgres). Each
+/// caller gets its own database, so parallel tests stay
+/// isolated exactly like separate in-memory SQLite stores.
+async fn test_store() -> Store {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let base = std::env::var("REFLEXION_TEST_DATABASE_URL")
+        .unwrap_or_else(|_| "sqlite::memory:".to_string());
+    if !(base.starts_with("postgres://") || base.starts_with("postgresql://")) {
+        return Store::connect(&base).await.unwrap();
+    }
+    let seq = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let name = format!("reflexion_test_{}_{seq}", std::process::id());
+    let admin = sqlx::PgPool::connect(&base).await.unwrap();
+    sqlx::query(&format!("CREATE DATABASE \"{name}\""))
+        .execute(&admin)
+        .await
+        .unwrap();
+    admin.close().await;
+    let root = base.split('?').next().unwrap();
+    let root = root.rsplit_once('/').map(|(head, _)| head).unwrap();
+    Store::connect(&format!("{root}/{name}")).await.unwrap()
+}
+
 async fn start() -> (String, Arc<LogMailer>, Arc<AppState>) {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
@@ -29,7 +57,7 @@ async fn start() -> (String, Arc<LogMailer>, Arc<AppState>) {
     .into_iter()
     .collect();
     let config = Config::from_sources(None, &env);
-    let store = Store::connect("sqlite::memory:").await.unwrap();
+    let store = test_store().await;
     store.init_schema().await.unwrap();
     store.init_resource_schema().await.unwrap();
     store.init_device_schema().await.unwrap();

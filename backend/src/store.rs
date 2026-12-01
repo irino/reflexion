@@ -79,6 +79,19 @@ impl Store {
         }
     }
 
+    /// Placeholder for a payload parameter: PostgreSQL
+    /// stores payloads as JSONB and a text bind does not
+    /// coerce into it, so the parameter needs an explicit
+    /// cast; SQLite stores the JSON as TEXT already.
+    /// DIALECT.
+    fn php(&self, index: usize) -> String {
+        if self.is_postgres() {
+            format!("${index}::jsonb")
+        } else {
+            "?".to_string()
+        }
+    }
+
     /// Creates the tables when missing. DIALECT: the payload
     /// column is JSONB on PostgreSQL, TEXT on SQLite.
     pub async fn init_schema(&self) -> Result<(), sqlx::Error> {
@@ -111,7 +124,7 @@ impl Store {
             "INSERT INTO accounts (id, name, payload) VALUES ({}, {}, {})",
             self.ph(1),
             self.ph(2),
-            self.ph(3)
+            self.php(3)
         );
         let payload = account.payload.to_string();
         match self {
@@ -181,7 +194,7 @@ impl Store {
             self.ph(2),
             self.ph(3),
             self.ph(4),
-            self.ph(5)
+            self.php(5)
         );
         let payload = user.payload.to_string();
         match self {
@@ -293,7 +306,7 @@ impl Store {
         let sql = format!(
             "UPDATE users SET state = {}, payload = {} WHERE id = {}",
             self.ph(1),
-            self.ph(2),
+            self.php(2),
             self.ph(3)
         );
         let payload = user.payload.to_string();
@@ -423,7 +436,7 @@ impl Store {
             self.ph(1),
             self.ph(2),
             self.ph(3),
-            self.ph(4)
+            self.php(4)
         );
         let payload = org.payload.to_string();
         match self {
@@ -553,7 +566,7 @@ impl Store {
             self.ph(1),
             self.ph(2),
             self.ph(3),
-            self.ph(4)
+            self.php(4)
         );
         let payload = member.payload.to_string();
         match self {
@@ -654,7 +667,7 @@ impl Store {
             self.ph(2),
             self.ph(3),
             self.ph(4),
-            self.ph(5)
+            self.php(5)
         );
         let payload = token.payload.to_string();
         match self {
@@ -775,7 +788,7 @@ impl Store {
             self.ph(1),
             self.ph(2),
             self.ph(3),
-            self.ph(4)
+            self.php(4)
         );
         let payload = device.payload.to_string();
         match self {
@@ -880,7 +893,7 @@ impl Store {
         let sql = format!(
             "UPDATE devices SET name = {}, payload = {} WHERE id = {}",
             self.ph(1),
-            self.ph(2),
+            self.php(2),
             self.ph(3)
         );
         let payload = device.payload.to_string();
@@ -1067,7 +1080,7 @@ impl Store {
             self.ph(2),
             self.ph(3),
             self.ph(4),
-            self.ph(5)
+            self.php(5)
         );
         let payload = doc.payload.to_string();
         match self {
@@ -1201,7 +1214,7 @@ impl Store {
     pub async fn replace_doc(&self, doc: &DocRecord) -> Result<(), sqlx::Error> {
         let sql = format!(
             "UPDATE docs SET payload = {} WHERE collection = {} AND id = {}",
-            self.ph(1),
+            self.php(1),
             self.ph(2),
             self.ph(3)
         );
@@ -1315,7 +1328,7 @@ impl Store {
     pub async fn update_member(&self, member: &MemberRecord) -> Result<(), sqlx::Error> {
         let sql = format!(
             "UPDATE members SET payload = {} WHERE id = {}",
-            self.ph(1),
+            self.php(1),
             self.ph(2)
         );
         let payload = member.payload.to_string();
@@ -1343,7 +1356,7 @@ impl Store {
         let sql = format!(
             "UPDATE tokens SET name = {}, payload = {} WHERE id = {}",
             self.ph(1),
-            self.ph(2),
+            self.php(2),
             self.ph(3)
         );
         let payload = token.payload.to_string();
@@ -1373,7 +1386,7 @@ impl Store {
         let sql = format!(
             "UPDATE accounts SET name = {}, payload = {} WHERE id = {}",
             self.ph(1),
-            self.ph(2),
+            self.php(2),
             self.ph(3)
         );
         let payload = account.payload.to_string();
@@ -1405,7 +1418,7 @@ impl Store {
         let sql = format!(
             "UPDATE organizations SET name = {}, payload = {} WHERE id = {}",
             self.ph(1),
-            self.ph(2),
+            self.php(2),
             self.ph(3)
         );
         let payload = org.payload.to_string();
