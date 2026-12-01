@@ -163,6 +163,9 @@ struct Tunnel {
     /// request (`bgp-remote-asn`); the neighbor itself is
     /// emitted by `add-routing-bgp`.
     bgp_remote_asn: Option<u64>,
+    /// The IKEv2 profile name (ikev2 mode only), for
+    /// same-set removal.
+    ikev2_profile: Option<String>,
 }
 
 /// Name prefix for the agent-internal FRR objects (the
@@ -597,6 +600,7 @@ impl Translator {
                     sa_ids: None,
                     loop0_addr: addr.to_string(),
                     bgp_remote_asn,
+                    ikev2_profile: None,
                 });
             }
             "psk" => {
@@ -663,12 +667,198 @@ impl Translator {
                     sa_ids: Some((local_id, remote_id)),
                     loop0_addr: addr.to_string(),
                     bgp_remote_asn,
+                    ikev2_profile: None,
                 });
             }
             "ikev2" => {
-                return Err(EdgeError::Invalid(format!(
-                    "add-tunnel {tunnel_id}: encryption-mode ikev2 is not implemented yet (psk and none are)"
-                )));
+                let ikev2 = params
+                    .get("ikev2")
+                    .filter(|value| value.is_object())
+                    .ok_or_else(|| {
+                        EdgeError::Invalid(format!(
+                            "add-tunnel {tunnel_id}: ikev2 mode without ikev2 parameters"
+                        ))
+                    })?;
+                // The dataplane mirrors PSK mode — internal
+                // transport loopback, GRE, two bridges,
+                // VXLAN — except the GRE is protected by an
+                // IKEv2 profile bound to it instead of
+                // static SAs. The profile is API-level and
+                // lands in the plan's API section.
+                let (internal, internal_remote) = internal_loopback_addrs(addr)?;
+                let internal_mac = internal_loopback_mac(addr)?;
+                let transport_loop = self.add_loopback(&internal, &internal_mac, 9000, None);
+                let gre_idx = self.gre_seq;
+                self.gre_seq += 1;
+                let gre_name = format!("gre{gre_idx}");
+                self.vpp_cli.push(format!(
+                    "create gre tunnel src {} dst {} teb",
+                    strip_prefix(&internal),
+                    strip_prefix(&internal_remote)
+                ));
+                self.vpp_cli
+                    .push(format!("set interface state {gre_name} up"));
+                let routing_bridge = self.alloc_bridge();
+                let transport_bridge = self.alloc_bridge();
+                self.vpp_cli.push(format!(
+                    "set interface l2 bridge {loop0} {routing_bridge} bvi"
+                ));
+                self.vpp_cli.push(format!(
+                    "set interface l2 bridge {gre_name} {routing_bridge}"
+                ));
+                self.vpp_cli.push(format!(
+                    "set interface l2 bridge {transport_loop} {transport_bridge} bvi"
+                ));
+                let vxlan = self.add_vxlan(params, tunnel_id)?;
+                self.vpp_cli.push(format!(
+                    "set interface l2 bridge {vxlan} {transport_bridge}"
+                ));
+
+                let profile = format!("tunnel-{tunnel_id}");
+                self.vpp_api.push(format!("ikev2 profile add {profile}"));
+                self.vpp_api.push(format!(
+                    "ikev2 profile set {profile} tunnel-interface {gre_name}"
+                ));
+                self.vpp_api.push(format!(
+                    "ikev2 profile set {profile} gateway interface {transport_loop} address {}",
+                    strip_prefix(&internal_remote)
+                ));
+                let certificate_mode = ikev2.get("certificate").is_some();
+                if let Some(psk) = ikev2
+                    .get("psk")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                {
+                    self.vpp_api
+                        .push(format!("ikev2 profile set {profile} auth shared-key {psk}"));
+                } else if certificate_mode {
+                    let remote_id = ikev2
+                        .get("remote-device-id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    self.vpp_api.push(format!(
+                        "ikev2 profile set {profile} auth certificate {remote_id}"
+                    ));
+                    self.notes.push(format!(
+                        "add-tunnel {tunnel_id}: ikev2 certificate files are provisioned on the host by the applier"
+                    ));
+                } else {
+                    return Err(EdgeError::Invalid(format!(
+                        "add-tunnel {tunnel_id}: ikev2 without a psk or a certificate"
+                    )));
+                }
+                self.vpp_api
+                    .push(format!("ikev2 profile set {profile} replay-check on"));
+                if let Some(local_id) = ikev2
+                    .get("local-device-id")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                {
+                    self.vpp_api
+                        .push(format!("ikev2 profile set {profile} id local {local_id}"));
+                }
+                if let Some(remote_id) = ikev2
+                    .get("remote-device-id")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                {
+                    // In certificate mode the original
+                    // qualifies the remote id with the
+                    // tunnel number.
+                    let remote_id = if certificate_mode {
+                        format!("{remote_id}-{tunnel_id}")
+                    } else {
+                        remote_id.to_string()
+                    };
+                    self.vpp_api
+                        .push(format!("ikev2 profile set {profile} id remote {remote_id}"));
+                }
+                for (side, key) in [("local", "local-ts"), ("remote", "remote-ts")] {
+                    if let Some(ts) = ikev2.get(key).filter(|value| value.is_object()) {
+                        let mut line =
+                            format!("ikev2 profile set {profile} traffic-selector {side}");
+                        if let Some(number) = ts
+                            .get("protocol")
+                            .and_then(Value::as_str)
+                            .and_then(proto_number)
+                        {
+                            line.push_str(&format!(" proto {number}"));
+                        }
+                        match (
+                            ts.get("start-addr").and_then(Value::as_str),
+                            ts.get("end-addr").and_then(Value::as_str),
+                        ) {
+                            (Some(start), Some(end)) => {
+                                line.push_str(&format!(" addr {start}-{end}"))
+                            }
+                            (Some(start), None) => line.push_str(&format!(" addr {start}-{start}")),
+                            _ => {}
+                        }
+                        match (
+                            ts.get("start-port").and_then(Value::as_u64),
+                            ts.get("end-port").and_then(Value::as_u64),
+                        ) {
+                            (Some(first), Some(last)) => {
+                                line.push_str(&format!(" port {first}-{last}"))
+                            }
+                            (Some(first), None) => line.push_str(&format!(" port {first}-{first}")),
+                            _ => {}
+                        }
+                        self.vpp_api.push(line);
+                    }
+                }
+                if ikev2.get("role").and_then(Value::as_str) == Some("initiator") {
+                    for (kind, key) in [("ike-proposal", "ike"), ("esp-proposal", "esp")] {
+                        if let Some(spec) = ikev2.get(key).filter(|value| value.is_object()) {
+                            let mut line = format!("ikev2 profile set {profile} {kind}");
+                            if let Some(value) = spec.get("crypto-alg").and_then(Value::as_str) {
+                                line.push_str(&format!(" crypto {value}"));
+                            }
+                            if let Some(value) = spec.get("integr-alg").and_then(Value::as_str) {
+                                line.push_str(&format!(" integ {value}"));
+                            }
+                            if kind == "ike-proposal" {
+                                if let Some(value) = spec
+                                    .get("dh-group")
+                                    .or_else(|| spec.get("dh"))
+                                    .and_then(Value::as_str)
+                                {
+                                    line.push_str(&format!(" dh {value}"));
+                                }
+                            }
+                            self.vpp_api.push(line);
+                        }
+                    }
+                    let mut lifetime = format!("ikev2 profile set {profile} lifetime");
+                    let mut has_lifetime = false;
+                    if let Some(value) = ikev2.get("ike_lifetime").and_then(Value::as_u64) {
+                        lifetime.push_str(&format!(" ike {value}"));
+                        has_lifetime = true;
+                    }
+                    if let Some(value) = ikev2.get("lifetime").and_then(Value::as_u64) {
+                        lifetime.push_str(&format!(" child {value}"));
+                        has_lifetime = true;
+                    }
+                    if let Some(value) = ikev2.get("pfs").and_then(Value::as_bool) {
+                        lifetime.push_str(&format!(" pfs {value}"));
+                        has_lifetime = true;
+                    }
+                    if has_lifetime {
+                        self.vpp_api.push(lifetime);
+                    }
+                    self.vpp_api.push(format!("ikev2 initiate {profile}"));
+                }
+                self.tunnels.push(Tunnel {
+                    id: tunnel_id,
+                    loop0,
+                    loop1: Some(transport_loop),
+                    gre: Some(gre_name),
+                    vxlan,
+                    sa_ids: None,
+                    loop0_addr: addr.to_string(),
+                    bgp_remote_asn,
+                    ikev2_profile: Some(profile),
+                });
             }
             other => {
                 return Err(EdgeError::Invalid(format!(
@@ -749,6 +939,9 @@ impl Translator {
         if let Some((local_id, remote_id)) = tunnel.sa_ids {
             self.vpp_cli.push(format!("ipsec sa del {local_id}"));
             self.vpp_cli.push(format!("ipsec sa del {remote_id}"));
+        }
+        if let Some(profile) = &tunnel.ikev2_profile {
+            self.vpp_api.push(format!("ikev2 profile del {profile}"));
         }
         if let Some(loop1) = &tunnel.loop1 {
             self.vpp_cli
@@ -2410,11 +2603,47 @@ mod tests {
     }
 
     #[test]
-    fn ikev2_tunnels_are_rejected_for_now() {
+    fn translates_an_ikev2_tunnel() {
         let mut tunnel = psk_tunnel();
         tunnel["params"]["encryption-mode"] = json!("ikev2");
-        let err = translate(&[tunnel], &names()).unwrap_err();
-        assert!(matches!(err, EdgeError::Invalid(_)));
+        tunnel["params"].as_object_mut().unwrap().remove("ipsec");
+        tunnel["params"]["ikev2"] = json!({
+            "psk": "shared-secret", "role": "initiator",
+            "local-device-id": "edge-a", "remote-device-id": "edge-b",
+            "ike": {"crypto-alg": "aes-cbc-128", "integr-alg": "sha1-96", "dh-group": "modp2048"},
+            "esp": {"crypto-alg": "aes-cbc-128", "integr-alg": "sha1-96"},
+            "pfs": true, "lifetime": 3600, "ike_lifetime": 86400
+        });
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": "pci:0000:00:08.0", "deviceType": "dpdk", "type": "WAN",
+                "dhcp": "no", "addr": "203.0.113.2/30", "addr6": ""
+            }}),
+            tunnel,
+        ];
+        let plan = translate(&requests, &names()).unwrap();
+        // The dataplane mirrors PSK mode minus the static
+        // SAs and their tunnel protection.
+        assert!(plan
+            .vpp_cli
+            .contains(&"create gre tunnel src 10.101.0.7 dst 10.101.0.6 teb".to_string()));
+        assert!(!plan.vpp_cli.iter().any(|line| line.starts_with("ipsec")));
+        assert_eq!(
+            plan.vpp_api,
+            vec![
+                "ikev2 profile add tunnel-3",
+                "ikev2 profile set tunnel-3 tunnel-interface gre0",
+                "ikev2 profile set tunnel-3 gateway interface loop1 address 10.101.0.6",
+                "ikev2 profile set tunnel-3 auth shared-key shared-secret",
+                "ikev2 profile set tunnel-3 replay-check on",
+                "ikev2 profile set tunnel-3 id local edge-a",
+                "ikev2 profile set tunnel-3 id remote edge-b",
+                "ikev2 profile set tunnel-3 ike-proposal crypto aes-cbc-128 integ sha1-96 dh modp2048",
+                "ikev2 profile set tunnel-3 esp-proposal crypto aes-cbc-128 integ sha1-96",
+                "ikev2 profile set tunnel-3 lifetime ike 86400 child 3600 pfs true",
+                "ikev2 initiate tunnel-3",
+            ]
+        );
     }
 
     #[test]
