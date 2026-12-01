@@ -75,8 +75,25 @@ struct Iface {
     host_name: String,
 }
 
+/// One tunnel built by the request set, remembered so a
+/// `remove-tunnel` in the same set can tear it down.
+struct Tunnel {
+    /// Backend tunnel number.
+    id: u64,
+    /// The routing loopback (`loop<N>`).
+    loop0: String,
+    /// The internal transport loopback (PSK mode only).
+    loop1: Option<String>,
+    /// The GRE tunnel interface (PSK mode only).
+    gre: Option<String>,
+    /// The VXLAN tunnel interface.
+    vxlan: String,
+    /// IPsec SA ids, inbound (local-sa) and outbound
+    /// (remote-sa); PSK mode only.
+    sa_ids: Option<(u64, u64)>,
+}
+
 /// Mutable translation state for one request set.
-#[derive(Default)]
 struct Translator {
     ifaces: Vec<Iface>,
     vpp_cli: Vec<String>,
@@ -89,9 +106,52 @@ struct Translator {
     frr_routes: Vec<String>,
     /// Any static route asked for OSPF redistribution.
     redistribute_static: bool,
+    /// Next linux-cp host name number (`vpp<N>`), shared by
+    /// physical interfaces and tunnel loopbacks.
+    host_seq: usize,
+    /// Next VPP loopback instance number.
+    loop_seq: u64,
+    /// Next GRE tunnel number.
+    gre_seq: u64,
+    /// Next VXLAN tunnel number.
+    vxlan_seq: u64,
+    /// Next L2 bridge id (1-based; 0 is VPP's default bridge).
+    bridge_seq: u64,
+    /// Next IPsec SA id.
+    sa_seq: u64,
+    /// Tunnels built so far, for same-set removal.
+    tunnels: Vec<Tunnel>,
+}
+
+impl Default for Translator {
+    fn default() -> Self {
+        Translator {
+            ifaces: Vec::new(),
+            vpp_cli: Vec::new(),
+            notes: Vec::new(),
+            frr_interfaces: Vec::new(),
+            frr_ospf: Vec::new(),
+            frr_routes: Vec::new(),
+            redistribute_static: false,
+            host_seq: 0,
+            loop_seq: 0,
+            gre_seq: 0,
+            vxlan_seq: 0,
+            bridge_seq: 1,
+            sa_seq: 100,
+            tunnels: Vec::new(),
+        }
+    }
 }
 
 impl Translator {
+    /// Allocates the next linux-cp host name (`vpp<N>`).
+    fn alloc_host(&mut self) -> String {
+        let name = format!("vpp{}", self.host_seq);
+        self.host_seq += 1;
+        name
+    }
+
     fn host_name_for(&self, dev_id: &str) -> Result<String, EdgeError> {
         self.ifaces
             .iter()
@@ -125,7 +185,7 @@ impl Translator {
                 "no VPP interface name resolved for dev_id {dev_id}"
             ))
         })?;
-        let host_name = format!("vpp{}", self.ifaces.len());
+        let host_name = self.alloc_host();
         let dhcp = params.get("dhcp").and_then(Value::as_str) == Some("yes");
         if dhcp {
             // The address is acquired on the Linux side and
@@ -259,6 +319,283 @@ impl Translator {
         Ok(())
     }
 
+    /// Creates one loopback interface in the plan and returns
+    /// its name. `host` is the linux-cp host name when the
+    /// loopback is exposed to Linux (the routing loopback);
+    /// the internal transport loopback passes `None`.
+    fn add_loopback(&mut self, addr: &str, mac: &str, mtu: u64, host: Option<&str>) -> String {
+        let idx = self.loop_seq;
+        self.loop_seq += 1;
+        let name = format!("loop{idx}");
+        self.vpp_cli
+            .push(format!("create loopback interface instance {idx}"));
+        self.vpp_cli
+            .push(format!("set interface ip address {name} {addr}"));
+        self.vpp_cli
+            .push(format!("set interface mac address {name} {mac}"));
+        self.vpp_cli.push(format!("set interface mtu {mtu} {name}"));
+        self.vpp_cli
+            .push(format!("set interface l2 learn {name} disable"));
+        self.vpp_cli.push(format!("set interface state {name} up"));
+        if let Some(host) = host {
+            self.vpp_cli
+                .push(format!("lcp create {name} host-if {host}"));
+        }
+        name
+    }
+
+    /// Emits the VXLAN tunnel for one flexiWAN tunnel and
+    /// returns its interface name. The VNI is the tunnel
+    /// number, as on the original edge.
+    fn add_vxlan(&mut self, params: &Value, tunnel_id: u64) -> Result<String, EdgeError> {
+        let src = str_field(params, "src")?;
+        let dst = str_field(params, "dst")?;
+        let idx = self.vxlan_seq;
+        self.vxlan_seq += 1;
+        let name = format!("vxlan_tunnel{idx}");
+        let mut cmd = format!("create vxlan tunnel src {src} dst {dst}");
+        if let Some(port) = params.get("srcPort").and_then(Value::as_u64) {
+            cmd.push_str(&format!(" src-port {port}"));
+        }
+        if let Some(port) = params.get("dstPort").and_then(Value::as_u64) {
+            cmd.push_str(&format!(" dst-port {port}"));
+        }
+        cmd.push_str(&format!(" vni {tunnel_id}"));
+        self.vpp_cli.push(cmd);
+        self.vpp_cli.push(format!("set interface state {name} up"));
+        Ok(name)
+    }
+
+    fn add_tunnel(&mut self, params: &Value) -> Result<(), EdgeError> {
+        let tunnel_id = params
+            .get("tunnel-id")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| EdgeError::Invalid("add-tunnel without a tunnel-id".into()))?;
+        if self.tunnels.iter().any(|tunnel| tunnel.id == tunnel_id) {
+            self.notes.push(format!(
+                "add-tunnel {tunnel_id}: tunnel already built in this set; rebuilt"
+            ));
+        }
+        let mode = params
+            .get("encryption-mode")
+            .and_then(Value::as_str)
+            .unwrap_or("none");
+        // Peer tunnels carry the loopback settings under
+        // `peer` instead of `loopback-iface`; the dataplane
+        // construction is the same.
+        let lb = params
+            .get("loopback-iface")
+            .or_else(|| params.get("peer"))
+            .filter(|value| value.is_object())
+            .ok_or_else(|| {
+                EdgeError::Invalid(format!("add-tunnel {tunnel_id} without loopback settings"))
+            })?;
+        let addr = str_field(lb, "addr")?;
+        let mac = params
+            .get("loopback-iface")
+            .and_then(|value| value.get("mac"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let mtu = lb.get("mtu").and_then(Value::as_u64).unwrap_or(1500);
+        let host = self.alloc_host();
+        // Peer tunnels have no assigned MAC in the request;
+        // VPP assigns one when the loopback is created.
+        let loop0 = if mac.is_empty() {
+            let idx = self.loop_seq;
+            self.loop_seq += 1;
+            let name = format!("loop{idx}");
+            self.vpp_cli
+                .push(format!("create loopback interface instance {idx}"));
+            self.vpp_cli
+                .push(format!("set interface ip address {name} {addr}"));
+            self.vpp_cli.push(format!("set interface mtu {mtu} {name}"));
+            self.vpp_cli
+                .push(format!("set interface l2 learn {name} disable"));
+            self.vpp_cli.push(format!("set interface state {name} up"));
+            self.vpp_cli
+                .push(format!("lcp create {name} host-if {host}"));
+            name
+        } else {
+            self.add_loopback(addr, mac, mtu, Some(&host))
+        };
+
+        match mode {
+            "none" => {
+                let bridge = self.alloc_bridge();
+                let vxlan = self.add_vxlan(params, tunnel_id)?;
+                self.vpp_cli
+                    .push(format!("set interface l2 bridge {loop0} {bridge} bvi"));
+                self.vpp_cli
+                    .push(format!("set interface l2 bridge {vxlan} {bridge}"));
+                self.tunnels.push(Tunnel {
+                    id: tunnel_id,
+                    loop0,
+                    loop1: None,
+                    gre: None,
+                    vxlan,
+                    sa_ids: None,
+                });
+            }
+            "psk" => {
+                let ipsec = params
+                    .get("ipsec")
+                    .filter(|value| value.is_object())
+                    .ok_or_else(|| {
+                        EdgeError::Invalid(format!(
+                            "add-tunnel {tunnel_id}: psk mode without ipsec parameters"
+                        ))
+                    })?;
+                let (internal, internal_remote) = internal_loopback_addrs(addr)?;
+                let internal_mac = internal_loopback_mac(addr)?;
+                let transport_loop = self.add_loopback(&internal, &internal_mac, 9000, None);
+                let local_id = self.sa_seq;
+                let remote_id = self.sa_seq + 1;
+                self.sa_seq += 2;
+                for (sa, id) in [("local-sa", local_id), ("remote-sa", remote_id)] {
+                    let sa_params =
+                        ipsec
+                            .get(sa)
+                            .filter(|value| value.is_object())
+                            .ok_or_else(|| {
+                                EdgeError::Invalid(format!(
+                                    "add-tunnel {tunnel_id}: ipsec without {sa}"
+                                ))
+                            })?;
+                    self.vpp_cli.push(ipsec_sa_command(sa_params, id)?);
+                }
+                let gre_idx = self.gre_seq;
+                self.gre_seq += 1;
+                let gre_name = format!("gre{gre_idx}");
+                self.vpp_cli.push(format!(
+                    "create gre tunnel src {} dst {} teb",
+                    strip_prefix(&internal),
+                    strip_prefix(&internal_remote)
+                ));
+                self.vpp_cli.push(format!(
+                    "ipsec tunnel protect {gre_name} sa-in {local_id} sa-out {remote_id}"
+                ));
+                self.vpp_cli
+                    .push(format!("set interface state {gre_name} up"));
+                let routing_bridge = self.alloc_bridge();
+                let transport_bridge = self.alloc_bridge();
+                self.vpp_cli.push(format!(
+                    "set interface l2 bridge {loop0} {routing_bridge} bvi"
+                ));
+                self.vpp_cli.push(format!(
+                    "set interface l2 bridge {gre_name} {routing_bridge}"
+                ));
+                self.vpp_cli.push(format!(
+                    "set interface l2 bridge {transport_loop} {transport_bridge} bvi"
+                ));
+                let vxlan = self.add_vxlan(params, tunnel_id)?;
+                self.vpp_cli.push(format!(
+                    "set interface l2 bridge {vxlan} {transport_bridge}"
+                ));
+                self.tunnels.push(Tunnel {
+                    id: tunnel_id,
+                    loop0,
+                    loop1: Some(transport_loop),
+                    gre: Some(gre_name),
+                    vxlan,
+                    sa_ids: Some((local_id, remote_id)),
+                });
+            }
+            "ikev2" => {
+                return Err(EdgeError::Invalid(format!(
+                    "add-tunnel {tunnel_id}: encryption-mode ikev2 is not implemented yet (psk and none are)"
+                )));
+            }
+            other => {
+                return Err(EdgeError::Invalid(format!(
+                    "add-tunnel {tunnel_id}: unknown encryption-mode {other}"
+                )));
+            }
+        }
+
+        // Routing over the tunnel runs on the routing
+        // loopback's Linux pair, as on the original edge.
+        let routing = lb.get("routing").and_then(Value::as_str).unwrap_or("ospf");
+        match routing {
+            "ospf" => {
+                let mut lines = vec![" ip ospf network point-to-point".to_string()];
+                if let Some(cost) = lb.get("ospf-cost").and_then(Value::as_u64) {
+                    lines.push(format!(" ip ospf cost {cost}"));
+                }
+                self.frr_interfaces.push((host.clone(), lines));
+                let area = lb
+                    .get("ospf-area")
+                    .and_then(Value::as_str)
+                    .unwrap_or("0.0.0.0");
+                self.frr_ospf.push(format!(" network {addr} area {area}"));
+            }
+            "bgp" => {
+                self.notes.push(format!(
+                    "add-tunnel {tunnel_id}: the BGP neighbor is configured by add-routing-bgp (a later slice)"
+                ));
+            }
+            other => {
+                self.notes.push(format!(
+                    "add-tunnel {tunnel_id}: routing mode {other} not handled; loopback left unrouted"
+                ));
+            }
+        }
+        if let Some(mss) = lb.get("tcp-mss-clamp").and_then(Value::as_u64) {
+            self.notes.push(format!(
+                "add-tunnel {tunnel_id}: tcp-mss-clamp {mss} is applied outside the plan for now"
+            ));
+        }
+        Ok(())
+    }
+
+    fn alloc_bridge(&mut self) -> u64 {
+        let id = self.bridge_seq;
+        self.bridge_seq += 1;
+        id
+    }
+
+    fn remove_tunnel(&mut self, params: &Value) -> Result<(), EdgeError> {
+        let tunnel_id = params
+            .get("tunnel-id")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| EdgeError::Invalid("remove-tunnel without a tunnel-id".into()))?;
+        let Some(pos) = self
+            .tunnels
+            .iter()
+            .position(|tunnel| tunnel.id == tunnel_id)
+        else {
+            // Removals normally arrive as standalone jobs, not
+            // in a sync set with the matching add. The applier
+            // derives the teardown from the previously applied
+            // plan in that case.
+            self.notes.push(format!(
+                "remove-tunnel {tunnel_id}: tunnel not built in this set; teardown is derived from the previous plan by the applier"
+            ));
+            return Ok(());
+        };
+        let tunnel = self.tunnels.remove(pos);
+        self.vpp_cli
+            .push(format!("set interface state {} down", tunnel.vxlan));
+        self.vpp_cli
+            .push(format!("delete vxlan tunnel {}", tunnel.vxlan));
+        if let Some(gre_name) = &tunnel.gre {
+            self.vpp_cli
+                .push(format!("set interface state {gre_name} down"));
+            self.vpp_cli.push(format!("delete gre tunnel {gre_name}"));
+        }
+        if let Some((local_id, remote_id)) = tunnel.sa_ids {
+            self.vpp_cli.push(format!("ipsec sa del {local_id}"));
+            self.vpp_cli.push(format!("ipsec sa del {remote_id}"));
+        }
+        if let Some(loop1) = &tunnel.loop1 {
+            self.vpp_cli
+                .push(format!("delete loopback interface {loop1}"));
+        }
+        self.vpp_cli.push(format!("lcp delete {}", tunnel.loop0));
+        self.vpp_cli
+            .push(format!("delete loopback interface {}", tunnel.loop0));
+        Ok(())
+    }
+
     fn finish(mut self) -> EdgePlan {
         let mut frr_config = Vec::new();
         for (name, lines) in &self.frr_interfaces {
@@ -284,6 +621,87 @@ impl Translator {
             notes: std::mem::take(&mut self.notes),
         }
     }
+}
+
+/// Builds one `ipsec sa add` command from a backend SA
+/// object (`local-sa` / `remote-sa`).
+fn ipsec_sa_command(sa: &Value, id: u64) -> Result<String, EdgeError> {
+    let spi = sa
+        .get("spi")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| EdgeError::Invalid("ipsec SA without a spi".into()))?;
+    let crypto_alg = str_field(sa, "crypto-alg")?;
+    let crypto_key = str_field(sa, "crypto-key")?;
+    let integr_alg = str_field(sa, "integr-alg")?;
+    let integr_key = str_field(sa, "integr-key")?;
+    Ok(format!(
+        "ipsec sa add {id} spi {spi} esp crypto-alg {crypto_alg} crypto-key {crypto_key} integr-alg {integr_alg} integr-key {integr_key}"
+    ))
+}
+
+/// Parses an IPv4 CIDR (`10.100.0.7/31`) into (address,
+/// prefix length).
+fn parse_ipv4_cidr(addr: &str) -> Result<(u32, u8), EdgeError> {
+    let (ip, prefix) = addr
+        .split_once('/')
+        .ok_or_else(|| EdgeError::Invalid(format!("address {addr} has no prefix length")))?;
+    let mut value: u32 = 0;
+    for part in ip.split('.') {
+        let octet: u32 = part
+            .parse()
+            .map_err(|_| EdgeError::Invalid(format!("address {addr} is not IPv4")))?;
+        if octet > 255 {
+            return Err(EdgeError::Invalid(format!("address {addr} is not IPv4")));
+        }
+        value = (value << 8) | octet;
+    }
+    let prefix: u8 = prefix
+        .parse()
+        .map_err(|_| EdgeError::Invalid(format!("address {addr} has a bad prefix length")))?;
+    Ok((value, prefix))
+}
+
+fn format_ipv4_cidr(value: u32, prefix: u8) -> String {
+    format!(
+        "{}.{}.{}.{}/{}",
+        (value >> 24) & 0xff,
+        (value >> 16) & 0xff,
+        (value >> 8) & 0xff,
+        value & 0xff,
+        prefix
+    )
+}
+
+/// Drops the `/prefix` from a CIDR string, for the commands
+/// that take bare addresses (GRE endpoints).
+fn strip_prefix(addr: &str) -> &str {
+    addr.split('/').next().unwrap_or(addr)
+}
+
+/// The internal transport loopback addresses of a PSK
+/// tunnel: the routing loopback's address shifted by
+/// 0.1.0.0 (10.100.0.7 → 10.101.0.7, the original edge's
+/// `build_tunnel_second_loopback_ip`), and its /31 partner.
+fn internal_loopback_addrs(addr: &str) -> Result<(String, String), EdgeError> {
+    let (value, prefix) = parse_ipv4_cidr(addr)?;
+    let internal = value.wrapping_add(0x0001_0000);
+    Ok((
+        format_ipv4_cidr(internal, prefix),
+        format_ipv4_cidr(internal ^ 1, prefix),
+    ))
+}
+
+/// The internal loopback's MAC: the backend derives the
+/// routing loopback's MAC from the tunnel address's last
+/// two octets (`02:00:27:fd:<l>:<h>`); the internal one
+/// uses `fe` in place of `fd`.
+fn internal_loopback_mac(addr: &str) -> Result<String, EdgeError> {
+    let (value, _) = parse_ipv4_cidr(addr)?;
+    Ok(format!(
+        "02:00:27:fe:{:02x}:{:02x}",
+        (value >> 8) & 0xff,
+        value & 0xff
+    ))
 }
 
 fn str_field<'a>(params: &'a Value, key: &str) -> Result<&'a str, EdgeError> {
@@ -315,6 +733,8 @@ pub fn translate(
             "add-ospf-interface" => translator.add_ospf_interface(&params)?,
             "add-route" => translator.add_route(&params, false)?,
             "remove-route" => translator.add_route(&params, true)?,
+            "add-tunnel" | "modify-tunnel" => translator.add_tunnel(&params)?,
+            "remove-tunnel" => translator.remove_tunnel(&params)?,
             "start-router" => translator
                 .notes
                 .push("start-router: activation is performed by the applier".into()),
@@ -417,9 +837,155 @@ mod tests {
 
     #[test]
     fn unknown_verbs_fail_the_translation() {
-        let requests = vec![json!({"entity": "agent", "message": "add-tunnel", "params": {}})];
+        let requests =
+            vec![json!({"entity": "agent", "message": "add-firewall-policy", "params": {}})];
         let err = translate(&requests, &names()).unwrap_err();
-        assert_eq!(err, EdgeError::Unsupported("add-tunnel".to_string()));
+        assert_eq!(
+            err,
+            EdgeError::Unsupported("add-firewall-policy".to_string())
+        );
+    }
+
+    fn psk_tunnel() -> Value {
+        json!({"entity": "agent", "message": "add-tunnel", "params": {
+            "tunnel-id": 3, "encryption-mode": "psk",
+            "dev_id": "pci:0000:00:08.0",
+            "src": "203.0.113.2", "dst": "198.51.100.2",
+            "srcPort": 4789, "dstPort": 4789,
+            "ipsec": {
+                "local-sa": {"spi": 1020, "crypto-alg": "aes-cbc-128",
+                    "crypto-key": "1020aa794f574265564551694d653768",
+                    "integr-alg": "sha1-96",
+                    "integr-key": "1020ff4b55523947594d6d3547666b45764e6a58"},
+                "remote-sa": {"spi": 2010, "crypto-alg": "aes-cbc-128",
+                    "crypto-key": "2010aa794f574265564551694d653768",
+                    "integr-alg": "sha1-96",
+                    "integr-key": "2010ff4b55523947594d6d3547666b45764e6a58"}
+            },
+            "loopback-iface": {"addr": "10.100.0.7/31", "mac": "02:00:27:fd:00:07",
+                "mtu": 1420, "routing": "ospf", "ospf-cost": 10}
+        }})
+    }
+
+    #[test]
+    fn translates_a_psk_tunnel() {
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": "pci:0000:00:08.0", "deviceType": "dpdk", "type": "WAN",
+                "dhcp": "no", "addr": "203.0.113.2/30", "addr6": ""
+            }}),
+            psk_tunnel(),
+        ];
+        let plan = translate(&requests, &names()).unwrap();
+        assert_eq!(
+            plan.vpp_cli,
+            vec![
+                "set interface ip address GigabitEthernet0/8/0 203.0.113.2/30",
+                "set interface state GigabitEthernet0/8/0 up",
+                "lcp create GigabitEthernet0/8/0 host-if vpp0",
+                "create loopback interface instance 0",
+                "set interface ip address loop0 10.100.0.7/31",
+                "set interface mac address loop0 02:00:27:fd:00:07",
+                "set interface mtu 1420 loop0",
+                "set interface l2 learn loop0 disable",
+                "set interface state loop0 up",
+                "lcp create loop0 host-if vpp1",
+                "create loopback interface instance 1",
+                "set interface ip address loop1 10.101.0.7/31",
+                "set interface mac address loop1 02:00:27:fe:00:07",
+                "set interface mtu 9000 loop1",
+                "set interface l2 learn loop1 disable",
+                "set interface state loop1 up",
+                "ipsec sa add 100 spi 1020 esp crypto-alg aes-cbc-128 crypto-key 1020aa794f574265564551694d653768 integr-alg sha1-96 integr-key 1020ff4b55523947594d6d3547666b45764e6a58",
+                "ipsec sa add 101 spi 2010 esp crypto-alg aes-cbc-128 crypto-key 2010aa794f574265564551694d653768 integr-alg sha1-96 integr-key 2010ff4b55523947594d6d3547666b45764e6a58",
+                "create gre tunnel src 10.101.0.7 dst 10.101.0.6 teb",
+                "ipsec tunnel protect gre0 sa-in 100 sa-out 101",
+                "set interface state gre0 up",
+                "set interface l2 bridge loop0 1 bvi",
+                "set interface l2 bridge gre0 1",
+                "set interface l2 bridge loop1 2 bvi",
+                "create vxlan tunnel src 203.0.113.2 dst 198.51.100.2 src-port 4789 dst-port 4789 vni 3",
+                "set interface state vxlan_tunnel0 up",
+                "set interface l2 bridge vxlan_tunnel0 2",
+            ]
+        );
+        assert_eq!(
+            plan.frr_config,
+            vec![
+                "interface vpp1",
+                " ip ospf network point-to-point",
+                " ip ospf cost 10",
+                "!",
+                "router ospf",
+                " network 10.100.0.7/31 area 0.0.0.0",
+                "!",
+            ]
+        );
+    }
+
+    #[test]
+    fn translates_an_unencrypted_tunnel() {
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-tunnel", "params": {
+                "tunnel-id": 1, "encryption-mode": "none",
+                "src": "203.0.113.2", "dst": "198.51.100.2",
+                "loopback-iface": {"addr": "10.100.0.2/31", "mac": "02:00:27:fd:00:02",
+                    "mtu": 1500, "routing": "ospf"}
+            }}),
+        ];
+        let plan = translate(&requests, &names()).unwrap();
+        assert_eq!(
+            plan.vpp_cli,
+            vec![
+                "create loopback interface instance 0",
+                "set interface ip address loop0 10.100.0.2/31",
+                "set interface mac address loop0 02:00:27:fd:00:02",
+                "set interface mtu 1500 loop0",
+                "set interface l2 learn loop0 disable",
+                "set interface state loop0 up",
+                "lcp create loop0 host-if vpp0",
+                "create vxlan tunnel src 203.0.113.2 dst 198.51.100.2 vni 1",
+                "set interface state vxlan_tunnel0 up",
+                "set interface l2 bridge loop0 1 bvi",
+                "set interface l2 bridge vxlan_tunnel0 1",
+            ]
+        );
+    }
+
+    #[test]
+    fn ikev2_tunnels_are_rejected_for_now() {
+        let mut tunnel = psk_tunnel();
+        tunnel["params"]["encryption-mode"] = json!("ikev2");
+        let err = translate(&[tunnel], &names()).unwrap_err();
+        assert!(matches!(err, EdgeError::Invalid(_)));
+    }
+
+    #[test]
+    fn removes_a_tunnel_built_in_the_same_set() {
+        let requests = vec![
+            psk_tunnel(),
+            json!({"entity": "agent", "message": "remove-tunnel", "params": {"tunnel-id": 3}}),
+        ];
+        let plan = translate(&requests, &names()).unwrap();
+        let tail = &plan.vpp_cli[plan.vpp_cli.len() - 9..];
+        assert_eq!(
+            tail,
+            [
+                "set interface state vxlan_tunnel0 down",
+                "delete vxlan tunnel vxlan_tunnel0",
+                "set interface state gre0 down",
+                "delete gre tunnel gre0",
+                "ipsec sa del 100",
+                "ipsec sa del 101",
+                "delete loopback interface loop1",
+                "lcp delete loop0",
+                "delete loopback interface loop0",
+            ]
+        );
+        assert_eq!(
+            plan.vpp_cli.last().unwrap(),
+            "delete loopback interface loop0"
+        );
     }
 
     #[test]
