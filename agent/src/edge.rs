@@ -1,5 +1,5 @@
 //! Translation of a device configuration into an edge plan
-//! (Phase 5, slices 1–4).
+//! (Phase 5, slices 1–5).
 //!
 //! The backend delivers configuration as a *request set*: the
 //! `requests` array of a `sync-device` payload, whose entries are
@@ -1420,6 +1420,187 @@ impl Translator {
         Ok(())
     }
 
+    /// `add-qos-traffic-map`: the (service class,
+    /// importance) → queue table the classifier consults.
+    /// Pure data; emitted in a fixed order.
+    fn add_qos_traffic_map(&mut self, params: &Value) {
+        let Some(map) = params.as_object() else {
+            return;
+        };
+        let mut classes: Vec<&String> = map.keys().collect();
+        classes.sort();
+        for class in classes {
+            for importance in ["low", "medium", "high"] {
+                if let Some(queue) = map[class]
+                    .get(importance)
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                {
+                    self.vpp_api
+                        .push(format!("qos traffic-map {class} {importance} {queue}"));
+                }
+            }
+        }
+    }
+
+    /// `add-qos-policy`: per policy and WAN interface,
+    /// the inbound policer thresholds and the outbound
+    /// scheduling queues. The HQoS machinery itself
+    /// (core assignment, per-interface bandwidth) is
+    /// runtime state the applier derives, as on the
+    /// original edge.
+    fn add_qos_policy(
+        &mut self,
+        params: &Value,
+        names: &HashMap<String, String>,
+    ) -> Result<(), EdgeError> {
+        let policies = params
+            .get("policies")
+            .and_then(Value::as_array)
+            .ok_or_else(|| EdgeError::Invalid("add-qos-policy without policies".into()))?;
+        for policy in policies {
+            let name = str_field(policy, "name")?;
+            let interfaces = policy
+                .get("interfaces")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let policer = policy
+                .get("inbound")
+                .and_then(|inbound| inbound.get("policerBandwidthLimitPercent"));
+            let percent = |key: &str, default: u64| {
+                policer
+                    .and_then(|values| values.get(key))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(default)
+            };
+            let scheduling = policy
+                .get("outbound")
+                .and_then(|outbound| outbound.get("scheduling"));
+            for dev_id in interfaces.iter().filter_map(Value::as_str) {
+                let vpp_name = self.vpp_name_for(names, dev_id, "add-qos-policy")?;
+                self.vpp_api.push(format!(
+                    "qos policy {name} interface {vpp_name} inbound-policer high {} medium {} low {}",
+                    percent("high", 100),
+                    percent("medium", 80),
+                    percent("low", 65)
+                ));
+                for queue in [
+                    "realtimeQueue",
+                    "controlSignalingQueue",
+                    "primeSelectQueue",
+                    "standardSelectQueue",
+                    "bestEffortQueue",
+                ] {
+                    let Some(settings) = scheduling.and_then(|queues| queues.get(queue)) else {
+                        continue;
+                    };
+                    let dscp = settings
+                        .get("dscpRewrite")
+                        .and_then(Value::as_str)
+                        .unwrap_or("CS0");
+                    if queue == "realtimeQueue" {
+                        let limit = settings
+                            .get("bandwidthLimitPercent")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        self.vpp_api.push(format!(
+                            "qos policy {name} interface {vpp_name} outbound-queue {queue} limit-percent {limit} dscp-rewrite {dscp}"
+                        ));
+                    } else {
+                        let weight = settings.get("weight").and_then(Value::as_u64).unwrap_or(0);
+                        self.vpp_api.push(format!(
+                            "qos policy {name} interface {vpp_name} outbound-queue {queue} weight {weight} dscp-rewrite {dscp}"
+                        ));
+                    }
+                }
+            }
+        }
+        self.notes.push(
+            "add-qos-policy: HQoS core assignment and per-interface bandwidth are derived by the applier at runtime"
+                .to_string(),
+        );
+        Ok(())
+    }
+
+    /// `add-multilink-policy`: each rule becomes a
+    /// classification ACL plus an ABF-style policy over
+    /// path labels, in the plan's API section. (The
+    /// original programs its VPP fork's fwabf plugin;
+    /// the lines here carry the same content for the
+    /// applier.) Prefix-classified rules translate
+    /// directly; application-classified rules belong to
+    /// the traffic-identification machinery and are
+    /// noted.
+    fn add_multilink_policy(&mut self, params: &Value) -> Result<(), EdgeError> {
+        let rules = params
+            .get("rules")
+            .and_then(Value::as_array)
+            .ok_or_else(|| EdgeError::Invalid("add-multilink-policy without rules".into()))?;
+        for rule in rules {
+            let id = rule.get("id").and_then(Value::as_str).unwrap_or("?");
+            let classification = rule.get("classification").cloned().unwrap_or(Value::Null);
+            let Some(prefix) = classification.get("prefix") else {
+                self.notes.push(format!(
+                    "add-multilink-policy rule {id}: application-classified rules are applied by the traffic-identification machinery, not the ABF plan"
+                ));
+                continue;
+            };
+            let tag = format!("ml-{id}");
+            let dst = serde_json::json!({"ipProtoPort": prefix});
+            for proto in acl_protocols(&dst) {
+                self.vpp_api
+                    .push(acl_entry(&tag, true, &Value::Null, &dst, proto));
+            }
+            let action = rule.get("action").cloned().unwrap_or(Value::Null);
+            let links: Vec<String> = action
+                .get("links")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .map(|link| {
+                            link.as_str().map(str::to_string).unwrap_or_else(|| {
+                                link.get("label")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string()
+                            })
+                        })
+                        .filter(|label| !label.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let fallback = action
+                .get("fallback")
+                .and_then(Value::as_str)
+                .unwrap_or("by-destination");
+            let order = action
+                .get("order")
+                .and_then(Value::as_str)
+                .unwrap_or("priority");
+            let priority = rule.get("priority").and_then(Value::as_u64).unwrap_or(0);
+            let attach = if rule
+                .get("apply-on-wan-rx")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                "wan-rx"
+            } else {
+                "lan-rx"
+            };
+            let override_route = rule
+                .get("override-default-route")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            self.vpp_api.push(format!(
+                "multilink policy rule {id} priority {priority} acl {tag} links {} fallback {fallback} order {order} attach {attach} override-default-route {override_route}",
+                links.join(",")
+            ));
+        }
+        Ok(())
+    }
+
     fn finish(mut self) -> EdgePlan {
         let mut frr_config = Vec::new();
         if !self.frr_prefix_lists.is_empty() {
@@ -1715,6 +1896,14 @@ pub fn translate(
             "remove-firewall-policy" | "remove-lan-nat-policy" => translator.notes.push(format!(
                 "{verb}: teardown is derived from the previous plan by the applier"
             )),
+            "add-qos-traffic-map" => translator.add_qos_traffic_map(&params),
+            "add-qos-policy" => translator.add_qos_policy(&params, names)?,
+            "add-multilink-policy" => translator.add_multilink_policy(&params)?,
+            "remove-qos-policy" | "remove-qos-traffic-map" | "remove-multilink-policy" => {
+                translator.notes.push(format!(
+                    "{verb}: teardown is derived from the previous plan by the applier"
+                ))
+            }
             "start-router" => translator
                 .notes
                 .push("start-router: activation is performed by the applier".into()),
@@ -1817,9 +2006,9 @@ mod tests {
 
     #[test]
     fn unknown_verbs_fail_the_translation() {
-        let requests = vec![json!({"entity": "agent", "message": "add-qos-policy", "params": {}})];
+        let requests = vec![json!({"entity": "agent", "message": "add-dhcp-config", "params": {}})];
         let err = translate(&requests, &names()).unwrap_err();
-        assert_eq!(err, EdgeError::Unsupported("add-qos-policy".to_string()));
+        assert_eq!(err, EdgeError::Unsupported("add-dhcp-config".to_string()));
     }
 
     fn psk_tunnel() -> Value {
@@ -2203,6 +2392,65 @@ mod tests {
                 "create loopback interface instance 0",
                 "set interface ip address loop0 169.254.0.1/32",
                 "set interface state loop0 up",
+            ]
+        );
+    }
+
+    #[test]
+    fn translates_qos_policy_and_traffic_map() {
+        let requests = vec![
+            wan_interface(),
+            json!({"entity": "agent", "message": "add-qos-traffic-map", "params": {
+                "telephony": {"low": "bestEffortQueue", "medium": "standardSelectQueue", "high": "realtimeQueue"},
+                "default": {"low": "bestEffortQueue", "medium": "standardSelectQueue", "high": "primeSelectQueue"}
+            }}),
+            json!({"entity": "agent", "message": "add-qos-policy", "params": {
+                "policies": [{
+                    "name": "gold", "interfaces": ["pci:0000:00:08.0"],
+                    "inbound": {"policerBandwidthLimitPercent": {"high": 90, "medium": 70, "low": 50}},
+                    "outbound": {"scheduling": {
+                        "realtimeQueue": {"bandwidthLimitPercent": 30, "dscpRewrite": "CS0"},
+                        "bestEffortQueue": {"weight": 10, "dscpRewrite": "CS0"}
+                    }}
+                }]
+            }}),
+        ];
+        let plan = translate(&requests, &names()).unwrap();
+        assert_eq!(
+            plan.vpp_api,
+            vec![
+                "qos traffic-map default low bestEffortQueue",
+                "qos traffic-map default medium standardSelectQueue",
+                "qos traffic-map default high primeSelectQueue",
+                "qos traffic-map telephony low bestEffortQueue",
+                "qos traffic-map telephony medium standardSelectQueue",
+                "qos traffic-map telephony high realtimeQueue",
+                "qos policy gold interface GigabitEthernet0/8/0 inbound-policer high 90 medium 70 low 50",
+                "qos policy gold interface GigabitEthernet0/8/0 outbound-queue realtimeQueue limit-percent 30 dscp-rewrite CS0",
+                "qos policy gold interface GigabitEthernet0/8/0 outbound-queue bestEffortQueue weight 10 dscp-rewrite CS0",
+            ]
+        );
+    }
+
+    #[test]
+    fn translates_a_multilink_rule() {
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-multilink-policy", "params": {
+                "id": "mlp1",
+                "rules": [{
+                    "id": "mlr1", "priority": 10,
+                    "classification": {"prefix": {"ip": "10.50.0.0/16", "ports": "", "protocols": []}},
+                    "apply-on-wan-rx": false, "override-default-route": true,
+                    "action": {"links": ["label-a", "label-b"], "fallback": "by-destination", "order": "priority"}
+                }]
+            }}),
+        ];
+        let plan = translate(&requests, &names()).unwrap();
+        assert_eq!(
+            plan.vpp_api,
+            vec![
+                "acl ml-mlr1 permit src any sport any dst 10.50.0.0/16 proto any dport any",
+                "multilink policy rule mlr1 priority 10 acl ml-mlr1 links label-a,label-b fallback by-destination order priority attach lan-rx override-default-route true",
             ]
         );
     }
