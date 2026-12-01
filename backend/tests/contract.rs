@@ -1196,6 +1196,20 @@ async fn cors_matches_the_fork_whitelist_behaviour() {
     assert!(!response
         .headers()
         .contains_key("access-control-allow-origin"));
+
+    // The fork's default also whitelists its vendor's hosted
+    // management UI (manage.miwide.com); reflexion's default
+    // drops it, so that origin is treated like any other
+    // unlisted one.
+    let response = http
+        .get(format!("{base_url}/api/version"))
+        .header("Origin", "https://manage.miwide.com:3443")
+        .send()
+        .await
+        .unwrap();
+    assert!(!response
+        .headers()
+        .contains_key("access-control-allow-origin"));
     let response = http
         .request(
             reqwest::Method::OPTIONS,

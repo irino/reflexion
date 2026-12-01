@@ -294,12 +294,15 @@ impl Config {
         // against its compatibility window (this major or the
         // previous one), as in the fork's versioning.js.
         put("agentApiVersion", Value::from("6.0.0"));
-        // The fork's CORS whitelist default (configs.js).
+        // The local entries of the fork's CORS whitelist
+        // default (configs.js). The fork also lists its
+        // vendor's hosted management UI (manage.miwide.com);
+        // reflexion deployments are not that vendor, so those
+        // origins are dropped — operators add their own UI's
+        // origin through CORS_WHITELIST when they host one.
         put(
             "corsWhiteList",
             Value::from(vec![
-                "http://manage.miwide.com:3000",
-                "https://manage.miwide.com:3443",
                 "http://localhost:3000",
                 "https://localhost:3443",
                 "http://0.0.0.0:3000",
