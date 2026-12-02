@@ -44,7 +44,7 @@ use std::collections::HashMap;
 use std::fmt;
 
 /// A translated edge configuration.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EdgePlan {
     /// VPP CLI commands in application order.
     pub vpp_cli: Vec<String>,

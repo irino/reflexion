@@ -1,0 +1,785 @@
+//! The Phase 5 sync engine: turns `sync-device` request sets
+//! into dataplane changes, following the original flexiEdge
+//! agent's discipline (design section 11):
+//!
+//! - The engine diffs the desired request set against the last
+//!   applied one, entity by entity. Identical entities are
+//!   ignored, changed ones are re-applied, missing ones are
+//!   retracted — the "smart sync"; the dataplane keeps running.
+//! - `type: "full-sync"`, a first sync, a state marked failed,
+//!   or a smart sync that fails all escalate to applying the
+//!   whole plan ("full sync").
+//! - A failed delta first rolls back by re-applying the
+//!   previous plan in full; only if that also fails does the
+//!   engine escalate to the full sync of the desired set.
+//!
+//! What "apply" means physically is the [`PlanTarget`]'s job.
+//! The target bundled here, [`FileTarget`], persists the
+//! resulting plan text in the state directory — the seam the
+//! VPP binary-API / vtysh target plugs into later. Interface
+//! names are resolved through the target as well.
+
+use crate::applier::{AppliedState, Applier, ApplyError};
+use crate::edge::{translate, EdgePlan};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::fs;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+/// The physical side of a sync: a dataplane that plans are
+/// applied to.
+pub trait PlanTarget: Send {
+    /// Resolves the VPP interface name for each backend
+    /// `dev_id` on this machine (design section 11.5: the
+    /// names come from the dataplane side — its interface
+    /// dump and the agent's own records — never from host
+    /// naming conventions).
+    fn interface_names(&mut self, dev_ids: &[String]) -> HashMap<String, String>;
+    /// Replaces whatever the target holds with `plan`.
+    fn apply_full(&mut self, plan: &EdgePlan) -> Result<(), String>;
+    /// Applies the `apply` lines and retracts the `retract`
+    /// lines; `resulting` is the plan the target converges to
+    /// (targets that track whole plans may simply adopt it).
+    fn apply_delta(
+        &mut self,
+        apply: &EdgePlan,
+        retract: &EdgePlan,
+        resulting: &EdgePlan,
+    ) -> Result<(), String>;
+}
+
+/// A [`PlanTarget`] that persists the resulting plan text as
+/// `plan-current.txt` in the state directory, with the store's
+/// stage + fsync + rename discipline.
+#[derive(Debug)]
+pub struct FileTarget {
+    dir: PathBuf,
+}
+
+impl FileTarget {
+    /// Creates a file target rooted at `dir` (created when
+    /// missing).
+    pub fn new(dir: impl AsRef<std::path::Path>) -> Result<Self, ApplyError> {
+        let dir = dir.as_ref().to_path_buf();
+        fs::create_dir_all(&dir)?;
+        Ok(FileTarget { dir })
+    }
+
+    fn store(&self, plan: &EdgePlan) -> Result<(), String> {
+        let staging = self.dir.join("plan-staging.txt");
+        let current = self.dir.join("plan-current.txt");
+        let write = (|| -> std::io::Result<()> {
+            let mut file = fs::File::create(&staging)?;
+            file.write_all(render_plan(plan).as_bytes())?;
+            file.sync_all()?;
+            fs::rename(&staging, &current)
+        })();
+        write.map_err(|err| format!("cannot persist plan: {err}"))
+    }
+}
+
+impl PlanTarget for FileTarget {
+    fn interface_names(&mut self, dev_ids: &[String]) -> HashMap<String, String> {
+        // Placeholder convention of the file target: the
+        // dev_id with `:` and `.` flattened to `-`
+        // (pci:0000:00:08.0 -> pci-0000-00-08-0). The VPP
+        // target replaces this with real resolution.
+        dev_ids
+            .iter()
+            .map(|dev_id| (dev_id.clone(), dev_id.replace([':', '.'], "-")))
+            .collect()
+    }
+
+    fn apply_full(&mut self, plan: &EdgePlan) -> Result<(), String> {
+        self.store(plan)
+    }
+
+    fn apply_delta(
+        &mut self,
+        _apply: &EdgePlan,
+        _retract: &EdgePlan,
+        resulting: &EdgePlan,
+    ) -> Result<(), String> {
+        self.store(resulting)
+    }
+}
+
+/// Renders a plan the way the `plan` subcommand prints it.
+pub fn render_plan(plan: &EdgePlan) -> String {
+    let mut out = String::new();
+    let sections: [(&str, &Vec<String>); 5] = [
+        ("vpp cli", &plan.vpp_cli),
+        ("frr config", &plan.frr_config),
+        ("vpp api", &plan.vpp_api),
+        ("host config", &plan.host_config),
+        ("notes", &plan.notes),
+    ];
+    for (name, lines) in sections {
+        out.push_str(&format!("# {name}\n"));
+        for line in lines {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// How a sync converged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncMode {
+    /// The whole plan was applied.
+    Full,
+    /// Only the delta was applied.
+    Smart,
+    /// Nothing differed; nothing was applied.
+    Noop,
+}
+
+impl SyncMode {
+    /// The wire name used in sync replies.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SyncMode::Full => "full",
+            SyncMode::Smart => "smart",
+            SyncMode::Noop => "noop",
+        }
+    }
+}
+
+/// The outcome of a successful sync.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncReport {
+    /// How the sync converged.
+    pub mode: SyncMode,
+    /// Entities present only in the desired set.
+    pub added: usize,
+    /// Entities present only in the applied set.
+    pub removed: usize,
+    /// Entities present in both with different parameters.
+    pub modified: usize,
+    /// A smart sync failed and the full sync recovered it.
+    pub recovered: bool,
+}
+
+/// The sync engine: an [`Applier`] (state) plus a [`PlanTarget`].
+pub struct SyncEngine {
+    applier: Applier,
+    target: Mutex<Box<dyn PlanTarget>>,
+}
+
+impl SyncEngine {
+    /// An engine over `state_dir` with the bundled [`FileTarget`].
+    pub fn new(state_dir: impl AsRef<std::path::Path>) -> Result<Self, ApplyError> {
+        let applier = Applier::new(&state_dir)?;
+        let target = FileTarget::new(state_dir)?;
+        Ok(SyncEngine {
+            applier,
+            target: Mutex::new(Box::new(target)),
+        })
+    }
+
+    /// An engine with a caller-provided target (tests, and the
+    /// real dataplane target later).
+    pub fn with_target(applier: Applier, target: Box<dyn PlanTarget>) -> Self {
+        SyncEngine {
+            applier,
+            target: Mutex::new(target),
+        }
+    }
+
+    /// The underlying state store (version bookkeeping, router
+    /// state, rollback of the Phase 4 configuration record).
+    pub fn applier(&self) -> &Applier {
+        &self.applier
+    }
+
+    /// Synchronizes the dataplane to `desired` (a sync-device
+    /// `requests` array). `full_sync` is the backend's explicit
+    /// `type: "full-sync"`.
+    pub fn sync(&self, desired: &[Value], full_sync: bool) -> Result<SyncReport, String> {
+        let state = self
+            .applier
+            .applied_state()
+            .map_err(|err| err.to_string())?;
+        let (old_requests, old_plan, force_full) = match &state {
+            Some(state) => (state.requests.clone(), state.plan.clone(), state.failed),
+            None => (Vec::new(), EdgePlan::default(), true),
+        };
+        let diff = diff_requests(&old_requests, desired);
+        let mut target = self.target.lock().expect("sync target mutex");
+        // Names are resolved by the target side before
+        // translation: several verbs cannot render without
+        // the VPP name of the interfaces they touch.
+        let names = target.interface_names(&collect_dev_ids(desired));
+        let new_plan = translate(desired, &names).map_err(|err| err.to_string())?;
+
+        if full_sync || force_full {
+            if let Err(err) = target.apply_full(&new_plan) {
+                // Keep the previous state authoritative, marked
+                // failed so the next sync retries a full apply.
+                if state.is_some() {
+                    let _ = self.applier.save_applied(&AppliedState {
+                        requests: old_requests,
+                        plan: old_plan,
+                        failed: true,
+                    });
+                }
+                return Err(format!("full sync failed: {err}"));
+            }
+            self.save(desired, &new_plan)?;
+            return Ok(SyncReport {
+                mode: SyncMode::Full,
+                added: diff.added,
+                removed: diff.removed,
+                modified: diff.modified,
+                recovered: false,
+            });
+        }
+
+        let (apply, retract) = diff_plans(&old_plan, &new_plan);
+        if diff.is_empty() && plan_is_empty(&apply) && plan_is_empty(&retract) {
+            return Ok(SyncReport {
+                mode: SyncMode::Noop,
+                added: 0,
+                removed: 0,
+                modified: 0,
+                recovered: false,
+            });
+        }
+
+        match target.apply_delta(&apply, &retract, &new_plan) {
+            Ok(()) => {
+                self.save(desired, &new_plan)?;
+                Ok(SyncReport {
+                    mode: SyncMode::Smart,
+                    added: diff.added,
+                    removed: diff.removed,
+                    modified: diff.modified,
+                    recovered: false,
+                })
+            }
+            Err(delta_err) => {
+                // Roll back to the previous plan; escalate to a
+                // full sync of the desired set when even that
+                // fails (the original agent's recovery shape).
+                if target.apply_full(&old_plan).is_ok() {
+                    return Err(format!(
+                        "smart sync failed ({delta_err}); previous plan restored"
+                    ));
+                }
+                match target.apply_full(&new_plan) {
+                    Ok(()) => {
+                        self.save(desired, &new_plan)?;
+                        Ok(SyncReport {
+                            mode: SyncMode::Full,
+                            added: diff.added,
+                            removed: diff.removed,
+                            modified: diff.modified,
+                            recovered: true,
+                        })
+                    }
+                    Err(full_err) => {
+                        let _ = self.applier.save_applied(&AppliedState {
+                            requests: old_requests,
+                            plan: old_plan,
+                            failed: true,
+                        });
+                        Err(format!(
+                            "smart sync failed ({delta_err}); rollback and full sync \
+                             also failed ({full_err})"
+                        ))
+                    }
+                }
+            }
+        }
+    }
+
+    /// Applies one incremental `add-*` / `remove-*` / `modify-*`
+    /// job by merging it into the applied request set and
+    /// running a normal sync over the result.
+    pub fn incremental(&self, job: &Value) -> Result<SyncReport, String> {
+        let state = self
+            .applier
+            .applied_state()
+            .map_err(|err| err.to_string())?
+            .ok_or("no applied configuration yet; waiting for sync-device")?;
+        let desired = merge_incremental(&state.requests, job);
+        self.sync(&desired, false)
+    }
+
+    fn save(&self, requests: &[Value], plan: &EdgePlan) -> Result<(), String> {
+        self.applier
+            .save_applied(&AppliedState {
+                requests: requests.to_vec(),
+                plan: plan.clone(),
+                failed: false,
+            })
+            .map_err(|err| err.to_string())
+    }
+}
+
+/// Collects every `dev_id` / `devId` string appearing in the
+/// request set's parameters (recursively: nested rule objects
+/// reference interfaces too), in first-seen order.
+pub fn collect_dev_ids(requests: &[Value]) -> Vec<String> {
+    fn walk(value: &Value, out: &mut Vec<String>) {
+        match value {
+            Value::Object(map) => {
+                for (key, inner) in map {
+                    if key == "dev_id" || key == "devId" {
+                        if let Some(text) = inner.as_str() {
+                            if !text.is_empty() && !out.iter().any(|seen| seen == text) {
+                                out.push(text.to_string());
+                            }
+                        }
+                    }
+                    walk(inner, out);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    walk(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for request in requests {
+        if let Some(params) = request.get("params") {
+            walk(params, &mut out);
+        }
+    }
+    out
+}
+
+/// Whether a plan carries no applicable lines (notes do not
+/// count: they are never applied or retracted).
+fn plan_is_empty(plan: &EdgePlan) -> bool {
+    plan.vpp_cli.is_empty()
+        && plan.frr_config.is_empty()
+        && plan.vpp_api.is_empty()
+        && plan.host_config.is_empty()
+}
+
+/// The identity of the configuration entity a request speaks
+/// for: two requests with the same key are two versions of one
+/// entity. Keyed verbs use their natural key field; the rest
+/// are one-per-device singletons keyed by their base verb
+/// (`add-` / `modify-` / `remove-` stripped).
+pub fn entity_key(request: &Value) -> String {
+    let verb = request.get("message").and_then(Value::as_str).unwrap_or("");
+    let params = request.get("params").cloned().unwrap_or(Value::Null);
+    let field = |key: &str| -> String {
+        match params.get(key) {
+            Some(Value::String(text)) => text.clone(),
+            Some(other) => other.to_string(),
+            None => String::new(),
+        }
+    };
+    match verb {
+        "add-interface" | "remove-interface" | "modify-interface" => {
+            format!("interface:{}", field("dev_id"))
+        }
+        "add-tunnel" | "remove-tunnel" | "modify-tunnel" => {
+            format!("tunnel:{}", field("tunnel-id"))
+        }
+        "add-route" | "remove-route" => format!("route:{}", field("addr")),
+        "add-ospf-interface" => format!("ospf-interface:{}", field("dev_id")),
+        "add-vrrp-group" | "remove-vrrp-group" => {
+            format!("vrrp:{}:{}", field("devId"), field("virtualRouterId"))
+        }
+        "add-switch" | "remove-switch" => format!("switch:{}", field("addr")),
+        other => {
+            let base = other
+                .strip_prefix("add-")
+                .or_else(|| other.strip_prefix("modify-"))
+                .or_else(|| other.strip_prefix("remove-"))
+                .unwrap_or(other);
+            format!("singleton:{base}")
+        }
+    }
+}
+
+/// Entity-level difference between two request sets.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RequestDiff {
+    /// Entities present only in the new set.
+    pub added: usize,
+    /// Entities present only in the old set.
+    pub removed: usize,
+    /// Entities present in both whose parameters differ.
+    pub modified: usize,
+}
+
+impl RequestDiff {
+    /// Whether nothing changed.
+    pub fn is_empty(&self) -> bool {
+        self.added == 0 && self.removed == 0 && self.modified == 0
+    }
+}
+
+/// Diffs two request sets entity by entity.
+pub fn diff_requests(old: &[Value], new: &[Value]) -> RequestDiff {
+    let old_map: HashMap<String, &Value> = old.iter().map(|req| (entity_key(req), req)).collect();
+    let new_map: HashMap<String, &Value> = new.iter().map(|req| (entity_key(req), req)).collect();
+    let mut diff = RequestDiff::default();
+    for (key, req) in &new_map {
+        match old_map.get(key) {
+            None => diff.added += 1,
+            Some(old_req) => {
+                if old_req.get("params") != req.get("params") {
+                    diff.modified += 1;
+                }
+            }
+        }
+    }
+    for key in old_map.keys() {
+        if !new_map.contains_key(key) {
+            diff.removed += 1;
+        }
+    }
+    diff
+}
+
+/// Line-level difference between two plans, per section, with
+/// occurrence counting (a line present twice in the old plan
+/// and once in the new is retracted once). Returns
+/// `(apply, retract)`; notes are not applied or retracted and
+/// are left empty in both.
+pub fn diff_plans(old: &EdgePlan, new: &EdgePlan) -> (EdgePlan, EdgePlan) {
+    fn diff_lines(old: &[String], new: &[String]) -> (Vec<String>, Vec<String>) {
+        let mut old_counts: HashMap<&str, usize> = HashMap::new();
+        for line in old {
+            *old_counts.entry(line.as_str()).or_default() += 1;
+        }
+        let mut apply = Vec::new();
+        for line in new {
+            match old_counts.get_mut(line.as_str()) {
+                Some(count) if *count > 0 => *count -= 1,
+                _ => apply.push(line.clone()),
+            }
+        }
+        let mut new_counts: HashMap<&str, usize> = HashMap::new();
+        for line in new {
+            *new_counts.entry(line.as_str()).or_default() += 1;
+        }
+        let mut retract = Vec::new();
+        for line in old {
+            match new_counts.get_mut(line.as_str()) {
+                Some(count) if *count > 0 => *count -= 1,
+                _ => retract.push(line.clone()),
+            }
+        }
+        (apply, retract)
+    }
+    let (vpp_cli, retract_cli) = diff_lines(&old.vpp_cli, &new.vpp_cli);
+    let (frr_config, retract_frr) = diff_lines(&old.frr_config, &new.frr_config);
+    let (vpp_api, retract_api) = diff_lines(&old.vpp_api, &new.vpp_api);
+    let (host_config, retract_host) = diff_lines(&old.host_config, &new.host_config);
+    (
+        EdgePlan {
+            vpp_cli,
+            frr_config,
+            vpp_api,
+            host_config,
+            notes: Vec::new(),
+        },
+        EdgePlan {
+            vpp_cli: retract_cli,
+            frr_config: retract_frr,
+            vpp_api: retract_api,
+            host_config: retract_host,
+            notes: Vec::new(),
+        },
+    )
+}
+
+/// Folds one incremental job into a request set: `add-*`
+/// upserts its entity, `modify-*` shallow-merges its parameters
+/// into the stored request (kept under the stored verb),
+/// `remove-*` drops the entity.
+pub fn merge_incremental(applied: &[Value], job: &Value) -> Vec<Value> {
+    let verb = job.get("message").and_then(Value::as_str).unwrap_or("");
+    let key = entity_key(job);
+    let mut out = Vec::new();
+    let mut handled = false;
+    for request in applied {
+        if entity_key(request) != key {
+            out.push(request.clone());
+            continue;
+        }
+        handled = true;
+        if verb.starts_with("remove-") {
+            // Drop the entity.
+        } else if verb.starts_with("modify-") {
+            let mut merged = request.clone();
+            if let (Some(params), Some(job_params)) = (merged.get_mut("params"), job.get("params"))
+            {
+                if let (Some(stored), Some(incoming)) =
+                    (params.as_object_mut(), job_params.as_object())
+                {
+                    for (name, value) in incoming {
+                        stored.insert(name.clone(), value.clone());
+                    }
+                }
+            }
+            out.push(merged);
+        } else {
+            out.push(job.clone());
+        }
+    }
+    if !handled && !verb.starts_with("remove-") {
+        out.push(job.clone());
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn iface(dev_id: &str, addr: &str) -> Value {
+        json!({
+            "entity": "interfaces", "message": "add-interface",
+            "params": {
+                "dev_id": dev_id, "deviceType": "dpdk", "type": "WAN",
+                "addr": addr, "isAssigned": true,
+            },
+        })
+    }
+
+    #[test]
+    fn entity_keys_distinguish_and_unify() {
+        assert_eq!(
+            entity_key(&iface("pci:1", "10.0.0.1/24")),
+            "interface:pci:1"
+        );
+        let modify = json!({
+            "message": "modify-tunnel", "params": { "tunnel-id": 7 },
+        });
+        let add = json!({
+            "message": "add-tunnel", "params": { "tunnel-id": 7 },
+        });
+        assert_eq!(entity_key(&modify), entity_key(&add));
+        let bgp = json!({ "message": "add-routing-bgp", "params": {} });
+        let bgp_modify = json!({ "message": "modify-routing-bgp", "params": {} });
+        assert_eq!(entity_key(&bgp), entity_key(&bgp_modify));
+    }
+
+    #[test]
+    fn request_diff_counts_entities() {
+        let old = vec![iface("pci:1", "10.0.0.1/24"), iface("pci:2", "10.0.1.1/24")];
+        let new = vec![iface("pci:1", "10.0.0.2/24"), iface("pci:3", "10.0.2.1/24")];
+        let diff = diff_requests(&old, &new);
+        assert_eq!(
+            diff,
+            RequestDiff {
+                added: 1,
+                removed: 1,
+                modified: 1
+            }
+        );
+        assert!(diff_requests(&old, &old).is_empty());
+    }
+
+    #[test]
+    fn plan_diff_counts_occurrences() {
+        let old = EdgePlan {
+            vpp_cli: vec!["a".into(), "b".into(), "b".into()],
+            ..Default::default()
+        };
+        let new = EdgePlan {
+            vpp_cli: vec!["b".into(), "c".into()],
+            ..Default::default()
+        };
+        let (apply, retract) = diff_plans(&old, &new);
+        assert_eq!(apply.vpp_cli, vec!["c".to_string()]);
+        assert_eq!(retract.vpp_cli, vec!["a".to_string(), "b".to_string()]);
+    }
+
+    #[test]
+    fn merge_incremental_upserts_merges_and_removes() {
+        let applied = vec![iface("pci:1", "10.0.0.1/24")];
+        let add = iface("pci:2", "10.0.1.1/24");
+        assert_eq!(merge_incremental(&applied, &add).len(), 2);
+
+        let modify = json!({
+            "message": "modify-interface",
+            "params": { "dev_id": "pci:1", "addr": "10.0.0.9/24" },
+        });
+        let merged = merge_incremental(&applied, &modify);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0]["params"]["addr"], "10.0.0.9/24");
+        assert_eq!(merged[0]["message"], "add-interface");
+
+        let remove = json!({
+            "message": "remove-interface", "params": { "dev_id": "pci:1" },
+        });
+        assert!(merge_incremental(&applied, &remove).is_empty());
+    }
+
+    /// A target with scripted outcomes: `full_script` holds
+    /// the results of successive `apply_full` calls (an empty
+    /// script means success), `delta_result` the result of
+    /// every `apply_delta`.
+    struct MockTarget {
+        full_script: std::collections::VecDeque<Result<(), String>>,
+        delta_result: Result<(), String>,
+    }
+
+    impl Default for MockTarget {
+        fn default() -> Self {
+            MockTarget {
+                full_script: Default::default(),
+                delta_result: Ok(()),
+            }
+        }
+    }
+
+    impl PlanTarget for MockTarget {
+        fn interface_names(&mut self, dev_ids: &[String]) -> HashMap<String, String> {
+            dev_ids
+                .iter()
+                .map(|dev_id| (dev_id.clone(), format!("vpp-{dev_id}")))
+                .collect()
+        }
+
+        fn apply_full(&mut self, _plan: &EdgePlan) -> Result<(), String> {
+            self.full_script.pop_front().unwrap_or(Ok(()))
+        }
+
+        fn apply_delta(
+            &mut self,
+            _apply: &EdgePlan,
+            _retract: &EdgePlan,
+            _resulting: &EdgePlan,
+        ) -> Result<(), String> {
+            self.delta_result.clone()
+        }
+    }
+
+    fn engine(target: MockTarget) -> (tempfile::TempDir, SyncEngine) {
+        let dir = tempfile::tempdir().unwrap();
+        let applier = Applier::new(dir.path()).unwrap();
+        let engine = SyncEngine::with_target(applier, Box::new(target));
+        (dir, engine)
+    }
+
+    #[test]
+    fn first_sync_is_full_second_is_noop_third_is_smart() {
+        let (_dir, engine) = engine(MockTarget::default());
+        let set = vec![iface("pci:1", "10.0.0.1/24")];
+        let report = engine.sync(&set, false).unwrap();
+        assert_eq!(report.mode, SyncMode::Full);
+        assert_eq!(report.added, 1);
+
+        let report = engine.sync(&set, false).unwrap();
+        assert_eq!(report.mode, SyncMode::Noop);
+
+        let changed = vec![iface("pci:1", "10.0.0.2/24")];
+        let report = engine.sync(&changed, false).unwrap();
+        assert_eq!(report.mode, SyncMode::Smart);
+        assert_eq!(report.modified, 1);
+
+        let report = engine.sync(&changed, true).unwrap();
+        assert_eq!(report.mode, SyncMode::Full);
+    }
+
+    #[test]
+    fn delta_failure_rolls_back_and_keeps_old_state() {
+        let target = MockTarget {
+            delta_result: Err("delta boom".into()),
+            ..Default::default()
+        };
+        let (_dir, engine) = engine(target);
+        let set = vec![iface("pci:1", "10.0.0.1/24")];
+        engine.sync(&set, false).unwrap();
+        let changed = vec![iface("pci:1", "10.0.0.2/24")];
+        let err = engine.sync(&changed, false).unwrap_err();
+        assert!(err.contains("previous plan restored"), "{err}");
+        // State still holds the old set: the same change is
+        // attempted (and fails) again rather than being noop.
+        let state = engine.applier().applied_state().unwrap().unwrap();
+        assert!(!state.failed);
+        assert_eq!(state.requests, set);
+    }
+
+    #[test]
+    fn delta_and_rollback_failure_escalates_to_full_sync() {
+        // Full calls in order: initial sync (ok), rollback
+        // (fails), escalation to the full sync of the desired
+        // set (ok) -- the sync as a whole recovers.
+        let target = MockTarget {
+            full_script: [Ok(()), Err("rollback boom".into()), Ok(())]
+                .into_iter()
+                .collect(),
+            delta_result: Err("delta boom".into()),
+        };
+        let (_dir, engine) = engine(target);
+        let set = vec![iface("pci:1", "10.0.0.1/24")];
+        engine.sync(&set, false).unwrap();
+        let changed = vec![iface("pci:1", "10.0.0.2/24")];
+        let report = engine.sync(&changed, false).unwrap();
+        assert_eq!(report.mode, SyncMode::Full);
+        assert!(report.recovered);
+        let state = engine.applier().applied_state().unwrap().unwrap();
+        assert!(!state.failed);
+        assert_eq!(state.requests, changed);
+    }
+
+    #[test]
+    fn total_failure_marks_the_state_failed() {
+        // Full calls: initial sync (ok), rollback (fails),
+        // escalation (fails) -- nothing converged.
+        let target = MockTarget {
+            full_script: [Ok(()), Err("rollback boom".into()), Err("full boom".into())]
+                .into_iter()
+                .collect(),
+            delta_result: Err("delta boom".into()),
+        };
+        let (_dir, engine) = engine(target);
+        let set = vec![iface("pci:1", "10.0.0.1/24")];
+        engine.sync(&set, false).unwrap();
+        let changed = vec![iface("pci:1", "10.0.0.2/24")];
+        let err = engine.sync(&changed, false).unwrap_err();
+        assert!(err.contains("full sync"), "{err}");
+        let state = engine.applier().applied_state().unwrap().unwrap();
+        assert!(state.failed);
+        // A failed state forces the next sync to be a full one
+        // (the script is exhausted, so full applies succeed).
+        let report = engine.sync(&changed, false).unwrap();
+        assert_eq!(report.mode, SyncMode::Full);
+        assert!(!engine.applier().applied_state().unwrap().unwrap().failed);
+    }
+
+    #[test]
+    fn incremental_requires_a_prior_sync_then_merges() {
+        let (_dir, engine) = engine(MockTarget::default());
+        let job = iface("pci:1", "10.0.0.1/24");
+        assert!(engine.incremental(&job).is_err());
+        engine.sync(&[], false).unwrap();
+        let report = engine.incremental(&job).unwrap();
+        assert_eq!(report.added, 1);
+        let remove = json!({
+            "message": "remove-interface", "params": { "dev_id": "pci:1" },
+        });
+        let report = engine.incremental(&remove).unwrap();
+        assert_eq!(report.removed, 1);
+    }
+
+    #[test]
+    fn file_target_persists_the_resulting_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = SyncEngine::new(dir.path()).unwrap();
+        engine
+            .sync(&[iface("pci:1", "10.0.0.1/24")], false)
+            .unwrap();
+        let text = fs::read_to_string(dir.path().join("plan-current.txt")).unwrap();
+        assert!(text.contains("# vpp cli"), "{text}");
+        assert!(text.contains("lcp create"), "{text}");
+    }
+}

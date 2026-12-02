@@ -23,3 +23,4 @@ pub mod client;
 pub mod config;
 pub mod edge;
 pub mod protocol;
+pub mod sync;

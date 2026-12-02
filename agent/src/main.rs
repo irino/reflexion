@@ -93,8 +93,8 @@ async fn main() -> ExitCode {
             let Some(identity) = load_identity(&config) else {
                 return ExitCode::FAILURE;
             };
-            let applier = match Applier::new(&config.state_dir) {
-                Ok(applier) => applier,
+            let engine = match reflexion_agent::sync::SyncEngine::new(&config.state_dir) {
+                Ok(engine) => engine,
                 Err(err) => {
                     eprintln!("cannot open state dir: {err}");
                     return ExitCode::FAILURE;
@@ -103,7 +103,7 @@ async fn main() -> ExitCode {
             let broker = option(&options, "broker");
             let mut backoff = Duration::from_secs(1);
             loop {
-                match client::run(&config, &identity, &applier, broker).await {
+                match client::run(&config, &identity, &engine, broker).await {
                     Ok(()) => {}
                     Err(err) => eprintln!("channel error: {err}"),
                 }

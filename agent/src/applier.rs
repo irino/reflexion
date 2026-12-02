@@ -131,6 +131,54 @@ impl From<serde_json::Error> for ApplyError {
     }
 }
 
+/// The request set the sync engine last applied, the plan it
+/// produced, and whether the dataplane is known to have
+/// converged to it (`failed` marks a state a rollback could not
+/// restore; the next sync is forced to a full apply).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct AppliedState {
+    /// The applied sync-device `requests` array.
+    pub requests: Vec<Value>,
+    /// The plan those requests translated to.
+    pub plan: crate::edge::EdgePlan,
+    /// A previous sync failed and could not be rolled back.
+    pub failed: bool,
+}
+
+impl Applier {
+    fn applied_path(&self) -> PathBuf {
+        self.dir.join("applied.json")
+    }
+
+    fn applied_staging_path(&self) -> PathBuf {
+        self.dir.join("applied-staging.json")
+    }
+
+    /// The sync engine's applied state, if any sync succeeded
+    /// (or failed unrecoverably) so far.
+    pub fn applied_state(&self) -> Result<Option<AppliedState>, ApplyError> {
+        match fs::read_to_string(self.applied_path()) {
+            Ok(text) => Ok(Some(
+                serde_json::from_str(&text).map_err(|err| ApplyError::Invalid(err.to_string()))?,
+            )),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// Persists the applied state with the same stage + fsync +
+    /// atomic rename discipline as [`Applier::apply`].
+    pub fn save_applied(&self, state: &AppliedState) -> Result<(), ApplyError> {
+        {
+            let mut file = fs::File::create(self.applied_staging_path())?;
+            file.write_all(serde_json::to_string(state)?.as_bytes())?;
+            file.sync_all()?;
+        }
+        fs::rename(self.applied_staging_path(), self.applied_path())?;
+        Ok(())
+    }
+}
+
 impl Applier {
     fn router_state_path(&self) -> PathBuf {
         self.dir.join("router-state.json")
