@@ -1,0 +1,87 @@
+---
+# reflexion edge teardown -- undo setup.yml.
+#
+# Stops and removes reflexion-agent, VPP (FD.io packages, repo and
+# pin) and FRR. Set reflexion_purge_configs=true to also delete
+# /etc/vpp and /etc/frr; by default the rendered startup.conf and
+# frr.conf are removed but the directories (and the .baseline copy)
+# are left in place.
+- name: Tear down a reflexion edge host
+  hosts: all
+  become: true
+  vars:
+    reflexion_purge_configs: false
+  tasks:
+    - name: Stop and disable reflexion-agent
+      ansible.builtin.systemd:
+        name: reflexion-agent
+        state: stopped
+        enabled: false
+      failed_when: false
+
+    - name: Remove the reflexion-agent unit and binary
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/systemd/system/reflexion-agent.service
+        - "{{ reflexion_agent_bin }}"
+
+    - name: Stop and disable VPP and FRR
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        state: stopped
+        enabled: false
+      loop:
+        - vpp
+        - frr
+      failed_when: false
+
+    - name: Unhold the VPP packages
+      ansible.builtin.dpkg_selections:
+        name: "{{ item }}"
+        selection: install
+      loop: "{{ vpp_packages }}"
+      failed_when: false
+
+    - name: Remove the VPP and FRR packages
+      ansible.builtin.apt:
+        name: "{{ vpp_packages + ['frr'] }}"
+        state: absent
+        purge: true
+        autoremove: true
+
+    - name: Remove the FD.io repository, key and pin
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/apt/sources.list.d/fdio.list
+        - /etc/apt/preferences.d/fdio-vpp-pin
+
+    - name: Remove the hugepage sysctl and vfio modprobe files
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/sysctl.d/81-reflexion-hugepages.conf
+        - /etc/modprobe.d/vfio-reflexion.conf
+
+    - name: Remove the rendered startup.conf (keep the package default out of the way)
+      ansible.builtin.file:
+        path: /etc/vpp/startup.conf
+        state: absent
+      when: not reflexion_purge_configs
+
+    - name: Purge the configuration directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/vpp
+        - /etc/frr
+      when: reflexion_purge_configs | bool
+
+    - name: Reload systemd
+      ansible.builtin.systemd:
+        daemon_reload: true

@@ -1,0 +1,42 @@
+# reflexion edge -- default variables (Ubuntu 26.04, VM target)
+#
+# VPP comes from the FD.io packagecloud "master" repository: the
+# stable repositories carry no Ubuntu 26.04 (resolute) build, master
+# does. The version is pinned to one daily snapshot (decision of
+# 2026-12-02: the daily of the day the pin was made) and apt is not
+# allowed to move it; raise it deliberately by editing vpp_version.
+# When VPP 27.02 is released, switch fdio_repo to "2702" and unpin.
+fdio_repo: master
+vpp_version: "27.02-rc0~975-g84d995637"
+vpp_packages:
+  - vpp
+  - vpp-plugin-core
+  - vpp-plugin-dpdk
+  - libvppinfra
+
+# DPDK device handling, two variants (both are installed by the same
+# playbook; select per host):
+#   no-pci -- VPP grabs no PCI device (tap/af_packet only). This is
+#             the variant usable in restricted VMs and containers.
+#   vm-nic -- VPP binds the PCI addresses in vpp_pci_devices
+#             (virtio NICs of the VM) through vpp_uio_driver.
+dpdk_mode: no-pci
+vpp_uio_driver: vfio-pci
+# A VM without a vIOMMU needs vfio in noiommu mode to bind devices.
+vpp_vfio_noiommu: true
+vpp_pci_devices: []
+#   - "0000:00:05.0"
+
+# 2MB hugepages; 1024 (2 GiB) is the original flexiEdge default.
+vpp_nr_hugepages: 1024
+
+# startup.conf cpu section. Empty vpp_workers renders main-core only.
+vpp_main_core: 0
+vpp_workers: ""
+
+# reflexion-agent binary installed by the playbook. Build it with
+# `cargo build --release -p reflexion-agent` (crate: agent/) and
+# point this at the result, or pre-place the binary on the target
+# and set reflexion_agent_src to "" to skip the copy.
+reflexion_agent_src: "{{ playbook_dir }}/../../agent/target/release/reflexion-agent"
+reflexion_agent_bin: /usr/local/bin/reflexion-agent

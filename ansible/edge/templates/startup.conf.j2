@@ -1,0 +1,67 @@
+## reflexion edge -- VPP startup configuration
+## Modelled on the original flexiEdge: the packaged VPP defaults,
+## plus the sections the original relies on (linux-cp for the
+## FRR/kernel route sync, an explicit dpdk section, hugepages via
+## sysctl). In the original the dpdk section is rewritten by the
+## agent at router start; here it is rendered by Ansible from the
+## dpdk_mode variable and stays fixed until the playbook re-runs.
+
+unix {
+  nodaemon
+  log /var/log/vpp/vpp.log
+  full-coredump
+  cli-listen /run/vpp/cli.sock
+  gid vpp
+}
+
+api-trace {
+  on
+}
+
+api-segment {
+  gid vpp
+}
+
+socksvr {
+  default
+}
+
+cpu {
+  main-core {{ vpp_main_core }}
+{% if vpp_workers %}
+  corelist-workers {{ vpp_workers }}
+{% endif %}
+}
+
+buffers {
+  buffers-per-numa 131072
+  default data-size 2048
+  page-size default
+}
+
+dpdk {
+{% if dpdk_mode == 'no-pci' %}
+  ## Variant no-pci: grab nothing; interfaces come from tap /
+  ## af_packet / virtio-user at runtime.
+  no-pci
+{% else %}
+  ## Variant vm-nic: bind only the listed VM NICs (whitelist, the
+  ## same shape the original agent generates at router start).
+  uio-driver {{ vpp_uio_driver }}
+{% for pci in vpp_pci_devices %}
+  dev {{ pci }}
+{% endfor %}
+{% endif %}
+}
+
+plugins {
+  ## Route sync FRR -> kernel FIB -> VPP FIB (design section on
+  ## linux-cp). The agent's `lcp create` lines assume these.
+  plugin linux_cp_plugin.so { enable }
+  plugin linux_nl_plugin.so { enable }
+}
+
+logging {
+  default-log-level info
+  default-syslog-log-level info
+}
