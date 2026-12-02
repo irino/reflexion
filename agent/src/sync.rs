@@ -20,7 +20,7 @@
 //! names are resolved through the target as well.
 
 use crate::applier::{AppliedState, Applier, ApplyError};
-use crate::edge::{translate, EdgePlan};
+use crate::edge::{translate_with_plane, ControlPlane, EdgePlan};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
@@ -109,9 +109,10 @@ impl PlanTarget for FileTarget {
 /// Renders a plan the way the `plan` subcommand prints it.
 pub fn render_plan(plan: &EdgePlan) -> String {
     let mut out = String::new();
-    let sections: [(&str, &Vec<String>); 5] = [
+    let sections: [(&str, &Vec<String>); 6] = [
         ("vpp cli", &plan.vpp_cli),
         ("frr config", &plan.frr_config),
+        ("zebra-rs config", &plan.routing_yaml),
         ("vpp api", &plan.vpp_api),
         ("host config", &plan.host_config),
         ("notes", &plan.notes),
@@ -167,16 +168,28 @@ pub struct SyncReport {
 pub struct SyncEngine {
     applier: Applier,
     target: Mutex<Box<dyn PlanTarget>>,
+    plane: ControlPlane,
 }
 
 impl SyncEngine {
-    /// An engine over `state_dir` with the bundled [`FileTarget`].
+    /// An engine over `state_dir` with the bundled
+    /// [`FileTarget`] and the FRR control plane.
     pub fn new(state_dir: impl AsRef<std::path::Path>) -> Result<Self, ApplyError> {
+        Self::with_plane(state_dir, ControlPlane::Frr)
+    }
+
+    /// An engine over `state_dir` with the bundled
+    /// [`FileTarget`] and the given control plane.
+    pub fn with_plane(
+        state_dir: impl AsRef<std::path::Path>,
+        plane: ControlPlane,
+    ) -> Result<Self, ApplyError> {
         let applier = Applier::new(&state_dir)?;
         let target = FileTarget::new(state_dir)?;
         Ok(SyncEngine {
             applier,
             target: Mutex::new(Box::new(target)),
+            plane,
         })
     }
 
@@ -186,7 +199,13 @@ impl SyncEngine {
         SyncEngine {
             applier,
             target: Mutex::new(target),
+            plane: ControlPlane::Frr,
         }
+    }
+
+    /// The control plane this engine translates for.
+    pub fn plane(&self) -> ControlPlane {
+        self.plane
     }
 
     /// The underlying state store (version bookkeeping, router
@@ -213,7 +232,8 @@ impl SyncEngine {
         // translation: several verbs cannot render without
         // the VPP name of the interfaces they touch.
         let names = target.interface_names(&collect_dev_ids(desired));
-        let new_plan = translate(desired, &names).map_err(|err| err.to_string())?;
+        let new_plan =
+            translate_with_plane(desired, &names, self.plane).map_err(|err| err.to_string())?;
 
         if full_sync || force_full {
             if let Err(err) = target.apply_full(&new_plan) {
@@ -360,6 +380,7 @@ pub fn collect_dev_ids(requests: &[Value]) -> Vec<String> {
 fn plan_is_empty(plan: &EdgePlan) -> bool {
     plan.vpp_cli.is_empty()
         && plan.frr_config.is_empty()
+        && plan.routing_yaml.is_empty()
         && plan.vpp_api.is_empty()
         && plan.host_config.is_empty()
 }
@@ -477,22 +498,27 @@ pub fn diff_plans(old: &EdgePlan, new: &EdgePlan) -> (EdgePlan, EdgePlan) {
     }
     let (vpp_cli, retract_cli) = diff_lines(&old.vpp_cli, &new.vpp_cli);
     let (frr_config, retract_frr) = diff_lines(&old.frr_config, &new.frr_config);
+    let (routing_yaml, retract_yaml) = diff_lines(&old.routing_yaml, &new.routing_yaml);
     let (vpp_api, retract_api) = diff_lines(&old.vpp_api, &new.vpp_api);
     let (host_config, retract_host) = diff_lines(&old.host_config, &new.host_config);
     (
         EdgePlan {
             vpp_cli,
             frr_config,
+            routing_yaml,
             vpp_api,
             host_config,
             notes: Vec::new(),
+            ..Default::default()
         },
         EdgePlan {
             vpp_cli: retract_cli,
             frr_config: retract_frr,
+            routing_yaml: retract_yaml,
             vpp_api: retract_api,
             host_config: retract_host,
             notes: Vec::new(),
+            ..Default::default()
         },
     )
 }

@@ -1,12 +1,12 @@
 [Unit]
 Description=reflexion edge agent
 Documentation=https://github.com/irino/reflexion
-After=network-online.target vpp.service frr.service
-Wants=network-online.target vpp.service frr.service
+After=network-online.target vpp.service {{ 'zebra-rs.service' if edge_control_plane == 'zebrars' else 'frr.service' }}
+Wants=network-online.target vpp.service {{ 'zebra-rs.service' if edge_control_plane == 'zebrars' else 'frr.service' }}
 
 [Service]
 Type=simple
-ExecStart={{ reflexion_agent_bin }} run
+ExecStart={{ reflexion_agent_bin }} run{% if edge_control_plane == 'zebrars' %} --plane zebrars{% endif %}
 Restart=on-failure
 RestartSec=5
 # The agent keeps its registration state and the last applied plan
@@ -15,7 +15,7 @@ StateDirectory=reflexion-agent
 Environment=REFLEXION_AGENT_STATE=%S/reflexion-agent
 # Re-applying the saved plan after a VPP restart is the agent's own
 # job (it watches the VPP API socket); systemd only orders the boot:
-# vpp -> frr -> agent.
+# vpp -> routing daemon (frr or zebra-rs) -> agent.
 
 [Install]
 WantedBy=multi-user.target

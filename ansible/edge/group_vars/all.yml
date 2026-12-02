@@ -40,3 +40,19 @@ vpp_workers: ""
 # and set reflexion_agent_src to "" to skip the copy.
 reflexion_agent_src: "{{ playbook_dir }}/../../agent/target/release/reflexion-agent"
 reflexion_agent_bin: /usr/local/bin/reflexion-agent
+
+# Routing control plane: "frr" (default, the original flexiEdge
+# daemon set) or "zebrars". The dataplane (VPP + linux-cp) is the
+# same either way; only the routing daemon and the language the
+# agent configures it in change (vtysh text vs zebra-rs YAML).
+# The agent is told via --plane in its systemd unit.
+edge_control_plane: frr
+
+# zebra-rs, when selected: a pinned .deb from the project's
+# GitHub releases. The asset name follows the project's
+# packaging convention (zebra-rs_<version>-<codename>_<arch>.deb);
+# confirm the tag and asset name against the release page when
+# bumping zebrars_version (first confirmation is Phase 6 work).
+zebrars_version: "26.11.4"
+zebrars_release_tag: "v{{ zebrars_version }}"
+zebrars_deb_url: "https://github.com/zebra-rs/zebra-rs/releases/download/{{ zebrars_release_tag }}/zebra-rs_{{ zebrars_version }}-resolute_{{ 'arm64' if ansible_architecture == 'aarch64' else 'amd64' }}.deb"

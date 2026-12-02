@@ -2,7 +2,8 @@
 # reflexion edge teardown -- undo setup.yml.
 #
 # Stops and removes reflexion-agent, VPP (FD.io packages, repo and
-# pin) and FRR. Set reflexion_purge_configs=true to also delete
+# pin) and the routing daemon (FRR, or zebra-rs when the host was
+# set up with edge_control_plane=zebrars). Set reflexion_purge_configs=true to also delete
 # /etc/vpp and /etc/frr; by default the rendered startup.conf and
 # frr.conf are removed but the directories (and the .baseline copy)
 # are left in place.
@@ -27,7 +28,7 @@
         - /etc/systemd/system/reflexion-agent.service
         - "{{ reflexion_agent_bin }}"
 
-    - name: Stop and disable VPP and FRR
+    - name: Stop and disable VPP and the routing daemon
       ansible.builtin.systemd:
         name: "{{ item }}"
         state: stopped
@@ -35,6 +36,7 @@
       loop:
         - vpp
         - frr
+        - zebra-rs
       failed_when: false
 
     - name: Unhold the VPP packages
@@ -44,9 +46,9 @@
       loop: "{{ vpp_packages }}"
       failed_when: false
 
-    - name: Remove the VPP and FRR packages
+    - name: Remove the VPP, FRR and zebra-rs packages
       ansible.builtin.apt:
-        name: "{{ vpp_packages + ['frr'] }}"
+        name: "{{ vpp_packages + ['frr', 'zebra-rs'] }}"
         state: absent
         purge: true
         autoremove: true

@@ -93,13 +93,24 @@ async fn main() -> ExitCode {
             let Some(identity) = load_identity(&config) else {
                 return ExitCode::FAILURE;
             };
-            let engine = match reflexion_agent::sync::SyncEngine::new(&config.state_dir) {
-                Ok(engine) => engine,
-                Err(err) => {
-                    eprintln!("cannot open state dir: {err}");
-                    return ExitCode::FAILURE;
-                }
+            let plane = match option(&options, "plane") {
+                Some(text) => match reflexion_agent::edge::ControlPlane::parse(text) {
+                    Some(plane) => plane,
+                    None => {
+                        eprintln!("--plane expects frr or zebrars, got {text}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => reflexion_agent::edge::ControlPlane::Frr,
             };
+            let engine =
+                match reflexion_agent::sync::SyncEngine::with_plane(&config.state_dir, plane) {
+                    Ok(engine) => engine,
+                    Err(err) => {
+                        eprintln!("cannot open state dir: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                };
             let broker = option(&options, "broker");
             let mut backoff = Duration::from_secs(1);
             loop {
@@ -198,7 +209,17 @@ async fn main() -> ExitCode {
                     }
                 }
             }
-            match reflexion_agent::edge::translate(&requests, &names) {
+            let plane = match option(&options, "plane") {
+                Some(text) => match reflexion_agent::edge::ControlPlane::parse(text) {
+                    Some(plane) => plane,
+                    None => {
+                        eprintln!("--plane expects frr or zebrars, got {text}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => reflexion_agent::edge::ControlPlane::Frr,
+            };
+            match reflexion_agent::edge::translate_with_plane(&requests, &names, plane) {
                 Ok(plan) => {
                     println!("# vpp cli");
                     for line in &plan.vpp_cli {
@@ -206,6 +227,10 @@ async fn main() -> ExitCode {
                     }
                     println!("# frr config");
                     for line in &plan.frr_config {
+                        println!("{line}");
+                    }
+                    println!("# zebra-rs config");
+                    for line in &plan.routing_yaml {
                         println!("{line}");
                     }
                     println!("# vpp api");

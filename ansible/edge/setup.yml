@@ -5,9 +5,14 @@
 #   1. VPP (FD.io packagecloud, pinned daily -- see group_vars)
 #      with linux-cp and a startup.conf in one of two DPDK
 #      variants (no-pci / vm-nic).
-#   2. FRR (Ubuntu 26.04 archive) with the daemons the original
-#      flexiEdge runs: zebra, bgpd, ospfd, staticd.
-#   3. reflexion-agent (systemd unit, ordered after vpp and frr).
+#   2. The routing control plane (edge_control_plane):
+#      "frr"     -- FRR (Ubuntu 26.04 archive) with the daemons the
+#                   original flexiEdge runs: zebra, bgpd, ospfd,
+#                   staticd.
+#      "zebrars" -- zebra-rs (pinned .deb from its GitHub releases),
+#                   a single daemon the agent configures with YAML.
+#   3. reflexion-agent (systemd unit, ordered after vpp and the
+#      control plane's daemon).
 #
 # Usage:
 #   ansible-playbook -i <inventory> setup.yml
@@ -129,6 +134,7 @@
       ansible.builtin.apt:
         name: frr
         state: present
+      when: edge_control_plane == 'frr'
 
     - name: Enable the daemons the original flexiEdge runs
       ansible.builtin.lineinfile:
@@ -141,6 +147,7 @@
         - ospfd
         - staticd
       notify: Restart frr
+      when: edge_control_plane == 'frr'
 
     - name: Use one integrated frr.conf (the agent writes a single config text)
       ansible.builtin.lineinfile:
@@ -148,12 +155,43 @@
         regexp: "^#?\\s*service integrated-vtysh-config"
         line: "service integrated-vtysh-config"
       notify: Restart frr
+      when: edge_control_plane == 'frr'
 
     - name: Enable and start FRR
       ansible.builtin.systemd:
         name: frr
         enabled: true
         state: started
+      when: edge_control_plane == 'frr'
+
+    # ------------------------------------------------------ zebra-rs
+    - name: Download the pinned zebra-rs package
+      ansible.builtin.get_url:
+        url: "{{ zebrars_deb_url }}"
+        dest: "/tmp/zebra-rs_{{ zebrars_version }}.deb"
+        mode: "0644"
+      when: edge_control_plane == 'zebrars'
+
+    - name: Install zebra-rs
+      ansible.builtin.apt:
+        deb: "/tmp/zebra-rs_{{ zebrars_version }}.deb"
+        state: present
+      when: edge_control_plane == 'zebrars'
+
+    - name: Ensure the zebra-rs configuration file exists
+      ansible.builtin.file:
+        path: /etc/zebra-rs/zebra-rs.conf
+        state: touch
+        mode: "0644"
+      when: edge_control_plane == 'zebrars'
+
+    - name: Enable and start zebra-rs
+      ansible.builtin.systemd:
+        name: zebra-rs
+        enabled: true
+        state: started
+        daemon_reload: true
+      when: edge_control_plane == 'zebrars'
 
     # -------------------------------------------------- reflexion-agent
     - name: Check the agent binary source exists

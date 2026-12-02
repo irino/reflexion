@@ -5,10 +5,11 @@ in a **VM**. Three pieces, in boot order:
 
 1. **VPP** from the FD.io packagecloud repository, with linux-cp for
    the FRR -> kernel FIB -> VPP FIB route sync.
-2. **FRR** from the Ubuntu 26.04 archive (10.5.x), with the daemons
-   the original flexiEdge runs: `zebra`, `bgpd`, `ospfd`, `staticd`,
-   and one integrated `/etc/frr/frr.conf`.
-3. **reflexion-agent** as a systemd unit ordered after VPP and FRR.
+2. **The routing control plane**, selectable with
+   `edge_control_plane` (see below): FRR by default, or zebra-rs.
+   The dataplane (VPP + linux-cp) is identical either way.
+3. **reflexion-agent** as a systemd unit ordered after VPP and the
+   control plane's daemon.
 
 ## VPP version: pinned daily
 
@@ -23,6 +24,28 @@ to `2702` and drop the pin.
 
 DPDK is the copy bundled with VPP (`vpp-plugin-dpdk`), not the
 Ubuntu archive's DPDK, to avoid version-combination surprises.
+
+## Control plane: FRR or zebra-rs
+
+`edge_control_plane` in `group_vars/all.yml` (or `-e
+edge_control_plane=zebrars`) selects the routing daemon:
+
+- `frr` (default) -- **FRR** from the Ubuntu 26.04 archive
+  (10.5.x), with the daemons the original flexiEdge runs:
+  `zebra`, `bgpd`, `ospfd`, `staticd`, and one integrated
+  `/etc/frr/frr.conf`. The agent configures it with vtysh text.
+- `zebrars` -- **zebra-rs**, a single daemon installed from the
+  pinned `.deb` in its GitHub releases (`zebrars_version`,
+  currently 26.11.4; the release tag and asset name follow the
+  project's packaging convention and are confirmed on first
+  real use). The agent is started with `--plane zebrars` and
+  configures it with zebra-rs's YAML (`vtyctl apply` form);
+  routes still reach VPP through the kernel FIB and linux-cp,
+  since zebra-rs installs routes with ordinary netlink.
+
+Switching the plane on a live host is a re-run of the playbook
+plus a re-sync: the agent detects the plane change in its
+applied state and converges with a full apply.
 
 ## DPDK variants
 
@@ -56,7 +79,7 @@ The agent service is enabled but expects a prior
 `/var/lib/reflexion-agent`). Re-applying the saved plan after a VPP
 restart is the agent's own job (VPP API socket watchdog, part of the
 applier work); systemd only guarantees the boot order
-vpp -> frr -> agent.
+vpp -> routing daemon -> agent.
 
 ## Not yet verified
 

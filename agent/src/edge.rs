@@ -43,9 +43,51 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::fmt;
 
+/// The routing control plane the plan's routing
+/// configuration targets. The dataplane (VPP, linux-cp) is
+/// the same either way; only the routing daemon and its
+/// configuration language differ.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ControlPlane {
+    /// FRR, configured with vtysh text (the original edge's
+    /// daemon).
+    #[default]
+    Frr,
+    /// zebra-rs, configured with its YANG-shaped YAML
+    /// (`vtyctl apply`).
+    ZebraRs,
+}
+
+impl ControlPlane {
+    /// Parses the `--plane` spellings (`frr`, `zebrars`).
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "frr" => Some(ControlPlane::Frr),
+            "zebrars" | "zebra-rs" => Some(ControlPlane::ZebraRs),
+            _ => None,
+        }
+    }
+
+    /// The `--plane` spelling.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ControlPlane::Frr => "frr",
+            ControlPlane::ZebraRs => "zebrars",
+        }
+    }
+}
+
 /// A translated edge configuration.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EdgePlan {
+    /// The control plane `frr_config` / `routing_yaml`
+    /// target.
+    #[serde(default)]
+    pub plane: ControlPlane,
+    /// zebra-rs YAML configuration lines (empty unless the
+    /// plane is zebra-rs).
+    #[serde(default)]
+    pub routing_yaml: Vec<String>,
     /// VPP CLI commands in application order.
     pub vpp_cli: Vec<String>,
     /// Routing-daemon configuration lines (FRR text format).
@@ -175,9 +217,49 @@ struct Tunnel {
 /// a live edge in Phase 6.
 const FRR_NAME_PREFIX: &str = "flexiwan";
 
+/// One zebra-rs OSPF area interface entry.
+struct ZebraOspfIface {
+    if_name: String,
+    network_type: Option<String>,
+    cost: Option<u64>,
+}
+
+/// One zebra-rs policy entry (a routing filter group or the
+/// filter's default rule).
+struct ZebraPolicyEntry {
+    action: String,
+    prefix_set: Option<String>,
+}
+
+/// The zebra-rs BGP state of a request set.
+struct ZebraBgp {
+    asn: u64,
+    router_id: Option<String>,
+    neighbors: Vec<BgpNeighbor>,
+    networks: Vec<String>,
+    redistribute_ospf: bool,
+}
+
 /// Mutable translation state for one request set.
 struct Translator {
+    plane: ControlPlane,
     ifaces: Vec<Iface>,
+    /// zebra-rs static routes: (prefix, gateway, host
+    /// interface when the route names a device).
+    zebra_static: Vec<(String, String, Option<String>)>,
+    /// zebra-rs OSPF router-id.
+    zebra_ospf_router_id: Option<String>,
+    /// zebra-rs OSPF redistributed protocols, in order.
+    zebra_ospf_redistribute: Vec<String>,
+    /// zebra-rs OSPF areas in first-seen order, each with
+    /// its interface entries.
+    zebra_ospf_areas: Vec<(String, Vec<ZebraOspfIface>)>,
+    /// zebra-rs BGP state, when a routing-bgp verb ran.
+    zebra_bgp: Option<ZebraBgp>,
+    /// zebra-rs prefix sets: (name, prefixes).
+    zebra_prefix_sets: Vec<(String, Vec<String>)>,
+    /// zebra-rs policies: (filter name, entries).
+    zebra_policies: Vec<(String, Vec<ZebraPolicyEntry>)>,
     vpp_cli: Vec<String>,
     vpp_api: Vec<String>,
     host_config: Vec<String>,
@@ -232,6 +314,14 @@ struct Translator {
 impl Default for Translator {
     fn default() -> Self {
         Translator {
+            plane: ControlPlane::Frr,
+            zebra_static: Vec::new(),
+            zebra_ospf_router_id: None,
+            zebra_ospf_redistribute: Vec::new(),
+            zebra_ospf_areas: Vec::new(),
+            zebra_bgp: None,
+            zebra_prefix_sets: Vec::new(),
+            zebra_policies: Vec::new(),
             ifaces: Vec::new(),
             vpp_cli: Vec::new(),
             vpp_api: Vec::new(),
@@ -258,6 +348,17 @@ impl Default for Translator {
             nat_feature_done: false,
             vxlan_port: None,
             switches: Vec::new(),
+        }
+    }
+}
+
+impl Translator {
+    /// A translator for one request set, rendering routing
+    /// configuration for `plane`.
+    fn with_plane(plane: ControlPlane) -> Self {
+        Translator {
+            plane,
+            ..Default::default()
         }
     }
 }
@@ -400,7 +501,56 @@ impl Translator {
         Ok(())
     }
 
+    /// The zebra-rs form of `add-ospf-interface`: an entry
+    /// in the area's interface list, keyed by the linux-cp
+    /// host name. `priority` has no confirmed zebra-rs leaf
+    /// and is noted; a missing area defaults to the backbone
+    /// (the FRR form leaves the interface's area to network
+    /// statements this translator does not emit either).
+    fn add_ospf_interface_zebra(&mut self, params: &Value) -> Result<(), EdgeError> {
+        let dev_id = str_field(params, "dev_id")?;
+        let host_name = self.host_name_for(dev_id)?;
+        let area = params
+            .get("area")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty());
+        let cost = params.get("cost").and_then(Value::as_u64);
+        let network_type = params
+            .get("networkType")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(kebab_network_type);
+        let priority = params.get("priority").and_then(Value::as_u64);
+        if area.is_none() && cost.is_none() && network_type.is_none() && priority.is_none() {
+            return Err(EdgeError::Invalid(format!(
+                "add-ospf-interface for {dev_id} carries no OSPF settings"
+            )));
+        }
+        if area.is_none() {
+            self.notes.push(format!(
+                "add-ospf-interface {dev_id}: no area given; zebra-rs entry placed in area 0.0.0.0"
+            ));
+        }
+        if priority.is_some() {
+            self.notes.push(format!(
+                "add-ospf-interface {dev_id}: priority has no confirmed zebra-rs leaf; skipped"
+            ));
+        }
+        self.zebra_ospf_add_iface(
+            area.unwrap_or("0.0.0.0"),
+            ZebraOspfIface {
+                if_name: host_name,
+                network_type,
+                cost,
+            },
+        );
+        Ok(())
+    }
+
     fn add_ospf_interface(&mut self, params: &Value) -> Result<(), EdgeError> {
+        if self.plane == ControlPlane::ZebraRs {
+            return self.add_ospf_interface_zebra(params);
+        }
         let dev_id = str_field(params, "dev_id")?;
         let host_name = self.host_name_for(dev_id)?;
         let mut lines = Vec::new();
@@ -417,10 +567,7 @@ impl Translator {
         }
         if let Some(network) = params.get("networkType").and_then(Value::as_str) {
             if !network.is_empty() {
-                lines.push(format!(
-                    " ip ospf network {}",
-                    network.to_lowercase().replace('_', "-")
-                ));
+                lines.push(format!(" ip ospf network {}", kebab_network_type(network)));
             }
         }
         if lines.is_empty() {
@@ -439,7 +586,72 @@ impl Translator {
         Ok(())
     }
 
+    /// Records a zebra-rs OSPF redistribution source,
+    /// deduplicated, in first-seen order.
+    fn zebra_redistribute_ospf(&mut self, proto: &str) {
+        if !self.zebra_ospf_redistribute.iter().any(|p| p == proto) {
+            self.zebra_ospf_redistribute.push(proto.to_string());
+        }
+    }
+
+    /// Adds one zebra-rs OSPF area interface entry, grouping
+    /// by area in first-seen order.
+    fn zebra_ospf_add_iface(&mut self, area: &str, entry: ZebraOspfIface) {
+        match self.zebra_ospf_areas.iter_mut().find(|(id, _)| id == area) {
+            Some((_, ifaces)) => ifaces.push(entry),
+            None => self.zebra_ospf_areas.push((area.to_string(), vec![entry])),
+        }
+    }
+
+    /// The zebra-rs form of `add-route` / `remove-route`.
+    /// zebra-rs configuration is declarative — a set describes
+    /// the whole desired state — so a removal is expressed by
+    /// the route's absence, and an interface-only route (whose
+    /// nexthop zebra-rs cannot key) is noted, not rendered.
+    fn add_route_zebra(&mut self, params: &Value, remove: bool) -> Result<(), EdgeError> {
+        let addr = str_field(params, "addr")?;
+        if remove {
+            self.notes.push(format!(
+                "remove-route {addr}: zebra-rs config is declarative; the route is omitted"
+            ));
+            return Ok(());
+        }
+        let via = params.get("via").and_then(Value::as_str).unwrap_or("");
+        let mut host = None;
+        if let Some(dev_id) = params
+            .get("dev_id")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+        {
+            host = Some(self.host_name_for(dev_id)?);
+        }
+        if via.is_empty() && host.is_none() {
+            return Err(EdgeError::Invalid(format!(
+                "add-route {addr} has neither a gateway nor an interface"
+            )));
+        }
+        if via.is_empty() {
+            self.notes.push(format!(
+                "add-route {addr}: interface-only static routes have no zebra-rs YAML form yet; skipped"
+            ));
+            return Ok(());
+        }
+        if params
+            .get("redistributeViaOSPF")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            self.zebra_redistribute_ospf("static");
+        }
+        self.zebra_static
+            .push((addr.to_string(), via.to_string(), host));
+        Ok(())
+    }
+
     fn add_route(&mut self, params: &Value, remove: bool) -> Result<(), EdgeError> {
+        if self.plane == ControlPlane::ZebraRs {
+            return self.add_route_zebra(params, remove);
+        }
         let addr = str_field(params, "addr")?;
         let via = params.get("via").and_then(Value::as_str).unwrap_or("");
         let mut line = format!("{}ip route {addr}", if remove { "no " } else { "" });
@@ -871,16 +1083,28 @@ impl Translator {
         // loopback's Linux pair, as on the original edge.
         match routing {
             "ospf" => {
-                let mut lines = vec![" ip ospf network point-to-point".to_string()];
-                if let Some(cost) = lb.get("ospf-cost").and_then(Value::as_u64) {
-                    lines.push(format!(" ip ospf cost {cost}"));
-                }
-                self.frr_interfaces.push((host.clone(), lines));
                 let area = lb
                     .get("ospf-area")
                     .and_then(Value::as_str)
                     .unwrap_or("0.0.0.0");
-                self.frr_ospf.push(format!(" network {addr} area {area}"));
+                let cost = lb.get("ospf-cost").and_then(Value::as_u64);
+                if self.plane == ControlPlane::ZebraRs {
+                    self.zebra_ospf_add_iface(
+                        area,
+                        ZebraOspfIface {
+                            if_name: host.clone(),
+                            network_type: Some("point-to-point".to_string()),
+                            cost,
+                        },
+                    );
+                } else {
+                    let mut lines = vec![" ip ospf network point-to-point".to_string()];
+                    if let Some(cost) = cost {
+                        lines.push(format!(" ip ospf cost {cost}"));
+                    }
+                    self.frr_interfaces.push((host.clone(), lines));
+                    self.frr_ospf.push(format!(" network {addr} area {area}"));
+                }
             }
             "bgp" => {
                 self.notes.push(format!(
@@ -957,6 +1181,28 @@ impl Translator {
     /// BGP redistribution, custom lines) for the
     /// `router ospf` block.
     fn add_ospf(&mut self, params: &Value) {
+        if self.plane == ControlPlane::ZebraRs {
+            if let Some(router_id) = params
+                .get("routerId")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+            {
+                self.zebra_ospf_router_id = Some(router_id.to_string());
+            }
+            if params
+                .get("redistributeBgp")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                self.zebra_redistribute_ospf("bgp");
+            }
+            for line in custom_lines(params) {
+                self.notes.push(format!(
+                    "add-ospf: custom FRR line has no zebra-rs equivalent; skipped: {line}"
+                ));
+            }
+            return;
+        }
         if let Some(router_id) = params
             .get("routerId")
             .and_then(Value::as_str)
@@ -979,6 +1225,14 @@ impl Translator {
     /// `add-routing-general`: verbatim global FRR lines
     /// (the request carries only `custom`).
     fn add_routing_general(&mut self, params: &Value) {
+        if self.plane == ControlPlane::ZebraRs {
+            for line in custom_lines(params) {
+                self.notes.push(format!(
+                    "add-routing-general: verbatim FRR line has no zebra-rs equivalent; skipped: {line}"
+                ));
+            }
+            return;
+        }
         self.frr_general.extend(custom_lines(params));
     }
 
@@ -992,67 +1246,13 @@ impl Translator {
     /// final, matchless entry. A filter without a
     /// default rule is invalid, as on the original edge.
     fn add_routing_filter(&mut self, params: &Value) -> Result<(), EdgeError> {
-        let name = str_field(params, "name")?;
-        let description = params
-            .get("description")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let rules = params
-            .get("rules")
-            .and_then(Value::as_array)
-            .ok_or_else(|| {
-                EdgeError::Invalid(format!("add-routing-filter {name} without rules"))
-            })?;
-        struct Rule {
-            route: String,
-            action: String,
-            next_hop: String,
-            priority: u64,
-            custom: Vec<String>,
+        if self.plane == ControlPlane::ZebraRs {
+            return self.add_routing_filter_zebra(params);
         }
-        let mut parsed = Vec::new();
-        for rule in rules {
-            parsed.push(Rule {
-                route: str_field(rule, "route")?.to_string(),
-                action: rule
-                    .get("action")
-                    .and_then(Value::as_str)
-                    .unwrap_or("deny")
-                    .to_string(),
-                next_hop: rule
-                    .get("nextHop")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                priority: rule.get("priority").and_then(Value::as_u64).unwrap_or(0),
-                custom: custom_lines(rule),
-            });
-        }
-        parsed.sort_by_key(|rule| rule.priority);
-        let Some(default_pos) = parsed.iter().position(|rule| rule.route == "0.0.0.0/0") else {
-            return Err(EdgeError::Invalid(format!(
-                "routing filter {name} has no default (0.0.0.0/0) rule"
-            )));
-        };
-        let default_rule = parsed.remove(default_pos);
-        // (action, next hop, custom lines, routes)
-        let mut groups: Vec<(String, String, Vec<String>, Vec<String>)> = Vec::new();
-        for rule in parsed {
-            let can_group = matches!(
-                groups.last(),
-                Some((action, next_hop, custom, _))
-                    if *action == rule.action
-                        && *next_hop == rule.next_hop
-                        && *custom == rule.custom
-            );
-            if can_group {
-                groups.last_mut().unwrap().3.push(rule.route);
-            } else {
-                groups.push((rule.action, rule.next_hop, rule.custom, vec![rule.route]));
-            }
-        }
+        let parsed = parse_filter_groups(params)?;
+        let name = &parsed.name;
         let mut seq = 5u64;
-        for (idx, (action, next_hop, custom, routes)) in groups.iter().enumerate() {
+        for (idx, (action, next_hop, custom, routes)) in parsed.groups.iter().enumerate() {
             let acl = format!("rm_{name}_group_{idx}");
             for route in routes {
                 self.frr_prefix_lists
@@ -1060,7 +1260,7 @@ impl Translator {
             }
             self.route_map_entry(RouteMapEntry {
                 name,
-                description,
+                description: &parsed.description,
                 action,
                 seq,
                 acl: Some(&acl),
@@ -1069,15 +1269,64 @@ impl Translator {
             });
             seq += 5;
         }
+        let (action, next_hop, custom) = &parsed.default_rule;
         self.route_map_entry(RouteMapEntry {
             name,
-            description,
-            action: &default_rule.action,
+            description: &parsed.description,
+            action,
             seq,
             acl: None,
-            next_hop: &default_rule.next_hop,
-            custom: &default_rule.custom,
+            next_hop,
+            custom,
         });
+        Ok(())
+    }
+
+    /// The zebra-rs form of `add-routing-filter`: each
+    /// group becomes a prefix set plus one policy entry, and
+    /// the default rule becomes the final, matchless entry —
+    /// the same grouping as the FRR form. `set ip next-hop`
+    /// and custom lines have no confirmed zebra-rs policy
+    /// form and are noted, not rendered.
+    fn add_routing_filter_zebra(&mut self, params: &Value) -> Result<(), EdgeError> {
+        let parsed = parse_filter_groups(params)?;
+        let name = parsed.name.clone();
+        let mut entries = Vec::new();
+        for (idx, (action, next_hop, custom, routes)) in parsed.groups.iter().enumerate() {
+            let set_name = format!("rm_{name}_group_{idx}");
+            self.zebra_prefix_sets
+                .push((set_name.clone(), routes.clone()));
+            if !next_hop.is_empty() {
+                self.notes.push(format!(
+                    "add-routing-filter {name}: set next-hop {next_hop} has no confirmed zebra-rs policy form; skipped"
+                ));
+            }
+            for line in custom {
+                self.notes.push(format!(
+                    "add-routing-filter {name}: custom FRR line has no zebra-rs equivalent; skipped: {line}"
+                ));
+            }
+            entries.push(ZebraPolicyEntry {
+                action: policy_action(action),
+                prefix_set: Some(set_name),
+            });
+        }
+        let (action, next_hop, custom) = &parsed.default_rule;
+        if !next_hop.is_empty() {
+            self.notes.push(format!(
+                "add-routing-filter {name}: set next-hop {next_hop} has no confirmed zebra-rs policy form; skipped"
+            ));
+        }
+        for line in custom {
+            self.notes.push(format!(
+                "add-routing-filter {name}: custom FRR line has no zebra-rs equivalent; skipped: {line}"
+            ));
+        }
+        entries.push(ZebraPolicyEntry {
+            action: policy_action(action),
+            prefix_set: None,
+        });
+        self.zebra_policies.push((name, entries));
         Ok(())
     }
 
@@ -1112,62 +1361,12 @@ impl Translator {
         self.frr_route_maps.push("!".to_string());
     }
 
-    /// `add-routing-bgp`: the `router bgp` block,
-    /// following the original agent's vtysh sequence:
-    /// global knobs, neighbor definitions, then the IPv4
-    /// unicast address-family with the redistribution
-    /// skeleton, per-neighbor activation/filters and
-    /// networks. Neighbors of `routing: bgp` tunnels
-    /// built in the same set are appended automatically,
-    /// as the original agent appended its configured
-    /// tunnels.
-    fn add_routing_bgp(&mut self, params: &Value) -> Result<(), EdgeError> {
-        let asn = params
-            .get("localAsn")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| EdgeError::Invalid("add-routing-bgp without a localAsn".into()))?;
-        if let Some(existing) = self.frr_bgp_asn {
-            if existing != asn {
-                return Err(EdgeError::Invalid(format!(
-                    "add-routing-bgp with two different ASNs ({existing} and {asn})"
-                )));
-            }
-        }
-        self.frr_bgp_asn = Some(asn);
-        if !self.bgp_skeleton_done {
-            self.bgp_skeleton_done = true;
-            // The route-map the kernel redistribution in
-            // the address-family below points at. Its ACL
-            // accumulates prefixes at runtime; only the
-            // skeleton is configuration.
-            self.frr_route_maps.push(format!(
-                "route-map {FRR_NAME_PREFIX}-redist-bgp-rm permit 1"
-            ));
-            self.frr_route_maps.push(format!(
-                " match ip address {FRR_NAME_PREFIX}-redist-bgp-acl"
-            ));
-            self.frr_route_maps.push("!".to_string());
-        }
-        self.frr_bgp
-            .push(" bgp disable-ebgp-connected-route-check".to_string());
-        self.frr_bgp
-            .push(" no bgp ebgp-requires-policy".to_string());
-        if let Some(router_id) = params
-            .get("routerId")
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-        {
-            self.frr_bgp.push(format!(" bgp router-id {router_id}"));
-        }
-        if params
-            .get("bestPathMultipathRelax")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
-            self.frr_bgp
-                .push(" bgp bestpath as-path multipath-relax".to_string());
-        }
-
+    /// Parses the BGP neighbors of an `add-routing-bgp`
+    /// request: the configured neighbors, then the
+    /// neighbors of `routing: bgp` tunnels built earlier
+    /// in the same set, as the original agent appended
+    /// its configured tunnels.
+    fn parse_bgp_neighbors(&self, params: &Value) -> Result<Vec<BgpNeighbor>, EdgeError> {
         let mut neighbors: Vec<BgpNeighbor> = Vec::new();
         if let Some(list) = params.get("neighbors").and_then(Value::as_array) {
             for neighbor in list {
@@ -1232,6 +1431,70 @@ impl Translator {
                 });
             }
         }
+
+        Ok(neighbors)
+    }
+
+    /// `add-routing-bgp`: the `router bgp` block,
+    /// following the original agent's vtysh sequence:
+    /// global knobs, neighbor definitions, then the IPv4
+    /// unicast address-family with the redistribution
+    /// skeleton, per-neighbor activation/filters and
+    /// networks. Neighbors of `routing: bgp` tunnels
+    /// built in the same set are appended automatically,
+    /// as the original agent appended its configured
+    /// tunnels.
+    fn add_routing_bgp(&mut self, params: &Value) -> Result<(), EdgeError> {
+        if self.plane == ControlPlane::ZebraRs {
+            return self.add_routing_bgp_zebra(params);
+        }
+        let asn = params
+            .get("localAsn")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| EdgeError::Invalid("add-routing-bgp without a localAsn".into()))?;
+        if let Some(existing) = self.frr_bgp_asn {
+            if existing != asn {
+                return Err(EdgeError::Invalid(format!(
+                    "add-routing-bgp with two different ASNs ({existing} and {asn})"
+                )));
+            }
+        }
+        self.frr_bgp_asn = Some(asn);
+        if !self.bgp_skeleton_done {
+            self.bgp_skeleton_done = true;
+            // The route-map the kernel redistribution in
+            // the address-family below points at. Its ACL
+            // accumulates prefixes at runtime; only the
+            // skeleton is configuration.
+            self.frr_route_maps.push(format!(
+                "route-map {FRR_NAME_PREFIX}-redist-bgp-rm permit 1"
+            ));
+            self.frr_route_maps.push(format!(
+                " match ip address {FRR_NAME_PREFIX}-redist-bgp-acl"
+            ));
+            self.frr_route_maps.push("!".to_string());
+        }
+        self.frr_bgp
+            .push(" bgp disable-ebgp-connected-route-check".to_string());
+        self.frr_bgp
+            .push(" no bgp ebgp-requires-policy".to_string());
+        if let Some(router_id) = params
+            .get("routerId")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+        {
+            self.frr_bgp.push(format!(" bgp router-id {router_id}"));
+        }
+        if params
+            .get("bestPathMultipathRelax")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            self.frr_bgp
+                .push(" bgp bestpath as-path multipath-relax".to_string());
+        }
+
+        let neighbors = self.parse_bgp_neighbors(params)?;
 
         for neighbor in &neighbors {
             let ip = &neighbor.ip;
@@ -1315,6 +1578,103 @@ impl Translator {
         self.frr_bgp.push(" exit-address-family".to_string());
         for line in custom_lines(params) {
             self.frr_bgp.push(format!(" {line}"));
+        }
+        Ok(())
+    }
+
+    /// The zebra-rs form of `add-routing-bgp`: the BGP
+    /// section of the YAML document. Differences from the
+    /// FRR form, all noted in the plan: kernel and static
+    /// redistribution is direct (no route-map indirection),
+    /// and send-community, keepalive timers, custom lines
+    /// and multipath-relax have no confirmed zebra-rs leaf
+    /// yet (the hold timer maps to `timers.hold-time`).
+    fn add_routing_bgp_zebra(&mut self, params: &Value) -> Result<(), EdgeError> {
+        let asn = params
+            .get("localAsn")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| EdgeError::Invalid("add-routing-bgp without a localAsn".into()))?;
+        if let Some(existing) = &self.zebra_bgp {
+            if existing.asn != asn {
+                return Err(EdgeError::Invalid(format!(
+                    "add-routing-bgp with two different ASNs ({} and {asn})",
+                    existing.asn
+                )));
+            }
+        }
+        let router_id = params
+            .get("routerId")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        if params
+            .get("bestPathMultipathRelax")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            self.notes.push(
+                "add-routing-bgp: bgp bestpath as-path multipath-relax has no confirmed zebra-rs leaf; skipped"
+                    .to_string(),
+            );
+        }
+        for line in custom_lines(params) {
+            self.notes.push(format!(
+                "add-routing-bgp: custom FRR line has no zebra-rs equivalent; skipped: {line}"
+            ));
+        }
+        let neighbors = self.parse_bgp_neighbors(params)?;
+        for neighbor in &neighbors {
+            if neighbor.send_community.is_some() {
+                self.notes.push(format!(
+                    "add-routing-bgp: neighbor {} send-community has no confirmed zebra-rs leaf; skipped",
+                    neighbor.ip
+                ));
+            }
+            if neighbor.keepalive.is_some() {
+                self.notes.push(format!(
+                    "add-routing-bgp: neighbor {} keepalive timer has no confirmed zebra-rs leaf; skipped",
+                    neighbor.ip
+                ));
+            }
+            for line in &neighbor.custom {
+                self.notes.push(format!(
+                    "add-routing-bgp: neighbor {} custom FRR line has no zebra-rs equivalent; skipped: {line}",
+                    neighbor.ip
+                ));
+            }
+        }
+        let mut networks = Vec::new();
+        if let Some(list) = params.get("networks").and_then(Value::as_array) {
+            for network in list {
+                networks.push(str_field(network, "ipv4")?.to_string());
+            }
+        }
+        let redistribute_ospf = params
+            .get("redistributeOspf")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        self.notes.push(
+            "add-routing-bgp: zebra-rs redistributes kernel and static routes directly; the FRR route-map indirection is not reproduced"
+                .to_string(),
+        );
+        match &mut self.zebra_bgp {
+            Some(bgp) => {
+                if router_id.is_some() {
+                    bgp.router_id = router_id;
+                }
+                bgp.neighbors.extend(neighbors);
+                bgp.networks.extend(networks);
+                bgp.redistribute_ospf |= redistribute_ospf;
+            }
+            None => {
+                self.zebra_bgp = Some(ZebraBgp {
+                    asn,
+                    router_id,
+                    neighbors,
+                    networks,
+                    redistribute_ospf,
+                });
+            }
         }
         Ok(())
     }
@@ -2075,7 +2435,158 @@ impl Translator {
         Ok(())
     }
 
+    /// Composes the zebra-rs YAML document from the
+    /// accumulated routing state, in the shape `vtyctl
+    /// apply` accepts (prefix sets and policies first, then
+    /// the router sections).
+    fn zebra_yaml(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        if !self.zebra_prefix_sets.is_empty() {
+            out.push("prefix-set:".to_string());
+            for (name, prefixes) in &self.zebra_prefix_sets {
+                out.push(format!("- name: {name}"));
+                out.push("  prefixes:".to_string());
+                for prefix in prefixes {
+                    out.push(format!("  - prefix: {prefix}"));
+                }
+            }
+        }
+        if !self.zebra_policies.is_empty() {
+            out.push("policy:".to_string());
+            for (name, entries) in &self.zebra_policies {
+                out.push(format!("- name: {name}"));
+                out.push("  entry:".to_string());
+                for (idx, entry) in entries.iter().enumerate() {
+                    out.push(format!("  - number: {}", (idx + 1) * 10));
+                    out.push(format!("    action: {}", entry.action));
+                    if let Some(set) = &entry.prefix_set {
+                        out.push("    match:".to_string());
+                        out.push(format!("      prefix-set: {set}"));
+                    }
+                }
+            }
+        }
+        let has_ospf = self.zebra_ospf_router_id.is_some()
+            || !self.zebra_ospf_redistribute.is_empty()
+            || !self.zebra_ospf_areas.is_empty();
+        if self.zebra_static.is_empty() && !has_ospf && self.zebra_bgp.is_none() {
+            return out;
+        }
+        out.push("router:".to_string());
+        if !self.zebra_static.is_empty() {
+            out.push("  static:".to_string());
+            out.push("    ipv4:".to_string());
+            out.push("      route:".to_string());
+            for (prefix, via, host) in &self.zebra_static {
+                out.push(format!("      - prefix: {prefix}"));
+                out.push("        nexthop:".to_string());
+                out.push(format!("        - address: {via}"));
+                if let Some(host) = host {
+                    out.push(format!("          interface: {host}"));
+                }
+            }
+        }
+        if has_ospf {
+            out.push("  ospf:".to_string());
+            if let Some(router_id) = &self.zebra_ospf_router_id {
+                out.push(format!("    router-id: {router_id}"));
+            }
+            if !self.zebra_ospf_redistribute.is_empty() {
+                out.push("    redistribute:".to_string());
+                for proto in &self.zebra_ospf_redistribute {
+                    out.push(format!("      {proto}: {{}}"));
+                }
+            }
+            if !self.zebra_ospf_areas.is_empty() {
+                out.push("    area:".to_string());
+                for (area, ifaces) in &self.zebra_ospf_areas {
+                    out.push(format!("    - area-id: {area}"));
+                    out.push("      interface:".to_string());
+                    for iface in ifaces {
+                        out.push(format!("      - if-name: {}", iface.if_name));
+                        out.push("        enabled: true".to_string());
+                        if let Some(network_type) = &iface.network_type {
+                            out.push(format!("        network-type: {network_type}"));
+                        }
+                        if let Some(cost) = iface.cost {
+                            out.push(format!("        cost: {cost}"));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(bgp) = &self.zebra_bgp {
+            out.push("  bgp:".to_string());
+            out.push("    global:".to_string());
+            out.push(format!("      as: {}", bgp.asn));
+            if let Some(router_id) = &bgp.router_id {
+                out.push(format!("      router-id: {router_id}"));
+            }
+            if !bgp.neighbors.is_empty() {
+                out.push("    neighbor:".to_string());
+                for neighbor in &bgp.neighbors {
+                    out.push(format!("    - remote-address: {}", neighbor.ip));
+                    out.push("      afi-safi:".to_string());
+                    out.push("      - name: ipv4".to_string());
+                    out.push("        enabled: true".to_string());
+                    if !neighbor.inbound_filter.is_empty() || !neighbor.outbound_filter.is_empty() {
+                        out.push("        policy:".to_string());
+                        if !neighbor.inbound_filter.is_empty() {
+                            out.push(format!("          in: {}", neighbor.inbound_filter));
+                        }
+                        if !neighbor.outbound_filter.is_empty() {
+                            out.push(format!("          out: {}", neighbor.outbound_filter));
+                        }
+                    }
+                    out.push("      enabled: true".to_string());
+                    out.push(format!("      remote-as: {}", neighbor.remote_asn));
+                    out.push("      disable-connected-check: {}".to_string());
+                    if neighbor.multi_hop > 1 {
+                        out.push(format!("      ebgp-multihop: {}", neighbor.multi_hop));
+                    }
+                    if let Some(secret) = &neighbor.secret {
+                        out.push(format!(
+                            "      password: {}",
+                            serde_json::to_string(secret).unwrap_or_default()
+                        ));
+                    }
+                    if let Some(hold) = neighbor.hold {
+                        out.push("      timers:".to_string());
+                        out.push(format!("        hold-time: {hold}"));
+                    }
+                }
+            }
+            out.push("    afi-safi:".to_string());
+            out.push("    - name: ipv4".to_string());
+            if !bgp.networks.is_empty() {
+                out.push("      network:".to_string());
+                for prefix in &bgp.networks {
+                    out.push(format!("      - prefix: {prefix}"));
+                }
+            }
+            out.push("      redistribute:".to_string());
+            out.push("        kernel: {}".to_string());
+            out.push("        static: {}".to_string());
+            if bgp.redistribute_ospf {
+                out.push("        ospf: {}".to_string());
+            }
+        }
+        out
+    }
+
     fn finish(mut self) -> EdgePlan {
+        if self.plane == ControlPlane::ZebraRs {
+            let routing_yaml = self.zebra_yaml();
+            return EdgePlan {
+                plane: self.plane,
+                routing_yaml,
+                vpp_cli: std::mem::take(&mut self.vpp_cli),
+                frr_config: Vec::new(),
+                vpp_api: std::mem::take(&mut self.vpp_api),
+                host_config: std::mem::take(&mut self.host_config),
+                notes: std::mem::take(&mut self.notes),
+            };
+        }
         let mut frr_config = Vec::new();
         if !self.frr_prefix_lists.is_empty() {
             frr_config.extend(self.frr_prefix_lists.iter().cloned());
@@ -2110,6 +2621,8 @@ impl Translator {
             frr_config.push("!".to_string());
         }
         EdgePlan {
+            plane: self.plane,
+            routing_yaml: Vec::new(),
             vpp_cli: std::mem::take(&mut self.vpp_cli),
             frr_config,
             vpp_api: std::mem::take(&mut self.vpp_api),
@@ -2280,6 +2793,120 @@ fn acl_entry(tag: &str, permit: bool, src: &Value, dst: &Value, proto: Option<u1
 
 /// The `custom` field of a routing request: raw FRR CLI
 /// lines, already split into an array by the backend.
+/// A routing filter parsed and grouped the way the
+/// original agent groups it (see `add_routing_filter`):
+/// groups of (action, next hop, custom lines, routes), plus
+/// the default rule as (action, next hop, custom lines).
+struct FilterGroups {
+    name: String,
+    description: String,
+    groups: Vec<(String, String, Vec<String>, Vec<String>)>,
+    default_rule: (String, String, Vec<String>),
+}
+
+/// Parses an `add-routing-filter` request into its groups.
+/// A filter without a default (0.0.0.0/0) rule is invalid,
+/// as on the original edge.
+fn parse_filter_groups(params: &Value) -> Result<FilterGroups, EdgeError> {
+    let name = str_field(params, "name")?;
+    let description = params
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let rules = params
+        .get("rules")
+        .and_then(Value::as_array)
+        .ok_or_else(|| EdgeError::Invalid(format!("add-routing-filter {name} without rules")))?;
+    struct Rule {
+        route: String,
+        action: String,
+        next_hop: String,
+        priority: u64,
+        custom: Vec<String>,
+    }
+    let mut parsed = Vec::new();
+    for rule in rules {
+        parsed.push(Rule {
+            route: str_field(rule, "route")?.to_string(),
+            action: rule
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("deny")
+                .to_string(),
+            next_hop: rule
+                .get("nextHop")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            priority: rule.get("priority").and_then(Value::as_u64).unwrap_or(0),
+            custom: custom_lines(rule),
+        });
+    }
+    parsed.sort_by_key(|rule| rule.priority);
+    let Some(default_pos) = parsed.iter().position(|rule| rule.route == "0.0.0.0/0") else {
+        return Err(EdgeError::Invalid(format!(
+            "routing filter {name} has no default (0.0.0.0/0) rule"
+        )));
+    };
+    let default_rule = parsed.remove(default_pos);
+    let mut groups: Vec<(String, String, Vec<String>, Vec<String>)> = Vec::new();
+    for rule in parsed {
+        let can_group = matches!(
+            groups.last(),
+            Some((action, next_hop, custom, _))
+                if *action == rule.action
+                    && *next_hop == rule.next_hop
+                    && *custom == rule.custom
+        );
+        if can_group {
+            groups.last_mut().unwrap().3.push(rule.route);
+        } else {
+            groups.push((rule.action, rule.next_hop, rule.custom, vec![rule.route]));
+        }
+    }
+    Ok(FilterGroups {
+        name: name.to_string(),
+        description,
+        groups,
+        default_rule: (
+            default_rule.action,
+            default_rule.next_hop,
+            default_rule.custom,
+        ),
+    })
+}
+
+/// The routing daemons' spelling of an OSPF network type:
+/// the backend's camelCase (`pointToPoint`) in kebab-case
+/// (`point-to-point`).
+fn kebab_network_type(value: &str) -> String {
+    let mut out = String::new();
+    for ch in value.chars() {
+        if ch.is_ascii_uppercase() {
+            if !out.is_empty() {
+                out.push('-');
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else if ch == '_' {
+            out.push('-');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// The policy action spelling shared by FRR route-maps and
+/// zebra-rs policies: the backend's `allow` is `permit`.
+fn policy_action(action: &str) -> String {
+    if action == "allow" {
+        "permit".to_string()
+    } else {
+        "deny".to_string()
+    }
+}
+
 fn custom_lines(params: &Value) -> Vec<String> {
     params
         .get("custom")
@@ -2342,7 +2969,17 @@ pub fn translate(
     requests: &[Value],
     names: &HashMap<String, String>,
 ) -> Result<EdgePlan, EdgeError> {
-    let mut translator = Translator::default();
+    translate_with_plane(requests, names, ControlPlane::Frr)
+}
+
+/// Translates one sync request set into an [`EdgePlan`]
+/// for the given control plane.
+pub fn translate_with_plane(
+    requests: &[Value],
+    names: &HashMap<String, String>,
+    plane: ControlPlane,
+) -> Result<EdgePlan, EdgeError> {
+    let mut translator = Translator::with_plane(plane);
     for request in requests {
         let verb = request
             .get("message")
@@ -2698,6 +3335,181 @@ mod tests {
                 "!",
             ]
         );
+    }
+
+    #[test]
+    fn translates_a_small_sync_set_for_zebrars() {
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": "pci:0000:00:08.0", "deviceType": "dpdk", "type": "WAN",
+                "dhcp": "no", "addr": "203.0.113.2/30", "addr6": ""
+            }}),
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": "pci:0000:00:09.0", "deviceType": "dpdk", "type": "LAN",
+                "dhcp": "no", "addr": "192.168.1.1/24", "addr6": ""
+            }}),
+            json!({"entity": "agent", "message": "add-ospf-interface", "params": {
+                "dev_id": "pci:0000:00:09.0", "area": "0.0.0.0", "cost": 10,
+                "priority": 1, "networkType": "broadcast"
+            }}),
+            json!({"entity": "agent", "message": "add-route", "params": {
+                "addr": "10.20.0.0/16", "via": "203.0.113.1", "redistributeViaOSPF": true
+            }}),
+            json!({"entity": "agent", "message": "start-router", "params": {}}),
+        ];
+        let plan = translate_with_plane(&requests, &names(), ControlPlane::ZebraRs).unwrap();
+        assert_eq!(plan.plane, ControlPlane::ZebraRs);
+        assert!(plan.frr_config.is_empty());
+        // The dataplane sections are plane-independent.
+        assert_eq!(plan.vpp_cli.len(), 6);
+        assert_eq!(
+            plan.routing_yaml,
+            vec![
+                "router:",
+                "  static:",
+                "    ipv4:",
+                "      route:",
+                "      - prefix: 10.20.0.0/16",
+                "        nexthop:",
+                "        - address: 203.0.113.1",
+                "  ospf:",
+                "    redistribute:",
+                "      static: {}",
+                "    area:",
+                "    - area-id: 0.0.0.0",
+                "      interface:",
+                "      - if-name: vpp1",
+                "        enabled: true",
+                "        network-type: broadcast",
+                "        cost: 10",
+            ]
+        );
+        // start-router plus the unmapped OSPF priority.
+        assert_eq!(plan.notes.len(), 2);
+    }
+
+    #[test]
+    fn translates_a_routing_filter_for_zebrars() {
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-routing-filter", "params": {
+                "name": "test", "description": "Test filter",
+                "rules": [
+                    {"route": "5.5.5.5/24", "action": "allow", "nextHop": "", "priority": 3},
+                    {"route": "0.0.0.0/0", "action": "allow", "nextHop": "", "priority": 0},
+                    {"route": "5.5.5.5/32", "action": "deny", "nextHop": "", "priority": 2},
+                    {"route": "8.8.8.8/24", "action": "allow", "nextHop": "", "priority": 1}
+                ]
+            }}),
+        ];
+        let plan = translate_with_plane(&requests, &names(), ControlPlane::ZebraRs).unwrap();
+        assert_eq!(
+            plan.routing_yaml,
+            vec![
+                "prefix-set:",
+                "- name: rm_test_group_0",
+                "  prefixes:",
+                "  - prefix: 8.8.8.8/24",
+                "- name: rm_test_group_1",
+                "  prefixes:",
+                "  - prefix: 5.5.5.5/32",
+                "- name: rm_test_group_2",
+                "  prefixes:",
+                "  - prefix: 5.5.5.5/24",
+                "policy:",
+                "- name: test",
+                "  entry:",
+                "  - number: 10",
+                "    action: permit",
+                "    match:",
+                "      prefix-set: rm_test_group_0",
+                "  - number: 20",
+                "    action: deny",
+                "    match:",
+                "      prefix-set: rm_test_group_1",
+                "  - number: 30",
+                "    action: permit",
+                "    match:",
+                "      prefix-set: rm_test_group_2",
+                "  - number: 40",
+                "    action: permit",
+            ]
+        );
+    }
+
+    #[test]
+    fn translates_bgp_with_a_tunnel_neighbor_for_zebrars() {
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": "pci:0000:00:08.0", "deviceType": "dpdk", "type": "WAN",
+                "dhcp": "no", "addr": "203.0.113.2/30", "addr6": ""
+            }}),
+            json!({"entity": "agent", "message": "add-tunnel", "params": {
+                "tunnel-id": 5, "encryption-mode": "none",
+                "src": "203.0.113.2", "dst": "198.51.100.2",
+                "loopback-iface": {"addr": "10.100.0.9/31", "mac": "02:00:27:fd:00:09",
+                    "mtu": 1500, "routing": "bgp", "bgp-remote-asn": 65002}
+            }}),
+            json!({"entity": "agent", "message": "add-routing-bgp", "params": {
+                "routerId": "2.2.2.2", "localAsn": 65001,
+                "redistributeOspf": true, "bestPathMultipathRelax": true,
+                "networks": [{"ipv4": "192.168.0.0/24"}],
+                "neighbors": [{
+                    "ip": "203.0.113.1", "remoteAsn": 64496,
+                    "inboundFilter": "test", "outboundFilter": "",
+                    "holdInterval": 90, "keepaliveInterval": 30,
+                    "multiHop": 2, "sendCommunity": "standard", "custom": []
+                }]
+            }}),
+        ];
+        let plan = translate_with_plane(&requests, &names(), ControlPlane::ZebraRs).unwrap();
+        assert_eq!(
+            plan.routing_yaml,
+            vec![
+                "router:",
+                "  bgp:",
+                "    global:",
+                "      as: 65001",
+                "      router-id: 2.2.2.2",
+                "    neighbor:",
+                "    - remote-address: 203.0.113.1",
+                "      afi-safi:",
+                "      - name: ipv4",
+                "        enabled: true",
+                "        policy:",
+                "          in: test",
+                "      enabled: true",
+                "      remote-as: 64496",
+                "      disable-connected-check: {}",
+                "      ebgp-multihop: 2",
+                "      timers:",
+                "        hold-time: 90",
+                "    - remote-address: 10.100.0.8",
+                "      afi-safi:",
+                "      - name: ipv4",
+                "        enabled: true",
+                "      enabled: true",
+                "      remote-as: 65002",
+                "      disable-connected-check: {}",
+                "    afi-safi:",
+                "    - name: ipv4",
+                "      network:",
+                "      - prefix: 192.168.0.0/24",
+                "      redistribute:",
+                "        kernel: {}",
+                "        static: {}",
+                "        ospf: {}",
+            ]
+        );
+        // The unmapped knobs are noted, not dropped silently.
+        assert!(plan
+            .notes
+            .iter()
+            .any(|note| note.contains("multipath-relax")));
+        assert!(plan
+            .notes
+            .iter()
+            .any(|note| note.contains("send-community")));
+        assert!(plan.notes.iter().any(|note| note.contains("keepalive")));
     }
 
     #[test]
