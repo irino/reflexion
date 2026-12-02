@@ -1,12 +1,12 @@
 [Unit]
 Description=reflexion edge agent
 Documentation=https://github.com/irino/reflexion
-After=network-online.target vpp.service {{ 'zebra-rs.service' if edge_control_plane == 'zebrars' else 'frr.service' }}
-Wants=network-online.target vpp.service {{ 'zebra-rs.service' if edge_control_plane == 'zebrars' else 'frr.service' }}
+After=network-online.target{% if edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp'] %} vpp.service{% endif %} {{ 'zebra-rs.service' if edge_control_plane == 'zebrars' else 'frr.service' }}
+Wants=network-online.target{% if edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp'] %} vpp.service{% endif %} {{ 'zebra-rs.service' if edge_control_plane == 'zebrars' else 'frr.service' }}
 
 [Service]
 Type=simple
-ExecStart={{ reflexion_agent_bin }} run{% if edge_control_plane == 'zebrars' %} --plane zebrars{% endif %}
+ExecStart={{ reflexion_agent_bin }} run{% if edge_control_plane == 'zebrars' %} --plane zebrars{% endif %}{% if edge_dataplane != 'vpp-dpdk' %} --dataplane {{ edge_dataplane }}{% endif %}
 Restart=on-failure
 RestartSec=5
 # The agent keeps its registration state and the last applied plan

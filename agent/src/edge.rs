@@ -77,6 +77,57 @@ impl ControlPlane {
     }
 }
 
+/// The data plane a plan targets. The control plane
+/// computes the routes; the data plane forwards the
+/// packets. `Kernel` and `Cradle` need no VPP; the two
+/// VPP planes differ only in how VPP attaches to the
+/// NICs (a host setup concern), so they translate
+/// identically.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum DataPlane {
+    /// The kernel forwards from its own FIB (the routing
+    /// daemon installs routes by netlink).
+    Kernel,
+    /// cradle-rs, the eBPF (XDP + TC) engine zebra-rs
+    /// spawns and tees its routes into. zebra-rs only.
+    Cradle,
+    /// VPP attached to the NICs through AF_XDP sockets;
+    /// the kernel keeps owning the devices.
+    VppAfXdp,
+    /// VPP with DPDK poll-mode drivers; VPP owns the
+    /// NICs.
+    #[default]
+    VppDpdk,
+}
+
+impl DataPlane {
+    /// Parses the `--dataplane` spellings.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "kernel" => Some(DataPlane::Kernel),
+            "cradle" => Some(DataPlane::Cradle),
+            "vpp-af-xdp" | "af-xdp" => Some(DataPlane::VppAfXdp),
+            "vpp-dpdk" | "dpdk" => Some(DataPlane::VppDpdk),
+            _ => None,
+        }
+    }
+
+    /// The `--dataplane` spelling.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DataPlane::Kernel => "kernel",
+            DataPlane::Cradle => "cradle",
+            DataPlane::VppAfXdp => "vpp-af-xdp",
+            DataPlane::VppDpdk => "vpp-dpdk",
+        }
+    }
+
+    /// Whether this data plane runs VPP.
+    pub fn uses_vpp(&self) -> bool {
+        matches!(self, DataPlane::VppAfXdp | DataPlane::VppDpdk)
+    }
+}
+
 /// A translated edge configuration.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EdgePlan {
@@ -84,6 +135,13 @@ pub struct EdgePlan {
     /// target.
     #[serde(default)]
     pub plane: ControlPlane,
+    /// The data plane this plan targets.
+    #[serde(default)]
+    pub dataplane: DataPlane,
+    /// zebra-rs system-level YAML lines (the cradle eBPF
+    /// enablement; empty unless the data plane is cradle).
+    #[serde(default)]
+    pub system_config: Vec<String>,
     /// zebra-rs YAML configuration lines (empty unless the
     /// plane is zebra-rs).
     #[serde(default)]
@@ -141,6 +199,11 @@ struct Iface {
     /// interface itself (false for switch members, whose
     /// address lives on the bridge BVI).
     addr_programmed: bool,
+    /// The interface name the applier resolved for this
+    /// device (the port name in the cradle system config,
+    /// and the device host `ip` commands target on the
+    /// kernel-family data planes).
+    resolved_name: String,
 }
 
 /// One LAN switch bridge built by `add-switch`, keyed by
@@ -243,6 +306,7 @@ struct ZebraBgp {
 /// Mutable translation state for one request set.
 struct Translator {
     plane: ControlPlane,
+    dataplane: DataPlane,
     ifaces: Vec<Iface>,
     /// zebra-rs static routes: (prefix, gateway, host
     /// interface when the route names a device).
@@ -315,6 +379,7 @@ impl Default for Translator {
     fn default() -> Self {
         Translator {
             plane: ControlPlane::Frr,
+            dataplane: DataPlane::VppDpdk,
             zebra_static: Vec::new(),
             zebra_ospf_router_id: None,
             zebra_ospf_redistribute: Vec::new(),
@@ -355,9 +420,12 @@ impl Default for Translator {
 impl Translator {
     /// A translator for one request set, rendering routing
     /// configuration for `plane`.
-    fn with_plane(plane: ControlPlane) -> Self {
+    /// A translator for one request set, rendering for
+    /// the given control and data planes.
+    fn with_options(plane: ControlPlane, dataplane: DataPlane) -> Self {
         Translator {
             plane,
+            dataplane,
             ..Default::default()
         }
     }
@@ -418,9 +486,15 @@ impl Translator {
             // The address is acquired on the Linux side and
             // linux-nl syncs it into VPP — the reverse of the
             // static case. No address command is emitted.
-            self.notes.push(format!(
-                "add-interface {dev_id}: DHCP interface; address is learned on {host_name} and synced into VPP by linux-nl"
-            ));
+            if self.dataplane.uses_vpp() {
+                self.notes.push(format!(
+                    "add-interface {dev_id}: DHCP interface; address is learned on {host_name} and synced into VPP by linux-nl"
+                ));
+            } else {
+                self.notes.push(format!(
+                    "add-interface {dev_id}: DHCP interface; address is acquired on {vpp_name} directly (no VPP on this data plane)"
+                ));
+            }
         } else if member_of.is_none() {
             for key in ["addr", "addr6"] {
                 if let Some(addr) = params.get(key).and_then(Value::as_str) {
@@ -456,6 +530,7 @@ impl Translator {
             addr,
             addr_cidr,
             addr_programmed,
+            resolved_name: vpp_name.clone(),
         });
         if let Some(switch_idx) = member_of {
             let bridge = self.switches[switch_idx].bridge;
@@ -2575,16 +2650,88 @@ impl Translator {
     }
 
     fn finish(mut self) -> EdgePlan {
+        let mut vpp_cli = std::mem::take(&mut self.vpp_cli);
+        let mut vpp_api = std::mem::take(&mut self.vpp_api);
+        let mut host_config = std::mem::take(&mut self.host_config);
+        let mut notes = std::mem::take(&mut self.notes);
+        let mut system_config = Vec::new();
+        if !self.dataplane.uses_vpp() {
+            // Kernel-family data planes forward without
+            // VPP: interface addressing moves to host `ip`
+            // commands against the resolved interface
+            // names, and the VPP-only constructs (tunnels,
+            // NAT, QoS) have no equivalent. They are
+            // counted in the notes, never dropped silently.
+            let mut ip_cmds = Vec::new();
+            for iface in &self.ifaces {
+                if iface.addr_programmed {
+                    if let Some(cidr) = &iface.addr_cidr {
+                        ip_cmds.push(format!("ip address add {cidr} dev {}", iface.resolved_name));
+                    }
+                    ip_cmds.push(format!("ip link set dev {} up", iface.resolved_name));
+                }
+            }
+            if !vpp_cli.is_empty() || !vpp_api.is_empty() {
+                notes.push(format!(
+                    "dataplane {}: {} VPP CLI lines and {} VPP API operations not generated (VPP-only constructs have no equivalent on this data plane)",
+                    self.dataplane.as_str(),
+                    vpp_cli.len(),
+                    vpp_api.len()
+                ));
+            }
+            vpp_cli = Vec::new();
+            vpp_api = Vec::new();
+            ip_cmds.extend(host_config);
+            host_config = ip_cmds;
+        }
+        if self.dataplane == DataPlane::Cradle {
+            if self.plane == ControlPlane::ZebraRs {
+                // The shape zebra-rs documents and its BDD
+                // fixtures use: the engine is enabled at
+                // the system level, then per port.
+                system_config.push("system:".to_string());
+                system_config.push("  ebpf:".to_string());
+                system_config.push("    enabled: true".to_string());
+                let mut ports: Vec<&str> = self
+                    .ifaces
+                    .iter()
+                    .map(|iface| iface.resolved_name.as_str())
+                    .collect();
+                ports.sort();
+                ports.dedup();
+                if !ports.is_empty() {
+                    system_config.push("interface:".to_string());
+                    for name in ports {
+                        system_config.push(format!("- if-name: {name}"));
+                        system_config.push("  ebpf:".to_string());
+                        system_config.push("    enabled: true".to_string());
+                    }
+                }
+            } else {
+                notes.push(
+                    "dataplane cradle: requires the zebra-rs control plane; eBPF system config not generated"
+                        .to_string(),
+                );
+            }
+        }
+        if self.dataplane == DataPlane::VppAfXdp {
+            notes.push(
+                "dataplane vpp-af-xdp: VPP attaches to the NICs via AF_XDP (host setup); the plan is identical to vpp-dpdk"
+                    .to_string(),
+            );
+        }
         if self.plane == ControlPlane::ZebraRs {
             let routing_yaml = self.zebra_yaml();
             return EdgePlan {
                 plane: self.plane,
+                dataplane: self.dataplane,
+                system_config,
                 routing_yaml,
-                vpp_cli: std::mem::take(&mut self.vpp_cli),
+                vpp_cli,
                 frr_config: Vec::new(),
-                vpp_api: std::mem::take(&mut self.vpp_api),
-                host_config: std::mem::take(&mut self.host_config),
-                notes: std::mem::take(&mut self.notes),
+                vpp_api,
+                host_config,
+                notes,
             };
         }
         let mut frr_config = Vec::new();
@@ -2622,12 +2769,14 @@ impl Translator {
         }
         EdgePlan {
             plane: self.plane,
+            dataplane: self.dataplane,
+            system_config,
             routing_yaml: Vec::new(),
-            vpp_cli: std::mem::take(&mut self.vpp_cli),
+            vpp_cli,
             frr_config,
-            vpp_api: std::mem::take(&mut self.vpp_api),
-            host_config: std::mem::take(&mut self.host_config),
-            notes: std::mem::take(&mut self.notes),
+            vpp_api,
+            host_config,
+            notes,
         }
     }
 }
@@ -2979,7 +3128,18 @@ pub fn translate_with_plane(
     names: &HashMap<String, String>,
     plane: ControlPlane,
 ) -> Result<EdgePlan, EdgeError> {
-    let mut translator = Translator::with_plane(plane);
+    translate_with_options(requests, names, plane, DataPlane::VppDpdk)
+}
+
+/// Translates one sync request set into an [`EdgePlan`]
+/// for the given control and data planes.
+pub fn translate_with_options(
+    requests: &[Value],
+    names: &HashMap<String, String>,
+    plane: ControlPlane,
+    dataplane: DataPlane,
+) -> Result<EdgePlan, EdgeError> {
+    let mut translator = Translator::with_options(plane, dataplane);
     for request in requests {
         let verb = request
             .get("message")
@@ -3868,6 +4028,120 @@ mod tests {
                 "vrrp vr add interface GigabitEthernet0/8/0 vr-id 51 priority 110 interval 100 virtual-ip 203.0.113.1 preempt true accept false",
             ]
         );
+    }
+
+    #[test]
+    fn kernel_dataplane_addresses_interfaces_on_the_host() {
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": "pci:0000:00:08.0", "deviceType": "dpdk", "type": "WAN",
+                "dhcp": "no", "addr": "203.0.113.2/30", "addr6": ""
+            }}),
+            json!({"entity": "agent", "message": "add-route", "params": {
+                "addr": "10.20.0.0/16", "via": "203.0.113.1"
+            }}),
+        ];
+        let plan = translate_with_options(
+            &requests,
+            &names(),
+            ControlPlane::ZebraRs,
+            DataPlane::Kernel,
+        )
+        .unwrap();
+        assert_eq!(plan.dataplane, DataPlane::Kernel);
+        assert!(plan.vpp_cli.is_empty());
+        assert!(plan.vpp_api.is_empty());
+        // The interface address is applied on the host
+        // interface itself, under its resolved name.
+        assert!(plan
+            .host_config
+            .contains(&"ip address add 203.0.113.2/30 dev GigabitEthernet0/8/0".to_string()));
+        assert!(plan
+            .host_config
+            .contains(&"ip link set dev GigabitEthernet0/8/0 up".to_string()));
+        // The VPP lines that were not generated are
+        // reported, not silently dropped.
+        assert!(plan
+            .notes
+            .iter()
+            .any(|note| note.starts_with("dataplane kernel:")));
+        // Routing configuration is unaffected.
+        assert!(plan
+            .routing_yaml
+            .iter()
+            .any(|line| line.contains("10.20.0.0/16")));
+        assert!(plan.system_config.is_empty());
+    }
+
+    #[test]
+    fn cradle_dataplane_enables_the_ebpf_engine() {
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": "pci:0000:00:08.0", "deviceType": "dpdk", "type": "WAN",
+                "dhcp": "no", "addr": "203.0.113.2/30", "addr6": ""
+            }}),
+        ];
+        let plan = translate_with_options(
+            &requests,
+            &names(),
+            ControlPlane::ZebraRs,
+            DataPlane::Cradle,
+        )
+        .unwrap();
+        assert_eq!(plan.dataplane, DataPlane::Cradle);
+        assert_eq!(
+            plan.system_config,
+            vec![
+                "system:",
+                "  ebpf:",
+                "    enabled: true",
+                "interface:",
+                "- if-name: GigabitEthernet0/8/0",
+                "  ebpf:",
+                "    enabled: true",
+            ]
+        );
+        assert!(plan.vpp_cli.is_empty());
+    }
+
+    #[test]
+    fn cradle_dataplane_requires_the_zebrars_plane() {
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": "pci:0000:00:08.0", "deviceType": "dpdk", "type": "WAN",
+                "dhcp": "no", "addr": "203.0.113.2/30", "addr6": ""
+            }}),
+        ];
+        let plan =
+            translate_with_options(&requests, &names(), ControlPlane::Frr, DataPlane::Cradle)
+                .unwrap();
+        assert!(plan.system_config.is_empty());
+        assert!(plan
+            .notes
+            .iter()
+            .any(|note| note.contains("requires the zebra-rs control plane")));
+    }
+
+    #[test]
+    fn af_xdp_dataplane_translates_like_dpdk() {
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": "pci:0000:00:08.0", "deviceType": "dpdk", "type": "WAN",
+                "dhcp": "no", "addr": "203.0.113.2/30", "addr6": ""
+            }}),
+        ];
+        let dpdk =
+            translate_with_options(&requests, &names(), ControlPlane::Frr, DataPlane::VppDpdk)
+                .unwrap();
+        let xdp =
+            translate_with_options(&requests, &names(), ControlPlane::Frr, DataPlane::VppAfXdp)
+                .unwrap();
+        assert_eq!(dpdk.vpp_cli, xdp.vpp_cli);
+        assert!(!xdp.vpp_cli.is_empty());
+        assert!(xdp
+            .notes
+            .iter()
+            .any(|note| note.starts_with("dataplane vpp-af-xdp:")));
     }
 
     #[test]

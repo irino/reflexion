@@ -103,14 +103,35 @@ async fn main() -> ExitCode {
                 },
                 None => reflexion_agent::edge::ControlPlane::Frr,
             };
-            let engine =
-                match reflexion_agent::sync::SyncEngine::with_plane(&config.state_dir, plane) {
-                    Ok(engine) => engine,
-                    Err(err) => {
-                        eprintln!("cannot open state dir: {err}");
+            let dataplane = match option(&options, "dataplane") {
+                Some(text) => match reflexion_agent::edge::DataPlane::parse(text) {
+                    Some(dataplane) => dataplane,
+                    None => {
+                        eprintln!(
+                            "--dataplane expects kernel, cradle, vpp-af-xdp or vpp-dpdk, got {text}"
+                        );
                         return ExitCode::FAILURE;
                     }
-                };
+                },
+                None => reflexion_agent::edge::DataPlane::VppDpdk,
+            };
+            if dataplane == reflexion_agent::edge::DataPlane::Cradle
+                && plane != reflexion_agent::edge::ControlPlane::ZebraRs
+            {
+                eprintln!("--dataplane cradle requires --plane zebrars");
+                return ExitCode::FAILURE;
+            }
+            let engine = match reflexion_agent::sync::SyncEngine::with_options(
+                &config.state_dir,
+                plane,
+                dataplane,
+            ) {
+                Ok(engine) => engine,
+                Err(err) => {
+                    eprintln!("cannot open state dir: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
             let broker = option(&options, "broker");
             let mut backoff = Duration::from_secs(1);
             loop {
@@ -219,7 +240,26 @@ async fn main() -> ExitCode {
                 },
                 None => reflexion_agent::edge::ControlPlane::Frr,
             };
-            match reflexion_agent::edge::translate_with_plane(&requests, &names, plane) {
+            let dataplane = match option(&options, "dataplane") {
+                Some(text) => match reflexion_agent::edge::DataPlane::parse(text) {
+                    Some(dataplane) => dataplane,
+                    None => {
+                        eprintln!(
+                            "--dataplane expects kernel, cradle, vpp-af-xdp or vpp-dpdk, got {text}"
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => reflexion_agent::edge::DataPlane::VppDpdk,
+            };
+            if dataplane == reflexion_agent::edge::DataPlane::Cradle
+                && plane != reflexion_agent::edge::ControlPlane::ZebraRs
+            {
+                eprintln!("--dataplane cradle requires --plane zebrars");
+                return ExitCode::FAILURE;
+            }
+            match reflexion_agent::edge::translate_with_options(&requests, &names, plane, dataplane)
+            {
                 Ok(plan) => {
                     println!("# vpp cli");
                     for line in &plan.vpp_cli {
@@ -231,6 +271,10 @@ async fn main() -> ExitCode {
                     }
                     println!("# zebra-rs config");
                     for line in &plan.routing_yaml {
+                        println!("{line}");
+                    }
+                    println!("# zebra-rs system config");
+                    for line in &plan.system_config {
                         println!("{line}");
                     }
                     println!("# vpp api");

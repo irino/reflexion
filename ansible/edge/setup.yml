@@ -4,7 +4,9 @@
 # Installs, in boot order:
 #   1. VPP (FD.io packagecloud, pinned daily -- see group_vars)
 #      with linux-cp and a startup.conf in one of two DPDK
-#      variants (no-pci / vm-nic).
+#      variants (no-pci / vm-nic). Only for the VPP data
+#      planes (edge_dataplane vpp-dpdk / vpp-af-xdp); the
+#      kernel and cradle data planes install no VPP.
 #   2. The routing control plane (edge_control_plane):
 #      "frr"     -- FRR (Ubuntu 26.04 archive) with the daemons the
 #                   original flexiEdge runs: zebra, bgpd, ospfd,
@@ -29,17 +31,26 @@
           - ansible_distribution_version == "26.04"
         fail_msg: "This playbook targets Ubuntu 26.04 (resolute) only."
 
+    - name: Require zebra-rs for the cradle data plane
+      ansible.builtin.assert:
+        that:
+          - edge_control_plane == "zebrars"
+        fail_msg: "edge_dataplane cradle requires edge_control_plane: zebrars."
+      when: edge_dataplane == "cradle"
+
     # ---------------------------------------------------------- VPP
     - name: Install the FD.io packagecloud signing key
       ansible.builtin.apt_key:
         url: "https://packagecloud.io/fdio/{{ fdio_repo }}/gpgkey"
         state: present
+      when: edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp']
 
     - name: Add the FD.io packagecloud repository (master, resolute)
       ansible.builtin.apt_repository:
         repo: "deb https://packagecloud.io/fdio/{{ fdio_repo }}/ubuntu resolute main"
         filename: fdio
         state: present
+      when: edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp']
 
     - name: Pin the VPP packages to the chosen daily snapshot
       ansible.builtin.copy:
@@ -49,18 +60,21 @@
           Package: vpp vpp-plugin-core vpp-plugin-dpdk vpp-dev libvppinfra*
           Pin: version {{ vpp_version }}
           Pin-Priority: 1001
+      when: edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp']
 
     - name: Install VPP at the pinned version
       ansible.builtin.apt:
         name: "{{ vpp_packages | map('regex_replace', '^(.*)$', '\\1=' + vpp_version) | list }}"
         state: present
         update_cache: true
+      when: edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp']
 
     - name: Hold the VPP packages at the pinned version
       ansible.builtin.dpkg_selections:
         name: "{{ item }}"
         selection: hold
       loop: "{{ vpp_packages }}"
+      when: edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp']
 
     - name: Set the hugepage count (original flexiEdge default)
       ansible.builtin.copy:
@@ -70,6 +84,7 @@
           # Number of 2MB hugepages desired
           vm.nr_hugepages={{ vpp_nr_hugepages }}
       notify: Apply sysctl settings
+      when: edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp']
 
     - name: Back up the packaged startup.conf once (the .baseline habit of the original)
       ansible.builtin.copy:
@@ -78,12 +93,25 @@
         remote_src: true
         force: false
         mode: "0644"
+      when: edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp']
 
     - name: Render the VPP startup configuration
       ansible.builtin.template:
         src: startup.conf.j2
         dest: /etc/vpp/startup.conf
         mode: "0644"
+      notify: Restart vpp
+      when: edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp']
+
+    - name: Render the AF_XDP interface creation file
+      ansible.builtin.copy:
+        dest: /etc/vpp/af-xdp.conf
+        mode: "0644"
+        content: |
+          {% for ifname in edge_af_xdp_interfaces %}
+          create interface af_xdp host-if {{ ifname }} num-rx-queues all
+          {% endfor %}
+      when: edge_dataplane == 'vpp-af-xdp'
       notify: Restart vpp
 
     # ------------------------------------------- vm-nic variant only
@@ -96,12 +124,15 @@
       when:
         - dpdk_mode == 'vm-nic'
         - vpp_vfio_noiommu | bool
+        - edge_dataplane == 'vpp-dpdk'
 
     - name: Load the vfio-pci module
       ansible.builtin.modprobe:
         name: vfio-pci
         state: present
-      when: dpdk_mode == 'vm-nic'
+      when:
+        - dpdk_mode == 'vm-nic'
+        - edge_dataplane == 'vpp-dpdk'
 
     - name: Bind the VM NICs to vfio-pci via driver_override
       ansible.builtin.shell: |
@@ -118,7 +149,9 @@
       args:
         executable: /bin/bash
       loop: "{{ vpp_pci_devices }}"
-      when: dpdk_mode == 'vm-nic'
+      when:
+        - dpdk_mode == 'vm-nic'
+        - edge_dataplane == 'vpp-dpdk'
       register: reflexion_vfio_bind
       changed_when: "'changed' in reflexion_vfio_bind.stdout"
 
@@ -128,6 +161,7 @@
         enabled: true
         state: started
         daemon_reload: true
+      when: edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp']
 
     # ---------------------------------------------------------- FRR
     - name: Install FRR from the Ubuntu 26.04 archive
@@ -192,6 +226,20 @@
         state: started
         daemon_reload: true
       when: edge_control_plane == 'zebrars'
+
+    # ------------------------------------------------------- cradle
+    - name: Download the pinned cradle-rs package
+      ansible.builtin.get_url:
+        url: "{{ cradle_deb_url }}"
+        dest: "/tmp/cradle-rs_{{ cradle_version }}.deb"
+        mode: "0644"
+      when: edge_dataplane == 'cradle'
+
+    - name: Install cradle-rs (the eBPF engine zebra-rs manages)
+      ansible.builtin.apt:
+        deb: "/tmp/cradle-rs_{{ cradle_version }}.deb"
+        state: present
+      when: edge_dataplane == 'cradle'
 
     # -------------------------------------------------- reflexion-agent
     - name: Check the agent binary source exists

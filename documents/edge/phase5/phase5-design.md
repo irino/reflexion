@@ -70,9 +70,19 @@ fork の deviceLogic verb（§5.30 で確定した一覧）を次の順で実装
 
 | コンポーネント | 入手経路 | 備考 |
 |---|---|---|
-| FRR | Ubuntu 26.04 公式（`apt install frr`） | resolute 向けの保守が Launchpad で継続していることを確認済み |
-| DPDK | Ubuntu 26.04 公式に 25.11 あり（universe） | ただし VPP の FD.io パッケージは DPDK を自前に同梱する（vpp-plugin-dpdk）ため、VPP が使うのはそちら。ディストリ版 DPDK は他の DPDK アプリ用 |
-| VPP | Ubuntu 公式には無いため **FD.io 公式 apt リポジトリ（packagecloud fdio）** から | `apt install vpp vpp-plugin-core vpp-plugin-dpdk`。release リポジトリか安定ブランチ（例: fdio/2606）を環境構築時に固定する。resolute 向けビルドの有無は環境構築時に最終確認する |
+| FRR | Ubuntu 26.04 公式（`apt install frr`） | **10.5.1-1ubuntu4**（2026-12-01 本人確認） |
+| DPDK | **VPP 同梱のものを使う**（2026-12-01 本人決定） | Ubuntu 26.04 公式にも 25.11.3 はあるが、VPP と DPDK は版の組み合わせ依存が強いため、FD.io パッケージ同梱の DPDK（vpp-plugin-dpdk）を使う方が安全という判断。ディストリ版 DPDK は VPP 用には使わない |
+| VPP | Ubuntu 公式には無いため **FD.io 公式 apt リポジトリ（packagecloud fdio/master）** から | `apt install vpp vpp-plugin-core vpp-plugin-dpdk`。resolute 向けは master にのみあるため **master の daily を版数固定で使う**（2026-12-02 本人決定、下記）。27.02 正式リリース後は fdio/2702 へ切り替える |
+
+### VPP の resolute 向けの状況と採用方針（2026-12-02 確定）
+
+2026-12-02 に packagecloud の apt Release ファイルを repo×dist で直接確認した。resolute は **fdio/master にのみ存在**し（毎日更新される開発版スナップショット、27.02 向け）、安定系（release／2610／2606）には無い。questing は全リポジトリに無い。noble は全リポジトリにある。
+
+これを受けて 2026-12-02 に本人が方針を変更した: **fdio/master の resolute 向け daily を、入れた日の版数を固定して使う**。master が resolute 向けにビルドされている以上、そのブランチから切られる 27.02 が resolute を正式サポートする可能性が高いという見立て。27.02 が正式リリースされたら apt の参照先を fdio/2702（安定系）に切り替える。
+
+- 固定方法: apt で正確な版数を指定する（`vpp=<版数>` 等、パッケージ一式を同じスナップショットで揃える）。daily への自動追随はしない。上げる時は意図的に上げる。Edge 用 Ansible にこの固定を仕込む
+- DPDK は従来どおり VPP 同梱のものを使う
+- フォールバック: master daily が実機で使えない場合は、従来検討の A 案（noble 向け安定版 .deb を resolute で試す）／B 案（ソースビルド）／C 案（VPP だけ 24.04 側）に切り替える
 
 ## 9. DPDK／VPP のテストの考え方
 
@@ -82,7 +92,70 @@ fork の deviceLogic verb（§5.30 で確定した一覧）を次の順で実装
 
 ## 10. 未決事項
 
-- FD.io リポジトリの resolute（26.04）向けビルドの有無と、固定する VPP 安定ブランチ（環境構築時に確認）。
-- FRR の設定投入方法（frr.conf 差し替え＋reload.py か、vtysh への逐次投入か）。生成物の差分管理がしやすい前者を第一候補とする。
-- zebra-rs への制御プレーン差し替え時期（初期は FRR。linux-cp の伝達は両対応のため、差し替えは FRR 設定生成を zebra-rs の CLI／YAML 生成に替える作業として切り分け可能）。
+- ~~固定する VPP の版~~ → 決定済み（2026-12-02、§8／PLAN §5.43）: fdio/master の resolute 向け daily を版数固定（27.02-rc0~975-g84d995637）。
+- ~~FRR の設定投入方法~~ → §11 で決定（原典どおり vtysh 逐次投入＋事前検証）。
+- ~~zebra-rs への制御プレーン差し替え時期~~ → 決定・実装済み（2026-12-02、§11.7）: 差し替えではなく選択式にした（既定は FRR）。
 - 実機検証環境（本人の WSL／実機／VM のどれを使うか）。
+
+## 11. 適用層の設計（2026-12-02、原典 agent の実物調査に基づく）
+
+本人の方針: まず原典の実装に合わせる。原典（flexiagent）の適用機構は以下のとおりだった（fwcfg_request_handler.py／fwcfg_database.py／fwfrr.py／fwutils.py／vpp_api.py で確認）。
+
+- agent は適用済み設定の DB（cfg_db）を保持し、sync-device では希望設定との差分（追加／削除／変更）だけを抽出する。同一のものは無視。modify は「変更可能なパラメータのみ」なら modify コマンド化、「変更不可パラメータ」混じりなら remove＋add の対に置換、「影響のないパラメータのみ」なら DB 更新だけ。
+- 既定は **smart sync**: 差分を1つの aggregated リクエストとして、VPP を止めずに適用する。失敗したら **full sync** に自動で落ちる。full sync は stop-router → 設定リセット → 全件適用 → start-router で、Backend が `type: "full-sync"` を付けた場合にも使う。
+- トランザクション: aggregated 内の各リクエストは revert（逆操作）を登録し、途中で失敗したら実行済みを全て巻き戻す。巻き戻し自体が失敗したらルータを failed 状態にする。sync 経路では dont_revert_on_failure とし、復旧は full sync に任せる。
+- VPP 適用: 公式 VPPApiClient（バイナリ API）でオブジェクト単位に逐次投入。通信断なし。再起動はしない。
+- FRR 適用: 稼働中デーモンへ vtysh で逐次投入し、成功後に `write` でファイルへ永続化。生成コマンドは事前に `vtysh -f <tmp> -C` で検証する。失敗時は on_error_commands（逆コマンド）を実行して巻き戻す。一部の OSPF 変更だけ restart_frr が要る（例外扱い）。
+- インタフェース同定: agent が割り当てた dev_id と sw_if_index の対応を保持し（store_assigned_dev_ids）、VPP 側の情報は API ダンプで得る。ホスト側の命名規則には依存しない。
+
+reflexion の適用層もこれに合わせる。
+
+1. **差分が基本、full sync はオプション＋自動フォールバック**。agent は最後に成功したリクエスト集合（適用済み状態）を保持し、sync-device では変換層で差分プランを作って差分だけを適用する。不一致時（smart sync 失敗、適用済み状態の喪失・破損、VPP の空起動検知）は full sync（全件再投入。VPP 稼働中の full sync は再投入のみで、原典のような stop/start は要否を実装時に見極める）。
+2. **VPP はバイナリ API で逐次投入**（通信断なし）。現行プランの vpp_cli 行は人間の確認用・デバッグ用と位置づけ、実行経路は API 呼び出しにする。vpp_api セクションはそのまま API 呼び出しの列になる。API クライアントは、固定した VPP の .api.json から使う命令だけを自動生成する方式で作る（2026-12-02 本人決定。既存 crate は版が古く CRC が合わないため、そのままでは使えない）。通信の土管（UNIX ソケット）も薄く自作する。VPP の版を上げたら再生成して追随する。
+3. **FRR は vtysh 逐次投入**。変換層の frr_config は vtysh のコマンド列として検証（`vtysh -C` 相当）→適用→`write` の順。frr.conf 差し替え案は採らない。
+4. **失敗時はロールバックが基本**。差分適用では変更前プランが残るため、逆向きの差分がそのまま逆操作になる。巻き戻し失敗時は状態を failed として報告し、次の sync を full sync にする。
+5. **名前解決は環境非依存に**。agent が作るもの（lcp の host-if 名、loopback、トンネル）は agent が命名して状態に記録する。物理インタフェースは VPP のインタフェースダンプ（sw_if_index／名前／dev_id の素性）と、適用時に記録した dev_id ↔ sw_if_index 対応で解決し、ホストのインタフェース名や命名規則には依存しない。
+
+### 11.6 実装状況（2026-12-02）
+
+エンジン部分は実装済み（agent crate の sync モジュール）。差分抽出（エンティティ単位＋プラン行単位）、smart／full の切替、ロールバックと failed 状態の永続化、増分 verb の畳み込みまで入り、物理適用は PlanTarget トレイトの seam に分離した。同梱の FileTarget は結果プランをファイルに保存する実装で、実物ターゲット（VPP バイナリ API の生成クライアント、vtysh 投入、host_config 適用）は Phase 6 と一体で入れる。名前解決は翻訳前に target へ問い合わせる形にした（add-interface 等は名前なしでは描画できないため）。
+
+### 11.7 制御プレーンの選択（2026-12-02 実装）
+
+FRR 前提だった変換層に ControlPlane（Frr／ZebraRs）を入れ、選択式にした。zebra-rs 向けは routing_yaml セクションに YAML（vtyctl apply 形式）を出す。形式は zebra-rs 本家の BDD フィクスチャで裏取りし、確認できないノブは注記に落とす。プランは plane を保持し、sync エンジンは plane 変更を検知して full sync を強制する。agent は --plane、Edge Ansible は edge_control_plane 変数で選ぶ。実機照合は Phase 6。
+
+## 12. データプレーンの選択（2026-12-03、本人決定・実装）
+
+制御プレーンに zebra-rs を選んだ場合のデータプレーンは4種とする
+（Kernel／Cradle-rs／VPP+AF-XDP／VPP+DPDK）。性能の根拠と実測値は
+phase5-dataplane-performance.md に集約した。要点は、実 NIC では
+VPP+DPDK が最速、仮想 NIC では天井がホスト側（vhost）に移って
+方式差が縮むこと。
+
+実装（agent crate の edge／sync／main と Edge Ansible）:
+
+- 変換層に DataPlane（Kernel／Cradle／VppAfXdp／VppDpdk、既定は
+  VppDpdk）を導入し、EdgePlan は dataplane と system_config
+  （zebra-rs のシステムレベル YAML）を保持する。旧 applied.json
+  とは serde 既定値で互換。
+- Kernel／Cradle では VPP セクションを生成しない。インタフェースの
+  アドレスは解決済みインタフェース名に対する host の `ip` コマンド
+  として host_config に出す。VPP 専用構成（トンネル、NAT、QoS）は
+  生成されなかった行数を注記に明示し、黙って落とさない。
+- Cradle は zebra-rs 専用。system_config に `system: {ebpf:
+  {enabled: true}}` とインタフェース毎の `ebpf: {enabled: true}`
+  を出す（形は zebra-rs の BDD フィクスチャ cradle_spawn で裏取り）。
+  FRR と組み合わせると注記に落とし、CLI はエラーで弾く。
+- VPP+AF-XDP と VPP+DPDK のプランは同一で、差はホスト側にある
+  （Ansible の startup.conf と AF_XDP インタフェース作成）。
+- sync エンジンは plane／dataplane の変更を検知して full sync を
+  強制する。agent は run／plan とも --dataplane を受ける。
+- Edge Ansible は edge_dataplane 変数で切替。VPP の導入は VPP
+  系プレーンのときだけ、cradle は zebra-rs の隣に .deb を版数固定
+  （0.9.8）で入れる。タグ／アセット名の確定は zebra-rs と同様に
+  Phase 6。AF_XDP のインタフェースは edge_af_xdp_interfaces で
+  指定し、VPP の startup-config から作成する。
+
+残件（Phase 6）: cradle の system_config を vtyctl apply に実際に
+流す適用（実物 PlanTarget）、カーネル系データプレーンでのトンネル
+表現（現状は注記のみ）、実機での速度確認。

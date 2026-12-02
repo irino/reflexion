@@ -37,7 +37,7 @@ flexiEdge が Backend から受け取る設定 verb（aikonlee fork の deviceLo
 
 | 観点 | kernel | cradle | VPP+XDP | VPP+DPDK |
 |---|---|---|---|---|
-| plain L3 転送性能 | 基準 (1.0) | 物理 NIC で約 0.63（公式測定、多段フック＋オフロード不利が主因）。単一フック化の改善計画あり | ドライバ依存で中〜高。ゼロコピーは XDP ZC 対応ドライバのみ。コピーモードでは大幅低下 | 最速級（ただし NIC・コアを占有） |
+| plain L3 転送性能 | 基準 (1.0) | cradle の通常パイプライン（XDP→TC→egress の多段フック）で物理 NIC 約 0.63（cradle-rs 公式測定、xdp-tc-fast-path.md）。単一フック計測（veth）では tc-only +10%／xdp-only +17% とカーネルを上回る（ebpf-mode-benchmark.md） | ドライバ依存で中〜高。ゼロコピーは XDP ZC 対応ドライバのみ。コピーモードでは大幅低下 | 最速級（ただし NIC・コアを占有） |
 | NIC 互換性 | 最良（全カーネルドライバ） | XDP 対応ドライバ（generic XDP は低速） | XDP 対応ドライバ＋キューの事前設定。公式ドキュメントで "Under development"、MTU は 3000 以下が目安 | DPDK 対応 NIC のみ。ポートはカーネルから消える |
 | VM / 仮想環境 | ◯ | ◯ veth/virtio でも動作 | △ virtio の AF_XDP は制約あり | △ virtio-net-pci 等に限定 |
 | 保守性 | 標準部品のみで最も軽い | Rust 一貫。ただし若いプロジェクト（cradle 1.x） | VPP 本体の保守負担は DPDK なしでも残る | 最も重い（reflexion で置き換えたい動機そのもの） |

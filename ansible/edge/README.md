@@ -47,6 +47,31 @@ Switching the plane on a live host is a re-run of the playbook
 plus a re-sync: the agent detects the plane change in its
 applied state and converges with a full apply.
 
+## Data plane
+
+`edge_dataplane` selects how packets are forwarded (the agent
+is told via `--dataplane` in its unit):
+
+- `vpp-dpdk` (default) — VPP with DPDK poll-mode drivers; the
+  fastest on physical NICs, and the original-compatible base.
+- `vpp-af-xdp` — VPP attached via AF_XDP; the kernel keeps
+  owning the NICs. List the host interfaces in
+  `edge_af_xdp_interfaces`; they are created from a VPP
+  startup exec file. Performance depends heavily on the
+  driver's zero-copy support.
+- `kernel` — no VPP at all; the routing daemon's kernel FIB
+  forwards. The agent renders interface addressing as host
+  `ip` commands; VPP-only constructs (tunnels, NAT, QoS) are
+  not generated.
+- `cradle` — cradle-rs, the eBPF (XDP + TC) engine zebra-rs
+  spawns and supervises; requires `edge_control_plane:
+  zebrars`. The playbook installs the pinned cradle-rs .deb;
+  zebra-rs finds it at /usr/bin/cradle, and the agent enables
+  it in the zebra-rs system config it applies.
+
+Measured numbers and sources: `phase5-dataplane-performance.md`
+in the design documents (documents/edge/phase5/).
+
 ## DPDK variants
 
 `dpdk_mode` selects how the rendered `/etc/vpp/startup.conf` treats

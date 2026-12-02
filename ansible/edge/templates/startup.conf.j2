@@ -12,6 +12,9 @@ unix {
   full-coredump
   cli-listen /run/vpp/cli.sock
   gid vpp
+{% if edge_dataplane == 'vpp-af-xdp' %}
+  startup-config /etc/vpp/af-xdp.conf
+{% endif %}
 }
 
 api-trace {
@@ -40,7 +43,7 @@ buffers {
 }
 
 dpdk {
-{% if dpdk_mode == 'no-pci' %}
+{% if edge_dataplane == 'vpp-af-xdp' or dpdk_mode == 'no-pci' %}
   ## Variant no-pci: grab nothing; interfaces come from tap /
   ## af_packet / virtio-user at runtime.
   no-pci
@@ -59,6 +62,9 @@ plugins {
   ## linux-cp). The agent's `lcp create` lines assume these.
   plugin linux_cp_plugin.so { enable }
   plugin linux_nl_plugin.so { enable }
+{% if edge_dataplane == 'vpp-af-xdp' %}
+  plugin af_xdp_plugin.so { enable }
+{% endif %}
 }
 
 logging {

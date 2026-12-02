@@ -56,3 +56,35 @@ edge_control_plane: frr
 zebrars_version: "26.11.4"
 zebrars_release_tag: "v{{ zebrars_version }}"
 zebrars_deb_url: "https://github.com/zebra-rs/zebra-rs/releases/download/{{ zebrars_release_tag }}/zebra-rs_{{ zebrars_version }}-resolute_{{ 'arm64' if ansible_architecture == 'aarch64' else 'amd64' }}.deb"
+
+# Data plane: "vpp-dpdk" (default), "vpp-af-xdp", "kernel" or
+# "cradle". With the zebra-rs control plane these are the four
+# data planes (decision of 2026-12-03). The two VPP planes
+# differ only in how VPP attaches to the NICs (DPDK poll-mode
+# drivers vs AF_XDP sockets; the agent's plan is identical).
+# "kernel" installs no VPP at all -- the routing daemon's
+# kernel FIB forwards. "cradle" is the eBPF engine zebra-rs
+# manages, so it requires edge_control_plane: zebrars. The
+# agent is told via --dataplane in its systemd unit. Measured
+# trade-offs: phase5-dataplane-performance.md in the design
+# documents.
+edge_dataplane: vpp-dpdk
+
+# Host interfaces VPP attaches to via AF_XDP when
+# edge_dataplane is "vpp-af-xdp" (created from the VPP
+# startup exec file; the kernel keeps owning the devices).
+edge_af_xdp_interfaces: []
+#   - eth1
+
+# cradle-rs, when edge_dataplane is "cradle": a pinned .deb
+# from the project's GitHub releases, installed next to
+# zebra-rs (zebra-rs finds the engine at /usr/bin/cradle and
+# spawns it; there is no service to enable). The asset name
+# follows the same packaging convention as zebra-rs; confirm
+# the tag and asset name against the release page (Phase 6),
+# as with the zebra-rs package above. cradle_version tracks
+# the engine the zebra-rs documentation bundles (0.9.8 with
+# zebra-rs 26.7.7).
+cradle_version: "0.9.8"
+cradle_release_tag: "v{{ cradle_version }}"
+cradle_deb_url: "https://github.com/cradle-rs/cradle-rs/releases/download/{{ cradle_release_tag }}/cradle-rs_{{ cradle_version }}-{{ ansible_distribution_release }}_{{ 'arm64' if ansible_architecture == 'aarch64' else 'amd64' }}.deb"

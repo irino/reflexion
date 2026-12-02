@@ -3,7 +3,8 @@
 #
 # Stops and removes reflexion-agent, VPP (FD.io packages, repo and
 # pin) and the routing daemon (FRR, or zebra-rs when the host was
-# set up with edge_control_plane=zebrars). Set reflexion_purge_configs=true to also delete
+# set up with edge_control_plane=zebrars), plus cradle-rs when the
+# cradle data plane was used. Set reflexion_purge_configs=true to also delete
 # /etc/vpp and /etc/frr; by default the rendered startup.conf and
 # frr.conf are removed but the directories (and the .baseline copy)
 # are left in place.
@@ -48,7 +49,7 @@
 
     - name: Remove the VPP, FRR and zebra-rs packages
       ansible.builtin.apt:
-        name: "{{ vpp_packages + ['frr', 'zebra-rs'] }}"
+        name: "{{ vpp_packages + ['frr', 'zebra-rs', 'cradle-rs'] }}"
         state: absent
         purge: true
         autoremove: true
@@ -69,10 +70,13 @@
         - /etc/sysctl.d/81-reflexion-hugepages.conf
         - /etc/modprobe.d/vfio-reflexion.conf
 
-    - name: Remove the rendered startup.conf (keep the package default out of the way)
+    - name: Remove the rendered VPP configuration files
       ansible.builtin.file:
-        path: /etc/vpp/startup.conf
+        path: "{{ item }}"
         state: absent
+      loop:
+        - /etc/vpp/startup.conf
+        - /etc/vpp/af-xdp.conf
       when: not reflexion_purge_configs
 
     - name: Purge the configuration directories

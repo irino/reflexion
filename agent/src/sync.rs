@@ -20,7 +20,7 @@
 //! names are resolved through the target as well.
 
 use crate::applier::{AppliedState, Applier, ApplyError};
-use crate::edge::{translate_with_plane, ControlPlane, EdgePlan};
+use crate::edge::{translate_with_options, ControlPlane, DataPlane, EdgePlan};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
@@ -109,9 +109,10 @@ impl PlanTarget for FileTarget {
 /// Renders a plan the way the `plan` subcommand prints it.
 pub fn render_plan(plan: &EdgePlan) -> String {
     let mut out = String::new();
-    let sections: [(&str, &Vec<String>); 6] = [
+    let sections: [(&str, &Vec<String>); 7] = [
         ("vpp cli", &plan.vpp_cli),
         ("frr config", &plan.frr_config),
+        ("zebra-rs system config", &plan.system_config),
         ("zebra-rs config", &plan.routing_yaml),
         ("vpp api", &plan.vpp_api),
         ("host config", &plan.host_config),
@@ -169,20 +170,23 @@ pub struct SyncEngine {
     applier: Applier,
     target: Mutex<Box<dyn PlanTarget>>,
     plane: ControlPlane,
+    dataplane: DataPlane,
 }
 
 impl SyncEngine {
     /// An engine over `state_dir` with the bundled
     /// [`FileTarget`] and the FRR control plane.
     pub fn new(state_dir: impl AsRef<std::path::Path>) -> Result<Self, ApplyError> {
-        Self::with_plane(state_dir, ControlPlane::Frr)
+        Self::with_options(state_dir, ControlPlane::Frr, DataPlane::VppDpdk)
     }
 
     /// An engine over `state_dir` with the bundled
-    /// [`FileTarget`] and the given control plane.
-    pub fn with_plane(
+    /// [`FileTarget`] and the given control and data
+    /// planes.
+    pub fn with_options(
         state_dir: impl AsRef<std::path::Path>,
         plane: ControlPlane,
+        dataplane: DataPlane,
     ) -> Result<Self, ApplyError> {
         let applier = Applier::new(&state_dir)?;
         let target = FileTarget::new(state_dir)?;
@@ -190,6 +194,7 @@ impl SyncEngine {
             applier,
             target: Mutex::new(Box::new(target)),
             plane,
+            dataplane,
         })
     }
 
@@ -200,12 +205,18 @@ impl SyncEngine {
             applier,
             target: Mutex::new(target),
             plane: ControlPlane::Frr,
+            dataplane: DataPlane::VppDpdk,
         }
     }
 
     /// The control plane this engine translates for.
     pub fn plane(&self) -> ControlPlane {
         self.plane
+    }
+
+    /// The data plane this engine translates for.
+    pub fn dataplane(&self) -> DataPlane {
+        self.dataplane
     }
 
     /// The underlying state store (version bookkeeping, router
@@ -232,10 +243,16 @@ impl SyncEngine {
         // translation: several verbs cannot render without
         // the VPP name of the interfaces they touch.
         let names = target.interface_names(&collect_dev_ids(desired));
-        let new_plan =
-            translate_with_plane(desired, &names, self.plane).map_err(|err| err.to_string())?;
+        let new_plan = translate_with_options(desired, &names, self.plane, self.dataplane)
+            .map_err(|err| err.to_string())?;
+        // A control-plane or data-plane switch re-renders
+        // everything; converge with a full apply rather
+        // than a cross-plane delta.
+        let plane_changed = state.as_ref().is_some_and(|state| {
+            state.plan.plane != self.plane || state.plan.dataplane != self.dataplane
+        });
 
-        if full_sync || force_full {
+        if full_sync || force_full || plane_changed {
             if let Err(err) = target.apply_full(&new_plan) {
                 // Keep the previous state authoritative, marked
                 // failed so the next sync retries a full apply.
@@ -380,6 +397,7 @@ pub fn collect_dev_ids(requests: &[Value]) -> Vec<String> {
 fn plan_is_empty(plan: &EdgePlan) -> bool {
     plan.vpp_cli.is_empty()
         && plan.frr_config.is_empty()
+        && plan.system_config.is_empty()
         && plan.routing_yaml.is_empty()
         && plan.vpp_api.is_empty()
         && plan.host_config.is_empty()
@@ -499,12 +517,14 @@ pub fn diff_plans(old: &EdgePlan, new: &EdgePlan) -> (EdgePlan, EdgePlan) {
     let (vpp_cli, retract_cli) = diff_lines(&old.vpp_cli, &new.vpp_cli);
     let (frr_config, retract_frr) = diff_lines(&old.frr_config, &new.frr_config);
     let (routing_yaml, retract_yaml) = diff_lines(&old.routing_yaml, &new.routing_yaml);
+    let (system_config, retract_system) = diff_lines(&old.system_config, &new.system_config);
     let (vpp_api, retract_api) = diff_lines(&old.vpp_api, &new.vpp_api);
     let (host_config, retract_host) = diff_lines(&old.host_config, &new.host_config);
     (
         EdgePlan {
             vpp_cli,
             frr_config,
+            system_config,
             routing_yaml,
             vpp_api,
             host_config,
@@ -514,6 +534,7 @@ pub fn diff_plans(old: &EdgePlan, new: &EdgePlan) -> (EdgePlan, EdgePlan) {
         EdgePlan {
             vpp_cli: retract_cli,
             frr_config: retract_frr,
+            system_config: retract_system,
             routing_yaml: retract_yaml,
             vpp_api: retract_api,
             host_config: retract_host,
@@ -807,5 +828,29 @@ mod tests {
         let text = fs::read_to_string(dir.path().join("plan-current.txt")).unwrap();
         assert!(text.contains("# vpp cli"), "{text}");
         assert!(text.contains("lcp create"), "{text}");
+    }
+    #[test]
+    fn dataplane_change_forces_a_full_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-route", "params": {
+                "addr": "10.0.0.0/8", "via": "192.0.2.1"
+            }}),
+        ];
+        let kernel =
+            SyncEngine::with_options(dir.path(), ControlPlane::ZebraRs, DataPlane::Kernel).unwrap();
+        let report = kernel.sync(&requests, false).unwrap();
+        assert_eq!(report.mode, SyncMode::Full);
+        // Same engine, same set: nothing to do.
+        let report = kernel.sync(&requests, false).unwrap();
+        assert_eq!(report.mode, SyncMode::Noop);
+        // A different data plane over the same state
+        // re-applies in full even though the set is
+        // unchanged.
+        let cradle =
+            SyncEngine::with_options(dir.path(), ControlPlane::ZebraRs, DataPlane::Cradle).unwrap();
+        let report = cradle.sync(&requests, false).unwrap();
+        assert_eq!(report.mode, SyncMode::Full);
+        assert_eq!(cradle.dataplane(), DataPlane::Cradle);
     }
 }
