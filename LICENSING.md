@@ -39,7 +39,7 @@ analysis below uses AGPL-3.0 throughout.
 | Documentation | `documents/`, `README.md` | Apache-2.0 | Original project documentation. |
 | Vendored vpp-plugin | `vendor/vpp-plugin-0.3.0/` | Apache-2.0 (upstream) | Third-party crate (vpp-plugin-rs), vendored for the VPP 27.02 adaptation with one small local patch, documented in its `REFLEXION-PATCH.md`. Keeps its upstream license. |
 | Vendored vpp-plugin-api-gen | `vendor/vpp-plugin-api-gen-0.2.1/` | Apache-2.0 (upstream) | Third-party crate, vendored with one small local patch, documented in its `REFLEXION-PATCH.md`. Keeps its upstream license. |
-| Reference material | `reference/` | Original licenses retained (AGPL-3.0 for flexiWAN-derived material) | **Not relicensed and not part of the reflexion work.** Upstream flexiWAN OpenAPI specifications, the golden-master artifacts generated from them, fork-derived Ansible trees kept for comparison, and spike outputs. Retained for development reference only; see the flag below. |
+| Reference material | `reference/` | Original licenses retained (AGPL-3.0 for flexiWAN-derived material) | **Not relicensed and not part of the reflexion work.** Upstream flexiWAN OpenAPI specifications, the golden-master artifacts generated from them, fork-derived Ansible trees kept for comparison, and spike outputs. Retained for development reference only; per-item provenance and licenses are listed in `reference/README.md`. |
 
 ## The api-client license change
 
@@ -63,6 +63,12 @@ VPP configuration the agent generates; VPP itself is
 Apache-2.0 in any case.
 
 ## Flag: `reference/` is tracked in git
+
+(Update 2026-12-04: `reference/README.md` now records the
+provenance and license of each item in this tree, including
+which items are unmodified upstream documents, which are
+mechanically derived from them, and which are this project's
+own Apache-2.0 material.)
 
 The `reference/` tree (51 files) is committed to this
 repository. It is third-party material — flexiWAN's OpenAPI
