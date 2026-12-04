@@ -48,14 +48,15 @@ reflexion_agent_bin: /usr/local/bin/reflexion-agent
 # The agent is told via --plane in its systemd unit.
 edge_control_plane: frr
 
-# zebra-rs, when selected: a pinned .deb from the project's
-# GitHub releases. The asset name follows the project's
-# packaging convention (zebra-rs_<version>-<codename>_<arch>.deb);
-# confirm the tag and asset name against the release page when
-# bumping zebrars_version (first confirmation is Phase 6 work).
-zebrars_version: "26.11.4"
-zebrars_release_tag: "v{{ zebrars_version }}"
-zebrars_deb_url: "https://github.com/zebra-rs/zebra-rs/releases/download/{{ zebrars_release_tag }}/zebra-rs_{{ zebrars_version }}-resolute_{{ 'arm64' if ansible_architecture == 'aarch64' else 'amd64' }}.deb"
+# zebra-rs, when selected: installed pinned from the project's
+# own apt repository -- the layout its install.sh sets up (a
+# flat repository hosted on the zebra-rs.github.io GitHub
+# releases, one tag per Ubuntu codename). There are no release
+# .deb assets on the zebra-rs repository itself. Confirm the
+# version the repository carries when bumping zebrars_version.
+zebrars_version: "26.12.1"
+zebrars_apt_uri: "https://github.com/zebra-rs/zebra-rs.github.io/releases/download/apt-resolute"
+zebrars_keyring_url: "https://zebra.rs/apt/zebra-rs-archive-keyring.asc"
 
 # Data plane: "vpp-dpdk" (default), "vpp-af-xdp", "kernel" or
 # "cradle". With the zebra-rs control plane these are the four
@@ -76,15 +77,10 @@ edge_dataplane: vpp-dpdk
 edge_af_xdp_interfaces: []
 #   - eth1
 
-# cradle-rs, when edge_dataplane is "cradle": a pinned .deb
-# from the project's GitHub releases, installed next to
-# zebra-rs (zebra-rs finds the engine at /usr/bin/cradle and
-# spawns it; there is no service to enable). The asset name
-# follows the same packaging convention as zebra-rs; confirm
-# the tag and asset name against the release page (Phase 6),
-# as with the zebra-rs package above. cradle_version tracks
-# the engine the zebra-rs documentation bundles (0.9.8 with
-# zebra-rs 26.7.7).
-cradle_version: "0.9.8"
-cradle_release_tag: "v{{ cradle_version }}"
-cradle_deb_url: "https://github.com/cradle-rs/cradle-rs/releases/download/{{ cradle_release_tag }}/cradle-rs_{{ cradle_version }}-{{ ansible_distribution_release }}_{{ 'arm64' if ansible_architecture == 'aarch64' else 'amd64' }}.deb"
+# cradle-rs, when edge_dataplane is "cradle": the eBPF engine
+# zebra-rs manages, published in the same apt repository as
+# zebra-rs and installed pinned from there (zebra-rs finds the
+# engine at /usr/bin/cradle and spawns it; there is no service
+# to enable). Confirm cradle_version against the repository
+# when bumping, as with zebrars_version above.
+cradle_version: "1.1.10"

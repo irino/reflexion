@@ -11,7 +11,7 @@
 #      "frr"     -- FRR (Ubuntu 26.04 archive) with the daemons the
 #                   original flexiEdge runs: zebra, bgpd, ospfd,
 #                   staticd.
-#      "zebrars" -- zebra-rs (pinned .deb from its GitHub releases),
+#      "zebrars" -- zebra-rs (pinned, from the project apt repository),
 #                   a single daemon the agent configures with YAML.
 #   3. reflexion-agent (systemd unit, ordered after vpp and the
 #      control plane's daemon).
@@ -199,17 +199,36 @@
       when: edge_control_plane == 'frr'
 
     # ------------------------------------------------------ zebra-rs
-    - name: Download the pinned zebra-rs package
+    - name: Ensure the apt keyring directory exists
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: "0755"
+      when: edge_control_plane == 'zebrars'
+
+    - name: Install the zebra-rs archive keyring
       ansible.builtin.get_url:
-        url: "{{ zebrars_deb_url }}"
-        dest: "/tmp/zebra-rs_{{ zebrars_version }}.deb"
+        url: "{{ zebrars_keyring_url }}"
+        dest: /etc/apt/keyrings/zebra-rs.asc
         mode: "0644"
       when: edge_control_plane == 'zebrars'
 
-    - name: Install zebra-rs
+    - name: Add the zebra-rs apt repository (deb822, flat)
+      ansible.builtin.copy:
+        dest: /etc/apt/sources.list.d/zebra-rs.sources
+        mode: "0644"
+        content: |
+          Types: deb
+          URIs: {{ zebrars_apt_uri }}
+          Suites: ./
+          Signed-By: /etc/apt/keyrings/zebra-rs.asc
+      when: edge_control_plane == 'zebrars'
+
+    - name: Install zebra-rs (pinned)
       ansible.builtin.apt:
-        deb: "/tmp/zebra-rs_{{ zebrars_version }}.deb"
+        name: "zebra-rs={{ zebrars_version }}"
         state: present
+        update_cache: true
       when: edge_control_plane == 'zebrars'
 
     - name: Ensure the zebra-rs configuration file exists
@@ -228,17 +247,13 @@
       when: edge_control_plane == 'zebrars'
 
     # ------------------------------------------------------- cradle
-    - name: Download the pinned cradle-rs package
-      ansible.builtin.get_url:
-        url: "{{ cradle_deb_url }}"
-        dest: "/tmp/cradle-rs_{{ cradle_version }}.deb"
-        mode: "0644"
-      when: edge_dataplane == 'cradle'
-
+    # cradle-rs is published in the same apt repository as
+    # zebra-rs (which the cradle data plane always runs with).
     - name: Install cradle-rs (the eBPF engine zebra-rs manages)
       ansible.builtin.apt:
-        deb: "/tmp/cradle-rs_{{ cradle_version }}.deb"
+        name: "cradle-rs={{ cradle_version }}"
         state: present
+        update_cache: true
       when: edge_dataplane == 'cradle'
 
     # -------------------------------------------------- reflexion-agent

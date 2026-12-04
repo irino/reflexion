@@ -54,13 +54,15 @@
         purge: true
         autoremove: true
 
-    - name: Remove the FD.io repository, key and pin
+    - name: Remove the package repositories, keys and pin
       ansible.builtin.file:
         path: "{{ item }}"
         state: absent
       loop:
         - /etc/apt/sources.list.d/fdio.list
         - /etc/apt/preferences.d/fdio-vpp-pin
+        - /etc/apt/sources.list.d/zebra-rs.sources
+        - /etc/apt/keyrings/zebra-rs.asc
 
     - name: Remove the hugepage sysctl and vfio modprobe files
       ansible.builtin.file:

@@ -34,11 +34,12 @@ edge_control_plane=zebrars`) selects the routing daemon:
   (10.5.x), with the daemons the original flexiEdge runs:
   `zebra`, `bgpd`, `ospfd`, `staticd`, and one integrated
   `/etc/frr/frr.conf`. The agent configures it with vtysh text.
-- `zebrars` -- **zebra-rs**, a single daemon installed from the
-  pinned `.deb` in its GitHub releases (`zebrars_version`,
-  currently 26.11.4; the release tag and asset name follow the
-  project's packaging convention and are confirmed on first
-  real use). The agent is started with `--plane zebrars` and
+- `zebrars` -- **zebra-rs**, a single daemon installed pinned
+  (`zebrars_version`, currently 26.12.1) from the project's own
+  apt repository -- the flat, per-codename repository its
+  install.sh sets up; there are no release `.deb` assets. The
+  cradle eBPF engine (`cradle` data plane) comes from the same
+  repository. The agent is started with `--plane zebrars` and
   configures it with zebra-rs's YAML (`vtyctl apply` form);
   routes still reach VPP through the kernel FIB and linux-cp,
   since zebra-rs installs routes with ordinary netlink.
@@ -60,12 +61,13 @@ is told via `--dataplane` in its unit):
   startup exec file. Performance depends heavily on the
   driver's zero-copy support.
 - `kernel` — no VPP at all; the routing daemon's kernel FIB
-  forwards. The agent renders interface addressing as host
-  `ip` commands; VPP-only constructs (tunnels, NAT, QoS) are
-  not generated.
+  forwards. The agent renders the data plane as host commands:
+  `ip` addressing, native VXLAN / GRE + xfrm tunnels, and
+  nftables NAT and firewall rules. QoS and multilink have no
+  kernel equivalent in the plan yet.
 - `cradle` — cradle-rs, the eBPF (XDP + TC) engine zebra-rs
   spawns and supervises; requires `edge_control_plane:
-  zebrars`. The playbook installs the pinned cradle-rs .deb;
+  zebrars`. The playbook installs cradle-rs pinned from the zebra-rs apt repository;
   zebra-rs finds it at /usr/bin/cradle, and the agent enables
   it in the zebra-rs system config it applies.
 
