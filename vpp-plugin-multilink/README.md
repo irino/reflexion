@@ -3,7 +3,8 @@
 The `reflexion-fwabf` VPP plugin: reflexion's fwabf-equivalent
 multilink feature node, written in Rust with the `vpp-plugin`
 crate (0.3.0) on top of the VPP-independent `ml-core` crate.
-Design: `phase5-multilink-node-design.md` sections 2–4 and 9.
+Design: `documents/edge/phase5/phase5-multilink-node-design.md`
+sections 2–4 and 9 (in the repository root).
 
 State: D4-prep. The build now targets the pinned VPP 27.02
 daily (see Building below); the node is registered on the `ip4-unicast`
@@ -67,7 +68,9 @@ Three 27.02 incompatibilities had to be bridged (D4-prep,
    in the vendored `vpp-plugin-api-gen` copy
    (`../vendor/vpp-plugin-api-gen-0.2.1`, see its
    REFLEXION-PATCH.md). Wire-level binary-API behaviour
-   under 27.02 is to be re-verified at D5.
+   under 27.02 was re-verified at D5: every message
+   round-trips live through the agent's client (see the
+   multilink design, section 5.3).
 4. **`dpo_lock()` is no longer exported by `libvnet`** —
    fixed in this crate's `src/shim.c`, which now pins the
    contributed forwarding DPO with `dpo_copy()` (exported in

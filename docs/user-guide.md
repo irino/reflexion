@@ -1,0 +1,382 @@
+# reflexion user guide
+
+This guide covers operating a reflexion system: deploying the
+management side (backend + frontend), deploying an edge with the
+Edge Ansible, running the edge agent, and the day-to-day
+management workflow in the frontend. For the contracts behind
+what is described here, see `architecture.md`; for component
+internals, `internal-design.md`.
+
+A reflexion system has two halves:
+
+- **Management**: the `reflexion-backend` service (Northbound
+  REST API + the device channel the edges connect to) and the
+  Dioxus frontend, used through a browser or the desktop build.
+- **Edges**: hosts running `reflexion-agent`, which registers
+  with the management side, holds the device channel open, and
+  converges the host's routing/forwarding configuration to what
+  the management side sends.
+
+## 1. Deploying the management side
+
+### 1.1 Backend
+
+Build and run the binary:
+
+```sh
+cd backend
+cargo build --release
+./target/release/reflexion-backend
+```
+
+On startup the backend loads its configuration, connects to the
+store, creates the schema if needed, and listens on
+`httpPort` (default **3000**, plain HTTP). Configuration is
+compatible with the Node backends' `configs.js` conventions:
+
+- An optional JSON overlay file names the same keys
+  (`httpPort`, `userTokenSecretKey`, `databaseUrl`, ...). The
+  file is named by the `REFLEXION_CONFIG` environment variable
+  (default `./configs.json`, silently skipped when absent) and
+  may be flat or nested per profile; the active profile is
+  chosen by `NODE_ENV` (default `development`).
+- Environment variables override the file: dedicated names
+  (`USER_SECRET_KEY`, `DEVICE_SECRET_KEY`, `HTTP_PORT`,
+  `DATABASE_URL`, `MAILER_PROVIDER`, ...) plus the generic rule
+  that any key can be overridden by its UPPER_SNAKE_CASE form.
+
+The two settings every install must make:
+
+- **Store** — `DATABASE_URL` (key `databaseUrl`): a
+  `postgres://…` URL selects PostgreSQL + JSONB; a `sqlite:`
+  URL (default `sqlite://reflexion.db`) selects the embedded
+  SQLite form.
+- **Secrets** — `USER_SECRET_KEY` and `DEVICE_SECRET_KEY` sign
+  the user and device tokens. Set real values; the built-in
+  defaults are development placeholders.
+
+Two behaviours to know before first run:
+
+- **Captcha fails closed.** Captcha counts as enforced when the
+  profile is `production` or `captchaEnforced` is set. If it is
+  enforced while `captchaKey` (`CAPTCHA_KEY`) is empty, the
+  backend warns at startup and login/registration reject every
+  attempt — matching the aikonlee fork. For a private install,
+  set `CAPTCHA_ENFORCED=false` (and do not use the `production`
+  profile), or configure a Turnstile key pair.
+- **Mail is needed for account verification.** Registration
+  sends a verification e-mail through the configured mailer
+  (`mailerProvider` defaults to `smtp`, `mailerHost` /
+  `mailerPort` / `mailerUser` / `mailerPassword`, sender
+  `noreply@example.com` by default). Point these at a reachable
+  SMTP server (a local capture server such as mailpit is fine
+  for evaluation).
+
+There is no Ansible playbook in this repository for the Rust
+management side — it is a single binary plus its configuration.
+(The Ansible trees under `reference/` install the *original
+Node* backends; they are kept as the compatibility reference,
+not as the deployment route for reflexion itself.)
+
+### 1.2 Frontend
+
+Prerequisites (from `frontend/README.md`): a stable Rust
+toolchain, the `wasm32-unknown-unknown` target and the Dioxus
+CLI 0.7:
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install dioxus-cli --version 0.7.11
+cd frontend
+dx serve --platform web        # web build
+```
+
+The desktop build is the same code with `--features desktop`;
+it needs the usual WebKit/GTK system libraries of the Dioxus
+desktop stack (see `frontend/README.md`).
+
+The login screen takes a **backend base URL** (default
+`https://localhost:3443`, the original backend's HTTPS
+address). Against the Rust backend of section 1.1, enter its
+address instead — with default settings, `http://localhost:3000`.
+On the web build the session persists in browser local storage.
+
+### 1.3 First-run sequence
+
+1. Start the backend (with mail reachable, see above).
+2. Open the frontend, register an account, and complete the
+   e-mail verification link.
+3. Log in. Create an **organization** (the create form requires
+   a `group`, a plain name string) and make it the default
+   organization — several device/token views dereference the
+   default organization server-side and fail until one exists.
+4. Under the organization, create a **registration token**.
+   Token values are shown masked in the list; a freshly created
+   token is shown in full once — that value is what an edge
+   registers with.
+
+## 2. Deploying an edge
+
+The Edge Ansible (`ansible/edge/`) targets a **VM running
+Ubuntu 26.04**. It installs, in boot order: VPP (for the VPP
+data planes), the routing control plane, and the
+`reflexion-agent` systemd unit ordered after both.
+
+> **Status:** the playbook is written against the packaged
+> layouts of VPP 27.02 (master) and FRR 10.5, and its templates
+> are render-checked, but a full run on a real Ubuntu 26.04 VM
+> is Phase 6 work and has not happened yet. Treat this section
+> as the intended procedure, not a verified one.
+
+### 2.1 Select the planes
+
+Two variables in `ansible/edge/group_vars/all.yml` (or `-e`
+overrides) choose the stack:
+
+`edge_control_plane`:
+
+| Value | Routing daemon | How the agent configures it |
+|---|---|---|
+| `frr` (default) | FRR 10.5.x from the Ubuntu 26.04 archive (zebra, bgpd, ospfd, staticd; one integrated `/etc/frr/frr.conf`) | vtysh text |
+| `zebrars` | zebra-rs 26.12.1, pinned, from the project's own apt repository | YANG-shaped YAML (`vtyctl apply`) |
+
+`edge_dataplane`:
+
+| Value | Forwarding | Notes |
+|---|---|---|
+| `vpp-dpdk` (default) | VPP with DPDK poll-mode drivers | Fastest on physical NICs; the original-compatible base |
+| `vpp-af-xdp` | VPP attached via AF_XDP | The kernel keeps owning the NICs; list them in `edge_af_xdp_interfaces` |
+| `kernel` | No VPP; the routing daemon's kernel FIB forwards | The agent renders `ip` addressing, VXLAN / GRE+xfrm tunnels and nftables NAT/firewall as host commands. QoS and multilink have no kernel equivalent in the plan yet |
+| `cradle` | cradle-rs 1.1.10, the eBPF (XDP + TC) engine zebra-rs spawns and supervises | Requires `edge_control_plane: zebrars` |
+
+For the VPP planes, `dpdk_mode` selects how VPP treats PCI
+devices: `no-pci` (default; tap / af_packet / virtio-user only —
+the variant that also works in restricted VMs) or `vm-nic`
+(bind the PCI addresses in `vpp_pci_devices` through vfio-pci;
+`vpp_vfio_noiommu` defaults to true for VMs without a vIOMMU).
+Hugepages default to the original flexiEdge's 1024 × 2 MB
+(`vpp_nr_hugepages`).
+
+**Pinned versions** (apt will not drift them): VPP
+`27.02-rc0~975-g84d995637` from the FD.io `master` packagecloud
+repository — the stable FD.io repositories publish no Ubuntu
+26.04 build — with DPDK taken from the VPP-bundled
+`vpp-plugin-dpdk`. zebra-rs `26.12.1` and cradle-rs `1.1.10`
+from the zebra-rs apt repository. FRR comes from the Ubuntu
+26.04 archive (10.5.x).
+
+### 2.2 Run the playbook
+
+```sh
+cargo build --release            # in agent/, produces the agent binary
+cd ansible/edge
+ansible-playbook -i inventory setup.yml
+ansible-playbook -i inventory setup.yml -e dpdk_mode=vm-nic \
+    -e '{"vpp_pci_devices": ["0000:00:05.0"]}'
+ansible-playbook -i inventory teardown.yml
+```
+
+The playbook installs the agent binary (variable
+`reflexion_agent_src`, defaulting to the `agent/` release build;
+set it to `""` if the binary is already on the target) and
+enables the `reflexion-agent` unit. The unit only guarantees
+boot order (VPP → routing daemon → agent); before the agent can
+do anything, the device must be registered (next section) —
+registration is an operator step, not part of the playbook.
+
+Switching the control plane on a live host is a playbook re-run
+plus a re-sync: the agent notices the plane change in its
+applied state and converges with a full apply.
+
+## 3. Running the agent
+
+```
+reflexion-agent register --server https://manage:3443 --token <org registration token>
+reflexion-agent run        # reconnects with backoff
+reflexion-agent status     # registration state + applied config version
+reflexion-agent rollback   # restore the previous configuration
+reflexion-agent plan FILE  # offline: print the edge plan a request set implies
+```
+
+Options that apply to all subcommands: `--state-dir DIR`
+(default `/var/lib/reflexion-agent`) and `--machine-name NAME`
+(default: the hostname). `register` takes `--server` (default
+`https://localhost:3443`) and requires `--token`. `run` and
+`plan` take:
+
+- `--plane frr|zebrars` (default `frr`) — must match the
+  control plane installed on the host.
+- `--dataplane kernel|cradle|vpp-af-xdp|vpp-dpdk` (default
+  `vpp-dpdk`). `cradle` requires `--plane zebrars`.
+- `run` also accepts `--broker HOST:PORT` to override the
+  channel endpoint returned at registration.
+
+`plan` additionally accepts repeatable `--ifname DEV=VPPNAME`
+pairs supplying the dev_id → VPP interface name resolutions
+the translation needs; it reads a `sync-device` request set
+from FILE (a `{"requests": [...]}` object or a bare array) and
+prints the resulting edge plan without touching the system —
+the way to inspect what a configuration would do.
+
+Registration flow:
+
+1. `register` posts the machine's identity and its interface
+   list to the backend with the organization token. Interfaces
+   whose `devId` the backend does not accept (PCI / USB / VLAN
+   forms are valid) are filtered out server-side; registration
+   fails if none survive. (Today the agent registers
+   placeholder interface entries — real interface discovery
+   has not landed yet; the validation and filtering above are
+   the backend's side of the contract.)
+2. The issued device identity is persisted in the state
+   directory (`identity.json`, mode 0600, plus the `machine-id`
+   file).
+3. In the frontend, **approve the device**. The backend only
+   accepts registered *and approved* devices on the channel.
+4. `run` holds the WebSocket channel open, reconnecting with
+   exponential backoff (1 s doubling to 60 s), applies the
+   configurations the backend pushes, and answers its
+   statistics polls.
+
+## 4. The management workflow
+
+The frontend's sidebar follows the original flexiWAN UI
+(Home, Account, Users, Inventory, Traffic Optimization,
+Security, High-Availability, App Store, Troubleshoot). The
+screens the code implements:
+
+- **Accounts and organizations** — account selection;
+  organization list, creation, default-organization selection,
+  deletion; members (list, invite, remove); per-organization
+  notification settings and the notifications list.
+- **Registration tokens** — list (masked), create, delete.
+- **Devices** — list and detail: approval, configuration
+  apply, deletion, static routes (list / add / delete), and
+  JSON views of configuration, status, health, statistics,
+  tunnels and logs.
+- **Tunnels** — the active tunnels of the default organization.
+- **Path labels** — list, create, delete. Labels are the
+  building block of path selection: a tunnel or a DIA (direct
+  internet access) interface carries labels, and policies route
+  by label.
+- **Path selection (multilink) policies, QoS policies,
+  firewall policies, IPsec peers, application identifications,
+  VRRP groups, device jobs, the app store and invoices** are
+  presented as named collections with a raw-JSON detail view —
+  the frontend is deliberately loosely typed for these; the
+  authoritative shapes are the golden master's.
+
+### 4.1 Path selection and quality-based routing
+
+A path selection policy is a list of rules. Each rule
+classifies traffic (by application, application category /
+service class / importance, or IP/port) and assigns path
+labels, grouped, with a per-group selection order:
+
+- **priority** — failover: labels are tried in order;
+- **load-balancing** — traffic is spread across the group's
+  labels;
+- **link-quality** — labels are chosen by measured link
+  quality (loss, delay, jitter of the tunnels).
+
+A rule also carries a fallback (route by destination, or
+drop) and, by default, overrides the default route.
+
+For link-quality there is **nothing to tune in the UI** — this
+matches flexiWAN's documented QBR behaviour. What the edge
+actually does with a quality group is specified, though: each
+rule resolves to a *service-class profile* (from the traffic's
+application identification), and a link is eligible while its
+measured loss / RTT / jitter stay under the profile's ceilings.
+The shipped defaults are derived from ITU-T G.1010; for the
+operator the table below is what "good enough for this kind of
+traffic" means out of the box:
+
+| Service class | RTT ceiling | Loss ceiling | Jitter ceiling |
+|---|---|---|---|
+| telephony | 300 ms | 3 % | 10 ms |
+| multimedia-conferencing | 300 ms | 1 % | 10 ms |
+| real-time | 400 ms | 1 % | 20 ms |
+| signaling / network-control / oam | 500 ms | 1 % | — |
+| low-latency | 400 ms | 1 % | — |
+| multimedia-streaming / broadcast-video | — | 1 % | — |
+| high-throughput / default | — | 1 % | — |
+
+When no link is eligible, the best link by the profile's
+criterion (loss, or delay for low-latency) is used anyway —
+quality selection never blackholes a group by itself. A link
+must cross a ceiling in 3 consecutive evaluations before its
+eligibility flips, so brief spikes do not reroute traffic.
+The full derivation (and how to replace the table on a device,
+via the plugin's `fwabf quality-requirements` CLI) is in
+`documents/edge/phase5/phase5-multilink-node-design.md`
+section 9.
+
+Multilink exists only on the VPP data planes. On the kernel
+and cradle planes a multilink policy has no equivalent and the
+agent's plan says so in its notes instead of applying
+something approximate.
+
+### 4.2 QoS
+
+QoS policies classify by the same application identifications
+and map service class + importance to the edge's queues. On
+the VPP planes this is programmed into VPP; on the kernel
+plane there is no QoS equivalent in the plan yet (the plan
+notes it, as with multilink).
+
+## 5. Operational notes
+
+### 5.1 How configuration sync behaves
+
+The backend pushes configuration as `sync-device` jobs; the
+agent's sync engine keeps the dataplane converged:
+
+- **Smart sync (the norm).** The desired request set is diffed
+  against the last applied one, entity by entity. Unchanged
+  entities are left alone — the dataplane keeps running —
+  changed ones are re-applied, missing ones retracted.
+- **Full sync** applies the whole plan. It happens when the
+  backend sends a `full-sync` job, on the first sync, when the
+  applied state is marked failed, when the control plane or
+  data plane selection changed, and as the escalation when a
+  smart sync fails: a failed delta is first rolled back by
+  re-applying the previous plan in full, and only if that also
+  fails does the engine escalate to a full sync of the desired
+  set.
+- **Interface names are resolved against the dataplane** (its
+  interface dump and the agent's records), never guessed from
+  host naming conventions; translation happens after
+  resolution.
+
+### 5.2 State and logs on an edge
+
+Everything the agent persists lives in the state directory
+(default `/var/lib/reflexion-agent`; the edge unit uses
+systemd's `StateDirectory`, which is that same path):
+
+| File | Contents |
+|---|---|
+| `machine-id` | The machine identity used at registration |
+| `identity.json` | The issued device identity/token (mode 0600) |
+| `applied.json` (+ `applied-staging.json`) | The sync engine's applied state: the last applied request set, the plan it produced, a failed flag, and the multilink label registry |
+| `current.json` / `previous.json` / `staging.json` | The transactional configuration snapshots behind `status` / `rollback` |
+| `plan-current.txt` | With the file target: the currently applied plan text |
+
+The agent logs to stderr; under the edge unit that is the
+systemd journal (`journalctl -u reflexion-agent`). The
+`reflexion-agent status` command prints the registration state
+and the applied configuration version; `reflexion-agent
+rollback` restores the previous configuration snapshot.
+
+### 5.3 Known limits today
+
+- Real-traffic verification of the edge data plane (multilink
+  forwarding under traffic, DPDK on physical NICs, carrier-down
+  failover) is Phase 6 and pending a real VM/hardware — see the
+  project status in `README.md`.
+- The kernel data plane has no QoS or multilink equivalent in
+  the plan yet; both are noted in the plan instead of applied.
+- The frontend presents several policy collections (path
+  selection, QoS, firewall, ...) as named lists with raw-JSON
+  detail; rich per-field editors for those are not implemented.

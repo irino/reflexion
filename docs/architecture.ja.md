@@ -1,0 +1,282 @@
+# reflexion アーキテクチャ（外部設計）
+
+この文書はシステムをその境界から見た姿を記述します。
+コンポーネント、それらの間の契約、その契約が運ぶモデルです。
+コンポーネント内部は `internal-design.md` にあります。契約の
+決定が調査に由来する箇所では、その記録を引用します。記録は
+`documents/` 配下にあり、それが根拠で、この文書が仕様です。
+
+```
+                Northbound REST API (golden master)
+  browser / desktop ─────────────►┌──────────────┐
+  (frontend, Dioxus)              │   backend    │ PostgreSQL + JSONB
+                                  │              │ or embedded SQLite
+  edge agent ── register (HTTPS)─►│  device API  │
+  edge agent ══ device channel ══►│  (WSS jobs)  │
+                (WebSocket)       └──────────────┘
+                     │
+              sync-device request sets
+                     ▼
+  ┌─────────────────────────────────────────────────┐
+  │ agent: translator ─► EdgePlan ─► sync engine    │
+  │        ─► PlanTarget ─► control plane (FRR /    │
+  │        zebra-rs) ─► kernel FIB ─► linux-cp ─►   │
+  │        VPP (DPDK / AF_XDP)   or: kernel FIB     │
+  │        forwards directly, or cradle-rs (eBPF)   │
+  │        multilink: ml-core ◄─► reflexion-fwabf   │
+  │        VPP plugin (VPP data planes only)        │
+  └─────────────────────────────────────────────────┘
+```
+
+## 1. コンポーネントと契約
+
+| コンポーネント | 提供する契約 | 消費する契約 |
+|---|---|---|
+| backend | Northbound API（ゴールデンマスター）、デバイス API（登録 + チャネル） | ストア（PostgreSQL/SQLite）、確認メール用 SMTP |
+| frontend | 運用者 UI | `api-client` のモデル経由で Northbound API |
+| api-client | Northbound API への型付き Rust アクセス | ゴールデンマスターの形状 |
+| agent | エッジホストをバックエンドのリクエストセットへ収束させる、統計を報告する | デバイス API、データプレーンの表面（VPP CLI／バイナリ API、vtysh、`vtyctl`、ホストコマンド） |
+| ml-core | multilink の判定: ACL/FIB の結果と品質入力を与えると、パケットごとの判定と制御テーブルを返す | なし（純粋、VPP 非依存） |
+| vpp-plugin-multilink | `reflexion-fwabf` feature ノード、fwabf 互換の CLI とバイナリ API | VPP（26.06 / 27.02）、acl プラグイン、`ml-core` |
+| Edge Ansible | Ubuntu 26.04 上の起動順序付きエッジホスト | VPP / FRR / zebra-rs のパッケージ配置、エージェントのバイナリ |
+
+## 2. Northbound API とゴールデンマスター
+
+管理 API の契約は単一の OpenAPI 文書、**ゴールデンマスター**
+（`reference/golden-master.yaml`）です。**155操作、100パス、
+171スキーマ**、版数文字列は `6.5.1-reflexion.1`。aikonlee
+fork の OpenAPI（v6.5.1、コミット `0fc7616`）から導出しま
+した — fork が上流 v6.3.37 の完全な上位互換であるため選んだ
+ものです — そのうえで、両方の実バックエンドの *実測* 挙動に
+対して項目ごとに修正しました。これはどちらかのバックエンド
+文書の写しではなく契約です。両者が食い違う箇所では fork の
+挙動を正とし、両文書とも自らのコードと違う箇所ではコードが
+勝ちました。
+
+互換性は主張ではなく強制されます。
+
+- バックエンドの契約テスト（`backend/tests/contract.rs`）が
+  ゴールデンマスターの形状に対して操作を検証する。
+- API クライアントのモデルテストが、運ぶ型のワイヤ形状を
+  正確に固定し、仕様のずれがテスト失敗として現れる。
+- フロントエンドは *Node* バックエンドに対して先に作られた
+  基準クライアントであり、Rust バックエンドは、Rust バック
+  エンドを見たことのないクライアントを満たさなければなら
+  なかった。
+
+実測した21項目の差分がどう解消されたかは
+`documents/golden-master-decisions.md` に、元の実測は
+`documents/golden-master-diffs.md` に記録されています。土台
+を選んだ fork と上流の比較は
+`documents/aikonlee-vs-upstream-diff.md` です。
+
+### 2.1 認証（実測、上流では一部未文書化）
+
+- ログインは `{username, password}` で
+  `POST /api/users/login`。上流の OpenAPI はこの操作を全く
+  記述していません。
+- JWT は **`Refresh-JWT` レスポンスヘッダ** で返ります。
+  ボディは `{name, status}` のみ。後のレスポンスが同じ
+  ヘッダでローテーションしたトークンを運ぶことがあり、
+  **空** のヘッダ値は「ローテーションなし」を意味し、無視
+  しなければなりません（採用するとセッションが消えます）。
+- 認証付きリクエストは `Authorization: Bearer <jwt>` を
+  使います。`APIKEY` ヘッダ単独ではユーザエンドポイントの
+  認証になり **ません**（401、実測）— OpenAPI のセキュリ
+  ティスキームが OR を示唆しているにもかかわらずです。
+- 登録は `POST /api/users/register` で、続いてメール確認
+  （`POST /api/users/verify-account`）。登録時の拠点数は
+  ワイヤ上 `numberSites` で運ばれます（fork のルートが自らの
+  `numSites` モデル項目へ写像する）。バックエンドは旧名も
+  受け付けます。
+- 成功した DELETE は空ボディで答えることがあります。
+
+実測の記録は `documents/auth-verification.md` です。
+
+## 3. デバイスプロトコル（バックエンド ⇄ エージェント）
+
+デバイス向け契約は原典 flexiEdge プロトコルで、両側とも
+再実装しています。
+
+**登録。** エージェントは組織の登録トークン、マシン id／名前、
+エージェント（プロトコル）版数、インタフェース一覧を
+`POST /api/connect/register` へ送ります。インタフェースの
+`devId` はサーバ側で検証され（PCI / USB / VLAN 形式）、
+対応しないものは除かれ、1つも残らなければ登録は失敗します。
+応答はデバイストークンと接続先ブローカー（`server`）を
+運びます。エージェントは自身の版数として、実装している
+*プロトコル* 版数（6.5.1）を提示します。バックエンドは登録
+とチャネルのハンドシェイクをその版数のメジャーでゲートする
+ためです。
+
+**チャネル。** `wss://<broker>/<machineId>?token=<deviceToken>`
+への素の WebSocket（socket.io なし）で、`User-Agent:
+<name>/<version>` と、ブローカー自身の origin に設定した
+`Origin` ヘッダを付けます — Node バックエンドのハンド
+シェイクは origin を確認し、無いとアップグレード済み
+ソケットを紛らわしい 401 で閉じます。受け入れられるのは
+登録済み *かつ承認済み* のデバイスだけです。バックエンドは
+WebSocket の ping/pong でチャネルを保ち、統計をポーリング
+します。統計がプッシュされることはありません。
+
+**フレーム。** JSON エンベロープ `{seq, hostId, msg, jobid}`。
+`seq` は不透明な文字列（原典では `"<counter>:<random8>"`）で
+verbatim に echo されます。リクエストは `{entity, message,
+params}` オブジェクトで、レスポンスは成功時
+`msg = {"ok": 1, ...}`、失敗時 `ok: 0` を運びます — 整数で、
+ジョブブローカーは厳密に比較します。エージェントが答える
+動詞には次が含まれます。
+
+- `sync-device` — 設定ジョブ。`params` が **リクエスト
+  セット**（§4）と任意の full-sync 指示を持つ。
+- `get-device-stats` — `ok`、`period`、`utc` を運ぶ統計
+  エントリで答える。
+- `get-router-stats` — パス選択（multilink）統計を原典
+  エージェントの形状で答える。
+
+**圧縮。** エージェントのレスポンスは原典エージェントの
+形式を使います。レスポンスボディ全体を zlib 圧縮して
+base64 化し、フレームは `"compressed": 1` を運び、エンコード
+後のボディが **8192文字** を超えると `chunk` / `lastChunk`
+フレームに分割します。形式は原典 `fwagent` と同じく一方向
+（エージェント → バックエンド）です。
+
+## 4. sync モデル
+
+設定は **リクエストセット** として流れます。原典バック
+エンドの deviceLogic 語彙（`add-interface`、`add-tunnel`、
+`add-route`、`add-multilink-policy` など）での
+`{entity, message, params}` 動詞の配列です。デバイスに対する
+バックエンドの望ましい状態 *そのもの* がそのリクエスト
+セットであり、エージェントは最後に適用したセットを適用済み
+状態として永続化します（`applied.json`: リクエスト、それが
+生成したプラン、failed フラグ、multilink レジストリ）。
+
+sync エンジンは 望ましい状態 → 適用済み状態 へ収束させます。
+
+- **diff（smart sync）:** エンティティごとに、変わらない
+  リクエストエントリは読み飛ばし、変わったものは再適用、
+  無くなったものは撤回します。差分のためにデータプレーンは
+  再起動しません。
+- **full sync:** プラン全体を適用します。契機は、明示の
+  `full-sync` ジョブ、初回 sync、failed な適用済み状態、
+  制御プレーン／データプレーンの変更、そしてエスカレー
+  ションです。
+- **失敗のはしご:** 失敗した差分は、前のプランを全体に
+  再適用してロールバックします。ロールバックも失敗した
+  場合にだけ、望ましいセットの full sync へエスカレーション
+  し、状態を failed とマークして次の sync も full にします。
+
+これが従う設計 — 原典エージェントのコードから実測した
+smart sync + full sync フォールバック — は
+`documents/edge/phase5/phase5-design.md` の §11 です。
+
+## 5. エッジプランのモデル
+
+変換と適用は **プラン** で分離されます。sync エンジンの
+変換層がリクエストセットを `EdgePlan`（決定的で副作用のない
+値）にし、`PlanTarget` がプランを具体的なデータプレーンへ
+適用します。プランが2つの半分の間の契約であり、
+`reflexion-agent plan` が表示するものです。
+
+プランのセクション:
+
+| セクション | 内容 |
+|---|---|
+| `plane`、`dataplane` | プランが対象とする制御／データプレーン |
+| `vpp_cli` | VPP CLI コマンド、適用順 — データプレーンの構成物のみ（インタフェース、トンネル、NAT、ACL） |
+| `vpp_api` | 原典エージェントが VPP バイナリ API で行う操作（ACL プラグイン、NAT44）、テキスト形式 |
+| `frr_config` | ルーティングデーモン設定、FRR テキスト形式 |
+| `routing_yaml` | 同じルーティング設定の zebra-rs YAML 形式 |
+| `system_config` | zebra-rs のシステムレベル YAML（cradle 有効化） |
+| `host_config` | ホストサービス設定、そのネイティブ構文で（DHCP） |
+| `host_commands` | カーネル系プレーン向けホストコマンド（`ip`、`nft`、`ip xfrm`） |
+| `notes` | 運用者／適用側が知るべき決定（先送りした構成物、このプレーンで非対応の機能） |
+
+モデルを定義する規則は2つです。
+
+- **経路はエージェントが VPP に直接書かない。** ルーティング
+  デーモンに設定し、デーモンがカーネル FIB に入れ、VPP
+  プレーンでは linux-cp がカーネル FIB を VPP に写します。
+  原典 flexiEdge でも同じ役割を fork 版 VPP の VPPSB
+  tap-inject が担っていました（記録:
+  `documents/edge/phase5/phase5-frr-vpp-sync-findings.md`）。
+- **未知の動詞は変換全体を失敗させる。** 設定の半分を黙って
+  適用する方が、何も適用しないより悪い。
+
+インタフェース名は変換 *前* に、ターゲット経由で解決します
+（そのインタフェースダンプとエージェント自身の記録）。VPP
+インタフェース名はマシンの PCI トポロジに依存し、変換時には
+知り得ないためです。
+
+## 6. プレーン選択の対応表
+
+制御プレーン（ルーティング設定の所有者）× データプレーン
+（転送者）:
+
+|  | kernel | cradle | VPP+AF_XDP | VPP+DPDK |
+|---|---|---|---|---|
+| **FRR** | ✓ | — | ✓ | ✓（既定） |
+| **zebra-rs** | ✓ | ✓ | ✓ | ✓ |
+
+- `cradle` は zebra-rs 制御プレーンを必要とします（zebra-rs
+  が cradle エンジンを起動・監督し、自らの経路を流し込む）。
+- `kernel` ではプランの VPP セクションは空のままです。
+  インタフェースとトンネルはホストコマンドになり（ネイティブ
+  VXLAN、PSK トンネルは GRE + xfrm）、NAT とファイアウォール
+  は nftables テーブルになります。
+- `cradle` では経路は zebra-rs 自身からエンジンに届き、
+  エージェントのプランはシステムレベルの有効化を運びます。
+- 2つの VPP プレーンの違いは VPP が NIC に接続する方法だけ
+  です（DPDK ポーリングモードドライバか AF_XDP ソケット）。
+  プランは同一です。
+- **multilink は VPP 専用機能です**（§7）。kernel と cradle
+  では multilink（と QoS）にプラン上の等価物がなく、
+  `notes` に報告されます。
+- プレーン／データプレーンの選択変更は full sync を強制
+  します。
+
+プレーンごとの性能の見通しは
+`documents/edge/phase5/phase5-dataplane-performance.md` に、
+選択の枠組みとなった比較は
+`documents/edge/phase5/phase5-dataplane-comparison.md` に
+集められています。
+
+## 7. multilink
+
+multilink（flexiWAN の Path Selection）は分類したトラフィック
+をラベル付きパス間に振り分けます。アーキテクチャは次の通り
+です。
+
+- **ラベルはエージェント側の名前で、データプレーンは u8 ID
+  だけを見る。** エージェントのラベルレジストリが参照
+  カウントと空きプール付きで 名前 → ID を割り当て、適用済み
+  状態の中に永続化されるため、ID は再起動を越えて安定します。
+- **リンク** は（ラベル集合, next hop, インタフェース）の
+  三つ組でプラグインに設定され、**ポリシー** はグループの列
+  です — 各グループは独自の選択順序（priority /
+  load-balancing / link-quality）を持ち — ポリシー全体の
+  fallback（by-destination か drop）とデフォルト経路の
+  override ゲートを伴います。ポリシーはインタフェースに
+  attach します（IPv4 のみ）。
+- **品質選択は閾値適格** です（score モードはありません）。
+  ポリシーはサービスクラスのプロファイルを運び、リンクは
+  平滑化した損失 / RTT / ジッタがプロファイルの上限以下に
+  ある間だけ適格です。適格リンク間ではプロファイルの
+  best-effort 指標が決め、適格が1本も無い場合はその指標で
+  最良のリンクをそのまま使います。適格の反転は3回連続の
+  評価の後だけです（ヒステリシス）。既定プロファイルは
+  ITU-T G.1010 から導出され、プラグインの
+  `fwabf quality-requirements` 表面から実行時に差し替え
+  可能です。管理側は閾値なしのままです。
+- **プラグインは VPP feature ノード**（`reflexion-fwabf`）で、
+  `ip4-unicast` arc 上の `ip4-lookup` の前に座ります。CLI と
+  バイナリ API は fwabf 互換で、原典エージェントの CLI
+  フィクスチャが golden テストになり、統計は原典の形状
+  （ポリシー matched/applied/dropped/fallback、ラベル
+  hits/misses/enforced hits/misses）を保ち、エージェントが
+  `get-router-stats` のために管理側 ID へ戻します。
+
+完全な仕様は
+`documents/edge/phase5/phase5-multilink-node-design.md`
+です。

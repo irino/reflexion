@@ -21,7 +21,7 @@ mode 0600) and the applied configuration.
 
 ## Protocol (verified against the Node backend's source)
 
-- Registration: `POST /api/connect` with `{token, machine_id,
+- Registration: `POST /api/connect/register` with `{token, machine_id,
   machine_name, agent_version, interfaces}` where `interfaces`
   is a JSON string holding a non-empty array. Interface
   `devId`s are validated server-side (`pci:XXXX:XX:XX.XX`,
@@ -73,6 +73,11 @@ now. The per-resource incremental verbs (`modify-interface`
 and friends) are answered `ok: 0` — a dummy target cannot
 apply them, and the job layer treats that as the failure it
 is. Still unverified: a live run against the Node backend
-itself (needs the Ansible environment), and the optional
-zlib+base64 compressed response form newer agents may use
-(plain JSON is always accepted, so it is not implemented).
+itself (needs the Ansible environment). The zlib+base64
+compressed response form is implemented (Phase 5; see
+`src/protocol.rs` and `docs/architecture.md` section 3).
+
+Phase 5 added the edge translator, the sync engine and the
+multilink target on top of this slice; the current design is
+documented in `docs/architecture.md` and
+`docs/internal-design.md`.

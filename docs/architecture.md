@@ -1,0 +1,280 @@
+# reflexion architecture (external design)
+
+This document describes the system as seen from its boundaries:
+the components, the contracts between them, and the models
+those contracts carry. Component internals are in
+`internal-design.md`. Where a contract decision came from an
+investigation, the record is cited; the records live under
+`documents/` and are the evidence, this document is the
+specification.
+
+```
+                Northbound REST API (golden master)
+  browser / desktop ─────────────►┌──────────────┐
+  (frontend, Dioxus)              │   backend    │ PostgreSQL + JSONB
+                                  │              │ or embedded SQLite
+  edge agent ── register (HTTPS)─►│  device API  │
+  edge agent ══ device channel ══►│  (WSS jobs)  │
+                (WebSocket)       └──────────────┘
+                     │
+              sync-device request sets
+                     ▼
+  ┌─────────────────────────────────────────────────┐
+  │ agent: translator ─► EdgePlan ─► sync engine    │
+  │        ─► PlanTarget ─► control plane (FRR /    │
+  │        zebra-rs) ─► kernel FIB ─► linux-cp ─►   │
+  │        VPP (DPDK / AF_XDP)   or: kernel FIB     │
+  │        forwards directly, or cradle-rs (eBPF)   │
+  │        multilink: ml-core ◄─► reflexion-fwabf   │
+  │        VPP plugin (VPP data planes only)        │
+  └─────────────────────────────────────────────────┘
+```
+
+## 1. Components and their contracts
+
+| Component | Contract it offers | Contract it consumes |
+|---|---|---|
+| backend | The Northbound API (golden master); the device API (registration + channel) | The store (PostgreSQL/SQLite); SMTP for verification mail |
+| frontend | The operator UI | The Northbound API via `api-client` models |
+| api-client | Typed Rust access to the Northbound API | The golden master shapes |
+| agent | Converges an edge host to the backend's request sets; reports statistics | The device API; the dataplane surfaces (VPP CLI/binary API, vtysh, `vtyctl`, host commands) |
+| ml-core | The multilink decision: given ACL/FIB results and quality inputs, a per-packet decision and the control tables | Nothing (pure, VPP-independent) |
+| vpp-plugin-multilink | The `reflexion-fwabf` feature node; an fwabf-compatible CLI and binary API | VPP (26.06 / 27.02), the acl plugin, `ml-core` |
+| Edge Ansible | A boot-ordered edge host on Ubuntu 26.04 | The packaged layouts of VPP / FRR / zebra-rs; the agent binary |
+
+## 2. The Northbound API and the golden master
+
+The management API contract is a single OpenAPI document, the
+**golden master** (`reference/golden-master.yaml`): **155
+operations, 100 paths, 171 schemas**, version string
+`6.5.1-reflexion.1`. It was derived from the aikonlee fork's
+OpenAPI (v6.5.1, commit `0fc7616`) — chosen because the fork is
+a strict superset of upstream v6.3.37 — and then corrected,
+item by item, against the *measured* behaviour of both real
+backends. It is a contract, not a copy of either backend's
+document: where the two backends disagreed, the fork's
+behaviour is the reference; where both documents were wrong
+against their own code, the code won.
+
+Compatibility is enforced, not asserted:
+
+- the backend's contract tests (`backend/tests/contract.rs`)
+  exercise the operations against the golden master shapes;
+- the API client's model tests pin the exact wire shapes of
+  the types it carries, so spec drift surfaces as test
+  failures;
+- the frontend was built first, against the *Node* backends,
+  as the reference client — the Rust backend then had to
+  satisfy a client that had never seen it.
+
+How each of the 21 measured differences was resolved is
+recorded in `documents/golden-master-decisions.md`, on top of
+the raw measurements in `documents/golden-master-diffs.md`;
+the fork-vs-upstream comparison that selected the base is
+`documents/aikonlee-vs-upstream-diff.md`.
+
+### 2.1 Authentication (measured, partly undocumented upstream)
+
+- Login is `POST /api/users/login` with `{username, password}`.
+  The upstream OpenAPI does not describe this operation at all.
+- The JWT is returned in the **`Refresh-JWT` response header**;
+  the body is only `{name, status}`. Any later response may
+  carry a rotated token in the same header; an **empty** header
+  value means "no rotation" and must be ignored (adopting it
+  erases the session).
+- Authenticated requests use `Authorization: Bearer <jwt>`.
+  An `APIKEY` header alone does **not** authenticate user
+  endpoints (401, measured) — despite the OpenAPI security
+  scheme suggesting an OR.
+- Registration is `POST /api/users/register`, followed by
+  e-mail verification (`POST /api/users/verify-account`).
+  The registration site count travels on the wire as
+  `numberSites` (the fork's route maps it to its `numSites`
+  model field); the backend also accepts the legacy name.
+- Successful DELETEs may answer with an empty body.
+
+The measurement record is `documents/auth-verification.md`.
+
+## 3. The device protocol (backend ⇄ agent)
+
+The device-facing contract is the original flexiEdge
+protocol, reimplemented on both sides.
+
+**Registration.** The agent posts to
+`POST /api/connect/register` with the organization
+registration token, its machine id/name, the agent (protocol)
+version and its interface list. Interface `devId`s are
+validated server-side (PCI / USB / VLAN forms); unsupported
+ones are filtered out, and registration fails if none survive.
+The answer carries the device token and the broker (`server`)
+to connect to. The agent presents the *protocol* version it
+implements (6.5.1) as its version: backends gate registration
+and the channel handshake on that version's major.
+
+**Channel.** A plain WebSocket (no socket.io) to
+`wss://<broker>/<machineId>?token=<deviceToken>`, with
+`User-Agent: <name>/<version>` and an `Origin` header set to
+the broker's own origin — the Node backend's handshake checks
+the origin and closes the upgraded socket with a stray 401
+without one. Only registered *and approved* devices are
+accepted. The backend keeps the channel with WebSocket
+ping/pong and polls statistics; statistics are never pushed.
+
+**Frames.** JSON envelopes `{seq, hostId, msg, jobid}`.
+`seq` is an opaque string (`"<counter>:<random8>"` in the
+original) echoed verbatim. Requests are `{entity, message,
+params}` objects; responses carry `msg = {"ok": 1, ...}` on
+success and `ok: 0` on failure — integers, compared strictly
+by the job broker. The verbs the agent answers include:
+
+- `sync-device` — a configuration job; `params` holds the
+  **request set** (section 4) and optionally a full-sync
+  directive;
+- `get-device-stats` — answered with statistics entries
+  carrying `ok`, `period`, `utc`;
+- `get-router-stats` — answered with the path-selection
+  (multilink) statistics in the original agent's shape.
+
+**Compression.** Agent responses use the original agent's
+format: the whole response body is zlib-compressed and
+base64-encoded, the frame carries `"compressed": 1`, and
+encoded bodies over **8192 characters** are split into
+`chunk` / `lastChunk` frames. The format is one-way (agent →
+backend), exactly as in the original `fwagent`.
+
+## 4. The sync model
+
+Configuration flows as **request sets**: arrays of
+`{entity, message, params}` verbs in the original backend's
+deviceLogic vocabulary (`add-interface`, `add-tunnel`,
+`add-route`, `add-multilink-policy`, ...). The backend's
+desired state for a device *is* its request set; the agent
+persists the last applied set as its applied state
+(`applied.json`: the requests, the plan they produced, a
+failed flag, the multilink registry).
+
+The sync engine converges desired → applied:
+
+- **Diff (smart sync):** per entity, unchanged request
+  entries are skipped, changed ones re-applied, missing ones
+  retracted. The dataplane is not restarted for a delta.
+- **Full sync:** the whole plan is applied. Triggers: an
+  explicit `full-sync` job, the first sync, a failed applied
+  state, a control-plane or data-plane change, and escalation.
+- **Failure ladder:** a failed delta is rolled back by
+  re-applying the previous plan in full; if the rollback also
+  fails, the engine escalates to a full sync of the desired
+  set and marks the state failed so the next sync is full too.
+
+The design this follows — the original agent's smart sync
+with full-sync fallback, measured from its code — is
+`documents/edge/phase5/phase5-design.md` section 11.
+
+## 5. The Edge plan model
+
+Translation and application are separated by the **plan**:
+the sync engine's translator turns a request set into an
+`EdgePlan`, a deterministic, side-effect-free value; a
+`PlanTarget` applies plans to a concrete dataplane. The plan
+is the contract between the two halves, and it is what
+`reflexion-agent plan` prints.
+
+Plan sections:
+
+| Section | Contents |
+|---|---|
+| `plane`, `dataplane` | The control/data plane the plan targets |
+| `vpp_cli` | VPP CLI commands, in application order — dataplane constructs only (interfaces, tunnels, NAT, ACLs) |
+| `vpp_api` | Operations the original agent performs via the VPP binary API (ACL plugin, NAT44), in textual form |
+| `frr_config` | Routing-daemon configuration, FRR text form |
+| `routing_yaml` | The same routing configuration as zebra-rs YAML |
+| `system_config` | zebra-rs system-level YAML (cradle enablement) |
+| `host_config` | Host service configuration in native syntax (DHCP) |
+| `host_commands` | Host commands (`ip`, `nft`, `ip xfrm`) for the kernel-family planes |
+| `notes` | Decisions the operator/applier must know (deferred constructs, unsupported-on-this-plane features) |
+
+Two rules define the model:
+
+- **Routes are never programmed into VPP by the agent.** They
+  are configured on the routing daemon, which installs them
+  into the kernel FIB; on the VPP planes, linux-cp mirrors
+  the kernel FIB into VPP. This mirrors the original
+  flexiEdge, where the same job was done by the forked VPP's
+  VPPSB tap-inject (record:
+  `documents/edge/phase5/phase5-frr-vpp-sync-findings.md`).
+- **An unknown verb fails the whole translation.** Silently
+  applying half a configuration is worse than applying none.
+
+Interface names are resolved *before* translation, through
+the target (its interface dump and the agent's records):
+VPP interface names depend on the machine's PCI topology and
+are unknowable at translation time.
+
+## 6. Plane selection matrix
+
+Control plane (who owns routing configuration) × data plane
+(who forwards):
+
+|  | kernel | cradle | VPP+AF_XDP | VPP+DPDK |
+|---|---|---|---|---|
+| **FRR** | ✓ | — | ✓ | ✓ (default) |
+| **zebra-rs** | ✓ | ✓ | ✓ | ✓ |
+
+- `cradle` requires the zebra-rs control plane (zebra-rs
+  spawns and supervises the cradle engine, and tees its
+  routes into it).
+- On `kernel`, the plan's VPP sections stay empty: interfaces
+  and tunnels become host commands (native VXLAN, GRE + xfrm
+  for PSK tunnels), NAT and firewall become an nftables table.
+- On `cradle`, routes reach the engine from zebra-rs itself;
+  the agent's plan carries the system-level enablement.
+- The two VPP planes differ only in how VPP attaches to the
+  NICs (DPDK poll-mode drivers vs AF_XDP sockets); the plan
+  is identical.
+- **Multilink is a VPP-only feature** (section 7): on kernel
+  and cradle, multilink (and QoS) have no equivalent in the
+  plan and are reported in `notes`.
+- Changing the plane or dataplane selection forces a full
+  sync.
+
+Performance expectations per plane are collected in
+`documents/edge/phase5/phase5-dataplane-performance.md`;
+the comparison that framed the choice is
+`documents/edge/phase5/phase5-dataplane-comparison.md`.
+
+## 7. Multilink
+
+Multilink (flexiWAN's Path Selection) steers classified
+traffic across labelled paths. The architecture:
+
+- **Labels are agent-side names; the data plane sees u8 IDs.**
+  The agent's label registry allocates name → ID with
+  reference counts and a vacant pool, and persists inside the
+  applied state, so IDs survive restarts.
+- **Links** are (label set, next hop, interface) triples
+  programmed into the plugin; **policies** are group lists —
+  each group has its own selection order (priority /
+  load-balancing / link-quality) — with a policy-level
+  fallback (by-destination or drop) and a default-route
+  override gate. Policies attach to interfaces (IPv4 only).
+- **Quality selection is threshold eligibility** (there is no
+  score mode): a policy carries a service-class profile; a
+  link is eligible while its smoothed loss / RTT / jitter are
+  at or under the profile's ceilings; among eligible links the
+  profile's best-effort metric decides, and when none is
+  eligible the best link by that metric is used anyway.
+  Eligibility flips only after 3 consecutive evaluations
+  (hysteresis). The default profiles are derived from ITU-T
+  G.1010 and are replaceable at runtime through the plugin's
+  `fwabf quality-requirements` surface; the management side
+  stays threshold-free.
+- **The plugin is a VPP feature node** (`reflexion-fwabf`) on
+  the `ip4-unicast` arc before `ip4-lookup`; its CLI and
+  binary API are fwabf-compatible, so the original agent's CLI
+  fixtures serve as golden tests, and its statistics keep the
+  original shapes (policy matched/applied/dropped/fallback;
+  label hits/misses/enforced hits/misses), which the agent
+  maps back to management IDs for `get-router-stats`.
+
+The full specification is
+`documents/edge/phase5/phase5-multilink-node-design.md`.

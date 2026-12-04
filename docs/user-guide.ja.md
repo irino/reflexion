@@ -1,0 +1,383 @@
+# reflexion ユーザーガイド
+
+このガイドは reflexion システムの運用を扱います。管理側
+（バックエンド + フロントエンド）の導入、Edge Ansible による
+エッジの導入、エージェントの実行、そしてフロントエンドでの
+日常的な管理ワークフローです。ここに書かれたことの裏にある
+契約は `architecture.md`、コンポーネント内部は
+`internal-design.md` を参照してください。
+
+reflexion システムは2つの半分からなります。
+
+- **管理側**: `reflexion-backend` サービス（Northbound REST
+  API + エッジが接続するデバイスチャネル）と、ブラウザまたは
+  デスクトップビルドで使う Dioxus フロントエンド。
+- **エッジ**: `reflexion-agent` を動かすホスト。管理側に登録し、
+  デバイスチャネルを開いたままにし、ホストのルーティング／
+  転送設定を管理側が送る内容へ収束させます。
+
+## 1. 管理側の導入
+
+### 1.1 バックエンド
+
+バイナリをビルドして実行します。
+
+```sh
+cd backend
+cargo build --release
+./target/release/reflexion-backend
+```
+
+起動時にバックエンドは設定を読み、ストアに接続し、必要なら
+スキーマを作成して、`httpPort`（既定 **3000**、平文 HTTP）で
+待ち受けます。設定は Node 版バックエンドの `configs.js` の
+流儀と互換です。
+
+- 任意の JSON オーバーレイファイルが同じキー名
+  （`httpPort`、`userTokenSecretKey`、`databaseUrl` など）を
+  持ちます。ファイルは環境変数 `REFLEXION_CONFIG` で指定し
+  （既定 `./configs.json`、無ければ黙って読み飛ばす）、フラット
+  でもプロファイル別の入れ子でも構いません。有効なプロファイル
+  は `NODE_ENV`（既定 `development`）で選びます。
+- 環境変数がファイルを上書きします。専用名
+  （`USER_SECRET_KEY`、`DEVICE_SECRET_KEY`、`HTTP_PORT`、
+  `DATABASE_URL`、`MAILER_PROVIDER` など）に加え、任意のキーを
+  UPPER_SNAKE_CASE 形で上書きできる一般規則があります。
+
+導入ごとに必ず設定すべきものが2つあります。
+
+- **ストア** — `DATABASE_URL`（キー `databaseUrl`）:
+  `postgres://…` の URL は PostgreSQL + JSONB を、
+  `sqlite:` の URL（既定 `sqlite://reflexion.db`）は SQLite
+  組み込み形態を選びます。
+- **秘密鍵** — `USER_SECRET_KEY` と `DEVICE_SECRET_KEY` が
+  ユーザートークンとデバイストークンに署名します。実値を
+  設定してください。組み込みの既定値は開発用プレースホルダ
+  です。
+
+初回実行の前に知っておくべき挙動が2つあります。
+
+- **Captcha は fail-closed です。** プロファイルが
+  `production` の場合、または `captchaEnforced` が設定されて
+  いる場合に captcha が有効とみなされます。有効なのに
+  `captchaKey`（`CAPTCHA_KEY`）が空だと、バックエンドは起動
+  時に警告を出し、ログイン／登録は全て拒否されます —
+  aikonlee fork と同じ挙動です。私設の導入では
+  `CAPTCHA_ENFORCED=false` にし（`production` プロファイルも
+  使わない）、または Turnstile のキーペアを設定してください。
+- **アカウント確認にはメールが必要です。** 登録は設定された
+  メーラ経由で確認メールを送ります（`mailerProvider` の既定は
+  `smtp`、`mailerHost` / `mailerPort` / `mailerUser` /
+  `mailerPassword`、送信元は既定で `noreply@example.com`）。
+  到達可能な SMTP サーバを指してください（評価用には mailpit
+  のようなローカルの受信サーバで十分です）。
+
+このリポジトリに Rust 管理側向けの Ansible プレイブックは
+ありません — 単一バイナリとその設定だけです。（`reference/`
+配下の Ansible ツリーは *元の Node* バックエンドを導入する
+もので、互換性の基準として保持されているのであって、
+reflexion 自身の導入経路ではありません。）
+
+### 1.2 フロントエンド
+
+前提（`frontend/README.md` より）: 安定版 Rust ツールチェイン、
+`wasm32-unknown-unknown` ターゲット、Dioxus CLI 0.7 です。
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install dioxus-cli --version 0.7.11
+cd frontend
+dx serve --platform web        # Web ビルド
+```
+
+デスクトップビルドは同じコードに `--features desktop` を
+付けたもので、Dioxus デスクトップスタックの通常の WebKit/GTK
+システムライブラリが必要です（`frontend/README.md` 参照）。
+
+ログイン画面では **バックエンドのベース URL** を入力します
+（既定 `https://localhost:3443`、元のバックエンドの HTTPS
+アドレス）。1.1 の Rust バックエンドに対してはそのアドレスを
+入力してください — 既定設定なら `http://localhost:3000` です。
+Web ビルドではセッションはブラウザのローカルストレージに
+保持されます。
+
+### 1.3 初回実行の手順
+
+1. バックエンドを起動します（メールが到達可能なこと、上記
+   参照）。
+2. フロントエンドを開き、アカウントを登録し、メール確認の
+   リンクを完了します。
+3. ログインします。**組織**を作成し（作成フォームには
+   `group`、単なる名前文字列が必要です）、デフォルト組織に
+   します — デバイス／トークンのいくつかのビューはサーバ側で
+   デフォルト組織を参照するため、存在しない間は失敗します。
+4. 組織の下に**登録トークン**を作成します。トークン値は一覧
+   ではマスク表示で、新規作成したものだけ一度だけ全文が
+   表示されます — その値がエッジの登録に使うものです。
+
+## 2. エッジの導入
+
+Edge Ansible（`ansible/edge/`）の対象は **Ubuntu 26.04 を
+動かす VM** です。起動順に、VPP（VPP データプレーンの場合）、
+ルーティング制御プレーン、そして両者の後に順序付けされた
+`reflexion-agent` systemd ユニットを導入します。
+
+> **状態:** プレイブックは VPP 27.02（master）と FRR 10.5 の
+> パッケージ配置に対して書かれ、テンプレートのレンダリング
+> 確認までは済んでいますが、実 Ubuntu 26.04 VM での通し実行は
+> Phase 6 の作業で、まだ行われていません。この節は意図した
+> 手順として読んでください。検証済みの手順ではありません。
+
+### 2.1 プレーンの選択
+
+`ansible/edge/group_vars/all.yml` の2変数（または `-e` の
+上書き）でスタックを選びます。
+
+`edge_control_plane`:
+
+| 値 | ルーティングデーモン | エージェントの設定方法 |
+|---|---|---|
+| `frr`（既定） | Ubuntu 26.04 アーカイブの FRR 10.5.x（zebra、bgpd、ospfd、staticd。統合された `/etc/frr/frr.conf` 1つ） | vtysh テキスト |
+| `zebrars` | zebra-rs 26.12.1、プロジェクト自身の apt リポジトリからピン留め | YANG 形状 YAML（`vtyctl apply`） |
+
+`edge_dataplane`:
+
+| 値 | 転送 | 備考 |
+|---|---|---|
+| `vpp-dpdk`（既定） | DPDK ポーリングモードドライバの VPP | 物理 NIC で最速、原典互換の土台 |
+| `vpp-af-xdp` | AF_XDP 経由で接続する VPP | NIC の所有はカーネルが保持。対象は `edge_af_xdp_interfaces` に列挙 |
+| `kernel` | VPP なし。ルーティングデーモンのカーネル FIB が転送 | エージェントは `ip` アドレス設定、VXLAN / GRE+xfrm トンネル、nftables の NAT／ファイアウォールをホストコマンドとして描く。QoS と multilink にはまだカーネル等価物がプランにない |
+| `cradle` | cradle-rs 1.1.10、zebra-rs が起動・監督する eBPF（XDP + TC）エンジン | `edge_control_plane: zebrars` が必要 |
+
+VPP プレーンでは `dpdk_mode` が PCI デバイスの扱いを選び
+ます。`no-pci`（既定。tap / af_packet / virtio-user のみ —
+制限のある VM でも動く形態）か `vm-nic`（`vpp_pci_devices`
+の PCI アドレスを vfio-pci 経由で掴む。`vpp_vfio_noiommu` は
+vIOMMU のない VM 向けに既定 true）。ヒュージページは原典
+flexiEdge の 1024 × 2MB（`vpp_nr_hugepages`）が既定です。
+
+**ピン留めされた版数**（apt は勝手に動かしません）: VPP は
+FD.io `master` packagecloud リポジトリの
+`27.02-rc0~975-g84d995637` — 安定版 FD.io リポジトリには
+Ubuntu 26.04 向けビルドがないため — で、DPDK は VPP 同梱の
+`vpp-plugin-dpdk` を使います。zebra-rs `26.12.1` と
+cradle-rs `1.1.10` は zebra-rs の apt リポジトリから。FRR は
+Ubuntu 26.04 アーカイブ（10.5.x）です。
+
+### 2.2 プレイブックの実行
+
+```sh
+cargo build --release            # agent/ で、エージェントのバイナリを作る
+cd ansible/edge
+ansible-playbook -i inventory setup.yml
+ansible-playbook -i inventory setup.yml -e dpdk_mode=vm-nic \
+    -e '{"vpp_pci_devices": ["0000:00:05.0"]}'
+ansible-playbook -i inventory teardown.yml
+```
+
+プレイブックはエージェントのバイナリを導入し（変数
+`reflexion_agent_src`、既定は `agent/` のリリースビルド。
+バイナリが対象に既にある場合は `""` にする）、
+`reflexion-agent` ユニットを有効化します。ユニットが保証
+するのは起動順序（VPP → ルーティングデーモン →
+エージェント）だけです。エージェントが何かできるようになる
+には、まずデバイス登録が必要です（次節）。登録は運用者の
+手順で、プレイブックには含まれません。
+
+稼働中のホストで制御プレーンを切り替えるのは、プレイブック
+の再実行 + 再 sync です。エージェントは適用済み状態の中で
+プレーン変更に気付き、full apply で収束します。
+
+## 3. エージェントの実行
+
+```
+reflexion-agent register --server https://manage:3443 --token <組織の登録トークン>
+reflexion-agent run        # バックオフ付きで再接続
+reflexion-agent status     # 登録状態 + 適用済み設定の版数
+reflexion-agent rollback   # 前の設定を復元
+reflexion-agent plan FILE  # オフライン: リクエストセットが含意するエッジプランを表示
+```
+
+全サブコマンド共通のオプションは `--state-dir DIR`（既定
+`/var/lib/reflexion-agent`）と `--machine-name NAME`（既定:
+ホスト名）。`register` は `--server`（既定
+`https://localhost:3443`）を取り、`--token` が必須です。
+`run` と `plan` は次を取ります。
+
+- `--plane frr|zebrars`（既定 `frr`）— ホストに導入された
+  制御プレーンと一致させる必要があります。
+- `--dataplane kernel|cradle|vpp-af-xdp|vpp-dpdk`（既定
+  `vpp-dpdk`）。`cradle` は `--plane zebrars` が必要です。
+- `run` は登録時に返ったチャネル接続先を上書きする
+  `--broker HOST:PORT` も受けます。
+
+`plan` はさらに、変換に必要な dev_id → VPP インタフェース名
+の解決を与える `--ifname DEV=VPPNAME`（繰り返し可）を受け
+ます。FILE から `sync-device` のリクエストセット（
+`{"requests": [...]}` オブジェクトか素の配列）を読み、結果の
+エッジプランを、システムに触れずに表示します — 設定が何を
+するかを点検する方法です。
+
+登録の流れ:
+
+1. `register` が組織トークンとともにマシンの identity と
+   インタフェース一覧をバックエンドへ送ります。バックエンドが
+   受け付けない `devId`（有効なのは PCI / USB / VLAN 形式）の
+   インタフェースはサーバ側で除かれ、1つも残らなければ登録
+   は失敗します。（現在、エージェントが登録するのは
+   プレースホルダのインタフェースエントリです — 実インタ
+   フェースの検出はまだ入っていません。上記の検証と除去は
+   契約のバックエンド側です。）
+2. 発行されたデバイス identity は状態ディレクトリに永続化
+   されます（`identity.json`、モード 0600 と `machine-id`
+   ファイル）。
+3. フロントエンドで**デバイスを承認**します。バックエンドは
+   登録済み *かつ承認済み* のデバイスだけをチャネルに受け
+   入れます。
+4. `run` は WebSocket チャネルを開いたままにし（指数バック
+   オフ、1秒から倍増して60秒まで、で再接続）、バックエンドが
+   送る設定を適用し、統計ポーリングに答えます。
+
+## 4. 管理ワークフロー
+
+フロントエンドのサイドバーは原典 flexiWAN の UI に倣って
+います（Home、Account、Users、Inventory、Traffic
+Optimization、Security、High-Availability、App Store、
+Troubleshoot）。コードが実装している画面は次の通りです。
+
+- **アカウントと組織** — アカウント選択。組織の一覧、作成、
+  デフォルト組織の選択、削除。メンバー（一覧、招待、除去）。
+  組織ごとの通知設定と通知一覧。
+- **登録トークン** — 一覧（マスク表示）、作成、削除。
+- **デバイス** — 一覧と詳細: 承認、設定適用、削除、静的経路
+  （一覧／追加／削除）、設定・状態・ヘルス・統計・トンネル・
+  ログの JSON ビュー。
+- **トンネル** — デフォルト組織のアクティブなトンネル。
+- **パスラベル** — 一覧、作成、削除。ラベルはパス選択の構成
+  要素です。トンネルまたは DIA（ダイレクトインターネット
+  アクセス）インタフェースがラベルを持ち、ポリシーはラベル
+  で経路を決めます。
+- **パス選択（multilink）ポリシー、QoS ポリシー、ファイア
+  ウォールポリシー、IPsec ピア、アプリケーション識別、VRRP
+  グループ、デバイスジョブ、アプリストア、請求書**は、名前
+  付きコレクションとして raw JSON の詳細ビューで提示され
+  ます — フロントエンドはこれらについて意図的に緩い型付け
+  で、正の形状はゴールデンマスターです。
+
+### 4.1 パス選択と品質ベースルーティング
+
+パス選択ポリシーはルールの列です。各ルールはトラフィックを
+分類し（アプリケーション、アプリケーションのカテゴリ／
+サービスクラス／重要度、または IP/ポートで）、パスラベルを
+グループに割り当て、グループごとに選択順序を持ちます。
+
+- **priority** — フェイルオーバー: ラベルを順に試す。
+- **load-balancing** — トラフィックをグループのラベル間に
+  分散する。
+- **link-quality** — 計測したリンク品質（トンネルの損失、
+  遅延、ジッタ）でラベルを選ぶ。
+
+ルールはさらに fallback（宛先で経路を決める、または破棄）と、
+既定で有効なデフォルト経路の上書きを持ちます。
+
+link-quality については **UI で調整するものは何もありま
+せん** — flexiWAN のドキュメントにある QBR の挙動と一致
+します。ただしエッジが品質グループで実際に何をするかは
+仕様化されています。各ルールは *サービスクラスのプロファイル*
+（トラフィックのアプリケーション識別から）に解決され、
+リンクは計測した損失 / RTT / ジッタがプロファイルの上限
+以下にある間だけ適格です。出荷時の既定値は ITU-T G.1010
+から導出されています。運用者にとって下表が「この種の
+トラフィックにはどこまでが十分か」の初期値の意味です。
+
+| サービスクラス | RTT 上限 | 損失上限 | ジッタ上限 |
+|---|---|---|---|
+| telephony | 300 ms | 3 % | 10 ms |
+| multimedia-conferencing | 300 ms | 1 % | 10 ms |
+| real-time | 400 ms | 1 % | 20 ms |
+| signaling / network-control / oam | 500 ms | 1 % | — |
+| low-latency | 400 ms | 1 % | — |
+| multimedia-streaming / broadcast-video | — | 1 % | — |
+| high-throughput / default | — | 1 % | — |
+
+適格なリンクが1本も無い場合は、プロファイルの判定指標
+（損失。low-latency だけ遅延）で最良のリンクをそのまま使い
+ます — 品質選択だけでグループが不通になることはありま
+せん。適格の反転には3回連続の評価で上限を越えることが
+必要で、短いスパイクでトラフィックが動きません。導出の
+全体（デバイス上で表を差し替える方法、プラグインの
+`fwabf quality-requirements` CLI を含む）は
+`documents/edge/phase5/phase5-multilink-node-design.md`
+の §9 にあります。
+
+multilink は VPP データプレーンでのみ存在します。カーネル
+プレーンと cradle プレーンでは multilink ポリシーに等価物が
+なく、エージェントのプランは近似を適用する代わりに、その
+旨を notes に記します。
+
+### 4.2 QoS
+
+QoS ポリシーは同じアプリケーション識別で分類し、サービス
+クラス + 重要度をエッジのキューに対応付けます。VPP プレーン
+では VPP に設定されます。カーネルプレーンでは QoS の等価物
+がまだプランにありません（multilink と同様にプランが
+notes に記します）。
+
+## 5. 運用ノート
+
+### 5.1 設定 sync の挙動
+
+バックエンドは設定を `sync-device` ジョブとして送り、
+エージェントの sync エンジンがデータプレーンを収束させ続け
+ます。
+
+- **smart sync（通常）。** 望ましいリクエストセットを最後に
+  適用したものとエンティティごとに diff します。変わらない
+  エンティティはそのまま（データプレーンは動き続け）、
+  変わったものは再適用、無くなったものは撤回します。
+- **full sync** はプラン全体を適用します。バックエンドが
+  `full-sync` ジョブを送ったとき、初回 sync、適用済み状態が
+  failed とマークされているとき、制御プレーン／データ
+  プレーンの選択が変わったとき、そして smart sync が失敗
+  したときのエスカレーションとして起きます。失敗した差分は
+  まず前のプランを全体に再適用してロールバックし、それも
+  失敗した場合にだけ、望ましいセットの full sync へエスカ
+  レーションします。
+- **インタフェース名はデータプレーンに対して解決します**
+  （そのインタフェースダンプとエージェント自身の記録）。
+  ホストの命名規則から推測することは決してありません。
+  変換は解決の後に行われます。
+
+### 5.2 エッジ上の状態とログ
+
+エージェントが永続化するものは全て状態ディレクトリにあり
+ます（既定 `/var/lib/reflexion-agent`。エッジのユニットは
+systemd の `StateDirectory` を使い、それは同じパスです）。
+
+| ファイル | 内容 |
+|---|---|
+| `machine-id` | 登録に使うマシン identity |
+| `identity.json` | 発行されたデバイス identity／トークン（モード 0600） |
+| `applied.json`（+ `applied-staging.json`） | sync エンジンの適用済み状態: 最後に適用したリクエストセット、それが生成したプラン、failed フラグ、multilink ラベルレジストリ |
+| `current.json` / `previous.json` / `staging.json` | `status` / `rollback` の背後にあるトランザクション設定スナップショット |
+| `plan-current.txt` | ファイルターゲットの場合: 現在適用中のプランテキスト |
+
+エージェントは stderr にログを出します。エッジのユニットの
+下では systemd ジャーナルです（`journalctl -u
+reflexion-agent`）。`reflexion-agent status` コマンドは登録
+状態と適用済み設定の版数を表示し、`reflexion-agent
+rollback` は前の設定スナップショットを復元します。
+
+### 5.3 現在の既知の制限
+
+- エッジデータプレーンの実トラフィック検証（トラフィック下
+  の multilink 転送、物理 NIC での DPDK、キャリアダウン時の
+  フェイルオーバー）は Phase 6 で、実 VM／ハードウェア待ち
+  です — `README.md` のプロジェクト状態を参照してください。
+- カーネルデータプレーンには QoS と multilink の等価物が
+  まだプランにありません。どちらも適用せずプランに記され
+  ます。
+- フロントエンドはいくつかのポリシーコレクション（パス
+  選択、QoS、ファイアウォールなど）を名前付きリストと
+  raw JSON 詳細で提示します。これらのフィールド単位の
+  リッチなエディタは未実装です。
