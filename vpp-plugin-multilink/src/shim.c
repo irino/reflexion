@@ -287,9 +287,19 @@ fwabf_link_dpo_add (const u8 *nh, u32 sw_if_index, u32 *handle,
     return -1;
   fib_path_list_lock (pl);
 
-  fib_path_list_contribute_forwarding (pl, FIB_FORW_CHAIN_TYPE_UNICAST_IP4,
-				       FIB_PATH_LIST_FWD_FLAG_NONE, &fwd);
-  dpo_lock (&fwd);
+  {
+    dpo_id_t contributed = DPO_INVALID;
+    fib_path_list_contribute_forwarding (pl, FIB_FORW_CHAIN_TYPE_UNICAST_IP4,
+					 FIB_PATH_LIST_FWD_FLAG_NONE,
+					 &contributed);
+    /* D4-prep (VPP 27.02): dpo_lock() is no longer exported by
+     * libvnet (it lost its __clib_export annotation upstream);
+     * dpo_copy() is exported in both 26.06 and 27.02 and takes
+     * the same lock on the copied DPO, so copy instead of
+     * lock-ing the contributed DPO in place. The matching
+     * release stays dpo_unlock() in fwabf_link_dpo_del. */
+    dpo_copy (&fwd, &contributed);
+  }
   dpo_stack_from_node (node->index, &imposed, &fwd);
 
   /* Reuse a vacant slot if there is one. */

@@ -17,3 +17,12 @@ vpp-plugin = "0.3.0"
 [build-dependencies]
 cc = "1"
 vpp-plugin-api-gen = "0.2.1"
+
+# D4-prep (2026-12-04): VPP 27.02 adaptation. vpp-plugin 0.3.0
+# supports only VPP 26.06; the vendored copy under ../vendor
+# carries the minimal 27.02 fix listed in its REFLEXION-PATCH.md.
+# With this patch in place the in-tree build targets 27.02 only;
+# for 26.06 use the pre-D4 tree (D3 state) without the patch.
+[patch.crates-io]
+vpp-plugin = { path = "../vendor/vpp-plugin-0.3.0" }
+vpp-plugin-api-gen = { path = "../vendor/vpp-plugin-api-gen-0.2.1" }
