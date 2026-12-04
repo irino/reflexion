@@ -1,0 +1,1385 @@
+//! ml-core: the VPP-independent core of the reflexion
+//! multilink node (Phase 5 design, `phase5-multilink-node-
+//! design.md` sections 2, 3 and 9).
+//!
+//! This crate holds the fwabf-equivalent tables — labels,
+//! links, policies, attach sets, per-interface quality — and
+//! the forwarding-decision algorithm of design section 3,
+//! with no VPP dependency, so the whole behaviour is unit-
+//! testable. The VPP plugin (design D2/D3) owns packet
+//! handling, the ACL lookup and the FIB lookup; it feeds
+//! their results into [`Engine::decide`] and enforces the
+//! returned decision.
+//!
+//! Quality selection is threshold eligibility only (user
+//! decision 2026-12-04: a weighted-sum score mode was
+//! dropped, because the original fwabf formula is not
+//! published and threshold eligibility is the documented
+//! mainstream shape). The per-class requirement profiles
+//! default to the ITU-T G.1010-derived table of design
+//! section 9.3 and are replaceable at runtime through
+//! [`Engine::set_requirement`] /
+//! [`Engine::replace_requirements`].
+
+use std::collections::HashMap;
+use std::net::Ipv4Addr;
+
+/// A path-label ID. The agent allocates names to IDs; the
+/// data plane only ever sees IDs (design section 2.1).
+pub type LabelId = u8;
+
+/// One link: the triple *(label ID set, next hop, VPP
+/// interface)* of design section 2.1. Links are identified
+/// by their position in programming order; [`Engine::links`]
+/// exposes the table and [`Decision::Forward`] refers to a
+/// link by that index.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Link {
+    pub labels: Vec<LabelId>,
+    pub next_hop: Ipv4Addr,
+    pub if_index: u32,
+}
+
+/// How the labels of one group are tried (design 2.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupOrder {
+    /// The first usable label wins.
+    Priority,
+    /// A random usable label wins (`random` in the CLI).
+    LoadBalancing,
+    /// The label whose link has the best current quality
+    /// wins (`quality` in the CLI).
+    LinkQuality,
+}
+
+/// One group of a policy: an ordered label list with its
+/// own selection order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Group {
+    pub order: GroupOrder,
+    pub labels: Vec<LabelId>,
+}
+
+/// What happens when no group yields a usable label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fallback {
+    /// Pass to the normal destination FIB lookup (default).
+    ByDestination,
+    /// Drop the packet (counted).
+    Drop,
+}
+
+/// A multilink policy (design section 2.2), created per
+/// multilink rule. `class` names the quality requirement
+/// profile (design section 9.4); it defaults to `default`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Policy {
+    pub id: u32,
+    pub acl_index: Option<u32>,
+    pub override_default_route: bool,
+    pub fallback: Fallback,
+    /// Policy-level order: try a random group first, then
+    /// the remaining groups in order (`select_group
+    /// random` in the CLI).
+    pub select_group_random: bool,
+    pub class: String,
+    pub groups: Vec<Group>,
+}
+
+impl Policy {
+    /// A policy with the documented defaults: by-destination
+    /// fallback, groups in order, no default-route override,
+    /// the `default` class profile.
+    pub fn new(id: u32, groups: Vec<Group>) -> Self {
+        Policy {
+            id,
+            acl_index: None,
+            override_default_route: false,
+            fallback: Fallback::ByDestination,
+            select_group_random: false,
+            class: "default".to_string(),
+            groups,
+        }
+    }
+}
+
+/// The quality metrics of one interface, as fed by the
+/// agent's monitors (design section 2.4): loss in percent,
+/// delay (RTT) and jitter in milliseconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Quality {
+    pub loss_pct: f64,
+    pub delay_ms: f64,
+    pub jitter_ms: f64,
+}
+
+/// The single metric a requirement profile ranks links by
+/// when none is eligible (best-effort) — and the general
+/// tie-break direction (design section 9.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Metric {
+    Loss,
+    Delay,
+    Jitter,
+}
+
+impl Metric {
+    fn value(self, q: Quality) -> f64 {
+        match self {
+            Metric::Loss => q.loss_pct,
+            Metric::Delay => q.delay_ms,
+            Metric::Jitter => q.jitter_ms,
+        }
+    }
+}
+
+/// One class profile of the requirement table: eligibility
+/// ceilings per metric. A `None` ceiling is non-binding
+/// (design section 9.2 rule 4).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Requirement {
+    pub max_delay_ms: Option<f64>,
+    pub max_loss_pct: Option<f64>,
+    pub max_jitter_ms: Option<f64>,
+    pub metric: Metric,
+}
+
+impl Requirement {
+    /// True when every binding metric of `q` is at or under
+    /// its ceiling.
+    pub fn is_eligible(&self, q: &Quality) -> bool {
+        fn under(value: f64, ceiling: Option<f64>) -> bool {
+            ceiling.is_none_or(|c| value <= c)
+        }
+        under(q.delay_ms, self.max_delay_ms)
+            && under(q.loss_pct, self.max_loss_pct)
+            && under(q.jitter_ms, self.max_jitter_ms)
+    }
+}
+
+/// The requirement table: service-class name -> profile.
+/// Unknown classes resolve to the `default` profile, as in
+/// the original's traffic identification.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Requirements {
+    table: HashMap<String, Requirement>,
+}
+
+impl Requirements {
+    /// The ITU-T G.1010-derived defaults of design
+    /// section 9.3.
+    pub fn g1010_defaults() -> Self {
+        fn req(
+            max_delay_ms: Option<f64>,
+            max_loss_pct: Option<f64>,
+            max_jitter_ms: Option<f64>,
+            metric: Metric,
+        ) -> Requirement {
+            Requirement {
+                max_delay_ms,
+                max_loss_pct,
+                max_jitter_ms,
+                metric,
+            }
+        }
+        let mut table = HashMap::new();
+        // Conversational voice: 150 ms one-way preferred ->
+        // 300 ms RTT; loss < 3%; jitter 10 ms operational.
+        table.insert(
+            "telephony".into(),
+            req(Some(300.0), Some(3.0), Some(10.0), Metric::Loss),
+        );
+        // Videophone: same delay, loss < 1%.
+        table.insert(
+            "multimedia-conferencing".into(),
+            req(Some(300.0), Some(1.0), Some(10.0), Metric::Loss),
+        );
+        // Interactive games / conversational video: 200 ms
+        // one-way -> 400 ms RTT; loss zero -> 1% operational.
+        table.insert(
+            "real-time".into(),
+            req(Some(400.0), Some(1.0), Some(20.0), Metric::Loss),
+        );
+        // Command/control: 250 ms one-way -> 500 ms RTT.
+        for class in ["signaling", "network-control", "oam"] {
+            table.insert(
+                class.into(),
+                req(Some(500.0), Some(1.0), None, Metric::Loss),
+            );
+        }
+        // Telnet / interactive games, delay-ranked.
+        table.insert(
+            "low-latency".into(),
+            req(Some(400.0), Some(1.0), None, Metric::Delay),
+        );
+        // One-way video and bulk data: delay is a response
+        // time in seconds, hence non-binding; loss decides.
+        for class in [
+            "multimedia-streaming",
+            "broadcast-video",
+            "high-throughput",
+            "default",
+        ] {
+            table.insert(class.into(), req(None, Some(1.0), None, Metric::Loss));
+        }
+        Requirements { table }
+    }
+
+    /// The profile for `class`, falling back to `default`.
+    pub fn get(&self, class: &str) -> Requirement {
+        self.table
+            .get(class)
+            .or_else(|| self.table.get("default"))
+            .copied()
+            .unwrap_or(Requirement {
+                max_delay_ms: None,
+                max_loss_pct: None,
+                max_jitter_ms: None,
+                metric: Metric::Loss,
+            })
+    }
+
+    /// Sets (or replaces) one class profile at runtime.
+    pub fn set(&mut self, class: &str, requirement: Requirement) {
+        self.table.insert(class.to_string(), requirement);
+    }
+
+    /// The class names present in the table.
+    pub fn classes(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = self.table.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        names
+    }
+}
+
+impl Default for Requirements {
+    fn default() -> Self {
+        Self::g1010_defaults()
+    }
+}
+
+/// Per-policy counters, the `fwabf_policy_dump` shape of
+/// design section 2.5.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PolicyStats {
+    pub matched: u64,
+    pub applied: u64,
+    pub dropped: u64,
+    pub fallback: u64,
+}
+
+/// Per-label counters, the `fwabf_label_dump` shape of
+/// design section 2.5.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LabelStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub enforced_hits: u64,
+    pub enforced_misses: u64,
+}
+
+/// The FIB disposition of a packet's destination, as
+/// computed by the plugin's own IPv4 FIB lookup (design
+/// section 3 step 2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FibInfo {
+    /// The FIB result is a default route.
+    pub is_default_route: bool,
+    /// The label whose link the default route egresses
+    /// through, when it uses one of the policy's links.
+    pub via_label: Option<LabelId>,
+}
+
+/// The outcome of [`Engine::decide`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decision {
+    /// Enforce the label: forward via the link at this
+    /// index in [`Engine::links`] (programming order).
+    Forward { label: LabelId, link: usize },
+    /// Let the packet continue to the normal destination
+    /// lookup (fallback by-destination, or the
+    /// override-default-route gate).
+    ByDestination,
+    /// Drop the packet (fallback drop).
+    Drop,
+}
+
+/// A small internal PRNG (xorshift64*) for the random
+/// selections, so the crate needs no external dependency.
+/// The caller provides the seed (the plugin seeds it from
+/// its worker state; tests seed it deterministically).
+#[derive(Clone, Debug)]
+pub struct Rng(u64);
+
+impl Rng {
+    pub fn new(seed: u64) -> Self {
+        // Zero is a fixed point of xorshift; map it away.
+        Rng(if seed == 0 {
+            0x9E37_79B9_7F4A_7C15
+        } else {
+            seed
+        })
+    }
+
+    pub fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    /// A value in `0..n` (`n` must be positive).
+    pub fn below(&mut self, n: usize) -> usize {
+        debug_assert!(n > 0);
+        (self.next_u64() % n as u64) as usize
+    }
+}
+
+/// Consecutive evaluations required before an eligibility
+/// change takes effect (design sections 3 and 9.4).
+pub const HYSTERESIS_EVALUATIONS: u32 = 3;
+
+#[derive(Clone, Copy, Default)]
+struct Eligibility {
+    /// The effective (hysteresis-filtered) state; `None`
+    /// until the first evaluation.
+    effective: Option<bool>,
+    /// Consecutive raw evaluations disagreeing with the
+    /// effective state.
+    streak: u32,
+}
+
+#[derive(Default)]
+struct IfState {
+    admin_up: bool,
+    link_up: bool,
+    quality: Quality,
+}
+
+/// The multilink engine: all tables plus the decision
+/// algorithm. One instance per plugin (per worker shard in
+/// the plugin; the core itself is single-threaded state).
+#[derive(Default)]
+pub struct Engine {
+    ifs: HashMap<u32, IfState>,
+    links: Vec<Link>,
+    policies: HashMap<u32, Policy>,
+    policy_stats: HashMap<u32, PolicyStats>,
+    label_stats: HashMap<LabelId, LabelStats>,
+    /// (interface, policy, priority) attachments.
+    attach: Vec<(u32, u32, u32)>,
+    requirements: Requirements,
+    /// Eligibility hysteresis, keyed by (policy, link).
+    eligibility: HashMap<(u32, usize), Eligibility>,
+}
+
+impl Engine {
+    pub fn new() -> Self {
+        Engine {
+            requirements: Requirements::g1010_defaults(),
+            ..Default::default()
+        }
+    }
+
+    // ---- interface state -----------------------------------
+
+    /// Sets an interface's admin/link state. Interfaces are
+    /// down until first set.
+    pub fn set_interface_state(&mut self, if_index: u32, admin_up: bool, link_up: bool) {
+        let state = self.ifs.entry(if_index).or_default();
+        state.admin_up = admin_up;
+        state.link_up = link_up;
+    }
+
+    /// Feeds one interface's quality values (the monitors'
+    /// smoothed values; design section 2.4).
+    pub fn set_quality(&mut self, if_index: u32, quality: Quality) {
+        self.ifs.entry(if_index).or_default().quality = quality;
+    }
+
+    fn if_usable(&self, if_index: u32) -> bool {
+        self.ifs
+            .get(&if_index)
+            .is_some_and(|state| state.admin_up && state.link_up)
+    }
+
+    fn quality_of(&self, if_index: u32) -> Quality {
+        self.ifs
+            .get(&if_index)
+            .map_or(Quality::default(), |s| s.quality)
+    }
+
+    // ---- links ---------------------------------------------
+
+    /// Programs a link (`fwabf link add`). Re-adding the
+    /// same (labels, next hop, interface) triple replaces
+    /// it in place, keeping its programming position.
+    pub fn add_link(&mut self, link: Link) {
+        if let Some(existing) = self.links.iter_mut().find(|l| **l == link) {
+            *existing = link;
+        } else {
+            self.links.push(link);
+        }
+    }
+
+    /// Removes a link (`fwabf link del`); false when no such
+    /// link was programmed.
+    pub fn del_link(&mut self, link: &Link) -> bool {
+        match self.links.iter().position(|l| l == link) {
+            Some(pos) => {
+                self.links.remove(pos);
+                // Link indexes shift; hysteresis state is
+                // keyed by index, so drop it rather than let
+                // it attach to a different link.
+                self.eligibility.clear();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The link table, in programming order.
+    pub fn links(&self) -> &[Link] {
+        &self.links
+    }
+
+    /// The indexes of the links carrying `label`, in
+    /// programming order.
+    fn links_of(&self, label: LabelId) -> Vec<usize> {
+        self.links
+            .iter()
+            .enumerate()
+            .filter(|(_, link)| link.labels.contains(&label))
+            .map(|(idx, _)| idx)
+            .collect()
+    }
+
+    /// The first usable link carrying `label`, if any.
+    fn first_usable_link(&self, label: LabelId) -> Option<usize> {
+        self.links_of(label)
+            .into_iter()
+            .find(|&idx| self.if_usable(self.links[idx].if_index))
+    }
+
+    // ---- policies and attach --------------------------------
+
+    /// Creates or replaces a policy (`fwabf policy add`).
+    /// Counters survive a re-add, as the original's do
+    /// (they are reset only by the reset-stats call).
+    pub fn add_policy(&mut self, policy: Policy) {
+        self.policy_stats.entry(policy.id).or_default();
+        for group in &policy.groups {
+            for label in &group.labels {
+                self.label_stats.entry(*label).or_default();
+            }
+        }
+        self.policies.insert(policy.id, policy);
+    }
+
+    /// Removes a policy (`fwabf policy del`) and its
+    /// attachments. Counters are kept for a final dump.
+    pub fn del_policy(&mut self, id: u32) -> bool {
+        self.attach.retain(|&(_, pid, _)| pid != id);
+        self.eligibility.retain(|&(pid, _), _| pid != id);
+        self.policies.remove(&id).is_some()
+    }
+
+    pub fn policy(&self, id: u32) -> Option<&Policy> {
+        self.policies.get(&id)
+    }
+
+    /// Attaches a policy to an interface with a priority
+    /// (`fwabf attach ip4 add`); re-attaching the same
+    /// (interface, policy) pair replaces its priority.
+    pub fn attach(&mut self, if_index: u32, policy_id: u32, priority: u32) {
+        self.detach(if_index, policy_id);
+        self.attach.push((if_index, policy_id, priority));
+    }
+
+    /// Detaches a policy from an interface (`fwabf attach
+    /// ip4 del`); false when it was not attached.
+    pub fn detach(&mut self, if_index: u32, policy_id: u32) -> bool {
+        let before = self.attach.len();
+        self.attach
+            .retain(|&(i, pid, _)| !(i == if_index && pid == policy_id));
+        self.attach.len() != before
+    }
+
+    /// The policies attached to an interface, in evaluation
+    /// order (ascending priority; ties keep attach order).
+    /// The plugin tries each policy's ACL in this order;
+    /// the first match is decided by [`Engine::decide`].
+    pub fn attached_policies(&self, if_index: u32) -> Vec<u32> {
+        let mut attached: Vec<(u32, u32)> = self
+            .attach
+            .iter()
+            .filter(|&&(i, _, _)| i == if_index)
+            .map(|&(_, pid, prio)| (prio, pid))
+            .collect();
+        attached.sort_by_key(|&(prio, _)| prio);
+        attached.into_iter().map(|(_, pid)| pid).collect()
+    }
+
+    // ---- requirements ---------------------------------------
+
+    /// The active requirement table.
+    pub fn requirements(&self) -> &Requirements {
+        &self.requirements
+    }
+
+    /// Replaces one class profile at runtime (the
+    /// `fwabf quality-requirements` surface of design 9.4).
+    /// Hysteresis state is kept: the next evaluations
+    /// re-derive eligibility under the new ceilings.
+    pub fn set_requirement(&mut self, class: &str, requirement: Requirement) {
+        self.requirements.set(class, requirement);
+    }
+
+    /// Replaces the whole requirement table at runtime.
+    pub fn replace_requirements(&mut self, requirements: Requirements) {
+        self.requirements = requirements;
+        self.eligibility.clear();
+    }
+
+    // ---- statistics ------------------------------------------
+
+    pub fn policy_stats(&self, id: u32) -> PolicyStats {
+        self.policy_stats.get(&id).copied().unwrap_or_default()
+    }
+
+    pub fn label_stats(&self, label: LabelId) -> LabelStats {
+        self.label_stats.get(&label).copied().unwrap_or_default()
+    }
+
+    /// The label dump of design 2.5: for every label with
+    /// counters or links, its `sw_if_index` list (from the
+    /// links carrying it) and its counters.
+    pub fn label_dump(&self) -> Vec<(LabelId, Vec<u32>, LabelStats)> {
+        let mut labels: Vec<LabelId> = self.label_stats.keys().copied().collect();
+        for link in &self.links {
+            for label in &link.labels {
+                if !labels.contains(label) {
+                    labels.push(*label);
+                }
+            }
+        }
+        labels.sort_unstable();
+        labels
+            .into_iter()
+            .map(|label| {
+                let ifs = self
+                    .links_of(label)
+                    .into_iter()
+                    .map(|idx| self.links[idx].if_index)
+                    .collect();
+                (label, ifs, self.label_stats(label))
+            })
+            .collect()
+    }
+
+    pub fn reset_policy_stats(&mut self, id: u32) {
+        if let Some(stats) = self.policy_stats.get_mut(&id) {
+            *stats = PolicyStats::default();
+        }
+    }
+
+    pub fn reset_label_stats(&mut self, label: LabelId) {
+        if let Some(stats) = self.label_stats.get_mut(&label) {
+            *stats = LabelStats::default();
+        }
+    }
+
+    // ---- the decision (design section 3) ---------------------
+
+    /// Evaluates one raw eligibility sample for a link under
+    /// a policy's profile and returns the effective
+    /// (hysteresis-filtered) state. The first evaluation
+    /// takes effect immediately; later changes need
+    /// [`HYSTERESIS_EVALUATIONS`] consecutive samples.
+    fn eligible(&mut self, policy_id: u32, profile: &Requirement, link_idx: usize) -> bool {
+        let raw = profile.is_eligible(&self.quality_of(self.links[link_idx].if_index));
+        let state = self.eligibility.entry((policy_id, link_idx)).or_default();
+        match state.effective {
+            None => state.effective = Some(raw),
+            Some(effective) if effective == raw => state.streak = 0,
+            Some(_) => {
+                state.streak += 1;
+                if state.streak >= HYSTERESIS_EVALUATIONS {
+                    state.effective = Some(raw);
+                    state.streak = 0;
+                }
+            }
+        }
+        state.effective.unwrap()
+    }
+
+    /// Decides one packet that matched `policy_id`'s ACL
+    /// (design section 3 steps 2-5), updating the policy and
+    /// label counters. `rng` drives the random selections.
+    pub fn decide(&mut self, policy_id: u32, fib: FibInfo, rng: &mut Rng) -> Decision {
+        let policy = match self.policies.get(&policy_id) {
+            Some(policy) => policy.clone(),
+            None => return Decision::ByDestination,
+        };
+        self.policy_stats.entry(policy_id).or_default().matched += 1;
+
+        // Step 2: the override-default-route gate.
+        let mut enforced = false;
+        if fib.is_default_route {
+            let via_policy = fib
+                .via_label
+                .is_some_and(|label| policy.groups.iter().any(|g| g.labels.contains(&label)));
+            if !via_policy {
+                if policy.override_default_route {
+                    enforced = true;
+                } else {
+                    self.policy_stats.entry(policy_id).or_default().fallback += 1;
+                    return Decision::ByDestination;
+                }
+            }
+        }
+
+        // Step 3: group iteration order.
+        let n_groups = policy.groups.len();
+        let mut group_order: Vec<usize> = (0..n_groups).collect();
+        if policy.select_group_random && n_groups > 1 {
+            let start = rng.below(n_groups);
+            group_order.rotate_left(start);
+        }
+
+        for &gi in &group_order {
+            let group = &policy.groups[gi];
+            if let Some((label, link)) = self.select_in_group(&policy, group, rng, enforced) {
+                let stats = self.policy_stats.entry(policy_id).or_default();
+                stats.applied += 1;
+                let lstats = self.label_stats.entry(label).or_default();
+                lstats.hits += 1;
+                if enforced {
+                    lstats.enforced_hits += 1;
+                }
+                return Decision::Forward { label, link };
+            }
+        }
+
+        // Step 5: the policy fallback.
+        match policy.fallback {
+            Fallback::ByDestination => {
+                self.policy_stats.entry(policy_id).or_default().fallback += 1;
+                Decision::ByDestination
+            }
+            Fallback::Drop => {
+                self.policy_stats.entry(policy_id).or_default().dropped += 1;
+                Decision::Drop
+            }
+        }
+    }
+
+    /// Step 3 within one group: returns the chosen
+    /// (label, link), counting misses for labels that were
+    /// tried and found unusable.
+    fn select_in_group(
+        &mut self,
+        policy: &Policy,
+        group: &Group,
+        rng: &mut Rng,
+        enforced: bool,
+    ) -> Option<(LabelId, usize)> {
+        match group.order {
+            GroupOrder::Priority => {
+                for &label in &group.labels {
+                    match self.first_usable_link(label) {
+                        Some(link) => return Some((label, link)),
+                        None => self.count_miss(label, enforced),
+                    }
+                }
+                None
+            }
+            GroupOrder::LoadBalancing => {
+                let usable: Vec<LabelId> = group
+                    .labels
+                    .iter()
+                    .copied()
+                    .filter(|&label| self.first_usable_link(label).is_some())
+                    .collect();
+                if usable.is_empty() {
+                    // The group was tried and yielded
+                    // nothing: every label missed.
+                    for &label in &group.labels {
+                        self.count_miss(label, enforced);
+                    }
+                    return None;
+                }
+                let label = usable[rng.below(usable.len())];
+                let link = self.first_usable_link(label).unwrap();
+                Some((label, link))
+            }
+            GroupOrder::LinkQuality => self.select_by_quality(policy, group, enforced),
+        }
+    }
+
+    /// Link-quality selection: among the usable links
+    /// behind the group's labels, prefer the eligible ones
+    /// and rank by the profile's best-effort metric; when
+    /// none is eligible, the best link by that metric is
+    /// used anyway (best-effort fallback — quality
+    /// selection never makes a group unusable by itself).
+    fn select_by_quality(
+        &mut self,
+        policy: &Policy,
+        group: &Group,
+        enforced: bool,
+    ) -> Option<(LabelId, usize)> {
+        let profile = self.requirements.get(&policy.class);
+        // Candidate link per label: its best usable link
+        // (eligible first, then by metric, then by
+        // programming order).
+        let mut candidates: Vec<(LabelId, usize, bool)> = Vec::new();
+        for &label in &group.labels {
+            let usable: Vec<usize> = self
+                .links_of(label)
+                .into_iter()
+                .filter(|&idx| self.if_usable(self.links[idx].if_index))
+                .collect();
+            if usable.is_empty() {
+                self.count_miss(label, enforced);
+                continue;
+            }
+            let mut best: Option<(usize, bool)> = None;
+            for idx in usable {
+                let eligible = self.eligible(policy.id, &profile, idx);
+                let better = match best {
+                    None => true,
+                    Some((bidx, beligible)) => {
+                        if eligible != beligible {
+                            eligible
+                        } else {
+                            profile
+                                .metric
+                                .value(self.quality_of(self.links[idx].if_index))
+                                < profile
+                                    .metric
+                                    .value(self.quality_of(self.links[bidx].if_index))
+                        }
+                    }
+                };
+                if better {
+                    best = Some((idx, eligible));
+                }
+            }
+            let (idx, eligible) = best.unwrap();
+            candidates.push((label, idx, eligible));
+        }
+        if candidates.is_empty() {
+            return None;
+        }
+        // Across labels: an eligible candidate beats an
+        // ineligible one; within the same eligibility, the
+        // best metric wins; ties keep programming order.
+        let mut best: Option<(LabelId, usize, bool)> = None;
+        for cand in candidates {
+            let better = match best {
+                None => true,
+                Some((_, bidx, beligible)) => {
+                    if cand.2 != beligible {
+                        cand.2
+                    } else {
+                        profile
+                            .metric
+                            .value(self.quality_of(self.links[cand.1].if_index))
+                            < profile
+                                .metric
+                                .value(self.quality_of(self.links[bidx].if_index))
+                    }
+                }
+            };
+            if better {
+                best = Some(cand);
+            }
+        }
+        let (label, idx, _) = best.unwrap();
+        Some((label, idx))
+    }
+
+    fn count_miss(&mut self, label: LabelId, enforced: bool) {
+        let stats = self.label_stats.entry(label).or_default();
+        stats.misses += 1;
+        if enforced {
+            stats.enforced_misses += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ip(s: &str) -> Ipv4Addr {
+        s.parse().unwrap()
+    }
+
+    fn link(labels: &[u8], if_index: u32) -> Link {
+        Link {
+            labels: labels.to_vec(),
+            next_hop: ip("0.0.0.0"),
+            if_index,
+        }
+    }
+
+    fn group(order: GroupOrder, labels: &[u8]) -> Group {
+        Group {
+            order,
+            labels: labels.to_vec(),
+        }
+    }
+
+    fn fib() -> FibInfo {
+        FibInfo {
+            is_default_route: false,
+            via_label: None,
+        }
+    }
+
+    /// An engine with interfaces 10/11/12 up and links
+    /// label 1 -> if 10, label 2 -> if 11, label 3 -> if 12.
+    fn three_links() -> Engine {
+        let mut e = Engine::new();
+        for if_index in [10, 11, 12] {
+            e.set_interface_state(if_index, true, true);
+        }
+        e.add_link(link(&[1], 10));
+        e.add_link(link(&[2], 11));
+        e.add_link(link(&[3], 12));
+        e
+    }
+
+    #[test]
+    fn priority_takes_the_first_usable_label() {
+        let mut e = three_links();
+        e.add_policy(Policy::new(
+            1,
+            vec![group(GroupOrder::Priority, &[1, 2, 3])],
+        ));
+        let mut rng = Rng::new(1);
+        assert_eq!(
+            e.decide(1, fib(), &mut rng),
+            Decision::Forward { label: 1, link: 0 }
+        );
+        // Link 10 down: the next label wins, and label 1
+        // counted a miss.
+        e.set_interface_state(10, true, false);
+        assert_eq!(
+            e.decide(1, fib(), &mut rng),
+            Decision::Forward { label: 2, link: 1 }
+        );
+        assert_eq!(e.label_stats(1).misses, 1);
+        assert_eq!(e.label_stats(2).hits, 1);
+    }
+
+    #[test]
+    fn groups_are_tried_in_order() {
+        let mut e = three_links();
+        e.set_interface_state(10, true, false);
+        e.add_policy(Policy::new(
+            1,
+            vec![
+                group(GroupOrder::Priority, &[1]),
+                group(GroupOrder::Priority, &[2]),
+            ],
+        ));
+        let mut rng = Rng::new(1);
+        assert_eq!(
+            e.decide(1, fib(), &mut rng),
+            Decision::Forward { label: 2, link: 1 }
+        );
+    }
+
+    #[test]
+    fn fallback_by_destination_and_drop() {
+        let mut e = three_links();
+        e.set_interface_state(10, true, false);
+        e.set_interface_state(11, true, false);
+        e.set_interface_state(12, false, false);
+        e.add_policy(Policy::new(1, vec![group(GroupOrder::Priority, &[1, 2])]));
+        let mut drop_policy = Policy::new(2, vec![group(GroupOrder::Priority, &[3])]);
+        drop_policy.fallback = Fallback::Drop;
+        e.add_policy(drop_policy);
+        let mut rng = Rng::new(1);
+        assert_eq!(e.decide(1, fib(), &mut rng), Decision::ByDestination);
+        assert_eq!(e.decide(2, fib(), &mut rng), Decision::Drop);
+        assert_eq!(e.policy_stats(1).fallback, 1);
+        assert_eq!(e.policy_stats(2).dropped, 1);
+        assert_eq!(e.policy_stats(1).matched, 1);
+        assert_eq!(e.policy_stats(1).applied, 0);
+    }
+
+    #[test]
+    fn override_gate_bypasses_without_override() {
+        let mut e = three_links();
+        e.add_policy(Policy::new(1, vec![group(GroupOrder::Priority, &[1])]));
+        let default_via_other = FibInfo {
+            is_default_route: true,
+            via_label: Some(9),
+        };
+        let mut rng = Rng::new(1);
+        assert_eq!(
+            e.decide(1, default_via_other, &mut rng),
+            Decision::ByDestination
+        );
+        assert_eq!(e.policy_stats(1).fallback, 1);
+        assert_eq!(e.policy_stats(1).applied, 0);
+        // A default route via one of the policy's own
+        // labels is not gated.
+        let default_via_own = FibInfo {
+            is_default_route: true,
+            via_label: Some(1),
+        };
+        assert_eq!(
+            e.decide(1, default_via_own, &mut rng),
+            Decision::Forward { label: 1, link: 0 }
+        );
+        assert_eq!(e.label_stats(1).enforced_hits, 0);
+    }
+
+    #[test]
+    fn override_gate_enforces_with_override() {
+        let mut e = three_links();
+        let mut policy = Policy::new(1, vec![group(GroupOrder::Priority, &[1, 2])]);
+        policy.override_default_route = true;
+        e.add_policy(policy);
+        let default_via_other = FibInfo {
+            is_default_route: true,
+            via_label: None,
+        };
+        let mut rng = Rng::new(1);
+        assert_eq!(
+            e.decide(1, default_via_other, &mut rng),
+            Decision::Forward { label: 1, link: 0 }
+        );
+        assert_eq!(e.label_stats(1).enforced_hits, 1);
+        // With the first label's link down, the enforced
+        // miss is counted too.
+        e.set_interface_state(10, true, false);
+        assert_eq!(
+            e.decide(1, default_via_other, &mut rng),
+            Decision::Forward { label: 2, link: 1 }
+        );
+        assert_eq!(e.label_stats(1).enforced_misses, 1);
+        assert_eq!(e.label_stats(1).misses, 1);
+    }
+
+    #[test]
+    fn load_balancing_stays_within_the_usable_set() {
+        let mut e = three_links();
+        e.set_interface_state(11, true, false); // label 2 unusable
+        e.add_policy(Policy::new(
+            1,
+            vec![group(GroupOrder::LoadBalancing, &[1, 2, 3])],
+        ));
+        let mut rng = Rng::new(42);
+        let mut counts = [0usize; 4];
+        for _ in 0..600 {
+            match e.decide(1, fib(), &mut rng) {
+                Decision::Forward { label, .. } => counts[label as usize] += 1,
+                other => panic!("expected Forward, got {other:?}"),
+            }
+        }
+        assert_eq!(counts[2], 0, "an unusable label was chosen");
+        // Distribution sanity: both usable labels get a
+        // substantial share.
+        assert!(counts[1] > 200 && counts[3] > 200, "counts: {counts:?}");
+        assert_eq!(e.policy_stats(1).applied, 600);
+    }
+
+    #[test]
+    fn random_group_selection_covers_all_groups() {
+        let mut e = three_links();
+        let mut policy = Policy::new(
+            1,
+            vec![
+                group(GroupOrder::Priority, &[1]),
+                group(GroupOrder::Priority, &[2]),
+                group(GroupOrder::Priority, &[3]),
+            ],
+        );
+        policy.select_group_random = true;
+        e.add_policy(policy);
+        let mut rng = Rng::new(7);
+        let mut seen = [false; 4];
+        for _ in 0..300 {
+            match e.decide(1, fib(), &mut rng) {
+                Decision::Forward { label, .. } => seen[label as usize] = true,
+                other => panic!("expected Forward, got {other:?}"),
+            }
+        }
+        assert!(seen[1] && seen[2] && seen[3], "seen: {seen:?}");
+    }
+
+    #[test]
+    fn quality_prefers_the_eligible_link() {
+        let mut e = three_links();
+        // telephony: loss ceiling 3%. Link on if 10 loses
+        // 10%, if 11 loses 0%.
+        e.set_quality(
+            10,
+            Quality {
+                loss_pct: 10.0,
+                delay_ms: 50.0,
+                jitter_ms: 1.0,
+            },
+        );
+        e.set_quality(
+            11,
+            Quality {
+                loss_pct: 0.0,
+                delay_ms: 80.0,
+                jitter_ms: 1.0,
+            },
+        );
+        let mut policy = Policy::new(1, vec![group(GroupOrder::LinkQuality, &[1, 2])]);
+        policy.class = "telephony".to_string();
+        e.add_policy(policy);
+        let mut rng = Rng::new(1);
+        assert_eq!(
+            e.decide(1, fib(), &mut rng),
+            Decision::Forward { label: 2, link: 1 }
+        );
+    }
+
+    #[test]
+    fn quality_best_effort_when_nothing_is_eligible() {
+        let mut e = three_links();
+        // Both links break the telephony loss ceiling; the
+        // lower-loss one is used anyway (best-effort metric
+        // for telephony is loss).
+        e.set_quality(
+            10,
+            Quality {
+                loss_pct: 20.0,
+                delay_ms: 50.0,
+                jitter_ms: 1.0,
+            },
+        );
+        e.set_quality(
+            11,
+            Quality {
+                loss_pct: 8.0,
+                delay_ms: 50.0,
+                jitter_ms: 1.0,
+            },
+        );
+        let mut policy = Policy::new(1, vec![group(GroupOrder::LinkQuality, &[1, 2])]);
+        policy.class = "telephony".to_string();
+        e.add_policy(policy);
+        let mut rng = Rng::new(1);
+        assert_eq!(
+            e.decide(1, fib(), &mut rng),
+            Decision::Forward { label: 2, link: 1 }
+        );
+    }
+
+    #[test]
+    fn quality_delay_metric_for_low_latency_class() {
+        let mut e = three_links();
+        // low-latency ranks by delay; both eligible, the
+        // lower-delay link wins even with higher loss.
+        e.set_quality(
+            10,
+            Quality {
+                loss_pct: 0.0,
+                delay_ms: 300.0,
+                jitter_ms: 0.0,
+            },
+        );
+        e.set_quality(
+            11,
+            Quality {
+                loss_pct: 0.5,
+                delay_ms: 100.0,
+                jitter_ms: 0.0,
+            },
+        );
+        let mut policy = Policy::new(1, vec![group(GroupOrder::LinkQuality, &[1, 2])]);
+        policy.class = "low-latency".to_string();
+        e.add_policy(policy);
+        let mut rng = Rng::new(1);
+        assert_eq!(
+            e.decide(1, fib(), &mut rng),
+            Decision::Forward { label: 2, link: 1 }
+        );
+    }
+
+    #[test]
+    fn hysteresis_delays_degradation() {
+        let mut e = three_links();
+        // low-latency: loss ceiling 1%, ranking metric is
+        // delay. if 10 is eligible and faster; if 11 is
+        // eligible and slower.
+        e.set_quality(
+            10,
+            Quality {
+                loss_pct: 0.0,
+                delay_ms: 100.0,
+                jitter_ms: 0.0,
+            },
+        );
+        e.set_quality(
+            11,
+            Quality {
+                loss_pct: 0.0,
+                delay_ms: 300.0,
+                jitter_ms: 0.0,
+            },
+        );
+        let mut policy = Policy::new(1, vec![group(GroupOrder::LinkQuality, &[1, 2])]);
+        policy.class = "low-latency".to_string();
+        e.add_policy(policy);
+        let mut rng = Rng::new(1);
+        assert_eq!(
+            e.decide(1, fib(), &mut rng),
+            Decision::Forward { label: 1, link: 0 }
+        );
+        // if 10's loss jumps over the ceiling (its delay
+        // stays best). The first two evaluations still
+        // treat it as eligible, so it keeps winning on
+        // delay; the 3rd consecutive evaluation flips it
+        // to ineligible and the eligible if 11 wins.
+        e.set_quality(
+            10,
+            Quality {
+                loss_pct: 5.0,
+                delay_ms: 100.0,
+                jitter_ms: 0.0,
+            },
+        );
+        assert_eq!(
+            e.decide(1, fib(), &mut rng),
+            Decision::Forward { label: 1, link: 0 },
+            "1st evaluation after degradation must not flip"
+        );
+        assert_eq!(
+            e.decide(1, fib(), &mut rng),
+            Decision::Forward { label: 1, link: 0 },
+            "2nd evaluation after degradation must not flip"
+        );
+        assert_eq!(
+            e.decide(1, fib(), &mut rng),
+            Decision::Forward { label: 2, link: 1 },
+            "3rd consecutive evaluation flips eligibility"
+        );
+    }
+
+    #[test]
+    fn hysteresis_with_delay_metric() {
+        let mut e = three_links();
+        // low-latency: delay ceiling 400, metric delay.
+        // if 10: delay 500 (ineligible), if 11: delay 300
+        // (eligible). Eligible wins -> label 2.
+        e.set_quality(
+            10,
+            Quality {
+                loss_pct: 0.0,
+                delay_ms: 500.0,
+                jitter_ms: 0.0,
+            },
+        );
+        e.set_quality(
+            11,
+            Quality {
+                loss_pct: 0.0,
+                delay_ms: 300.0,
+                jitter_ms: 0.0,
+            },
+        );
+        let mut policy = Policy::new(1, vec![group(GroupOrder::LinkQuality, &[1, 2])]);
+        policy.class = "low-latency".to_string();
+        e.add_policy(policy);
+        let mut rng = Rng::new(1);
+        assert_eq!(
+            e.decide(1, fib(), &mut rng),
+            Decision::Forward { label: 2, link: 1 }
+        );
+        // if 10 improves to delay 100 (eligible, and better
+        // on the metric). Hysteresis: evaluations 1 and 2
+        // still treat if 10 as ineligible, so the eligible
+        // if 11 keeps winning; the 3rd evaluation flips
+        // if 10 to eligible and it wins on delay.
+        e.set_quality(
+            10,
+            Quality {
+                loss_pct: 0.0,
+                delay_ms: 100.0,
+                jitter_ms: 0.0,
+            },
+        );
+        assert_eq!(
+            e.decide(1, fib(), &mut rng),
+            Decision::Forward { label: 2, link: 1 },
+            "1st evaluation after recovery must not flip"
+        );
+        assert_eq!(
+            e.decide(1, fib(), &mut rng),
+            Decision::Forward { label: 2, link: 1 },
+            "2nd evaluation after recovery must not flip"
+        );
+        assert_eq!(
+            e.decide(1, fib(), &mut rng),
+            Decision::Forward { label: 1, link: 0 },
+            "3rd consecutive evaluation flips eligibility"
+        );
+    }
+
+    #[test]
+    fn requirement_table_is_replaceable_at_runtime() {
+        let mut e = three_links();
+        e.set_quality(
+            10,
+            Quality {
+                loss_pct: 10.0,
+                delay_ms: 50.0,
+                jitter_ms: 1.0,
+            },
+        );
+        e.set_quality(
+            11,
+            Quality {
+                loss_pct: 0.0,
+                delay_ms: 50.0,
+                jitter_ms: 1.0,
+            },
+        );
+        let mut policy = Policy::new(1, vec![group(GroupOrder::LinkQuality, &[1, 2])]);
+        policy.class = "telephony".to_string();
+        e.add_policy(policy);
+        let mut rng = Rng::new(1);
+        assert_eq!(
+            e.decide(1, fib(), &mut rng),
+            Decision::Forward { label: 2, link: 1 }
+        );
+        // Loosening the telephony loss ceiling to 20%
+        // makes the if-10 quality eligible under the new
+        // profile.
+        e.set_requirement(
+            "telephony",
+            Requirement {
+                max_delay_ms: Some(300.0),
+                max_loss_pct: Some(20.0),
+                max_jitter_ms: Some(10.0),
+                metric: Metric::Loss,
+            },
+        );
+        assert_eq!(e.requirements().get("telephony").max_loss_pct, Some(20.0));
+        assert!(e.requirements().get("telephony").is_eligible(&Quality {
+            loss_pct: 10.0,
+            delay_ms: 50.0,
+            jitter_ms: 1.0,
+        }));
+    }
+
+    #[test]
+    fn g1010_defaults_match_design_section_9_3() {
+        let r = Requirements::g1010_defaults();
+        let telephony = r.get("telephony");
+        assert_eq!(telephony.max_delay_ms, Some(300.0));
+        assert_eq!(telephony.max_loss_pct, Some(3.0));
+        assert_eq!(telephony.max_jitter_ms, Some(10.0));
+        assert_eq!(telephony.metric, Metric::Loss);
+        let low_latency = r.get("low-latency");
+        assert_eq!(low_latency.max_delay_ms, Some(400.0));
+        assert_eq!(low_latency.metric, Metric::Delay);
+        let dflt = r.get("default");
+        assert_eq!(dflt.max_delay_ms, None);
+        assert_eq!(dflt.max_loss_pct, Some(1.0));
+        // Unknown classes fall back to the default profile.
+        assert_eq!(r.get("no-such-class"), dflt);
+        assert_eq!(r.classes().len(), 11);
+    }
+
+    #[test]
+    fn counters_and_dumps_follow_section_2_5() {
+        let mut e = three_links();
+        e.add_policy(Policy::new(
+            7,
+            vec![
+                group(GroupOrder::Priority, &[1, 2]),
+                group(GroupOrder::Priority, &[3]),
+            ],
+        ));
+        e.attach(100, 7, 10);
+        assert_eq!(e.attached_policies(100), vec![7]);
+        let mut rng = Rng::new(1);
+        e.decide(7, fib(), &mut rng);
+        e.decide(7, fib(), &mut rng);
+        let stats = e.policy_stats(7);
+        assert_eq!(
+            stats,
+            PolicyStats {
+                matched: 2,
+                applied: 2,
+                dropped: 0,
+                fallback: 0
+            }
+        );
+        let dump = e.label_dump();
+        let label1 = dump.iter().find(|(l, _, _)| *l == 1).unwrap();
+        assert_eq!(label1.1, vec![10]);
+        assert_eq!(label1.2.hits, 2);
+        e.reset_policy_stats(7);
+        e.reset_label_stats(1);
+        assert_eq!(e.policy_stats(7), PolicyStats::default());
+        assert_eq!(e.label_stats(1), LabelStats::default());
+    }
+
+    #[test]
+    fn attach_priority_orders_evaluation() {
+        let mut e = three_links();
+        e.add_policy(Policy::new(1, vec![group(GroupOrder::Priority, &[1])]));
+        e.add_policy(Policy::new(2, vec![group(GroupOrder::Priority, &[2])]));
+        e.attach(100, 1, 20);
+        e.attach(100, 2, 5);
+        assert_eq!(e.attached_policies(100), vec![2, 1]);
+        assert!(e.detach(100, 2));
+        assert_eq!(e.attached_policies(100), vec![1]);
+        assert!(!e.detach(100, 2));
+    }
+
+    #[test]
+    fn label_with_several_links_uses_the_first_usable() {
+        let mut e = Engine::new();
+        e.set_interface_state(10, true, false); // down
+        e.set_interface_state(11, true, true);
+        e.add_link(link(&[1], 10));
+        e.add_link(link(&[1], 11));
+        e.add_policy(Policy::new(1, vec![group(GroupOrder::Priority, &[1])]));
+        let mut rng = Rng::new(1);
+        assert_eq!(
+            e.decide(1, fib(), &mut rng),
+            Decision::Forward { label: 1, link: 1 }
+        );
+        // The label dump lists both interfaces.
+        let dump = e.label_dump();
+        assert_eq!(dump[0].1, vec![10, 11]);
+    }
+
+    #[test]
+    fn link_add_replaces_and_del_removes() {
+        let mut e = Engine::new();
+        e.add_link(link(&[1], 10));
+        e.add_link(link(&[1], 10));
+        assert_eq!(e.links().len(), 1);
+        assert!(e.del_link(&link(&[1], 10)));
+        assert!(!e.del_link(&link(&[1], 10)));
+        assert!(e.links().is_empty());
+    }
+
+    #[test]
+    fn rng_stays_in_bounds() {
+        let mut rng = Rng::new(12345);
+        for _ in 0..1000 {
+            assert!(rng.below(3) < 3);
+        }
+        let mut rng = Rng::new(0); // zero seed is mapped away
+        assert!(rng.below(2) < 2);
+    }
+}

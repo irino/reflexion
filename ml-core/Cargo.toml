@@ -1,0 +1,8 @@
+[package]
+name = "ml-core"
+version = "0.1.0"
+edition = "2021"
+description = "reflexion multilink: the VPP-independent fwabf-equivalent tables and selection algorithm (Phase 5, design D1)"
+license = "AGPL-3.0-or-later"
+
+[dependencies]

@@ -208,6 +208,10 @@ struct Iface {
     /// and the device host `ip` commands target on the
     /// kernel-family data planes).
     resolved_name: String,
+    /// Path labels carried by this interface
+    /// (`multilink.labels` in the request), for the
+    /// multilink link lines.
+    ml_labels: Vec<String>,
 }
 
 /// One LAN switch bridge built by `add-switch`, keyed by
@@ -279,6 +283,10 @@ struct Tunnel {
     /// SA SPIs (src, dst, local SPI, remote SPI) a PSK
     /// tunnel's xfrm teardown needs.
     kernel_sa: Option<(String, String, u64, u64)>,
+    /// Path labels carried by the tunnel's routing
+    /// loopback (`multilink.labels` in the loopback
+    /// settings), for the multilink link lines.
+    ml_labels: Vec<String>,
 }
 
 /// Name prefix for the agent-internal FRR objects (the
@@ -491,6 +499,7 @@ impl Translator {
                 "no VPP interface name resolved for dev_id {dev_id}"
             ))
         })?;
+        let ml_labels = ml_labels_of(params);
         let host_name = if self.dataplane.uses_vpp() {
             self.alloc_host()
         } else {
@@ -534,6 +543,22 @@ impl Translator {
             .push(format!("set interface state {vpp_name} up"));
         self.vpp_cli
             .push(format!("lcp create {vpp_name} host-if {host_name}"));
+        if !ml_labels.is_empty() {
+            // The interface carries path labels: program
+            // the multilink link. The next hop is the
+            // interface gateway when the request carries
+            // one; otherwise the applier resolves it, as
+            // in the original (design section 5.2).
+            let via = params
+                .get("gateway")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .unwrap_or("?");
+            self.vpp_api.push(format!(
+                "multilink link add {dev_id} labels {} via {via} if {vpp_name}",
+                ml_labels.join(",")
+            ));
+        }
         let iface_type = params
             .get("type")
             .and_then(Value::as_str)
@@ -556,6 +581,7 @@ impl Translator {
             addr_cidr,
             addr_programmed,
             resolved_name: vpp_name.clone(),
+            ml_labels,
         });
         if let Some(switch_idx) = member_of {
             let bridge = self.switches[switch_idx].bridge;
@@ -581,6 +607,9 @@ impl Translator {
             return Ok(());
         };
         let iface = self.ifaces.remove(pos);
+        if !iface.ml_labels.is_empty() {
+            self.vpp_api.push(format!("multilink link del {dev_id}"));
+        }
         let vpp_name = names.get(dev_id).ok_or_else(|| {
             EdgeError::Invalid(format!(
                 "no VPP interface name resolved for dev_id {dev_id}"
@@ -597,7 +626,6 @@ impl Translator {
         self.vpp_cli
             .push(format!("set interface state {vpp_name} down"));
         self.vpp_cli.push(format!("lcp delete {vpp_name}"));
-        let _ = iface;
         Ok(())
     }
 
@@ -885,6 +913,7 @@ impl Translator {
                 mtu,
             );
         }
+        let ml_labels = ml_labels_of(lb);
         let host = self.alloc_host();
         // Peer tunnels have no assigned MAC in the request;
         // VPP assigns one when the loopback is created.
@@ -907,6 +936,18 @@ impl Translator {
             self.add_loopback(addr, mac, mtu, Some(&host))
         };
 
+        if !ml_labels.is_empty() {
+            // The routing loopback carries path labels:
+            // program the multilink link. The next hop is
+            // the tunnel peer, computed as the loopback
+            // address XOR 0.0.0.1, as in the original.
+            let via = tunnel_peer(addr).unwrap_or_else(|| "?".to_string());
+            self.vpp_api.push(format!(
+                "multilink link add tunnel-{tunnel_id} labels {} via {via} if {loop0}",
+                ml_labels.join(",")
+            ));
+        }
+
         match mode {
             "none" => {
                 let bridge = self.alloc_bridge();
@@ -917,6 +958,7 @@ impl Translator {
                     .push(format!("set interface l2 bridge {vxlan} {bridge}"));
                 self.tunnels.push(Tunnel {
                     id: tunnel_id,
+                    ml_labels: ml_labels.clone(),
                     loop0,
                     loop1: None,
                     gre: None,
@@ -985,6 +1027,7 @@ impl Translator {
                 ));
                 self.tunnels.push(Tunnel {
                     id: tunnel_id,
+                    ml_labels: ml_labels.clone(),
                     loop0,
                     loop1: Some(transport_loop),
                     gre: Some(gre_name),
@@ -1176,6 +1219,7 @@ impl Translator {
                 }
                 self.tunnels.push(Tunnel {
                     id: tunnel_id,
+                    ml_labels: ml_labels.clone(),
                     loop0,
                     loop1: Some(transport_loop),
                     gre: Some(gre_name),
@@ -1274,6 +1318,13 @@ impl Translator {
         bgp_remote_asn: Option<u64>,
         mtu: u64,
     ) -> Result<(), EdgeError> {
+        let ml_labels = ml_labels_of(lb);
+        if !ml_labels.is_empty() {
+            self.notes.push(format!(
+                "add-tunnel {tunnel_id}: multilink labels {} have no kernel data-plane equivalent; not generated",
+                ml_labels.join(",")
+            ));
+        }
         let src = str_field(params, "src")?;
         let dst = str_field(params, "dst")?;
         match mode {
@@ -1297,6 +1348,7 @@ impl Translator {
                 ));
                 self.tunnels.push(Tunnel {
                     id: tunnel_id,
+                    ml_labels: ml_labels.clone(),
                     loop0: dev.clone(),
                     loop1: None,
                     gre: None,
@@ -1364,6 +1416,7 @@ impl Translator {
                 ));
                 self.tunnels.push(Tunnel {
                     id: tunnel_id,
+                    ml_labels: ml_labels.clone(),
                     loop0: dev.clone(),
                     loop1: None,
                     gre: Some(dev.clone()),
@@ -1439,6 +1492,10 @@ impl Translator {
                 ));
             }
             return Ok(());
+        }
+        if !tunnel.ml_labels.is_empty() {
+            self.vpp_api
+                .push(format!("multilink link del tunnel-{tunnel_id}"));
         }
         self.vpp_cli
             .push(format!("set interface state {} down", tunnel.vxlan));
@@ -2784,6 +2841,18 @@ impl Translator {
     /// directly; application-classified rules belong to
     /// the traffic-identification machinery and are
     /// noted.
+    ///
+    /// The policy line carries the rule's group
+    /// structure (design section 5.2, syntax fixed by
+    /// the D1 patch):
+    /// `multilink policy rule <id> priority <p> acl
+    /// <tag> fallback <f> order <o> attach <a>
+    /// override-default-route <b> class <class> groups
+    /// <gorder>:<label,label>;<gorder>:<...>` with `-`
+    /// for a rule with no groups. Prefix-classified
+    /// rules always take the `default` class profile
+    /// (the original assigns them traffic class
+    /// `default` too).
     fn add_multilink_policy(&mut self, params: &Value) -> Result<(), EdgeError> {
         let rules = params
             .get("rules")
@@ -2805,32 +2874,21 @@ impl Translator {
                     .push(acl_entry(&tag, true, &Value::Null, &dst, proto));
             }
             let action = rule.get("action").cloned().unwrap_or(Value::Null);
-            let links: Vec<String> = action
-                .get("links")
-                .and_then(Value::as_array)
-                .map(|items| {
-                    items
-                        .iter()
-                        .map(|link| {
-                            link.as_str().map(str::to_string).unwrap_or_else(|| {
-                                link.get("label")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("")
-                                    .to_string()
-                            })
-                        })
-                        .filter(|label| !label.is_empty())
-                        .collect()
-                })
-                .unwrap_or_default();
+            let groups = ml_groups(&action);
+            let groups_rendered = if groups.is_empty() {
+                "-".to_string()
+            } else {
+                groups
+                    .iter()
+                    .map(|(order, labels)| format!("{order}:{}", labels.join(",")))
+                    .collect::<Vec<_>>()
+                    .join(";")
+            };
             let fallback = action
                 .get("fallback")
                 .and_then(Value::as_str)
                 .unwrap_or("by-destination");
-            let order = action
-                .get("order")
-                .and_then(Value::as_str)
-                .unwrap_or("priority");
+            let order = ml_order_token(action.get("order").and_then(Value::as_str));
             let priority = rule.get("priority").and_then(Value::as_u64).unwrap_or(0);
             let attach = if rule
                 .get("apply-on-wan-rx")
@@ -2846,9 +2904,35 @@ impl Translator {
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             self.vpp_api.push(format!(
-                "multilink policy rule {id} priority {priority} acl {tag} links {} fallback {fallback} order {order} attach {attach} override-default-route {override_route}",
-                links.join(",")
+                "multilink policy rule {id} priority {priority} acl {tag} fallback {fallback} order {order} attach {attach} override-default-route {override_route} class default groups {groups_rendered}"
             ));
+        }
+        Ok(())
+    }
+
+    /// `remove-multilink-policy`: the mirror of
+    /// `add_multilink_policy`. The request carries the
+    /// same params as the add (the original replays the
+    /// stored policy params when a policy is removed),
+    /// and each prefix-classified rule becomes a policy
+    /// del line in the plan's API section:
+    /// `multilink policy del rule <id> acl <tag>`.
+    fn remove_multilink_policy(&mut self, params: &Value) -> Result<(), EdgeError> {
+        let rules = params
+            .get("rules")
+            .and_then(Value::as_array)
+            .ok_or_else(|| EdgeError::Invalid("remove-multilink-policy without rules".into()))?;
+        for rule in rules {
+            let id = rule.get("id").and_then(Value::as_str).unwrap_or("?");
+            let classification = rule.get("classification").cloned().unwrap_or(Value::Null);
+            if classification.get("prefix").is_none() {
+                self.notes.push(format!(
+                    "remove-multilink-policy rule {id}: application-classified rules are removed by the traffic-identification machinery, not the ABF plan"
+                ));
+                continue;
+            }
+            self.vpp_api
+                .push(format!("multilink policy del rule {id} acl ml-{id}"));
         }
         Ok(())
     }
@@ -3477,6 +3561,93 @@ fn proto_number(name: &str) -> Option<u16> {
 /// The protocols a firewall destination classification
 /// expands to: one ACL entry per protocol, or a single
 /// protocol-less entry when unrestricted.
+/// Canonical multilink order token for the plan lines:
+/// the request spells load balancing both `load-balance`
+/// and `load-balancing`; the plan always uses
+/// `load-balancing`. Unknown values fall back to
+/// `priority`, the original's default.
+fn ml_order_token(raw: Option<&str>) -> &'static str {
+    match raw {
+        Some("load-balance") | Some("load-balancing") => "load-balancing",
+        Some("link-quality") => "link-quality",
+        _ => "priority",
+    }
+}
+
+/// The group structure of a multilink rule's
+/// `action.links`: a list of `{order, pathlabels}`
+/// groups, each with its own order. The legacy flat form
+/// (a bare list of label names, or `{label}` objects) is
+/// kept: consecutive flat labels become one group with
+/// the policy-level order. Groups with no labels are
+/// dropped.
+fn ml_groups(action: &Value) -> Vec<(&'static str, Vec<String>)> {
+    let policy_order = ml_order_token(action.get("order").and_then(Value::as_str));
+    let mut groups: Vec<(&'static str, Vec<String>)> = Vec::new();
+    let mut flat: Vec<String> = Vec::new();
+    if let Some(items) = action.get("links").and_then(Value::as_array) {
+        for item in items {
+            let flat_label = item.as_str().map(str::to_string).or_else(|| {
+                item.get("label")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            });
+            if let Some(name) = flat_label {
+                if !name.is_empty() {
+                    flat.push(name);
+                }
+                continue;
+            }
+            if !flat.is_empty() {
+                groups.push((policy_order, std::mem::take(&mut flat)));
+            }
+            let order = ml_order_token(item.get("order").and_then(Value::as_str));
+            let labels: Vec<String> = item
+                .get("pathlabels")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .filter(|label| !label.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !labels.is_empty() {
+                groups.push((order, labels));
+            }
+        }
+    }
+    if !flat.is_empty() {
+        groups.push((policy_order, flat));
+    }
+    groups
+}
+
+/// The path labels an interface or a tunnel loopback
+/// object carries (`multilink.labels`), in request order.
+fn ml_labels_of(obj: &Value) -> Vec<String> {
+    obj.get("multilink")
+        .and_then(|ml| ml.get("labels"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .filter(|label| !label.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The tunnel peer of a routing loopback address: the
+/// original computes it as the address XOR 0.0.0.1.
+/// `None` when the address is not an IPv4 CIDR.
+fn tunnel_peer(addr: &str) -> Option<String> {
+    let ip: std::net::Ipv4Addr = strip_prefix(addr).parse().ok()?;
+    Some(std::net::Ipv4Addr::from(u32::from(ip) ^ 1).to_string())
+}
+
 fn acl_protocols(dst: &Value) -> Vec<Option<u16>> {
     let protocols = dst
         .get("ipProtoPort")
@@ -3849,11 +4020,10 @@ pub fn translate_with_options(
             "add-qos-traffic-map" => translator.add_qos_traffic_map(&params),
             "add-qos-policy" => translator.add_qos_policy(&params, names)?,
             "add-multilink-policy" => translator.add_multilink_policy(&params)?,
-            "remove-qos-policy" | "remove-qos-traffic-map" | "remove-multilink-policy" => {
-                translator.notes.push(format!(
-                    "{verb}: teardown is derived from the previous plan by the applier"
-                ))
-            }
+            "remove-qos-policy" | "remove-qos-traffic-map" => translator.notes.push(format!(
+                "{verb}: teardown is derived from the previous plan by the applier"
+            )),
+            "remove-multilink-policy" => translator.remove_multilink_policy(&params)?,
             "add-vxlan-config" => translator.add_vxlan_config(&params)?,
             "add-switch" => translator.add_switch(&params, names)?,
             "add-vrrp-group" => translator.add_vrrp_group(&params, names)?,
@@ -4621,7 +4791,109 @@ mod tests {
             plan.vpp_api,
             vec![
                 "acl ml-mlr1 permit src any sport any dst 10.50.0.0/16 proto any dport any",
-                "multilink policy rule mlr1 priority 10 acl ml-mlr1 links label-a,label-b fallback by-destination order priority attach lan-rx override-default-route true",
+                "multilink policy rule mlr1 priority 10 acl ml-mlr1 fallback by-destination order priority attach lan-rx override-default-route true class default groups priority:label-a,label-b",
+            ]
+        );
+    }
+
+    #[test]
+    fn translates_a_multilink_rule_with_groups() {
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-multilink-policy", "params": {
+                "id": "mlp2",
+                "rules": [{
+                    "id": "mlr2", "priority": 5,
+                    "classification": {"prefix": {"ip": "10.60.0.0/16", "ports": "", "protocols": []}},
+                    "apply-on-wan-rx": true, "override-default-route": false,
+                    "action": {"links": [
+                        {"pathlabels": ["green", "blue"], "order": "load-balance"},
+                        {"pathlabels": ["blue"], "order": "priority"},
+                        {"pathlabels": ["backup"], "order": "link-quality"}
+                    ], "fallback": "drop", "order": "load-balance"}
+                }]
+            }}),
+        ];
+        let plan = translate(&requests, &names()).unwrap();
+        assert_eq!(
+            plan.vpp_api,
+            vec![
+                "acl ml-mlr2 permit src any sport any dst 10.60.0.0/16 proto any dport any",
+                "multilink policy rule mlr2 priority 5 acl ml-mlr2 fallback drop order load-balancing attach wan-rx override-default-route false class default groups load-balancing:green,blue;priority:blue;link-quality:backup",
+            ]
+        );
+    }
+
+    #[test]
+    fn removes_a_multilink_policy() {
+        let requests = vec![
+            json!({"entity": "agent", "message": "remove-multilink-policy", "params": {
+                "id": "mlp2",
+                "rules": [{
+                    "id": "mlr2", "priority": 5,
+                    "classification": {"prefix": {"ip": "10.60.0.0/16", "ports": "", "protocols": []}},
+                    "action": {"links": [{"pathlabels": ["green"], "order": "priority"}],
+                        "fallback": "by-destination", "order": "priority"}
+                }, {
+                    "id": "mlr3", "priority": 6,
+                    "classification": {"application": {"name": "zoom"}},
+                    "action": {"links": [], "fallback": "by-destination", "order": "priority"}
+                }]
+            }}),
+        ];
+        let plan = translate(&requests, &names()).unwrap();
+        assert_eq!(
+            plan.vpp_api,
+            vec!["multilink policy del rule mlr2 acl ml-mlr2"]
+        );
+        assert_eq!(
+            plan.notes,
+            vec![
+                "remove-multilink-policy rule mlr3: application-classified rules are removed by the traffic-identification machinery, not the ABF plan"
+            ]
+        );
+    }
+
+    #[test]
+    fn translates_multilink_link_lines_for_interfaces() {
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": "pci:0000:00:08.0", "deviceType": "dpdk", "type": "WAN",
+                "dhcp": "no", "addr": "203.0.113.2/24", "addr6": "",
+                "gateway": "203.0.113.1",
+                "multilink": {"labels": ["isp-a", "isp-b"]}
+            }}),
+            json!({"entity": "agent", "message": "remove-interface", "params": {
+                "dev_id": "pci:0000:00:08.0", "addr": "203.0.113.2/24", "addr6": ""
+            }}),
+        ];
+        let plan = translate(&requests, &names()).unwrap();
+        assert_eq!(
+            plan.vpp_api,
+            vec![
+                "multilink link add pci:0000:00:08.0 labels isp-a,isp-b via 203.0.113.1 if GigabitEthernet0/8/0",
+                "multilink link del pci:0000:00:08.0",
+            ]
+        );
+    }
+
+    #[test]
+    fn translates_multilink_link_lines_for_tunnels() {
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-tunnel", "params": {
+                "tunnel-id": 1, "encryption-mode": "none",
+                "src": "203.0.113.2", "dst": "198.51.100.2",
+                "loopback-iface": {"addr": "10.100.0.2/31", "mac": "02:00:27:fd:00:02",
+                    "mtu": 1500, "routing": "ospf",
+                    "multilink": {"labels": ["to-hq"]}}
+            }}),
+            json!({"entity": "agent", "message": "remove-tunnel", "params": {"tunnel-id": 1}}),
+        ];
+        let plan = translate(&requests, &names()).unwrap();
+        assert_eq!(
+            plan.vpp_api,
+            vec![
+                "multilink link add tunnel-1 labels to-hq via 10.100.0.3 if loop0",
+                "multilink link del tunnel-1",
             ]
         );
     }
