@@ -1,0 +1,210 @@
+/*
+ * reflexion multilink (fwabf-equivalent) binary API.
+ *
+ * The original fwabf plugin ships only in flexiWAN's VPP fork
+ * and its .api file is not published; these messages mirror
+ * the semantics fixed in phase5-multilink-node-design.md
+ * section 2 (control) and section 2.5 (statistics), with the
+ * class-profile extension of section 9.4. Field layouts are
+ * this design's own.
+ */
+
+option version = "0.1.0";
+
+enum fwabf_group_order
+{
+  FWABF_GROUP_ORDER_PRIORITY = 0,
+  FWABF_GROUP_ORDER_LOAD_BALANCING = 1,
+  FWABF_GROUP_ORDER_LINK_QUALITY = 2,
+};
+
+enum fwabf_metric
+{
+  FWABF_METRIC_LOSS = 0,
+  FWABF_METRIC_DELAY = 1,
+  FWABF_METRIC_JITTER = 2,
+};
+
+typedef fwabf_ip4_address
+{
+  u8 address[4];
+};
+
+/*
+ * One policy group: an order plus up to 32 label IDs. A policy
+ * carries up to 8 groups (fixed arrays keep the message
+ * fixed-size; the limits are enforced by the handlers).
+ */
+typedef fwabf_group
+{
+  vl_api_fwabf_group_order_t order;
+  u8 label_count;
+  u8 labels[32];
+};
+
+/** @brief Program or remove a link: a (label set, next hop,
+    interface) triple (design section 2.1).
+    @param is_add - 1 to add, 0 to delete
+    @param sw_if_index - the link's interface
+    @param next_hop - the link's next hop (0.0.0.0 = direct)
+    @param label_count - number of label IDs that follow
+    @param labels - the label IDs naming this link
+*/
+autoendian autoreply define fwabf_link_add_del
+{
+  u32 client_index;
+  u32 context;
+  bool is_add;
+  u32 sw_if_index;
+  vl_api_fwabf_ip4_address_t next_hop;
+  u8 label_count;
+  u8 labels[label_count];
+};
+
+/** @brief Create/replace or delete a policy (design 2.2).
+    @param is_add - 1 to add, 0 to delete
+    @param policy_id - agent-allocated policy ID
+    @param acl_index - classification ACL index, or
+           0xffffffff for none
+    @param override_default_route - enforce the policy even
+           when the FIB result is a default route via no
+           policy link
+    @param fallback_drop - drop when no group yields a label
+           (default is by-destination)
+    @param select_group_random - try a random group first
+    @param class - quality requirement profile name
+           (design section 9.4); empty = "default"
+    @param group_count - number of groups that are valid
+    @param groups - the groups, in order
+*/
+autoendian autoreply define fwabf_policy_add_del
+{
+  u32 client_index;
+  u32 context;
+  bool is_add;
+  u32 policy_id;
+  u32 acl_index;
+  bool override_default_route;
+  bool fallback_drop;
+  bool select_group_random;
+  string class[64];
+  u8 group_count;
+  vl_api_fwabf_group_t groups[8];
+};
+
+/** @brief Attach or detach a policy on an interface
+    (design section 2.3). Attaching the first policy to an
+    interface enables the reflexion-fwabf feature on it;
+    detaching the last one disables it.
+    @param is_add - 1 to attach, 0 to detach
+    @param policy_id - the policy
+    @param priority - attach priority (lower wins)
+    @param sw_if_index - the interface
+*/
+autoendian autoreply define fwabf_attach_add_del
+{
+  u32 client_index;
+  u32 context;
+  bool is_add;
+  u32 policy_id;
+  u32 priority;
+  u32 sw_if_index;
+};
+
+/** @brief Feed one interface's quality values, as reported
+    by the agent's monitors (design section 2.4).
+    @param sw_if_index - the interface
+    @param loss - loss, percent
+    @param delay - delay (RTT), milliseconds
+    @param jitter - jitter, milliseconds
+*/
+autoendian autoreply define fwabf_quality_set
+{
+  u32 client_index;
+  u32 context;
+  u32 sw_if_index;
+  f64 loss;
+  f64 delay;
+  f64 jitter;
+};
+
+/** @brief Replace one class profile of the quality
+    requirement table (design section 9.4). A metric whose
+    has_* flag is clear becomes non-binding.
+    @param class - the service-class name
+    @param has_rtt - whether an RTT ceiling applies
+    @param rtt - RTT ceiling, milliseconds
+    @param has_loss - whether a loss ceiling applies
+    @param loss - loss ceiling, percent
+    @param has_jitter - whether a jitter ceiling applies
+    @param jitter - jitter ceiling, milliseconds
+    @param metric - best-effort ranking metric
+*/
+autoendian autoreply define fwabf_quality_requirements_set
+{
+  u32 client_index;
+  u32 context;
+  string class[64];
+  bool has_rtt;
+  f64 rtt;
+  bool has_loss;
+  f64 loss;
+  bool has_jitter;
+  f64 jitter;
+  vl_api_fwabf_metric_t metric;
+};
+
+/** @brief Dump per-policy counters (design section 2.5). */
+autoendian define fwabf_policy_dump
+{
+  u32 client_index;
+  u32 context;
+};
+
+autoendian define fwabf_policy_details
+{
+  u32 context;
+  u32 policy_id;
+  u64 matched;
+  u64 applied;
+  u64 dropped;
+  u64 fallback;
+};
+
+/** @brief Dump per-label counters and interfaces
+    (design section 2.5). sw_if_indexes is capped at 16
+    entries; sw_if_index_count reports how many are valid.
+*/
+autoendian define fwabf_label_dump
+{
+  u32 client_index;
+  u32 context;
+};
+
+autoendian define fwabf_label_details
+{
+  u32 context;
+  u8 label_id;
+  u8 sw_if_index_count;
+  u32 sw_if_indexes[16];
+  u64 hits;
+  u64 misses;
+  u64 enforced_hits;
+  u64 enforced_misses;
+};
+
+/** @brief Reset one policy's counters (design 2.5). */
+autoendian autoreply define fwabf_policy_reset_stats
+{
+  u32 client_index;
+  u32 context;
+  u32 policy_id;
+};
+
+/** @brief Reset one label's counters (design 2.5). */
+autoendian autoreply define fwabf_label_reset_stats
+{
+  u32 client_index;
+  u32 context;
+  u8 label_id;
+};

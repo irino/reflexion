@@ -1,0 +1,435 @@
+//! The `fwabf` CLI: the grammar the original agent emits
+//! (measured from `fwutils.py`, `fwmultilink.py`,
+//! `fwpolicies.py`, `fwwan_monitor.py` and
+//! `fwtunnel_stats.py`), plus the `quality-requirements`
+//! extension of design section 9.4 and `show` dumps in the
+//! original's spirit.
+//!
+//! Every handler parses its arguments into `ml-core` values
+//! and calls the shared control-plane operations in
+//! [`crate::control`], so the CLI and the binary API cannot
+//! drift apart.
+
+use std::ffi::CString;
+use std::net::Ipv4Addr;
+
+use ml_core::{Fallback, Group, GroupOrder, Metric, Policy, Requirement};
+use vpp_plugin::vlib::BarrierHeldMainRef;
+use vpp_plugin::vlib_cli_command;
+use vpp_plugin::vnet::types::SwIfIndex;
+use vpp_plugin::vppinfra::error::ErrorStack;
+
+use crate::control;
+use crate::state::with_state;
+
+/// Prints one line to the CLI session.
+fn out(vm: &mut BarrierHeldMainRef, text: &str) {
+    let Ok(text) = CString::new(text) else {
+        return;
+    };
+    // SAFETY: vlib_cli_output is VPP's CLI print function;
+    // vm is the CLI's main, and the format and argument are
+    // NUL-terminated C strings that outlive the call.
+    unsafe {
+        vpp_plugin::bindings::vlib_cli_output(
+            vm.as_ptr(),
+            c"%s".as_ptr().cast_mut(),
+            text.as_ptr(),
+        );
+    }
+}
+
+fn bad(msg: impl Into<String>) -> ErrorStack {
+    ErrorStack::msg(msg.into())
+}
+
+/// A whitespace-token cursor with the parse errors CLI
+/// handlers report.
+struct Tokens<'a> {
+    toks: Vec<&'a str>,
+    pos: usize,
+}
+
+impl<'a> Tokens<'a> {
+    fn new(input: &'a str) -> Self {
+        Tokens {
+            toks: input.split_whitespace().collect(),
+            pos: 0,
+        }
+    }
+
+    fn next(&mut self) -> Result<&'a str, ErrorStack> {
+        let tok = self.toks.get(self.pos).copied();
+        match tok {
+            Some(t) => {
+                self.pos += 1;
+                Ok(t)
+            }
+            None => Err(bad("unexpected end of command")),
+        }
+    }
+
+    fn peek(&self) -> Option<&'a str> {
+        self.toks.get(self.pos).copied()
+    }
+
+    fn expect(&mut self, want: &str) -> Result<(), ErrorStack> {
+        let got = self.next()?;
+        if got == want {
+            Ok(())
+        } else {
+            Err(bad(format!("expected '{want}', got '{got}'")))
+        }
+    }
+
+    fn u32(&mut self) -> Result<u32, ErrorStack> {
+        let tok = self.next()?;
+        tok.parse()
+            .map_err(|_| bad(format!("invalid number '{tok}'")))
+    }
+
+    fn f64(&mut self) -> Result<f64, ErrorStack> {
+        let tok = self.next()?;
+        tok.parse()
+            .map_err(|_| bad(format!("invalid number '{tok}'")))
+    }
+
+    fn labels(&mut self) -> Result<Vec<u8>, ErrorStack> {
+        let tok = self.next()?;
+        tok.split(',')
+            .map(|p| {
+                p.parse::<u8>()
+                    .map_err(|_| bad(format!("invalid label id '{p}'")))
+            })
+            .collect()
+    }
+
+    fn done(&self) -> Result<(), ErrorStack> {
+        match self.toks.get(self.pos) {
+            None => Ok(()),
+            Some(t) => Err(bad(format!("unrecognised option '{t}'"))),
+        }
+    }
+}
+
+fn parse_if(vm: &BarrierHeldMainRef, name: &str) -> Result<u32, ErrorStack> {
+    let idx =
+        SwIfIndex::parse(vm, name).map_err(|_| bad(format!("invalid interface name '{name}'")))?;
+    Ok(u32::from(idx))
+}
+
+fn parse_ipv4(tok: &str) -> Result<Ipv4Addr, ErrorStack> {
+    tok.parse()
+        .map_err(|_| bad(format!("invalid IPv4 address '{tok}'")))
+}
+
+// ----------------------------------------------------------------
+// fwabf link add|del label <id,...> via <next-hop> <interface>
+// ----------------------------------------------------------------
+
+#[vlib_cli_command(
+    path = "fwabf link",
+    short_help = "fwabf link add|del label <id,...> via <next-hop> <interface>"
+)]
+fn link_command(vm: &mut BarrierHeldMainRef, input: &str) -> Result<(), ErrorStack> {
+    let mut t = Tokens::new(input);
+    let is_add = match t.next()? {
+        "add" => true,
+        "del" => false,
+        other => return Err(bad(format!("expected add|del, got '{other}'"))),
+    };
+    t.expect("label")?;
+    let labels = t.labels()?;
+    t.expect("via")?;
+    let next_hop = parse_ipv4(t.next()?)?;
+    let if_index = parse_if(vm, t.next()?)?;
+    t.done()?;
+    let r = if is_add {
+        control::add_link(labels, next_hop, if_index)
+    } else {
+        control::del_link(labels, next_hop, if_index)
+    };
+    r.map_err(bad)
+}
+
+// ----------------------------------------------------------------
+// fwabf policy add|del id <id> [acl <idx>]
+//   [override_default_route] [class <name>] action
+//   [fallback drop] [select_group random]
+//   group <n> [random|quality] labels <id,...> [group ...]
+//
+// The original's emitted form has the literal separator
+// "action" before the fallback/order tokens; the class
+// profile is the section 9.4 extension. "action" is
+// accepted but not required, matching the grammar summary
+// in design section 2.2.
+// ----------------------------------------------------------------
+
+#[vlib_cli_command(
+    path = "fwabf policy",
+    short_help = "fwabf policy add|del id <id> [acl <idx>] [override_default_route] [class <name>] action [fallback drop] [select_group random] group <n> [random|quality] labels <id,...> [group ...]"
+)]
+fn policy_command(vm: &mut BarrierHeldMainRef, input: &str) -> Result<(), ErrorStack> {
+    let mut t = Tokens::new(input);
+    let is_add = match t.next()? {
+        "add" => true,
+        "del" => false,
+        other => return Err(bad(format!("expected add|del, got '{other}'"))),
+    };
+    t.expect("id")?;
+    let id = t.u32()?;
+    let mut policy = Policy::new(id, Vec::new());
+
+    // Option tokens up to the first group.
+    loop {
+        match t.peek() {
+            None => break,
+            Some("group") => break,
+            Some("acl") => {
+                t.next()?;
+                policy.acl_index = Some(t.u32()?);
+            }
+            Some("override_default_route") => {
+                t.next()?;
+                policy.override_default_route = true;
+            }
+            Some("class") => {
+                t.next()?;
+                policy.class = t.next()?.to_string();
+            }
+            Some("action") => {
+                t.next()?;
+            }
+            Some("fallback") => {
+                t.next()?;
+                match t.next()? {
+                    "drop" => policy.fallback = Fallback::Drop,
+                    "by-destination" => policy.fallback = Fallback::ByDestination,
+                    other => return Err(bad(format!("invalid fallback '{other}'"))),
+                }
+            }
+            Some("select_group") => {
+                t.next()?;
+                match t.next()? {
+                    "random" => policy.select_group_random = true,
+                    other => {
+                        return Err(bad(format!("invalid select_group value '{other}'")));
+                    }
+                }
+            }
+            Some(other) => return Err(bad(format!("unrecognised option '{other}'"))),
+        }
+    }
+
+    // Groups: group <n> [random|quality] labels <id,...>
+    while t.peek() == Some("group") {
+        t.next()?;
+        let _group_no = t.u32()?;
+        let order = match t.peek() {
+            Some("random") => {
+                t.next()?;
+                GroupOrder::LoadBalancing
+            }
+            Some("quality") => {
+                t.next()?;
+                GroupOrder::LinkQuality
+            }
+            _ => GroupOrder::Priority,
+        };
+        t.expect("labels")?;
+        let labels = t.labels()?;
+        policy.groups.push(Group { order, labels });
+    }
+    t.done()?;
+
+    if is_add {
+        control::add_policy(policy).map_err(bad)
+    } else {
+        control::del_policy(vm, id).map_err(bad)
+    }
+}
+
+// ----------------------------------------------------------------
+// fwabf attach ip4 add|del policy <id> priority <prio> <interface>
+// ----------------------------------------------------------------
+
+#[vlib_cli_command(
+    path = "fwabf attach ip4",
+    short_help = "fwabf attach ip4 add|del policy <id> priority <prio> <interface>"
+)]
+fn attach_command(vm: &mut BarrierHeldMainRef, input: &str) -> Result<(), ErrorStack> {
+    let mut t = Tokens::new(input);
+    let is_add = match t.next()? {
+        "add" => true,
+        "del" => false,
+        other => return Err(bad(format!("expected add|del, got '{other}'"))),
+    };
+    t.expect("policy")?;
+    let policy_id = t.u32()?;
+    t.expect("priority")?;
+    let priority = t.u32()?;
+    let if_index = parse_if(vm, t.next()?)?;
+    t.done()?;
+    let r = if is_add {
+        control::attach(vm, if_index, policy_id, priority)
+    } else {
+        control::detach(vm, if_index, policy_id)
+    };
+    r.map_err(bad)
+}
+
+// ----------------------------------------------------------------
+// fwabf quality <interface> [loss <pct>] [delay <ms>] [jitter <ms>]
+// The original's monitors always send all three; any subset
+// is accepted and merged with the values fed before.
+// ----------------------------------------------------------------
+
+#[vlib_cli_command(
+    path = "fwabf quality",
+    short_help = "fwabf quality <interface> loss <pct> delay <ms> jitter <ms>"
+)]
+fn quality_command(vm: &mut BarrierHeldMainRef, input: &str) -> Result<(), ErrorStack> {
+    let mut t = Tokens::new(input);
+    let if_index = parse_if(vm, t.next()?)?;
+    let (mut loss, mut delay, mut jitter) = (None, None, None);
+    while t.peek().is_some() {
+        match t.next()? {
+            "loss" => loss = Some(t.f64()?),
+            "delay" => delay = Some(t.f64()?),
+            "jitter" => jitter = Some(t.f64()?),
+            other => return Err(bad(format!("unrecognised option '{other}'"))),
+        }
+    }
+    control::set_quality(if_index, loss, delay, jitter).map_err(bad)
+}
+
+// ----------------------------------------------------------------
+// fwabf quality-requirements class <name>
+//   [rtt <ms>|none] [loss <pct>|none] [jitter <ms>|none]
+//   [metric loss|delay|jitter]
+// ----------------------------------------------------------------
+
+fn ceiling(t: &mut Tokens) -> Result<Option<f64>, ErrorStack> {
+    match t.next()? {
+        "none" => Ok(None),
+        tok => tok
+            .parse()
+            .map(Some)
+            .map_err(|_| bad(format!("invalid number '{tok}'"))),
+    }
+}
+
+#[vlib_cli_command(
+    path = "fwabf quality-requirements",
+    short_help = "fwabf quality-requirements class <name> [rtt <ms>|none] [loss <pct>|none] [jitter <ms>|none] [metric loss|delay|jitter]"
+)]
+fn quality_requirements_command(
+    _vm: &mut BarrierHeldMainRef,
+    input: &str,
+) -> Result<(), ErrorStack> {
+    let mut t = Tokens::new(input);
+    t.expect("class")?;
+    let class = t.next()?.to_string();
+    let mut req: Requirement = with_state(|s| s.engine.requirements().get(&class));
+    while t.peek().is_some() {
+        match t.next()? {
+            "rtt" => req.max_delay_ms = ceiling(&mut t)?,
+            "loss" => req.max_loss_pct = ceiling(&mut t)?,
+            "jitter" => req.max_jitter_ms = ceiling(&mut t)?,
+            "metric" => {
+                req.metric = match t.next()? {
+                    "loss" => Metric::Loss,
+                    "delay" => Metric::Delay,
+                    "jitter" => Metric::Jitter,
+                    other => return Err(bad(format!("invalid metric '{other}'"))),
+                };
+            }
+            other => return Err(bad(format!("unrecognised option '{other}'"))),
+        }
+    }
+    control::set_requirement(&class, req).map_err(bad)
+}
+
+// ----------------------------------------------------------------
+// show commands
+// ----------------------------------------------------------------
+
+#[vlib_cli_command(path = "show fwabf policy", short_help = "show fwabf policy")]
+fn show_policy_command(vm: &mut BarrierHeldMainRef, _input: &str) -> Result<(), ErrorStack> {
+    let lines: Vec<String> = with_state(|s| {
+        s.policy_ids
+            .iter()
+            .filter_map(|&id| s.engine.policy(id))
+            .map(|p| {
+                let st = s.engine.policy_stats(p.id);
+                format!(
+                    "{} matched {} applied {} dropped {} fallback {}",
+                    control::describe_policy(p),
+                    st.matched,
+                    st.applied,
+                    st.dropped,
+                    st.fallback
+                )
+            })
+            .collect()
+    });
+    for line in lines {
+        out(vm, &line);
+    }
+    Ok(())
+}
+
+#[vlib_cli_command(path = "show fwabf label", short_help = "show fwabf label")]
+fn show_label_command(vm: &mut BarrierHeldMainRef, _input: &str) -> Result<(), ErrorStack> {
+    let dump = with_state(|s| s.engine.label_dump());
+    for (label, ifs, st) in dump {
+        let names: Vec<String> = ifs
+            .iter()
+            .map(|&i| format!("{}", SwIfIndex::new(i).display(vm)))
+            .collect();
+        out(
+            vm,
+            &format!(
+                "fwabf: label {} interfaces {} hits {} misses {} enforced_hits {} enforced_misses {}",
+                label,
+                names.join(","),
+                st.hits,
+                st.misses,
+                st.enforced_hits,
+                st.enforced_misses
+            ),
+        );
+    }
+    Ok(())
+}
+
+#[vlib_cli_command(
+    path = "show fwabf quality-requirements",
+    short_help = "show fwabf quality-requirements"
+)]
+fn show_requirements_command(vm: &mut BarrierHeldMainRef, _input: &str) -> Result<(), ErrorStack> {
+    let lines: Vec<String> = with_state(|s| {
+        let reqs = s.engine.requirements();
+        reqs.classes()
+            .iter()
+            .map(|c| control::describe_requirement(c, &reqs.get(c)))
+            .collect()
+    });
+    for line in lines {
+        out(vm, &line);
+    }
+    Ok(())
+}
+
+#[vlib_cli_command(path = "show fwabf version", short_help = "show fwabf version")]
+fn show_version_command(vm: &mut BarrierHeldMainRef, _input: &str) -> Result<(), ErrorStack> {
+    out(
+        vm,
+        &format!(
+            "reflexion-fwabf plugin version {}, built for VPP {}",
+            env!("CARGO_PKG_VERSION"),
+            vpp_plugin::VPP_BUILD_VER
+        ),
+    );
+    Ok(())
+}
