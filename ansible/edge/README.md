@@ -94,7 +94,7 @@ Hugepages default to the original flexiEdge's 1024 x 2MB
 ## Usage
 
 ```sh
-cargo build --release            # in agent/, produces the agent binary
+cargo build --release            # in edge/agent/, produces the agent binary
 ansible-playbook -i inventory setup.yml
 ansible-playbook -i inventory setup.yml -e dpdk_mode=vm-nic \
     -e '{"vpp_pci_devices": ["0000:00:05.0"]}'

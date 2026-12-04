@@ -121,7 +121,7 @@ Dioxus アプリケーションで、最初の仕事は **基準クライアン�
   後者は見落としではなく意図的な段階付けで、これらの
   リソースの正の形状はゴールデンマスターです。
 
-## 4. agent（`agent/`、AGPL-3.0-or-later）
+## 4. agent（`edge/agent/`、AGPL-3.0-or-later）
 
 エージェントは単一バイナリで、モジュールはプロトコル／
 変換／適用の継ぎ目で分かれます。
@@ -182,7 +182,7 @@ Dioxus アプリケーションで、最初の仕事は **基準クライアン�
   対してエージェント自身のコード経路で検証するために使った
   実地ハーネス。
 
-## 5. ラベルレジストリ（`agent/src/multilink.rs` 内）
+## 5. ラベルレジストリ（`edge/agent/src/multilink.rs` 内）
 
 原典 `FwMultilink` の台帳の移植です。参照カウントと空き
 プール付きの ラベル名 → u8 ID 割り当て（新規 ID は小さい順、
@@ -195,7 +195,7 @@ Dioxus アプリケーションで、最初の仕事は **基準クライアン�
 全体が `AppliedState.multilink` の中に永続化されるため、
 再起動後も ID 割り当てが安定します。
 
-## 6. ml-core（`ml-core/`、AGPL-3.0-or-later）
+## 6. ml-core（`edge/ml-core/`、AGPL-3.0-or-later）
 
 VPP 非依存の multilink エンジンです。テーブルと判定
 アルゴリズムで、VPP 依存はなく、単体テストで完全に検証
@@ -223,7 +223,7 @@ VPP 非依存の multilink エンジンです。テーブルと判定
 
 完全な意味論は multilink 設計の §2、§3、§9 です。
 
-## 7. vpp-plugin-multilink（`vpp-plugin-multilink/`、AGPL-3.0-or-later）
+## 7. vpp-plugin-multilink（`edge/vpp-plugin-multilink/`、AGPL-3.0-or-later）
 
 `reflexion-fwabf` プラグインで、`vpp-plugin` クレート
 （0.3.0）を使い `ml-core` の上に構築します。

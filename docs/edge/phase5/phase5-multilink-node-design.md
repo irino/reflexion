@@ -19,7 +19,7 @@ behaviour. Sources: the original agent code in
 `fwtranslate_add_multilink_policy.py`, `fwutils.py`
 `vpp_multilink_update_policy_rule`, `fwpolicies.py`,
 `fwwan_monitor.py`, `fwtunnel_stats.py`), the current translator
-in `agent/src/edge.rs`, and the 2026-12-02 survey of
+in `edge/agent/src/edge.rs`, and the 2026-12-02 survey of
 vpp-plugin-rs (PLAN section 5.44).
 
 ## 1. What is being replaced
@@ -393,7 +393,7 @@ not in the .api surface yet.
    counts and a vacant pool, links by device ID,
    `acl_index -> rule id`. Persisted inside the sync engine's
    applied state, so a restart keeps ID assignments stable.
-   *Done in D5 (2026-12-04)*: `agent/src/multilink.rs`
+   *Done in D5 (2026-12-04)*: `edge/agent/src/multilink.rs`
    (`LabelRegistry`, `MultilinkState`). The port keeps the
    original's pool discipline exactly: fresh IDs are handed
    out smallest-first, and a freed ID goes back at the front
@@ -443,9 +443,9 @@ not in the .api surface yet.
    section 2.3. Statistics collection maps dumps through the
    registry (section 2.5) for the agent's stats reporting.
    *Done in D5 (2026-12-04)*: `MultilinkTarget`
-   (`agent/src/multilink.rs`) behind the sync engine's
+   (`edge/agent/src/multilink.rs`) behind the sync engine's
    `PlanTarget`, with the wire mechanism behind the
-   `FwabfTransport` trait (`agent/src/fwabf.rs`). Like the
+   `FwabfTransport` trait (`edge/agent/src/fwabf.rs`). Like the
    bundled `FileTarget`, it converges VPP to the resulting
    plan of each sync (the trait's contract allows whole-plan
    targets to adopt it) and keeps the rest of the plan in the
@@ -463,7 +463,7 @@ not in the .api surface yet.
 
    **Transport decision: the binary API is the primary
    transport** (`ApiTransport`, hand-rolled client in
-   `agent/src/vppapi.rs`); the CLI transport (`CliTransport`,
+   `edge/agent/src/vppapi.rs`); the CLI transport (`CliTransport`,
    via `vppctl`) is the bring-up path. The D4-prep
    carry-over — that 27.02 compile/load success did not
    prove wire behaviour — was justified; the wire protocol

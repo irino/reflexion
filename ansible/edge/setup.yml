@@ -269,7 +269,7 @@
       ansible.builtin.fail:
         msg: >-
           {{ reflexion_agent_src }} not found. Build it first:
-          cargo build --release (crate agent/), or set
+          cargo build --release (crate edge/agent/), or set
           reflexion_agent_src to "" if the binary is placed manually.
       when:
         - reflexion_agent_src | length > 0

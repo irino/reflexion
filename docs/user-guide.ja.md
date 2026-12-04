@@ -167,7 +167,7 @@ Ubuntu 26.04 アーカイブ（10.5.x）です。
 ### 2.2 プレイブックの実行
 
 ```sh
-cargo build --release            # agent/ で、エージェントのバイナリを作る
+cargo build --release            # edge/agent/ で、エージェントのバイナリを作る
 cd ansible/edge
 ansible-playbook -i inventory setup.yml
 ansible-playbook -i inventory setup.yml -e dpdk_mode=vm-nic \
@@ -176,7 +176,7 @@ ansible-playbook -i inventory teardown.yml
 ```
 
 プレイブックはエージェントのバイナリを導入し（変数
-`reflexion_agent_src`、既定は `agent/` のリリースビルド。
+`reflexion_agent_src`、既定は `edge/agent/` のリリースビルド。
 バイナリが対象に既にある場合は `""` にする）、
 `reflexion-agent` ユニットを有効化します。ユニットが保証
 するのは起動順序（VPP → ルーティングデーモン →

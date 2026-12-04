@@ -168,7 +168,7 @@ from the zebra-rs apt repository. FRR comes from the Ubuntu
 ### 2.2 Run the playbook
 
 ```sh
-cargo build --release            # in agent/, produces the agent binary
+cargo build --release            # in edge/agent/, produces the agent binary
 cd ansible/edge
 ansible-playbook -i inventory setup.yml
 ansible-playbook -i inventory setup.yml -e dpdk_mode=vm-nic \
@@ -177,7 +177,7 @@ ansible-playbook -i inventory teardown.yml
 ```
 
 The playbook installs the agent binary (variable
-`reflexion_agent_src`, defaulting to the `agent/` release build;
+`reflexion_agent_src`, defaulting to the `edge/agent/` release build;
 set it to `""` if the binary is already on the target) and
 enables the `reflexion-agent` unit. The unit only guarantees
 boot order (VPP → routing daemon → agent); before the agent can

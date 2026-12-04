@@ -124,7 +124,7 @@ several upstream endpoints that fail their own validation).
   not an oversight: the golden master is the authoritative
   shape for those resources.
 
-## 4. agent (`agent/`, AGPL-3.0-or-later)
+## 4. agent (`edge/agent/`, AGPL-3.0-or-later)
 
 The edge agent is one binary; its modules split along the
 protocol / translation / application seams:
@@ -187,7 +187,7 @@ protocol / translation / application seams:
   verify D5 against a running VPP through the agent's own
   code path.
 
-## 5. The label registry (in `agent/src/multilink.rs`)
+## 5. The label registry (in `edge/agent/src/multilink.rs`)
 
 A port of the original `FwMultilink` bookkeeping: label
 name → u8 ID allocation with reference counts and a vacant
@@ -201,7 +201,7 @@ join through the policy ID). The whole state persists inside
 `AppliedState.multilink`, so a restart keeps ID assignments
 stable.
 
-## 6. ml-core (`ml-core/`, AGPL-3.0-or-later)
+## 6. ml-core (`edge/ml-core/`, AGPL-3.0-or-later)
 
 The VPP-independent multilink engine: tables and the decision
 algorithm, no VPP dependency, fully unit-tested (19 tests).
@@ -229,7 +229,7 @@ algorithm, no VPP dependency, fully unit-tested (19 tests).
 
 Full semantics: multilink design sections 2, 3 and 9.
 
-## 7. vpp-plugin-multilink (`vpp-plugin-multilink/`, AGPL-3.0-or-later)
+## 7. vpp-plugin-multilink (`edge/vpp-plugin-multilink/`, AGPL-3.0-or-later)
 
 The `reflexion-fwabf` plugin, built with the `vpp-plugin`
 crate (0.3.0) over `ml-core`:

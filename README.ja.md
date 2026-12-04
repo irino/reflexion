@@ -79,9 +79,9 @@ Python のエージェントはそれぞれ大きな依存ツリーのセキュ�
 | `backend/` | 管理バックエンド（Northbound API、デバイスチャネル、ストア） | Apache-2.0 |
 | `frontend/` | Dioxus の管理 UI（Web + デスクトップ） | Apache-2.0 |
 | `api-client/` | Northbound API の手書き Rust クライアント | Apache-2.0 |
-| `agent/` | エージェント: 登録、チャネル、変換層、sync エンジン | AGPL-3.0-or-later |
-| `ml-core/` | multilink 選択エンジン（VPP 非依存） | AGPL-3.0-or-later |
-| `vpp-plugin-multilink/` | `reflexion-fwabf` VPP プラグイン（Rust） | AGPL-3.0-or-later |
+| `edge/agent/` | エージェント: 登録、チャネル、変換層、sync エンジン | AGPL-3.0-or-later |
+| `edge/ml-core/` | multilink 選択エンジン（VPP 非依存） | AGPL-3.0-or-later |
+| `edge/vpp-plugin-multilink/` | `reflexion-fwabf` VPP プラグイン（Rust） | AGPL-3.0-or-later |
 | `ansible/edge/` | エッジホスト構築（Ubuntu 26.04 VM） | Apache-2.0 |
 
 エージェント側の AGPL コンポーネントには flexiWAN（AGPL）の

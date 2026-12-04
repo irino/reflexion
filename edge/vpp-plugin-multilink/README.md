@@ -61,12 +61,12 @@ Three 27.02 incompatibilities had to be bridged (D4-prep,
    the build output.
 2. **`vlib_buffer_length_in_chain_slow_path` gained two
    optional out-parameters** — fixed in the vendored
-   `vpp-plugin` copy (`../vendor/vpp-plugin-0.3.0`, wired in
+   `vpp-plugin` copy (`../../vendor/vpp-plugin-0.3.0`, wired in
    via `[patch.crates-io]`; see its REFLEXION-PATCH.md).
 3. **`vl_msg_api_msg_config_t` lost four fields**
    (`format_fn`, `tojson`, `fromjson`, `calc_size`) — fixed
    in the vendored `vpp-plugin-api-gen` copy
-   (`../vendor/vpp-plugin-api-gen-0.2.1`, see its
+   (`../../vendor/vpp-plugin-api-gen-0.2.1`, see its
    REFLEXION-PATCH.md). Wire-level binary-API behaviour
    under 27.02 was re-verified at D5: every message
    round-trips live through the agent's client (see the

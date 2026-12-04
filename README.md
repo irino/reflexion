@@ -82,9 +82,9 @@ and opens up the parts that were closed.
 | `backend/` | Management backend (Northbound API, device channel, store) | Apache-2.0 |
 | `frontend/` | Management UI in Dioxus (web + desktop) | Apache-2.0 |
 | `api-client/` | Hand-written Rust client for the Northbound API | Apache-2.0 |
-| `agent/` | Edge agent: registration, channel, translator, sync engine | AGPL-3.0-or-later |
-| `ml-core/` | Multilink selection engine (VPP-independent) | AGPL-3.0-or-later |
-| `vpp-plugin-multilink/` | The `reflexion-fwabf` VPP plugin (Rust) | AGPL-3.0-or-later |
+| `edge/agent/` | Edge agent: registration, channel, translator, sync engine | AGPL-3.0-or-later |
+| `edge/ml-core/` | Multilink selection engine (VPP-independent) | AGPL-3.0-or-later |
+| `edge/vpp-plugin-multilink/` | The `reflexion-fwabf` VPP plugin (Rust) | AGPL-3.0-or-later |
 | `ansible/edge/` | Edge host setup (Ubuntu 26.04 VM) | Apache-2.0 |
 
 The agent's AGPL components contain the parts ported from the

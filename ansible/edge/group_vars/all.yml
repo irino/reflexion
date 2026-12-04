@@ -35,10 +35,10 @@ vpp_main_core: 0
 vpp_workers: ""
 
 # reflexion-agent binary installed by the playbook. Build it with
-# `cargo build --release -p reflexion-agent` (crate: agent/) and
+# `cargo build --release -p reflexion-agent` (crate: edge/agent/) and
 # point this at the result, or pre-place the binary on the target
 # and set reflexion_agent_src to "" to skip the copy.
-reflexion_agent_src: "{{ playbook_dir }}/../../agent/target/release/reflexion-agent"
+reflexion_agent_src: "{{ playbook_dir }}/../../edge/agent/target/release/reflexion-agent"
 reflexion_agent_bin: /usr/local/bin/reflexion-agent
 
 # Routing control plane: "frr" (default, the original flexiEdge
