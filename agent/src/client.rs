@@ -218,6 +218,32 @@ fn handle_request(
             });
             request.ok(json!([entry]))
         }
+        (Some("agent"), Some("get-router-stats")) => {
+            // The params are a list of {type, ...kwargs}
+            // entries; the original answers with a
+            // message object keyed by type. Only "path
+            // selection" is implemented (the multilink
+            // statistics, design 2.5); other types are
+            // ignored, as are entries without a params
+            // array. The remaining keys of an entry are
+            // the stats call's arguments (`reset`).
+            let mut message = json!({});
+            if let Some(entries) = request.params().and_then(Value::as_array) {
+                for entry in entries {
+                    if entry.get("type").and_then(Value::as_str) == Some("path selection") {
+                        let reset = entry.get("reset").and_then(Value::as_bool).unwrap_or(false);
+                        match engine.router_stats(reset) {
+                            Ok(stats) => {
+                                message["path selection"] =
+                                    serde_json::to_value(&stats).unwrap_or(Value::Null);
+                            }
+                            Err(err) => return request.err(err),
+                        }
+                    }
+                }
+            }
+            request.ok(message)
+        }
         (Some("agent"), Some("sync-device")) => {
             let Some(params) = request.params() else {
                 return request.err("sync-device without params");
@@ -350,6 +376,37 @@ mod handler_tests {
         assert_eq!(entries[0]["period"], 30);
         assert!(entries[0]["utc"].as_u64().unwrap() > 0);
         assert_eq!(entries[0]["state"], "stopped");
+    }
+
+    #[test]
+    fn router_stats_answers_the_path_selection_shape() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = SyncEngine::new(dir.path()).unwrap();
+        // The bundled file target has no multilink
+        // dataplane: the answer is the empty shape, keyed
+        // by the requested type only.
+        let response = handle_request(
+            &request(json!({ "entity": "agent", "message": "get-router-stats",
+                "params": [{ "type": "path selection", "reset": false },
+                           { "type": "nat" }] })),
+            &engine,
+            30,
+        );
+        assert_eq!(response.msg.ok, 1);
+        assert_eq!(
+            response.msg.message,
+            json!({ "path selection": { "rules": {}, "labels": {} } })
+        );
+        // Without a params array the answer is the
+        // empty object (the original answers the same
+        // when the router is stopped).
+        let response = handle_request(
+            &request(json!({ "entity": "agent", "message": "get-router-stats" })),
+            &engine,
+            30,
+        );
+        assert_eq!(response.msg.ok, 1);
+        assert_eq!(response.msg.message, json!({}));
     }
 
     #[test]

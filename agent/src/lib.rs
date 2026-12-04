@@ -22,5 +22,8 @@ pub mod applier;
 pub mod client;
 pub mod config;
 pub mod edge;
+pub mod fwabf;
+pub mod multilink;
 pub mod protocol;
 pub mod sync;
+pub mod vppapi;

@@ -48,6 +48,20 @@ pub trait PlanTarget: Send {
         retract: &EdgePlan,
         resulting: &EdgePlan,
     ) -> Result<(), String>;
+    /// The multilink state this target wants persisted
+    /// in the applied state after a successful apply
+    /// (design 5.1). Targets without multilink state
+    /// return the default (empty) state.
+    fn multilink_state(&self) -> crate::multilink::MultilinkState {
+        crate::multilink::MultilinkState::default()
+    }
+    /// The multilink ("path selection") statistics for a
+    /// `get-router-stats` request, in the original
+    /// agent's shape. Targets without a multilink
+    /// dataplane report the empty shape.
+    fn router_stats(&mut self, _reset: bool) -> Result<crate::multilink::MultilinkStats, String> {
+        Ok(crate::multilink::MultilinkStats::default())
+    }
 }
 
 /// A [`PlanTarget`] that persists the resulting plan text as
@@ -234,9 +248,19 @@ impl SyncEngine {
             .applier
             .applied_state()
             .map_err(|err| err.to_string())?;
-        let (old_requests, old_plan, force_full) = match &state {
-            Some(state) => (state.requests.clone(), state.plan.clone(), state.failed),
-            None => (Vec::new(), EdgePlan::default(), true),
+        let (old_requests, old_plan, old_multilink, force_full) = match &state {
+            Some(state) => (
+                state.requests.clone(),
+                state.plan.clone(),
+                state.multilink.clone(),
+                state.failed,
+            ),
+            None => (
+                Vec::new(),
+                EdgePlan::default(),
+                crate::multilink::MultilinkState::default(),
+                true,
+            ),
         };
         let diff = diff_requests(&old_requests, desired);
         let mut target = self.target.lock().expect("sync target mutex");
@@ -262,11 +286,12 @@ impl SyncEngine {
                         requests: old_requests,
                         plan: old_plan,
                         failed: true,
+                        multilink: old_multilink.clone(),
                     });
                 }
                 return Err(format!("full sync failed: {err}"));
             }
-            self.save(desired, &new_plan)?;
+            self.save(desired, &new_plan, &target.multilink_state())?;
             return Ok(SyncReport {
                 mode: SyncMode::Full,
                 added: diff.added,
@@ -289,7 +314,7 @@ impl SyncEngine {
 
         match target.apply_delta(&apply, &retract, &new_plan) {
             Ok(()) => {
-                self.save(desired, &new_plan)?;
+                self.save(desired, &new_plan, &target.multilink_state())?;
                 Ok(SyncReport {
                     mode: SyncMode::Smart,
                     added: diff.added,
@@ -309,7 +334,7 @@ impl SyncEngine {
                 }
                 match target.apply_full(&new_plan) {
                     Ok(()) => {
-                        self.save(desired, &new_plan)?;
+                        self.save(desired, &new_plan, &target.multilink_state())?;
                         Ok(SyncReport {
                             mode: SyncMode::Full,
                             added: diff.added,
@@ -323,6 +348,7 @@ impl SyncEngine {
                             requests: old_requests,
                             plan: old_plan,
                             failed: true,
+                            multilink: old_multilink.clone(),
                         });
                         Err(format!(
                             "smart sync failed ({delta_err}); rollback and full sync \
@@ -347,14 +373,29 @@ impl SyncEngine {
         self.sync(&desired, false)
     }
 
-    fn save(&self, requests: &[Value], plan: &EdgePlan) -> Result<(), String> {
+    fn save(
+        &self,
+        requests: &[Value],
+        plan: &EdgePlan,
+        multilink: &crate::multilink::MultilinkState,
+    ) -> Result<(), String> {
         self.applier
             .save_applied(&AppliedState {
                 requests: requests.to_vec(),
                 plan: plan.clone(),
                 failed: false,
+                multilink: multilink.clone(),
             })
             .map_err(|err| err.to_string())
+    }
+
+    /// The multilink ("path selection") statistics for a
+    /// `get-router-stats` request, collected through the
+    /// target. Targets without a multilink dataplane
+    /// report the empty shape.
+    pub fn router_stats(&self, reset: bool) -> Result<crate::multilink::MultilinkStats, String> {
+        let mut target = self.target.lock().expect("sync target mutex");
+        target.router_stats(reset)
     }
 }
 

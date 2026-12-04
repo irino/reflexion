@@ -1,0 +1,1487 @@
+//! The multilink target: the label registry (design
+//! section 5.1), the persisted multilink state, and the
+//! [`PlanTarget`] that programs the D1 multilink plan
+//! lines into a running VPP through a
+//! [`FwabfTransport`] (design section 5.3).
+//!
+//! Convergence model: like the bundled `FileTarget`,
+//! this target converges VPP to the *resulting* plan of
+//! each sync — the sync engine's contract explicitly
+//! allows whole-plan targets to adopt it. The target
+//! diffs the plan's multilink content against its
+//! recorded state (links and policies it programmed
+//! before, kept in the sync engine's applied state so a
+//! restart keeps label IDs stable) and issues only the
+//! transport calls that change something:
+//!
+//! - a policy whose classification rules alone changed
+//!   is updated in place (`acl_add_replace` on its
+//!   recorded ACL index; the policy ID and its label
+//!   references are untouched);
+//! - a policy changed in any other field is deleted and
+//!   recreated under a fresh policy ID (the original's
+//!   translator allocates policy IDs from a monotonic
+//!   counter, never reusing them);
+//! - a link whose label set changed is re-programmed
+//!   after releasing the old set's references.
+//!
+//! On any transport error the in-memory state is rolled
+//! back to the snapshot taken at the start of the apply,
+//! so the persisted state never claims objects the
+//! target does not believe it programmed; the engine
+//! marks the sync failed and the next (full) sync
+//! re-converges. Individual transport operations are
+//! replace-shaped, so re-convergence is idempotent.
+
+use crate::edge::EdgePlan;
+use crate::fwabf::{AclRule, FwabfTransport, GroupOrder, GroupSpec, LinkSpec, PolicySpec};
+use crate::sync::{FileTarget, PlanTarget};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::net::Ipv4Addr;
+use std::path::Path;
+
+// ----------------------------------------------------------------
+// The label registry (design 5.1).
+// ----------------------------------------------------------------
+
+/// Label name → `u8` ID allocation with reference
+/// counts, a port of the original `FwMultilink`'s label
+/// bookkeeping:
+///
+/// - IDs come from a vacant pool kept as a list; a fresh
+///   registry hands out the smallest ID first, and a
+///   freed ID goes back at the *front* of the pool, so
+///   the most recently freed ID is the next one reused.
+/// - A name's ID is released when its reference count
+///   reaches zero; releasing an unknown name is an
+///   error, as is exhausting the 256 IDs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LabelRegistry {
+    /// Allocated IDs by label name.
+    ids: HashMap<String, u8>,
+    /// Live reference counts by label name (an entry
+    /// exists exactly while the name is allocated).
+    refcounts: HashMap<String, u32>,
+    /// The vacant pool, in reuse order (front first).
+    vacant: Vec<u8>,
+}
+
+impl Default for LabelRegistry {
+    fn default() -> Self {
+        LabelRegistry {
+            ids: HashMap::new(),
+            refcounts: HashMap::new(),
+            vacant: (0..=255).collect(),
+        }
+    }
+}
+
+impl LabelRegistry {
+    /// Takes one reference to `name`, allocating an ID
+    /// for a new name. Returns the name's ID.
+    pub fn acquire(&mut self, name: &str) -> Result<u8, String> {
+        if let Some(id) = self.ids.get(name) {
+            *self
+                .refcounts
+                .get_mut(name)
+                .expect("allocated name has a count") += 1;
+            return Ok(*id);
+        }
+        if self.vacant.is_empty() {
+            return Err(format!(
+                "multilink label {name}: all 256 label IDs are in use"
+            ));
+        }
+        let id = self.vacant.remove(0);
+        self.ids.insert(name.to_string(), id);
+        self.refcounts.insert(name.to_string(), 1);
+        Ok(id)
+    }
+
+    /// Drops one reference to `name`; the ID returns to
+    /// the front of the vacant pool when the count
+    /// reaches zero. Releasing an unknown name is an
+    /// error (the original raises).
+    pub fn release(&mut self, name: &str) -> Result<(), String> {
+        let count = self
+            .refcounts
+            .get_mut(name)
+            .ok_or_else(|| format!("multilink label {name}: release of an unknown label"))?;
+        *count -= 1;
+        if *count == 0 {
+            self.refcounts.remove(name);
+            let id = self.ids.remove(name).expect("counted name is allocated");
+            self.vacant.insert(0, id);
+        }
+        Ok(())
+    }
+
+    /// The ID allocated to `name`, if any.
+    pub fn id_of(&self, name: &str) -> Option<u8> {
+        self.ids.get(name).copied()
+    }
+
+    /// The name allocated ID `id`, if any.
+    pub fn name_of(&self, id: u8) -> Option<&str> {
+        self.ids
+            .iter()
+            .find(|(_, allocated)| **allocated == id)
+            .map(|(name, _)| name.as_str())
+    }
+
+    /// The live reference count of `name` (0 when
+    /// unallocated).
+    pub fn refcount(&self, name: &str) -> u32 {
+        self.refcounts.get(name).copied().unwrap_or(0)
+    }
+
+    /// All allocated label names, sorted.
+    pub fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.ids.keys().cloned().collect();
+        names.sort();
+        names
+    }
+}
+
+// ----------------------------------------------------------------
+// The persisted multilink state.
+// ----------------------------------------------------------------
+
+/// The category of an interface for attach-set purposes
+/// (design section 2.3). Only categorized interfaces
+/// receive policy attachments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IfKind {
+    /// A bridge-domain BVI (`switch` in the original).
+    SwitchBvi,
+    /// A LAN-side interface.
+    Lan,
+    /// A routing tunnel's loopback.
+    TunnelLoopback,
+    /// An application-owned LAN interface.
+    AppLan,
+    /// A WAN-side interface (attached only for
+    /// apply-on-wan-rx policies).
+    Wan,
+}
+
+/// A link this target has programmed, keyed in
+/// [`MultilinkState::links`] by its plan key (the
+/// interface's `dev_id`, or `tunnel-<id>`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppliedLink {
+    /// The VPP interface name the link was programmed
+    /// on.
+    pub if_name: String,
+    /// The next hop as rendered in the plan line
+    /// (`0.0.0.0` for a `?` / direct link).
+    pub next_hop: String,
+    /// The link's label names, in plan order.
+    pub labels: Vec<String>,
+}
+
+/// A policy this target has programmed, keyed in
+/// [`MultilinkState::policies`] by management rule ID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppliedPolicy {
+    /// The allocated VPP policy ID.
+    pub policy_id: u32,
+    /// The classification ACL's index, if the policy
+    /// has one.
+    pub acl_index: Option<u32>,
+    /// The ACL rules the ACL was created with (for
+    /// in-place replacement when only they change).
+    pub rules: Vec<AclRule>,
+    /// The attach priority (the rule's `priority`).
+    pub priority: u32,
+    /// Whether the policy attaches on WAN interfaces
+    /// too (`attach wan-rx`).
+    pub attach_wan: bool,
+    /// `fallback drop` (else by-destination).
+    pub fallback_drop: bool,
+    /// The policy-level order token of the plan line
+    /// (`load-balancing` = select a random group
+    /// first).
+    pub order: String,
+    /// `override-default-route`.
+    pub override_route: bool,
+    /// The quality profile name.
+    pub class: String,
+    /// The groups as (order token, label names), in
+    /// plan order. Each occurrence of a label name in
+    /// these groups holds one registry reference.
+    pub groups: Vec<(String, Vec<String>)>,
+    /// The VPP interface names the policy is currently
+    /// attached to.
+    pub attached: Vec<String>,
+}
+
+/// Everything the multilink target must remember across
+/// restarts; persisted inside the sync engine's applied
+/// state (design 5.1).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MultilinkState {
+    /// The label registry.
+    pub registry: LabelRegistry,
+    /// Programmed links by plan key.
+    pub links: HashMap<String, AppliedLink>,
+    /// Programmed policies by management rule ID.
+    pub policies: HashMap<String, AppliedPolicy>,
+    /// ACL index → management rule ID (design 5.1; the
+    /// original joins its stats through this map).
+    pub rule_by_acl: HashMap<u32, String>,
+    /// Policy ID → management rule ID (this plug-in's
+    /// policy dump carries no ACL index, so its stats
+    /// join through the policy ID instead).
+    pub rule_by_policy: HashMap<u32, String>,
+    /// The next policy ID to allocate: a monotonic
+    /// counter starting at 1, never reused (the
+    /// original translator's discipline), wrapping at
+    /// 2^32.
+    pub next_policy_id: u32,
+    /// The interface inventory's classification by VPP
+    /// interface name.
+    pub interfaces: HashMap<String, IfKind>,
+    /// dev_id → VPP interface name registrations (the
+    /// agent's own records of design 11.5).
+    pub registered_names: HashMap<String, String>,
+}
+
+impl MultilinkState {
+    fn alloc_policy_id(&mut self) -> u32 {
+        if self.next_policy_id == 0 {
+            self.next_policy_id = 1;
+        }
+        let id = self.next_policy_id;
+        self.next_policy_id = self.next_policy_id.wrapping_add(1);
+        if self.next_policy_id == 0 {
+            self.next_policy_id = 1;
+        }
+        id
+    }
+}
+
+// ----------------------------------------------------------------
+// Statistics (design 2.5, the original's get_stats shape).
+// ----------------------------------------------------------------
+
+/// Per-rule counters in the original agent's
+/// `get-router-stats` shape.
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct RuleStats {
+    /// Packets matched by the classification ACL.
+    pub matched: u64,
+    /// Packets the policy steered onto a link.
+    pub applied: u64,
+    /// Packets dropped by the fallback.
+    pub dropped: u64,
+    /// Packets that fell back to the destination lookup.
+    pub fallback: u64,
+}
+
+/// Per-label counters in the original's shape.
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct LabelStats {
+    /// Selections of this label.
+    pub hits: u64,
+    /// Times this label was considered but unusable.
+    pub misses: u64,
+    /// Enforced selections.
+    pub enforced_hits: u64,
+    /// Enforced selections that found the label
+    /// unusable.
+    pub enforced_misses: u64,
+}
+
+/// The `path selection` entry of a `get-router-stats`
+/// answer: rules by management rule ID, labels by name.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct MultilinkStats {
+    /// Per-rule counters.
+    pub rules: HashMap<String, RuleStats>,
+    /// Per-label counters (labels with no interface in
+    /// use are omitted, as in the original).
+    pub labels: HashMap<String, LabelStats>,
+}
+
+// ----------------------------------------------------------------
+// Plan-line parsing.
+// ----------------------------------------------------------------
+
+/// One parsed multilink policy line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PolicyLine {
+    rule_id: String,
+    priority: u32,
+    acl_tag: String,
+    fallback_drop: bool,
+    order: String,
+    attach_wan: bool,
+    override_route: bool,
+    class: String,
+    groups: Vec<(String, Vec<String>)>,
+}
+
+/// One parsed multilink link line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LinkLine {
+    key: String,
+    labels: Vec<String>,
+    next_hop: String,
+    if_name: String,
+}
+
+/// The multilink content of one plan.
+#[derive(Debug, Default)]
+struct Desired {
+    links: Vec<LinkLine>,
+    policies: Vec<PolicyLine>,
+    /// ACL rules by tag (the `ml-<rule>` classification
+    /// ACLs), in plan order.
+    acl_rules: HashMap<String, Vec<AclRule>>,
+}
+
+/// Parses the multilink lines of a plan's API section
+/// (the grammar the D1 translator emits; anything else
+/// is ignored — other targets own the other lines).
+fn parse_desired(plan: &EdgePlan) -> Desired {
+    let mut desired = Desired::default();
+    for line in &plan.vpp_api {
+        if let Some((tag, rule)) = AclRule::parse_plan_line(line) {
+            desired.acl_rules.entry(tag).or_default().push(rule);
+            continue;
+        }
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        match toks.as_slice() {
+            ["multilink", "link", "add", key, "labels", labels, "via", via, "if", if_name] => {
+                desired.links.push(LinkLine {
+                    key: key.to_string(),
+                    labels: labels
+                        .split(',')
+                        .filter(|label| !label.is_empty())
+                        .map(str::to_string)
+                        .collect(),
+                    next_hop: if *via == "?" {
+                        // The original programs the tap
+                        // gateway, or 0.0.0.0 when there
+                        // is none; the plan's `?` is the
+                        // "no gateway known" case.
+                        "0.0.0.0".to_string()
+                    } else {
+                        via.to_string()
+                    },
+                    if_name: if_name.to_string(),
+                });
+            }
+            ["multilink", "link", "del", ..] | ["multilink", "policy", "del", ..] => {
+                // Deletion lines appear in retract plans;
+                // this target converges to the resulting
+                // plan, whose add lines are the truth.
+            }
+            ["multilink", "policy", "rule", ..] => {
+                if let Some(policy) = parse_policy_line(&toks) {
+                    desired.policies.push(policy);
+                }
+            }
+            _ => {}
+        }
+    }
+    desired
+}
+
+/// Parses `multilink policy rule <id> priority <p> acl
+/// <tag> fallback <f> order <o> attach <a>
+/// override-default-route <b> class <c> groups <g>`.
+fn parse_policy_line(toks: &[&str]) -> Option<PolicyLine> {
+    // Fixed-position fields, per the translator's
+    // rendering (edge.rs add_multilink_policy):
+    // multilink(0) policy(1) rule(2) <id>(3)
+    // priority(4) <p>(5) acl(6) <tag>(7) fallback(8)
+    // <f>(9) order(10) <o>(11) attach(12) <a>(13)
+    // override-default-route(14) <b>(15) class(16)
+    // <c>(17) groups(18) <g>(19).
+    if toks.len() != 20 {
+        return None;
+    }
+    let expect = |index: usize, want: &str| -> Option<()> {
+        if toks[index] == want {
+            Some(())
+        } else {
+            None
+        }
+    };
+    expect(4, "priority")?;
+    expect(6, "acl")?;
+    expect(8, "fallback")?;
+    expect(10, "order")?;
+    expect(12, "attach")?;
+    expect(14, "override-default-route")?;
+    expect(16, "class")?;
+    expect(18, "groups")?;
+    let groups = if toks[19] == "-" {
+        Vec::new()
+    } else {
+        toks[19]
+            .split(';')
+            .filter(|group| !group.is_empty())
+            .map(|group| {
+                let (order, labels) = group.split_once(':').unwrap_or((group, ""));
+                (
+                    order.to_string(),
+                    labels
+                        .split(',')
+                        .filter(|label| !label.is_empty())
+                        .map(str::to_string)
+                        .collect(),
+                )
+            })
+            .collect()
+    };
+    Some(PolicyLine {
+        rule_id: toks[3].to_string(),
+        priority: toks[5].parse().ok()?,
+        acl_tag: toks[7].to_string(),
+        fallback_drop: toks[9] == "drop",
+        order: toks[11].to_string(),
+        attach_wan: toks[13] == "wan-rx",
+        override_route: toks[15] == "true",
+        class: toks[17].to_string(),
+        groups,
+    })
+}
+
+// ----------------------------------------------------------------
+// The interface inventory (design 2.3).
+// ----------------------------------------------------------------
+
+/// Recomputes the inventory classification from a
+/// plan's CLI section and link lines, merging into
+/// `inventory` (explicit classifications and earlier
+/// knowledge are kept unless the plan says otherwise):
+///
+/// - a bridge's BVI (its `l2 bridge ... bvi` member)
+///   is a tunnel loopback when another member of the
+///   same bridge is a `gre*` tunnel interface, else a
+///   switch BVI;
+/// - physical bridge members are LAN interfaces;
+/// - `lcp create` names and link-line interfaces are
+///   physical interfaces (LAN unless already
+///   classified, e.g. as WAN by an explicit
+///   classification);
+/// - a tunnel link line's interface is a tunnel
+///   loopback.
+///
+/// Known deviation from the original: an internal
+/// transport loopback (PSK/ikev2) renders as a bridge
+/// BVI here and can be classified a switch BVI, where
+/// the original's request-derived categories exclude
+/// it (`peer-tunnel`). See the design doc, section 2.3.
+fn update_inventory(plan: &EdgePlan, inventory: &mut HashMap<String, IfKind>) {
+    let mut bvi_of: HashMap<String, String> = HashMap::new();
+    let mut tunnel_bridge: HashSet<String> = HashSet::new();
+    for line in &plan.vpp_cli {
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        match toks.as_slice() {
+            ["set", "interface", "l2", "bridge", name, bd, "bvi"] => {
+                bvi_of.insert(bd.to_string(), name.to_string());
+            }
+            ["set", "interface", "l2", "bridge", name, bd] => {
+                if name.starts_with("gre") {
+                    tunnel_bridge.insert(bd.to_string());
+                }
+                inventory.entry(name.to_string()).or_insert(IfKind::Lan);
+            }
+            ["lcp", "create", name, ..] => {
+                inventory.entry(name.to_string()).or_insert(IfKind::Lan);
+            }
+            _ => {}
+        }
+    }
+    for (bd, bvi) in &bvi_of {
+        let kind = if tunnel_bridge.contains(bd) {
+            IfKind::TunnelLoopback
+        } else {
+            IfKind::SwitchBvi
+        };
+        inventory.insert(bvi.clone(), kind);
+    }
+    // Link lines classify their own interface: a
+    // tunnel's link interface is its routing loopback,
+    // a physical interface's is a LAN interface (unless
+    // already classified, e.g. WAN).
+    for line in &plan.vpp_api {
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        if let ["multilink", "link", "add", key, .., "if", if_name] = toks.as_slice() {
+            if key.starts_with("tunnel-") {
+                inventory.insert(if_name.to_string(), IfKind::TunnelLoopback);
+            } else {
+                inventory.entry(if_name.to_string()).or_insert(IfKind::Lan);
+            }
+        }
+    }
+}
+
+/// The attach set of a policy (design 2.3): the LAN,
+/// switch-BVI, tunnel-loopback and application-LAN
+/// interfaces, plus the WAN interfaces when the policy
+/// is apply-on-wan-rx. Sorted for determinism.
+pub fn attach_set(inventory: &HashMap<String, IfKind>, attach_wan: bool) -> Vec<String> {
+    let mut set: Vec<String> = inventory
+        .iter()
+        .filter(|(_, kind)| match kind {
+            IfKind::Lan | IfKind::SwitchBvi | IfKind::TunnelLoopback | IfKind::AppLan => true,
+            IfKind::Wan => attach_wan,
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    set.sort();
+    set
+}
+
+// ----------------------------------------------------------------
+// The target.
+// ----------------------------------------------------------------
+
+/// The real multilink [`PlanTarget`]: programs a plan's
+/// multilink lines into VPP through a
+/// [`FwabfTransport`], and keeps the rest of the plan in
+/// a bundled [`FileTarget`] record (the other sections
+/// belong to their own targets; the file record is the
+/// seam they read until they land).
+pub struct MultilinkTarget {
+    transport: Box<dyn FwabfTransport>,
+    fallback: FileTarget,
+    state: MultilinkState,
+}
+
+impl MultilinkTarget {
+    /// A target over `transport`, with the file record
+    /// rooted at `dir` and the registry/state restored
+    /// from `state` (the applied state's multilink part,
+    /// or default for a fresh device).
+    pub fn new(
+        transport: Box<dyn FwabfTransport>,
+        dir: impl AsRef<Path>,
+        state: MultilinkState,
+    ) -> Result<Self, crate::applier::ApplyError> {
+        Ok(MultilinkTarget {
+            transport,
+            fallback: FileTarget::new(dir)?,
+            state,
+        })
+    }
+
+    /// Registers the VPP interface name for a backend
+    /// `dev_id` (the agent's own records, design 11.5)
+    /// and optionally its inventory classification.
+    pub fn register_interface(&mut self, dev_id: &str, vpp_name: &str, kind: Option<IfKind>) {
+        self.state
+            .registered_names
+            .insert(dev_id.to_string(), vpp_name.to_string());
+        if let Some(kind) = kind {
+            self.state.interfaces.insert(vpp_name.to_string(), kind);
+        }
+    }
+
+    /// Classifies one interface in the inventory
+    /// (e.g. marking a physical interface WAN, which no
+    /// plan line can express).
+    pub fn classify_interface(&mut self, vpp_name: &str, kind: IfKind) {
+        self.state.interfaces.insert(vpp_name.to_string(), kind);
+    }
+
+    /// The current multilink state (what the sync
+    /// engine persists after a successful apply).
+    pub fn state(&self) -> &MultilinkState {
+        &self.state
+    }
+
+    /// Collects the multilink statistics through the
+    /// transport and maps them back to management IDs
+    /// (design 2.5). With `reset`, every recorded
+    /// policy's and label's counters are reset *before*
+    /// the dump — the original's order.
+    pub fn collect_stats(&mut self, reset: bool) -> Result<MultilinkStats, String> {
+        if reset {
+            let policy_ids: Vec<u32> = self.state.policies.values().map(|p| p.policy_id).collect();
+            for policy_id in policy_ids {
+                self.transport.reset_policy_stats(policy_id)?;
+            }
+            let label_ids: Vec<u8> = self
+                .state
+                .registry
+                .names()
+                .iter()
+                .filter_map(|name| self.state.registry.id_of(name))
+                .collect();
+            for label_id in label_ids {
+                self.transport.reset_label_stats(label_id)?;
+            }
+        }
+        let mut stats = MultilinkStats::default();
+        for (policy_id, counters) in self.transport.dump_policies()? {
+            let Some(rule_id) = self.state.rule_by_policy.get(&policy_id) else {
+                continue; // not programmed by this target
+            };
+            stats.rules.insert(
+                rule_id.clone(),
+                RuleStats {
+                    matched: counters.matched,
+                    applied: counters.applied,
+                    dropped: counters.dropped,
+                    fallback: counters.fallback,
+                },
+            );
+        }
+        for counters in self.transport.dump_labels()? {
+            if counters.sw_if_indexes.is_empty() {
+                continue; // not in use (the original skips these too)
+            }
+            let Some(name) = self.state.registry.name_of(counters.label_id) else {
+                continue; // not allocated by this target
+            };
+            stats.labels.insert(
+                name.to_string(),
+                LabelStats {
+                    hits: counters.hits,
+                    misses: counters.misses,
+                    enforced_hits: counters.enforced_hits,
+                    enforced_misses: counters.enforced_misses,
+                },
+            );
+        }
+        Ok(stats)
+    }
+
+    /// Resolves interface names to dataplane indexes
+    /// through the transport's interface dump.
+    fn index_map(&mut self) -> Result<HashMap<String, u32>, String> {
+        Ok(self
+            .transport
+            .interfaces()?
+            .into_iter()
+            .map(|(index, name)| (name, index))
+            .collect())
+    }
+
+    /// Converges VPP's multilink state to `plan`'s
+    /// multilink content. On error the recorded state
+    /// is restored from the pre-apply snapshot.
+    fn converge(&mut self, plan: &EdgePlan) -> Result<(), String> {
+        let snapshot = self.state.clone();
+        if let Err(err) = self.converge_inner(plan) {
+            self.state = snapshot;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn converge_inner(&mut self, plan: &EdgePlan) -> Result<(), String> {
+        let desired = parse_desired(plan);
+        update_inventory(plan, &mut self.state.interfaces);
+        let indexes = self.index_map()?;
+        let resolve = |name: &str| -> Result<u32, String> {
+            indexes
+                .get(name)
+                .copied()
+                .ok_or_else(|| format!("multilink: interface {name} not in the dataplane"))
+        };
+
+        // 1. Policies that vanished or changed shape are
+        //    deleted (their labels released, their ACL
+        //    deleted). A rules-only change is replaced
+        //    in place below, not here.
+        let desired_by_id: HashMap<&str, &PolicyLine> = desired
+            .policies
+            .iter()
+            .map(|p| (p.rule_id.as_str(), p))
+            .collect();
+        let recorded: Vec<String> = self.state.policies.keys().cloned().collect();
+        for rule_id in recorded {
+            let applied = self.state.policies.get(&rule_id).expect("recorded").clone();
+            let keep = match desired_by_id.get(rule_id.as_str()) {
+                None => false,
+                Some(line) => policy_shape_matches(line, &applied),
+            };
+            if keep {
+                continue;
+            }
+            self.delete_policy(&rule_id, &applied, &indexes)?;
+        }
+
+        // 2. Links that vanished are deleted.
+        let desired_keys: HashSet<&str> = desired.links.iter().map(|l| l.key.as_str()).collect();
+        let recorded_links: Vec<String> = self.state.links.keys().cloned().collect();
+        for key in recorded_links {
+            if desired_keys.contains(key.as_str()) {
+                continue;
+            }
+            let applied = self.state.links.remove(&key).expect("recorded");
+            if let Some(index) = indexes.get(&applied.if_name) {
+                let spec = LinkSpec {
+                    sw_if_index: *index,
+                    next_hop: parse_ipv4(&applied.next_hop),
+                    label_ids: applied
+                        .labels
+                        .iter()
+                        .filter_map(|name| self.state.registry.id_of(name))
+                        .collect(),
+                };
+                self.transport.link_del(&spec)?;
+            }
+            for name in &applied.labels {
+                self.state.registry.release(name)?;
+            }
+        }
+
+        // 3. Links are added or replaced.
+        for link in &desired.links {
+            let index = resolve(&link.if_name)?;
+            let unchanged = self.state.links.get(&link.key).is_some_and(|applied| {
+                applied.if_name == link.if_name
+                    && applied.next_hop == link.next_hop
+                    && applied.labels == link.labels
+            });
+            if unchanged {
+                continue;
+            }
+            if let Some(old) = self.state.links.remove(&link.key) {
+                for name in &old.labels {
+                    self.state.registry.release(name)?;
+                }
+            }
+            let mut label_ids = Vec::new();
+            for name in &link.labels {
+                label_ids.push(self.state.registry.acquire(name)?);
+            }
+            self.transport.link_add(&LinkSpec {
+                sw_if_index: index,
+                next_hop: parse_ipv4(&link.next_hop),
+                label_ids,
+            })?;
+            self.state.links.insert(
+                link.key.clone(),
+                AppliedLink {
+                    if_name: link.if_name.clone(),
+                    next_hop: link.next_hop.clone(),
+                    labels: link.labels.clone(),
+                },
+            );
+        }
+
+        // 4. Policies are created, replaced in place
+        //    (rules-only change), or re-attached to the
+        //    current attach set.
+        for line in &desired.policies {
+            let rules = desired
+                .acl_rules
+                .get(&line.acl_tag)
+                .cloned()
+                .unwrap_or_default();
+            match self.state.policies.get(&line.rule_id).cloned() {
+                Some(applied) => {
+                    if applied.rules != rules {
+                        // Classification-only change:
+                        // replace the ACL in place (or
+                        // drop it when the rules vanished).
+                        let new_index = if rules.is_empty() {
+                            if let Some(index) = applied.acl_index {
+                                self.transport.delete_acl(index)?;
+                                self.state.rule_by_acl.remove(&index);
+                            }
+                            None
+                        } else {
+                            Some(match applied.acl_index {
+                                Some(index) => {
+                                    self.transport.replace_acl(index, &line.acl_tag, &rules)?
+                                }
+                                None => self.transport.create_acl(&line.acl_tag, &rules)?,
+                            })
+                        };
+                        if let Some(acl_index) = new_index {
+                            self.state
+                                .rule_by_acl
+                                .insert(acl_index, line.rule_id.clone());
+                        }
+                        let record = self
+                            .state
+                            .policies
+                            .get_mut(&line.rule_id)
+                            .expect("recorded");
+                        record.acl_index = new_index;
+                        record.rules = rules;
+                    }
+                    self.reconcile_attach(line, &indexes)?;
+                }
+                None => {
+                    self.create_policy(line, &rules, &indexes)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Deletes one recorded policy: detach everywhere,
+    /// delete the policy, delete its ACL, release its
+    /// group labels.
+    fn delete_policy(
+        &mut self,
+        rule_id: &str,
+        applied: &AppliedPolicy,
+        indexes: &HashMap<String, u32>,
+    ) -> Result<(), String> {
+        for if_name in &applied.attached {
+            if let Some(index) = indexes.get(if_name) {
+                self.transport.attach_del(*index, applied.policy_id)?;
+            }
+        }
+        self.transport.policy_del(applied.policy_id)?;
+        if let Some(acl_index) = applied.acl_index {
+            self.transport.delete_acl(acl_index)?;
+            self.state.rule_by_acl.remove(&acl_index);
+        }
+        self.state.rule_by_policy.remove(&applied.policy_id);
+        for (_, labels) in &applied.groups {
+            for name in labels {
+                self.state.registry.release(name)?;
+            }
+        }
+        self.state.policies.remove(rule_id);
+        Ok(())
+    }
+
+    /// Creates one policy: its ACL first, then the
+    /// policy (labels acquired per group occurrence),
+    /// then its attachments.
+    fn create_policy(
+        &mut self,
+        line: &PolicyLine,
+        rules: &[AclRule],
+        indexes: &HashMap<String, u32>,
+    ) -> Result<(), String> {
+        let acl_index = if rules.is_empty() {
+            None
+        } else {
+            Some(self.transport.create_acl(&line.acl_tag, rules)?)
+        };
+        let mut groups: Vec<GroupSpec> = Vec::new();
+        for (order, labels) in &line.groups {
+            let mut label_ids = Vec::new();
+            for name in labels {
+                label_ids.push(self.state.registry.acquire(name)?);
+            }
+            groups.push(GroupSpec {
+                order: GroupOrder::from_token(order),
+                label_ids,
+            });
+        }
+        let policy_id = self.state.alloc_policy_id();
+        self.transport.policy_add(&PolicySpec {
+            policy_id,
+            acl_index,
+            override_default_route: line.override_route,
+            fallback_drop: line.fallback_drop,
+            select_group_random: line.order == "load-balancing",
+            class: line.class.clone(),
+            groups,
+        })?;
+        if let Some(acl_index) = acl_index {
+            self.state
+                .rule_by_acl
+                .insert(acl_index, line.rule_id.clone());
+        }
+        self.state
+            .rule_by_policy
+            .insert(policy_id, line.rule_id.clone());
+        self.state.policies.insert(
+            line.rule_id.clone(),
+            AppliedPolicy {
+                policy_id,
+                acl_index,
+                rules: rules.to_vec(),
+                priority: line.priority,
+                attach_wan: line.attach_wan,
+                fallback_drop: line.fallback_drop,
+                order: line.order.clone(),
+                override_route: line.override_route,
+                class: line.class.clone(),
+                groups: line.groups.clone(),
+                attached: Vec::new(),
+            },
+        );
+        self.reconcile_attach(line, indexes)
+    }
+
+    /// Brings one recorded policy's attachments to the
+    /// current attach set: detaches extras, attaches
+    /// the missing. An attach target that is not in
+    /// the dataplane is skipped (the original ignores
+    /// attach failures the same way); a detach of a
+    /// vanished interface is likewise skipped.
+    fn reconcile_attach(
+        &mut self,
+        line: &PolicyLine,
+        indexes: &HashMap<String, u32>,
+    ) -> Result<(), String> {
+        let want = attach_set(&self.state.interfaces, line.attach_wan);
+        let applied = self
+            .state
+            .policies
+            .get(&line.rule_id)
+            .ok_or_else(|| format!("multilink policy {} not recorded", line.rule_id))?
+            .clone();
+        for if_name in &applied.attached {
+            if !want.contains(if_name) {
+                if let Some(index) = indexes.get(if_name) {
+                    self.transport.attach_del(*index, applied.policy_id)?;
+                }
+            }
+        }
+        let mut attached: Vec<String> = want
+            .iter()
+            .filter(|name| applied.attached.contains(name))
+            .cloned()
+            .collect();
+        for if_name in &want {
+            if applied.attached.contains(if_name) {
+                continue;
+            }
+            let Some(index) = indexes.get(if_name) else {
+                continue; // not in the dataplane: skipped, as the original does
+            };
+            self.transport
+                .attach_add(*index, applied.policy_id, line.priority)?;
+            attached.push(if_name.clone());
+        }
+        attached.sort();
+        self.state
+            .policies
+            .get_mut(&line.rule_id)
+            .expect("recorded")
+            .attached = attached;
+        Ok(())
+    }
+}
+
+/// Whether a desired policy line and a recorded policy
+/// agree in every field except the classification
+/// rules (which are compared separately and replaced
+/// in place).
+fn policy_shape_matches(line: &PolicyLine, applied: &AppliedPolicy) -> bool {
+    applied.priority == line.priority
+        && applied.attach_wan == line.attach_wan
+        && applied.fallback_drop == line.fallback_drop
+        && applied.order == line.order
+        && applied.override_route == line.override_route
+        && applied.class == line.class
+        && applied.groups == line.groups
+}
+
+/// Parses an IPv4 address rendered in a plan line;
+/// unparseable values become `0.0.0.0` (the plan's
+/// rendering is translator-generated, so this is a
+/// belt-and-braces default, not an expected path).
+fn parse_ipv4(text: &str) -> Ipv4Addr {
+    text.parse().unwrap_or(Ipv4Addr::UNSPECIFIED)
+}
+
+impl PlanTarget for MultilinkTarget {
+    fn interface_names(&mut self, dev_ids: &[String]) -> HashMap<String, String> {
+        // The file target's naming convention is the
+        // base; the agent's own records override it
+        // (design 11.5).
+        let mut names = self.fallback.interface_names(dev_ids);
+        for dev_id in dev_ids {
+            if let Some(name) = self.state.registered_names.get(dev_id) {
+                names.insert(dev_id.clone(), name.clone());
+            }
+        }
+        names
+    }
+
+    fn apply_full(&mut self, plan: &EdgePlan) -> Result<(), String> {
+        self.converge(plan)?;
+        self.fallback.apply_full(plan)
+    }
+
+    fn apply_delta(
+        &mut self,
+        _apply: &EdgePlan,
+        _retract: &EdgePlan,
+        resulting: &EdgePlan,
+    ) -> Result<(), String> {
+        // Whole-plan convergence to the resulting plan,
+        // as the trait allows (and the FileTarget does).
+        self.converge(resulting)?;
+        self.fallback.apply_delta(_apply, _retract, resulting)
+    }
+
+    fn multilink_state(&self) -> MultilinkState {
+        self.state.clone()
+    }
+
+    fn router_stats(&mut self, reset: bool) -> Result<MultilinkStats, String> {
+        self.collect_stats(reset)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fwabf::{LabelCounters, PolicyCounters, Requirement};
+
+    #[test]
+    fn registry_allocates_smallest_first_and_reuses_most_recently_freed() {
+        let mut registry = LabelRegistry::default();
+        assert_eq!(registry.acquire("gold").unwrap(), 0);
+        assert_eq!(registry.acquire("silver").unwrap(), 1);
+        assert_eq!(registry.acquire("gold").unwrap(), 0);
+        assert_eq!(registry.refcount("gold"), 2);
+        registry.release("gold").unwrap();
+        assert_eq!(registry.id_of("gold"), Some(0));
+        registry.release("gold").unwrap();
+        assert_eq!(registry.id_of("gold"), None);
+        // The just-freed ID 0 is reused before the
+        // never-allocated 2.
+        assert_eq!(registry.acquire("bronze").unwrap(), 0);
+        assert_eq!(registry.name_of(1), Some("silver"));
+        assert!(registry.release("unknown").is_err());
+    }
+
+    #[test]
+    fn registry_survives_a_serde_round_trip() {
+        let mut registry = LabelRegistry::default();
+        registry.acquire("a").unwrap();
+        registry.acquire("b").unwrap();
+        registry.acquire("c").unwrap();
+        registry.release("b").unwrap(); // frees 1 to the front
+        let text = serde_json::to_string(&registry).unwrap();
+        let mut restored: LabelRegistry = serde_json::from_str(&text).unwrap();
+        assert_eq!(restored.id_of("a"), Some(0));
+        assert_eq!(restored.id_of("c"), Some(2));
+        // Pool order survived: 1 (just freed) comes
+        // before 3 (never allocated).
+        assert_eq!(restored.acquire("d").unwrap(), 1);
+        assert_eq!(restored.acquire("e").unwrap(), 3);
+    }
+
+    #[test]
+    fn attach_set_follows_the_categories() {
+        let mut inventory = HashMap::new();
+        inventory.insert("lan0".to_string(), IfKind::Lan);
+        inventory.insert("bvi1".to_string(), IfKind::SwitchBvi);
+        inventory.insert("loop7".to_string(), IfKind::TunnelLoopback);
+        inventory.insert("app0".to_string(), IfKind::AppLan);
+        inventory.insert("wan0".to_string(), IfKind::Wan);
+        assert_eq!(
+            attach_set(&inventory, false),
+            vec!["app0", "bvi1", "lan0", "loop7"]
+        );
+        assert_eq!(
+            attach_set(&inventory, true),
+            vec!["app0", "bvi1", "lan0", "loop7", "wan0"]
+        );
+    }
+
+    #[test]
+    fn inventory_classifies_bvls_and_members() {
+        let plan = EdgePlan {
+            vpp_cli: vec![
+                "set interface l2 bridge GigabitEthernet0/8/0 1".into(),
+                "create loopback interface".into(),
+                "set interface l2 bridge loop1 1 bvi".into(),
+                "set interface l2 bridge gre0 2".into(),
+                "set interface l2 bridge loop2 2 bvi".into(),
+            ],
+            vpp_api: vec![
+                "multilink link add tunnel-3 labels hq via 10.0.0.1 if loop9".into(),
+                "multilink link add pci:1 labels gold via ? if eth7".into(),
+            ],
+            ..Default::default()
+        };
+        let mut inventory = HashMap::new();
+        update_inventory(&plan, &mut inventory);
+        assert_eq!(inventory.get("GigabitEthernet0/8/0"), Some(&IfKind::Lan));
+        assert_eq!(inventory.get("loop1"), Some(&IfKind::SwitchBvi));
+        assert_eq!(inventory.get("loop2"), Some(&IfKind::TunnelLoopback));
+        // Link lines classify their own interfaces.
+        assert_eq!(inventory.get("loop9"), Some(&IfKind::TunnelLoopback));
+        assert_eq!(inventory.get("eth7"), Some(&IfKind::Lan));
+    }
+
+    /// A scripted transport: records every call and
+    /// serves canned dumps.
+    #[derive(Default)]
+    struct FakeTransport {
+        calls: Vec<String>,
+        interfaces: Vec<(u32, String)>,
+        policies: Vec<(u32, PolicyCounters)>,
+        labels: Vec<LabelCounters>,
+        next_acl: u32,
+        fail_on: Option<String>,
+    }
+
+    impl FakeTransport {
+        fn check(&self, what: &str) -> Result<(), crate::fwabf::FwabfError> {
+            if self.fail_on.as_deref() == Some(what) {
+                return Err(crate::fwabf::FwabfError::Cli(format!("boom on {what}")));
+            }
+            Ok(())
+        }
+    }
+
+    impl FwabfTransport for FakeTransport {
+        fn link_add(&mut self, link: &LinkSpec) -> Result<(), crate::fwabf::FwabfError> {
+            self.calls.push(format!("link_add {:?}", link.label_ids));
+            self.check("link_add")
+        }
+        fn link_del(&mut self, link: &LinkSpec) -> Result<(), crate::fwabf::FwabfError> {
+            self.calls.push(format!("link_del {:?}", link.label_ids));
+            self.check("link_del")
+        }
+        fn policy_add(&mut self, policy: &PolicySpec) -> Result<(), crate::fwabf::FwabfError> {
+            self.calls.push(format!("policy_add {}", policy.policy_id));
+            self.check("policy_add")
+        }
+        fn policy_del(&mut self, policy_id: u32) -> Result<(), crate::fwabf::FwabfError> {
+            self.calls.push(format!("policy_del {policy_id}"));
+            self.check("policy_del")
+        }
+        fn attach_add(
+            &mut self,
+            sw_if_index: u32,
+            policy_id: u32,
+            _priority: u32,
+        ) -> Result<(), crate::fwabf::FwabfError> {
+            self.calls
+                .push(format!("attach_add {sw_if_index} {policy_id}"));
+            self.check("attach_add")
+        }
+        fn attach_del(
+            &mut self,
+            sw_if_index: u32,
+            policy_id: u32,
+        ) -> Result<(), crate::fwabf::FwabfError> {
+            self.calls
+                .push(format!("attach_del {sw_if_index} {policy_id}"));
+            self.check("attach_del")
+        }
+        fn create_acl(
+            &mut self,
+            tag: &str,
+            _rules: &[AclRule],
+        ) -> Result<u32, crate::fwabf::FwabfError> {
+            self.calls.push(format!("create_acl {tag}"));
+            self.check("create_acl")?;
+            let index = self.next_acl;
+            self.next_acl += 1;
+            Ok(index)
+        }
+        fn replace_acl(
+            &mut self,
+            acl_index: u32,
+            tag: &str,
+            _rules: &[AclRule],
+        ) -> Result<u32, crate::fwabf::FwabfError> {
+            self.calls.push(format!("replace_acl {acl_index} {tag}"));
+            self.check("replace_acl")?;
+            Ok(acl_index)
+        }
+        fn delete_acl(&mut self, acl_index: u32) -> Result<(), crate::fwabf::FwabfError> {
+            self.calls.push(format!("delete_acl {acl_index}"));
+            self.check("delete_acl")
+        }
+        fn set_quality(
+            &mut self,
+            _sw_if_index: u32,
+            _l: f64,
+            _d: f64,
+            _j: f64,
+        ) -> Result<(), crate::fwabf::FwabfError> {
+            Ok(())
+        }
+        fn set_quality_requirements(
+            &mut self,
+            _class: &str,
+            _req: &Requirement,
+        ) -> Result<(), crate::fwabf::FwabfError> {
+            Ok(())
+        }
+        fn dump_policies(
+            &mut self,
+        ) -> Result<Vec<(u32, PolicyCounters)>, crate::fwabf::FwabfError> {
+            Ok(self.policies.clone())
+        }
+        fn dump_labels(&mut self) -> Result<Vec<LabelCounters>, crate::fwabf::FwabfError> {
+            Ok(self.labels.clone())
+        }
+        fn reset_policy_stats(&mut self, policy_id: u32) -> Result<(), crate::fwabf::FwabfError> {
+            self.calls.push(format!("reset_policy {policy_id}"));
+            Ok(())
+        }
+        fn reset_label_stats(&mut self, label_id: u8) -> Result<(), crate::fwabf::FwabfError> {
+            self.calls.push(format!("reset_label {label_id}"));
+            Ok(())
+        }
+        fn interfaces(&mut self) -> Result<Vec<(u32, String)>, crate::fwabf::FwabfError> {
+            Ok(self.interfaces.clone())
+        }
+    }
+
+    /// A `FakeTransport` behind a shared handle, so a
+    /// test can inspect the calls and stage the dumps
+    /// after the target took ownership.
+    #[derive(Clone, Default)]
+    struct SharedTransport(std::sync::Arc<std::sync::Mutex<FakeTransport>>);
+
+    impl SharedTransport {
+        fn calls(&self) -> Vec<String> {
+            self.0.lock().unwrap().calls.clone()
+        }
+    }
+
+    macro_rules! delegate {
+        ($self:ident, $method:ident, $($arg:ident),*) => {
+            $self.0.lock().unwrap().$method($($arg),*)
+        };
+    }
+
+    impl FwabfTransport for SharedTransport {
+        fn link_add(&mut self, link: &LinkSpec) -> Result<(), crate::fwabf::FwabfError> {
+            delegate!(self, link_add, link)
+        }
+        fn link_del(&mut self, link: &LinkSpec) -> Result<(), crate::fwabf::FwabfError> {
+            delegate!(self, link_del, link)
+        }
+        fn policy_add(&mut self, policy: &PolicySpec) -> Result<(), crate::fwabf::FwabfError> {
+            delegate!(self, policy_add, policy)
+        }
+        fn policy_del(&mut self, policy_id: u32) -> Result<(), crate::fwabf::FwabfError> {
+            delegate!(self, policy_del, policy_id)
+        }
+        fn attach_add(
+            &mut self,
+            sw_if_index: u32,
+            policy_id: u32,
+            priority: u32,
+        ) -> Result<(), crate::fwabf::FwabfError> {
+            delegate!(self, attach_add, sw_if_index, policy_id, priority)
+        }
+        fn attach_del(
+            &mut self,
+            sw_if_index: u32,
+            policy_id: u32,
+        ) -> Result<(), crate::fwabf::FwabfError> {
+            delegate!(self, attach_del, sw_if_index, policy_id)
+        }
+        fn create_acl(
+            &mut self,
+            tag: &str,
+            rules: &[AclRule],
+        ) -> Result<u32, crate::fwabf::FwabfError> {
+            delegate!(self, create_acl, tag, rules)
+        }
+        fn replace_acl(
+            &mut self,
+            acl_index: u32,
+            tag: &str,
+            rules: &[AclRule],
+        ) -> Result<u32, crate::fwabf::FwabfError> {
+            delegate!(self, replace_acl, acl_index, tag, rules)
+        }
+        fn delete_acl(&mut self, acl_index: u32) -> Result<(), crate::fwabf::FwabfError> {
+            delegate!(self, delete_acl, acl_index)
+        }
+        fn set_quality(
+            &mut self,
+            sw_if_index: u32,
+            l: f64,
+            d: f64,
+            j: f64,
+        ) -> Result<(), crate::fwabf::FwabfError> {
+            delegate!(self, set_quality, sw_if_index, l, d, j)
+        }
+        fn set_quality_requirements(
+            &mut self,
+            class: &str,
+            req: &Requirement,
+        ) -> Result<(), crate::fwabf::FwabfError> {
+            delegate!(self, set_quality_requirements, class, req)
+        }
+        fn dump_policies(
+            &mut self,
+        ) -> Result<Vec<(u32, PolicyCounters)>, crate::fwabf::FwabfError> {
+            delegate!(self, dump_policies,)
+        }
+        fn dump_labels(&mut self) -> Result<Vec<LabelCounters>, crate::fwabf::FwabfError> {
+            delegate!(self, dump_labels,)
+        }
+        fn reset_policy_stats(&mut self, policy_id: u32) -> Result<(), crate::fwabf::FwabfError> {
+            delegate!(self, reset_policy_stats, policy_id)
+        }
+        fn reset_label_stats(&mut self, label_id: u8) -> Result<(), crate::fwabf::FwabfError> {
+            delegate!(self, reset_label_stats, label_id)
+        }
+        fn interfaces(&mut self) -> Result<Vec<(u32, String)>, crate::fwabf::FwabfError> {
+            delegate!(self, interfaces,)
+        }
+    }
+
+    fn plan_with(vpp_api: Vec<&str>, vpp_cli: Vec<&str>) -> EdgePlan {
+        EdgePlan {
+            vpp_api: vpp_api.into_iter().map(str::to_string).collect(),
+            vpp_cli: vpp_cli.into_iter().map(str::to_string).collect(),
+            ..Default::default()
+        }
+    }
+
+    const POLICY_LINE: &str = "multilink policy rule r1 priority 10 acl ml-r1 fallback by-destination order priority attach lan-rx override-default-route false class default groups priority:gold,hq";
+    const ACL_LINE: &str = "acl ml-r1 permit src any sport any dst 8.8.8.8/32 proto any dport any";
+    const LINK_LINE: &str = "multilink link add pci:1 labels gold via ? if loop1";
+
+    fn target(transport: SharedTransport) -> (tempfile::TempDir, MultilinkTarget) {
+        let dir = tempfile::tempdir().unwrap();
+        let target =
+            MultilinkTarget::new(Box::new(transport), dir.path(), MultilinkState::default())
+                .unwrap();
+        (dir, target)
+    }
+
+    #[test]
+    fn converge_programs_links_policies_and_attachments() {
+        let transport = SharedTransport::default();
+        transport.0.lock().unwrap().interfaces = vec![(1, "loop0".into()), (2, "loop1".into())];
+        let shared = transport.clone();
+        let (_dir, mut target) = target(transport);
+        let plan = plan_with(
+            vec![LINK_LINE, ACL_LINE, POLICY_LINE],
+            vec!["lcp create loop1 host-if lan"],
+        );
+        target.apply_full(&plan).unwrap();
+        let state = target.state();
+        // gold is on the link and in the policy group:
+        // two references. hq is group-only: one.
+        assert_eq!(state.registry.refcount("gold"), 2);
+        assert_eq!(state.registry.refcount("hq"), 1);
+        let policy = &state.policies["r1"];
+        assert_eq!(policy.policy_id, 1);
+        assert_eq!(policy.acl_index, Some(0));
+        assert_eq!(policy.attached, vec!["loop1".to_string()]);
+        assert_eq!(state.rule_by_acl.get(&0), Some(&"r1".to_string()));
+        assert_eq!(state.rule_by_policy.get(&1), Some(&"r1".to_string()));
+        // Converging the same plan again makes no
+        // mutating transport calls.
+        let calls_before = shared.calls().len();
+        target.apply_full(&plan).unwrap();
+        let new_calls = &shared.calls()[calls_before..];
+        assert!(
+            new_calls
+                .iter()
+                .all(|call| !call.contains("add") && !call.contains("del")),
+            "unexpected calls: {new_calls:?}"
+        );
+    }
+
+    #[test]
+    fn converge_deletes_what_vanished_and_releases_labels() {
+        let transport = SharedTransport::default();
+        transport.0.lock().unwrap().interfaces = vec![(1, "loop0".into()), (2, "loop1".into())];
+        let (_dir, mut target) = target(transport);
+        let plan = plan_with(
+            vec![LINK_LINE, ACL_LINE, POLICY_LINE],
+            vec!["lcp create loop1 host-if lan"],
+        );
+        target.apply_full(&plan).unwrap();
+        target.apply_full(&EdgePlan::default()).unwrap();
+        let state = target.state();
+        assert!(state.policies.is_empty());
+        assert!(state.links.is_empty());
+        assert_eq!(state.registry.refcount("gold"), 0);
+        assert_eq!(state.registry.id_of("gold"), None);
+        assert!(state.rule_by_acl.is_empty());
+    }
+
+    #[test]
+    fn rules_only_change_replaces_the_acl_in_place() {
+        let transport = SharedTransport::default();
+        transport.0.lock().unwrap().interfaces = vec![(2, "loop1".into())];
+        let shared = transport.clone();
+        let (_dir, mut target) = target(transport);
+        let plan = plan_with(vec![ACL_LINE, POLICY_LINE], vec![]);
+        target.apply_full(&plan).unwrap();
+        let changed_acl = "acl ml-r1 permit src any sport any dst 9.9.9.9/32 proto any dport any";
+        let plan2 = plan_with(vec![changed_acl, POLICY_LINE], vec![]);
+        target.apply_full(&plan2).unwrap();
+        let state = target.state();
+        // Same policy ID, same ACL index, new rules.
+        assert_eq!(state.policies["r1"].policy_id, 1);
+        assert_eq!(state.policies["r1"].acl_index, Some(0));
+        assert_eq!(
+            state.policies["r1"].rules[0].dst,
+            (Ipv4Addr::new(9, 9, 9, 9), 32)
+        );
+        assert!(
+            shared
+                .calls()
+                .iter()
+                .any(|call| call == "replace_acl 0 ml-r1"),
+            "calls: {:?}",
+            shared.calls()
+        );
+    }
+
+    #[test]
+    fn stats_map_back_to_management_ids() {
+        let transport = SharedTransport::default();
+        {
+            let mut fake = transport.0.lock().unwrap();
+            fake.interfaces = vec![(2, "loop1".into())];
+            fake.policies = vec![(
+                1,
+                PolicyCounters {
+                    matched: 5,
+                    applied: 4,
+                    dropped: 1,
+                    fallback: 0,
+                },
+            )];
+        }
+        let shared = transport.clone();
+        let (_dir, mut target) = target(transport);
+        let plan = plan_with(vec![ACL_LINE, POLICY_LINE], vec![]);
+        target.apply_full(&plan).unwrap();
+        // gold's ID was allocated first (0). Label 99 is
+        // not the registry's and must be skipped; a
+        // label with no interfaces is skipped too.
+        let gold_id = target.state().registry.id_of("gold").unwrap();
+        shared.0.lock().unwrap().labels = vec![
+            LabelCounters {
+                label_id: gold_id,
+                sw_if_indexes: vec![2],
+                hits: 7,
+                misses: 1,
+                enforced_hits: 0,
+                enforced_misses: 0,
+            },
+            LabelCounters {
+                label_id: 99,
+                sw_if_indexes: vec![2],
+                hits: 3,
+                ..Default::default()
+            },
+        ];
+        let stats = target.collect_stats(false).unwrap();
+        assert_eq!(stats.rules["r1"].matched, 5);
+        assert_eq!(stats.rules["r1"].applied, 4);
+        assert_eq!(stats.labels["gold"].hits, 7);
+        assert_eq!(stats.labels.len(), 1);
+        // Reset runs before the dump and covers the
+        // recorded policy and labels.
+        let stats = target.collect_stats(true).unwrap();
+        assert_eq!(stats.rules["r1"].matched, 5);
+        let calls = shared.calls();
+        let reset_at = calls.iter().position(|c| c == "reset_policy 1").unwrap();
+        assert!(calls[..reset_at].iter().all(|c| !c.starts_with("reset_")));
+    }
+}

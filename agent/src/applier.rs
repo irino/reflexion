@@ -143,6 +143,12 @@ pub struct AppliedState {
     pub plan: crate::edge::EdgePlan,
     /// A previous sync failed and could not be rolled back.
     pub failed: bool,
+    /// The multilink target's persisted state (label
+    /// registry, programmed links and policies), so a
+    /// restart keeps label IDs stable (design 5.1).
+    /// Absent in state files written before D5.
+    #[serde(default)]
+    pub multilink: crate::multilink::MultilinkState,
 }
 
 impl Applier {
