@@ -10,8 +10,10 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
+arrayvec = "0.7"
 ml-core = { path = "../ml-core" }
 vpp-plugin = "0.3.0"
 
 [build-dependencies]
+cc = "1"
 vpp-plugin-api-gen = "0.2.1"

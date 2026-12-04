@@ -510,6 +510,8 @@ dependencies = [
 name = "vpp-plugin-multilink"
 version = "0.1.0"
 dependencies = [
+ "arrayvec",
+ "cc",
  "ml-core",
  "vpp-plugin",
  "vpp-plugin-api-gen",

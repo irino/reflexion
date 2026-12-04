@@ -12,7 +12,22 @@ use vpp_plugin::vlib::BarrierHeldMainRef;
 use vpp_plugin::vnet::types::SwIfIndex;
 
 use crate::FWABF_FEAT;
+use crate::shim;
 use crate::state::with_state;
+
+/// Tries to initialise the ACL plugin's method table
+/// (idempotent once it has succeeded) and records the
+/// outcome in the plugin state. Called at plugin init and
+/// again from every policy add, so a policy programmed
+/// before the ACL plugin became reachable still gets its
+/// lookup context from a later add.
+pub fn ensure_acl() {
+    with_state(|s| {
+        if !s.acl_ready {
+            s.acl_ready = shim::acl_init();
+        }
+    });
+}
 
 /// A control-plane failure, as a message for the CLI. The
 /// binary API maps every failure to
@@ -24,32 +39,71 @@ fn err<T>(msg: impl Into<String>) -> Result<T, String> {
     Err(msg.into())
 }
 
+/// Programs a link: builds its forwarding DPO (design
+/// section 4) the first time the triple is seen, then hands
+/// the link to the engine. A failed DPO build fails the
+/// whole add, as a failed `fwabf link add` would in the
+/// original - a link the node cannot forward through must
+/// not exist in the tables.
 pub fn add_link(labels: Vec<u8>, next_hop: Ipv4Addr, sw_if_index: u32) -> ControlResult {
+    let key = (labels.clone(), next_hop, sw_if_index);
     with_state(|s| {
+        if let std::collections::hash_map::Entry::Vacant(slot) = s.link_dpos.entry(key) {
+            let dpo = shim::link_dpo_add(next_hop, sw_if_index)
+                .ok_or_else(|| "failed to build the link's forwarding DPO".to_string())?;
+            slot.insert(dpo);
+        }
         s.engine.add_link(Link {
             labels,
             next_hop,
             if_index: sw_if_index,
-        })
-    });
-    Ok(())
+        });
+        Ok(())
+    })
 }
 
 pub fn del_link(labels: Vec<u8>, next_hop: Ipv4Addr, sw_if_index: u32) -> ControlResult {
     let link = Link {
-        labels,
+        labels: labels.clone(),
         next_hop,
         if_index: sw_if_index,
     };
-    if with_state(|s| s.engine.del_link(&link)) {
-        Ok(())
-    } else {
-        err("no such link")
-    }
+    let key = (labels, next_hop, sw_if_index);
+    let removed = with_state(|s| {
+        if !s.engine.del_link(&link) {
+            return false;
+        }
+        if let Some(dpo) = s.link_dpos.remove(&key) {
+            shim::link_dpo_del(&dpo);
+        }
+        true
+    });
+    if removed { Ok(()) } else { err("no such link") }
 }
 
 pub fn add_policy(policy: Policy) -> ControlResult {
+    ensure_acl();
     with_state(|s| {
+        // (Re)point the policy's ACL lookup context: a
+        // re-add with a different - or no - acl_index must
+        // not leave the old context matching.
+        match policy.acl_index {
+            Some(acl_index) if s.acl_ready => {
+                let lc = match s.acl_contexts.get(&policy.id) {
+                    Some(&lc) => Some(lc),
+                    None => shim::acl_get_context(policy.id),
+                };
+                if let Some(lc) = lc {
+                    s.acl_contexts.insert(policy.id, lc);
+                    shim::acl_set_vec(lc, acl_index);
+                }
+            }
+            _ => {
+                if let Some(lc) = s.acl_contexts.remove(&policy.id) {
+                    shim::acl_put_context(lc);
+                }
+            }
+        }
         s.policy_ids.insert(policy.id);
         s.engine.add_policy(policy);
     });
@@ -63,6 +117,9 @@ pub fn del_policy(vm: &BarrierHeldMainRef, policy_id: u32) -> ControlResult {
     let (existed, orphaned) = with_state(|s| {
         if !s.policy_ids.remove(&policy_id) {
             return (false, Vec::new());
+        }
+        if let Some(lc) = s.acl_contexts.remove(&policy_id) {
+            shim::acl_put_context(lc);
         }
         s.engine.del_policy(policy_id);
         let orphaned: Vec<u32> = s

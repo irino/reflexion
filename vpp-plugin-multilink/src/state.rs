@@ -1,24 +1,40 @@
 //! Plugin state: the `ml-core` engine plus the bookkeeping
 //! the plugin needs around it.
 //!
-//! All of this is control-plane state. In D2 every access
-//! happens from CLI or binary-API handlers, which run on the
-//! VPP main thread with the barrier held, so a plain mutex is
-//! never contended; it exists to make the shared state
-//! `Sync`. D3 puts the data path on this state too and will
-//! revisit the access pattern (the design calls for barrier
-//! writes and lock-free per-worker reads there).
+//! D2 accessed this state only from the control plane (CLI
+//! and binary-API handlers, main thread, barrier held). D3
+//! puts the data path on it too. The design (section 4)
+//! calls for barrier writes and lock-free per-worker reads
+//! with counter shards; the simplest correct step from here
+//! is one mutex, taken by the node once per frame and by the
+//! control plane per operation. A worker holds it only for
+//! the duration of a frame dispatch, and the control plane
+//! runs with the barrier held (workers parked between
+//! dispatches), so the lock can delay a CLI/API operation by
+//! at most one in-flight frame and never deadlocks. The cost
+//! is that parallel workers serialise on the decision - a
+//! deliberate D3 simplification, recorded in design
+//! section 4, to be revisited if multilink throughput on
+//! many-core workers ever becomes a concern.
 
 use std::collections::{BTreeSet, HashMap};
+use std::net::Ipv4Addr;
 use std::sync::{LazyLock, Mutex};
 
 use ml_core::{Engine, Quality, Rng};
 
+use crate::shim::LinkDpo;
+
+/// The key of the link-DPO table: exactly the `ml-core`
+/// link triple, so a decision's link index resolves to its
+/// DPO without a parallel ordering to keep in sync (link
+/// indexes shift when a link is deleted; triples do not).
+pub type LinkKey = (Vec<u8>, Ipv4Addr, u32);
+
 pub struct PluginState {
     pub engine: Engine,
     /// Randomness for load-balancing selections in
-    /// `Engine::decide` (D3); seeded once at load.
-    #[allow(dead_code)]
+    /// `Engine::decide`; seeded once at load.
     pub rng: Rng,
     /// Policy IDs currently programmed. `ml-core` keys
     /// policies in a map without an enumeration accessor, so
@@ -31,6 +47,18 @@ pub struct PluginState {
     /// partial `fwabf quality` updates can merge with what
     /// the monitors reported before.
     pub quality: HashMap<u32, Quality>,
+    /// Forwarding DPO per programmed link, built by the
+    /// shim at link add and released at link delete.
+    pub link_dpos: HashMap<LinkKey, LinkDpo>,
+    /// ACL lookup context per policy (policies carrying an
+    /// `acl_index`), allocated at policy add.
+    pub acl_contexts: HashMap<u32, u32>,
+    /// Whether the ACL plugin's method table has been
+    /// initialised. Retried on every policy add until it
+    /// succeeds; while false, ACL-carrying policies never
+    /// match (the same outcome as a policy whose ACL does
+    /// not exist).
+    pub acl_ready: bool,
 }
 
 impl PluginState {
@@ -46,6 +74,9 @@ impl PluginState {
             policy_ids: BTreeSet::new(),
             attach_ifs: BTreeSet::new(),
             quality: HashMap::new(),
+            link_dpos: HashMap::new(),
+            acl_contexts: HashMap::new(),
+            acl_ready: false,
         }
     }
 }

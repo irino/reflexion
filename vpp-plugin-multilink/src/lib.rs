@@ -1,25 +1,24 @@
 //! reflexion-fwabf: the multilink feature plugin for VPP,
 //! written in Rust with the `vpp-plugin` crate.
 //!
-//! This is D2 of the multilink design
-//! (`phase5-multilink-node-design.md` sections 4 and 7): the
-//! plugin skeleton. It registers the `reflexion-fwabf` node
-//! as a feature on the `ip4-unicast` arc in the ABF position
-//! (runs before `ip4-lookup`), and implements the whole
-//! control surface — the `fwabf` CLI (section 2) and the
-//! binary API (`reflexion_fwabf.api`, sections 2 and 2.5) —
-//! on top of the `ml-core` tables and selection engine.
-//! Attaching a policy to an interface enables the feature
-//! on it; detaching the last one disables it.
-//!
-//! The packet path is a pass-through in D2: every packet
-//! continues to the next feature untouched. Wiring
-//! `ml-core`'s decision (ACL lookup, FIB disposition, dpo
-//! imposition, counters) into the node is D3.
+//! This is D3 of the multilink design
+//! (`phase5-multilink-node-design.md` sections 3, 4 and 7):
+//! the skeleton of D2 (node registration, the `fwabf` CLI
+//! and the binary API on top of the `ml-core` tables) with
+//! the forwarding path wired in. The node runs as a feature
+//! on the `ip4-unicast` arc in the ABF position (before
+//! `ip4-lookup`); per packet it matches the attached
+//! policies' ACLs, makes its own FIB lookup for the
+//! default-route gate, and enforces `ml-core`'s decision by
+//! imposing the chosen link's load-balance DPO (built at
+//! link-add time by the C shim, `src/shim.c`, which also
+//! bridges the ACL plugin's exported methods and the FIB
+//! lookup the `vpp-plugin` bindings do not cover). Policy
+//! and label counters are ml-core's, surfaced by the
+//! section 2.5 dumps. Attaching a policy to an interface
+//! enables the feature on it; detaching the last one
+//! disables it.
 
-use vpp_plugin::vlib::node_generic::{
-    FeatureNextNode, GenericFeatureNodeX1, generic_feature_node_x1,
-};
 use vpp_plugin::vlib::{self, BufferIndex};
 use vpp_plugin::vppinfra::error::ErrorStack;
 use vpp_plugin::{
@@ -30,21 +29,21 @@ use vpp_plugin::{
 mod api;
 mod cli;
 mod control;
+mod datapath;
+mod shim;
 mod state;
 
 #[derive(NextNodes)]
 enum FwabfNextNode {
-    // Selected by the D3 packet path for fallback-drop
-    // policies; the D2 pass-through never selects it.
-    #[allow(dead_code)]
+    // Fallback-drop policies enqueue here; label
+    // enforcement enqueues to slots created dynamically by
+    // dpo_stack_from_node (see datapath.rs).
     #[next_node = "drop"]
     Drop,
 }
 
 #[derive(ErrorCounters)]
 enum FwabfErrorCounter {
-    // Recorded by the D3 packet path; unused in D2.
-    #[allow(dead_code)]
     #[error_counter(description = "Drops", severity = ERROR)]
     Drop,
 }
@@ -78,24 +77,11 @@ impl vlib::node::Node for FwabfNode {
         node: &mut vlib::NodeRuntimeRef<Self>,
         frame: &mut vlib::FrameRef<Self>,
     ) -> u16 {
-        // SAFETY: the generic feature-node walker upholds
-        // the buffer invariants; the D2 mapping never looks
-        // at the packet and always selects the next feature.
-        unsafe {
-            struct Impl;
-            impl GenericFeatureNodeX1<FwabfNode> for Impl {
-                #[inline(always)]
-                unsafe fn map_buffer_to_next(
-                    &self,
-                    _vm: &vlib::MainRef,
-                    _node: &mut vlib::NodeRuntimeRef<FwabfNode>,
-                    _b0: &mut vlib::BufferRef<()>,
-                ) -> FeatureNextNode<FwabfNextNode> {
-                    FeatureNextNode::NextFeature
-                }
-            }
-            generic_feature_node_x1(vm, node, frame, Impl)
-        }
+        // SAFETY: the datapath walker upholds the buffer
+        // invariants; its own preconditions (feature-arc
+        // invocation, buffers pointing at the IPv4 header)
+        // are the ones this registration guarantees.
+        unsafe { datapath::run(vm, node, frame) }
     }
 }
 
@@ -109,6 +95,10 @@ vnet_feature_init! {
 #[vlib_init_function]
 fn fwabf_init(_vm: &mut vlib::BarrierHeldMainRef) -> Result<(), ErrorStack> {
     api::register();
+    // Best effort: the ACL plugin may not be loaded yet at
+    // init time. Policy adds retry (control::ensure_acl);
+    // until it succeeds, ACL-carrying policies never match.
+    control::ensure_acl();
     Ok(())
 }
 

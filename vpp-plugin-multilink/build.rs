@@ -1,9 +1,15 @@
 //! Generates the binary-API bindings from `reflexion_fwabf.api`
 //! into `OUT_DIR/src/`, the same way the `vpp-plugin` crate's
-//! example plugin does. The `vpp-plugin` dependency itself is
-//! bound against the VPP headers found on the C compiler's
-//! include path at build time; see this crate's README for the
-//! environment the build expects.
+//! example plugin does, and compiles the C shim (`src/shim.c`)
+//! that bridges the FIB/DPO/ACL pieces the `vpp-plugin`
+//! crate's bindings do not cover (D3).
+//!
+//! Both the `vpp-plugin` dependency and the shim bind against
+//! the VPP headers found on the C compiler's include path at
+//! build time; see this crate's README for the environment the
+//! build expects. The `cc` crate honours the same `CFLAGS`
+//! environment variable as the bindgen run, so one setting
+//! steers both.
 
 use std::{env, path::PathBuf};
 
@@ -14,4 +20,7 @@ fn main() {
         .generate()
         .expect("unable to generate API binding");
     println!("cargo:rerun-if-changed=reflexion_fwabf.api");
+
+    cc::Build::new().file("src/shim.c").compile("fwabf_shim");
+    println!("cargo:rerun-if-changed=src/shim.c");
 }

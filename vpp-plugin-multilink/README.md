@@ -5,15 +5,28 @@ multilink feature node, written in Rust with the `vpp-plugin`
 crate (0.3.0) on top of the VPP-independent `ml-core` crate.
 Design: `phase5-multilink-node-design.md` sections 2–4 and 9.
 
-D2 state: the node is registered on the `ip4-unicast` feature
-arc in the ABF position (runs before `ip4-lookup`) and passes
-packets through; the full control surface is implemented —
-the `fwabf` CLI (`link`, `policy`, `attach ip4`, `quality`,
-`quality-requirements`, plus `show fwabf …`) and the binary
-API in `reflexion_fwabf.api` (control messages and the
-section 2.5 stats dump/reset). Attaching a policy enables
-the feature on the interface; detaching the last one
-disables it. The forwarding decision itself is D3.
+State: D3. The node is registered on the `ip4-unicast`
+feature arc in the ABF position (runs before `ip4-lookup`)
+and implements the design section 3 forwarding path: the
+attached policies are evaluated in attach-priority order
+with ACL matching through the VPP acl plugin, the node's
+own FIB lookup drives the default-route gate, `ml-core`
+decides, and the chosen link's load-balance DPO (built once
+at link add by a small C shim, `src/shim.c`, which also
+bridges the ACL plugin's method table and the FIB calls
+the `vpp-plugin` crate's bindgen surface does not cover) is
+imposed ABF-style. The section 2.5 counters
+(policy matched/applied/dropped/fallback, label
+hits/misses/enforced) are counted in `ml-core` and shown by
+the CLI and the binary API. The full control surface is
+implemented — the `fwabf` CLI (`link`, `policy`, `attach
+ip4`, `quality`, `quality-requirements`, plus `show fwabf
+…`) and the binary API in `reflexion_fwabf.api` (control
+messages and the stats dump/reset). Attaching a policy
+enables the feature on the interface; detaching the last
+one disables it. The plugin state sits behind one mutex
+taken once per frame on the data path (design section 4,
+D3 notes).
 
 ## Building
 
@@ -44,6 +57,13 @@ prefix above: the build pins `VPP_BUILD_VER` to
 `26.06.0-36~ga342aed52`, the plugin loads into that VPP
 binary, `reflexion-fwabf` appears on `ip4-unicast` before
 `ip4-lookup`, and the CLI programming/show cycle works end
-to end (link/policy/attach/quality-requirements, feature
-enable on attach and disable on detach). Runtime traffic
-verification is D4 / Phase 6 on the user's VM.
+to end (link add/delete now also builds/releases the link
+DPO, ACL-backed policy add exercises the real acl plugin's
+context calls, quality and quality-requirements program and
+display). Traffic injection is blocked in that sandbox
+(tap creation: `ioctl(TUNSETIFF): Operation not
+permitted`; the packet-generator's stream-data grammar
+rejects the documented spec forms), so per-packet counter
+movement and enforcement under traffic are D4 / Phase 6 on
+the user's VM, together with real-NIC/DPDK forwarding,
+tunnel-loopback traffic and carrier-down failover.
