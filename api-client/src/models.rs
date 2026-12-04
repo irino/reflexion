@@ -57,6 +57,25 @@ pub struct PublicConfig {
     pub captcha_enforced: Option<bool>,
 }
 
+/// Accepts a JSON string or a non-negative integer and normalizes
+/// it to a string (the fork's OpenAPI declares `numberSites` as an
+/// integer; its account model stores a digit string).
+fn de_digit_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StrOrInt {
+        Str(String),
+        Int(u64),
+    }
+    Ok(match StrOrInt::deserialize(deserializer)? {
+        StrOrInt::Str(text) => text,
+        StrOrInt::Int(number) => number.to_string(),
+    })
+}
+
 /// Body of `POST /api/users/register`.
 ///
 /// Golden master schema: `RegisterRequest`. Field names follow the
@@ -102,9 +121,16 @@ pub struct RegisterRequest {
     /// Service type of the company (required by the backend).
     #[serde(rename = "serviceType")]
     pub service_type: String,
-    /// Number of sites planned, as a digit string (required by the
-    /// backend; serialized as `numSites`).
-    #[serde(rename = "numSites")]
+    /// Number of sites planned (required by the backend). The wire
+    /// name is `numberSites`: the fork's register route reads
+    /// `req.body.numberSites` and maps it to the account model field
+    /// `numSites`. The legacy name `numSites` is still accepted on
+    /// input, and an integer value is normalized to a digit string.
+    #[serde(
+        rename = "numberSites",
+        alias = "numSites",
+        deserialize_with = "de_digit_string"
+    )]
     pub num_sites: String,
     /// Cloudflare Turnstile token. Sent only when the backend
     /// enforces a captcha (see [`PublicConfig`]); omitted otherwise.
@@ -229,9 +255,28 @@ mod tests {
         assert_eq!(value["accountName"], "Co");
         assert_eq!(value["companySize"], "1-10");
         assert_eq!(value["serviceType"], "Network services");
-        assert_eq!(value["numSites"], "3");
+        assert_eq!(value["numberSites"], "3");
+        assert!(value.get("numSites").is_none());
         assert!(value.get("userPhoneNumber").is_none());
         assert!(value.get("captcha").is_none());
+    }
+
+    #[test]
+    fn register_request_accepts_number_sites_shapes() {
+        // The fork's OpenAPI shape: integer under the wire name.
+        let raw = r#"{
+            "email": "a@example.com", "password": "secret-password",
+            "userFirstName": "A", "userLastName": "B",
+            "userJobTitle": "Engineer", "accountName": "Co",
+            "country": "JP", "companySize": "1-10",
+            "serviceType": "Network services", "numberSites": 3
+        }"#;
+        let parsed: RegisterRequest = serde_json::from_str(raw).unwrap();
+        assert_eq!(parsed.num_sites, "3");
+        // The legacy reflexion shape: digit string under `numSites`.
+        let legacy = raw.replace("\"numberSites\": 3", "\"numSites\": \"4\"");
+        let parsed: RegisterRequest = serde_json::from_str(&legacy).unwrap();
+        assert_eq!(parsed.num_sites, "4");
     }
 
     #[test]

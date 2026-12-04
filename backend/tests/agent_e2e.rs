@@ -96,6 +96,9 @@ async fn user_and_org(
             "country": "DE",
             "companySize": "1-10",
             "serviceType": "Network services",
+            // Legacy alias on purpose: the backend must keep
+            // accepting `numSites` alongside the wire name
+            // `numberSites`.
             "numSites": "2",
         }))
         .send()

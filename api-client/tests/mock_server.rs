@@ -304,7 +304,7 @@ async fn register_and_verify_tolerate_empty_bodies() {
     let sent: serde_json::Value = serde_json::from_str(&requests[0].body).unwrap();
     assert_eq!(sent["userFirstName"], "A");
     assert_eq!(sent["accountName"], "Co");
-    assert_eq!(sent["numSites"], "3");
+    assert_eq!(sent["numberSites"], "3");
     assert_eq!(requests[1].path, "/api/users/verify-account");
     let sent: serde_json::Value = serde_json::from_str(&requests[1].body).unwrap();
     assert_eq!(sent["id"], "65f0000000000000000000cc");

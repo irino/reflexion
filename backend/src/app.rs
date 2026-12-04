@@ -574,6 +574,28 @@ async fn public_config(State(state): State<Arc<AppState>>) -> Json<Value> {
     }))
 }
 
+/// Accepts a JSON string or a non-negative integer and normalizes
+/// it to a string. The fork's register route reads the wire field
+/// `numberSites` (its OpenAPI declares an integer) while the account
+/// model stores the digit string `numSites`; both shapes occur.
+fn de_digit_string_option<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StrOrInt {
+        Str(String),
+        Int(u64),
+    }
+    Ok(
+        Option::<StrOrInt>::deserialize(deserializer)?.map(|value| match value {
+            StrOrInt::Str(text) => text,
+            StrOrInt::Int(number) => number.to_string(),
+        }),
+    )
+}
+
 /// Registration payload (golden master `RegisterRequest`, with the
 /// fork's validation adopted in full).
 #[derive(Debug, Deserialize)]
@@ -605,8 +627,17 @@ pub struct RegisterBody {
     /// Service type.
     #[serde(rename = "serviceType")]
     pub service_type: Option<String>,
-    /// Number of sites (digit string).
-    #[serde(rename = "numSites")]
+    /// Number of sites. The wire name is `numberSites` (the fork's
+    /// register route reads `req.body.numberSites` and maps it to
+    /// the account model field `numSites`); the legacy name
+    /// `numSites` is still accepted, and an integer value is
+    /// normalized to the model's digit string.
+    #[serde(
+        rename = "numberSites",
+        alias = "numSites",
+        default,
+        deserialize_with = "de_digit_string_option"
+    )]
     pub num_sites: Option<String>,
     /// Turnstile token, when the server enforces a captcha.
     pub captcha: Option<String>,
@@ -625,7 +656,7 @@ fn validate_registration(body: &RegisterBody) -> Result<(), String> {
         ("country", &body.country),
         ("companySize", &body.company_size),
         ("serviceType", &body.service_type),
-        ("numSites", &body.num_sites),
+        ("numberSites", &body.num_sites),
     ];
     for (name, value) in required {
         match value {
@@ -658,7 +689,7 @@ fn validate_registration(body: &RegisterBody) -> Result<(), String> {
         || num_sites.len() > 10
         || !num_sites.chars().all(|c| c.is_ascii_digit())
     {
-        return Err("numSites is invalid".to_string());
+        return Err("numberSites is invalid".to_string());
     }
     let email = body.email.as_deref().unwrap_or_default();
     if !email.contains('@') {

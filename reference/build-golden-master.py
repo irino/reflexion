@@ -106,7 +106,7 @@ sch['RegisterRequest'] = {
     'description': 'Registration payload. The required set and the field patterns '
                    'follow the aikonlee fork account model (decision 2026-11-29: '
                    'the fork validation is adopted in full, including companySize, '
-                   'serviceType, numSites and the 2-letter country; see '
+                   'serviceType, numberSites and the 2-letter country; see '
                    'golden-master-diffs.md item 21).',
     'properties': {
         'email': {'type': 'string', 'format': 'email'},
@@ -122,12 +122,20 @@ sch['RegisterRequest'] = {
                         'pattern': '^[0-9 +-]{1,10}$'},
         'serviceType': {'type': 'string', 'minLength': 2, 'maxLength': 20,
                         'pattern': '^[a-zA-Z0-9 -]{1,20}$'},
-        'numSites': {'type': 'string', 'minLength': 1, 'maxLength': 10,
-                     'pattern': '^[0-9]{1,10}$'},
+        'numberSites': {
+            'description': 'Wire name of the site count. The fork register '
+                           'route reads req.body.numberSites and maps it to '
+                           'the account model field numSites (a digit string); '
+                           'an integer is cast to that string by the model '
+                           'layer. The legacy name numSites is not read by '
+                           'the fork route (decision revised 2026-12-03).',
+            'anyOf': [{'type': 'integer', 'minimum': 0},
+                      {'type': 'string', 'minLength': 1, 'maxLength': 10,
+                       'pattern': '^[0-9]{1,10}$'}]},
     },
     'required': ['email', 'password', 'userFirstName', 'userLastName',
                  'userJobTitle', 'accountName', 'country', 'companySize',
-                 'serviceType', 'numSites'],
+                 'serviceType', 'numberSites'],
 }
 sch['VerifyAccountRequest'] = {
     'type': 'object',
