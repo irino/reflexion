@@ -109,13 +109,14 @@ impl PlanTarget for FileTarget {
 /// Renders a plan the way the `plan` subcommand prints it.
 pub fn render_plan(plan: &EdgePlan) -> String {
     let mut out = String::new();
-    let sections: [(&str, &Vec<String>); 7] = [
+    let sections: [(&str, &Vec<String>); 8] = [
         ("vpp cli", &plan.vpp_cli),
         ("frr config", &plan.frr_config),
         ("zebra-rs system config", &plan.system_config),
         ("zebra-rs config", &plan.routing_yaml),
         ("vpp api", &plan.vpp_api),
         ("host config", &plan.host_config),
+        ("host commands", &plan.host_commands),
         ("notes", &plan.notes),
     ];
     for (name, lines) in sections {
@@ -401,6 +402,7 @@ fn plan_is_empty(plan: &EdgePlan) -> bool {
         && plan.routing_yaml.is_empty()
         && plan.vpp_api.is_empty()
         && plan.host_config.is_empty()
+        && plan.host_commands.is_empty()
 }
 
 /// The identity of the configuration entity a request speaks
@@ -520,6 +522,7 @@ pub fn diff_plans(old: &EdgePlan, new: &EdgePlan) -> (EdgePlan, EdgePlan) {
     let (system_config, retract_system) = diff_lines(&old.system_config, &new.system_config);
     let (vpp_api, retract_api) = diff_lines(&old.vpp_api, &new.vpp_api);
     let (host_config, retract_host) = diff_lines(&old.host_config, &new.host_config);
+    let (host_commands, retract_commands) = diff_lines(&old.host_commands, &new.host_commands);
     (
         EdgePlan {
             vpp_cli,
@@ -528,6 +531,7 @@ pub fn diff_plans(old: &EdgePlan, new: &EdgePlan) -> (EdgePlan, EdgePlan) {
             routing_yaml,
             vpp_api,
             host_config,
+            host_commands,
             notes: Vec::new(),
             ..Default::default()
         },
@@ -538,6 +542,7 @@ pub fn diff_plans(old: &EdgePlan, new: &EdgePlan) -> (EdgePlan, EdgePlan) {
             routing_yaml: retract_yaml,
             vpp_api: retract_api,
             host_config: retract_host,
+            host_commands: retract_commands,
             notes: Vec::new(),
             ..Default::default()
         },

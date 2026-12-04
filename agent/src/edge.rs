@@ -156,6 +156,10 @@ pub struct EdgePlan {
     /// Configuration text for host services (DHCP), in
     /// the service's native syntax.
     pub host_config: Vec<String>,
+    /// Host commands (`ip`, `nft`, `ip xfrm`) for the
+    /// kernel-family data planes, in application order.
+    #[serde(default)]
+    pub host_commands: Vec<String>,
     /// Notes for the operator / applier.
     pub notes: Vec<String>,
 }
@@ -271,6 +275,10 @@ struct Tunnel {
     /// The IKEv2 profile name (ikev2 mode only), for
     /// same-set removal.
     ikev2_profile: Option<String>,
+    /// Kernel data planes only: the tunnel endpoints and
+    /// SA SPIs (src, dst, local SPI, remote SPI) a PSK
+    /// tunnel's xfrm teardown needs.
+    kernel_sa: Option<(String, String, u64, u64)>,
 }
 
 /// Name prefix for the agent-internal FRR objects (the
@@ -327,6 +335,7 @@ struct Translator {
     vpp_cli: Vec<String>,
     vpp_api: Vec<String>,
     host_config: Vec<String>,
+    host_commands: Vec<String>,
     notes: Vec<String>,
     /// `interface <host>` FRR blocks, keyed by host name.
     frr_interfaces: Vec<(String, Vec<String>)>,
@@ -369,6 +378,12 @@ struct Translator {
     lan_nat_loopback_done: bool,
     /// The NAT44 interface feature lines have been emitted.
     nat_feature_done: bool,
+    /// The nftables table has been created in the plan.
+    nft_table_done: bool,
+    /// The nftables NAT chains have been created.
+    nft_nat_done: bool,
+    /// The nftables filter chains have been created.
+    nft_filter_done: bool,
     /// Default VXLAN UDP port from `add-vxlan-config`.
     vxlan_port: Option<u64>,
     /// Switch bridges built so far.
@@ -391,6 +406,7 @@ impl Default for Translator {
             vpp_cli: Vec::new(),
             vpp_api: Vec::new(),
             host_config: Vec::new(),
+            host_commands: Vec::new(),
             notes: Vec::new(),
             frr_interfaces: Vec::new(),
             frr_ospf: Vec::new(),
@@ -411,6 +427,9 @@ impl Default for Translator {
             tunnels: Vec::new(),
             lan_nat_loopback_done: false,
             nat_feature_done: false,
+            nft_table_done: false,
+            nft_nat_done: false,
+            nft_filter_done: false,
             vxlan_port: None,
             switches: Vec::new(),
         }
@@ -472,7 +491,13 @@ impl Translator {
                 "no VPP interface name resolved for dev_id {dev_id}"
             ))
         })?;
-        let host_name = self.alloc_host();
+        let host_name = if self.dataplane.uses_vpp() {
+            self.alloc_host()
+        } else {
+            // No linux-cp pair exists: the routing daemon
+            // sees the interface under its real name.
+            vpp_name.clone()
+        };
         let dhcp = params.get("dhcp").and_then(Value::as_str) == Some("yes");
         // An interface whose address equals a switch
         // bridge's address is an L2 member of that bridge:
@@ -848,6 +873,18 @@ impl Translator {
             .and_then(Value::as_str)
             .unwrap_or("");
         let mtu = lb.get("mtu").and_then(Value::as_u64).unwrap_or(1500);
+        if !self.dataplane.uses_vpp() {
+            return self.add_tunnel_kernel(
+                params,
+                tunnel_id,
+                mode,
+                lb,
+                addr,
+                routing,
+                bgp_remote_asn,
+                mtu,
+            );
+        }
         let host = self.alloc_host();
         // Peer tunnels have no assigned MAC in the request;
         // VPP assigns one when the loopback is created.
@@ -888,6 +925,7 @@ impl Translator {
                     loop0_addr: addr.to_string(),
                     bgp_remote_asn,
                     ikev2_profile: None,
+                    kernel_sa: None,
                 });
             }
             "psk" => {
@@ -955,6 +993,7 @@ impl Translator {
                     loop0_addr: addr.to_string(),
                     bgp_remote_asn,
                     ikev2_profile: None,
+                    kernel_sa: None,
                 });
             }
             "ikev2" => {
@@ -1145,6 +1184,7 @@ impl Translator {
                     loop0_addr: addr.to_string(),
                     bgp_remote_asn,
                     ikev2_profile: Some(profile),
+                    kernel_sa: None,
                 });
             }
             other => {
@@ -1156,6 +1196,26 @@ impl Translator {
 
         // Routing over the tunnel runs on the routing
         // loopback's Linux pair, as on the original edge.
+        self.tunnel_routing_hook(tunnel_id, lb, addr, routing, &host);
+        if let Some(mss) = lb.get("tcp-mss-clamp").and_then(Value::as_u64) {
+            self.notes.push(format!(
+                "add-tunnel {tunnel_id}: tcp-mss-clamp {mss} is applied outside the plan for now"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Routing over a tunnel runs on the tunnel's routing
+    /// interface: the loopback's Linux pair on VPP data
+    /// planes, the native device on kernel ones.
+    fn tunnel_routing_hook(
+        &mut self,
+        tunnel_id: u64,
+        lb: &Value,
+        addr: &str,
+        routing: &str,
+        host: &str,
+    ) {
         match routing {
             "ospf" => {
                 let area = lb
@@ -1167,7 +1227,7 @@ impl Translator {
                     self.zebra_ospf_add_iface(
                         area,
                         ZebraOspfIface {
-                            if_name: host.clone(),
+                            if_name: host.to_string(),
                             network_type: Some("point-to-point".to_string()),
                             cost,
                         },
@@ -1177,7 +1237,7 @@ impl Translator {
                     if let Some(cost) = cost {
                         lines.push(format!(" ip ospf cost {cost}"));
                     }
-                    self.frr_interfaces.push((host.clone(), lines));
+                    self.frr_interfaces.push((host.to_string(), lines));
                     self.frr_ospf.push(format!(" network {addr} area {area}"));
                 }
             }
@@ -1190,6 +1250,141 @@ impl Translator {
                 self.notes.push(format!(
                     "add-tunnel {tunnel_id}: routing mode {other} not handled; loopback left unrouted"
                 ));
+            }
+        }
+    }
+
+    /// `add-tunnel` on a kernel-family data plane: the
+    /// stack collapses onto native devices — a VXLAN
+    /// device carrying the routing address directly
+    /// (unencrypted), or a GRE device protected by static
+    /// xfrm SAs (PSK). The routing hookup is shared with
+    /// the VPP path; only the underlay differs. IKEv2
+    /// needs a userspace IKE daemon and is noted, not
+    /// built.
+    #[allow(clippy::too_many_arguments)]
+    fn add_tunnel_kernel(
+        &mut self,
+        params: &Value,
+        tunnel_id: u64,
+        mode: &str,
+        lb: &Value,
+        addr: &str,
+        routing: &str,
+        bgp_remote_asn: Option<u64>,
+        mtu: u64,
+    ) -> Result<(), EdgeError> {
+        let src = str_field(params, "src")?;
+        let dst = str_field(params, "dst")?;
+        match mode {
+            "none" => {
+                let port = params
+                    .get("dstPort")
+                    .and_then(Value::as_u64)
+                    .or(self.vxlan_port)
+                    .unwrap_or(4789);
+                let dev = format!("fwvx{tunnel_id}");
+                self.host_commands.push(format!(
+                    "ip link add {dev} type vxlan id {tunnel_id} local {src} remote {dst} dstport {port}"
+                ));
+                self.host_commands
+                    .push(format!("ip address add {addr} dev {dev}"));
+                self.host_commands
+                    .push(format!("ip link set dev {dev} mtu {mtu}"));
+                self.host_commands.push(format!("ip link set dev {dev} up"));
+                self.notes.push(format!(
+                    "add-tunnel {tunnel_id}: kernel data plane: the routing address rides the VXLAN device directly (no loopback/GRE pair as in VPP)"
+                ));
+                self.tunnels.push(Tunnel {
+                    id: tunnel_id,
+                    loop0: dev.clone(),
+                    loop1: None,
+                    gre: None,
+                    vxlan: dev.clone(),
+                    sa_ids: None,
+                    loop0_addr: addr.to_string(),
+                    bgp_remote_asn,
+                    ikev2_profile: None,
+                    kernel_sa: None,
+                });
+                self.tunnel_routing_hook(tunnel_id, lb, addr, routing, &dev);
+            }
+            "psk" => {
+                let ipsec = params
+                    .get("ipsec")
+                    .filter(|value| value.is_object())
+                    .ok_or_else(|| {
+                        EdgeError::Invalid(format!(
+                            "add-tunnel {tunnel_id}: psk mode without ipsec parameters"
+                        ))
+                    })?;
+                let local_sa = ipsec
+                    .get("local-sa")
+                    .filter(|value| value.is_object())
+                    .ok_or_else(|| {
+                        EdgeError::Invalid(format!(
+                            "add-tunnel {tunnel_id}: ipsec without local-sa"
+                        ))
+                    })?;
+                let remote_sa = ipsec
+                    .get("remote-sa")
+                    .filter(|value| value.is_object())
+                    .ok_or_else(|| {
+                        EdgeError::Invalid(format!(
+                            "add-tunnel {tunnel_id}: ipsec without remote-sa"
+                        ))
+                    })?;
+                // The outbound state uses the remote SA, the
+                // inbound state the local SA — the kernel
+                // form of VPP's `ipsec tunnel protect
+                // sa-in/sa-out`.
+                self.host_commands
+                    .push(xfrm_state_command(remote_sa, src, dst)?);
+                self.host_commands
+                    .push(xfrm_state_command(local_sa, dst, src)?);
+                self.host_commands.push(format!(
+                    "ip xfrm policy add src {src} dst {dst} proto gre dir out tmpl src {src} dst {dst} proto esp mode tunnel"
+                ));
+                self.host_commands.push(format!(
+                    "ip xfrm policy add src {dst} dst {src} proto gre dir in tmpl src {dst} dst {src} proto esp mode tunnel"
+                ));
+                let dev = format!("fwg{tunnel_id}");
+                self.host_commands.push(format!(
+                    "ip tunnel add {dev} mode gre local {src} remote {dst} ttl 255"
+                ));
+                self.host_commands
+                    .push(format!("ip address add {addr} dev {dev}"));
+                self.host_commands
+                    .push(format!("ip link set dev {dev} mtu {mtu}"));
+                self.host_commands.push(format!("ip link set dev {dev} up"));
+                let local_spi = local_sa.get("spi").and_then(Value::as_u64).unwrap_or(0);
+                let remote_spi = remote_sa.get("spi").and_then(Value::as_u64).unwrap_or(0);
+                self.notes.push(format!(
+                    "add-tunnel {tunnel_id}: kernel data plane: GRE protected by static xfrm SAs; the VPP transport loopback/VXLAN segment collapses into the GRE link"
+                ));
+                self.tunnels.push(Tunnel {
+                    id: tunnel_id,
+                    loop0: dev.clone(),
+                    loop1: None,
+                    gre: Some(dev.clone()),
+                    vxlan: dev.clone(),
+                    sa_ids: None,
+                    loop0_addr: addr.to_string(),
+                    bgp_remote_asn,
+                    ikev2_profile: None,
+                    kernel_sa: Some((src.to_string(), dst.to_string(), local_spi, remote_spi)),
+                });
+                self.tunnel_routing_hook(tunnel_id, lb, addr, routing, &dev);
+            }
+            "ikev2" => {
+                self.notes.push(format!(
+                    "add-tunnel {tunnel_id}: ikev2 tunnels need a userspace IKE daemon on the kernel data plane; not generated"
+                ));
+            }
+            other => {
+                return Err(EdgeError::Invalid(format!(
+                    "add-tunnel {tunnel_id}: unknown encryption-mode {other}"
+                )));
             }
         }
         if let Some(mss) = lb.get("tcp-mss-clamp").and_then(Value::as_u64) {
@@ -1226,6 +1421,25 @@ impl Translator {
             return Ok(());
         };
         let tunnel = self.tunnels.remove(pos);
+        if !self.dataplane.uses_vpp() {
+            self.host_commands
+                .push(format!("ip link del {}", tunnel.loop0));
+            if let Some((src, dst, local_spi, remote_spi)) = &tunnel.kernel_sa {
+                self.host_commands.push(format!(
+                    "ip xfrm state delete src {src} dst {dst} proto esp spi {remote_spi}"
+                ));
+                self.host_commands.push(format!(
+                    "ip xfrm state delete src {dst} dst {src} proto esp spi {local_spi}"
+                ));
+                self.host_commands.push(format!(
+                    "ip xfrm policy delete src {src} dst {dst} proto gre dir out"
+                ));
+                self.host_commands.push(format!(
+                    "ip xfrm policy delete src {dst} dst {src} proto gre dir in"
+                ));
+            }
+            return Ok(());
+        }
         self.vpp_cli
             .push(format!("set interface state {} down", tunnel.vxlan));
         self.vpp_cli
@@ -1826,6 +2040,9 @@ impl Translator {
         params: &Value,
         names: &HashMap<String, String>,
     ) -> Result<(), EdgeError> {
+        if !self.dataplane.uses_vpp() {
+            return self.add_firewall_policy_kernel(params, names);
+        }
         if let Some(rules) = params
             .get("outbound")
             .and_then(|outbound| outbound.get("rules"))
@@ -1909,6 +2126,259 @@ impl Translator {
                     .unwrap_or_default();
                 for rule in &rules {
                     self.inbound_rule(group, rule, names)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `add-firewall-policy` on a kernel-family data
+    /// plane: nftables filter and NAT rules. The VPP ACL
+    /// model (per-interface input ACLs, deny-all at the
+    /// end inbound, default-allow outbound) maps to one
+    /// forward chain and one input chain: outbound rules
+    /// match on the LAN interfaces, inbound rules on the
+    /// WAN interfaces, and each WAN interface ends with a
+    /// drop for otherwise-unmatched inbound traffic.
+    /// Application-classified rules stay with the
+    /// application-identification machinery (noted, as on
+    /// the VPP path).
+    fn add_firewall_policy_kernel(
+        &mut self,
+        params: &Value,
+        _names: &HashMap<String, String>,
+    ) -> Result<(), EdgeError> {
+        let mut wan_names: Vec<String> = Vec::new();
+        if let Some(rules) = params
+            .get("outbound")
+            .and_then(|outbound| outbound.get("rules"))
+            .and_then(Value::as_array)
+        {
+            for rule in rules {
+                let id = rule.get("id").and_then(Value::as_str).unwrap_or("?");
+                let classification = rule.get("classification").cloned().unwrap_or(Value::Null);
+                if has_app_classification(&classification) {
+                    self.notes.push(format!(
+                        "add-firewall-policy rule {id}: application-classified rules are applied by the application-identification machinery, not the ACL plan"
+                    ));
+                    continue;
+                }
+                let permit = rule
+                    .get("action")
+                    .and_then(|action| action.get("permit"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let src = classification.get("source").cloned().unwrap_or(Value::Null);
+                let dst = classification
+                    .get("destination")
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                let listed: Vec<String> = rule
+                    .get("action")
+                    .and_then(|action| action.get("interfaces"))
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let targets: Vec<String> = if listed.is_empty() {
+                    self.ifaces
+                        .iter()
+                        .filter(|iface| iface.iface_type == "LAN")
+                        .map(|iface| iface.dev_id.clone())
+                        .collect()
+                } else {
+                    listed
+                };
+                for proto in acl_protocols(&dst) {
+                    let matches = nft_matches(&src, &dst, proto);
+                    for dev_id in &targets {
+                        let name = self.host_name_for(dev_id)?;
+                        self.ensure_nft_filter();
+                        self.host_commands.push(format!(
+                            "nft add rule ip reflexion forward iifname \"{name}\"{matches} {}",
+                            if permit { "accept" } else { "drop" }
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some(inbound) = params.get("inbound").and_then(Value::as_object) {
+            let mut groups: Vec<&String> = inbound.keys().collect();
+            groups.sort();
+            for group in groups {
+                let rules = inbound[group]
+                    .get("rules")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                for rule in &rules {
+                    self.inbound_rule_kernel(group, rule, _names, &mut wan_names)?;
+                }
+            }
+        }
+        // The original ends every inbound ACL with a
+        // deny-all entry: traffic arriving on a WAN
+        // interface that no rule matched is dropped,
+        // forwarded or edge-bound alike.
+        if !wan_names.is_empty() {
+            self.ensure_nft_filter();
+            for name in &wan_names {
+                self.host_commands.push(format!(
+                    "nft add rule ip reflexion forward iifname \"{name}\" drop"
+                ));
+                self.host_commands.push(format!(
+                    "nft add rule ip reflexion input iifname \"{name}\" drop"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// One inbound firewall rule on a kernel-family data
+    /// plane (edge access, port forwarding or 1:1 NAT).
+    fn inbound_rule_kernel(
+        &mut self,
+        group: &str,
+        rule: &Value,
+        _names: &HashMap<String, String>,
+        wan_names: &mut Vec<String>,
+    ) -> Result<(), EdgeError> {
+        let id = rule.get("id").and_then(Value::as_str).unwrap_or("?");
+        let classification = rule.get("classification").cloned().unwrap_or(Value::Null);
+        let src = classification.get("source").cloned().unwrap_or(Value::Null);
+        let dst = classification
+            .get("destination")
+            .cloned()
+            .unwrap_or(Value::Null);
+        let ip_proto_port = dst.get("ipProtoPort").cloned().unwrap_or(Value::Null);
+        let dev_id = ip_proto_port
+            .get("interface")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty());
+        let action = rule.get("action").cloned().unwrap_or(Value::Null);
+        let targets: Vec<String> = match dev_id {
+            Some(dev_id) => vec![dev_id.to_string()],
+            None => self
+                .ifaces
+                .iter()
+                .filter(|iface| iface.iface_type == "WAN")
+                .map(|iface| iface.dev_id.clone())
+                .collect(),
+        };
+        let mut resolved: Vec<String> = Vec::new();
+        for target in &targets {
+            let name = self.host_name_for(target)?;
+            if !resolved.contains(&name) {
+                resolved.push(name);
+            }
+        }
+        for name in &resolved {
+            if !wan_names.contains(name) {
+                wan_names.push(name.clone());
+            }
+        }
+        match group {
+            "portForward" => {
+                let dev_id = dev_id.ok_or_else(|| {
+                    EdgeError::Invalid(format!(
+                        "add-firewall-policy rule {id}: portForward without an interface"
+                    ))
+                })?;
+                let ext_ip = self.iface_addr(dev_id, "add-firewall-policy")?;
+                let internal_ip = str_field(&action, "internalIP")?;
+                let internal_start = action
+                    .get("internalPortStart")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| {
+                        EdgeError::Invalid(format!(
+                            "add-firewall-policy rule {id}: portForward without internalPortStart"
+                        ))
+                    })?;
+                let ports = ip_proto_port
+                    .get("ports")
+                    .and_then(Value::as_str)
+                    .and_then(port_range)
+                    .ok_or_else(|| {
+                        EdgeError::Invalid(format!(
+                            "add-firewall-policy rule {id}: portForward without ports"
+                        ))
+                    })?;
+                let protocols = ip_proto_port
+                    .get("protocols")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|items| !items.is_empty())
+                    .unwrap_or_else(|| vec!["tcp".to_string(), "udp".to_string()]);
+                let wan = &resolved[0];
+                for protocol in &protocols {
+                    if proto_number(protocol).is_none() {
+                        continue;
+                    }
+                    for port in ports.0..=ports.1 {
+                        let internal_port = internal_start + u64::from(port - ports.0);
+                        self.ensure_nft_nat();
+                        self.host_commands.push(format!(
+                            "nft add rule ip reflexion prerouting iifname \"{wan}\" ip daddr {ext_ip} {protocol} dport {port} dnat to {internal_ip}:{internal_port}"
+                        ));
+                        self.ensure_nft_filter();
+                        self.host_commands.push(format!(
+                            "nft add rule ip reflexion forward iifname \"{wan}\" ip daddr {internal_ip} {protocol} dport {internal_port} accept"
+                        ));
+                    }
+                }
+            }
+            "nat1to1" => {
+                let dev_id = dev_id.ok_or_else(|| {
+                    EdgeError::Invalid(format!(
+                        "add-firewall-policy rule {id}: nat1to1 without an interface"
+                    ))
+                })?;
+                let ext_ip = self.iface_addr(dev_id, "add-firewall-policy")?;
+                let internal_ip = str_field(&action, "internalIP")?;
+                let wan = &resolved[0];
+                self.ensure_nft_nat();
+                self.host_commands.push(format!(
+                    "nft add rule ip reflexion prerouting iifname \"{wan}\" ip daddr {ext_ip} dnat to {internal_ip}"
+                ));
+                self.host_commands.push(format!(
+                    "nft add rule ip reflexion postrouting oifname \"{wan}\" ip saddr {internal_ip} snat to {ext_ip}"
+                ));
+                self.ensure_nft_filter();
+                self.host_commands.push(format!(
+                    "nft add rule ip reflexion forward iifname \"{wan}\" ip daddr {internal_ip} accept"
+                ));
+                self.host_commands.push(format!(
+                    "nft add rule ip reflexion forward oifname \"{wan}\" ip saddr {internal_ip} accept"
+                ));
+            }
+            _ => {
+                let permit = action
+                    .get("permit")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                for proto in acl_protocols(&dst) {
+                    let matches = nft_matches(&src, &dst, proto);
+                    for name in &resolved {
+                        self.ensure_nft_filter();
+                        let verdict = if permit { "accept" } else { "drop" };
+                        self.host_commands.push(format!(
+                            "nft add rule ip reflexion forward iifname \"{name}\"{matches} {verdict}"
+                        ));
+                        self.host_commands.push(format!(
+                            "nft add rule ip reflexion input iifname \"{name}\"{matches} {verdict}"
+                        ));
+                    }
                 }
             }
         }
@@ -2043,6 +2513,55 @@ impl Translator {
         Ok(())
     }
 
+    /// Ensures the plan's nftables table exists (once).
+    fn ensure_nft_table(&mut self) {
+        if !self.nft_table_done {
+            self.nft_table_done = true;
+            self.host_commands
+                .push("nft add table ip reflexion".to_string());
+        }
+    }
+
+    /// Ensures the nftables NAT chains exist (once).
+    fn ensure_nft_nat(&mut self) {
+        self.ensure_nft_table();
+        if !self.nft_nat_done {
+            self.nft_nat_done = true;
+            self.host_commands.push(
+                "nft add chain ip reflexion prerouting { type nat hook prerouting priority -100 ; }"
+                    .to_string(),
+            );
+            self.host_commands.push(
+                "nft add chain ip reflexion postrouting { type nat hook postrouting priority 100 ; }"
+                    .to_string(),
+            );
+        }
+    }
+
+    /// Ensures the nftables filter chains exist (once),
+    /// with the established-traffic accepts the original
+    /// ACLs' statefulness implies.
+    fn ensure_nft_filter(&mut self) {
+        self.ensure_nft_table();
+        if !self.nft_filter_done {
+            self.nft_filter_done = true;
+            self.host_commands.push(
+                "nft add chain ip reflexion forward { type filter hook forward priority 0 ; }"
+                    .to_string(),
+            );
+            self.host_commands.push(
+                "nft add chain ip reflexion input { type filter hook input priority 0 ; }"
+                    .to_string(),
+            );
+            self.host_commands.push(
+                "nft add rule ip reflexion forward ct state established,related accept".to_string(),
+            );
+            self.host_commands.push(
+                "nft add rule ip reflexion input ct state established,related accept".to_string(),
+            );
+        }
+    }
+
     /// `add-lan-nat-policy`: the 1:1 prefix translations
     /// of the LAN NAT policy. A dedicated loopback
     /// (169.254.0.1/32, the original's address) anchors
@@ -2062,6 +2581,9 @@ impl Translator {
             })?;
         if rules.is_empty() {
             return Ok(());
+        }
+        if !self.dataplane.uses_vpp() {
+            return self.add_lan_nat_policy_kernel(rules, names);
         }
         if !self.lan_nat_loopback_done {
             self.lan_nat_loopback_done = true;
@@ -2102,6 +2624,48 @@ impl Translator {
                 if !matched.is_empty() && !action.is_empty() {
                     self.vpp_api
                         .push(format!("lan-nat 1to1 dst match {matched} action {action}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `add-lan-nat-policy` on a kernel-family data
+    /// plane: the 1:1 translations as nftables NAT rules
+    /// (the VPP path anchors them on a dedicated loopback
+    /// with match/action ACLs; the kernel needs neither).
+    fn add_lan_nat_policy_kernel(
+        &mut self,
+        rules: &[Value],
+        _names: &HashMap<String, String>,
+    ) -> Result<(), EdgeError> {
+        for rule in rules {
+            if let Some(source) = rule.get("source") {
+                let matched = source.get("match").and_then(Value::as_str).unwrap_or("");
+                let action = source.get("action").and_then(Value::as_str).unwrap_or("");
+                if !matched.is_empty() && !action.is_empty() {
+                    let dev_id = str_field(source, "interface")?;
+                    let name = self.host_name_for(dev_id)?;
+                    self.ensure_nft_nat();
+                    self.host_commands.push(format!(
+                        "nft add rule ip reflexion postrouting oifname \"{name}\" ip saddr {matched} snat to {action}"
+                    ));
+                }
+            }
+            if let Some(destination) = rule.get("destination") {
+                let matched = destination
+                    .get("match")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let action = destination
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if !matched.is_empty() && !action.is_empty() {
+                    self.ensure_nft_nat();
+                    self.host_commands.push(format!(
+                        "nft add rule ip reflexion prerouting ip daddr {matched} dnat to {action}"
+                    ));
                 }
             }
         }
@@ -2652,16 +3216,17 @@ impl Translator {
     fn finish(mut self) -> EdgePlan {
         let mut vpp_cli = std::mem::take(&mut self.vpp_cli);
         let mut vpp_api = std::mem::take(&mut self.vpp_api);
-        let mut host_config = std::mem::take(&mut self.host_config);
+        let host_config = std::mem::take(&mut self.host_config);
+        let mut host_commands = std::mem::take(&mut self.host_commands);
         let mut notes = std::mem::take(&mut self.notes);
         let mut system_config = Vec::new();
         if !self.dataplane.uses_vpp() {
             // Kernel-family data planes forward without
             // VPP: interface addressing moves to host `ip`
             // commands against the resolved interface
-            // names, and the VPP-only constructs (tunnels,
-            // NAT, QoS) have no equivalent. They are
-            // counted in the notes, never dropped silently.
+            // names, and the constructs with no kernel
+            // equivalent (QoS, multilink) are counted in
+            // the notes, never dropped silently.
             let mut ip_cmds = Vec::new();
             for iface in &self.ifaces {
                 if iface.addr_programmed {
@@ -2673,7 +3238,7 @@ impl Translator {
             }
             if !vpp_cli.is_empty() || !vpp_api.is_empty() {
                 notes.push(format!(
-                    "dataplane {}: {} VPP CLI lines and {} VPP API operations not generated (VPP-only constructs have no equivalent on this data plane)",
+                    "dataplane {}: {} VPP CLI lines and {} VPP API operations not generated (some constructs have no equivalent on this data plane)",
                     self.dataplane.as_str(),
                     vpp_cli.len(),
                     vpp_api.len()
@@ -2681,8 +3246,8 @@ impl Translator {
             }
             vpp_cli = Vec::new();
             vpp_api = Vec::new();
-            ip_cmds.extend(host_config);
-            host_config = ip_cmds;
+            ip_cmds.extend(host_commands);
+            host_commands = ip_cmds;
         }
         if self.dataplane == DataPlane::Cradle {
             if self.plane == ControlPlane::ZebraRs {
@@ -2731,6 +3296,7 @@ impl Translator {
                 frr_config: Vec::new(),
                 vpp_api,
                 host_config,
+                host_commands,
                 notes,
             };
         }
@@ -2776,6 +3342,7 @@ impl Translator {
             frr_config,
             vpp_api,
             host_config,
+            host_commands,
             notes,
         }
     }
@@ -2795,6 +3362,52 @@ fn ipsec_sa_command(sa: &Value, id: u64) -> Result<String, EdgeError> {
     Ok(format!(
         "ipsec sa add {id} spi {spi} esp crypto-alg {crypto_alg} crypto-key {crypto_key} integr-alg {integr_alg} integr-key {integr_key}"
     ))
+}
+
+/// Builds one `ip xfrm state add` command from a backend
+/// SA object, translating the VPP algorithm names to
+/// their xfrm forms. The state protects traffic from
+/// `src` to `dst` in tunnel mode; AES-GCM states carry
+/// their integrity in the cipher and take no auth part.
+fn xfrm_state_command(sa: &Value, src: &str, dst: &str) -> Result<String, EdgeError> {
+    let spi = sa
+        .get("spi")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| EdgeError::Invalid("ipsec SA without a spi".into()))?;
+    let crypto_alg = str_field(sa, "crypto-alg")?;
+    let crypto_key = str_field(sa, "crypto-key")?;
+    let enc = match crypto_alg {
+        "aes-cbc-128" | "aes-cbc-192" | "aes-cbc-256" => "cbc(aes)",
+        "aes-gcm-128" | "aes-gcm-192" | "aes-gcm-256" => "rfc4106(gcm(aes))",
+        other => {
+            return Err(EdgeError::Invalid(format!(
+                "ipsec crypto-alg {other} has no xfrm mapping"
+            )))
+        }
+    };
+    let mut cmd = format!(
+        "ip xfrm state add src {src} dst {dst} proto esp spi {spi} mode tunnel enc '{enc}' 0x{crypto_key}"
+    );
+    if !enc.starts_with("rfc4106") {
+        let integr_alg = str_field(sa, "integr-alg")?;
+        let integr_key = str_field(sa, "integr-key")?;
+        let auth = match integr_alg {
+            "sha1-96" => Some("hmac(sha1)"),
+            "sha-256-128" => Some("hmac(sha256)"),
+            "sha-384-192" => Some("hmac(sha384)"),
+            "sha-512-256" => Some("hmac(sha512)"),
+            "none" => None,
+            other => {
+                return Err(EdgeError::Invalid(format!(
+                    "ipsec integr-alg {other} has no xfrm mapping"
+                )))
+            }
+        };
+        if let Some(auth) = auth {
+            cmd.push_str(&format!(" auth '{auth}' 0x{integr_key}"));
+        }
+    }
+    Ok(cmd)
 }
 
 /// Parses an IPv4 CIDR (`10.100.0.7/31`) into (address,
@@ -2938,6 +3551,71 @@ fn acl_entry(tag: &str, permit: bool, src: &Value, dst: &Value, proto: Option<u1
             .map(|number| number.to_string())
             .unwrap_or_else(|| "any".to_string())
     )
+}
+
+/// Renders the nftables match expressions for one
+/// firewall classification, mirroring `acl_entry`'s
+/// field extraction. The result carries a leading
+/// space, and is empty when nothing constrains the
+/// match. Ports are rendered only for TCP/UDP.
+fn nft_matches(src: &Value, dst: &Value, proto: Option<u16>) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let ip_port = src.get("ipPort");
+    if let Some(ip) = ip_port
+        .and_then(|value| value.get("ip"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+    {
+        parts.push(format!("ip saddr {ip}"));
+    }
+    let ip_proto_port = dst.get("ipProtoPort");
+    if let Some(ip) = ip_proto_port
+        .and_then(|value| value.get("ip"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+    {
+        parts.push(format!("ip daddr {ip}"));
+    }
+    if let Some(number) = proto {
+        let name = match number {
+            1 => "icmp",
+            6 => "tcp",
+            17 => "udp",
+            _ => "",
+        };
+        if !name.is_empty() {
+            parts.push(name.to_string());
+            if name == "tcp" || name == "udp" {
+                if let Some((first, last)) = ip_port
+                    .and_then(|value| value.get("ports"))
+                    .and_then(Value::as_str)
+                    .and_then(port_range)
+                {
+                    parts.push(if first == last {
+                        format!("sport {first}")
+                    } else {
+                        format!("sport {first}-{last}")
+                    });
+                }
+                if let Some((first, last)) = ip_proto_port
+                    .and_then(|value| value.get("ports"))
+                    .and_then(Value::as_str)
+                    .and_then(port_range)
+                {
+                    parts.push(if first == last {
+                        format!("dport {first}")
+                    } else {
+                        format!("dport {first}-{last}")
+                    });
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", parts.join(" "))
+    }
 }
 
 /// The `custom` field of a routing request: raw FRR CLI
@@ -4054,11 +4732,12 @@ mod tests {
         // The interface address is applied on the host
         // interface itself, under its resolved name.
         assert!(plan
-            .host_config
+            .host_commands
             .contains(&"ip address add 203.0.113.2/30 dev GigabitEthernet0/8/0".to_string()));
         assert!(plan
-            .host_config
+            .host_commands
             .contains(&"ip link set dev GigabitEthernet0/8/0 up".to_string()));
+        assert!(plan.host_config.is_empty());
         // The VPP lines that were not generated are
         // reported, not silently dropped.
         assert!(plan
@@ -4158,6 +4837,155 @@ mod tests {
         let plan = translate(&requests, &names()).unwrap();
         assert!(plan.vpp_cli.contains(
             &"create vxlan tunnel src 203.0.113.2 dst 198.51.100.2 dst-port 4790 vni 2".to_string()
+        ));
+    }
+
+    #[test]
+    fn kernel_dataplane_builds_a_psk_tunnel_with_xfrm() {
+        let plan = translate_with_options(
+            &[psk_tunnel()],
+            &names(),
+            ControlPlane::ZebraRs,
+            DataPlane::Kernel,
+        )
+        .unwrap();
+        assert!(plan.vpp_cli.is_empty());
+        let cmds = &plan.host_commands;
+        // Outbound state from the remote SA, inbound from
+        // the local SA.
+        assert!(cmds.contains(&"ip xfrm state add src 203.0.113.2 dst 198.51.100.2 proto esp spi 2010 mode tunnel enc 'cbc(aes)' 0x2010aa794f574265564551694d653768 auth 'hmac(sha1)' 0x2010ff4b55523947594d6d3547666b45764e6a58".to_string()));
+        assert!(cmds.contains(&"ip xfrm state add src 198.51.100.2 dst 203.0.113.2 proto esp spi 1020 mode tunnel enc 'cbc(aes)' 0x1020aa794f574265564551694d653768 auth 'hmac(sha1)' 0x1020ff4b55523947594d6d3547666b45764e6a58".to_string()));
+        assert!(cmds.contains(&"ip xfrm policy add src 203.0.113.2 dst 198.51.100.2 proto gre dir out tmpl src 203.0.113.2 dst 198.51.100.2 proto esp mode tunnel".to_string()));
+        assert!(cmds.contains(
+            &"ip tunnel add fwg3 mode gre local 203.0.113.2 remote 198.51.100.2 ttl 255"
+                .to_string()
+        ));
+        assert!(cmds.contains(&"ip address add 10.100.0.7/31 dev fwg3".to_string()));
+        // OSPF runs on the GRE device.
+        assert!(plan
+            .routing_yaml
+            .iter()
+            .any(|line| line.contains("if-name: fwg3")));
+    }
+
+    #[test]
+    fn kernel_dataplane_builds_an_unencrypted_tunnel_on_vxlan() {
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-tunnel", "params": {
+                "tunnel-id": 1, "encryption-mode": "none",
+                "src": "203.0.113.2", "dst": "198.51.100.2",
+                "loopback-iface": {"addr": "10.100.0.2/31", "mac": "02:00:27:fd:00:02",
+                    "mtu": 1500, "routing": "ospf"}
+            }}),
+        ];
+        let plan = translate_with_options(
+            &requests,
+            &names(),
+            ControlPlane::ZebraRs,
+            DataPlane::Kernel,
+        )
+        .unwrap();
+        assert!(plan.host_commands.contains(
+            &"ip link add fwvx1 type vxlan id 1 local 203.0.113.2 remote 198.51.100.2 dstport 4789"
+                .to_string()
+        ));
+        assert!(plan
+            .host_commands
+            .contains(&"ip address add 10.100.0.2/31 dev fwvx1".to_string()));
+    }
+
+    #[test]
+    fn kernel_dataplane_removes_a_tunnel() {
+        let requests = vec![
+            psk_tunnel(),
+            json!({"entity": "agent", "message": "remove-tunnel", "params": {"tunnel-id": 3}}),
+        ];
+        let plan = translate_with_options(
+            &requests,
+            &names(),
+            ControlPlane::ZebraRs,
+            DataPlane::Kernel,
+        )
+        .unwrap();
+        assert!(plan.host_commands.contains(&"ip link del fwg3".to_string()));
+        assert!(plan.host_commands.contains(
+            &"ip xfrm state delete src 203.0.113.2 dst 198.51.100.2 proto esp spi 2010".to_string()
+        ));
+        assert!(plan.host_commands.contains(
+            &"ip xfrm policy delete src 198.51.100.2 dst 203.0.113.2 proto gre dir in".to_string()
+        ));
+    }
+
+    #[test]
+    fn kernel_dataplane_translates_lan_nat_to_nftables() {
+        let requests = vec![
+            lan_interface(),
+            json!({"entity": "agent", "message": "add-lan-nat-policy", "params": {
+                "nat44-1to1": [{
+                    "source": {
+                        "interface": "pci:0000:00:09.0",
+                        "match": "10.0.0.0/24", "action": "100.64.0.0/24"
+                    },
+                    "destination": {"match": "100.64.1.0/24", "action": "10.0.1.0/24"}
+                }]
+            }}),
+        ];
+        let plan =
+            translate_with_options(&requests, &names(), ControlPlane::Frr, DataPlane::Kernel)
+                .unwrap();
+        assert!(plan.vpp_api.is_empty());
+        let cmds = &plan.host_commands;
+        assert!(cmds.contains(&"nft add table ip reflexion".to_string()));
+        assert!(cmds.contains(&"nft add rule ip reflexion postrouting oifname \"GigabitEthernet0/9/0\" ip saddr 10.0.0.0/24 snat to 100.64.0.0/24".to_string()));
+        assert!(cmds.contains(
+            &"nft add rule ip reflexion prerouting ip daddr 100.64.1.0/24 dnat to 10.0.1.0/24"
+                .to_string()
+        ));
+    }
+
+    #[test]
+    fn kernel_dataplane_translates_firewall_rules_to_nftables() {
+        let requests = vec![
+            lan_interface(),
+            wan_interface(),
+            json!({"entity": "agent", "message": "add-firewall-policy", "params": {
+                "id": "p1",
+                "outbound": {"rules": [{
+                    "id": "r1", "priority": 0,
+                    "classification": {
+                        "source": {"ipPort": {"ip": "192.168.1.0/24"}},
+                        "destination": {"ipProtoPort": {
+                            "ip": "203.0.113.0/24", "ports": "80", "protocols": ["tcp"]
+                        }}
+                    },
+                    "action": {"permit": false}
+                }]},
+                "inbound": {"portForward": {"rules": [{
+                    "id": "pf1", "priority": 0,
+                    "classification": {
+                        "destination": {"ipProtoPort": {
+                            "interface": "pci:0000:00:08.0",
+                            "ports": "8080", "protocols": ["tcp"]
+                        }}
+                    },
+                    "action": {"internalIP": "192.168.1.10", "internalPortStart": 80}
+                }]}}
+            }}),
+        ];
+        let plan =
+            translate_with_options(&requests, &names(), ControlPlane::Frr, DataPlane::Kernel)
+                .unwrap();
+        assert!(plan.vpp_api.is_empty());
+        let cmds = &plan.host_commands;
+        assert!(cmds.contains(&"nft add rule ip reflexion forward iifname \"GigabitEthernet0/9/0\" ip saddr 192.168.1.0/24 ip daddr 203.0.113.0/24 tcp dport 80 drop".to_string()));
+        assert!(cmds.contains(&"nft add rule ip reflexion prerouting iifname \"GigabitEthernet0/8/0\" ip daddr 203.0.113.2 tcp dport 8080 dnat to 192.168.1.10:80".to_string()));
+        assert!(cmds.contains(&"nft add rule ip reflexion forward iifname \"GigabitEthernet0/8/0\" ip daddr 192.168.1.10 tcp dport 80 accept".to_string()));
+        // The inbound side ends with the deny-all drop.
+        assert!(cmds.contains(
+            &"nft add rule ip reflexion forward iifname \"GigabitEthernet0/8/0\" drop".to_string()
+        ));
+        assert!(cmds.contains(
+            &"nft add rule ip reflexion input iifname \"GigabitEthernet0/8/0\" drop".to_string()
         ));
     }
 

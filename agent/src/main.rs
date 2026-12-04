@@ -285,6 +285,10 @@ async fn main() -> ExitCode {
                     for line in &plan.host_config {
                         println!("{line}");
                     }
+                    println!("# host commands");
+                    for line in &plan.host_commands {
+                        println!("{line}");
+                    }
                     println!("# notes");
                     for line in &plan.notes {
                         println!("{line}");

@@ -139,9 +139,10 @@ VPP+DPDK が最速、仮想 NIC では天井がホスト側（vhost）に移っ�
   （zebra-rs のシステムレベル YAML）を保持する。旧 applied.json
   とは serde 既定値で互換。
 - Kernel／Cradle では VPP セクションを生成しない。インタフェースの
-  アドレスは解決済みインタフェース名に対する host の `ip` コマンド
-  として host_config に出す。VPP 専用構成（トンネル、NAT、QoS）は
-  生成されなかった行数を注記に明示し、黙って落とさない。
+  アドレス、トンネル、NAT、ファイアウォールは host_commands
+  セクションの host コマンド（`ip`／`ip xfrm`／`nft`）で表す
+  （§12.1）。残る未対応（QoS、multilink）は生成されなかった行数を
+  注記に明示し、黙って落とさない。
 - Cradle は zebra-rs 専用。system_config に `system: {ebpf:
   {enabled: true}}` とインタフェース毎の `ebpf: {enabled: true}`
   を出す（形は zebra-rs の BDD フィクスチャ cradle_spawn で裏取り）。
@@ -151,11 +152,67 @@ VPP+DPDK が最速、仮想 NIC では天井がホスト側（vhost）に移っ�
 - sync エンジンは plane／dataplane の変更を検知して full sync を
   強制する。agent は run／plan とも --dataplane を受ける。
 - Edge Ansible は edge_dataplane 変数で切替。VPP の導入は VPP
-  系プレーンのときだけ、cradle は zebra-rs の隣に .deb を版数固定
-  （0.9.8）で入れる。タグ／アセット名の確定は zebra-rs と同様に
-  Phase 6。AF_XDP のインタフェースは edge_af_xdp_interfaces で
-  指定し、VPP の startup-config から作成する。
+  系プレーンのときだけ。zebra-rs と cradle はプロジェクトの apt
+  リポジトリから版数固定で入れる（§12.2）。AF_XDP のインタフェース
+  は edge_af_xdp_interfaces で指定し、VPP の startup-config から
+  作成する。
 
-残件（Phase 6）: cradle の system_config を vtyctl apply に実際に
-流す適用（実物 PlanTarget）、カーネル系データプレーンでのトンネル
-表現（現状は注記のみ）、実機での速度確認。
+### 12.1 カーネル系データプレーンの変換（2026-12-03 追加）
+
+- EdgePlan に host_commands セクションを新設した（serde 既定値で
+  旧 applied.json と互換）。host_config はホストサービスのファイル
+  本文（DHCP 等）専用に戻した。sync エンジンの差分・描画にも
+  host_commands を含める。
+- インタフェース名: カーネル系には linux-cp ペアが無いため、
+  ルーティングデーモンから見える名前は解決済みの実名である。
+  add-interface はカーネル系で host_name を解決名に一致させる
+  （VPP 系では従来どおり vpp<N> を採番）。これで FRR／zebra の
+  インタフェースブロック、OSPF、nftables の参照名が実名に揃う。
+- トンネル: VPP の「ルーティング用 loopback＋IPsec 保護 GRE＋
+  内部 loopback 対＋VXLAN」の積み重ねは、カーネルでは素直な
+  デバイスに畳む。暗号化なしは VXLAN デバイス（fwvx<id>）に
+  ルーティングアドレスを直接載せる。PSK は GRE デバイス
+  （fwg<id>）＋静的 xfrm SA（local-sa が入方向、remote-sa が
+  出方向、GRE への xfrm ポリシー）。暗号・完全性アルゴリズムは
+  VPP 名から xfrm 名へ写像し、写像できないものはエラーにする。
+  OSPF／BGP のフックは VPP 経路と共有しデバイス名を対象にする。
+  VXLAN の L2 輸送セグメントは GRE の L3 リンクに畳まれる
+  （注記に明示）。ikev2 はユーザ空間の IKE デーモンが要るため
+  注記のみ。
+- NAT／ファイアウォール: nftables の単一テーブル `ip reflexion`
+  に寄せる。NAT チェーン（prerouting／postrouting）で LAN NAT の
+  1:1 変換、ポートフォワード（DNAT＋フォワード許可）、1:1 NAT を
+  表現する。フィルタは forward／input の2チェーンで、確立済み
+  通信の許可を先頭に置き、アウトバウンド規則は LAN 側の
+  iifname、インバウンド規則は WAN 側の iifname で照合し、最後に
+  WAN からの未照合通信を forward／input 両方で drop する
+  （原典のインバウンド deny-all 終端に相当）。アプリ分類ルールは
+  VPP 経路と同様に注記へ落とす。
+- 残る未対応: QoS／multilink（tc への写像は別途設計）、ikev2 の
+  IKE デーモン連携。
+
+### 12.2 zebra-rs の配布形態（2026-12-03 確認）
+
+- zebra-rs の GitHub releases に .deb アセットは無い。公式
+  install.sh が張るのは、zebra-rs.github.io リポジトリの
+  releases を置き場にした平坦な apt リポジトリ（タグ
+  apt-<codename>、deb822 形式、鍵は zebra.rs/apt の keyring）。
+  cradle-rs も同一リポジトリで配布される。
+- Edge Ansible はこの方式に追随し、keyring＋deb822 ソースを
+  置いて zebra-rs／cradle-rs を版数固定で apt 導入する方式に
+  変更した（従来の .deb 直リンク方式は誤りだったため置換）。
+- 2026-12-03 に Ubuntu 26.04 コンテナで実証した。同リポジトリの
+  収録版数は zebra-rs 26.12.1／cradle-rs 1.1.10（zebra-rs は
+  cradle-rs >= 1.1.10 を Recommends）。パッケージ同梱の systemd
+  ユニットでデーモンが起動し、変換層の YAML（静的経路）は
+  `vtyctl apply --filename <file>` で受理され（成功時に "applied"
+  と表示）、`vtyctl vtysh -c 'show running-config'` で読み戻せる
+  ことを確認した。実物 PlanTarget の zebra-rs 投入はこの形式で
+  行い、apply の終了コードだけに頼らず読み戻しで検証する。
+  なお、このサンドボックスの apt はプロキシ経由のリダイレクト
+  処理で同リポジトリを取得できないため、検証では .deb を直接
+  取得して導入した（実 VM での apt 通し確認は Phase 6 の残件）。
+
+残件（Phase 6）: 各セクションの実物 PlanTarget（VPP バイナリ
+API、vtysh、vtyctl apply、host コマンドの実行）、カーネル系での
+QoS／multilink 表現、ikev2 の IKE デーモン連携、実機での速度確認。
