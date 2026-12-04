@@ -2,7 +2,7 @@
 //! WebSocket run loop.
 
 use crate::config::{AgentConfig, Identity};
-use crate::protocol::{parse_request, render_response, Request};
+use crate::protocol::{package_response, parse_request, Request};
 use crate::sync::{SyncEngine, SyncReport};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -122,9 +122,9 @@ pub async fn run(
                         last_stats_poll = Some(now);
                     }
                     let response = handle_request(&request, engine, period);
-                    socket
-                        .send(Message::Text(render_response(&response).into()))
-                        .await?;
+                    for frame in package_response(&response) {
+                        socket.send(Message::Text(frame.into())).await?;
+                    }
                 }
             }
             Ok(Message::Close(_)) => return Err("channel closed by the server".into()),
@@ -157,7 +157,11 @@ fn sync_report_json(report: &SyncReport) -> Value {
 ///   the sync engine converges the dataplane to it and the
 ///   configuration record advances under a local version
 ///   counter (the Node flow identifies configurations by hash,
-///   the applier by version).
+///   the applier by version). A params object without
+///   `requests` is the management backend's apply record
+///   (`{version, device, interfaces}`): it is stored as the
+///   last-pushed configuration, as the Phase 4 applier did,
+///   and interface-level changes arrive as their own jobs.
 /// - `agent/start-router` / `agent/stop-router` — toggles the
 ///   dummy router state.
 /// - the per-resource `add-*` / `remove-*` / `modify-*` verbs
@@ -219,7 +223,13 @@ fn handle_request(
                 return request.err("sync-device without params");
             };
             let Some(requests) = params.get("requests").and_then(Value::as_array) else {
-                return request.err("sync-device params without a requests array");
+                // The management backend's apply record
+                // carries no request set; record it as the
+                // last-pushed configuration.
+                return match applier.apply(params) {
+                    Ok(version) => request.ok(json!({ "version": version })),
+                    Err(err) => request.err(err.to_string()),
+                };
             };
             let full_sync = params.get("type").and_then(Value::as_str) == Some("full-sync");
             match engine.sync(requests, full_sync) {
@@ -390,6 +400,24 @@ mod handler_tests {
             0,
         );
         assert_eq!(response.msg.ok, 1);
+        assert_eq!(applier.current_version().unwrap(), Some(1));
+    }
+
+    #[test]
+    fn sync_device_records_a_backend_apply_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = SyncEngine::new(dir.path()).unwrap();
+        let applier = engine.applier().clone();
+        let response = handle_request(
+            &request(json!({
+                "entity": "agent", "message": "sync-device",
+                "params": { "version": 1, "device": "edge-1", "interfaces": [] }
+            })),
+            &engine,
+            0,
+        );
+        assert_eq!(response.msg.ok, 1);
+        assert_eq!(response.msg.message["version"], 1);
         assert_eq!(applier.current_version().unwrap(), Some(1));
     }
 

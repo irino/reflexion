@@ -4,8 +4,8 @@
 //! it, watch it connect over the WebSocket channel, and push a
 //! configuration apply through the channel.
 
-use reflexion_agent::applier::Applier;
 use reflexion_agent::config::AgentConfig;
+use reflexion_agent::sync::SyncEngine;
 use reflexion_backend::app::{build_router, AppState};
 use reflexion_backend::config::Config;
 use reflexion_backend::mail::LogMailer;
@@ -228,8 +228,8 @@ async fn agent_registers_connects_and_applies() {
     let device_id = devices[0]["_id"].as_str().unwrap().to_string();
 
     // Before approval the channel refuses the agent.
-    let applier = Applier::new(state_dir.path()).unwrap();
-    let refused = reflexion_agent::client::run(&agent_config, &identity, &applier, None).await;
+    let engine = SyncEngine::new(state_dir.path()).unwrap();
+    let refused = reflexion_agent::client::run(&agent_config, &identity, &engine, None).await;
     assert!(refused.is_err(), "unapproved devices cannot connect");
 
     // Approve, then the agent connects and stays connected.
@@ -241,9 +241,9 @@ async fn agent_registers_connects_and_applies() {
         .unwrap();
     let run_config = agent_config.clone();
     let run_identity = identity.clone();
-    let run_applier = Applier::new(state_dir.path()).unwrap();
+    let run_engine = SyncEngine::new(state_dir.path()).unwrap();
     let agent_task = tokio::spawn(async move {
-        reflexion_agent::client::run(&run_config, &run_identity, &run_applier, None).await
+        reflexion_agent::client::run(&run_config, &run_identity, &run_engine, None).await
     });
     wait_for_device_flag(&http, &base_url, &jwt, &device_id, "isConnected", true).await;
 
@@ -259,7 +259,7 @@ async fn agent_registers_connects_and_applies() {
         .await
         .unwrap();
     assert_eq!(applied["configVersion"], 1);
-    assert_eq!(applier.current_version().unwrap(), Some(1));
+    assert_eq!(engine.applier().current_version().unwrap(), Some(1));
 
     // The runtime reads proxy through the channel while the
     // device is connected, in the fork's envelope shapes.

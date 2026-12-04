@@ -29,6 +29,12 @@
 //!   and `ok: 0` on failure. The integer form matters: the job
 //!   broker checks `ok === 1` strictly (the channel layer also
 //!   accepts boolean `true`).
+//! - Responses are packaged the way the original agent
+//!   packages them (fwagent.package_and_send): the body is
+//!   zlib-compressed and base64-encoded, the frame carries
+//!   `"compressed": 1`, and payloads over 8192 characters
+//!   are split into `chunk` / `lastChunk` frames the
+//!   backend reassembles.
 //! - There are no device-initiated statistics: the backend
 //!   polls `get-device-stats` and the device answers with
 //!   `message` = an array of stat entries, each carrying at
@@ -37,7 +43,7 @@
 //!   forwarded by the backend, never processed as data.
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 /// A backend → device request envelope.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -122,6 +128,70 @@ pub fn render_response(response: &Response) -> String {
     serde_json::to_string(response).expect("response envelope always serializes")
 }
 
+/// The chunk size the original agent splits large
+/// responses at (fwagent's SPLIT_SIZE).
+const CHUNK_SIZE: usize = 8192;
+
+/// zlib-compresses and base64-encodes a payload string —
+/// the encoding the original agent puts on the wire
+/// (fwutils.compress_encode_string).
+pub fn compress_encode(data: &str) -> String {
+    use base64::Engine;
+    use std::io::Write;
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder
+        .write_all(data.as_bytes())
+        .expect("zlib encoder writes to memory");
+    let compressed = encoder.finish().expect("zlib encoder finishes");
+    base64::engine::general_purpose::STANDARD.encode(compressed)
+}
+
+/// The inverse of [`compress_encode`]: base64-decodes,
+/// zlib-decompresses and parses the payload as JSON.
+pub fn decompress_decode(data: &str) -> Option<Value> {
+    use base64::Engine;
+    use std::io::Read;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .ok()?;
+    let mut decoder = flate2::read::ZlibDecoder::new(&bytes[..]);
+    let mut text = String::new();
+    decoder.read_to_string(&mut text).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// Packages a response into the wire frames the original
+/// agent sends (fwagent.package_and_send): one compressed
+/// frame, or chunked frames when the encoded body exceeds
+/// [`CHUNK_SIZE`]. The seq is rendered as a string, as in
+/// the original's frames.
+pub fn package_response(response: &Response) -> Vec<String> {
+    let body = serde_json::to_string(&response.msg).expect("response body always serializes");
+    let data = compress_encode(&body);
+    let seq = match &response.seq {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    };
+    if data.len() <= CHUNK_SIZE {
+        return vec![json!({"seq": seq, "msg": data, "compressed": 1}).to_string()];
+    }
+    let last_chunk = data.len() / CHUNK_SIZE - usize::from(data.len().is_multiple_of(CHUNK_SIZE));
+    data.as_bytes()
+        .chunks(CHUNK_SIZE)
+        .enumerate()
+        .map(|(index, chunk)| {
+            json!({
+                "seq": seq,
+                "msg": String::from_utf8(chunk.to_vec()).expect("base64 is ASCII"),
+                "chunk": index,
+                "lastChunk": last_chunk,
+                "compressed": 1,
+            })
+            .to_string()
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,6 +215,63 @@ mod tests {
         assert_eq!(parsed["seq"], "12:x7ab12cd", "seq echoes verbatim");
         assert_eq!(parsed["msg"]["ok"], 1, "ok is the integer 1");
         assert_eq!(parsed["msg"]["message"]["status"], "synced");
+    }
+
+    #[test]
+    fn packaged_response_roundtrips() {
+        let request = Request {
+            seq: json!("12:x7ab12cd"),
+            msg: json!({ "entity": "agent", "message": "sync-device" }),
+            host_id: None,
+            jobid: None,
+        };
+        let frames = package_response(&request.ok(json!({ "status": "synced" })));
+        assert_eq!(frames.len(), 1);
+        let frame: Value = serde_json::from_str(&frames[0]).unwrap();
+        assert_eq!(frame["seq"], "12:x7ab12cd");
+        assert_eq!(frame["compressed"], 1);
+        let decoded = decompress_decode(frame["msg"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            decoded,
+            json!({ "ok": 1, "message": { "status": "synced" } })
+        );
+    }
+
+    #[test]
+    fn packaged_response_chunks_large_bodies() {
+        // A long pseudo-random payload (incompressible
+        // enough that the encoded form exceeds one chunk).
+        let alphabet: Vec<char> = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+            .chars()
+            .collect();
+        let mut state = 0x1234_5678u64;
+        let payload: String = (0..40_000)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                alphabet[(state >> 33) as usize % alphabet.len()]
+            })
+            .collect();
+        let request = Request {
+            seq: json!(7),
+            msg: json!({ "entity": "agent", "message": "get-device-stats" }),
+            host_id: None,
+            jobid: None,
+        };
+        let frames = package_response(&request.ok(json!({ "blob": payload })));
+        assert!(frames.len() > 1, "expected chunked frames");
+        let mut joined = String::new();
+        for (index, text) in frames.iter().enumerate() {
+            let frame: Value = serde_json::from_str(text).unwrap();
+            assert_eq!(frame["seq"], "7", "numeric seq renders as a string");
+            assert_eq!(frame["chunk"], index);
+            assert_eq!(frame["lastChunk"], frames.len() - 1);
+            joined.push_str(frame["msg"].as_str().unwrap());
+        }
+        let decoded = decompress_decode(&joined).unwrap();
+        assert_eq!(decoded["ok"], 1);
+        assert_eq!(decoded["message"]["blob"].as_str().unwrap().len(), 40_000);
     }
 
     #[test]

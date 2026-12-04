@@ -11,6 +11,8 @@ futures-util = "0.3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+flate2 = "1"
+base64 = "0.22"
 sqlx = { version = "0.8", features = ["runtime-tokio", "tls-rustls", "sqlite", "postgres", "json"] }
 # Statically bundle SQLite (Phase 1c decision): the embedded
 # single-binary form must not depend on the host's libsqlite3.

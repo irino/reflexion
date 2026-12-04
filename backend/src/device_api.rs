@@ -37,6 +37,9 @@ struct ConnectionHandle {
     sender: mpsc::UnboundedSender<String>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
     seq: Arc<AtomicU64>,
+    /// Partially received compressed responses, keyed by
+    /// seq: chunk payloads indexed by chunk number.
+    chunks: Arc<Mutex<HashMap<u64, Vec<String>>>>,
 }
 
 /// Registry of live device channels, keyed by machine id.
@@ -192,7 +195,7 @@ pub async fn connect_device(
         .map_err(internal_error)?
         .ok_or_else(|| api_error(StatusCode::UNAUTHORIZED, "Invalid token"))?;
     let interfaces: Value = serde_json::from_str(&body.interfaces).unwrap_or(Value::Null);
-    if !interfaces.as_array().is_some_and(|list| !list.is_empty()) {
+    if interfaces.as_array().is_none_or(|list| list.is_empty()) {
         return Err(api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Device without interfaces is not allowed",
@@ -338,6 +341,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, device: DeviceRe
         sender: tx,
         pending: Arc::new(Mutex::new(HashMap::new())),
         seq: Arc::new(AtomicU64::new(0)),
+        chunks: Arc::new(Mutex::new(HashMap::new())),
     });
     state.channels.register(&machine_id, handle.clone());
     let (mut sink, mut stream) = socket.split();
@@ -386,18 +390,148 @@ async fn set_connected(state: &AppState, device: &DeviceRecord, connected: bool)
     let _ = state.store.update_device(&device).await;
 }
 
+/// The seq of a device frame: a number, or its string
+/// form (the original agent renders seq as a string in
+/// compressed frames).
+fn frame_seq(frame: &Value) -> Option<u64> {
+    frame.get("seq").and_then(|seq| {
+        seq.as_u64()
+            .or_else(|| seq.as_str().and_then(|text| text.parse().ok()))
+    })
+}
+
+/// Decodes one compressed response body (base64 of zlib
+/// of the JSON body), the encoding the original agent
+/// sends (fwutils.compress_encode_string).
+fn decode_compressed(data: &str) -> Option<Value> {
+    use base64::Engine;
+    use std::io::Read;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .ok()?;
+    let mut decoder = flate2::read::ZlibDecoder::new(&bytes[..]);
+    let mut text = String::new();
+    decoder.read_to_string(&mut text).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
 /// Matches an incoming frame against the pending job table.
+///
+/// Devices may answer in the original agent's compressed
+/// form (`"compressed": 1`): the body arrives as base64
+/// zlib, split into `chunk` / `lastChunk` frames when
+/// large. Chunks are buffered per seq until the last one
+/// lands, then decoded and delivered as one message.
 fn resolve_response(handle: &ConnectionHandle, text: &str) {
     let Ok(frame) = serde_json::from_str::<Value>(text) else {
         return;
     };
-    let Some(seq) = frame.get("seq").and_then(Value::as_u64) else {
+    let Some(seq) = frame_seq(&frame) else {
         return;
     };
-    let msg = frame.get("msg").cloned().unwrap_or(Value::Null);
+    let msg = if frame.get("compressed").and_then(Value::as_u64) == Some(1) {
+        let Some(part) = frame.get("msg").and_then(Value::as_str) else {
+            return;
+        };
+        match frame.get("chunk").and_then(Value::as_u64) {
+            None => match decode_compressed(part) {
+                Some(msg) => msg,
+                None => return,
+            },
+            Some(index) => {
+                let last = frame
+                    .get("lastChunk")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(index);
+                let assembled = {
+                    let Ok(mut chunks) = handle.chunks.lock() else {
+                        return;
+                    };
+                    let entry = chunks.entry(seq).or_default();
+                    if entry.len() <= index as usize {
+                        entry.resize(index as usize + 1, String::new());
+                    }
+                    entry[index as usize] = part.to_string();
+                    if index >= last {
+                        chunks.remove(&seq).map(|parts| parts.concat())
+                    } else {
+                        None
+                    }
+                };
+                match assembled.and_then(|data| decode_compressed(&data)) {
+                    Some(msg) => msg,
+                    None => return,
+                }
+            }
+        }
+    } else {
+        frame.get("msg").cloned().unwrap_or(Value::Null)
+    };
     if let Ok(mut pending) = handle.pending.lock() {
         if let Some(waiter) = pending.remove(&seq) {
             let _ = waiter.send(msg);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    fn handle_with_waiter(seq: u64) -> (Arc<ConnectionHandle>, oneshot::Receiver<Value>) {
+        let (tx, _rx) = mpsc::unbounded_channel::<String>();
+        let handle = Arc::new(ConnectionHandle {
+            sender: tx,
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            seq: Arc::new(AtomicU64::new(0)),
+            chunks: Arc::new(Mutex::new(HashMap::new())),
+        });
+        let (waiter_tx, waiter_rx) = oneshot::channel();
+        handle.pending.lock().unwrap().insert(seq, waiter_tx);
+        (handle, waiter_rx)
+    }
+
+    #[test]
+    fn plain_response_still_resolves() {
+        let (handle, mut rx) = handle_with_waiter(3);
+        resolve_response(
+            &handle,
+            r#"{"seq": 3, "msg": {"ok": 1, "message": "done"}}"#,
+        );
+        assert_eq!(
+            rx.try_recv().expect("waiter resolved"),
+            json!({"ok": 1, "message": "done"})
+        );
+    }
+
+    #[test]
+    fn compressed_response_resolves_the_waiter() {
+        let (handle, mut rx) = handle_with_waiter(5);
+        let body = json!({ "ok": 1, "message": { "status": "synced" } });
+        let data = reflexion_agent::protocol::compress_encode(&body.to_string());
+        // The original agent renders seq as a string in
+        // compressed frames.
+        let frame = json!({ "seq": "5", "msg": data, "compressed": 1 }).to_string();
+        resolve_response(&handle, &frame);
+        assert_eq!(rx.try_recv().expect("waiter resolved"), body);
+    }
+
+    #[test]
+    fn chunked_response_resolves_after_the_last_chunk() {
+        let (handle, mut rx) = handle_with_waiter(9);
+        let body = json!({ "ok": 1, "message": "x" });
+        let data = reflexion_agent::protocol::compress_encode(&body.to_string());
+        let half = data.len() / 2;
+        let first =
+            json!({ "seq": 9, "msg": &data[..half], "chunk": 0, "lastChunk": 1, "compressed": 1 })
+                .to_string();
+        let second =
+            json!({ "seq": 9, "msg": &data[half..], "chunk": 1, "lastChunk": 1, "compressed": 1 })
+                .to_string();
+        resolve_response(&handle, &first);
+        assert!(rx.try_recv().is_err(), "not resolved before the last chunk");
+        resolve_response(&handle, &second);
+        assert_eq!(rx.try_recv().expect("waiter resolved"), body);
     }
 }
