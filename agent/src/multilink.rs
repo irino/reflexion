@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The multilink target: the label registry (design
 //! section 5.1), the persisted multilink state, and the
 //! [`PlanTarget`] that programs the D1 multilink plan

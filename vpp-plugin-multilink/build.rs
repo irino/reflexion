@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Generates the binary-API bindings from `reflexion_fwabf.api`
 //! into `OUT_DIR/src/`, the same way the `vpp-plugin` crate's
 //! example plugin does, and compiles the C shim (`src/shim.c`)

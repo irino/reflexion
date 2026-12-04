@@ -3,7 +3,7 @@ name = "reflexion-api-client"
 version = "0.1.0"
 edition = "2021"
 description = "Rust client for the flexiWAN-compatible Northbound API, following the reflexion golden master"
-license = "AGPL-3.0-or-later"
+license = "Apache-2.0"
 publish = false
 
 [dependencies]

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! The device-facing API: registration (`POST /api/connect/register`)
 //! and the WebSocket device channel, implemented from the Node
 //! backend's `routes/connect.js` and `websocket/Connections.js`.

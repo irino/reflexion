@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Binary-API handlers for `reflexion_fwabf.api` (generated
 //! into `fwabf_api` by build.rs). Every handler converts its
 //! message into `ml-core` values and calls the same

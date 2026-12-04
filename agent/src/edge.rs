@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Translation of a device configuration into an edge plan
 //! (Phase 5, slices 1–6).
 //!

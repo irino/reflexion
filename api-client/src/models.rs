@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Hand-written data models for the golden master API.
 //!
 //! Each type mirrors one schema of the golden master

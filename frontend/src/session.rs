@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Login session state and its persistence.
 //!
 //! A [`Session`] is everything the UI needs to resume work after a page

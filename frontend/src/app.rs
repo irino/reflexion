@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Dioxus components for the reflexion frontend.
 //!
 //! The screens cover the management surface of the official

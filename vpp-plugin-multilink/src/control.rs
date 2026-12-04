@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The control-plane operations shared by the CLI and the
 //! binary API: link/policy programming, attach (which also
 //! toggles the `reflexion-fwabf` feature per interface),

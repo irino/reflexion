@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Live harness for the D5 multilink target: drives a
 //! real `SyncEngine` + `MultilinkTarget` (or the target
 //! directly, for the CLI scenario) against a running

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Transactional configuration application.
 //!
 //! Phase 4 starts with a dummy apply target: the "applied

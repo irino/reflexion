@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! reflexion frontend library.
 //!
 //! A [Dioxus](https://dioxuslabs.com) client for the flexiWAN-compatible

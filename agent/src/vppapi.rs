@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! A minimal client for VPP's binary API over the API
 //! socket (`socksvr`), speaking the wire protocol directly.
 //!

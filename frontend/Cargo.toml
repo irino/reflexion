@@ -3,6 +3,7 @@ name = "reflexion-frontend"
 version = "0.1.0"
 edition = "2021"
 description = "reflexion frontend: a Dioxus client for the flexiWAN-compatible Northbound API"
+license = "Apache-2.0"
 publish = false
 
 [features]

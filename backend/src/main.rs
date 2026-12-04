@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! reflexion backend entry point: loads the configs.js-compatible
 //! configuration, opens the store and serves the HTTP API.
 

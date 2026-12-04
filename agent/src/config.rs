@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Agent configuration and persisted identity.
 //!
 //! The agent keeps two files in its state directory:

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! reflexion-agent: the Rust flexiEdge-side agent (Phase 4).
 //!
 //! The agent registers with a flexiManage-compatible backend

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Storage layer (Phase 1c decision): sqlx with runtime queries
 //! and a hand-written repository, one typed pool per backend
 //! (`PgPool` / `SqlitePool`) behind a single store type — no

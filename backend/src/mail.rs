@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Outgoing mail for account verification.
 //!
 //! The Node backends send the verification link by SMTP

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Configuration loading compatible with the Node backends'
 //! `configs.js` (both the aikonlee fork and the official v6.3.37).
 //!

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
 /*
  * shim.c - the C side of the reflexion-fwabf plugin (D3).
  *

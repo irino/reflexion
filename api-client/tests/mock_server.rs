@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Integration tests against a tiny hand-rolled HTTP/1.1 mock
 //! server (tokio only; no extra test dependencies).
 //!

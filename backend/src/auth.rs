@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Password hashing and JWT issuance/verification, mirroring the
 //! Node backends so stored credentials and tokens stay compatible.
 //!

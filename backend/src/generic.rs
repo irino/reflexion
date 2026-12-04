@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Generic document resources (Phase 3 completion): the
 //! golden master's long tail of organization- and
 //! account-scoped document collections — path labels, peers,

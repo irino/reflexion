@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Cloudflare Turnstile verification, mirroring the aikonlee
 //! fork: when the effective policy enforces a captcha, login and
 //! registration must carry a token that verifies against

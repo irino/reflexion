@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The `fwabf` CLI: the grammar the original agent emits
 //! (measured from `fwutils.py`, `fwmultilink.py`,
 //! `fwpolicies.py`, `fwwan_monitor.py` and

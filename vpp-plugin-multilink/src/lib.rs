@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! reflexion-fwabf: the multilink feature plugin for VPP,
 //! written in Rust with the `vpp-plugin` crate.
 //!

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! The HTTP client and its transport.
 //!
 //! The transport is hand-written (see the crate-level docs for why)

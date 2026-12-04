@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! `reflexion-agent` command line — the fwagent-facing surface:
 //!
 //! - `register --server URL --token TOKEN` — register this

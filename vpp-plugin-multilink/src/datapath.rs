@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The `reflexion-fwabf` packet path (D3): design section 3
 //! wired to `ml-core`.
 //!

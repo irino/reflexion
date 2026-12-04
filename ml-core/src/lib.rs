@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! ml-core: the VPP-independent core of the reflexion
 //! multilink node (Phase 5 design, `phase5-multilink-node-
 //! design.md` sections 2, 3 and 9).

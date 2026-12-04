@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The management-channel client: HTTP registration and the
 //! WebSocket run loop.
 

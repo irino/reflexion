@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The multilink (fwabf) transport: the operations the
 //! multilink target needs from the dataplane, behind a
 //! trait so the wire mechanism can change (design

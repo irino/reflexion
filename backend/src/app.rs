@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! HTTP API (axum). This slice implements the auth surface of the
 //! golden master — registration, account verification, login, the
 //! public configuration and the version endpoint — plus one

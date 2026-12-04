@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The flexiManage device-channel wire protocol, verified
 //! against the Node backend's implementation
 //! (`backend/websocket/Connections.js`, `backend/broker/`,

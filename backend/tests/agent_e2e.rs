@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! End-to-end: the real Phase 4 agent crate against the Rust
 //! backend — register a user, create an organization and a
 //! registration token, let the agent register a device, approve

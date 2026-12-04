@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The Phase 5 sync engine: turns `sync-device` request sets
 //! into dataplane changes, following the original flexiEdge
 //! agent's discipline (design section 11):

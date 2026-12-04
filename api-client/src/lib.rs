@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! A Rust client for the flexiWAN-compatible Northbound API.
 //!
 //! The contract of record is the reflexion golden master

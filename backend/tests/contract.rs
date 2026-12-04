@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Contract tests: the Phase 1b API client crate drives the
 //! Phase 3 backend's auth slice end to end — register, verify,
 //! login, an authenticated read — exactly as the Phase 2 frontend

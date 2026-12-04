@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Data models for the flexiWAN-compatible Northbound API.
 //!
 //! Field names and shapes follow the OpenAPI golden master kept in the

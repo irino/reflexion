@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Plugin state: the `ml-core` engine plus the bookkeeping
 //! the plugin needs around it.
 //!

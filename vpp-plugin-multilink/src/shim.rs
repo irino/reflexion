@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Safe wrappers over the C shim (`src/shim.c`), which
 //! bridges the VPP pieces the `vpp-plugin` crate's bindings
 //! do not cover: the ACL plugin's exported methods, the IPv4

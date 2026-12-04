@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! HTTP client for the flexiWAN-compatible Northbound REST API.
 //!
 //! The client implements the parts of the API the reference frontend

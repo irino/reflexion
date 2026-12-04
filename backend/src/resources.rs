@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Resource endpoints: organizations, members, registration
 //! tokens and the (still empty) device list — the post-login
 //! surface the Phase 2 frontend exercises first.
