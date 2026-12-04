@@ -5,7 +5,7 @@ the components, the contracts between them, and the models
 those contracts carry. Component internals are in
 `internal-design.md`. Where a contract decision came from an
 investigation, the record is cited; the records live under
-`documents/` and are the evidence, this document is the
+`docs/` and are the evidence, this document is the
 specification.
 
 ```
@@ -68,10 +68,10 @@ Compatibility is enforced, not asserted:
   satisfy a client that had never seen it.
 
 How each of the 21 measured differences was resolved is
-recorded in `documents/golden-master-decisions.md`, on top of
-the raw measurements in `documents/golden-master-diffs.md`;
+recorded in `docs/golden-master-decisions.md`, on top of
+the raw measurements in `docs/golden-master-diffs.md`;
 the fork-vs-upstream comparison that selected the base is
-`documents/aikonlee-vs-upstream-diff.md`.
+`docs/aikonlee-vs-upstream-diff.md`.
 
 ### 2.1 Authentication (measured, partly undocumented upstream)
 
@@ -93,7 +93,7 @@ the fork-vs-upstream comparison that selected the base is
   model field); the backend also accepts the legacy name.
 - Successful DELETEs may answer with an empty body.
 
-The measurement record is `documents/auth-verification.md`.
+The measurement record is `docs/auth-verification.md`.
 
 ## 3. The device protocol (backend ⇄ agent)
 
@@ -168,7 +168,7 @@ The sync engine converges desired → applied:
 
 The design this follows — the original agent's smart sync
 with full-sync fallback, measured from its code — is
-`documents/edge/phase5/phase5-design.md` section 11.
+`docs/edge/phase5/phase5-design.md` section 11.
 
 ## 5. The Edge plan model
 
@@ -201,7 +201,7 @@ Two rules define the model:
   the kernel FIB into VPP. This mirrors the original
   flexiEdge, where the same job was done by the forked VPP's
   VPPSB tap-inject (record:
-  `documents/edge/phase5/phase5-frr-vpp-sync-findings.md`).
+  `docs/edge/phase5/phase5-frr-vpp-sync-findings.md`).
 - **An unknown verb fails the whole translation.** Silently
   applying half a configuration is worse than applying none.
 
@@ -238,9 +238,9 @@ Control plane (who owns routing configuration) × data plane
   sync.
 
 Performance expectations per plane are collected in
-`documents/edge/phase5/phase5-dataplane-performance.md`;
+`docs/edge/phase5/phase5-dataplane-performance.md`;
 the comparison that framed the choice is
-`documents/edge/phase5/phase5-dataplane-comparison.md`.
+`docs/edge/phase5/phase5-dataplane-comparison.md`.
 
 ## 7. Multilink
 
@@ -277,4 +277,4 @@ traffic across labelled paths. The architecture:
   maps back to management IDs for `get-router-stats`.
 
 The full specification is
-`documents/edge/phase5/phase5-multilink-node-design.md`.
+`docs/edge/phase5/phase5-multilink-node-design.md`.

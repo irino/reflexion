@@ -307,7 +307,7 @@ link-quality については **UI で調整するものは何もありま
 必要で、短いスパイクでトラフィックが動きません。導出の
 全体（デバイス上で表を差し替える方法、プラグインの
 `fwabf quality-requirements` CLI を含む）は
-`documents/edge/phase5/phase5-multilink-node-design.md`
+`docs/edge/phase5/phase5-multilink-node-design.md`
 の §9 にあります。
 
 multilink は VPP データプレーンでのみ存在します。カーネル

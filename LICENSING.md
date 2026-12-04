@@ -36,7 +36,7 @@ analysis below uses AGPL-3.0 throughout.
 | ml-core | `ml-core/` | AGPL-3.0-or-later | The multilink selection semantics are derived from the flexiagent code. (The default quality-requirement values are engineering data taken from ITU-T G.1010, not from flexiWAN.) |
 | vpp-plugin-multilink | `vpp-plugin-multilink/` | AGPL-3.0-or-later | Links ml-core, so the combined work is AGPL. It also builds against VPP (Apache-2.0) via the vendored vpp-plugin crate; Apache-2.0 is compatible with this use and imposes no copyleft of its own. |
 | Ansible playbooks | `ansible/` | Apache-2.0 | Original playbooks written for reflexion. |
-| Documentation | `documents/`, `README.md` | Apache-2.0 | Original project documentation. |
+| Documentation | `docs/`, `README.md` | Apache-2.0 | Original project documentation. |
 | Vendored vpp-plugin | `vendor/vpp-plugin-0.3.0/` | Apache-2.0 (upstream) | Third-party crate (vpp-plugin-rs), vendored for the VPP 27.02 adaptation with one small local patch, documented in its `REFLEXION-PATCH.md`. Keeps its upstream license. |
 | Vendored vpp-plugin-api-gen | `vendor/vpp-plugin-api-gen-0.2.1/` | Apache-2.0 (upstream) | Third-party crate, vendored with one small local patch, documented in its `REFLEXION-PATCH.md`. Keeps its upstream license. |
 | Reference material | `reference/` | Original licenses retained (AGPL-3.0 for flexiWAN-derived material) | **Not relicensed and not part of the reflexion work.** Upstream flexiWAN OpenAPI specifications, the golden-master artifacts generated from them, fork-derived Ansible trees kept for comparison, and spike outputs. Retained for development reference only; per-item provenance and licenses are listed in `reference/README.md`. |

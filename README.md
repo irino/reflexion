@@ -103,18 +103,18 @@ content.
 | `docs/user-guide.md` | Operators: deployment, the agent CLI, the management workflow, operations |
 | `docs/architecture.md` | Developers: components, contracts, the sync and plan models, plane matrix |
 | `docs/internal-design.md` | Developers: per-component internals, with pointers to the full specifications |
-| `documents/edge/phase5/phase5-design.md` | The Phase 5 edge design (translator, sync/applier, plane selection) |
-| `documents/edge/phase5/phase5-multilink-node-design.md` | The multilink node specification (semantics, CLI/API, G.1010 defaults) |
-| `documents/edge/phase5/phase5-frr-vpp-sync-findings.md` | How the original flexiEdge syncs FRR routes into VPP (VPPSB) |
-| `documents/edge/phase5/phase5-dataplane-comparison.md`, `phase5-dataplane-performance.md` | Data-plane comparison and measured/literature performance notes |
-| `documents/golden-master-decisions.md`, `golden-master-diffs.md` | How the API contract was fixed, item by item |
-| `documents/aikonlee-vs-upstream-diff.md` | The reference fork (aikonlee v6.5.1) vs upstream flexiWAN v6.3.37 |
-| `documents/auth-verification.md` | Measured authentication behaviour of the original backends |
+| `docs/edge/phase5/phase5-design.md` | The Phase 5 edge design (translator, sync/applier, plane selection) |
+| `docs/edge/phase5/phase5-multilink-node-design.md` | The multilink node specification (semantics, CLI/API, G.1010 defaults) |
+| `docs/edge/phase5/phase5-frr-vpp-sync-findings.md` | How the original flexiEdge syncs FRR routes into VPP (VPPSB) |
+| `docs/edge/phase5/phase5-dataplane-comparison.md`, `phase5-dataplane-performance.md` | Data-plane comparison and measured/literature performance notes |
+| `docs/golden-master-decisions.md`, `golden-master-diffs.md` | How the API contract was fixed, item by item |
+| `docs/aikonlee-vs-upstream-diff.md` | The reference fork (aikonlee v6.5.1) vs upstream flexiWAN v6.3.37 |
+| `docs/auth-verification.md` | Measured authentication behaviour of the original backends |
 | Per-crate `README.md` files | Component-level usage and verification notes |
 | `LICENSING.md`, `reference/README.md` | License layout and the provenance of the reference material |
 
 The design documents are the current specification; the
-investigation records under `documents/` are the evidence they
+investigation records under `docs/` are the evidence they
 rest on and are referenced from them.
 
 ## Project status

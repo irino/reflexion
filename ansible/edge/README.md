@@ -72,7 +72,7 @@ is told via `--dataplane` in its unit):
   it in the zebra-rs system config it applies.
 
 Measured numbers and sources: `phase5-dataplane-performance.md`
-in the design documents (documents/edge/phase5/).
+in the design documents (docs/edge/phase5/).
 
 ## DPDK variants
 

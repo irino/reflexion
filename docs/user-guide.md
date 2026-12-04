@@ -309,7 +309,7 @@ must cross a ceiling in 3 consecutive evaluations before its
 eligibility flips, so brief spikes do not reroute traffic.
 The full derivation (and how to replace the table on a device,
 via the plugin's `fwabf quality-requirements` CLI) is in
-`documents/edge/phase5/phase5-multilink-node-design.md`
+`docs/edge/phase5/phase5-multilink-node-design.md`
 section 9.
 
 Multilink exists only on the VPP data planes. On the kernel

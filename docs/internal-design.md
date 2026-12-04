@@ -4,10 +4,10 @@ Per-component internals at summary level: the module layout,
 the load-bearing decisions, and where the full specification
 lives. The external contracts are in `architecture.md`. Two
 documents carry most of the detailed design and are referenced
-throughout: `documents/edge/phase5/phase5-design.md` (the
+throughout: `docs/edge/phase5/phase5-design.md` (the
 Phase 5 edge design — translator, sync/applier, plane
 selection) and
-`documents/edge/phase5/phase5-multilink-node-design.md` (the
+`docs/edge/phase5/phase5-multilink-node-design.md` (the
 multilink node). Project history and day-to-day decisions are
 in the maintainer's journal (`PLAN.md`), which is deliberately
 not part of this repository.
@@ -60,7 +60,7 @@ An axum service in a handful of modules:
 
 Auth behaviour, including every quirk in this list, was
 measured against both Node backends first:
-`documents/auth-verification.md`. The contract the handlers
+`docs/auth-verification.md`. The contract the handlers
 implement is the golden master; `tests/contract.rs` and
 `tests/agent_e2e.rs` (an end-to-end run of the real agent
 against the real backend, in-process) hold it.

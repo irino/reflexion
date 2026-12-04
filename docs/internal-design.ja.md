@@ -3,9 +3,9 @@
 コンポーネントごとの内部を要約レベルで記述します。モジュール
 構成、要となる決定、完全な仕様がどこにあるかです。外部の契約は
 `architecture.md` にあります。詳細設計の大半を担う文書は2つで、
-全体を通じて参照します。`documents/edge/phase5/phase5-design.md`
+全体を通じて参照します。`docs/edge/phase5/phase5-design.md`
 （Phase 5 エージ設計 — 変換層、sync／適用層、プレーン選択）と
-`documents/edge/phase5/phase5-multilink-node-design.md`
+`docs/edge/phase5/phase5-multilink-node-design.md`
 （multilink ノード）です。プロジェクトの履歴と日々の決定は
 メンテナのジャーナル（`PLAN.md`）にあり、意図的にこの
 リポジトリには含まれません。
@@ -55,7 +55,7 @@ axum サービスで、モジュールは一握りです。
   ドメインではなく RFC 2606 のアドレスを意図的に使います）。
 
 このリストの癖を含む認証挙動は、両方の Node バックエンドに
-対して先に実測しました: `documents/auth-verification.md`。
+対して先に実測しました: `docs/auth-verification.md`。
 ハンドラが実装する契約はゴールデンマスターで、
 `tests/contract.rs` と `tests/agent_e2e.rs`（実エージェントを
 実バックエンドに対してインプロセスで動かす end-to-end）が

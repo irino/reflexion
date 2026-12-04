@@ -99,17 +99,17 @@ Python のエージェントはそれぞれ大きな依存ツリーのセキュ�
 | `docs/user-guide.md` | 運用者: 導入、エージェント CLI、管理ワークフロー、運用 |
 | `docs/architecture.md` | 開発者: コンポーネント、契約、sync とプランのモデル、プレーン対応表 |
 | `docs/internal-design.md` | 開発者: コンポーネント内部、完全な仕様への参照 |
-| `documents/edge/phase5/phase5-design.md` | Phase 5 エージ設計（変換層、sync/適用層、プレーン選択） |
-| `documents/edge/phase5/phase5-multilink-node-design.md` | multilink ノード仕様（意味論、CLI/API、G.1010 既定値） |
-| `documents/edge/phase5/phase5-frr-vpp-sync-findings.md` | 原典 flexiEdge が FRR の経路を VPP に同期する仕組み（VPPSB） |
-| `documents/edge/phase5/phase5-dataplane-comparison.md`、`phase5-dataplane-performance.md` | データプレーン比較と実測・文献ベースの性能ノート |
-| `documents/golden-master-decisions.md`、`golden-master-diffs.md` | API 契約をどう固定したか、項目ごと |
-| `documents/aikonlee-vs-upstream-diff.md` | 基準フォーク（aikonlee v6.5.1）と上流 flexiWAN v6.3.37 の差分 |
-| `documents/auth-verification.md` | 原典バックエンドの認証挙動の実測 |
+| `docs/edge/phase5/phase5-design.md` | Phase 5 エージ設計（変換層、sync/適用層、プレーン選択） |
+| `docs/edge/phase5/phase5-multilink-node-design.md` | multilink ノード仕様（意味論、CLI/API、G.1010 既定値） |
+| `docs/edge/phase5/phase5-frr-vpp-sync-findings.md` | 原典 flexiEdge が FRR の経路を VPP に同期する仕組み（VPPSB） |
+| `docs/edge/phase5/phase5-dataplane-comparison.md`、`phase5-dataplane-performance.md` | データプレーン比較と実測・文献ベースの性能ノート |
+| `docs/golden-master-decisions.md`、`golden-master-diffs.md` | API 契約をどう固定したか、項目ごと |
+| `docs/aikonlee-vs-upstream-diff.md` | 基準フォーク（aikonlee v6.5.1）と上流 flexiWAN v6.3.37 の差分 |
+| `docs/auth-verification.md` | 原典バックエンドの認証挙動の実測 |
 | クレートごとの `README.md` | コンポーネント単位の使い方と検証ノート |
 | `LICENSING.md`、`reference/README.md` | ライセンス配置と参照素材の出所 |
 
-設計文書が現在の仕様であり、`documents/` 配下の調査記録はその
+設計文書が現在の仕様であり、`docs/` 配下の調査記録はその
 根拠で、設計文書から参照されます。
 
 ## プロジェクトの状態

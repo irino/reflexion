@@ -3,7 +3,7 @@
 The `reflexion-fwabf` VPP plugin: reflexion's fwabf-equivalent
 multilink feature node, written in Rust with the `vpp-plugin`
 crate (0.3.0) on top of the VPP-independent `ml-core` crate.
-Design: `documents/edge/phase5/phase5-multilink-node-design.md`
+Design: `docs/edge/phase5/phase5-multilink-node-design.md`
 sections 2–4 and 9 (in the repository root).
 
 State: D4-prep. The build now targets the pinned VPP 27.02

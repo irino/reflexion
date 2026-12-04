@@ -4,7 +4,7 @@
 コンポーネント、それらの間の契約、その契約が運ぶモデルです。
 コンポーネント内部は `internal-design.md` にあります。契約の
 決定が調査に由来する箇所では、その記録を引用します。記録は
-`documents/` 配下にあり、それが根拠で、この文書が仕様です。
+`docs/` 配下にあり、それが根拠で、この文書が仕様です。
 
 ```
                 Northbound REST API (golden master)
@@ -65,10 +65,10 @@ fork の OpenAPI（v6.5.1、コミット `0fc7616`）から導出しま
   なかった。
 
 実測した21項目の差分がどう解消されたかは
-`documents/golden-master-decisions.md` に、元の実測は
-`documents/golden-master-diffs.md` に記録されています。土台
+`docs/golden-master-decisions.md` に、元の実測は
+`docs/golden-master-diffs.md` に記録されています。土台
 を選んだ fork と上流の比較は
-`documents/aikonlee-vs-upstream-diff.md` です。
+`docs/aikonlee-vs-upstream-diff.md` です。
 
 ### 2.1 認証（実測、上流では一部未文書化）
 
@@ -91,7 +91,7 @@ fork の OpenAPI（v6.5.1、コミット `0fc7616`）から導出しま
   受け付けます。
 - 成功した DELETE は空ボディで答えることがあります。
 
-実測の記録は `documents/auth-verification.md` です。
+実測の記録は `docs/auth-verification.md` です。
 
 ## 3. デバイスプロトコル（バックエンド ⇄ エージェント）
 
@@ -169,7 +169,7 @@ sync エンジンは 望ましい状態 → 適用済み状態 へ収束させ�
 
 これが従う設計 — 原典エージェントのコードから実測した
 smart sync + full sync フォールバック — は
-`documents/edge/phase5/phase5-design.md` の §11 です。
+`docs/edge/phase5/phase5-design.md` の §11 です。
 
 ## 5. エッジプランのモデル
 
@@ -200,7 +200,7 @@ smart sync + full sync フォールバック — は
   プレーンでは linux-cp がカーネル FIB を VPP に写します。
   原典 flexiEdge でも同じ役割を fork 版 VPP の VPPSB
   tap-inject が担っていました（記録:
-  `documents/edge/phase5/phase5-frr-vpp-sync-findings.md`）。
+  `docs/edge/phase5/phase5-frr-vpp-sync-findings.md`）。
 - **未知の動詞は変換全体を失敗させる。** 設定の半分を黙って
   適用する方が、何も適用しないより悪い。
 
@@ -237,9 +237,9 @@ smart sync + full sync フォールバック — は
   します。
 
 プレーンごとの性能の見通しは
-`documents/edge/phase5/phase5-dataplane-performance.md` に、
+`docs/edge/phase5/phase5-dataplane-performance.md` に、
 選択の枠組みとなった比較は
-`documents/edge/phase5/phase5-dataplane-comparison.md` に
+`docs/edge/phase5/phase5-dataplane-comparison.md` に
 集められています。
 
 ## 7. multilink
@@ -278,5 +278,5 @@ multilink（flexiWAN の Path Selection）は分類したトラフィック
   `get-router-stats` のために管理側 ID へ戻します。
 
 完全な仕様は
-`documents/edge/phase5/phase5-multilink-node-design.md`
+`docs/edge/phase5/phase5-multilink-node-design.md`
 です。
