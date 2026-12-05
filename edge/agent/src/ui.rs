@@ -44,6 +44,8 @@
 use crate::applier::Applier;
 use crate::client;
 use crate::config::{AgentConfig, Identity};
+use crate::control::{clear_applied_state, reset_device};
+use crate::dump::{archive_entries, build_tar, gzip, unix_now};
 use crate::sysinfo;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -883,52 +885,6 @@ pub const SERVICE_UNITS: [(&str, &str); 4] = [
     ("frr", "Routing (FRR)"),
 ];
 
-/// The applied-configuration state files: the applier's current
-/// / previous / staging documents and the sync engine's applied
-/// state (plus its staging file). The identity is *not* in this
-/// list — clearing the configuration keeps the registration.
-pub const APPLIED_STATE_FILES: [&str; 5] = [
-    "current.json",
-    "previous.json",
-    "staging.json",
-    "applied.json",
-    "applied-staging.json",
-];
-
-/// Removes `names` from `dir`, returning the names actually
-/// removed. Missing files are skipped; any other failure is
-/// reported after all removals were attempted.
-fn remove_state_files(dir: &Path, names: &[&str]) -> Result<Vec<String>, String> {
-    let mut removed = Vec::new();
-    let mut errors = Vec::new();
-    for name in names {
-        match std::fs::remove_file(dir.join(name)) {
-            Ok(()) => removed.push(name.to_string()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => errors.push(format!("{name}: {err}")),
-        }
-    }
-    if errors.is_empty() {
-        Ok(removed)
-    } else {
-        Err(format!("could not remove: {}", errors.join("; ")))
-    }
-}
-
-/// "Clear Device Configuration": deletes the applied state
-/// (see [`APPLIED_STATE_FILES`]); the identity is kept.
-pub fn clear_applied_state(state_dir: &Path) -> Result<Vec<String>, String> {
-    remove_state_files(state_dir, &APPLIED_STATE_FILES)
-}
-
-/// "Reset Device": deletes the identity plus the applied state,
-/// returning the device to unregistered.
-pub fn reset_device(state_dir: &Path) -> Result<Vec<String>, String> {
-    let mut names: Vec<&str> = vec!["identity.json"];
-    names.extend(APPLIED_STATE_FILES);
-    remove_state_files(state_dir, &names)
-}
-
 /// Restarts a whitelisted service with systemctl. Restarting
 /// the UI's own unit is scheduled through systemd-run instead,
 /// so the request escapes the UI's cgroup and survives the UI
@@ -994,107 +950,6 @@ fn schedule_self_restart() -> Result<String, String> {
             }
         }
     }
-}
-
-// ----------------------------------------------------------------
-// The log archive (the original's "fwdump")
-//
-// A .tar.gz assembled from what the UI already gathers: the
-// agent units' journals, the system-checker results, the
-// interface inventory, and version facts. The redaction rule is
-// by construction — the archive is built only from these texts,
-// never from state files: identity.json (the device token), the
-// ui-password file, registration tokens and the applied
-// configuration are never read, let alone included.
-
-/// Assembles the archive's members from pre-rendered texts:
-/// (member name, content) pairs.
-pub fn archive_entries(
-    journals: &[(&str, String)],
-    checker_text: &str,
-    interfaces_text: &str,
-    versions_text: &str,
-) -> Vec<(String, Vec<u8>)> {
-    let mut entries: Vec<(String, Vec<u8>)> = journals
-        .iter()
-        .map(|(unit, text)| (format!("journal/{unit}.log"), text.clone().into_bytes()))
-        .collect();
-    entries.push((
-        "system-checker.txt".to_string(),
-        checker_text.as_bytes().to_vec(),
-    ));
-    entries.push((
-        "interfaces.txt".to_string(),
-        interfaces_text.as_bytes().to_vec(),
-    ));
-    entries.push((
-        "versions.txt".to_string(),
-        versions_text.as_bytes().to_vec(),
-    ));
-    entries
-}
-
-/// Writes one ustar header block for a regular file.
-fn tar_header(name: &str, size: u64, mtime: u64) -> [u8; 512] {
-    fn put_octal(header: &mut [u8], offset: usize, width: usize, value: u64) {
-        let text = format!("{:0width$o}", value, width = width - 1);
-        header[offset..offset + width - 1].copy_from_slice(text.as_bytes());
-        header[offset + width - 1] = 0;
-    }
-    let mut header = [0u8; 512];
-    let name = name.as_bytes();
-    let kept = name.len().min(100);
-    header[..kept].copy_from_slice(&name[..kept]);
-    put_octal(&mut header, 100, 8, 0o644);
-    put_octal(&mut header, 108, 8, 0);
-    put_octal(&mut header, 116, 8, 0);
-    put_octal(&mut header, 124, 12, size);
-    put_octal(&mut header, 136, 12, mtime);
-    header[156] = b'0';
-    header[257..263].copy_from_slice(b"ustar\0");
-    header[263..265].copy_from_slice(b"00");
-    for byte in &mut header[148..156] {
-        *byte = b' ';
-    }
-    let sum: u32 = header.iter().map(|byte| u32::from(*byte)).sum();
-    let checksum = format!("{sum:06o}");
-    header[148..154].copy_from_slice(checksum.as_bytes());
-    header[154] = 0;
-    header[155] = b' ';
-    header
-}
-
-/// Builds an uncompressed ustar archive from (name, content)
-/// members, all stamped with `mtime`.
-pub fn build_tar(entries: &[(String, Vec<u8>)], mtime: u64) -> Vec<u8> {
-    let mut out = Vec::new();
-    for (name, data) in entries {
-        out.extend_from_slice(&tar_header(name, data.len() as u64, mtime));
-        out.extend_from_slice(data);
-        let pad = (512 - data.len() % 512) % 512;
-        out.extend(std::iter::repeat_n(0u8, pad));
-    }
-    out.extend(std::iter::repeat_n(0u8, 1024));
-    out
-}
-
-/// gzip-compresses `data` (flate2 is already an agent
-/// dependency, for the channel protocol).
-pub fn gzip(data: &[u8]) -> Vec<u8> {
-    use std::io::Write;
-    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    if encoder.write_all(data).is_err() {
-        return Vec::new();
-    }
-    encoder.finish().unwrap_or_default()
-}
-
-/// The current unix time in seconds (archive timestamps).
-fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 // ----------------------------------------------------------------

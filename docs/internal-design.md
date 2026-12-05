@@ -129,9 +129,38 @@ several upstream endpoints that fail their own validation).
 The edge agent is one binary; its modules split along the
 protocol / translation / application seams:
 
-- `main.rs` — the CLI (`register`, `run`, `status`,
-  `rollback`, `plan`, `ui`) with a hand-rolled option parser;
-  global `--state-dir` / `--machine-name`.
+- `main.rs` — the CLI entry point and dispatcher
+  (`register`, `run`/`daemon`, `start`, `stop`, `reset`,
+  `show`, `dump`, `cli`, `simulate`, `configure`, `status`,
+  `rollback`, `plan`, `ui`, `version`); global
+  `--state-dir` / `--machine-name`. The option parser and
+  the fwagent-parity handlers live in `cli.rs`.
+- `cli.rs` — the argument parser shared by every subcommand
+  (the original's underscore option spellings are normalized
+  to kebab-case; short options mirror the original's letters
+  and may be bundled) and the fwagent-parity command handlers
+  (`start`, `stop`, `reset`, `show`, `dump`, `cli`,
+  `configure`, the `version` table), each returning
+  (exit code, output) so tests assert on both. Also a
+  self-contained SHA-256 (FIPS 180-4, known-answer tested)
+  for the configuration signature — no hash crate is in the
+  dependency set.
+- `control.rs` — local control of the persisted state,
+  shared by the CLI and the web UI's Advanced page: clearing
+  the applied state, resetting the device, the
+  connection-stopped flag the channel loop polls (the
+  `stop`/`start` mechanism), PPPoE clearing in the UI's
+  netplan edit store, and data-plane service start/stop.
+- `dump.rs` — the support archive (the original's
+  `fwdump`): a hand-rolled ustar writer plus gzip over the
+  existing flate2 dependency, and the member collection
+  whose redaction is by construction (see the parity table
+  below). Shared by the UI's log download and
+  `reflexion-agent dump`.
+- `simulate.rs` — the load simulator: a persisted registry
+  of fake devices under `<state-dir>/simulate/`, each with
+  its own machine id, registration, and file-target sync
+  engine, held connected until interrupted.
 - `config.rs` — `AgentConfig` and the persisted `Identity`
   (the `machine-id` file, `identity.json` at mode 0600).
 - `client.rs` — registration and the channel loop:
@@ -139,8 +168,11 @@ protocol / translation / application seams:
   broker's own origin), reconnect handled by `run`'s backoff
   loop in `main.rs`, and the job dispatch
   (`sync-device`, `get-device-stats`, `get-router-stats`).
-  Registration currently sends placeholder interface entries;
-  real interface discovery has not landed yet.
+  The loop also polls the connection-stopped flag
+  (`control.rs`) once a second and drops the channel when it
+  appears — the `stop` mechanism. Registration currently
+  sends placeholder interface entries; real interface
+  discovery has not landed yet.
 - `sysinfo.rs` — host facts for the local web UI, split into a
   probing layer (file reads under `/proc` and `/sys`, plus
   `systemctl` / `ip -json addr` / `df` / `journalctl`
@@ -173,11 +205,9 @@ protocol / translation / application seams:
   as root), Settings (registration state plus a form that
   registers through `client::register`, the CLI's own code
   path), Troubleshoot (the agent units' journals through
-  `sysinfo::journal`, plus a `.tar.gz` log archive assembled
-  from the journals, checker results, interface inventory
-  and versions — a hand-rolled ustar writer over the existing
-  flate2 dependency; the identity, the UI password and tokens
-  are never read into it), and Advanced (a whitelisted
+  `sysinfo::journal`, plus a `.tar.gz` log archive from
+  `dump.rs` — the identity, the UI password and tokens are
+  never read into it), and Advanced (a whitelisted
   service-restart table, and the danger zone: clear the
   applied configuration files, or reset identity + applied
   state, both behind POST confirmation pages). Auth/bind
@@ -236,6 +266,69 @@ protocol / translation / application seams:
 - `examples/multilink_live.rs` — the live harness used to
   verify D5 against a running VPP through the agent's own
   code path.
+
+### fwagent CLI parity
+
+The original Python `fwagent` command set (from
+`fwagent.py`, `fwagent_cli.py`, the `cli/` modules and
+`tools/`) is the agent's operator surface, and the Rust CLI
+mirrors it. The mapping below is normative: where the
+reflexion equivalent differs from the original's semantics,
+the deviation is conscious and stated.
+
+Cross-cutting differences:
+
+- **Daemon control.** The original drives a resident daemon
+  over a Pyro4 RPC channel (`FWAGENT_DAEMON_URI`); `start`,
+  `stop`, parts of `reset`/`show` and the whole `cli` /
+  `configure` surface are RPC calls. This agent has no RPC:
+  CLI commands act on the state directory directly, the
+  running daemon observes the connection-stopped flag
+  (polled every second) and re-reads the applied state from
+  disk on every sync, and systemd owns the process
+  lifecycle (`reflexion-agent.service` ↔ the original's
+  `flexiwan-router`).
+- **Root.** The original refuses to run most commands
+  without root. There is no explicit gate here; the state
+  directory's permissions govern, which in the playbook
+  install amounts to the same thing.
+- **Missing subsystems.** There is no applications
+  (container add-on) subsystem, no LTE/WiFi ownership and
+  no connection-recovery netplan watchdog. Options and
+  commands that target them are accepted and reported as
+  not applicable rather than silently ignored.
+
+| Original | reflexion |
+| --- | --- |
+| `version` — component table from a packaged versions file | `version` — same table shape; components are probed from the host (`vppctl version`, `vtysh show version`, os-release), so the table cannot go stale |
+| `daemon [-c fwagent_conf.yaml] [-d debug_conf.yaml]` — daemon + Pyro RPC service + connection watchdog | `daemon` (alias of `run`); `-c`/`-d` accepted and noted, not read — configuration comes from flags and environment |
+| `start [-r] [-a]` — RPC: (re)connect, optionally start router / applications | `start` — clears the stop flag; `-r` also `systemctl start vpp frr`; `-a` is a no-op (no applications subsystem). If the daemon process is down, the flag is still cleared and the operator is told how to launch it (the original's RPC failed silently) |
+| `stop [-r/--dont_stop_vpp] [-a] [-q]` — RPC: disconnect; by default also stop router and applications; shell-kills VPP if the RPC fails | `stop` — sets the stop flag (a connected daemon drops its channel within ~1 s and idles); by default also `systemctl stop vpp frr`; `-r` keeps them; `-a` is a no-op note |
+| `reset` — prompt, stop daemon, clear config DBs + PPPoE (daemon side), reset applications, delete the device token, netplan apply, restart daemon | `reset` — same prompt (waived by `-q`); sets the stop flag, removes identity + applied state (the UI Advanced page's code path). A running daemon exits once the identity is gone; the operator restarts the service after re-registering |
+| `reset -s` — clear router configuration only; refused while VPP runs | `reset -s` — clears the applied state, registration kept. The VPP refusal is unnecessary: the sync engine re-reads the state files on every sync, so clearing them under a running daemon is consistent |
+| `reset -p` — also clear the PPPoE subsystem's interfaces | also clears PPPoE entries from the UI's netplan edit store (`ppp*` interfaces, a `pppoe` section) and re-applies the UI netplan file. There is no PPPoE subsystem; that store is the only place PPPoE-shaped state can live |
+| `show --agent version` | the agent + protocol version line |
+| `show --agent cache` — dump of the daemon's in-memory cache DB | a summary of the persisted state (registration, broker, applied version/request count, router and stop flags). No in-memory cache exists; the device token is never shown |
+| `show --agent threads` — Python threads with stack traces | the systemd MainPID's real `/proc/<pid>/task` list (names + TIDs). No fabricated stacks |
+| `show --configuration all/router/system` | the applied request set / the last backend apply record (`current.json`) |
+| `show --configuration multilink-policy` | the multilink requests in the applied set plus the target's persisted registry state |
+| `show --configuration signature` | SHA-256 of the canonical applied request set (implemented in `cli.rs`; the original's signature serves the same compare-with-backend purpose) |
+| `show --configuration router-pending` | the applier's staging file, when a sync is mid-flight; normally "no pending configuration" |
+| `show --networks all/lan/wan` — configured interfaces with roles | the host interface inventory, plus the configured interfaces by dev_id with the roles the applied configuration declares (`type` in add-interface params); roles are unknown when the configuration carries none |
+| `show --database router/system/general/frr/multilink/firewall/qos` — sqlite DB dumps | the file-based equivalents: applied request set / backend record / identity summary (no token) / generated FRR text in the applied plan / multilink registry / the firewall and qos slices of the applied set |
+| `show --database jobs` / `applications` | reported as nonexistent: jobs live in the backend; there is no applications subsystem |
+| `show --status daemon` — Pyro ping | `systemctl is-active reflexion-agent`, plus the local stop flag |
+| `show --status router` | the router-running flag (backend start/stop-router) plus the VPP service state |
+| `show --watchdog connection` — recovery watchdog state | the reconnect loop's parameters and local connection state; there is no separate watchdog process and no recovery netplan |
+| `cli [-f script] [-t template] [-I] [-c] [-i api] [-l] [-q]` — execute agent APIs against the running daemon over RPC; `inject_requests` applies a request file to the live router | offline runner over the same translation path as `plan`: validates/translates and reports per-request results (`-I`), prints the original's `return-value-start … return-value-end` line for `-i`. Nothing is applied to the running system — there is no daemon RPC to apply through. `-t` templates are JSON objects, not YAML (no YAML parser in the dependency set). `-c` cleans the local request store (the applied state) on exit, as the original cleans its request DB. `-l` accepted (execution is inherently local) |
+| `dump [-f] [-p] [-c] [--full]` — ~100 shell probes into `fwdump-<host>-<ts>.tar.gz`; normal = common subset, full = everything incl. coredumps; `-c` truncates the agent log; the caller keeps the last 3 dumps | `dump` — same naming and flags. Normal members: the agent units' journals, checker results, interface inventory, versions (the UI archive). `--full` widens the journals and adds the applied configuration documents (`current.json`, applied requests, rendered plan) — never identity/token/password material. `-c` rotates and vacuums the systemd journal (the journal has no per-unit clear). The probe breadth and the 3-dump retention are not replicated |
+| `simulate [-c N] [-r] [-d]` — register N fake devices, hold them connected; `-d` clears the local device list | `simulate` — same, with a persisted registry under `<state-dir>/simulate/`. `-d` clears the local registry only; the original likewise never deletes the devices server-side |
+| `configure agent connection recovery stop` | not applicable: no recovery-netplan watchdog (see above); `stop` covers the connection itself |
+| `configure jobs update …` | not supported: no local jobs database |
+| `configure pppoe interfaces create/delete …` | not supported: no PPPoE subsystem (see `reset -p`) |
+| `configure router interfaces create/delete …`, `configure router span create/delete …` | not supported: these are imperative writes to the running router. Interfaces and spans here are owned by the sync engine translating the backend's declarative configuration — a second writer would fight it. Preview with `plan`/`cli`, change via the backend |
+| `--appl_id` (internal) | accepted, ignored |
+| `fwkill` (`tools/common/fwkill.py`) — stop daemon + VPP, restore startup.conf, optional config reset | `ansible/edge/fwkill.sh`, installed to `/usr/local/sbin/fwkill`: `reflexion-agent stop -r -q`, stop the agent/UI/VPP/FRR services, restore `startup.conf.baseline`, `netplan apply`; `--clean_cfg` maps to `reflexion-agent reset -s -p -q` |
 
 ## 5. The label registry (in `edge/agent/src/multilink.rs`)
 

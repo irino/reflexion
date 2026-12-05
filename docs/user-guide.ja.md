@@ -192,12 +192,45 @@ ansible-playbook -i inventory teardown.yml
 
 ```
 reflexion-agent register --server https://manage:3443 --token <組織の登録トークン>
-reflexion-agent run        # バックオフ付きで再接続
+reflexion-agent run        # バックオフ付きで再接続（別名: daemon）
 reflexion-agent status     # 登録状態 + 適用済み設定の版数
 reflexion-agent rollback   # 前の設定を復元
 reflexion-agent plan FILE  # オフライン: リクエストセットが含意するエッジプランを表示
 reflexion-agent ui         # ローカル Web UI（3.1 参照）
+reflexion-agent version    # コンポーネント版数（エージェント、プロトコル、VPP/FRR）
 ```
+
+運用者向けコマンドは原典 `fwagent` のセットを踏襲します
+（意味の対応と、本エージェントが異なる箇所は内部設計書の
+「fwagent CLI 対応」を参照）:
+
+```
+reflexion-agent stop           # バックエンドから切断（ルータも停止;
+                               # -r はルータを維持、-a は互換のため受理）
+reflexion-agent start          # 再接続（-r はルータサービスも開始）
+reflexion-agent reset -s       # 適用済み設定をクリアし、登録は維持
+reflexion-agent reset          # フルリセット: 登録 + 設定
+                               # （-p は PPPoE エントリも消去、-q はプロンプト省略）
+reflexion-agent show --status daemon        # デーモンは動いているか
+reflexion-agent show --configuration all    # 適用済み設定
+reflexion-agent show --networks all         # インタフェースとそのロール
+reflexion-agent dump           # サポートアーカイブ（fwdump-<host>-<時刻>.tar.gz;
+                               # --full は適用済み設定も追加）
+reflexion-agent cli -f requests.json   # オフライン: リクエストセットを変換し、
+                               # -I でリクエスト単位の結果を報告
+reflexion-agent simulate -c 10 --token <トークン>   # 負荷試験: 疑似デバイス10台を保持
+```
+
+`stop`/`start` はデーモンを kill しません。接続状態を状態
+ディレクトリに記録し、稼働中のデーモンは約1秒以内にそれに
+従います（プロセス自体は systemd のもの:
+`systemctl stop reflexion-agent` がデーモンを止めます）。
+`reset` は確認を求めます — 先に管理フロントエンドで
+デバイスを削除してください — `-q` で省略できます。実行後は
+再登録し、エージェントサービスを再起動してください。長い
+オプション名は原典のアンダースコア表記も受理します
+（`--dont_stop_vpp` は `--dont-stop-vpp` と同じ）。短い
+オプションは原典の文字を踏襲します。
 
 全サブコマンド共通のオプションは `--state-dir DIR`（既定
 `/var/lib/reflexion-agent`）と `--machine-name NAME`（既定:

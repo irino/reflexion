@@ -294,6 +294,13 @@
       when: reflexion_agent_src | length > 0
       notify: Restart reflexion-agent
 
+    - name: Install fwkill (emergency shutdown back to plain netplan)
+      ansible.builtin.copy:
+        src: fwkill.sh
+        dest: /usr/local/sbin/fwkill
+        mode: "0755"
+      when: reflexion_agent_src | length > 0
+
     - name: Install the reflexion-agent systemd unit
       ansible.builtin.template:
         src: reflexion-agent.service.j2

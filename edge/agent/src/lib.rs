@@ -20,12 +20,16 @@
 pub const PROTOCOL_VERSION: &str = "6.5.1";
 
 pub mod applier;
+pub mod cli;
 pub mod client;
 pub mod config;
+pub mod control;
+pub mod dump;
 pub mod edge;
 pub mod fwabf;
 pub mod multilink;
 pub mod protocol;
+pub mod simulate;
 pub mod sync;
 pub mod sysinfo;
 pub mod ui;

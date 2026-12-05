@@ -1,64 +1,96 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! `reflexion-agent` command line — the fwagent-facing surface:
+//! `reflexion-agent` command line — the fwagent-facing surface.
+//! The command set mirrors the original Python `fwagent` (see
+//! `docs/internal-design.md`, "fwagent CLI parity", for the
+//! semantic mapping and the conscious deviations):
 //!
 //! - `register --server URL --token TOKEN` — register this
 //!   device with the management server and persist the issued
 //!   device token.
-//! - `run` — hold the device channel open (reconnecting with
-//!   backoff), applying configurations and reporting statistics.
+//! - `run` / `daemon` — hold the device channel open
+//!   (reconnecting with backoff), applying configurations and
+//!   reporting statistics. `daemon` is the original's name for
+//!   the same mode; its `-c`/`-d` config-file options are
+//!   accepted for compatibility (this agent is configured by
+//!   flags and environment; the files are not read).
+//! - `start` / `stop` — resume / suspend the daemon's
+//!   management connection (a state-dir flag the channel loop
+//!   polls), optionally starting / stopping the router
+//!   services with it.
+//! - `reset [-s] [-p] [-q]` — clear the applied configuration
+//!   (`-s`), or remove the registration as well (full reset);
+//!   `-p` also clears PPPoE entries from the local UI's
+//!   netplan store.
+//! - `show` — print agent / configuration / network /
+//!   database / status / watchdog information.
+//! - `dump [-f FILE] [-p DIR] [--full] [-c]` — write a support
+//!   archive (the original's `fwdump`).
+//! - `cli` — offline request runner over the same translation
+//!   path as `plan` (`-f` script file, `-i` inline API, or
+//!   interactive stdin).
+//! - `simulate -c N [-r] [-d]` — register and hold N fake
+//!   devices against the backend (load-test tool).
+//! - `configure ...` — the original's dynamic command tree;
+//!   reports per path why it is not applicable to this agent.
 //! - `status` — show the local registration state and the
 //!   applied configuration version.
-//! - `ui` — serve the local web UI (home / device information,
-//!   system checker, interface inventory/editing, registration,
-//!   log viewing and download, service restarts and the
-//!   clear/reset danger zone) on `--port` (default 8080).
-//!   Independent of registration state: initial setup is its
-//!   purpose. See [`reflexion_agent::ui`].
 //! - `rollback` — restore the previous configuration.
 //! - `plan FILE` — translate a sync-device request set (JSON:
 //!   a `{"requests": [...]}` object or a bare array) into the
 //!   edge plan it implies and print it. `--ifname DEV=VPPNAME`
 //!   supplies the dev_id → VPP interface name resolutions the
 //!   translation needs (repeatable).
+//! - `ui` — serve the local web UI (see
+//!   [`reflexion_agent::ui`]).
+//! - `version` — component versions (this agent, the device
+//!   protocol, VPP/FRR when installed).
 //!
 //! `--state-dir DIR` (default `/var/lib/reflexion-agent`) and
 //! `--machine-name NAME` (default: hostname) apply to all
-//! subcommands.
+//! subcommands. Long option names accept the original's
+//! underscore spellings as well as kebab-case.
 
 use reflexion_agent::applier::Applier;
+use reflexion_agent::cli::{self, ParsedArgs};
 use reflexion_agent::client;
 use reflexion_agent::config::{AgentConfig, Identity};
+use reflexion_agent::control;
+use std::io::BufRead;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-fn parse_options(args: &[String]) -> (Vec<String>, Vec<(String, String)>) {
-    let mut positional = Vec::new();
-    let mut options = Vec::new();
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        if let Some(name) = arg.strip_prefix("--") {
-            let value = iter.next().cloned().unwrap_or_default();
-            options.push((name.to_string(), value));
-        } else {
-            positional.push(arg.clone());
-        }
-    }
-    (positional, options)
-}
+const USAGE: &str = "\
+usage: reflexion-agent <command> [options]
 
-fn option<'a>(options: &'a [(String, String)], name: &str) -> Option<&'a str> {
-    options
-        .iter()
-        .find(|(key, _)| key == name)
-        .map(|(_, value)| value.as_str())
-}
+commands:
+  register    register this device (--token TOKEN)
+  run         run the device channel (foreground)
+  daemon      alias of run (the original's name for this mode)
+  start       resume the management connection (-r: also start the router)
+  stop        suspend the management connection (-r: keep the router running)
+  reset       clear configuration (-s) or registration too (-p: also pppoe, -q: no prompt)
+  show        print information (--agent/--configuration/--networks/--database/--status/--watchdog)
+  dump        write a support archive (-f FILE, -p DIR, --full, -c clean log)
+  cli         run flexiManage requests offline (-f FILE, -i API, or stdin)
+  simulate    register and hold fake devices (-c COUNT, -r reconnect, -d clear registry)
+  configure   the original's dynamic command tree (reports applicability)
+  status      registration state and applied configuration version
+  rollback    restore the previous configuration
+  plan        print the edge plan a request-set file implies
+  ui          serve the local web UI (--port, default 8080)
+  version     component versions
 
-fn build_config(options: &[(String, String)]) -> AgentConfig {
-    let state_dir = option(options, "state-dir")
+global options: --state-dir DIR, --machine-name NAME, --server URL
+per-command options are listed in the user guide (section 3)";
+
+fn build_config(args: &ParsedArgs) -> AgentConfig {
+    let state_dir = args
+        .value("state-dir")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/var/lib/reflexion-agent"));
-    let machine_name = option(options, "machine-name")
+    let machine_name = args
+        .value("machine-name")
         .map(str::to_string)
         .unwrap_or_else(|| {
             std::fs::read_to_string("/etc/hostname")
@@ -66,7 +98,8 @@ fn build_config(options: &[(String, String)]) -> AgentConfig {
                 .unwrap_or_else(|_| "reflexion-agent".to_string())
         });
     AgentConfig {
-        server: option(options, "server")
+        server: args
+            .value("server")
             .unwrap_or("https://localhost:3443")
             .to_string(),
         machine_name,
@@ -74,14 +107,54 @@ fn build_config(options: &[(String, String)]) -> AgentConfig {
     }
 }
 
+fn print_result((code, out): (i32, String)) -> ExitCode {
+    if code == 0 {
+        print!("{out}");
+    } else {
+        eprint!("{out}");
+    }
+    if code == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let (positional, options) = parse_options(&args);
-    let config = build_config(&options);
-    match positional.first().map(String::as_str) {
-        Some("register") => {
-            let Some(token) = option(&options, "token") else {
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let Some(command) = raw.first().map(String::as_str) else {
+        eprintln!("{USAGE}");
+        return ExitCode::FAILURE;
+    };
+    match command {
+        "--version" | "-V" => {
+            println!(
+                "reflexion-agent {} (protocol {})",
+                env!("CARGO_PKG_VERSION"),
+                reflexion_agent::PROTOCOL_VERSION
+            );
+            return ExitCode::SUCCESS;
+        }
+        "--help" | "-h" | "help" => {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        _ => {}
+    }
+    let spec = cli::spec_for(command);
+    let args = match cli::parse(&raw[1..], &spec) {
+        Ok(args) => args,
+        Err(err) => {
+            eprintln!("reflexion-agent {command}: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let config = build_config(&args);
+
+    match command {
+        "register" => {
+            let Some(token) = args.value("token") else {
                 eprintln!("register requires --token TOKEN");
                 return ExitCode::FAILURE;
             };
@@ -96,63 +169,72 @@ async fn main() -> ExitCode {
                 }
             }
         }
-        Some("run") => {
-            let Some(identity) = load_identity(&config) else {
-                return ExitCode::FAILURE;
+        "run" | "daemon" => run_channel(&config, &args).await,
+        "start" => print_result(cli::cmd_start(&config, &args)),
+        "stop" => print_result(cli::cmd_stop(&config, &args)),
+        "reset" => {
+            // The original's confirmation prompt, waived by -q
+            // and not used for a soft reset.
+            let confirmed = if args.flag("soft") || args.flag("quiet") {
+                true
+            } else {
+                print!(
+                    "Device must be deleted in the management frontend before resetting \
+                     the agent. Already deleted y/n [n] "
+                );
+                use std::io::Write;
+                let _ = std::io::stdout().flush();
+                let mut line = String::new();
+                let _ = std::io::stdin().lock().read_line(&mut line);
+                matches!(line.trim(), "y" | "Y")
             };
-            let plane = match option(&options, "plane") {
-                Some(text) => match reflexion_agent::edge::ControlPlane::parse(text) {
-                    Some(plane) => plane,
-                    None => {
-                        eprintln!("--plane expects frr or zebrars, got {text}");
-                        return ExitCode::FAILURE;
-                    }
-                },
-                None => reflexion_agent::edge::ControlPlane::Frr,
-            };
-            let dataplane = match option(&options, "dataplane") {
-                Some(text) => match reflexion_agent::edge::DataPlane::parse(text) {
-                    Some(dataplane) => dataplane,
-                    None => {
-                        eprintln!(
-                            "--dataplane expects kernel, cradle, vpp-af-xdp or vpp-dpdk, got {text}"
+            print_result(cli::cmd_reset(&config, &args, confirmed))
+        }
+        "show" => print_result(cli::cmd_show(&config, &args)),
+        "dump" => print_result(cli::cmd_dump(&config, &args)),
+        "cli" => print_result(cli::cmd_cli(&config, &args)),
+        "configure" => print_result(cli::cmd_configure(&config, &args)),
+        "simulate" => {
+            if args.flag("delete") {
+                return match reflexion_agent::simulate::clear_registry(&config.state_dir) {
+                    Ok(count) => {
+                        println!(
+                            "simulation registry cleared ({count} device(s) removed); \
+                             the devices themselves remain in the backend"
                         );
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => {
+                        eprintln!("simulate failed: {err}");
+                        ExitCode::FAILURE
+                    }
+                };
+            }
+            let count: usize = match args.value("count") {
+                Some(text) => match text.parse() {
+                    Ok(count) => count,
+                    Err(_) => {
+                        eprintln!("--count expects a number, got {text}");
                         return ExitCode::FAILURE;
                     }
                 },
-                None => reflexion_agent::edge::DataPlane::VppDpdk,
+                None => 1,
             };
-            if dataplane == reflexion_agent::edge::DataPlane::Cradle
-                && plane != reflexion_agent::edge::ControlPlane::ZebraRs
-            {
-                eprintln!("--dataplane cradle requires --plane zebrars");
-                return ExitCode::FAILURE;
-            }
-            let engine = match reflexion_agent::sync::SyncEngine::with_options(
-                &config.state_dir,
-                plane,
-                dataplane,
-            ) {
-                Ok(engine) => engine,
-                Err(err) => {
-                    eprintln!("cannot open state dir: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            let broker = option(&options, "broker");
-            let mut backoff = Duration::from_secs(1);
-            loop {
-                match client::run(&config, &identity, &engine, broker).await {
-                    Ok(()) => {}
-                    Err(err) => eprintln!("channel error: {err}"),
-                }
-                eprintln!("reconnecting in {}s", backoff.as_secs());
-                tokio::time::sleep(backoff).await;
-                backoff = (backoff * 2).min(Duration::from_secs(60));
+            let code = reflexion_agent::simulate::run_simulation(
+                &config,
+                args.value("token"),
+                count,
+                args.flag("reconnect"),
+            )
+            .await;
+            if code == 0 {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
             }
         }
-        Some("ui") => {
-            let port: u16 = match option(&options, "port") {
+        "ui" => {
+            let port: u16 = match args.value("port") {
                 Some(text) => match text.parse() {
                     Ok(port) => port,
                     Err(_) => {
@@ -162,7 +244,7 @@ async fn main() -> ExitCode {
                 },
                 None => reflexion_agent::ui::DEFAULT_PORT,
             };
-            let requested_bind = match option(&options, "bind") {
+            let requested_bind = match args.value("bind") {
                 Some(text) => match text.parse::<std::net::IpAddr>() {
                     Ok(addr) => Some(addr),
                     Err(_) => {
@@ -182,7 +264,7 @@ async fn main() -> ExitCode {
                 }
             }
         }
-        Some("status") => {
+        "status" => {
             match Identity::load(&config.state_dir) {
                 Ok(Some(_)) => println!("registered: yes"),
                 Ok(None) => println!("registered: no"),
@@ -200,7 +282,7 @@ async fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        Some("rollback") => {
+        "rollback" => {
             let applier = match Applier::new(&config.state_dir) {
                 Ok(applier) => applier,
                 Err(err) => {
@@ -223,8 +305,8 @@ async fn main() -> ExitCode {
                 }
             }
         }
-        Some("plan") => {
-            let Some(file) = positional.get(1) else {
+        "plan" => {
+            let Some(file) = args.positional.first() else {
                 eprintln!("plan requires a request-set JSON file");
                 return ExitCode::FAILURE;
             };
@@ -235,102 +317,31 @@ async fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let parsed: Result<serde_json::Value, _> = serde_json::from_str(&text);
-            let requests = match parsed {
-                Ok(serde_json::Value::Array(items)) => items,
-                Ok(serde_json::Value::Object(mut map)) => match map.remove("requests") {
-                    Some(serde_json::Value::Array(items)) => items,
-                    _ => {
-                        eprintln!("{file}: expected a requests array");
-                        return ExitCode::FAILURE;
-                    }
-                },
-                Ok(_) => {
-                    eprintln!("{file}: expected a requests array or an object with one");
-                    return ExitCode::FAILURE;
-                }
+            let requests = match cli::load_requests(&text) {
+                Ok(requests) => requests,
                 Err(err) => {
-                    eprintln!("{file}: invalid JSON: {err}");
+                    eprintln!("{file}: {err}");
                     return ExitCode::FAILURE;
                 }
             };
-            let mut names = std::collections::HashMap::new();
-            for (key, value) in &options {
-                if key == "ifname" {
-                    match value.split_once('=') {
-                        Some((dev, name)) => {
-                            names.insert(dev.to_string(), name.to_string());
-                        }
-                        None => {
-                            eprintln!("--ifname expects DEV=VPPNAME, got {value}");
-                            return ExitCode::FAILURE;
-                        }
-                    }
+            let names = match cli::ifname_map(&args) {
+                Ok(names) => names,
+                Err(err) => {
+                    eprintln!("{err}");
+                    return ExitCode::FAILURE;
                 }
-            }
-            let plane = match option(&options, "plane") {
-                Some(text) => match reflexion_agent::edge::ControlPlane::parse(text) {
-                    Some(plane) => plane,
-                    None => {
-                        eprintln!("--plane expects frr or zebrars, got {text}");
-                        return ExitCode::FAILURE;
-                    }
-                },
-                None => reflexion_agent::edge::ControlPlane::Frr,
             };
-            let dataplane = match option(&options, "dataplane") {
-                Some(text) => match reflexion_agent::edge::DataPlane::parse(text) {
-                    Some(dataplane) => dataplane,
-                    None => {
-                        eprintln!(
-                            "--dataplane expects kernel, cradle, vpp-af-xdp or vpp-dpdk, got {text}"
-                        );
-                        return ExitCode::FAILURE;
-                    }
-                },
-                None => reflexion_agent::edge::DataPlane::VppDpdk,
+            let (plane, dataplane) = match cli::plane_dataplane(&args) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    eprintln!("{err}");
+                    return ExitCode::FAILURE;
+                }
             };
-            if dataplane == reflexion_agent::edge::DataPlane::Cradle
-                && plane != reflexion_agent::edge::ControlPlane::ZebraRs
-            {
-                eprintln!("--dataplane cradle requires --plane zebrars");
-                return ExitCode::FAILURE;
-            }
             match reflexion_agent::edge::translate_with_options(&requests, &names, plane, dataplane)
             {
                 Ok(plan) => {
-                    println!("# vpp cli");
-                    for line in &plan.vpp_cli {
-                        println!("{line}");
-                    }
-                    println!("# frr config");
-                    for line in &plan.frr_config {
-                        println!("{line}");
-                    }
-                    println!("# zebra-rs config");
-                    for line in &plan.routing_yaml {
-                        println!("{line}");
-                    }
-                    println!("# zebra-rs system config");
-                    for line in &plan.system_config {
-                        println!("{line}");
-                    }
-                    println!("# vpp api");
-                    for line in &plan.vpp_api {
-                        println!("{line}");
-                    }
-                    println!("# host config");
-                    for line in &plan.host_config {
-                        println!("{line}");
-                    }
-                    println!("# host commands");
-                    for line in &plan.host_commands {
-                        println!("{line}");
-                    }
-                    println!("# notes");
-                    for line in &plan.notes {
-                        println!("{line}");
-                    }
+                    print!("{}", cli::plan_text(&plan));
                     ExitCode::SUCCESS
                 }
                 Err(err) => {
@@ -339,20 +350,97 @@ async fn main() -> ExitCode {
                 }
             }
         }
-        Some("version") | Some("--version") | Some("-V") => {
-            println!(
-                "reflexion-agent {} (protocol {})",
-                env!("CARGO_PKG_VERSION"),
-                reflexion_agent::PROTOCOL_VERSION
-            );
+        "version" => {
+            print!("{}", cli::version_text(&config.machine_name));
             ExitCode::SUCCESS
         }
         _ => {
-            eprintln!(
-                "usage: reflexion-agent <register|run|status|rollback|plan|ui|version> [--server URL] [--token TOKEN] [--state-dir DIR] [--machine-name NAME] [--broker ADDR] [--bind IP] [--port PORT]"
-            );
+            eprintln!("unknown command {command:?}\n\n{USAGE}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// The `run` / `daemon` channel loop: reconnect with
+/// exponential backoff, honoring the local stop flag (see
+/// [`control`]) — while the flag is set the loop idles
+/// disconnected; if the identity disappears under it (a full
+/// reset), the daemon exits so a fresh registration starts
+/// clean.
+async fn run_channel(config: &AgentConfig, args: &ParsedArgs) -> ExitCode {
+    for name in ["agent-conf", "debug-conf"] {
+        if let Some(path) = args.value(name) {
+            eprintln!(
+                "note: --{name} {path} accepted for fwagent compatibility; \
+                 this agent is configured by flags and environment, the file is not read"
+            );
+        }
+    }
+    let Some(mut identity) = load_identity(config) else {
+        return ExitCode::FAILURE;
+    };
+    let (plane, dataplane) = match cli::plane_dataplane(args) {
+        Ok(pair) => pair,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let engine = match reflexion_agent::sync::SyncEngine::with_options(
+        &config.state_dir,
+        plane,
+        dataplane,
+    ) {
+        Ok(engine) => engine,
+        Err(err) => {
+            eprintln!("cannot open state dir: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let broker = args.value("broker");
+    let stop_flag = config.state_dir.join(control::CONNECTION_STOPPED_FILE);
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        if control::connection_stopped(&config.state_dir) {
+            eprintln!(
+                "connection stopped locally (reflexion-agent stop); \
+                 idling until `reflexion-agent start`"
+            );
+            loop {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                match Identity::load(&config.state_dir) {
+                    Ok(Some(current)) => {
+                        // Adopt a re-registration that happened
+                        // while idling.
+                        if current != identity {
+                            identity = current;
+                        }
+                    }
+                    Ok(None) => {
+                        eprintln!("identity removed (device was reset); exiting");
+                        return ExitCode::SUCCESS;
+                    }
+                    Err(_) => {}
+                }
+                if !control::connection_stopped(&config.state_dir) {
+                    break;
+                }
+            }
+            backoff = Duration::from_secs(1);
+            continue;
+        }
+        match client::run(config, &identity, &engine, broker, Some(&stop_flag)).await {
+            Ok(()) => {}
+            Err(err) => {
+                if err.to_string() == client::STOPPED_BY_CONTROL {
+                    continue;
+                }
+                eprintln!("channel error: {err}");
+            }
+        }
+        eprintln!("reconnecting in {}s", backoff.as_secs());
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(Duration::from_secs(60));
     }
 }
 

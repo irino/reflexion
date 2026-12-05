@@ -32,7 +32,22 @@ pub async fn register(
     config: &AgentConfig,
     registration_token: &str,
 ) -> Result<Identity, Box<dyn std::error::Error + Send + Sync>> {
-    let machine_id = config.machine_id()?;
+    register_with_machine_id(config, registration_token, None).await
+}
+
+/// [`register`] with an explicit machine id instead of the
+/// host's. The load simulator registers many devices from one
+/// host, each with its own id (and its own state directory, via
+/// `config`), which the host-derived id cannot express.
+pub async fn register_with_machine_id(
+    config: &AgentConfig,
+    registration_token: &str,
+    machine_id: Option<&str>,
+) -> Result<Identity, Box<dyn std::error::Error + Send + Sync>> {
+    let machine_id = match machine_id {
+        Some(id) => id.to_string(),
+        None => config.machine_id()?,
+    };
     let interfaces = json!([{ "devId": "pci:0000:00:00.00", "name": "dummy0", "driver": "dummy" }, { "devId": "pci:0000:00:01.00", "name": "dummy1", "driver": "dummy" }]).to_string();
     let body = json!({
         "token": registration_token,
@@ -66,11 +81,22 @@ pub async fn register(
     Ok(identity)
 }
 
+/// The error [`run`] returns when the connection was dropped
+/// because local control stopped it (`reflexion-agent stop` —
+/// see [`crate::control`]). Callers compare against this to
+/// idle instead of reconnecting.
+pub const STOPPED_BY_CONTROL: &str = "connection stopped by local control";
+
 /// Runs the channel loop until the connection drops: answers
 /// backend requests (applying configurations through `applier`,
 /// serving the `get-device-stats` polls). The protocol has no
 /// device-initiated traffic — the backend polls for statistics
 /// and ignores unsolicited frames — so the loop only responds.
+///
+/// When `stop_flag` is given, its appearance on disk (the
+/// `reflexion-agent stop` mechanism) drops the connection and
+/// returns [`STOPPED_BY_CONTROL`]; the flag is polled once a
+/// second, which bounds how long a `stop` takes to land.
 ///
 /// Returns the connection error so the caller can reconnect with
 /// backoff.
@@ -79,6 +105,7 @@ pub async fn run(
     identity: &Identity,
     engine: &SyncEngine,
     broker_override: Option<&str>,
+    stop_flag: Option<&std::path::Path>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let machine_id = config.machine_id()?;
     // The broker address returned at registration is either a
@@ -111,7 +138,24 @@ pub async fn run(
     request.headers_mut().insert("Origin", origin.parse()?);
     let (mut socket, _response) = tokio_tungstenite::connect_async(request).await?;
     let mut last_stats_poll: Option<std::time::Instant> = None;
-    while let Some(frame) = socket.next().await {
+    let mut stop_watch = tokio::time::interval(std::time::Duration::from_secs(1));
+    loop {
+        let frame = if stop_flag.is_some() {
+            tokio::select! {
+                frame = socket.next() => frame,
+                _ = stop_watch.tick() => {
+                    if stop_flag.is_some_and(|path| path.exists()) {
+                        return Err(STOPPED_BY_CONTROL.into());
+                    }
+                    continue;
+                }
+            }
+        } else {
+            socket.next().await
+        };
+        let Some(frame) = frame else {
+            return Err("channel closed by the server".into());
+        };
         match frame {
             Ok(Message::Text(text)) => {
                 if let Ok(request) = parse_request(&text) {
@@ -133,7 +177,6 @@ pub async fn run(
             _ => {}
         }
     }
-    Err("channel closed by the server".into())
 }
 
 /// The wire shape of a [`SyncReport`] in job replies.

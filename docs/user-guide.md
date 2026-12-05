@@ -192,12 +192,46 @@ applied state and converges with a full apply.
 
 ```
 reflexion-agent register --server https://manage:3443 --token <org registration token>
-reflexion-agent run        # reconnects with backoff
+reflexion-agent run        # reconnects with backoff (alias: daemon)
 reflexion-agent status     # registration state + applied config version
 reflexion-agent rollback   # restore the previous configuration
 reflexion-agent plan FILE  # offline: print the edge plan a request set implies
 reflexion-agent ui         # local web UI (see 3.1)
+reflexion-agent version    # component versions (agent, protocol, VPP/FRR)
 ```
+
+The operator commands mirror the original `fwagent` set
+(the semantic mapping, including where this agent differs,
+is in the internal design document, "fwagent CLI parity"):
+
+```
+reflexion-agent stop           # disconnect from the backend (router stops too;
+                               # -r keeps the router, -a is accepted for compatibility)
+reflexion-agent start          # reconnect (-r also starts the router services)
+reflexion-agent reset -s       # clear the applied configuration, stay registered
+reflexion-agent reset          # full reset: registration + configuration
+                               # (-p also clears PPPoE entries, -q skips the prompt)
+reflexion-agent show --status daemon        # is the daemon running?
+reflexion-agent show --configuration all    # applied configuration
+reflexion-agent show --networks all         # interfaces and their roles
+reflexion-agent dump           # support archive (fwdump-<host>-<time>.tar.gz;
+                               # --full adds the applied configuration)
+reflexion-agent cli -f requests.json   # offline: translate a request set,
+                               # report per-request results with -I
+reflexion-agent simulate -c 10 --token <token>   # load-test: hold 10 fake devices
+```
+
+`stop`/`start` do not kill the daemon: they record the
+connection state in the state directory, and the running
+daemon follows it within about a second (systemd still owns
+the process: `systemctl stop reflexion-agent` stops the
+daemon itself). `reset` asks for confirmation — delete the
+device in the management frontend first — unless `-q` is
+given; afterwards, re-register and restart the agent
+service. Long option names also accept the original's
+underscore spellings (`--dont_stop_vpp` works like
+`--dont-stop-vpp`), and short options mirror the original's
+letters.
 
 Options that apply to all subcommands: `--state-dir DIR`
 (default `/var/lib/reflexion-agent`) and `--machine-name NAME`

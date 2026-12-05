@@ -156,6 +156,49 @@ pub fn service_state(unit: &str) -> String {
     }
 }
 
+/// The first line of a command's stdout, when the command runs
+/// and prints anything.
+pub fn command_first_line(program: &str, args: &[&str]) -> Option<String> {
+    let output = Command::new(program).args(args).output().ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.lines().next().map(|line| line.trim().to_string())
+}
+
+/// Component versions for `reflexion-agent version` and the
+/// dump archive: this agent, the device protocol it speaks, and
+/// the data-plane components when installed on the host (`None`
+/// = not detected). The original reads a packaged versions file;
+/// here the host is asked directly, which cannot go stale.
+pub fn component_versions() -> Vec<(String, Option<String>)> {
+    let mut versions = vec![
+        (
+            "reflexion-agent".to_string(),
+            Some(env!("CARGO_PKG_VERSION").to_string()),
+        ),
+        (
+            "agent protocol".to_string(),
+            Some(crate::PROTOCOL_VERSION.to_string()),
+        ),
+    ];
+    versions.push((
+        "vpp".to_string(),
+        command_first_line("vppctl", &["version"])
+            .map(|line| line.trim_start_matches("vpp ").to_string()),
+    ));
+    versions.push((
+        "frr".to_string(),
+        command_first_line("vtysh", &["-c", "show version"]),
+    ));
+    let os = std::fs::read_to_string("/etc/os-release")
+        .map(|text| parse_os_release(&text).2)
+        .unwrap_or_default();
+    versions.push((
+        "os".to_string(),
+        if os.is_empty() { None } else { Some(os) },
+    ));
+    versions
+}
+
 /// Whether a systemd unit file exists at all.
 pub fn service_exists(unit: &str) -> bool {
     Command::new("systemctl")

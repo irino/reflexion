@@ -126,18 +126,48 @@ Dioxus アプリケーションで、最初の仕事は **基準クライアン�
 エージェントは単一バイナリで、モジュールはプロトコル／
 変換／適用の継ぎ目で分かれます。
 
-- `main.rs` — CLI（`register`、`run`、`status`、`rollback`、
-  `plan`、`ui`）と手書きのオプションパーサ。全般の
-  `--state-dir` / `--machine-name`。
+- `main.rs` — CLI のエントリポイントとディスパッチャ
+  （`register`、`run`/`daemon`、`start`、`stop`、`reset`、
+  `show`、`dump`、`cli`、`simulate`、`configure`、`status`、
+  `rollback`、`plan`、`ui`、`version`）。全般の
+  `--state-dir` / `--machine-name`。オプションパーサと
+  fwagent 互換ハンドラは `cli.rs` にあります。
+- `cli.rs` — 全サブコマンド共通の引数パーサ（原典の
+  アンダースコア表記のオプション名を kebab-case に正規化。
+  短いオプションは原典の文字を踏襲し、束ねられます）と、
+  fwagent 互換コマンドのハンドラ（`start`、`stop`、
+  `reset`、`show`、`dump`、`cli`、`configure`、`version`
+  テーブル）。各ハンドラは（終了コード、出力）を返すため
+  テストで両方を検証できます。設定シグネチャ用の自己完結
+  SHA-256（FIPS 180-4、既知応答テスト付き）もここにあり
+  ます — 依存セットにハッシュクレートはありません。
+- `control.rs` — 永続状態へのローカル制御。CLI と Web UI
+  の Advanced ページで共有します: 適用済み状態のクリア、
+  デバイスリセット、チャネルループがポーリングする接続
+  停止フラグ（`stop`/`start` の仕組み）、UI の netplan
+  編集ストア内の PPPoE クリア、データプレーンサービスの
+  開始／停止。
+- `dump.rs` — サポートアーカイブ（原典の `fwdump`）:
+  手書きの ustar ライタと既存の flate2 依存による gzip、
+  そして構造的に秘匿が保証されるメンバー収集（下記の
+  対応表を参照）。UI のログダウンロードと
+  `reflexion-agent dump` で共有します。
+- `simulate.rs` — ロードシミュレータ:
+  `<state-dir>/simulate/` 配下に永続化される疑似デバイス
+  のレジストリ。各デバイスは独自の machine id、登録、
+  ファイルターゲットの sync エンジンを持ち、中断される
+  まで接続を保持します。
 - `config.rs` — `AgentConfig` と永続化される `Identity`
   （`machine-id` ファイル、モード 0600 の `identity.json`）。
 - `client.rs` — 登録とチャネルループ: ハンドシェイクの
   ヘッダ（`User-Agent`、ブローカー自身の origin に設定した
   `Origin`）、再接続は `main.rs` の `run` のバックオフ
   ループが担い、ジョブディスパッチ（`sync-device`、
-  `get-device-stats`、`get-router-stats`）。登録は現在
-  プレースホルダのインタフェースエントリを送ります。実
-  インタフェースの検出はまだ入っていません。
+  `get-device-stats`、`get-router-stats`）。ループは
+  接続停止フラグ（`control.rs`）も毎秒ポーリングし、
+  現れたらチャネルを落とします — これが `stop` の仕組み
+  です。登録は現在プレースホルダのインタフェースエントリ
+  を送ります。実インタフェースの検出はまだ入っていません。
 - `sysinfo.rs` — ローカル Web UI のためのホスト事実収集。
   プローブ層（`/proc` と `/sys` のファイル読み、および
   `systemctl`／`ip -json addr`／`df`／`journalctl` のサブプロセス —
@@ -169,11 +199,9 @@ Dioxus アプリケーションで、最初の仕事は **基準クライアン�
   静的 IPv4 編集）、Settings（登録状態と、CLI と同じ
   コードパスである `client::register` を通じて登録する
   フォーム）、Troubleshoot（`sysinfo::journal` による
-  エージェント各ユニットのジャーナルと、ジャーナル・
-  チェッカー結果・インタフェース一覧・版数から組み立てる
-  `.tar.gz` のログアーカイブ — 既存の flate2 依存の上に
-  手書きした ustar ライタで生成し、identity、UI パス
-  ワード、トークンは決して読み込みません）、Advanced
+  エージェント各ユニットのジャーナルと、`dump.rs` が
+  組み立てる `.tar.gz` のログアーカイブ — identity、UI
+  パスワード、トークンは決して読み込みません）、Advanced
   （ホワイトリスト式のサービス再起動表と危険ゾーン:
   適用済み設定ファイルのクリア、および identity＋適用
   状態のリセット。どちらも POST 確認ページを挟みます）
@@ -231,6 +259,68 @@ Dioxus アプリケーションで、最初の仕事は **基準クライアン�
 - `examples/multilink_live.rs` — D5 を、稼働中の VPP に
   対してエージェント自身のコード経路で検証するために使った
   実地ハーネス。
+
+### fwagent CLI 対応
+
+原典 Python `fwagent` のコマンドセット（`fwagent.py`、
+`fwagent_cli.py`、`cli/` モジュール群、`tools/` から）は
+エージェントの運用者向け表面であり、Rust CLI はそれを
+踏襲します。以下の対応表が規範です。reflexion 側の意味が
+原典と異なる箇所は、意識的な逸脱として明記します。
+
+横断的な違い:
+
+- **デーモン制御。** 原典は常駐デーモンを Pyro4 RPC
+  チャネル（`FWAGENT_DAEMON_URI`）で駆動し、`start`、
+  `stop`、`reset`/`show` の一部、`cli` / `configure`
+  表面全体が RPC 呼び出しです。本エージェントに RPC は
+  ありません。CLI コマンドは状態ディレクトリを直接操作
+  し、稼働中のデーモンは接続停止フラグ（毎秒ポーリング）
+  を観測し、sync のたびに適用済み状態をディスクから
+  読み直します。プロセスのライフサイクルは systemd が
+  持ちます（`reflexion-agent.service` ↔ 原典の
+  `flexiwan-router`）。
+- **root。** 原典は大半のコマンドで root がなければ
+  拒否します。ここに明示的なゲートはありません。状態
+  ディレクトリのパーミッションが支配し、playbook の
+  インストールでは実質同じことになります。
+- **欠けているサブシステム。** アプリケーション
+  （コンテナアドオン）サブシステム、LTE/WiFi の所有、
+  接続回復 netplan ウォッチドッグはありません。それらを
+  対象とするオプションとコマンドは、黙って無視せず
+  「適用不可」と報告します。
+
+| 原典 | reflexion |
+| --- | --- |
+| `version` — パッケージ済み版数ファイルからのコンポーネント表 | `version` — 同じ表形式。コンポーネントはホストから実測（`vppctl version`、`vtysh show version`、os-release）するため、表が実態とずれません |
+| `daemon [-c fwagent_conf.yaml] [-d debug_conf.yaml]` — デーモン＋Pyro RPC サービス＋接続ウォッチドッグ | `daemon`（`run` の別名）。`-c`/`-d` は受理して注記するだけで読みません — 設定はフラグと環境変数から来ます |
+| `start [-r] [-a]` — RPC: （再）接続、任意でルータ／アプリケーション開始 | `start` — 停止フラグを解除。`-r` は `systemctl start vpp frr` も実行。`-a` は無効（アプリケーションサブシステムなし）。デーモンプロセスが落ちていてもフラグは解除され、起動方法を案内します（原典の RPC は黙って失敗しました） |
+| `stop [-r/--dont_stop_vpp] [-a] [-q]` — RPC: 切断。既定ではルータとアプリケーションも停止。RPC 失敗時はシェルから VPP を kill | `stop` — 停止フラグを設定（接続中のデーモンは約1秒以内にチャネルを落として待機）。既定では `systemctl stop vpp frr` も実行。`-r` で維持、`-a` は注記のみ |
+| `reset` — プロンプト、デーモン停止、設定 DB＋PPPoE クリア（デーモン側）、アプリケーションリセット、デバイストークン削除、netplan apply、デーモン再開 | `reset` — 同じプロンプト（`-q` で省略）。停止フラグを設定し、identity＋適用済み状態を削除（UI の Advanced ページと同じコードパス）。稼働中のデーモンは identity の消失に気づいて終了します。再登録後にサービスを再起動するのは運用者です |
+| `reset -s` — ルータ設定のみクリア。VPP 稼働中は拒否 | `reset -s` — 適用済み状態をクリアし、登録は維持。VPP 稼働中の拒否は不要です。sync エンジンは sync のたびに状態ファイルを読み直すため、稼働中に消しても整合します |
+| `reset -p` — PPPoE サブシステムのインタフェースもクリア | UI の netplan 編集ストア内の PPPoE エントリ（`ppp*` インタフェース、`pppoe` セクション）もクリアし、UI の netplan ファイルを再適用。PPPoE サブシステムはなく、そのストアだけが PPPoE 形状の状態を持ち得ます |
+| `show --agent version` | エージェント＋プロトコル版数の行 |
+| `show --agent cache` — デーモンのメモリ内キャッシュ DB のダンプ | 永続状態の要約（登録、ブローカー、適用済み版数／リクエスト数、ルータと停止のフラグ）。メモリ内キャッシュは存在しません。デバイストークンは決して表示しません |
+| `show --agent threads` — スタックトレース付き Python スレッド | systemd MainPID の実 `/proc/<pid>/task` 一覧（名前＋TID）。捏造したスタックはありません |
+| `show --configuration all/router/system` | 適用済みリクエストセット／バックエンドの最後の適用レコード（`current.json`） |
+| `show --configuration multilink-policy` | 適用済みセット内の multilink リクエストと、ターゲットの永続レジストリ状態 |
+| `show --configuration signature` | 正規化した適用済みリクエストセットの SHA-256（`cli.rs` に実装。原典のシグネチャと同じくバックエンドとの比較用） |
+| `show --configuration router-pending` | 適用中のみ存在する applier のステージングファイル。通常は「保留中の設定なし」 |
+| `show --networks all/lan/wan` — ロール付きの設定済みインタフェース | ホストのインタフェース一覧と、適用済み設定が宣言する dev_id 単位の設定済みインタフェースとロール（add-interface パラメータの `type`）。設定がロールを持たなければ不明です |
+| `show --database router/system/general/frr/multilink/firewall/qos` — sqlite DB ダンプ群 | ファイルベースの等価物: 適用済みリクエストセット／バックエンドレコード／identity 要約（トークンなし）／適用プラン内の生成済み FRR テキスト／multilink レジストリ／適用済みセットの firewall・qos スライス |
+| `show --database jobs` / `applications` | 存在しない旨を報告: ジョブはバックエンド側にあり、アプリケーションサブシステムはありません |
+| `show --status daemon` — Pyro ping | `systemctl is-active reflexion-agent` とローカル停止フラグ |
+| `show --status router` | ルータ稼働フラグ（バックエンドの start/stop-router）と VPP サービス状態 |
+| `show --watchdog connection` — 回復ウォッチドッグの状態 | 再接続ループのパラメータとローカル接続状態。独立したウォッチドッグプロセスも回復 netplan もありません |
+| `cli [-f script] [-t template] [-I] [-c] [-i api] [-l] [-q]` — 稼働中デーモンへ RPC でエージェント API を実行。`inject_requests` はリクエストファイルを実ルータへ適用 | `plan` と同じ変換経路によるオフラインランナー: 検証／変換し、リクエスト単位の結果を報告（`-I`）。`-i` では原典の `return-value-start … return-value-end` 行を出力。稼働中のシステムへは適用しません — 適用するデーモン RPC がないためです。`-t` テンプレートは YAML ではなく JSON オブジェクト（依存セットに YAML パーサなし）。`-c` は終了時にローカルリクエストストア（適用済み状態）をクリア — 原典がリクエスト DB を消すのと同じ。`-l` は受理（実行は本質的にローカル） |
+| `dump [-f] [-p] [-c] [--full]` — 約100のシェルプローブを `fwdump-<host>-<ts>.tar.gz` へ。通常＝共通サブセット、full＝コアドンプ含む全て。`-c` はエージェントログを切り詰め。呼び出し側がダンプを3世代保持 | `dump` — 同じ命名とフラグ。通常メンバー: エージェント各ユニットのジャーナル、チェッカー結果、インタフェース一覧、版数（UI のアーカイブ）。`--full` はジャーナルを広げ、適用済み設定ドキュメント（`current.json`、適用済みリクエスト、描画済みプラン）を追加 — identity／トークン／パスワード素材は決して含みません。`-c` は systemd ジャーナルを rotate＋vacuum（ジャーナルにユニット単位のクリアはありません）。プローブの広さと3世代保持は再現していません |
+| `simulate [-c N] [-r] [-d]` — N 台の疑似デバイスを登録し接続保持。`-d` はローカルのデバイス一覧をクリア | `simulate` — 同じ。レジストリは `<state-dir>/simulate/` に永続化。`-d` はローカルレジストリのみクリア。原典もサーバ側のデバイスは決して削除しません |
+| `configure agent connection recovery stop` | 適用不可: 回復 netplan ウォッチドッグはありません（上記参照）。接続自体は `stop` が扱います |
+| `configure jobs update …` | 非対応: ローカルのジョブ DB がありません |
+| `configure pppoe interfaces create/delete …` | 非対応: PPPoE サブシステムがありません（`reset -p` 参照） |
+| `configure router interfaces create/delete …`、`configure router span create/delete …` | 非対応: 稼働中ルータへの命令的な書き込みです。ここではインタフェースとスパンは、バックエンドの宣言的設定を変換する sync エンジンが所有します — 第二の書き手は競合します。事前確認は `plan`/`cli`、変更はバックエンドから |
+| `--appl_id`（内部用） | 受理して無視 |
+| `fwkill`（`tools/common/fwkill.py`）— デーモン＋VPP 停止、startup.conf 復元、任意で設定リセット | `ansible/edge/fwkill.sh`（`/usr/local/sbin/fwkill` へ導入）: `reflexion-agent stop -r -q`、agent/UI/VPP/FRR サービス停止、`startup.conf.baseline` の復元、`netplan apply`。`--clean_cfg` は `reflexion-agent reset -s -p -q` に対応 |
 
 ## 5. ラベルレジストリ（`edge/agent/src/multilink.rs` 内）
 
