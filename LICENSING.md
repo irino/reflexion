@@ -82,15 +82,17 @@ components; if it is ever removed from the repository, the
 backend/frontend derivation basis recorded above is unaffected
 (the contract is also pinned in the project records).
 
-## Ambiguity note
+## The golden-master question (decided 2026-12-06)
 
 The golden master (`reference/golden-master.yaml`) was
 mechanically generated from the aikonlee fork's OpenAPI
-document, which is AGPL-3.0 material. The backend and frontend
-were written as independent implementations against that API
-contract and are licensed Apache-2.0 per the project layout;
-API contracts and the factual interface data they carry are
-treated here as specification, not as copied expression. This
-judgement is recorded explicitly so it can be revisited if the
-project's risk posture changes; the conservative fallback would
-be to relicense backend/frontend as AGPL-3.0-or-later.
+document, which is AGPL-3.0 material. This raised the question
+of whether the backend and frontend would have to follow it
+into AGPL. The maintainer's decision (2026-12-06) is that they
+do not: the Rust code was re-created against the API contract
+without referencing or copying the original source, and an API
+contract and the factual interface data it carries are
+specification, not copied expression. backend, frontend and
+api-client therefore remain **Apache-2.0**, as recorded in the
+component table above. This stance is final for the project
+unless the maintainer revisits it explicitly.

@@ -32,10 +32,10 @@ How to read an entry:
   ambiguous or split between sources; those entries say what to
   check. Do not act on them blindly.
 
-Counts (2026-12-05): Backend 7, Frontend 5, Agent 9, Edge and
-dataplane 17, Multilink 7, Deployment and operations 9,
-Project/process and licensing 8 — 62 open entries, plus a resolved
-appendix. The two items that gate almost everything else on the
+Counts (2026-12-05; updated 2026-12-06): Backend 7, Frontend 5,
+Agent 9, Edge and dataplane 17, Multilink 7, Deployment and
+operations 9, Project/process and licensing 4 — 58 open entries,
+plus a resolved appendix. The two items that gate almost everything else on the
 edge side are **AG-01** (registration still sends placeholder
 interfaces) and **ED-01** (no generic real PlanTarget: the shipped
 daemon persists plans through `FileTarget` only).
@@ -429,7 +429,7 @@ daemon persists plans through `FileTarget` only).
   enforcement direction, tunnel-loopback traffic, quality-driven re-selection, carrier-down failover.
   Control plane, CLI, binary-API round-trip, full-sync/no-op/revoke cycles were all verified live
   against extracted VPP 26.06 and pinned 27.02 in the sandbox — with all counters at 0.
-- Evidence: PLAN D3 note ("traffic injection is blocked in this sandbox… leftovers handed to real hardware"), D4/D5 notes ("all that remains is the real-traffic verification on the user's VM, shared with the main body of D4 (including counter movement and quality-driven re-selection)"); `edge/vpp-plugin-multilink/README.md` (~108–114); multilink design status header (stale — still says "D5 open", see PP-03).
+- Evidence: PLAN D3 note ("traffic injection is blocked in this sandbox… leftovers handed to real hardware"), D4/D5 notes ("all that remains is the real-traffic verification on the user's VM, shared with the main body of D4 (including counter movement and quality-driven re-selection)"); `edge/vpp-plugin-multilink/README.md` (~108–114); multilink design status header (said "D5 open" until patch 22 corrected it).
 - Why deferred: Traffic injection is impossible in the sandbox (see ED-02b).
 - Unblocks: ED-02 VM setup with two interfaces/links and a traffic generator or peer.
 - Confidence: high.
@@ -517,7 +517,7 @@ daemon persists plans through `FileTarget` only).
 ### OP-04 — Edge Ansible teardown.yml live run not recorded
 - Missing: The reflexion Edge playbook's teardown has no recorded live execution (setup got its
   first live run on 2026-12-05, producing patches 15/16; teardown is not mentioned).
-- Evidence: PLAN 2026-12-05 patch-15/16 section (setup only); `ansible/edge/README.md` "Not yet verified" (pre-run text, see PP-03).
+- Evidence: PLAN 2026-12-05 patch-15/16 section (setup only); `ansible/edge/README.md` verification-status section (rewritten in patch 22 after the first live run; teardown itself still has no live run).
 - Why deferred: Setup verification took priority in the first VM run.
 - Unblocks: Running teardown on the VM after Phase 6 testing.
 - Confidence: needs coordinator check.
@@ -567,17 +567,6 @@ daemon persists plans through `FileTarget` only).
 
 ## Project / process and licensing
 
-### PP-01 — Golden-master-derived AGPL question for backend/frontend is explicitly unresolved ★ licensing flag
-- Missing: A final risk decision. `LICENSING.md` records the judgement that backend/frontend are
-  Apache-2.0 "independent implementations against the API contract", while the golden master was
-  *mechanically generated from the aikonlee fork's AGPL-3.0 OpenAPI*. The document itself flags
-  this as an ambiguity to revisit: "the conservative fallback would be to relicense
-  backend/frontend as AGPL-3.0-or-later".
-- Evidence: `LICENSING.md` "Ambiguity note" (full paragraph); PLAN licensing note (2026-12-04) repeating the same flag.
-- Why deferred: Judgement recorded deliberately so it can be revisited if the project's risk posture changes; no external legal review has been taken.
-- Unblocks: A maintainer risk decision (accept the contract-as-specification position, or take the AGPL fallback).
-- Confidence: high.
-
 ### PP-02 — Phase 0: two physical checks were never closed in the sources
 - Missing: (a) The original flexiEdge's base Ubuntu version **from real hardware** — PLAN Phase 0
   lists "the current Edge's base Ubuntu version" as its remaining item; later knowledge of the flexiEdge VM
@@ -589,18 +578,6 @@ daemon persists plans through `FileTarget` only).
 - Unblocks: Asking the user; (a) may now be moot given the VM-appliance route taken for Phase 6 — coordinator to confirm mootness before re-asking.
 - Confidence: needs coordinator check (esp. whether (a) is moot).
 
-### PP-03 — verify-full docs carry stale status lines (documentation drift, not code gaps)
-- Missing: Doc updates, specifically: (a) multilink design status header still says "D5 open"
-  although D5 was implemented 2026-12-04; (b) `ansible/edge/README.md` "Not yet verified" and
-  `docs/user-guide.md` §2 status block still say a full Edge Ansible run "has not happened yet",
-  although PLAN records the first live VM run on 2026-12-05 (with patches 15/16 resulting);
-  (c) internal-design §4 still describes the agent UI auth in terms that predate patch 18's
-  form-login in some summaries (the §4 ui.rs text itself is current — check before editing).
-- Evidence: multilink design lines 3–14; `ansible/edge/README.md:120`; `docs/user-guide.md` §2 Status block; PLAN 2026-12-05 sections.
-- Why deferred: verify-full was snapshotted 2026-12-04, before the Dec-5 VM/UI work was folded back.
-- Unblocks: A docs-refresh patch after Phase 6 results settle. Coordinator: do not let these stale lines re-create already-done work (cf. ED-02h).
-- Confidence: high for (a)/(b); needs coordinator check for (c).
-
 ### PP-04 — Golden-master spec-cleanup candidates (for any future generator re-evaluation)
 - Missing: The golden master still contains the shapes that broke the generators in Phase 1b
   (`GET /version` missing operationId, `AppIdentification` `_id`/`id` collision, 9 YAML-contaminated
@@ -611,28 +588,11 @@ daemon persists plans through `FileTarget` only).
 - Unblocks: A decision to clean the spec *and* re-verify against both Node backends.
 - Confidence: high.
 
-### PP-05 — fleximanage-ui `prompt.md` never read; hirino-fork diff never taken (reference assets, low value)
-- Missing: (a) The ~26 KB `prompt.md` in the user's old React UI repo (a possible primary source
-  of design intent) is recorded as "never closely read". (b) The diff between the user's GitLab hirino fork
-  backend and upstream (dependency-update scope) was never confirmed.
-- Evidence: PLAN §5.6 "prompt.md… never closely read"; §5.7 "the diff between the fork and the official release… is unconfirmed".
-- Why deferred: The React UI was explicitly ruled "not to be used as a reference" (not a spec source), and the
-  aikonlee fork became the reference instead — both items lost their purpose.
-- Unblocks: Nothing, unless the coordinator wants the historical record completed. Listed for completeness; recommend closing as wontfix.
-- Confidence: high.
-
 ---
 
 ---
 
 ## Documentation-walk additions (process)
-
-### PP-06 — No vulnerability-reporting process for reflexion
-- Missing: The original documents a security contact and responsible-disclosure flow. reflexion has no SECURITY.md, no published security contact, and no disclosure policy.
-- Evidence: flexiWAN docs walk, Overview > Vulnerability reporting; no SECURITY.md in this repository.
-- Why deferred: Pre-publication stage; the documentation site (2026-12-05) is the first public-facing artefact.
-- Unblocks: Writing a SECURITY.md with a contact route the maintainer actually monitors.
-- Confidence: high.
 
 ### PP-07 — No release-notes / compatibility-matrix publication for reflexion itself
 - Missing: The original publishes per-release notes and a flexiManage/flexiEdge compatibility matrix. reflexion has version pins scattered in docs (protocol 6.5.1, VPP 27.02 daily pin, FRR 10.5, zebra-rs 26.12.1, cradle-rs 1.1.10) but no release process, no compatibility matrix of its own, and no changelog discipline for the components.
@@ -641,11 +601,21 @@ daemon persists plans through `FileTarget` only).
 - Unblocks: A first tagged release; the documentation site is the natural home for the matrix.
 - Confidence: high.
 
-### PP-08 — No video / academy material
-- Missing: The original's Academy video lessons have no reflexion equivalent.
-- Evidence: flexiWAN docs walk, Videos > flexiWAN Academy.
-- Why deferred: Lowest-value format at this stage; written docs first.
-- Unblocks: Only a deliberate decision to produce video material. Recommend leaving open at low priority.
+### PP-09 — Documentation screenshots not yet produced
+- Missing: Proper screenshots of the management frontend and the agent local UI for the
+  documentation. The reflexion documentation site and the repository docs are currently
+  text-only; no deliberate capture set exists (representative screens, representative data,
+  consistent viewport/resolution, kept in step with UI changes).
+- Evidence: reflexion-docs site pages (management UI and agent local UI topics) carry no
+  images; this repository's `docs/user-guide.md` is likewise text-only. Maintainer decision
+  2026-12-06 (when closing PP-08): video material is not needed; properly produced input
+  images — screenshots — are what is needed instead.
+- Why deferred: Captures only make sense against a running UI with representative data;
+  the agent UI reached its full form only with patches 17/18 (2026-12-05), and screenshot
+  production was never sliced as its own task.
+- Unblocks: A capture pass over the running frontend and agent UI on the Phase 6 VM
+  (or a local stack), with a small convention for naming, size, and where images live
+  in the documentation site repository.
 - Confidence: high.
 
 ## Appendix — Resolved / not open (mentioned as pending in older text, later completed)
@@ -674,7 +644,12 @@ Do not re-add these. Each was closed by a later PLAN section / verify-full evide
 | Kernel-plane translator (VXLAN/GRE+xfrm, nftables) "not implemented" | PLAN §5.52(1) (implemented; only QoS/multilink/ikev2 remain notes — ED-07/ED-10) |
 | zebra-rs distribution form (".deb from releases") | PLAN §5.52(3) (corrected: flat apt repo; playbook rewritten — end-to-end apt run remains ED-05) |
 | Multilink D1–D5 "not started" at each stage; score mode | PLAN 2026-12-04 notes (D1–D5 implemented and live-verified to the sandbox limit; score mode *dropped by decision*, SLA-only — not an open item) |
-| Licensing layout; api-client AGPL→Apache change; `reference/` provenance README | PLAN 2026-12-04 licensing note; `LICENSING.md` (the remaining golden-master ambiguity is PP-01) |
+| Licensing layout; api-client AGPL→Apache change; `reference/` provenance README | PLAN 2026-12-04 licensing note; `LICENSING.md` (the golden-master question it left open was PP-01, resolved 2026-12-06 — see below) |
+| PP-01: golden-master-derived AGPL question for backend/frontend | Maintainer decision 2026-12-06: the stance stands. The Rust code was re-created against the API contract without referencing or copying the original source, so backend/frontend/api-client remain Apache-2.0. `LICENSING.md` now records this as decided (patch 22) |
+| PP-03: stale status lines in the docs | Patch 22 (2026-12-06): multilink design status header, `ansible/edge/README.md` verification status, and `docs/user-guide.md` §2 (EN/JA) updated to the 2026-12-05 first live VM run. Sub-item (c) needed no change: internal-design §4 (EN/JA) already describes patch 18's form login and server-side sessions correctly |
+| PP-05: fleximanage-ui `prompt.md` never read; hirino-fork diff never taken | Closed as won't-do, maintainer decision 2026-12-06: the reference assets never need to be consulted (the React UI was already ruled out as a spec source, and the aikonlee fork is the reference) |
+| PP-06: no vulnerability-reporting process | Maintainer decision 2026-12-06: reporting is private. `SECURITY.md` at the repository root points reporters to GitHub private vulnerability reporting / Security Advisories on irino/reflexion (latest `main` only, no e-mail route) |
+| PP-08: no video / academy material | Closed as not needed, maintainer decision 2026-12-06: no video material will be produced. What is needed instead is properly produced documentation screenshots — tracked as the new open item PP-09 |
 | Organisation-create 500 (`reading 'rules'` / notifications seed) | PLAN §5.13 (root-caused; Rust backend does not reproduce it — golden-master-decisions item 14) |
 | defaultOrg-absent 500s as "measured behaviour" | PLAN §5.24 (found to be a wrong contract-test assumption; fixed to fork's real empty/aggregate behaviour) |
 | Official-compose Node version question; mongo-init TODO (§5.8) | PLAN §5.10 (Node 16 works) + §5.13 (seed ported into Ansible) |

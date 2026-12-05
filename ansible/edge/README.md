@@ -117,8 +117,15 @@ restart is the agent's own job (VPP API socket watchdog, part of the
 applier work); systemd only guarantees the boot order
 vpp -> routing daemon -> agent.
 
-## Not yet verified
+## Verification status
 
-Written against the packaged file layouts of VPP 27.02 (master) and
-FRR 10.5; a full run on a real Ubuntu 26.04 VM is Phase 6 work, as
-is the VPP CLI syntax check of the agent's generated plans.
+First live run completed 2026-12-05 on the maintainer's
+VirtualBox VM (Ubuntu 26.04): all tasks converged, with the
+pinned VPP 27.02 daily and FRR 10.5 installed and running.
+Two playbook bugs found by that run (the fdio signing key and
+the agent unit template) were fixed as patches 15 and 16. The
+VM was later moved to 4 vCPUs and is stable with VPP resident;
+the backend and agent were also stood up on the same VM, and
+device registration plus the apply smoke test ran there. Still
+unverified: a live teardown run, and the real-traffic checks
+(the rest of Phase 6).

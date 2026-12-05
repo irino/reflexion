@@ -122,11 +122,13 @@ Ubuntu 26.04**. It installs, in boot order: VPP (for the VPP
 data planes), the routing control plane, and the
 `reflexion-agent` systemd unit ordered after both.
 
-> **Status:** the playbook is written against the packaged
-> layouts of VPP 27.02 (master) and FRR 10.5, and its templates
-> are render-checked, but a full run on a real Ubuntu 26.04 VM
-> is Phase 6 work and has not happened yet. Treat this section
-> as the intended procedure, not a verified one.
+> **Status:** the playbook had its first live run on the
+> maintainer's VirtualBox VM (Ubuntu 26.04) on 2026-12-05:
+> all tasks converged, with the pinned VPP 27.02 daily and
+> FRR 10.5 installed and running, and the procedure below is
+> the one that ran. Two playbook bugs found by that run were
+> fixed as patches 15 and 16. Real-traffic verification on
+> the VM is still outstanding (Phase 6).
 
 ### 2.1 Select the planes
 

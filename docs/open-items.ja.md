@@ -12,7 +12,9 @@ LICENSING / Phase 5 設計・multilink 設計 / golden-master-decisions）、
 全ページ走査（ドキュメントサイト側の COVERAGE.md）です。
 
 件数: Backend 7、Frontend 5、Agent 9、Edge・データプレーン 17、
-Multilink 7、運用・デプロイ 9、プロジェクト・ライセンス 8、合計62件。
+Multilink 7、運用・デプロイ 9、プロジェクト・ライセンス 4、合計58件
+（2026-12-06 に PP-01／PP-03／PP-06 を解決済みへ移動し、PP-05／PP-08 を
+クローズ、PP-09 を追加）。
 Edge 側の大部分を塞いでいるのは **AG-01**（登録ペイロードの実検出）と
 **ED-01**（汎用実 PlanTarget の不在）の2件です。
 
@@ -107,14 +109,10 @@ Edge 側の大部分を塞いでいるのは **AG-01**（登録ペイロード�
 
 | ID | 項目 | 現状と理由 | 解除条件 |
 |---|---|---|---|
-| PP-01 | ★golden master 由来の AGPL 判断 | Backend/Frontend は「API 契約への独立実装」として Apache-2.0。ただし golden master は fork の AGPL OpenAPI から機械生成。LICENSING.md 自身が曖昧点として記録し、保守的代替は AGPL へ寄せること | 維持者のリスク判断（現姿勢の受容か AGPL フォールバックか） |
 | PP-02 | Phase 0 の実物確認2件 | (a) 原典 flexiEdge 実機のベース Ubuntu 版数、(b) 本人の過去の flexiEdge 試行でデバイス接続まで通ったか。どちらも本人の確認待ちのまま。VM アプライアンス経由の Phase 6 で (a) は実質不要になった可能性あり（要確認） | 本人へ確認（(a) は不要化の確認から） |
-| PP-03 | ドキュメントの陳腐化 | multilink 設計の状態行は「D5 未着手」のまま、Edge Ansible README と user-guide §2 は「実 VM の通し未実施」のまま（2026-12-05 に初回実行済み）。internal-design §4 の UI 認証要約も一部がパッチ18 前 | Phase 6 の結果が固まった後のドキュメント更新パッチ |
 | PP-04 | golden master の整形候補 | 生成器を壊した形（`GET /version` の operationId 欠落、`AppIdentification` の `_id`/`id` 衝突、enum の YAML 汚染9件）は実測優先で据え置き。生成への回帰（BE-02）を塞いでいる | 仕様整形＋両 Node Backend での再検証の決定 |
-| PP-05 | 参照資産の未読・未比較 | 本人の旧 React UI の `prompt.md`（未精読）と、hirino fork と公式の差分（未確認）。React UI は「参考にしない」決定済みで、両方とも目的を失っている | 履歴の完結を求める場合のみ。wontfix でのクローズを推奨 |
-| PP-06 | 脆弱性報告の窓口なし | 原典には security 連絡先と開示フローがあるが、reflexion には SECURITY.md も公開窓口もない | 維持者が実際に見られる連絡経路で SECURITY.md を書く |
 | PP-07 | リリースノート／互換表なし | 版数の pin は各文書に散在するが、reflexion 自体のリリース手順・互換マトリクス・変更履歴の規律がない | 初回タグ付きリリース（置き場所はドキュメントサイトが自然） |
-| PP-08 | 動画教材なし | 原典 Academy の動画レッスンに相当するものはない | 動画を作る明示決定のみ。優先度は最低 |
+| PP-09 | ドキュメント用スクリーンショット未整備 | 管理 Frontend と agent ローカル UI のきちんとしたスクリーンショットがなく、ドキュメントサイトも repo 内ドキュメントもテキストのみ。代表画面・代表データ・解像度を揃えた撮影セットが必要（PP-08 クローズ時に本人が「必要なのは入力画像の方」と指摘） | 実働 UI（Phase 6 の VM 等）での撮影パス＋配置・命名の規約 |
 
 ## 解決済み（再掲しないための付録）
 
@@ -129,4 +127,13 @@ VPP 版数の確定、FRR→VPP 伝達の確定（linux-cp）、制御／デー�
 選択式、カーネル系変換、multilink D1〜D5、ライセンス配置、
 agent ローカル Web UI（パッチ17/18）、fwagent CLI パリティ（パッチ19）、
 Edge Ansible の初回実地で見つけたバグ2件（パッチ15/16）。
+2026-12-06 にさらに3件を解決: PP-01（golden master 由来の AGPL 判断は
+本人の決定で現姿勢を維持し、Backend/Frontend/api-client は Apache-2.0 の
+まま。LICENSING.md に決定として明記）、PP-03（ドキュメントの陳腐化は
+パッチ22で更新。internal-design §4 の UI 認証記述は既に現行で変更なし）、
+PP-06（脆弱性報告は非公開で受ける決定。SECURITY.md を追加し、
+GitHub の非公開脆弱性報告／Security Advisories への誘導とした）、
+PP-05（参照資産は参照する必要がないため
+wontfix でクローズ）、PP-08（動画教材は不要としてクローズ。代わりに
+ドキュメント用スクリーンショットの整備を PP-09 として新規追加）。
 詳細な対応表は英語版の付録を参照。

@@ -10,8 +10,11 @@ the sandbox - traffic injection is blocked there, see the
 D3 notes in section 4, so per-packet verification belongs
 to D4 / Phase 6 on the user's VM), D4-prep
 implemented 2026-12-04 (27.02 build adaptation, see the
-D4-prep notes in section 4), D4 (traffic verification) and
-D5 open. This document fixes the semantics, the
+D4-prep notes in section 4), D5 implemented 2026-12-04
+(agent-side label registry, the real MultilinkTarget and
+statistics mapping; D1–D5 were all implemented and pushed
+on 2026-12-04). What remains is D4's real-traffic
+verification on the user's VM (Phase 6). This document fixes the semantics, the
 plugin architecture and the agent-side changes so that the
 implementation can start without re-litigating the original's
 behaviour. Sources: the original agent code in
