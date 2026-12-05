@@ -1,0 +1,132 @@
+# reflexion 未決事項一覧
+
+reflexion について、先送り・未決・未実装・原典 flexiWAN との意図的な差異・
+実装済みだが未検証のものを集約した登録簿です。英語版
+`docs/open-items.md` が根拠（ファイル名・節・行）を含む正本で、本書は
+その日本語要約です（項目 ID は共通）。
+
+集約日: 2026-12-05。出典は PLAN.md 全節、リポジトリ内ドキュメント
+（architecture / internal-design §4 CLI パリティ表 / user-guide /
+LICENSING / Phase 5 設計・multilink 設計 / golden-master-decisions）、
+第一者ソースのマーカー grep、および flexiWAN 6.5.1 ドキュメントの
+全ページ走査（ドキュメントサイト側の COVERAGE.md）です。
+
+件数: Backend 7、Frontend 5、Agent 9、Edge・データプレーン 17、
+Multilink 7、運用・デプロイ 9、プロジェクト・ライセンス 8、合計62件。
+Edge 側の大部分を塞いでいるのは **AG-01**（登録ペイロードの実検出）と
+**ED-01**（汎用実 PlanTarget の不在）の2件です。
+
+凡例: 「解除条件」は項目を閉じる最小の一手。`intentional-deviation`
+は意図的な差異（再発見防止のため記載）。
+
+## Backend
+
+| ID | 項目 | 現状と理由 | 解除条件 |
+|---|---|---|---|
+| BE-01 | captcha の実地検証 | Turnstile の実装（fail-closed）はあるが、実キーを設定した Backend 相手のログイン／登録の通し確認は未実施。ローカルは `CAPTCHA_ENFORCED=false` で運用していた | 実キー対を設定した Backend で1回通す |
+| BE-02 | api-client の対象範囲 | 型付きクライアントは認証＋`list_devices` の5操作のみ。残り約150操作のメソッドはない。生成器が golden master で壊れたため手書き最小構成にした | 利用側の需要が出た操作から追加 |
+| BE-03 | golden master との CI 差分 | PLAN §6 の utoipa 生成 OpenAPI と golden master の CI diff は未実装。互換は契約テスト＋E2E で保持している | diff を実装するか、§6 の方針を正式に取り下げる |
+| BE-04 | Phase 3 の近似群 | policy `/meta` は空オブジェクト、appstore はシード前提、members options は静的コピー、vrrp status は保存値、`logs` filter はアプリ引き当てなし、LTE reset は同期 dispatch、mailer の `mailerService` 略記は未再現。Phase 3 を閉じるために受け入れた近似 | 実利用で踏むか、fork とのパリティ監査 |
+| BE-05 | SQLite 単体形態の運用 | コードは実装済み（二重プール、同梱 libsqlite3、両 DB でテスト通過）。不足は配布・運用手順と、単一ライタ制約下での統計取り込みの規模検証 | 単体形態を実際に配備・運用する |
+| BE-06 | Backend の TLS | 出荷バイナリは平文 HTTP（既定3000）のみ。`httpsPort` 3443 は設定だけに存在し、TLS リスナはない | ネイティブ TLS か、リバースプロキシ前提の配備形を決める（OP-01/02 と連動） |
+| BE-07 | 155操作との突合監査 | ルート表は golden master に近いが、操作単位の完全一致は機械的には未証明。契約テストはフロー単位のサンプル | ルート表と golden master のスクリプト差分を取り、差を閉じるか記録する |
+
+## Frontend
+
+| ID | 項目 | 現状と理由 | 解除条件 |
+|---|---|---|---|
+| FE-01 | モバイル対象 | Dioxus の初期対象は Web＋デスクトップのみ（2026-11-27 本人決定）。殻の分離だけ守っている | 本人がモバイルを再優先する |
+| FE-02 | リッチエディタ不在 | ポリシー群・IPsec peer・アプリ識別・VRRP・jobs・app store・invoices は名前一覧＋生 JSON 詳細のみ | 運用上の必要か、Frontend 仕上げフェーズ |
+| FE-03 | デスクトップのローカル検証 | Muse VM に GTK/WebKit 開発系を入れられず、デスクトップビルドのコンパイル確認は CI 側のみ | CI 結果の確認、または開発ライブラリのあるホスト |
+| FE-04 | api-client を使っていない | Frontend は自前の重複クライアントを持ち、`api-client` crate に依存していない（crate の利用者は Backend のテスト）。三層分離の前提と実物がずれている | crate へ寄せるリファクタ（BE-02 が前提）か、重複維持の決定と文書修正 |
+| FE-05 | ダッシュボード不足 | 原典の Network Connectivity／World Map／Traffic PPS/BPS ダッシュボードに相当する画面はない。組織サマリ（カウンタ）と Backend 側の bps/pps 集計はある | 統計ダッシュボードの Frontend スライス（集計は既存） |
+
+## Agent
+
+| ID | 項目 | 現状と理由 | 解除条件 |
+|---|---|---|---|
+| AG-01 | ★登録ペイロードの実検出 | `register` はダミー2件（`pci:0000:00:00.00` 等）と `ip_list: "127.0.0.1"` を送る。UI の一覧は実検出だが登録には未配線。Phase 4 以来の宿題 | `sysinfo` の棚卸しを `client::register` に配線する |
+| AG-02 | `REFLEXION_AGENT_STATE` 未読 | 両 systemd ユニットが環境変数を設定するが、agent は読まない。state dir はフラグ／既定値で決まり、`StateDirectory` と偶然一致しているだけ | 環境変数を既定値として読むか、ユニット側から外す（小修正） |
+| AG-03 | Checker の自動修復なし | System Checker は PASS/WARN/FAIL の読み取り専用。原典には auto-fix がある。パッチ17/18 で対象外にした | 安全に直せる項目を定めた UI 後続スライス |
+| AG-04 | UI の TLS なし | ローカル UI は平文 HTTP。前提はパスワードなし＝loopback 限定、あり＝ログイン、管理セグメント内利用 | 信頼できない区間へ出す要件が出たら |
+| AG-05 | `configure` ツリー未実装（intentional-deviation） | router interfaces/span、pppoe、jobs update は理由を表示して非対応。宣言的 sync の所有面への第二の書き手を作らない設計判断 | 設計判断の reversal 以外になし |
+| AG-06 | 欠けているサブシステム（intentional-deviation） | applications（コンテナ add-on）、LTE/WiFi の所有、接続回復 netplan ウォッチドッグがない。関連オプションは「適用不可」と報告する | add-on／モデム／ウォッチドッグの製品要件 |
+| AG-07 | `cli` はオフラインのみ等 | `cli inject_requests` は変換・検証だけで実デーモンへ適用しない（Pyro RPC がない）。`daemon -c/-d` は受理のみ。`dump` は原典の約100プローブと保持3世代を再現していない | 実デーモン注入や完全 fwdump 互換の運用要件 |
+| AG-08 | LTE／Linux 所有デバイスは注記のみ | `add-interface` の LTE/WiFi と `add-lte` は plan の注記止まりで、ホスト側モデム設定を行う適用層がない（ED-01 と連動） | 実 PlanTarget＋モデムツールの決定 |
+| AG-09 | 実読み取り verb がスタブ | `get-device-logs`／`get-device-packet-traces` は `[]`、`get-bgp-status` は `{}`、`get-device-os-routes` は `[]`、LTE/WiFi 情報は空形を返す。Backend 側ルートは実装済み | verb ごとの収集実装（journal、vtysh、VPP トレース等） |
+
+## Edge・データプレーン
+
+| ID | 項目 | 現状と理由 | 解除条件 |
+|---|---|---|---|
+| ED-01 | ★汎用実 PlanTarget がない | 既定の sync エンジンは `FileTarget`（plan テキスト保存＋プレースホルダ名前解決）だけ。`vpp_cli`／汎用 `vpp_api`／`frr_config`／`routing_yaml`／`host_config`／`host_commands` を実機へ実行するターゲットがない。MultilinkTarget は multilink 節専用 | Phase 6 として実 VM で実装 |
+| ED-02 | 実トラフィック／実 VM 検証（Phase 6） | 傘項目。(a) 転送・NAT・トンネルの通し、(b) multilink のカウンタ増減・品質再選択・キャリアダウン切替、(c) DPDK PMD バインド（vm-nic）、(d) FRR のライブ投入＋読み戻し、(e) `FRR_NAME_PREFIX` の実機照合、(f) zebra-rs の静的経路以外の読み戻し、(g) zebra-rs apt の通し、(h) Edge Ansible の通し（2026-12-05 に初回実行済みで 15/16 のバグを修正。残りはデータプレーン系）。サンドボックスでは tap 作成とパケット注入が塞がれていた | LAN 対向（第2 VM／ホスト）、PCI パススルー設定、Phase 6 の実行時間 |
+| ED-03 | 汎用 VPP バイナリ API クライアント | 固定 VPP の `.api.json` から生成する方針は決定済みだが、実在するのは fwabf 専用クライアントのみ。汎用 `vpp_api`（ACL/NAT44）の実行器も vppctl バッチ実行器もない | ED-01 の実装 |
+| ED-04 | zebra-rs の一文書適用＋読み戻し | `routing_yaml`＋`system_config` を1文書に組んで `vtyctl apply --filename` し、読み戻しで検証する実ターゲットがない。ライブ確認は静的経路のみ。OSPF/BGP/prefix/policy と注記落ちするノブは未検証 | VM で `--plane zebrars` の ED-01/02 |
+| ED-05 | zebra-rs apt の通し未確認 | サンドボックスではプロキシ都合で apt 取得できず .deb 直取得で検証。playbook の keyring＋deb822＋pin の通しは実 VM 未実施 | VM で `edge_control_plane=zebrars` の Ansible 実行 |
+| ED-06 | apt-repo パッチの版数上げ確認 | 作業コピーは zebra-rs 26.12.1／cradle-rs 1.1.10 に上げたが、生成時刻の関係でパッチ側への反映が曖昧。現ツリーは新版数で揃っているため、盲目的な再上げは不要 | push 済みリモート HEAD の `group_vars/all.yml` の pin を照合する（要確認） |
+| ED-07 | カーネル系の QoS／multilink | kernel／cradle では QoS と multilink は生成されず、行数が plan の注記に入るだけ。tc への写像は未設計 | tc 写像の設計＋実装スライス |
+| ED-08 | cradle は有効化のみ | plan は eBPF 有効化（`system_config`）だけ。SRv6/EVPN 等の cradle ネイティブな verb 配線はなく、IPsec トンネルの cradle 形もない | 方式決定（SRv6/VXLAN 中心か XFRM 併用か）＋変換スライス |
+| ED-09 | SRv6 の先送り | 2026-12-01 本人決定で対象外。zebra-rs の seg6 経路が linux-cp を通るかも未検証。cradle tee と linux-cp の同時有効化は禁止のまま | SRv6 を使う要件が出たら |
+| ED-10 | カーネル系 IKEv2 は注記のみ | VPP 系の IKEv2 変換は実装済みだが、カーネル系は IKE デーモン連携がなく注記のみ。VPP 系でも証明書ファイルの配置は適用層（ED-01）待ち | IKE デーモン選定＋ホスト設定の描画 |
+| ED-11 | アプリ識別が未設計 | アプリ分類ルールは全プレーンで注記落ち。分類はデータプレーン外（agent 側＋マーキング）という位置づけだが、その設計・実装がない | agent 側分類＋マーキングの別途設計 |
+| ED-12 | 実 `sw_interface_dump` 名前解決は multilink 経路のみ | MultilinkTarget は VPP へ問い合わせて実解決するが、既定経路（ED-01）はプレースホルダ規則のみ | ED-01 で multilink 経路の解決を汎用化 |
+| ED-13 | VPP 再起動時の再投入なし | 設計では agent が VPP 異常終了を検知して保存済み plan を再投入する想定だが、ウォッチドッグは未発見（不在証拠ベース、要確認） | ED-01 の後、ソケット監視＋全再適用ループ |
+| ED-14 | FRR ライブ検証の不足 | サンドボックスでは権限不足で FRR デーモンを起動できず、生成設定のライブ投入＋読み戻しは未記録（`vtysh -C` の構文受理まで） | VM の FRR へ生成済み OSPF＋静的設定を投入し読み戻す |
+| ED-15 | リンクモニタの Edge 実装なし | Backend はリンクモニタ文書を持つが、変換 verb がなく、agent に WAN リンク監視（プローブと状態報告）がない | 監視設計（対象・間隔・報告先）＋変換と実行時（ML-07 と関連） |
+| ED-16 | Edge Loopback 機能がない | 原典の「拠点ごとの到達可能な loopback を Interfaces のアクションから追加」は未実装。loopback はトンネル／NAT の内部機構としてのみ存在 | デバイス単位の loopback verb＋Frontend アクション |
+| ED-17 | AI ネットワークヒーリングなし | 原典のトンネル AI ヒーリングに相当するものは全コンポーネントにない | 監視系（ED-15/ML-07）の後に範囲を切った設計 |
+
+## Multilink
+
+| ID | 項目 | 現状と理由 | 解除条件 |
+|---|---|---|---|
+| ML-01 | プラグインの実トラフィック検証 | 制御面・CLI・バイナリ API・full sync／noop／撤回は実 VPP で確認済みだが、転送・カウンタ増減・強制方向・トンネル loopback のトラフィック・品質再選択・キャリアダウン切替は未観測（値は全て0のまま） | ED-02 の VM 構成（2リンク＋トラフィック源） |
+| ML-02 | IPv6 は対象外 | attach は `ip4` のみ。原典 fwabf に合わせた範囲 | 原典が広げるか、新規要件 |
+| ML-03 | ポリシー単位の品質上書きなし | 要件表はプラグイン全体（実行時差し替え可）。ポリシー単位の上書きは .api 表面にない | ルール単位の閾値が要る運用要件 |
+| ML-04 | 単一 Mutex の簡略化 | 設計の worker 別シャードではなく、フレーム毎に1回の単一 Mutex。マルチコアのスループット影響は未測定 | ML-01 の性能結果で競合が見えたら |
+| ML-05 | 既知の逸脱: 輸送 loopback の誤分類 | PSK/IKEv2 の輸送 loopback が plan 上 BVI になるため、attach 集合で switch BVI に分類され得る。原典は peer-tunnel として除外 | 輸送 loopback と switch BVI を区別する修正 |
+| ML-06 | CLI トランスポートの制限 | この VPP ビルドには ACL 作成と統計リセットの CLI がなく、CLI 経路は精密なエラーを返す。完全なのはバイナリ API 経路のみ | VPP ビルド側に CLI が生える以外はなし（見える化済み） |
+| ML-07 | 品質値の供給源（モニタ）がない | ml-core／プラグインは loss/RTT/jitter を消費するだけで、ICMP プローブ等の生成側がどの crate にもない。値は外部から `fwabf quality` 等で入れた時だけ変わる | agent 側プローバ（トンネル loopback／WAN 次ホップ宛て）をバイナリ API で供給（ED-15 と関連） |
+
+## 運用・デプロイ
+
+| ID | 項目 | 現状と理由 | 解除条件 |
+|---|---|---|---|
+| OP-01 | reflexion 自体のデプロイ未決 | 本番の置き場所（無料ドメイン／無料 VPS 等）は未決で、「デプロイは最後に考える」が本人決定 | Phase 6 の後に本人が決定 |
+| OP-02 | Rust 管理側の Ansible がない | Rust Backend の導入は手作業（ビルド＋設定＋起動）。ある Ansible は Node 参照実装用と Edge 用のみ | OP-01 の決定、または再現導入の必要 |
+| OP-03 | aikonlee Ansible の実ホスト通し | 参照環境側: setup-26.04.yml はコンテナのパッケージ層まで、teardown.yml は構文のみ。setup-24.04 は実地済み | 実ホスト／新規 VM で各1回（参照環境のため優先度低） |
+| OP-04 | Edge teardown の実地未記録 | Edge Ansible は setup の初回実地（2026-12-05）までで、teardown の実行記録がない（要確認） | Phase 6 後に VM で teardown を実行 |
+| OP-05 | VPP は master daily の pin | 27.02-rc0 の daily を pin＋hold 中。27.02 正式後は fdio/2702 への切替と再 pin が必要。プラグインのツリー内ビルドも 27.02 専用 | fdio/2702 に 27.02 が出たら |
+| OP-06 | 秘密情報の本番運用なし | Backend の既定秘密鍵は開発用プレースホルダ。「実値を設定せよ」以上の供給・ローテーション・拒否チェックがない | OP-01＋堅牢化パス |
+| OP-07 | インストール媒体・イメージなし | ISO インストーラ、仮想アプライアンス（VMware/KVM/VirtualBox）、ダウンロード配布（チェックサム付き）がない。導入経路はソースビルド＋Edge Ansible のみ | OP-01 の後、イメージ／梱包スライス |
+| OP-08 | ベアメタルの経路なし | Edge Ansible は Ubuntu 26.04 の VM 前提を assert する。実機（実 NIC、インストーラ、シリアル）での通しはない | 実機1台での通し（ED-02 と大半共有） |
+| OP-09 | デバイスのアップグレード機構なし | Backend の `upgdSched` は文書の保存のみ。agent/OS のアップグレード取得・適用・検証や版数互換ポリシーはない | OP-01＋アップグレード設計（配布元、署名、ロールバック） |
+
+## プロジェクト・プロセス・ライセンス
+
+| ID | 項目 | 現状と理由 | 解除条件 |
+|---|---|---|---|
+| PP-01 | ★golden master 由来の AGPL 判断 | Backend/Frontend は「API 契約への独立実装」として Apache-2.0。ただし golden master は fork の AGPL OpenAPI から機械生成。LICENSING.md 自身が曖昧点として記録し、保守的代替は AGPL へ寄せること | 維持者のリスク判断（現姿勢の受容か AGPL フォールバックか） |
+| PP-02 | Phase 0 の実物確認2件 | (a) 原典 flexiEdge 実機のベース Ubuntu 版数、(b) 本人の過去の flexiEdge 試行でデバイス接続まで通ったか。どちらも本人の確認待ちのまま。VM アプライアンス経由の Phase 6 で (a) は実質不要になった可能性あり（要確認） | 本人へ確認（(a) は不要化の確認から） |
+| PP-03 | ドキュメントの陳腐化 | multilink 設計の状態行は「D5 未着手」のまま、Edge Ansible README と user-guide §2 は「実 VM の通し未実施」のまま（2026-12-05 に初回実行済み）。internal-design §4 の UI 認証要約も一部がパッチ18 前 | Phase 6 の結果が固まった後のドキュメント更新パッチ |
+| PP-04 | golden master の整形候補 | 生成器を壊した形（`GET /version` の operationId 欠落、`AppIdentification` の `_id`/`id` 衝突、enum の YAML 汚染9件）は実測優先で据え置き。生成への回帰（BE-02）を塞いでいる | 仕様整形＋両 Node Backend での再検証の決定 |
+| PP-05 | 参照資産の未読・未比較 | 本人の旧 React UI の `prompt.md`（未精読）と、hirino fork と公式の差分（未確認）。React UI は「参考にしない」決定済みで、両方とも目的を失っている | 履歴の完結を求める場合のみ。wontfix でのクローズを推奨 |
+| PP-06 | 脆弱性報告の窓口なし | 原典には security 連絡先と開示フローがあるが、reflexion には SECURITY.md も公開窓口もない | 維持者が実際に見られる連絡経路で SECURITY.md を書く |
+| PP-07 | リリースノート／互換表なし | 版数の pin は各文書に散在するが、reflexion 自体のリリース手順・互換マトリクス・変更履歴の規律がない | 初回タグ付きリリース（置き場所はドキュメントサイトが自然） |
+| PP-08 | 動画教材なし | 原典 Academy の動画レッスンに相当するものはない | 動画を作る明示決定のみ。優先度は最低 |
+
+## 解決済み（再掲しないための付録）
+
+古い記述で「未決・未検証」と出てくるが、後の節で閉じたもの:
+認証の実挙動（ログイン経路、Refresh-JWT、APIKEY 単独は401）、
+aikonlee 版のベース化、登録バリデーションと captcha の前倒し、
+`numberSites` への改名、DB の方式決定と SQLite 同梱、Phase 1b/1c、
+Phase 2/2.5、Phase 3 の全範囲（155操作・実時間読み取り8操作・SMTP・
+PostgreSQL 実地）、Frontend↔Rust Backend の合格確認、
+Agent↔Node のライブ相互接続、zlib+base64 圧縮、増分 verb の収束、
+VPP 版数の確定、FRR→VPP 伝達の確定（linux-cp）、制御／データプレーン
+選択式、カーネル系変換、multilink D1〜D5、ライセンス配置、
+agent ローカル Web UI（パッチ17/18）、fwagent CLI パリティ（パッチ19）、
+Edge Ansible の初回実地で見つけたバグ2件（パッチ15/16）。
+詳細な対応表は英語版の付録を参照。

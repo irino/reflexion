@@ -1,0 +1,687 @@
+# reflexion open items
+
+Consolidated register of everything in reflexion that is deferred,
+undecided, unimplemented, intentionally different from the original
+flexiWAN surface, or implemented but not yet validated where it
+matters. This document is the single list to work from; older
+documents and the maintainer journal (`PLAN.md`, outside this
+repository) mention many of these items in passing, and several of
+those mentions are stale.
+
+Compiled: 2026-12-05, from `PLAN.md` (all sections including the
+2026-12-05 appendices), this repository's docs (`architecture.md`,
+`internal-design.md` including the section 4 fwagent CLI parity
+table, `user-guide.md`, `LICENSING.md`, the Phase 5 design and
+multilink design documents, `golden-master-decisions.md`), source
+markers (`TODO`/`FIXME`/`unimplemented`/`not supported`/`deferred`/
+`placeholder`) in the first-party sources, and a page-by-page walk
+of the flexiWAN 6.5.1 documentation (see "Documentation-walk
+findings" integrated into the areas below; the walk's coverage
+table lives in the separate reflexion documentation site
+repository).
+
+How to read an entry:
+
+- **Missing / deferred / undecided / validation pending** is stated
+  in the entry itself; entries flagged `intentional-deviation` are
+  conscious, documented differences from the original, kept here so
+  parity audits do not rediscover them as surprises.
+- **Why deferred** records the reason at the time; **What unblocks
+  it** is the smallest next step that closes the item.
+- Confidence `needs coordinator check` means the evidence is
+  ambiguous or split between sources; those entries say what to
+  check. Do not act on them blindly.
+
+Counts (2026-12-05): Backend 7, Frontend 5, Agent 9, Edge and
+dataplane 17, Multilink 7, Deployment and operations 9,
+Project/process and licensing 8 — 62 open entries, plus a resolved
+appendix. The two items that gate almost everything else on the
+edge side are **AG-01** (registration still sends placeholder
+interfaces) and **ED-01** (no generic real PlanTarget: the shipped
+daemon persists plans through `FileTarget` only).
+
+---
+
+## Backend
+
+### BE-01 — Live captcha verification against a key-configured backend never performed
+- Missing: End-to-end Turnstile check with real `CAPTCHA_KEY` + site key set. Code exists
+  (frontend widget + backend `captcha.rs` verification, fail-closed).
+- Evidence: PLAN §5.16 — "live captcha verification (against a Backend configured with CAPTCHA_KEY and a site key) has not been performed; to be done when the environment is rebuilt"; verify-full `backend/src/captcha.rs`, `docs/golden-master-decisions.md` item 20.
+- Why deferred: Needed a rebuilt environment with real keys; local work used `CAPTCHA_ENFORCED=false`.
+- Unblocks: A backend instance configured with a Turnstile key pair + one login/register run.
+- Confidence: high.
+
+### BE-02 — api-client scope is only auth + one read; no typed coverage of the other ~150 operations
+- Missing: Typed client methods/models-in-use for the rest of the golden master. Models/transport
+  are reusable, but callable surface is login/register/verify-account/public-config/`list_devices` only.
+- Evidence: `docs/internal-design.md` §2 — "Scope today is the authentication surface plus an authenticated read (`list_devices`)"; `api-client/src/client.rs` (only those 5 async methods).
+- Why deferred: Phase 1b deliberately hand-wrote the minimum proven by the frontend; generators (progenitor/typify) failed on the golden master.
+- Unblocks: A consumer needing more operations (backend contract tests, a second client, mobile/desktop work).
+- Confidence: high.
+
+### BE-03 — No generated-OpenAPI / CI diff of the Rust backend against the golden master
+- Missing: PLAN §6 step 2 proposed utoipa-generated OpenAPI diffed in CI against the golden master.
+  No such generation/diff was found; compatibility is instead held by `tests/contract.rs` + `tests/agent_e2e.rs`.
+- Evidence: PLAN §6 "the Rust side generates an OpenAPI (with utoipa or similar) and detects diffs against the golden master in CI"; `docs/internal-design.md` §1 lists contract tests, no OpenAPI generation.
+- Why deferred: Contract-test route was chosen in practice during Phase 3; generation route never landed.
+- Unblocks: Decision to either implement the diff or formally drop §6 step 2.
+- Confidence: needs coordinator check (absence-of-evidence finding).
+
+### BE-04 — Documented Phase 3 approximations still in place (minor, non-blocking)
+- Missing: (a) policy `/meta` returns empty object; (b) appstore catalogue empty until seeded;
+  (c) `members options` is a static set copied from the fork; (d) vrrp status returns saved state
+  or `Initialize`; (e) device `logs` filter is not resolved through installed-app lookup;
+  (f) LTE `reset` is dispatched synchronously, not queued through the broker;
+  (g) mailer `mailerService` well-known shorthand not reproduced (host/port only).
+- Evidence: PLAN §5.23 "documented as an approximation…", §5.25 "documented as an approximation: the logs filter is…; the LTE reset is dispatched synchronously instead of being queued through the broker", §5.26 "mailerService… is not reproduced… documented as an approximation".
+- Why deferred: Accepted approximations to close Phase 3 coverage (155/155 operations) without reproducing Node-internal mechanics.
+- Unblocks: A real consumer/operator hitting one of these paths, or a parity audit against the fork.
+- Confidence: high (that they are approximations; whether each still matters needs coordinator check).
+
+### BE-05 — SQLite standalone form: IMPLEMENTED, but no packaged/operational deployment for it
+- Missing: Not the code — the store is dual-backend (`PgPool`/`SqlitePool`, default
+  `sqlite://reflexion.db`, bundled libsqlite3) and contract+E2E tests pass on both.
+  What is missing is any deployment packaging/runbook for the standalone form (see OP-02:
+  no Rust-backend Ansible at all) and any scale/statistics-ingest validation under the
+  single-writer constraint noted in PLAN §5.1.
+- Evidence: PLAN §5.1 design constraints + §5.17/§5.28 (SQLite tests all passing);
+  `docs/user-guide.md` §1.1 store selection; `backend/src/store.rs`.
+- Why deferred: Design constraints were applied from Phase 1; operational proof was never a Phase gate.
+- Unblocks: A standalone install actually being deployed/operated.
+- Confidence: high on implementation status; needs coordinator check on whether operational validation is wanted.
+
+---
+
+
+### BE-06 — The Rust backend has no TLS listener (HTTPS is config-only)
+- Missing: The shipped backend binds plain HTTP on `httpPort` (default 3000) only. `httpsPort` (3443) exists in configuration defaults, inherited from the Node backends, but no TLS listener is started; the frontend's and agent's default server URLs still point at the Node backend's `https://localhost:3443`.
+- Evidence: `backend/src/main.rs` (single `axum::serve` HTTP bind), `backend/src/config.rs`; found in the 2026-12-05 ground-truth pass.
+- Why deferred: Development ran on loopback/trusted segments; TLS termination was never sliced.
+- Unblocks: A decision — native TLS in the backend, or a documented reverse-proxy deployment pattern (ties into OP-01/OP-02).
+- Confidence: high.
+
+### BE-07 — No operation-by-operation audit that the backend route set equals the golden master's 155 operations
+- Missing: The route table is close to the golden master (102 `.route()` entries covering roughly 155+ method+path operations, including four non-golden routes), but equality has never been mechanically proven, and the contract tests sample flows (11 contract flows + 1 agent E2E) rather than exercising every operation.
+- Evidence: `backend/src/app.rs` route count vs `reference/golden-master.yaml`; `backend/tests/contract.rs`, `backend/tests/agent_e2e.rs`.
+- Why deferred: The frontend-as-reference-client strategy carried compatibility during Phase 3; an exhaustive audit was not a gate.
+- Unblocks: A scripted route-vs-golden-master diff, then closing or recording each delta (related to BE-03).
+- Confidence: high.
+
+## Frontend
+
+### FE-01 — Mobile target deferred (platform shell separation only)
+- Missing: Dioxus mobile (iOS/Android) build/target. Initial targets are Web + desktop (WebView shell) only.
+- Evidence: PLAN §0 item 9 "mobile comes later", §3.1 "mobile is out of the initial scope… only the shell separation is preserved", §4 Phase 2.
+- Why deferred: Explicit user decision 2026-11-27; web+desktop first.
+- Unblocks: User re-prioritising mobile; shell separation is already kept.
+- Confidence: high.
+
+### FE-02 — Rich per-field editors for loosely-typed collections not implemented
+- Missing: Path-selection/QoS/firewall policies, IPsec peers, app identifications, VRRP groups,
+  jobs, app store, invoices are shown as named collections with raw-JSON detail only.
+- Evidence: `docs/user-guide.md` §5.3 "rich per-field editors for those are not implemented"; `docs/internal-design.md` §3 (second tier is "a deliberate staging choice"); `docs/user-guide.md` §4.
+- Why deferred: Deliberate staging; golden master is the authoritative shape for those resources.
+- Unblocks: Operator need / a frontend-polish phase.
+- Confidence: high.
+
+### FE-03 — Desktop build not compile-verified in the Muse VM (CI-only)
+- Missing: Local desktop (`--features desktop`) compile check; the VM could not install GTK/WebKit
+  dev packages (libzstd conflict), so verification was pushed to GitHub Actions CI.
+- Evidence: PLAN §5.12 (session-expiry slice) "desktop compile verification was left to CI (unverified in this VM)"; §5.15 same note for Phase 2.5.
+- Why deferred: Environment limitation, not code.
+- Unblocks: CI result, or a host with GTK/WebKit dev libraries.
+- Confidence: needs coordinator check (CI may already cover it — do not re-add as a code task).
+
+---
+
+
+### FE-04 — The frontend does not use the shared api-client crate
+- Missing: The architecture's three-layer split assumed the frontend consumes the typed `api-client` crate. In the shipped code the frontend carries its own duplicate client and models (`frontend/src/api.rs`, `frontend/src/models.rs`) and does not depend on `api-client` at all; the crate is used by the backend's tests as a dev-dependency.
+- Evidence: `frontend/Cargo.toml` (no api-client dependency); `docs/architecture.md` section 1 and `docs/internal-design.md` sections 2-3 imply the opposite.
+- Why deferred: The frontend was built first, against the Node backends, before the crate existed in its final shape; the duplication was never reconciled.
+- Unblocks: A refactor slice moving the frontend onto the crate (which first needs BE-02's wider coverage), or a documented decision to keep the duplication and correct the architecture docs.
+- Confidence: high.
+
+### FE-05 — Management dashboards parity: only summary counters exist
+- Missing: The original's dashboards (network connectivity view, world map, traffic PPS/BPS dashboards) have no reflexion equivalent. The frontend has an organization summary with counters, and the backend computes per-device/aggregate rx/tx bps/pps series from stored statistics, but no dashboard screens present them.
+- Evidence: flexiWAN docs walk, Management > Dashboards (Network Connectivity; World Map; Traffic PPS/BPS); `frontend/src/app.rs` View set (Summary is counters); `backend/src/resources.rs` organization summary; `backend/src/generic.rs` bps/pps aggregation exists server-side.
+- Why deferred: Phase 2/3 prioritised the resource surface over presentation dashboards.
+- Unblocks: A frontend slice for statistics dashboards (the server-side aggregation already exists); a world map additionally needs device coordinates presentation (the `coords` device sub-resource exists).
+- Confidence: high.
+
+## Agent
+
+### AG-01 — Registration payload: real interface auto-detection has NOT landed (placeholder interfaces) ★ core item
+- Missing: `register` still sends two dummy interfaces
+  (`pci:0000:00:00.00`/`dummy0`/`driver:"dummy"`, `pci:0000:00:01.00`/`dummy1`) and a hard-coded
+  `ip_list: "127.0.0.1"`, instead of the host's real interface inventory (PCI/USB/VLAN devIds, driver, IPs).
+  Note the split: the local UI's Interfaces page *does* show a real inventory (`sysinfo.rs`), and
+  approval requires ≥2 interfaces + a device name — the dummies were shaped only to pass those gates.
+- Evidence: `edge/agent/src/client.rs` module fn doc — "the single dummy interface sent here is a placeholder until real interface discovery lands" (code now sends two dummies, same doc intent); `docs/internal-design.md` §4 `client.rs` — "Registration currently sends placeholder interface entries; real interface discovery has not landed yet"; `docs/user-guide.md` §3 — same; PLAN §5.17/§5.18 UI residuals "real interface detection at registration time (a long-standing leftover… the registration payload is still a placeholder)".
+- Why deferred: Carried since Phase 4; UI inventory work (patches 17/18) did not wire it into `client::register`.
+- Unblocks: Wiring the `sysinfo` inventory (or equivalent probing) into `register`/`register_with_machine_id`, with devId formatting matching backend validation.
+- Confidence: high.
+
+### AG-02 — `REFLEXION_AGENT_STATE` is set by the systemd units but never read by the agent
+- Missing: Both unit templates export `Environment=REFLEXION_AGENT_STATE=%S/reflexion-agent`, but no
+  Rust source reads that variable (grep of `edge/agent/src/` = no hits). The agent instead uses
+  `--state-dir` or the hard default `/var/lib/reflexion-agent` (`main.rs:91`). It happens to coincide
+  with systemd's `%S/reflexion-agent` + `StateDirectory=reflexion-agent` today, so it works by
+  coincidence, not by contract — any StateDirectory rename silently desynchronises the agent.
+- Evidence: `ansible/edge/templates/reflexion-agent.service.j2:15`, `reflexion-agent-ui.service.j2:20`; `edge/agent/src/main.rs` state-dir resolution (flag/default only).
+- Why deferred: Not noted in any doc; found by source grep in this inventory.
+- Unblocks: Either read the env var as the default state dir, or remove it from the units. Small fix.
+- Confidence: high.
+
+### AG-03 — Agent UI: System Checker has no auto-fix
+- Missing: Checker is read-only PASS/WARN/FAIL with advice text; the original flexiEdge checker could fix.
+- Evidence: `docs/internal-design.md` §4 `ui.rs` — "System Checker at `/checker` (read-only; no auto-fix, unlike the original)"; PLAN patch-17 and patch-18 residuals both list "automatic repair (auto-fix)".
+- Why deferred: Explicitly scoped out of patches 17/18.
+- Unblocks: A UI follow-up slice defining which checks are safely auto-fixable.
+- Confidence: high.
+
+### AG-04 — Agent UI: no TLS (plain HTTP only)
+- Missing: The `:8080` setup UI speaks plain HTTP; safety relies on loopback-only bind when no
+  password is set, login+session cookie when one is, and "trusted management segment" positioning.
+- Evidence: `docs/internal-design.md` §4 `ui.rs` — "Plain HTTP only; TLS is out of scope for a setup tool on the management segment"; `docs/user-guide.md` §3.1; PLAN patch-17/18 residuals "TLS".
+- Why deferred: Conscious scope decision for a setup tool, repeatedly re-listed as residual.
+- Unblocks: A requirement to expose the UI beyond a trusted segment.
+- Confidence: high.
+
+### AG-05 — fwagent `configure` tree not implemented (intentional-deviation)
+- Missing: `configure router interfaces create/delete`, `configure router span create/delete`,
+  `configure pppoe interfaces create/delete`, `configure jobs update …` — all report
+  "not supported" with reasons. `configure agent connection recovery stop` reports "not applicable".
+- Evidence: `docs/internal-design.md` §4 parity table (last rows); `edge/agent/src/cli.rs` (~1477–1494) "not supported: …" handlers; PLAN patch-19 "the approach of not implementing the configure tree live and stating the reasons instead".
+- Why deferred: Deliberate — interfaces/spans are owned by the sync engine's declarative translation; a second imperative writer would fight it. No PPPoE subsystem, no local jobs DB exist.
+- Unblocks: Nothing short of reversing that design decision. Listed so parity audits don't rediscover it.
+- Confidence: high.
+
+### AG-06 — Missing subsystems vs the original: applications, LTE/WiFi ownership, connection-recovery watchdog (intentional-deviation)
+- Missing: No container add-on ("applications") subsystem (so `start/stop -a` are no-ops, `show --database applications` reports nonexistent, `add-application` verb → `EdgeError::Unsupported`),
+  no LTE/WiFi ownership, no connection-recovery netplan watchdog.
+- Evidence: `docs/internal-design.md` §4 "Missing subsystems…"; parity rows for `start -a`, `show --watchdog connection`; `edge/agent/src/edge.rs` test asserting `Unsupported("add-application")`.
+- Why deferred: Subsystems not ported; options are accepted and reported not-applicable rather than silently ignored.
+- Unblocks: A product requirement for add-on apps / modem ownership / watchdog recovery.
+- Confidence: high.
+
+### AG-07 — `cli` command is offline-only; `daemon -c/-d` configs accepted but not read; dump breadth not replicated
+- Missing: (a) `reflexion-agent cli … inject_requests` translates/validates but applies nothing to a
+  running daemon (no Pyro RPC exists); `-t` templates are JSON, not the original's YAML.
+  (b) `daemon -c/-d` flags are "accepted and noted, not read".
+  (c) `dump` does not replicate the original's ~100-probe breadth or the keep-last-3 retention.
+- Evidence: `docs/internal-design.md` §4 parity table rows `cli`, `daemon`, `dump`.
+- Why deferred: No-RPC architecture decision (state-dir + stop-flag + systemd instead).
+- Unblocks: Only an operator requirement for live-daemon injection / full fwdump parity.
+- Confidence: high.
+
+### AG-08 — LTE / Linux-owned device types are notes-only in the translator
+- Missing: `add-interface` with LTE/WiFi (Linux-owned) deviceType, and `add-lte`, produce plan
+  `notes` ("deferred to a later slice" / "modem is configured on the host by the applier") — but
+  no applier currently performs that host configuration (see ED-01: the generic real target doesn't exist).
+- Evidence: `edge/agent/src/edge.rs:494` "deviceType {device_type} is Linux-owned; deferred to a later slice"; `edge.rs` `add_lte` note (~3156); module doc "notes: decisions… (deferred device types, DHCP direction, lifecycle verbs)".
+- Why deferred: LTE/WiFi stay kernel-owned by design (tap to VPP); host-side modem config was left to a future applier.
+- Unblocks: The real PlanTarget work (ED-01) plus modem tooling decisions.
+- Confidence: high.
+
+---
+
+
+### AG-09 — Live device-read verbs answer with empty/stub shapes
+- Missing: The backend exposes the device live-read routes (routes, logs, traces, tunnel stats, BGP status, recovery info, interface status/action), and the agent answers the channel verbs — but `get-device-logs` and `get-device-packet-traces` return `[]`, `get-bgp-status` returns `{}`, `get-device-os-routes` returns `[]`, and the LTE/WiFi info verbs return empty shapes. The data is not collected from the host.
+- Evidence: `edge/agent/src/client.rs` dispatch (lines ~331-345 and its tests); `backend/src/app.rs` device sub-resource routes.
+- Why deferred: Phase 3 closed the *backend* side of these 8 operations against the fork's shapes; the agent-side collection was left as stubs.
+- Unblocks: Per-verb collectors on the agent (journal/log read for logs, vtysh for BGP status, VPP trace plumbing for packet traces), each a small slice.
+- Confidence: high.
+
+## Edge and dataplane
+
+### ED-01 — Generic real PlanTarget does not exist: only FileTarget (+ MultilinkTarget for multilink lines) ★ core item
+- Missing: The default sync engine (`SyncEngine::with_options`, used by `run`) is built on
+  `FileTarget`, which only persists `plan-current.txt` (stage+fsync+rename) and resolves interface
+  names by a placeholder convention (`dev_id` with `:`/`.` → `-`). There is no target that executes
+  a plan's `vpp_cli` lines, generic `vpp_api` lines (ACL plugin / NAT44), `frr_config`,
+  `routing_yaml`/`system_config`, `host_config`, or `host_commands` against a live system.
+  `MultilinkTarget` is real but only for the multilink section, delegating all other sections to its
+  inner `FileTarget`.
+- Evidence: `edge/agent/src/sync.rs` FileTarget + trait doc — "the seam the VPP binary-API / vtysh target plugs into later"; `docs/internal-design.md` §4 `sync.rs` — "`FileTarget` is the bundled target… the seam the physical targets plug into"; phase5-design §11.6 "the physical targets (…) go in together with Phase 6"; phase5-design final leftover list "a physical PlanTarget for each section (VPP binary API, vtysh, vtyctl apply, host command execution)".
+- Why deferred: Phase 5 built translator + engine + multilink target in-sandbox; physical targets were explicitly Phase 6 work.
+- Unblocks: Phase 6 implementation time on a real VM (ED-02).
+- Confidence: high.
+
+### ED-02 — Real-traffic / real-VM validation (Phase 6) — the umbrella open item ★ core item
+- Missing, as sub-items (all need a real VM/hardware, most need a LAN peer the current VM lacks —
+  its LAN NIC is an internal network with no counterpart, link down):
+  - ED-02a End-to-end traffic through the edge (forwarding, NAT, tunnels) — never observed.
+  - ED-02b Multilink under traffic: per-packet counters moving, enforcement direction, fallback
+    under traffic, quality-driven re-selection, carrier-down failover. Sandbox traffic injection
+    was blocked (tap `TUNSETIFF` not permitted; packet-generator stream syntax rejected on both
+    26.06 and 27.02), so only ml-core unit tests + live control plane were verified.
+  - ED-02c DPDK PMD binding: `dpdk_mode=vm-nic` (vfio-pci whitelist) on a real/VM NIC.
+  - ED-02d FRR live application: generated FRR text applied via vtysh to a *running* FRR and read
+    back (in-sandbox only `vtysh -C` syntax acceptance was reached; daemons couldn't run under
+    the sandbox's capability limits).
+  - ED-02e `FRR_NAME_PREFIX` on hardware: the constant `"flexiwan"` (from the original's
+    `frr.config_prefix`) is assumed, not confirmed on a real device.
+  - ED-02f zebra-rs YAML live readback beyond a static route (OSPF/BGP/prefix/policy YAML —
+    see ED-04).
+  - ED-02g zebra-rs apt repository end-to-end via `apt` on a real VM (see ED-05).
+  - ED-02h Edge Ansible full run + generated-plan VPP CLI syntax check on a real 26.04 VM —
+    partially overtaken by the 2026-12-05 first VM run (playbook ran, bugs 15/16 found/fixed,
+    backend+agent+apply path verified), but the verify-full docs still carry the pre-run status
+    (see Appendix note) and the dataplane-traffic parts above remain undone.
+- Evidence: `README.md` Project status — "What remains is Phase 6: verification on real hardware / a real VM — actual traffic through the multilink node, DPDK on physical NICs, the Edge Ansible run end to end"; `docs/user-guide.md` §5.3; phase5-design §9/§10; PLAN §5.38 "verification on real hardware is Phase 6", §5.52 (FRR vtysh cross-check not performed), multilink D3/D4 notes (traffic injection blocked; "leftovers handed to real hardware: forwarding and counter verification under real traffic, real-NIC/DPDK forwarding, real traffic over tunnel loopbacks, failover on carrier down").
+- Why deferred: Sandbox cannot do tap/DPDK/real-NIC traffic; the user's VM work only started 2026-12-05 and its LAN segment has no peer yet.
+- Unblocks: A LAN peer (second VM/host on the internal network), `vm-nic` PCI passthrough config, and Phase 6 run time.
+- Confidence: high for a–g; ED-02h = needs coordinator check (how much of the 2026-12-05 run closes it).
+
+### ED-03 — Generic VPP binary-API generated client (beyond multilink) not built
+- Missing: The 2026-12-02 decision was to generate a client from the pinned VPP's `.api.json`
+  (only the commands used) with a hand-written Unix-socket transport. What exists today is only
+  the fwabf-specific client (`vppapi.rs`/`fwabf.rs`, for the multilink plugin, incl. its
+  `sw_interface_dump` call). The plan's generic `vpp_api` section (ACL/NAT44 operations rendered
+  as text lines) has no executor, and `vpp_cli` lines have no vppctl-batch executor either.
+- Evidence: phase5-design §11 item 2 + §11.6; PLAN §5.48 (decision B) vs §5.49 "the remaining applier work is the physical PlanTarget (VPP binary-API client generation + vtysh application + host_config application)"; `docs/internal-design.md` §4 (`multilink.rs`/`vppapi.rs` are the only VPP-API client described).
+- Why deferred: Same Phase 6 coupling as ED-01.
+- Unblocks: ED-01 implementation; the .api.json generation approach is already decided.
+- Confidence: high.
+
+### ED-04 — zebra-rs targets: `system_config` / `routing_yaml` one-document apply + readback not built, and only a static route ever verified live
+- Missing: (a) No real target assembles `routing_yaml` (+ `system_config` for cradle) into one
+  document, runs `vtyctl apply --filename`, and verifies by `show running-config` readback.
+  (b) Live verification to date covers only a static-route YAML; OSPF, BGP, prefix-set/policy,
+  and the un-mappable knobs that the translator drops to `notes` (send-community, keepalive,
+  multipath-relax, priority, custom lines, route-map redistribution) have never been read back
+  on a real zebra-rs.
+- Evidence: PLAN §5.50 "cross-checking the YAML form on real hardware… is Phase 6"; §5.52 + phase5-design §12.2 (static route applied + read back in a 26.04 container; "readback is required, because the apply exit code alone cannot decide the result"); phase5-design §11.7 "cross-checking on real hardware is Phase 6".
+- Why deferred: Container verification was the Muse-side limit; full readback needs the VM.
+- Unblocks: ED-01/ED-02 with `--plane zebrars` on the VM.
+- Confidence: high.
+
+### ED-05 — zebra-rs apt-repo: end-to-end `apt` install on a real VM not yet confirmed
+- Missing: In the sandbox, `apt` could not fetch the zebra-rs repo through the proxy redirect, so
+  verification used directly-downloaded `.deb`s. The playbook's keyring+deb822+pin flow has not
+  been run end-to-end by apt on a real VM.
+- Evidence: PLAN §5.52 "an end-to-end apt run on a real VM is a Phase 6 leftover"; phase5-design §12.2 same.
+- Why deferred: Sandbox proxy limitation.
+- Unblocks: One Edge Ansible run with `edge_control_plane=zebrars` on the VM.
+- Confidence: high.
+
+### ED-06 — zebra-rs apt-repo patch version bump (26.12.1 / cradle-rs 1.1.10): confirmation status ambiguous
+- Missing: Confirmation that the *patch* (as pushed) carries the bump. PLAN §5.52 says the working
+  copy was bumped to zebra-rs 26.12.1 / cradle-rs 1.1.10 after measuring the repo, but
+  `phase5-zebrars-apt-repo.patch` (generated 22:03) did **not** contain it and "the patch would
+  need to be regenerated before pushing (or the versions bumped after applying it)". However, the verify-full tree itself shows 26.12.1 /
+  1.1.10 everywhere (`docs/user-guide.md` §2.1, `ansible/edge/README.md`, architecture docs),
+  suggesting the bump did land in the final tree.
+- Evidence: PLAN §5.52 (both halves, quoted above); verify-full docs as cited.
+- Why deferred: Bookkeeping gap between patch generation and the later tree, not a code gap.
+- Unblocks: Coordinator diffing the pushed remote HEAD's `group_vars/all.yml` pins against 26.12.1 / 1.1.10. Do NOT re-do the bump blindly.
+- Confidence: needs coordinator check.
+
+### ED-07 — Kernel dataplane: QoS and multilink are notes-only
+- Missing: On `kernel` (and `cradle`) planes, QoS policies and multilink policies are not rendered
+  at all — the translator counts the un-generated lines into plan `notes`. No `tc` mapping exists.
+- Evidence: phase5-design §12 "the remaining unsupported items (QoS, multilink) are made explicit in the notes as a count of the lines not generated"; §12.1 "remaining unsupported: QoS/multilink (the mapping to tc is designed separately)"; `docs/user-guide.md` §4.2/§5.3; `docs/architecture.md` §6.
+- Why deferred: tc mapping needs its own design; VPP planes were the priority base.
+- Unblocks: A design + implementation slice for tc (HTB/CAKE etc.), if kernel-plane feature parity is wanted.
+- Confidence: high.
+
+### ED-08 — Cradle dataplane: only enablement is wired; no SRv6/EVPN/tunnel verb wiring
+- Missing: For `cradle`, the agent's plan only emits the eBPF enablement (`system_config`:
+  system + per-interface `ebpf: enabled`). No flexiWAN verb is translated into cradle-native
+  SRv6/EVPN behaviour, VXLAN, NAT or policy stages; IPsec tunnels have no cradle form (its
+  comparison doc notes cradle has no ESP, NAT is immature for router use). SRv6 in general was
+  deferred project-wide (ED-09).
+- Evidence: phase5-design §12 / §12.1; `phase5-dataplane-comparison.md` reading points 1–2 ("cradle has two gaps…"); `edge/agent/src/edge.rs` cradle tests (enablement only).
+- Why deferred: Cradle was added as a selectable plane with enablement; native feature wiring was never sliced.
+- Unblocks: A design decision (SRv6/VXLAN-centric tunnels vs kernel-XFRM hybrid) + translator slices.
+- Confidence: high.
+
+### ED-09 — SRv6 deferred project-wide (incl. linux-cp conversion-range question)
+- Missing: SRv6 is out of Phase 5 scope; whether zebra-rs nexthop-object / seg6-encap routes
+  survive linux-cp's conversion into VPP is unverified, and cradle-tee + linux-cp must remain
+  mutually exclusive (double programming).
+- Evidence: PLAN §5.33 user decision "deferred on the premise that SRv6 is not used"; phase5-design §1 (out of scope), §10; `phase5-frr-vpp-sync-findings.md` item 1.
+- Why deferred: Explicit user decision 2026-12-01; flexiWAN's own scope doesn't exercise it.
+- Unblocks: A requirement that uses SRv6 on a VPP plane.
+- Confidence: high.
+
+### ED-10 — IKEv2 on the kernel dataplane is notes-only (no IKE daemon integration)
+- Missing: VPP-plane IKEv2 tunnels are fully translated (profile lines in `vpp_api`), but on
+  kernel/cradle planes an ikev2 tunnel renders only a note — it needs a userspace IKE daemon
+  (e.g. strongSwan) integration that doesn't exist. Also on the VPP plane, IKEv2 certificate
+  *files* are noted as "provisioned on the host by the applier" — and that applier doesn't exist yet (ED-01).
+- Evidence: `edge/agent/src/edge.rs` (~1434) "ikev2 tunnels need a userspace IKE daemon on the kernel data plane; not generated"; (~1112) certificate-provisioning note; phase5-design §12.1 "ikev2 is… notes only".
+- Why deferred: PSK/none modes covered the base; IKE daemon coupling was left as a later slice (original slice-2 note).
+- Unblocks: IKE-daemon selection + host-command/config rendering for the kernel plane.
+- Confidence: high.
+
+### ED-11 — Application identification / classification is not designed into any plane
+- Missing: App-ID rules fall to plan `notes` on every plane (VPP and kernel alike); the design
+  position is that classification belongs outside the dataplane (agent-side classification +
+  marking), but that agent-side piece has no design or implementation.
+- Evidence: phase5-design §1 (out of scope) "application identification (outside the dataplane; designed separately as agent-side classification + marking)"; `edge.rs` app-classification notes (~2202, ~2219); `phase5-dataplane-comparison.md` point 3.
+- Why deferred: Scoped out of Phase 5 from the start.
+- Unblocks: A separate design for agent-side classification/marking.
+- Confidence: high.
+
+### ED-12 — Real `sw_interface_dump` name resolution exists only on the multilink path
+- Missing: `MultilinkTarget::interface_names` does consult VPP (via `vppapi.rs`/`fwabf.rs`,
+  including a real `sw_interface_dump`) and merges over the FileTarget placeholder map, but the
+  *default* engine path (ED-01) still uses only the placeholder convention, and resolution for
+  the generic VPP/FRR sections (dev_id ↔ sw_if_index records, per design §11.5) is not a
+  standalone real target.
+- Evidence: `edge/agent/src/multilink.rs` `interface_names` (fallback + VPP merge); `sync.rs` FileTarget placeholder doc; phase5-design §11 item 5; `docs/internal-design.md` §4 `sync.rs`.
+- Why deferred: Real resolution arrived as a by-product of D5 multilink wiring, not as the general applier.
+- Unblocks: ED-01 (generalise the multilink path's resolution).
+- Confidence: needs coordinator check (exact merge semantics in `multilink.rs:991ff`).
+
+### ED-13 — VPP-restart re-application / agent watchdog not present
+- Missing: The design says the agent should detect a VPP crash and re-apply its saved plan
+  (original's watchdog + `_restore_vpp` equivalent). The Edge Ansible README flags this as
+  "part of the applier work"; no such watchdog was found in the agent sources in this pass.
+- Evidence: phase5-design §2 "when the agent detects an abnormal VPP termination… it re-applies"; `ansible/edge/README.md` — "Re-applying the saved plan after a VPP restart is the agent's own job (VPP API socket watchdog, part of the applier work)".
+- Why deferred: Coupled to the missing real target (ED-01).
+- Unblocks: ED-01, then a socket-watch + full re-apply loop.
+- Confidence: needs coordinator check (absence-of-evidence finding).
+
+### ED-14 — FRR live-daemon verification gap carries into the VM era
+- Missing: Beyond ED-02d: in-sandbox, FRR daemons could not be started at all (cap_net_admin /
+  cap_net_raw / cap_sys_admin absent), so no live load or readback of *any* generated FRR config
+  exists from the sandbox phase; the VM (Dec 5) runs FRR 10.5.1 but a generated-config live
+  apply+readback cycle is not recorded in the sources inspected.
+- Evidence: PLAN §5.52 "the FRR-side vtysh cross-check has not been performed (…Podman cannot be used in this VM)"; alignment record of `vtysh -C` exit-0-only verification.
+- Why deferred: Capability limits in sandbox; VM Phase 6 just started.
+- Unblocks: One apply of a translator-generated OSPF+static config on the VM's FRR with readback.
+- Confidence: needs coordinator check.
+
+---
+
+
+### ED-15 — Link monitors: backend records exist, no edge monitor implementation
+- Missing: The golden master and backend carry link-monitor resources (a fork addition), but no translator verb renders a link monitor and no agent component performs WAN link monitoring (probing a next hop / address and reporting state). The translator's dispatch has no `add-link-monitor` handling.
+- Evidence: flexiWAN docs walk, Management > Link Monitors (How it works; Configuration; Deployment); `backend/src/generic.rs` collection list includes link monitors as documents; `edge/agent/src/edge.rs` dispatch (no link-monitor verb).
+- Why deferred: Never sliced; the multilink work (D1-D5) built the consumer of quality data, not this monitor.
+- Unblocks: A design for the monitor (probe target/interval, where state is reported) plus translator and agent runtime work. Related to ML-07.
+- Confidence: high.
+
+### ED-16 — "Edge Loopback" as a management feature is not separately implemented
+- Missing: The original offers an explicit per-edge loopback (added from the device's Interfaces actions, advertised to other edges over OSPF). reflexion creates loopbacks only as internal machinery (tunnel routing/transport loopbacks, the LAN NAT anchor) — there is no operator-facing edge-loopback configuration flow in the frontend, backend device logic, or translator.
+- Evidence: flexiWAN docs walk, Management > Edge Loopback (Overview; Use Case; Configuration); `edge/agent/src/edge.rs` loopback uses are tunnel/NAT internals (lines ~263-288, ~813-817, ~2624-2652).
+- Why deferred: Never sliced; tunnel loopbacks covered the internal need.
+- Unblocks: A device-level loopback verb + frontend action, reusing the translator's loopback machinery.
+- Confidence: high.
+
+### ED-17 — AI-based network healing is absent
+- Missing: The original's tunnel AI healing (automatic remediation of degraded tunnels) has no reflexion counterpart in any component.
+- Evidence: flexiWAN docs walk, Management > AI Based Network Healing (Overview; Tunnel AI Healing); no healing subsystem in backend/agent sources.
+- Why deferred: Never sliced; depends on monitoring inputs that are themselves open (ED-15, ML-07).
+- Unblocks: Monitoring first, then a scoped design.
+- Confidence: high.
+
+## Multilink
+
+### ML-01 — Real-traffic verification of the plugin (D4 proper) is the only thing left — and it is entirely open
+- Missing: Packet-level verification on a real VM: forwarding through `reflexion-fwabf`,
+  counter increments (policy matched/applied/dropped/fallback; label hits/misses/enforced_*),
+  enforcement direction, tunnel-loopback traffic, quality-driven re-selection, carrier-down failover.
+  Control plane, CLI, binary-API round-trip, full-sync/no-op/revoke cycles were all verified live
+  against extracted VPP 26.06 and pinned 27.02 in the sandbox — with all counters at 0.
+- Evidence: PLAN D3 note ("traffic injection is blocked in this sandbox… leftovers handed to real hardware"), D4/D5 notes ("all that remains is the real-traffic verification on the user's VM, shared with the main body of D4 (including counter movement and quality-driven re-selection)"); `edge/vpp-plugin-multilink/README.md` (~108–114); multilink design status header (stale — still says "D5 open", see PP-03).
+- Why deferred: Traffic injection is impossible in the sandbox (see ED-02b).
+- Unblocks: ED-02 VM setup with two interfaces/links and a traffic generator or peer.
+- Confidence: high.
+
+### ML-02 — IPv6 multilink is out of scope
+- Missing: Policies attach `ip4` only; there is no IPv6 attach/forwarding path.
+- Evidence: multilink design §1/§2 — "IPv6 is out of scope until the original grows it or a separate requirement appears"; `docs/architecture.md` §7 "Policies attach to interfaces (IPv4 only)".
+- Why deferred: Matches the original fwabf.
+- Unblocks: Original growing IPv6, or a new requirement.
+- Confidence: high.
+
+### ML-03 — Per-policy quality-requirement overrides are not in the plugin API surface
+- Missing: Requirement profiles are global/plugin-level (`fwabf quality-requirements`, runtime-replaceable);
+  a per-policy override was noted as "a possible later extension and is not in the .api surface yet".
+- Evidence: multilink design §3 (quality policy) final paragraph.
+- Why deferred: Global G.1010-derived table was sufficient for D1–D5.
+- Unblocks: An operator need for per-rule thresholds.
+- Confidence: high.
+
+### ML-04 — Plugin data path uses a single global mutex (recorded simplification)
+- Missing: The design's per-worker sharding was not implemented; plugin state sits behind one
+  mutex taken once per frame. Throughput impact on multicore is unmeasured (and unmeasurable
+  until ML-01 traffic exists).
+- Evidence: `docs/internal-design.md` §7 — "a recorded simplification of the design's per-worker sharding (design section 4, D3 notes)"; PLAN D3 note (same, with revisit condition "revisit if multicore throughput becomes a problem").
+- Why deferred: Simplicity/safety for D3; revisit only if multicore throughput becomes a problem.
+- Unblocks: ML-01 performance results showing contention.
+- Confidence: high.
+
+### ML-05 — Known deviation: PSK/IKEv2 transport loopbacks can be misclassified as switch BVIs in attach sets
+- Missing: Attach-set derivation (design §2.3) can classify a PSK/ikev2 transport loopback —
+  which is a BVI on the plan — as a switch BVI, whereas the original excludes it as a peer-tunnel.
+- Evidence: PLAN D5 note — "one known deviation: a PSK/ikev2 transport loopback is a BVI in the plan, so it can be classified as a switch BVI; the original excludes it as a peer-tunnel. Recorded in the design doc, §2.3".
+- Why deferred: Recorded as a known deviation during D5; not fixed in that slice.
+- Unblocks: A translator/target fix distinguishing tunnel transport loopbacks from switch BVIs.
+- Confidence: high.
+
+### ML-06 — CLI transport cannot create ACLs / reset stats on this VPP build (binary API is the only full path)
+- Missing: The `vppctl` (CLI) fallback transport returns precise errors for ACL creation and
+  stats reset (those CLIs don't exist on the pinned build); only ACL-less policies work fully
+  over CLI. This is a limitation to keep visible, not a bug.
+- Evidence: PLAN D5 note; `docs/internal-design.md` §4 `multilink.rs` — "CLI transport for bring-up, which cannot create ACLs on this VPP build and says so".
+- Why deferred: VPP build limitation; binary API is the primary transport by design (§5.3).
+- Unblocks: Nothing on reflexion's side unless the VPP build gains those CLIs.
+- Confidence: high.
+
+---
+
+
+### ML-07 — No monitor feeder for multilink quality values (no ICMP probing)
+- Missing: ml-core and the plugin *consume* per-interface loss/RTT/jitter, but nothing in the agent, ml-core, or plugin *produces* those values: there is no ICMP prober, WAN monitor, or tunnel-stats feeder. Quality values only change if an external caller invokes `fwabf quality` / `fwabf_quality_set`. The design describes monitor-fed ICMP measurements as the model.
+- Evidence: `edge/ml-core/src/lib.rs` (quality inputs are fed via `set_quality`-style calls); `edge/vpp-plugin-multilink/src/control.rs::set_quality`; multilink design sections 2.4/9.2; the 2026-12-05 ground-truth pass found no probe code in any of the three crates.
+- Why deferred: D1-D5 built and verified the decision engine and transports; the feeder was design text, not a slice.
+- Unblocks: An agent-side prober (per tunnel loopback / WAN next hop) feeding the plugin over the binary API on the statistics cadence. Related to ED-15.
+- Confidence: high.
+
+## Deployment and operations
+
+### OP-01 — reflexion's own deployment is undecided / deferred
+- Missing: No decision on how/where reflexion itself is deployed in production: free domain /
+  free VPS options were explicitly left undecided, and "deployment is considered last".
+- Evidence: Project decision recorded 2026-12-01 (deployment last; free domain/VPS undecided) — carried in project memory; no deployment section exists in verify-full docs beyond local run instructions.
+- Why deferred: Explicit user decision to defer deployment until the implementation/verification phases finish.
+- Unblocks: User decision on domain/hosting, after Phase 6.
+- Confidence: needs coordinator check (evidence is in project memory/PLAN context, not in verify-full docs).
+
+### OP-02 — No Ansible playbook for the Rust management side (backend+frontend)
+- Missing: Deploying the Rust backend is manual: build the binary, write config, run it.
+  The Ansible trees that exist install the *Node* backends (reference) or the *edge* — none
+  installs reflexion's backend/frontend.
+- Evidence: `docs/user-guide.md` §1.1 — "There is no Ansible playbook in this repository for the Rust management side — it is a single binary plus its configuration."
+- Why deferred: Single-binary form made a playbook seem unnecessary during development.
+- Unblocks: OP-01 decision, or any repeatable-install need.
+- Confidence: high.
+
+### OP-03 — aikonlee (Node) Ansible: live-host full run of setup-26.04.yml and teardown.yml never done
+- Missing: For the *reference* aikonlee environment (`~/workspace/reflexion/ansible/aikonlee/`, not in
+  verify-full): setup-24.04.yml had a full live run; setup-26.04.yml was verified only to the
+  container package layer (distro Node/npm/Redis install, noble-suite MongoDB 8.0.38 install +
+  mongod start); teardown.yml was syntax-checked only.
+- Evidence: PLAN §5.14 verification results; §5.22 residual list — "an end-to-end run of setup-26.04.yml on a real host, a live run of teardown.yml" (still listed as residual there; no later PLAN section closes it).
+- Why deferred: 24.04 run sufficed to rebuild the live-interop environment (§5.22).
+- Unblocks: One real-host (or fresh VM) run of each. Note: this is the *Node reference* env, not reflexion itself — low product value unless the interop rig is rebuilt on 26.04.
+- Confidence: high.
+
+### OP-04 — Edge Ansible teardown.yml live run not recorded
+- Missing: The reflexion Edge playbook's teardown has no recorded live execution (setup got its
+  first live run on 2026-12-05, producing patches 15/16; teardown is not mentioned).
+- Evidence: PLAN 2026-12-05 patch-15/16 section (setup only); `ansible/edge/README.md` "Not yet verified" (pre-run text, see PP-03).
+- Why deferred: Setup verification took priority in the first VM run.
+- Unblocks: Running teardown on the VM after Phase 6 testing.
+- Confidence: needs coordinator check.
+
+### OP-05 — VPP pin is a master daily; switch to fdio/2702 on the 27.02 release is future work
+- Missing: The playbook pins `27.02-rc0~975-g84d995637` from `fdio/master` (apt pin + hold).
+  When VPP 27.02 ships, `fdio_repo` must be switched to `2702` and the pin dropped/re-pinned —
+  and the multilink plugin's in-tree build is currently 27.02-only (the 26.06 build requires
+  the D3-state tree).
+- Evidence: `ansible/edge/README.md` VPP section; phase5-design §8; PLAN §5.43, D4-prep note ("the in-tree build is 27.02-only; the 26.06 build uses the tree as of D3").
+- Why deferred: 27.02 had not shipped at decision time.
+- Unblocks: The 27.02 release appearing in fdio/2702.
+- Confidence: high.
+
+### OP-06 — No production secrets story beyond "set real values"
+- Missing: Backend defaults for `USER_SECRET_KEY`/`DEVICE_SECRET_KEY` are development
+  placeholders; docs instruct setting real values, but there is no provisioning/rotation
+  mechanism or deployment check that refuses placeholder secrets.
+- Evidence: `docs/user-guide.md` §1.1 — "Set real values; the built-in defaults are development placeholders."
+- Why deferred: Development-phase posture; OP-01 undecided.
+- Unblocks: OP-01 + a hardening pass.
+- Confidence: needs coordinator check (may be acceptable as-is for a self-hosted tool).
+
+---
+
+
+### OP-07 — No installation media, virtual-appliance images, or download distribution
+- Missing: reflexion ships no ISO installer, no pre-built virtual appliances (VMware/KVM/VirtualBox), and no download page/checksum distribution, all of which the original's installation section is built around. The only install routes are building from source and the Edge Ansible on an already-installed Ubuntu 26.04 VM.
+- Evidence: flexiWAN docs walk, Installation (System Requirements; Supported platforms; Getting & Installing; Installing) and Guides > Baremetal / VM installation; this repository has no image-building tooling.
+- Why deferred: OP-01 (deployment considered last); source + Ansible sufficed for development and Phase 6.
+- Unblocks: OP-01 decision, then an image/packaging slice.
+- Confidence: high.
+
+### OP-08 — Baremetal installation path is neither provided nor validated
+- Missing: The Edge Ansible asserts an Ubuntu 26.04 VM target; running the same stack on baremetal (real NICs, installer flow, serial console) has never been done, and no baremetal-specific guidance exists.
+- Evidence: `ansible/edge/setup.yml` target assertion; flexiWAN docs walk, Guides > Baremetal / VM installation.
+- Why deferred: Phase 6 uses the user's VirtualBox VM by design.
+- Unblocks: One baremetal host run (shares most of ED-02's validation).
+- Confidence: high.
+
+### OP-09 — Device software upgrade mechanism is absent (only schedule records exist)
+- Missing: The backend carries upgrade-schedule documents (`upgdSched` device sub-resources and bulk routes) as data, but no component downloads, applies, or verifies an agent/OS upgrade on a device, and there is no reflexion version-compatibility policy for upgrades (the original documents one-major-back compatibility and scheduled/host-OS upgrades).
+- Evidence: flexiWAN docs walk, Management > Device Upgrade (Upgrade now; Scheduled Upgrades; Host OS Upgrade); `backend/src/app.rs`/`generic.rs` upgdSched handlers are document storage; no upgrade code in `edge/agent/src/`.
+- Why deferred: Never sliced; deployment (OP-01) is undecided.
+- Unblocks: OP-01 plus an upgrade design (package source, signing, rollback).
+- Confidence: high.
+
+## Project / process and licensing
+
+### PP-01 — Golden-master-derived AGPL question for backend/frontend is explicitly unresolved ★ licensing flag
+- Missing: A final risk decision. `LICENSING.md` records the judgement that backend/frontend are
+  Apache-2.0 "independent implementations against the API contract", while the golden master was
+  *mechanically generated from the aikonlee fork's AGPL-3.0 OpenAPI*. The document itself flags
+  this as an ambiguity to revisit: "the conservative fallback would be to relicense
+  backend/frontend as AGPL-3.0-or-later".
+- Evidence: `LICENSING.md` "Ambiguity note" (full paragraph); PLAN licensing note (2026-12-04) repeating the same flag.
+- Why deferred: Judgement recorded deliberately so it can be revisited if the project's risk posture changes; no external legal review has been taken.
+- Unblocks: A maintainer risk decision (accept the contract-as-specification position, or take the AGPL fallback).
+- Confidence: high.
+
+### PP-02 — Phase 0: two physical checks were never closed in the sources
+- Missing: (a) The original flexiEdge's base Ubuntu version **from real hardware** — PLAN Phase 0
+  lists "the current Edge's base Ubuntu version" as its remaining item; later knowledge of the flexiEdge VM
+  appliance (6.4.32) layout does not by itself close the *real-hardware* base-OS check.
+  (b) Whether the user's own earlier flexiEdge experiments ever got a **device actually connected**
+  — PLAN §5.6 records the verification guides exist but "whether it ever went all the way to a device connection awaits the user's confirmation", and no later section closes it.
+- Evidence: PLAN §1.2, §4 Phase 0 ("almost complete… what remains is the current Edge's base Ubuntu version and…"), §5.6, §8 item 1 ("the Edge's base Ubuntu version and the actual record of device registration and connection still require separate confirmation").
+- Why deferred: Both need the user / real hardware, not more desk research.
+- Unblocks: Asking the user; (a) may now be moot given the VM-appliance route taken for Phase 6 — coordinator to confirm mootness before re-asking.
+- Confidence: needs coordinator check (esp. whether (a) is moot).
+
+### PP-03 — verify-full docs carry stale status lines (documentation drift, not code gaps)
+- Missing: Doc updates, specifically: (a) multilink design status header still says "D5 open"
+  although D5 was implemented 2026-12-04; (b) `ansible/edge/README.md` "Not yet verified" and
+  `docs/user-guide.md` §2 status block still say a full Edge Ansible run "has not happened yet",
+  although PLAN records the first live VM run on 2026-12-05 (with patches 15/16 resulting);
+  (c) internal-design §4 still describes the agent UI auth in terms that predate patch 18's
+  form-login in some summaries (the §4 ui.rs text itself is current — check before editing).
+- Evidence: multilink design lines 3–14; `ansible/edge/README.md:120`; `docs/user-guide.md` §2 Status block; PLAN 2026-12-05 sections.
+- Why deferred: verify-full was snapshotted 2026-12-04, before the Dec-5 VM/UI work was folded back.
+- Unblocks: A docs-refresh patch after Phase 6 results settle. Coordinator: do not let these stale lines re-create already-done work (cf. ED-02h).
+- Confidence: high for (a)/(b); needs coordinator check for (c).
+
+### PP-04 — Golden-master spec-cleanup candidates (for any future generator re-evaluation)
+- Missing: The golden master still contains the shapes that broke the generators in Phase 1b
+  (`GET /version` missing operationId, `AppIdentification` `_id`/`id` collision, 9 YAML-contaminated
+  enums). Deliberately left unchanged ("not changed for now, because measured behaviour takes priority"), but they block any future
+  return to generated clients (BE-02).
+- Evidence: PLAN §5.17 Phase 1b; `reference/api-client-spike/FINDINGS.md` (cited there).
+- Why deferred: Measured behaviour wins over spec tidiness for the contract of record.
+- Unblocks: A decision to clean the spec *and* re-verify against both Node backends.
+- Confidence: high.
+
+### PP-05 — fleximanage-ui `prompt.md` never read; hirino-fork diff never taken (reference assets, low value)
+- Missing: (a) The ~26 KB `prompt.md` in the user's old React UI repo (a possible primary source
+  of design intent) is recorded as "never closely read". (b) The diff between the user's GitLab hirino fork
+  backend and upstream (dependency-update scope) was never confirmed.
+- Evidence: PLAN §5.6 "prompt.md… never closely read"; §5.7 "the diff between the fork and the official release… is unconfirmed".
+- Why deferred: The React UI was explicitly ruled "not to be used as a reference" (not a spec source), and the
+  aikonlee fork became the reference instead — both items lost their purpose.
+- Unblocks: Nothing, unless the coordinator wants the historical record completed. Listed for completeness; recommend closing as wontfix.
+- Confidence: high.
+
+---
+
+---
+
+## Documentation-walk additions (process)
+
+### PP-06 — No vulnerability-reporting process for reflexion
+- Missing: The original documents a security contact and responsible-disclosure flow. reflexion has no SECURITY.md, no published security contact, and no disclosure policy.
+- Evidence: flexiWAN docs walk, Overview > Vulnerability reporting; no SECURITY.md in this repository.
+- Why deferred: Pre-publication stage; the documentation site (2026-12-05) is the first public-facing artefact.
+- Unblocks: Writing a SECURITY.md with a contact route the maintainer actually monitors.
+- Confidence: high.
+
+### PP-07 — No release-notes / compatibility-matrix publication for reflexion itself
+- Missing: The original publishes per-release notes and a flexiManage/flexiEdge compatibility matrix. reflexion has version pins scattered in docs (protocol 6.5.1, VPP 27.02 daily pin, FRR 10.5, zebra-rs 26.12.1, cradle-rs 1.1.10) but no release process, no compatibility matrix of its own, and no changelog discipline for the components.
+- Evidence: flexiWAN docs walk, Overview (Features Overview and Roadmap; Compatibility Matrix); this repository's README/docs carry pins but no matrix.
+- Why deferred: No reflexion release has been cut yet.
+- Unblocks: A first tagged release; the documentation site is the natural home for the matrix.
+- Confidence: high.
+
+### PP-08 — No video / academy material
+- Missing: The original's Academy video lessons have no reflexion equivalent.
+- Evidence: flexiWAN docs walk, Videos > flexiWAN Academy.
+- Why deferred: Lowest-value format at this stage; written docs first.
+- Unblocks: Only a deliberate decision to produce video material. Recommend leaving open at low priority.
+- Confidence: high.
+
+## Appendix — Resolved / not open (mentioned as pending in older text, later completed)
+
+Do not re-add these. Each was closed by a later PLAN section / verify-full evidence:
+
+| Item (as it appeared when open) | Closed by |
+|---|---|
+| Login route / JWT mechanics unknown; APIKEY-OR question | PLAN §6 (2026-11-28 measured: `POST /api/users/login`, JWT in `Refresh-JWT` header, APIKEY alone = 401) |
+| aikonlee fork as base — undecided | PLAN §5.5 update (2026-11-29 user decision; superset verified 91→96 paths) |
+| Registration validation strictness (item 21) + captcha timing (item 20) | PLAN §5.16 (strict validation adopted; captcha brought forward and implemented in frontend+backend — only the *live key test* remains, BE-01) |
+| `numSites` vs `numberSites` wire name | PLAN §5.53 (golden master corrected to `numberSites`; backend accepts legacy alias) |
+| DB query strategy + SQLite embedding choice (Phase 1c) | PLAN §5.1 items 5/7 decisions (sqlx runtime queries + typed pools, no AnyPool; bundled libsqlite3) — implemented, see BE-05 |
+| Phase 1b (api-client crate) / 1c (DB spike) "not started" | PLAN §5.17 (both completed; generators rejected on evidence) |
+| Phase 2 frontend scope; Phase 2.5 design | PLAN §5.13, §5.15 (completed, pushed) |
+| Phase 3 remaining resources (147→155 ops), runtime reads (8 ops), SMTP, CORS defaults, PostgreSQL live check | PLAN §5.23, §5.25, §5.26, §5.27, §5.28 ("Phase 3 has zero remaining items") |
+| Frontend ↔ Rust Backend acceptance (Phase 3 gate) | PLAN §5.24 (full flow incl. agent registration/apply via UI) |
+| Agent↔Node live interop; job payload shape; stats envelope; devId validation; `ok:1` integer; seq string form; registration path `/api/connect/register`; Origin header; TLS cert shape | PLAN §5.21 (source-verified) + §5.22 (live-verified, "this resolves Phase 4's unverified items") |
+| zlib+base64 response compression "may remain unimplemented" | PLAN §5.52(2) (implemented both sides; Phase 4 leftover closed) |
+| Incremental verbs folded into sync engine | PLAN §5.49 (incremental verbs converge through the applied-set path) |
+| ikev2 translator "not implemented" (slice 2) | PLAN §5.40 (ikev2 slice completed for the VPP plane; kernel-plane ikev2 remains open as ED-10) |
+| VPP version/resolute availability; A-plan vs master-daily | PLAN §5.42–§5.43 (fdio/master daily pinned; A-plan superseded — fallback only) |
+| FRR→VPP transfer mechanism unknown | PLAN §5.32 (VPPSB tap-inject in the original; linux-cp adopted) |
+| zebra-rs route installation method / SRv6 concern scoping | PLAN §5.32 (plain netlink confirmed) + §5.33 (SRv6 deferred by decision — ED-09) |
+| Control-plane / dataplane selectability | PLAN §5.50–§5.52 (implemented: FRR/zebra-rs × kernel/cradle/AF-XDP/DPDK) |
+| Kernel-plane translator (VXLAN/GRE+xfrm, nftables) "not implemented" | PLAN §5.52(1) (implemented; only QoS/multilink/ikev2 remain notes — ED-07/ED-10) |
+| zebra-rs distribution form (".deb from releases") | PLAN §5.52(3) (corrected: flat apt repo; playbook rewritten — end-to-end apt run remains ED-05) |
+| Multilink D1–D5 "not started" at each stage; score mode | PLAN 2026-12-04 notes (D1–D5 implemented and live-verified to the sandbox limit; score mode *dropped by decision*, SLA-only — not an open item) |
+| Licensing layout; api-client AGPL→Apache change; `reference/` provenance README | PLAN 2026-12-04 licensing note; `LICENSING.md` (the remaining golden-master ambiguity is PP-01) |
+| Organisation-create 500 (`reading 'rules'` / notifications seed) | PLAN §5.13 (root-caused; Rust backend does not reproduce it — golden-master-decisions item 14) |
+| defaultOrg-absent 500s as "measured behaviour" | PLAN §5.24 (found to be a wrong contract-test assumption; fixed to fork's real empty/aggregate behaviour) |
+| Official-compose Node version question; mongo-init TODO (§5.8) | PLAN §5.10 (Node 16 works) + §5.13 (seed ported into Ansible) |
+| Agent local web UI "queued, not started" (2026-12-05 queue note) | PLAN patches 17+18 (implemented: checker/interfaces/settings, then full flexiEdge-style UI with form login, Home/Troubleshoot/Advanced — residuals are AG-03/AG-04/AG-01 only) |
+| fwagent CLI parity | PLAN patch 19 (implemented incl. fwkill; remaining gaps are the documented deviations AG-05/AG-06/AG-07) |
+| Edge Ansible playbook bugs found on first VM run | PLAN patches 15 (fdio keyring) + 16 (agent-unit Jinja newline) — fixed and formalised |
+| SQLite standalone "option to keep" (§0 item 5) as a *design-only* item | Implemented (BE-05) — only its deployment/operations side remains |
+
+*End of inventory.*
+
