@@ -307,6 +307,33 @@
         enabled: true
         daemon_reload: true
 
+    # ------------------------------------------- reflexion-agent-ui
+    # The local web UI runs independently of registration (initial
+    # setup is its purpose), so unlike the agent it is also started.
+    - name: Install the reflexion-agent-ui systemd unit
+      ansible.builtin.template:
+        src: reflexion-agent-ui.service.j2
+        dest: /etc/systemd/system/reflexion-agent-ui.service
+        mode: "0644"
+      when: edge_agent_ui
+      notify: Restart reflexion-agent-ui
+
+    - name: Enable and start reflexion-agent-ui
+      ansible.builtin.systemd:
+        name: reflexion-agent-ui
+        enabled: true
+        state: started
+        daemon_reload: true
+      when: edge_agent_ui
+
+    - name: Stop and disable reflexion-agent-ui when the UI is off
+      ansible.builtin.systemd:
+        name: reflexion-agent-ui
+        enabled: false
+        state: stopped
+      when: not edge_agent_ui
+      failed_when: false
+
   handlers:
     - name: Apply sysctl settings
       ansible.builtin.command: sysctl --system
@@ -327,3 +354,10 @@
         name: reflexion-agent
         state: restarted
         daemon_reload: true
+
+    - name: Restart reflexion-agent-ui
+      ansible.builtin.systemd:
+        name: reflexion-agent-ui
+        state: restarted
+        daemon_reload: true
+      when: edge_agent_ui

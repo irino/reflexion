@@ -27,4 +27,6 @@ pub mod fwabf;
 pub mod multilink;
 pub mod protocol;
 pub mod sync;
+pub mod sysinfo;
+pub mod ui;
 pub mod vppapi;

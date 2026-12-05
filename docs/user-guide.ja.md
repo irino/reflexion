@@ -196,6 +196,7 @@ reflexion-agent run        # バックオフ付きで再接続
 reflexion-agent status     # 登録状態 + 適用済み設定の版数
 reflexion-agent rollback   # 前の設定を復元
 reflexion-agent plan FILE  # オフライン: リクエストセットが含意するエッジプランを表示
+reflexion-agent ui         # ローカル Web UI（3.1 参照）
 ```
 
 全サブコマンド共通のオプションは `--state-dir DIR`（既定
@@ -237,6 +238,50 @@ reflexion-agent plan FILE  # オフライン: リクエストセットが含意�
 4. `run` は WebSocket チャネルを開いたままにし（指数バック
    オフ、1秒から倍増して60秒まで、で再接続）、バックエンドが
    送る設定を適用し、統計ポーリングに答えます。
+
+### 3.1 ローカル Web UI
+
+`reflexion-agent ui` はローカル設定用 UI — 原典 flexiEdge の
+:8080 Web UI の相当物 — をエージェントバイナリ自身のモード
+として提供します。デバイス登録前でも動くことが要点です
+（エッジのプレイブックは `reflexion-agent-ui` ユニットとして
+導入し、既定で有効。`edge_agent_ui: false` で無効化できます）。
+ページは3つです。
+
+- **System Checker**（`/`）— ホストを flexiWAN のシステム
+  要件（OS、CPU コア数、メモリ、ディスク、hugepages、vpp／
+  ルーティングデーモン／エージェント各サービスの状態、NIC 数、
+  バックエンド到達性）と照合し、各行に PASS／WARN／FAIL を
+  表示します。原典のチェッカーと違い自動修復はありません。
+  失敗した行に、何を変えるべきかが書かれます。
+- **Interfaces**（`/interfaces`）— ホストの実インタフェース
+  一覧（MAC、MTU、リンク／キャリア、ドライバ、アドレス）。
+  UI が root で動いている場合、インタフェースごとに静的
+  IPv4 アドレス、ゲートウェイ、DNS サーバも設定できます。
+  保存すると UI 管理の netplan ファイル
+  （`/etc/netplan/60-reflexion-ui.yaml`、旧版はタイムスタンプ
+  付きバックアップとして保持）を書き、`netplan generate`
+  で検証してから適用します。データプレーン（VPP/DPDK）が
+  所有するインタフェースはカーネルのインタフェースでは
+  ないため表示されません。
+- **Settings**（`/settings`）— 登録状態（バックエンド URL、
+  ブローカー、適用済み設定の版数、エージェントサービスの
+  状態）と登録フォーム。組織トークンを入力すると CLI の
+  `register` とまったく同じリクエストを実行します。登録後は
+  上記ステップ3と同様にフロントエンドでデバイスを承認して
+  ください。
+
+アクセス制御: 管理パスワードは環境変数
+`REFLEXION_UI_PASSWORD` か状態ディレクトリの `ui-password`
+ファイルで設定し、設定時は HTTP Basic 認証（ユーザ `admin`）
+が必須になります。**パスワード未設定の場合、UI はループ
+バックインタフェースにだけ bind します** — LAN アドレスで
+無認証に晒すことは決してしません。`--bind`／`--port`
+（既定 8080）で待ち受け先を変更できますが、パスワードなしの
+非ループバック `--bind` はループバックへ戻されます。UI は
+平文 HTTP です。LAN では（原典の管理ネットワークのような）
+信頼できるセグメントでの設定ツールとして扱い、インター
+ネット向けのサービスにしないでください。
 
 ## 4. 管理ワークフロー
 
@@ -361,6 +406,8 @@ systemd の `StateDirectory` を使い、それは同じパスです）。
 | `applied.json`（+ `applied-staging.json`） | sync エンジンの適用済み状態: 最後に適用したリクエストセット、それが生成したプラン、failed フラグ、multilink ラベルレジストリ |
 | `current.json` / `previous.json` / `staging.json` | `status` / `rollback` の背後にあるトランザクション設定スナップショット |
 | `plan-current.txt` | ファイルターゲットの場合: 現在適用中のプランテキスト |
+| `ui-interfaces.json` | ローカル Web UI のインタフェース編集セット（`/etc/netplan/60-reflexion-ui.yaml` の生成元） |
+| `ui-password` | 任意: ローカル Web UI の管理パスワード（`REFLEXION_UI_PASSWORD` の代替） |
 
 エージェントは stderr にログを出します。エッジのユニットの
 下では systemd ジャーナルです（`journalctl -u

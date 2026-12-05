@@ -41,6 +41,20 @@ vpp_workers: ""
 reflexion_agent_src: "{{ playbook_dir }}/../../edge/agent/target/release/reflexion-agent"
 reflexion_agent_bin: /usr/local/bin/reflexion-agent
 
+# Local web UI: `reflexion-agent ui`, the counterpart of the
+# original flexiEdge's :8080 setup UI (system checker, interfaces,
+# registration). It has its own unit (reflexion-agent-ui) because
+# it must run before the agent is registered. With
+# edge_agent_ui_password empty the UI binds the loopback interface
+# only and needs no login; set a password to serve it on the LAN
+# (HTTP Basic, user "admin"). Note the password is rendered into
+# the unit file (mode 0644); for a tighter setup leave it empty
+# here and place the password in the ui-password file in the
+# agent state directory instead.
+edge_agent_ui: true
+edge_agent_ui_port: 8080
+edge_agent_ui_password: ""
+
 # Routing control plane: "frr" (default, the original flexiEdge
 # daemon set) or "zebrars". The dataplane (VPP + linux-cp) is the
 # same either way; only the routing daemon and the language the

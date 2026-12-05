@@ -16,9 +16,12 @@
   tasks:
     - name: Stop and disable reflexion-agent
       ansible.builtin.systemd:
-        name: reflexion-agent
+        name: "{{ item }}"
         state: stopped
         enabled: false
+      loop:
+        - reflexion-agent
+        - reflexion-agent-ui
       failed_when: false
 
     - name: Remove the reflexion-agent unit and binary
@@ -27,6 +30,7 @@
         state: absent
       loop:
         - /etc/systemd/system/reflexion-agent.service
+        - /etc/systemd/system/reflexion-agent-ui.service
         - "{{ reflexion_agent_bin }}"
 
     - name: Stop and disable VPP and the routing daemon

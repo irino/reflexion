@@ -1,0 +1,970 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Host facts for the local web UI: system-checker evaluation
+//! and network-interface inventory.
+//!
+//! The split is deliberate: probing the machine (reading `/proc`
+//! and `/sys`, asking `systemctl` and `ip`) is separated from
+//! evaluating what was found, so the evaluation — thresholds,
+//! parsers, netplan rendering — is pure and unit-tested, and the
+//! probing layer stays a thin shell over the same mechanisms the
+//! rest of the agent already uses (`std::process::Command`, as
+//! in `fwabf.rs`, plus plain file reads).
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// Severity of one system-checker line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    Pass,
+    Warn,
+    Fail,
+}
+
+impl Level {
+    pub fn label(self) -> &'static str {
+        match self {
+            Level::Pass => "PASS",
+            Level::Warn => "WARN",
+            Level::Fail => "FAIL",
+        }
+    }
+
+    pub fn css_class(self) -> &'static str {
+        match self {
+            Level::Pass => "pass",
+            Level::Warn => "warn",
+            Level::Fail => "fail",
+        }
+    }
+}
+
+/// One evaluated system-checker line.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Check {
+    pub name: String,
+    pub level: Level,
+    pub detail: String,
+}
+
+/// Raw host facts, gathered by the probing functions and consumed
+/// by [`evaluate`]. Everything is plain data so tests can build
+/// facts directly.
+#[derive(Debug, Clone, Default)]
+pub struct Facts {
+    /// `ID` from /etc/os-release (e.g. "ubuntu").
+    pub os_id: String,
+    /// `VERSION_ID` from /etc/os-release (e.g. "26.04").
+    pub os_version: String,
+    /// `PRETTY_NAME` from /etc/os-release.
+    pub os_pretty: String,
+    /// Kernel release (`uname -r` equivalent, from /proc/sys/kernel/osrelease).
+    pub kernel: String,
+    pub cpu_cores: usize,
+    pub mem_total_kb: u64,
+    /// Root filesystem total / free bytes (`df`).
+    pub disk_total_bytes: u64,
+    pub disk_free_bytes: u64,
+    /// /proc/sys/vm/nr_hugepages.
+    pub nr_hugepages: u64,
+    /// systemd units of interest: (unit, state) where state is
+    /// "active", "inactive", "failed", "not-found", ...
+    pub services: Vec<(String, String)>,
+    pub nic_count: usize,
+    /// Backend probe outcome: None when no probe ran, otherwise
+    /// (target, reachable).
+    pub backend: Option<(String, bool)>,
+}
+
+/// Parses /etc/os-release content into (ID, VERSION_ID, PRETTY_NAME).
+pub fn parse_os_release(text: &str) -> (String, String, String) {
+    let get = |key: &str| -> String {
+        for line in text.lines() {
+            if let Some(value) = line.strip_prefix(&format!("{key}=")) {
+                return value.trim().trim_matches('"').to_string();
+            }
+        }
+        String::new()
+    };
+    (get("ID"), get("VERSION_ID"), get("PRETTY_NAME"))
+}
+
+/// Parses /proc/meminfo for (MemTotal kB, HugePages_Total count).
+pub fn parse_meminfo(text: &str) -> (u64, u64) {
+    let mut mem_total = 0u64;
+    let mut huge_total = 0u64;
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        match (parts.next(), parts.next()) {
+            (Some("MemTotal:"), Some(value)) => mem_total = value.parse().unwrap_or(0),
+            (Some("HugePages_Total:"), Some(value)) => huge_total = value.parse().unwrap_or(0),
+            _ => {}
+        }
+    }
+    (mem_total, huge_total)
+}
+
+/// Parses `df -B1 --output=size,avail <path>` output (header line
+/// plus one data line) into (total, free) bytes.
+pub fn parse_df(text: &str) -> Option<(u64, u64)> {
+    let line = text.lines().nth(1)?;
+    let mut parts = line.split_whitespace();
+    let total: u64 = parts.next()?.parse().ok()?;
+    let free: u64 = parts.next()?.parse().ok()?;
+    Some((total, free))
+}
+
+/// The effective uid from /proc/self/status content.
+pub fn parse_effective_uid(status_text: &str) -> Option<u32> {
+    for line in status_text.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            // Uid: <real> <effective> <saved> <fs>
+            return rest.split_whitespace().nth(1)?.parse().ok();
+        }
+    }
+    None
+}
+
+/// Whether the current process runs as root.
+pub fn is_root() -> bool {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|text| parse_effective_uid(&text))
+        == Some(0)
+}
+
+/// Runs `systemctl is-active <unit>` and normalizes the answer.
+/// "not-found" when the unit does not exist (systemctl prints
+/// "inactive" with a non-zero exit for missing units on some
+/// versions and "not-found" via is-enabled; the pair is checked
+/// by the caller through [`service_state`]).
+pub fn service_state(unit: &str) -> String {
+    match Command::new("systemctl").args(["is-active", unit]).output() {
+        Ok(output) => {
+            let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if text.is_empty() {
+                "unknown".to_string()
+            } else {
+                text
+            }
+        }
+        Err(_) => "unknown".to_string(),
+    }
+}
+
+/// Whether a systemd unit file exists at all.
+pub fn service_exists(unit: &str) -> bool {
+    Command::new("systemctl")
+        .args(["cat", unit])
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false)
+}
+
+/// Splits a management-server URL into (host, port) for a plain
+/// TCP reachability probe. Understands the shapes the agent's
+/// `--server` takes: `https://host:port`, `http://host`,
+/// `host:port`.
+pub fn server_host_port(server: &str) -> Option<(String, u16)> {
+    let (scheme, rest) = match server.split_once("://") {
+        Some((scheme, rest)) => (scheme, rest),
+        None => ("", server),
+    };
+    let authority = rest.split('/').next()?.trim();
+    if authority.is_empty() {
+        return None;
+    }
+    if let Some((host, port)) = authority.rsplit_once(':') {
+        if let Ok(port) = port.parse::<u16>() {
+            return Some((host.trim_matches(['[', ']']).to_string(), port));
+        }
+    }
+    let default = match scheme {
+        "http" | "ws" => 80,
+        _ => 443,
+    };
+    Some((authority.trim_matches(['[', ']']).to_string(), default))
+}
+
+/// Evaluates gathered facts into system-checker lines. The
+/// thresholds are the flexiWAN system requirements the original
+/// checker enforces: 2 CPU cores (3 with QoS), 4 GiB RAM minimum
+/// (8 GiB recommended), 16 GiB disk, at least two NICs, and the
+/// 1024 x 2 MiB hugepages the edge playbook configures for VPP.
+pub fn evaluate(facts: &Facts) -> Vec<Check> {
+    let mut checks = Vec::new();
+    let push = |checks: &mut Vec<Check>, name: &str, level: Level, detail: String| {
+        checks.push(Check {
+            name: name.to_string(),
+            level,
+            detail,
+        });
+    };
+
+    // Operating system: the edge playbook targets Ubuntu LTS.
+    let os_level = if facts.os_id == "ubuntu" {
+        let major: u32 = facts
+            .os_version
+            .split('.')
+            .next()
+            .and_then(|part| part.parse().ok())
+            .unwrap_or(0);
+        if major >= 22 {
+            Level::Pass
+        } else {
+            Level::Warn
+        }
+    } else {
+        Level::Warn
+    };
+    push(
+        &mut checks,
+        "Operating system",
+        os_level,
+        if facts.os_pretty.is_empty() {
+            "unknown OS".to_string()
+        } else {
+            format!("{}, kernel {}", facts.os_pretty, facts.kernel)
+        },
+    );
+
+    // CPU cores.
+    let (level, want) = match facts.cpu_cores {
+        0 => (Level::Fail, "could not be determined"),
+        1 => (Level::Fail, "flexiWAN requires at least 2 cores"),
+        2 => (Level::Warn, "2 cores; 3 are required when QoS is used"),
+        _ => (Level::Pass, ""),
+    };
+    push(
+        &mut checks,
+        "CPU cores",
+        level,
+        format!("{} core(s) detected. {}", facts.cpu_cores, want),
+    );
+
+    // Memory.
+    let gib = facts.mem_total_kb as f64 / (1024.0 * 1024.0);
+    let level = if facts.mem_total_kb == 0 {
+        Level::Fail
+    } else if gib >= 7.5 {
+        Level::Pass
+    } else if gib >= 3.5 {
+        Level::Warn
+    } else {
+        Level::Fail
+    };
+    push(
+        &mut checks,
+        "Memory",
+        level,
+        format!("{gib:.1} GiB total (minimum 4 GiB, recommended 8 GiB)"),
+    );
+
+    // Disk (root filesystem).
+    let total_gib = facts.disk_total_bytes as f64 / 1e9;
+    let free_gib = facts.disk_free_bytes as f64 / 1e9;
+    let level = if facts.disk_total_bytes == 0 {
+        Level::Fail
+    } else if total_gib >= 16.0 && free_gib >= 2.0 {
+        Level::Pass
+    } else if total_gib >= 16.0 {
+        Level::Warn
+    } else {
+        Level::Fail
+    };
+    push(
+        &mut checks,
+        "Disk",
+        level,
+        format!("{total_gib:.0} GB total, {free_gib:.1} GB free on / (minimum 16 GB)"),
+    );
+
+    // Hugepages: the playbook configures 1024 for the VPP data
+    // planes; kernel/cradle planes do not need them, so a shortfall
+    // is a warning, not a failure.
+    let level = if facts.nr_hugepages >= 1024 {
+        Level::Pass
+    } else {
+        Level::Warn
+    };
+    push(
+        &mut checks,
+        "Hugepages",
+        level,
+        format!(
+            "vm.nr_hugepages = {} (the edge playbook sets 1024 for the VPP data planes)",
+            facts.nr_hugepages
+        ),
+    );
+
+    // Services.
+    for (unit, state) in &facts.services {
+        let level = if state == "active" {
+            Level::Pass
+        } else {
+            Level::Warn
+        };
+        push(
+            &mut checks,
+            &format!("Service {unit}"),
+            level,
+            format!("systemctl reports {state}"),
+        );
+    }
+
+    // Network interfaces: flexiWAN operation needs a WAN and a LAN.
+    let level = if facts.nic_count >= 2 {
+        Level::Pass
+    } else {
+        Level::Fail
+    };
+    push(
+        &mut checks,
+        "Network interfaces",
+        level,
+        format!(
+            "{} interface(s) found (at least 2 are required: WAN and LAN)",
+            facts.nic_count
+        ),
+    );
+
+    // Backend reachability (only when a probe ran).
+    if let Some((target, reachable)) = &facts.backend {
+        let (level, detail) = if *reachable {
+            (Level::Pass, format!("{target} accepts TCP connections"))
+        } else {
+            (
+                Level::Warn,
+                format!("{target} did not answer a TCP connection"),
+            )
+        };
+        push(&mut checks, "Management backend", level, detail);
+    }
+
+    checks
+}
+
+/// Gathers the host facts (probing layer; the only impure part
+/// besides the TCP probe, which the caller runs).
+pub fn gather_facts(interfaces: &[InterfaceInfo]) -> Facts {
+    let mut facts = Facts::default();
+    if let Ok(text) = std::fs::read_to_string("/etc/os-release") {
+        let (id, version, pretty) = parse_os_release(&text);
+        facts.os_id = id;
+        facts.os_version = version;
+        facts.os_pretty = pretty;
+    }
+    if let Ok(text) = std::fs::read_to_string("/proc/sys/kernel/osrelease") {
+        facts.kernel = text.trim().to_string();
+    }
+    facts.cpu_cores = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(0);
+    if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
+        let (mem_total, _huge) = parse_meminfo(&text);
+        facts.mem_total_kb = mem_total;
+    }
+    if let Ok(output) = Command::new("df")
+        .args(["-B1", "--output=size,avail", "/"])
+        .output()
+    {
+        if let Some((total, free)) = parse_df(&String::from_utf8_lossy(&output.stdout)) {
+            facts.disk_total_bytes = total;
+            facts.disk_free_bytes = free;
+        }
+    }
+    if let Ok(text) = std::fs::read_to_string("/proc/sys/vm/nr_hugepages") {
+        facts.nr_hugepages = text.trim().parse().unwrap_or(0);
+    }
+    for unit in ["vpp", "frr", "zebra-rs", "reflexion-agent"] {
+        if service_exists(unit) {
+            facts.services.push((unit.to_string(), service_state(unit)));
+        }
+    }
+    facts.nic_count = interfaces.iter().filter(|iface| iface.name != "lo").count();
+    facts
+}
+
+// ----------------------------------------------------------------
+// Interface inventory
+
+/// One host network interface, as shown on the Interfaces page.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InterfaceInfo {
+    pub name: String,
+    pub mac: String,
+    pub mtu: u32,
+    /// "up" / "down" / "unknown" (operstate).
+    pub operstate: String,
+    /// Carrier when readable (absent on some virtual devices).
+    pub carrier: Option<bool>,
+    /// Driver name from /sys when the device has one.
+    pub driver: Option<String>,
+    /// CIDR addresses, IPv4 and IPv6 ("192.168.1.1/24").
+    pub addresses: Vec<String>,
+}
+
+/// Parses `ip -json addr` output into (name, CIDR addresses).
+pub fn parse_ip_addr_json(value: &Value) -> Vec<(String, Vec<String>)> {
+    let mut result = Vec::new();
+    let Some(items) = value.as_array() else {
+        return result;
+    };
+    for item in items {
+        let Some(name) = item.get("ifname").and_then(Value::as_str) else {
+            continue;
+        };
+        let mut addresses = Vec::new();
+        if let Some(infos) = item.get("addr_info").and_then(Value::as_array) {
+            for info in infos {
+                if let (Some(local), Some(prefix)) = (
+                    info.get("local").and_then(Value::as_str),
+                    info.get("prefixlen").and_then(Value::as_u64),
+                ) {
+                    addresses.push(format!("{local}/{prefix}"));
+                }
+            }
+        }
+        result.push((name.to_string(), addresses));
+    }
+    result
+}
+
+/// Enumerates interfaces: link data from `sys_net` (normally
+/// /sys/class/net), addresses merged in from `ip -json addr`
+/// output when available. Sorted by name.
+pub fn gather_interfaces(sys_net: &Path, ip_json: Option<&Value>) -> Vec<InterfaceInfo> {
+    let addresses: BTreeMap<String, Vec<String>> = ip_json
+        .map(parse_ip_addr_json)
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    let mut names: Vec<String> = std::fs::read_dir(sys_net)
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok())
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+        .iter()
+        .map(|name| {
+            let dir = sys_net.join(name);
+            let read = |file: &str| {
+                std::fs::read_to_string(dir.join(file))
+                    .map(|text| text.trim().to_string())
+                    .unwrap_or_default()
+            };
+            let driver = std::fs::read_link(dir.join("device/driver"))
+                .ok()
+                .and_then(|target| {
+                    target
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                });
+            InterfaceInfo {
+                name: name.clone(),
+                mac: read("address"),
+                mtu: read("mtu").parse().unwrap_or(0),
+                operstate: read("operstate"),
+                carrier: match read("carrier").as_str() {
+                    "1" => Some(true),
+                    "0" => Some(false),
+                    _ => None,
+                },
+                driver,
+                addresses: addresses.get(name).cloned().unwrap_or_default(),
+            }
+        })
+        .collect()
+}
+
+/// Runs `ip -json addr` and parses its output. None when iproute2
+/// is unavailable (the inventory then shows link data only).
+pub fn ip_addr_json() -> Option<Value> {
+    let output = Command::new("ip").args(["-json", "addr"]).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    serde_json::from_slice(&output.stdout).ok()
+}
+
+// ----------------------------------------------------------------
+// Netplan editing (Interfaces page)
+//
+// The edge playbook deliberately does not manage the host's
+// netplan configuration; Ubuntu's installer owns
+// /etc/netplan/*.yaml. The UI therefore writes its own file,
+// 60-reflexion-ui.yaml, holding only the interfaces an admin set
+// through the Interfaces page. The edit set is kept as JSON in
+// the agent state directory so the file can be re-rendered
+// wholesale on every change; before each write the previous file
+// is copied to a timestamped backup, and `netplan generate` must
+// accept the result before `netplan apply` runs.
+
+/// One interface's static configuration, as edited in the UI.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InterfaceEdit {
+    /// IPv4 CIDR, e.g. "192.168.1.1/24".
+    pub address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dns: Vec<String>,
+}
+
+/// The full UI-managed edit set, keyed by interface name.
+pub type InterfaceEdits = BTreeMap<String, InterfaceEdit>;
+
+/// Validates one edit form submission. All inputs come from the
+/// admin's browser; nothing is trusted.
+pub fn validate_edit(
+    interface: &str,
+    address: &str,
+    gateway: &str,
+    dns: &str,
+) -> Result<InterfaceEdit, String> {
+    if interface.is_empty()
+        || !interface
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err(format!("invalid interface name: {interface:?}"));
+    }
+    let (addr, prefix) = address.split_once('/').ok_or_else(|| {
+        format!("address must be in CIDR form (e.g. 192.168.1.1/24): {address:?}")
+    })?;
+    let addr: Ipv4Addr = addr
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid IPv4 address: {addr:?}"))?;
+    let prefix: u8 = prefix
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid prefix length: {prefix:?}"))?;
+    if prefix > 32 {
+        return Err(format!("prefix length out of range: {prefix}"));
+    }
+    let gateway = if gateway.trim().is_empty() {
+        None
+    } else {
+        let parsed: Ipv4Addr = gateway
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid gateway address: {gateway:?}"))?;
+        Some(parsed.to_string())
+    };
+    let mut servers = Vec::new();
+    for part in dns.split([',', ' ', ';']) {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let parsed: Ipv4Addr = part
+            .parse()
+            .map_err(|_| format!("invalid DNS server address: {part:?}"))?;
+        servers.push(parsed.to_string());
+    }
+    Ok(InterfaceEdit {
+        address: format!("{addr}/{prefix}"),
+        gateway,
+        dns: servers,
+    })
+}
+
+/// Renders the UI-managed netplan file from the edit set.
+pub fn render_netplan(edits: &InterfaceEdits) -> String {
+    let mut out = String::from(
+        "# Managed by reflexion-agent ui (Interfaces page). Manual edits\n\
+         # are overwritten on the next change made through the UI.\n\
+         network:\n  version: 2\n  ethernets:\n",
+    );
+    for (name, edit) in edits {
+        out.push_str(&format!(
+            "    {name}:\n      dhcp4: false\n      addresses:\n        - {}\n",
+            edit.address
+        ));
+        if let Some(gateway) = &edit.gateway {
+            out.push_str(&format!(
+                "      routes:\n        - to: default\n          via: {gateway}\n"
+            ));
+        }
+        if !edit.dns.is_empty() {
+            out.push_str("      nameservers:\n        addresses:\n");
+            for server in &edit.dns {
+                out.push_str(&format!("          - {server}\n"));
+            }
+        }
+    }
+    out
+}
+
+/// Loads the persisted edit set (empty when absent or unreadable).
+pub fn load_edits(state_dir: &Path) -> InterfaceEdits {
+    std::fs::read_to_string(state_dir.join("ui-interfaces.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+/// Persists the edit set next to the other agent state.
+pub fn store_edits(state_dir: &Path, edits: &InterfaceEdits) -> std::io::Result<()> {
+    std::fs::create_dir_all(state_dir)?;
+    std::fs::write(
+        state_dir.join("ui-interfaces.json"),
+        serde_json::to_string_pretty(edits)?,
+    )
+}
+
+/// Applies an edit set to the host: writes `netplan_file`
+/// (backing the previous content up to `<file>.bak-<unix secs>`),
+/// validates with `netplan generate`, and runs `netplan apply`.
+/// On a validation failure the backup is restored. Returns a
+/// human-readable summary of what happened.
+pub fn apply_netplan(
+    netplan_dir: &Path,
+    netplan_file: &Path,
+    edits: &InterfaceEdits,
+) -> Result<String, String> {
+    std::fs::create_dir_all(netplan_dir)
+        .map_err(|err| format!("cannot create {}: {err}", netplan_dir.display()))?;
+    if edits.is_empty() {
+        // No UI-managed interfaces left: remove the file (with a
+        // backup) and re-apply, returning the host to the
+        // installer's configuration alone.
+        if netplan_file.exists() {
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let backup = netplan_dir.join(format!("60-reflexion-ui.yaml.bak-{secs}"));
+            std::fs::copy(netplan_file, &backup)
+                .map_err(|err| format!("cannot back up {}: {err}", netplan_file.display()))?;
+            std::fs::remove_file(netplan_file)
+                .map_err(|err| format!("cannot remove {}: {err}", netplan_file.display()))?;
+            match Command::new("netplan").args(["apply"]).output() {
+                Ok(output) if output.status.success() => {}
+                Ok(output) => {
+                    let _ = std::fs::copy(&backup, netplan_file);
+                    return Err(format!(
+                        "`netplan apply` failed ({}); the previous configuration was restored",
+                        String::from_utf8_lossy(&output.stderr).trim()
+                    ));
+                }
+                Err(err) => {
+                    let _ = std::fs::copy(&backup, netplan_file);
+                    return Err(format!("cannot run netplan: {err}"));
+                }
+            }
+            return Ok(format!(
+                "removed {} (backed up to {}) and applied the remaining netplan configuration",
+                netplan_file.display(),
+                backup.display()
+            ));
+        }
+        return Ok("no UI-managed interfaces; nothing to apply".to_string());
+    }
+    let rendered = render_netplan(edits);
+    let backup = if netplan_file.exists() {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let backup = netplan_dir.join(format!("60-reflexion-ui.yaml.bak-{secs}"));
+        std::fs::copy(netplan_file, &backup)
+            .map_err(|err| format!("cannot back up {}: {err}", netplan_file.display()))?;
+        Some(backup)
+    } else {
+        None
+    };
+    let restore = |backup: &Option<PathBuf>| {
+        if let Some(backup) = backup {
+            let _ = std::fs::copy(backup, netplan_file);
+        } else {
+            let _ = std::fs::remove_file(netplan_file);
+        }
+    };
+    std::fs::write(netplan_file, &rendered)
+        .map_err(|err| format!("cannot write {}: {err}", netplan_file.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(netplan_file, std::fs::Permissions::from_mode(0o600));
+    }
+    for args in [["generate"], ["apply"]] {
+        match Command::new("netplan").args(args).output() {
+            Ok(output) if output.status.success() => {}
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                restore(&backup);
+                return Err(format!(
+                    "`netplan {}` failed ({stderr}); the previous configuration was restored",
+                    args[0]
+                ));
+            }
+            Err(err) => {
+                restore(&backup);
+                return Err(format!("cannot run netplan: {err}"));
+            }
+        }
+    }
+    Ok(format!(
+        "wrote {} and applied it with netplan{}",
+        netplan_file.display(),
+        match &backup {
+            Some(path) => format!(" (previous file backed up to {})", path.display()),
+            None => String::new(),
+        }
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn os_release_parsing() {
+        let text = "PRETTY_NAME=\"Ubuntu 26.04 LTS\"\nID=ubuntu\nVERSION_ID=\"26.04\"\n";
+        let (id, version, pretty) = parse_os_release(text);
+        assert_eq!(id, "ubuntu");
+        assert_eq!(version, "26.04");
+        assert_eq!(pretty, "Ubuntu 26.04 LTS");
+    }
+
+    #[test]
+    fn meminfo_parsing() {
+        let text =
+            "MemTotal:        8167848 kB\nMemFree:         1000000 kB\nHugePages_Total:    1024\n";
+        assert_eq!(parse_meminfo(text), (8167848, 1024));
+    }
+
+    #[test]
+    fn df_parsing() {
+        let text = " 1B-blocks   Avail\n  50000000000  20000000000\n";
+        assert_eq!(parse_df(text), Some((50_000_000_000, 20_000_000_000)));
+        assert_eq!(parse_df("garbage"), None);
+    }
+
+    #[test]
+    fn effective_uid_parsing() {
+        let text = "Name:\tbash\nUid:\t1000\t0\t0\t0\n";
+        assert_eq!(parse_effective_uid(text), Some(0));
+        assert_eq!(parse_effective_uid("nothing here"), None);
+    }
+
+    #[test]
+    fn server_host_port_parsing() {
+        assert_eq!(
+            server_host_port("https://manage.example:3443"),
+            Some(("manage.example".to_string(), 3443))
+        );
+        assert_eq!(
+            server_host_port("https://manage.example"),
+            Some(("manage.example".to_string(), 443))
+        );
+        assert_eq!(
+            server_host_port("http://127.0.0.1:8080/base"),
+            Some(("127.0.0.1".to_string(), 8080))
+        );
+        assert_eq!(
+            server_host_port("manage:3443"),
+            Some(("manage".to_string(), 3443))
+        );
+        assert_eq!(server_host_port(""), None);
+    }
+
+    fn healthy_facts() -> Facts {
+        Facts {
+            os_id: "ubuntu".to_string(),
+            os_version: "26.04".to_string(),
+            os_pretty: "Ubuntu 26.04 LTS".to_string(),
+            kernel: "7.0.0".to_string(),
+            cpu_cores: 4,
+            mem_total_kb: 8 * 1024 * 1024,
+            disk_total_bytes: 50_000_000_000,
+            disk_free_bytes: 20_000_000_000,
+            nr_hugepages: 1024,
+            services: vec![("vpp".to_string(), "active".to_string())],
+            nic_count: 3,
+            backend: Some(("manage:3443".to_string(), true)),
+        }
+    }
+
+    #[test]
+    fn evaluate_healthy_host_passes() {
+        let checks = evaluate(&healthy_facts());
+        assert!(
+            checks.iter().all(|check| check.level == Level::Pass),
+            "{checks:?}"
+        );
+    }
+
+    #[test]
+    fn evaluate_undersized_host() {
+        let mut facts = healthy_facts();
+        facts.cpu_cores = 1;
+        facts.mem_total_kb = 2 * 1024 * 1024;
+        facts.disk_total_bytes = 8_000_000_000;
+        facts.nic_count = 1;
+        facts.nr_hugepages = 0;
+        let checks = evaluate(&facts);
+        let level = |name: &str| {
+            checks
+                .iter()
+                .find(|check| check.name == name)
+                .unwrap()
+                .level
+        };
+        assert_eq!(level("CPU cores"), Level::Fail);
+        assert_eq!(level("Memory"), Level::Fail);
+        assert_eq!(level("Disk"), Level::Fail);
+        assert_eq!(level("Network interfaces"), Level::Fail);
+        assert_eq!(level("Hugepages"), Level::Warn);
+    }
+
+    #[test]
+    fn evaluate_two_cores_and_unreachable_backend_warn() {
+        let mut facts = healthy_facts();
+        facts.cpu_cores = 2;
+        facts.backend = Some(("manage:3443".to_string(), false));
+        let checks = evaluate(&facts);
+        let level = |name: &str| {
+            checks
+                .iter()
+                .find(|check| check.name == name)
+                .unwrap()
+                .level
+        };
+        assert_eq!(level("CPU cores"), Level::Warn);
+        assert_eq!(level("Management backend"), Level::Warn);
+    }
+
+    #[test]
+    fn ip_addr_json_parsing() {
+        let value = serde_json::json!([
+            {"ifname": "eth0", "addr_info": [
+                {"family": "inet", "local": "192.168.1.10", "prefixlen": 24},
+                {"family": "inet6", "local": "fe80::1", "prefixlen": 64}
+            ]},
+            {"ifname": "lo", "addr_info": [
+                {"family": "inet", "local": "127.0.0.1", "prefixlen": 8}
+            ]}
+        ]);
+        let parsed = parse_ip_addr_json(&value);
+        assert_eq!(
+            parsed,
+            vec![
+                (
+                    "eth0".to_string(),
+                    vec!["192.168.1.10/24".to_string(), "fe80::1/64".to_string()]
+                ),
+                ("lo".to_string(), vec!["127.0.0.1/8".to_string()]),
+            ]
+        );
+        assert!(parse_ip_addr_json(&serde_json::json!({})).is_empty());
+    }
+
+    #[test]
+    fn gather_interfaces_from_fake_sysfs() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys = dir.path().join("net");
+        for (name, mac, mtu, operstate, carrier) in [
+            ("eth0", "52:54:00:12:34:56", "1500", "up", "1"),
+            ("lo", "00:00:00:00:00:00", "65536", "unknown", ""),
+        ] {
+            let iface = sys.join(name);
+            std::fs::create_dir_all(&iface).unwrap();
+            std::fs::write(iface.join("address"), format!("{mac}\n")).unwrap();
+            std::fs::write(iface.join("mtu"), format!("{mtu}\n")).unwrap();
+            std::fs::write(iface.join("operstate"), format!("{operstate}\n")).unwrap();
+            if !carrier.is_empty() {
+                std::fs::write(iface.join("carrier"), format!("{carrier}\n")).unwrap();
+            }
+        }
+        let ip = serde_json::json!([
+            {"ifname": "eth0", "addr_info": [
+                {"family": "inet", "local": "10.0.0.2", "prefixlen": 24}
+            ]}
+        ]);
+        let interfaces = gather_interfaces(&sys, Some(&ip));
+        assert_eq!(interfaces.len(), 2);
+        let eth0 = &interfaces[0];
+        assert_eq!(eth0.name, "eth0");
+        assert_eq!(eth0.mac, "52:54:00:12:34:56");
+        assert_eq!(eth0.mtu, 1500);
+        assert_eq!(eth0.operstate, "up");
+        assert_eq!(eth0.carrier, Some(true));
+        assert_eq!(eth0.addresses, vec!["10.0.0.2/24".to_string()]);
+        assert_eq!(interfaces[1].carrier, None);
+    }
+
+    #[test]
+    fn validate_edit_accepts_and_normalizes() {
+        let edit = validate_edit(
+            "eth1",
+            "192.168.1.1/24",
+            "192.168.1.254",
+            "1.1.1.1, 8.8.8.8",
+        )
+        .unwrap();
+        assert_eq!(edit.address, "192.168.1.1/24");
+        assert_eq!(edit.gateway.as_deref(), Some("192.168.1.254"));
+        assert_eq!(edit.dns, vec!["1.1.1.1".to_string(), "8.8.8.8".to_string()]);
+        let bare = validate_edit("eth0", "10.0.0.2/30", "", "").unwrap();
+        assert_eq!(bare.gateway, None);
+        assert!(bare.dns.is_empty());
+    }
+
+    #[test]
+    fn validate_edit_rejects_garbage() {
+        assert!(validate_edit("eth 0", "10.0.0.2/24", "", "").is_err());
+        assert!(validate_edit("../etc", "10.0.0.2/24", "", "").is_err());
+        assert!(validate_edit("eth0", "10.0.0.2", "", "").is_err());
+        assert!(validate_edit("eth0", "10.0.0.2/33", "", "").is_err());
+        assert!(validate_edit("eth0", "999.0.0.2/24", "", "").is_err());
+        assert!(validate_edit("eth0", "10.0.0.2/24", "not-an-ip", "").is_err());
+        assert!(validate_edit("eth0", "10.0.0.2/24", "", "1.1.1.1, bogus").is_err());
+    }
+
+    #[test]
+    fn render_netplan_shape() {
+        let mut edits = InterfaceEdits::new();
+        edits.insert(
+            "eth1".to_string(),
+            InterfaceEdit {
+                address: "192.168.1.1/24".to_string(),
+                gateway: Some("192.168.1.254".to_string()),
+                dns: vec!["1.1.1.1".to_string()],
+            },
+        );
+        let rendered = render_netplan(&edits);
+        assert!(rendered.contains("network:\n  version: 2\n"));
+        assert!(rendered.contains("    eth1:\n      dhcp4: false\n"));
+        assert!(rendered.contains("        - 192.168.1.1/24\n"));
+        assert!(rendered.contains("          via: 192.168.1.254\n"));
+        assert!(rendered.contains("          - 1.1.1.1\n"));
+    }
+
+    #[test]
+    fn edits_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut edits = InterfaceEdits::new();
+        edits.insert(
+            "eth0".to_string(),
+            InterfaceEdit {
+                address: "10.0.0.2/24".to_string(),
+                gateway: None,
+                dns: vec![],
+            },
+        );
+        store_edits(dir.path(), &edits).unwrap();
+        assert_eq!(load_edits(dir.path()), edits);
+        assert!(load_edits(dir.path().join("missing").as_path()).is_empty());
+    }
+}

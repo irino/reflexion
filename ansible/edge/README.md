@@ -10,6 +10,13 @@ in a **VM**. Three pieces, in boot order:
    The dataplane (VPP + linux-cp) is identical either way.
 3. **reflexion-agent** as a systemd unit ordered after VPP and the
    control plane's daemon.
+4. **reflexion-agent-ui**, the agent's local web UI (system
+   checker, interfaces, registration — the counterpart of the
+   original flexiEdge's :8080 setup UI), as its own unit so it
+   also runs before registration. Controlled by `edge_agent_ui`
+   (default true), `edge_agent_ui_port` and
+   `edge_agent_ui_password`; with no password set the UI binds
+   the loopback interface only.
 
 ## VPP version: pinned daily
 

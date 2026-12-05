@@ -8,6 +8,10 @@
 //!   backoff), applying configurations and reporting statistics.
 //! - `status` — show the local registration state and the
 //!   applied configuration version.
+//! - `ui` — serve the local web UI (system checker, interface
+//!   inventory/editing, registration) on `--port` (default
+//!   8080). Independent of registration state: initial setup is
+//!   its purpose. See [`reflexion_agent::ui`].
 //! - `rollback` — restore the previous configuration.
 //! - `plan FILE` — translate a sync-device request set (JSON:
 //!   a `{"requests": [...]}` object or a bare array) into the
@@ -143,6 +147,37 @@ async fn main() -> ExitCode {
                 eprintln!("reconnecting in {}s", backoff.as_secs());
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(Duration::from_secs(60));
+            }
+        }
+        Some("ui") => {
+            let port: u16 = match option(&options, "port") {
+                Some(text) => match text.parse() {
+                    Ok(port) => port,
+                    Err(_) => {
+                        eprintln!("--port expects a port number, got {text}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => reflexion_agent::ui::DEFAULT_PORT,
+            };
+            let requested_bind = match option(&options, "bind") {
+                Some(text) => match text.parse::<std::net::IpAddr>() {
+                    Ok(addr) => Some(addr),
+                    Err(_) => {
+                        eprintln!("--bind expects an IP address, got {text}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => None,
+            };
+            let password = reflexion_agent::ui::load_password(&config.state_dir);
+            let settings = reflexion_agent::ui::resolve_settings(requested_bind, port, password);
+            match reflexion_agent::ui::serve(config, settings).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("ui failed: {err}");
+                    ExitCode::FAILURE
+                }
             }
         }
         Some("status") => {
@@ -312,7 +347,7 @@ async fn main() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: reflexion-agent <register|run|status|rollback|plan|version> [--server URL] [--token TOKEN] [--state-dir DIR] [--machine-name NAME] [--broker ADDR]"
+                "usage: reflexion-agent <register|run|status|rollback|plan|ui|version> [--server URL] [--token TOKEN] [--state-dir DIR] [--machine-name NAME] [--broker ADDR] [--bind IP] [--port PORT]"
             );
             ExitCode::FAILURE
         }

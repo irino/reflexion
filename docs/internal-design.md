@@ -130,7 +130,7 @@ The edge agent is one binary; its modules split along the
 protocol / translation / application seams:
 
 - `main.rs` — the CLI (`register`, `run`, `status`,
-  `rollback`, `plan`) with a hand-rolled option parser;
+  `rollback`, `plan`, `ui`) with a hand-rolled option parser;
   global `--state-dir` / `--machine-name`.
 - `config.rs` — `AgentConfig` and the persisted `Identity`
   (the `machine-id` file, `identity.json` at mode 0600).
@@ -141,6 +141,37 @@ protocol / translation / application seams:
   (`sync-device`, `get-device-stats`, `get-router-stats`).
   Registration currently sends placeholder interface entries;
   real interface discovery has not landed yet.
+- `sysinfo.rs` — host facts for the local web UI, split into a
+  probing layer (file reads under `/proc` and `/sys`, plus
+  `systemctl` / `ip -json addr` / `df` subprocesses — the
+  mechanisms the agent already uses) and a pure evaluation
+  layer: the system-checker thresholds (the flexiWAN system
+  requirements), the parsers, the interface inventory merge
+  (`/sys/class/net` link data + `ip` addresses), and the
+  netplan editing model. UI interface edits are persisted as
+  JSON in the state directory (`ui-interfaces.json`) and
+  rendered wholesale to `/etc/netplan/60-reflexion-ui.yaml`;
+  the edge playbook does not manage netplan, so the UI owns
+  that file (timestamped backup, `netplan generate` gate
+  before `apply`, restore on failure).
+- `ui.rs` — the local web UI (`reflexion-agent ui`), the
+  counterpart of the original flexiEdge's :8080 setup UI. A
+  separate long-running mode, independent of registration
+  state (initial setup is its purpose; `run` refuses to start
+  unregistered). A hand-rolled HTTP/1.1 server on tokio with
+  server-rendered pages embedded in the binary — no web
+  framework, no frontend build. Pages: System Checker
+  (read-only; no auto-fix, unlike the original), Interfaces
+  (real inventory from `sysinfo`, static IPv4 editing when
+  running as root), Settings (registration state plus a form
+  that registers through `client::register`, the CLI's own
+  code path). Auth/bind model: with an admin password
+  (`REFLEXION_UI_PASSWORD` or the `ui-password` state file)
+  every request needs HTTP Basic auth (user `admin`) and the
+  UI may bind any address; with no password the bind is forced
+  to loopback — the UI is never served unauthenticated on a
+  non-loopback address. Plain HTTP only; TLS is out of scope
+  for a setup tool on the management segment.
 - `protocol.rs` — the frame envelope and the original
   agent's response packaging: zlib+base64 with
   `compressed: 1` and 8192-character `chunk`/`lastChunk`

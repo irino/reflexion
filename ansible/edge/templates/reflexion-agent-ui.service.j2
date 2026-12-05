@@ -1,0 +1,23 @@
+[Unit]
+Description=reflexion edge agent local web UI
+Documentation=https://github.com/irino/reflexion
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart={{ reflexion_agent_bin }} ui --port {{ edge_agent_ui_port }}{{ "" }}
+Restart=on-failure
+RestartSec=5
+# The local web UI (the counterpart of the original flexiEdge's
+# :8080 setup UI). It serves the pre-registration flow -- system
+# checker, interface inventory/editing, registration -- so it runs
+# whether or not the agent itself is registered yet. It shares the
+# agent's state directory (registration state, UI edit set).
+# With no UI password the binary binds the loopback interface
+# only; the password below is what allows serving on the LAN.
+StateDirectory=reflexion-agent
+Environment=REFLEXION_AGENT_STATE=%S/reflexion-agent{% if edge_agent_ui_password %}{{ "\n" }}Environment=REFLEXION_UI_PASSWORD={{ edge_agent_ui_password }}{% endif %}{{ "" }}
+
+[Install]
+WantedBy=multi-user.target

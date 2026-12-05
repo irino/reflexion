@@ -196,6 +196,7 @@ reflexion-agent run        # reconnects with backoff
 reflexion-agent status     # registration state + applied config version
 reflexion-agent rollback   # restore the previous configuration
 reflexion-agent plan FILE  # offline: print the edge plan a request set implies
+reflexion-agent ui         # local web UI (see 3.1)
 ```
 
 Options that apply to all subcommands: `--state-dir DIR`
@@ -237,6 +238,47 @@ Registration flow:
    exponential backoff (1 s doubling to 60 s), applies the
    configurations the backend pushes, and answers its
    statistics polls.
+
+### 3.1 The local web UI
+
+`reflexion-agent ui` serves the local setup UI — the counterpart
+of the original flexiEdge's :8080 web UI — as its own mode of the
+agent binary, so it works before the device is registered (the
+edge playbook installs it as the `reflexion-agent-ui` unit,
+enabled by default; `edge_agent_ui: false` turns it off). It has
+three pages:
+
+- **System Checker** (`/`) — the host checked against the
+  flexiWAN system requirements (OS, CPU cores, memory, disk,
+  hugepages, the state of the vpp / routing-daemon / agent
+  services, NIC count, backend reachability), each line PASS,
+  WARN or FAIL. Unlike the original checker there is no
+  auto-fix: a failing line says what to change.
+- **Interfaces** (`/interfaces`) — the host's real interface
+  inventory (MAC, MTU, link/carrier, driver, addresses). When
+  the UI runs as root, an admin can also set a static IPv4
+  address, gateway and DNS servers per interface; saving writes
+  the UI-managed netplan file
+  (`/etc/netplan/60-reflexion-ui.yaml`, previous version kept as
+  a timestamped backup), validates it with `netplan generate`
+  and applies it. Interfaces the data plane owns (VPP/DPDK) are
+  not kernel interfaces and do not appear.
+- **Settings** (`/settings`) — the registration state (backend
+  URL, broker, applied configuration version, agent service
+  state) and the registration form: entering the organization
+  token performs exactly the CLI `register` request. Approve
+  the device in the frontend afterwards, as in step 3 above.
+
+Access control: set an admin password with the
+`REFLEXION_UI_PASSWORD` environment variable or a `ui-password`
+file in the state directory; requests then need HTTP Basic auth
+(user `admin`). **With no password set, the UI binds the
+loopback interface only** — it is never served unauthenticated
+on a LAN address. `--bind` / `--port` (default 8080) override
+the listen address; a non-loopback `--bind` without a password
+is refused back to loopback. The UI speaks plain HTTP: on a LAN,
+treat it as a setup tool on a trusted segment (the original's
+management network), not as an internet-facing service.
 
 ## 4. The management workflow
 
@@ -362,6 +404,8 @@ systemd's `StateDirectory`, which is that same path):
 | `applied.json` (+ `applied-staging.json`) | The sync engine's applied state: the last applied request set, the plan it produced, a failed flag, and the multilink label registry |
 | `current.json` / `previous.json` / `staging.json` | The transactional configuration snapshots behind `status` / `rollback` |
 | `plan-current.txt` | With the file target: the currently applied plan text |
+| `ui-interfaces.json` | The local web UI's interface edit set (what `/etc/netplan/60-reflexion-ui.yaml` is rendered from) |
+| `ui-password` | Optional: the local web UI's admin password (alternative to `REFLEXION_UI_PASSWORD`) |
 
 The agent logs to stderr; under the edge unit that is the
 systemd journal (`journalctl -u reflexion-agent`). The

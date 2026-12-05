@@ -127,7 +127,7 @@ Dioxus アプリケーションで、最初の仕事は **基準クライアン�
 変換／適用の継ぎ目で分かれます。
 
 - `main.rs` — CLI（`register`、`run`、`status`、`rollback`、
-  `plan`）と手書きのオプションパーサ。全般の
+  `plan`、`ui`）と手書きのオプションパーサ。全般の
   `--state-dir` / `--machine-name`。
 - `config.rs` — `AgentConfig` と永続化される `Identity`
   （`machine-id` ファイル、モード 0600 の `identity.json`）。
@@ -138,6 +138,38 @@ Dioxus アプリケーションで、最初の仕事は **基準クライアン�
   `get-device-stats`、`get-router-stats`）。登録は現在
   プレースホルダのインタフェースエントリを送ります。実
   インタフェースの検出はまだ入っていません。
+- `sysinfo.rs` — ローカル Web UI のためのホスト事実収集。
+  プローブ層（`/proc` と `/sys` のファイル読み、および
+  `systemctl`／`ip -json addr`／`df` のサブプロセス —
+  エージェントが既に使っている仕組み）と、純粋な評価層に
+  分かれます。評価層はシステムチェッカーのしきい値
+  （flexiWAN のシステム要件）、パーサ群、インタフェース
+  一覧の統合（`/sys/class/net` のリンク情報 + `ip` の
+  アドレス）、netplan 編集モデルです。UI のインタフェース
+  編集は状態ディレクトリの JSON（`ui-interfaces.json`）に
+  保持し、`/etc/netplan/60-reflexion-ui.yaml` へ丸ごと
+  描き直します。エッジのプレイブックは netplan を管理
+  しないため、このファイルの所有者は UI です（タイム
+  スタンプ付きバックアップ、`apply` 前の `netplan generate`
+  ゲート、失敗時の復元）。
+- `ui.rs` — ローカル Web UI（`reflexion-agent ui`）。原典
+  flexiEdge の :8080 設定 UI の相当物です。登録状態とは
+  独立した常駐モードです（初期設定が目的なので、`run` が
+  未登録で起動を拒むのとは対照的）。tokio 上の手書き
+  HTTP/1.1 サーバで、サーバ描画のページをバイナリに埋め
+  込みます — Web フレームワークもフロントエンドのビルドも
+  ありません。ページは System Checker（読み取り専用。
+  原典と違い自動修復なし）、Interfaces（`sysinfo` による
+  実一覧と、root 実行時の静的 IPv4 編集）、Settings
+  （登録状態と、CLI と同じコードパスである
+  `client::register` を通じて登録するフォーム）です。
+  認証／bind モデル: 管理パスワード（`REFLEXION_UI_PASSWORD`
+  か状態ファイル `ui-password`）がある場合は全リクエストに
+  HTTP Basic 認証（ユーザ `admin`）が必須で、bind 先は
+  自由です。パスワードがない場合は bind はループバックに
+  強制されます — 非ループバックで無認証に晒すことは決して
+  しません。平文 HTTP のみで、TLS は管理セグメント上の
+  設定ツールの範囲外としています。
 - `protocol.rs` — フレームエンベロープと原典エージェントの
   応答パッケージング: zlib+base64、`compressed: 1`、
   8192文字の `chunk`/`lastChunk` 分割、それと対のデコード。
