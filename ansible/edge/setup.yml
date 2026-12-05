@@ -39,15 +39,26 @@
       when: edge_dataplane == "cradle"
 
     # ---------------------------------------------------------- VPP
+    - name: Ensure the apt keyring directory exists
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: "0755"
+      when: edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp']
+
+    # apt-key is gone in Ubuntu 26.04's apt; fetch the key into a
+    # keyring file and reference it with Signed-By instead (the
+    # same pattern the zebra-rs section below already uses).
     - name: Install the FD.io packagecloud signing key
-      ansible.builtin.apt_key:
+      ansible.builtin.get_url:
         url: "https://packagecloud.io/fdio/{{ fdio_repo }}/gpgkey"
-        state: present
+        dest: /etc/apt/keyrings/fdio.asc
+        mode: "0644"
       when: edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp']
 
     - name: Add the FD.io packagecloud repository (master, resolute)
       ansible.builtin.apt_repository:
-        repo: "deb https://packagecloud.io/fdio/{{ fdio_repo }}/ubuntu resolute main"
+        repo: "deb [signed-by=/etc/apt/keyrings/fdio.asc] https://packagecloud.io/fdio/{{ fdio_repo }}/ubuntu resolute main"
         filename: fdio
         state: present
       when: edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp']
