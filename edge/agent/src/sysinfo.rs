@@ -485,6 +485,63 @@ pub fn gather_interfaces(sys_net: &Path, ip_json: Option<&Value>) -> Vec<Interfa
         .collect()
 }
 
+/// The journal units the Troubleshoot page may show. A closed
+/// whitelist: the unit name reaches a subprocess argument, so
+/// nothing outside this list is ever passed to journalctl.
+pub const JOURNAL_UNITS: [&str; 2] = ["reflexion-agent", "reflexion-agent-ui"];
+
+/// The line counts the Troubleshoot page offers.
+pub const JOURNAL_LINE_COUNTS: [u32; 3] = [100, 200, 500];
+
+/// Runs `journalctl -u <unit> -n <lines> --no-pager` and returns
+/// its output. Units outside [`JOURNAL_UNITS`] are refused
+/// before any subprocess runs. A journalctl failure (no systemd,
+/// no journal for the unit) is an `Err` carrying what journalctl
+/// said, so the page can show it instead of a blank log.
+pub fn journal(unit: &str, lines: u32) -> Result<String, String> {
+    if !JOURNAL_UNITS.contains(&unit) {
+        return Err(format!("unknown journal unit: {unit}"));
+    }
+    let lines = if JOURNAL_LINE_COUNTS.contains(&lines) {
+        lines
+    } else {
+        JOURNAL_LINE_COUNTS[0]
+    };
+    match Command::new("journalctl")
+        .args(["-u", unit, "-n", &lines.to_string(), "--no-pager"])
+        .output()
+    {
+        Ok(output) => {
+            let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+            if output.status.success() {
+                Ok(stdout)
+            } else {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                if !stdout.trim().is_empty() {
+                    Ok(stdout)
+                } else if stderr.is_empty() {
+                    Err(format!("journalctl for {unit} produced no output"))
+                } else {
+                    Err(stderr)
+                }
+            }
+        }
+        Err(err) => Err(format!("cannot run journalctl: {err}")),
+    }
+}
+
+/// Keeps only the lines of `text` containing `filter` (a plain
+/// substring match). An empty filter keeps everything.
+pub fn filter_log_lines(text: &str, filter: &str) -> String {
+    if filter.is_empty() {
+        return text.to_string();
+    }
+    text.lines()
+        .filter(|line| line.contains(filter))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Runs `ip -json addr` and parses its output. None when iproute2
 /// is unavailable (the inventory then shows link data only).
 pub fn ip_addr_json() -> Option<Value> {
@@ -949,6 +1006,25 @@ mod tests {
         assert!(rendered.contains("        - 192.168.1.1/24\n"));
         assert!(rendered.contains("          via: 192.168.1.254\n"));
         assert!(rendered.contains("          - 1.1.1.1\n"));
+    }
+
+    #[test]
+    fn journal_refuses_unknown_units() {
+        // Refused before any subprocess runs, so this is safe on
+        // hosts without systemd.
+        assert!(journal("sshd", 100).unwrap_err().contains("unknown"));
+        assert!(journal("reflexion-agent; rm -rf /", 100).is_err());
+    }
+
+    #[test]
+    fn log_line_filtering() {
+        let text = "one match here\nplain line\nanother match\n";
+        assert_eq!(filter_log_lines(text, ""), text);
+        assert_eq!(
+            filter_log_lines(text, "match"),
+            "one match here\nanother match"
+        );
+        assert_eq!(filter_log_lines(text, "absent"), "");
     }
 
     #[test]

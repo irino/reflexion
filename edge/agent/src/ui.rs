@@ -8,40 +8,59 @@
 //! The server is a small hand-rolled HTTP/1.1 implementation on
 //! tokio with server-rendered pages embedded in the binary: no
 //! frontend build step and no web-framework dependency, in line
-//! with the rest of the agent.
+//! with the rest of the agent. The presentation follows the
+//! original flexiEdge UI: a dark-navy sidebar, a white topbar,
+//! a pale mint page background, white cards, orange primary
+//! buttons and pill-shaped status badges. The branding is
+//! reflexion's own.
 //!
-//! Pages:
-//! - `/` — System Checker: read-only requirement checks
+//! Pages (sidebar order):
+//! - `/` — Home: device information (versions, device ID,
+//!   registration state, service states).
+//! - `/checker` — System Checker: read-only requirement checks
 //!   (evaluation lives in [`crate::sysinfo`]). Unlike the
-//!   original, there is no auto-fix; failed checks say what to do.
+//!   original, there is no auto-fix; failed checks say what to
+//!   do.
 //! - `/interfaces` — the real host interface inventory, plus
 //!   static IPv4 editing through a UI-owned netplan file.
-//! - `/settings` — registration state and the registration form;
-//!   registering goes through [`crate::client::register`], the
-//!   same code path as the CLI.
+//! - `/settings` — registration state and the registration
+//!   form; registering goes through [`crate::client::register`],
+//!   the same code path as the CLI.
+//! - `/troubleshoot` — the agent units' journal, plus a
+//!   downloadable log archive (the original's "fwdump").
+//! - `/advanced` — service states with restart buttons, and
+//!   the danger zone: clear the applied device configuration,
+//!   or reset the device to unregistered.
 //!
 //! Authentication and binding: when an admin password is
 //! configured (the `REFLEXION_UI_PASSWORD` environment variable,
-//! or a `ui-password` file in the state directory), every request
-//! needs HTTP Basic auth (user `admin`). With no password the UI
-//! binds the loopback interface only — it is never served
+//! or a `ui-password` file in the state directory), the UI
+//! serves a form login at `/login` (user `admin`) and holds the
+//! session in a cookie; unauthenticated requests redirect to
+//! the login page. With no password the UI binds the loopback
+//! interface only and skips the login wall — it is never served
 //! unauthenticated on a non-loopback address.
 
 use crate::applier::Applier;
 use crate::client;
 use crate::config::{AgentConfig, Identity};
 use crate::sysinfo;
-use base64::Engine;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 /// The original flexiEdge UI's port; kept so existing habits and
 /// documentation transfer.
 pub const DEFAULT_PORT: u16 = 8080;
+
+/// The session cookie's name.
+pub const SESSION_COOKIE: &str = "reflexion_session";
+
+/// How long a UI login session stays valid.
+pub const SESSION_TTL: Duration = Duration::from_secs(12 * 3600);
 
 /// Resolved UI settings: where to bind and whether requests must
 /// authenticate.
@@ -87,7 +106,7 @@ pub fn resolve_settings(
 /// Loads the UI admin password: `REFLEXION_UI_PASSWORD` when set
 /// and non-empty, else the trimmed content of the `ui-password`
 /// file in the state directory.
-pub fn load_password(state_dir: &std::path::Path) -> Option<String> {
+pub fn load_password(state_dir: &Path) -> Option<String> {
     if let Ok(value) = std::env::var("REFLEXION_UI_PASSWORD") {
         let value = value.trim().to_string();
         if !value.is_empty() {
@@ -100,25 +119,110 @@ pub fn load_password(state_dir: &std::path::Path) -> Option<String> {
         .filter(|text| !text.is_empty())
 }
 
-/// Parses an HTTP Basic `Authorization` header value into
-/// (user, password). None for anything malformed.
-pub fn parse_basic_auth(header: &str) -> Option<(String, String)> {
-    let encoded = header.strip_prefix("Basic ")?;
-    let decoded = base64::engine::general_purpose::STANDARD
-        .decode(encoded.trim())
-        .ok()?;
-    let text = String::from_utf8(decoded).ok()?;
-    let (user, password) = text.split_once(':')?;
-    Some((user.to_string(), password.to_string()))
+/// Server-side store of login sessions: token → expiry. Tokens
+/// are random (see [`random_token`]); validation also purges
+/// expired entries lazily. The clock is passed in so tests can
+/// drive expiry without sleeping.
+pub struct SessionStore {
+    ttl: Duration,
+    inner: std::sync::Mutex<HashMap<String, Instant>>,
 }
 
-/// Whether a request's Authorization header authenticates as the
-/// UI admin against `password`.
-pub fn check_auth(header: Option<&str>, password: &str) -> bool {
-    match header.and_then(parse_basic_auth) {
-        Some((user, candidate)) => user == "admin" && candidate == password,
-        None => false,
+impl SessionStore {
+    pub fn new() -> Self {
+        Self::with_ttl(SESSION_TTL)
     }
+
+    pub fn with_ttl(ttl: Duration) -> Self {
+        SessionStore {
+            ttl,
+            inner: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Creates a session and returns its token.
+    pub fn create(&self, now: Instant) -> String {
+        let token = random_token();
+        let mut store = self.inner.lock().unwrap();
+        store.retain(|_, expiry| *expiry > now);
+        store.insert(token.clone(), now + self.ttl);
+        token
+    }
+
+    /// Whether `token` names a live session at `now`.
+    pub fn validate(&self, token: &str, now: Instant) -> bool {
+        let mut store = self.inner.lock().unwrap();
+        match store.get(token) {
+            Some(expiry) if *expiry > now => true,
+            Some(_) => {
+                store.remove(token);
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Drops a session (logout).
+    pub fn invalidate(&self, token: &str) {
+        self.inner.lock().unwrap().remove(token);
+    }
+}
+
+impl Default for SessionStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A 64-hex-character random token from the system random
+/// source (the session counterpart of config.rs's machine id).
+fn random_token() -> String {
+    use std::io::Read;
+    let mut buf = [0u8; 32];
+    // Read exactly 32 bytes: a plain `fs::read` on /dev/urandom
+    // never sees EOF and would grow without bound.
+    let filled = std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut buf))
+        .is_ok();
+    if !filled {
+        // Last-resort entropy: time + pid, hashed by hand.
+        // Only reached with no /dev/urandom, which is not a
+        // real target.
+        let mut seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+            ^ u128::from(std::process::id());
+        for byte in buf.iter_mut() {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *byte = (seed >> 64) as u8;
+        }
+    }
+    buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The `Set-Cookie` value issuing a session.
+pub fn session_cookie_header(token: &str) -> String {
+    format!(
+        "{SESSION_COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
+        SESSION_TTL.as_secs()
+    )
+}
+
+/// The `Set-Cookie` value clearing the session cookie.
+pub fn clear_cookie_header() -> String {
+    format!("{SESSION_COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0")
+}
+
+/// Parses a `Cookie` request header into name → value pairs.
+pub fn parse_cookies(header: &str) -> HashMap<String, String> {
+    let mut cookies = HashMap::new();
+    for part in header.split(';') {
+        if let Some((name, value)) = part.trim().split_once('=') {
+            cookies.insert(name.trim().to_string(), value.trim().to_string());
+        }
+    }
+    cookies
 }
 
 /// Escapes a string for interpolation into the rendered HTML.
@@ -197,39 +301,138 @@ pub fn parse_form(body: &str) -> HashMap<String, String> {
 
 // ----------------------------------------------------------------
 // Rendering
+//
+// The design language is the original flexiEdge UI's: dark-navy
+// sidebar with the active entry in orange, a white topbar, a
+// pale mint page background with soft translucent circles,
+// white rounded cards, orange primary buttons, red danger
+// buttons, and green/red pill badges for statuses. All of it is
+// this one embedded stylesheet — no assets, no JavaScript.
 
-fn layout(title: &str, active: &str, notice: &str, body: &str) -> String {
-    let nav = [
-        ("/", "System Checker"),
-        ("/interfaces", "Interfaces"),
-        ("/settings", "Settings"),
-    ]
-    .iter()
-    .map(|(href, label)| {
-        if *href == active {
-            format!("<strong>{label}</strong>")
-        } else {
-            format!("<a href=\"{href}\">{label}</a>")
-        }
-    })
-    .collect::<Vec<_>>()
-    .join(" | ");
+const CSS: &str = r#"
+* { box-sizing: border-box; }
+body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; margin: 0; color: #21303e;
+  background-color: #e9f5ef;
+  background-image: radial-gradient(circle at 88% 8%, rgba(10,165,160,.16) 0 190px, rgba(10,165,160,0) 191px),
+    radial-gradient(circle at 72% 96%, rgba(11,34,57,.10) 0 280px, rgba(11,34,57,0) 281px),
+    radial-gradient(circle at 30% 110%, rgba(245,130,32,.08) 0 200px, rgba(245,130,32,0) 201px);
+  background-attachment: fixed; }
+.sidebar { position: fixed; top: 0; bottom: 0; left: 0; width: 220px; background: #0b2239; color: #fff; z-index: 6; }
+.sidebar .side-head { height: 54px; border-bottom: 1px solid rgba(255,255,255,.12); }
+.sidebar nav { padding: 10px 0; }
+.sidebar nav a { display: block; padding: 10px 18px 10px 21px; color: #cfd8e3; text-decoration: none; border-left: 3px solid transparent; }
+.sidebar nav a:hover { background: rgba(255,255,255,.06); color: #fff; }
+.sidebar nav a.active { color: #f58220; background: rgba(255,255,255,.06); border-left-color: #f58220; font-weight: 600; }
+.sidebar .side-foot { position: absolute; bottom: 12px; left: 21px; right: 12px; color: #8fa3b8; font-size: .78em; line-height: 1.5; }
+.topbar { position: fixed; top: 0; left: 220px; right: 0; height: 54px; background: #fff; border-bottom: 1px solid #dde5e1;
+  display: flex; align-items: center; gap: 14px; padding: 0 20px; z-index: 5; }
+.wordmark { font-size: 1.25em; font-weight: 700; letter-spacing: .01em; }
+.wordmark .wm-a { color: #0aa5a0; } .wordmark .wm-b { color: #0b2239; }
+.topbar .spacer { flex: 1; }
+.topbar .who { color: #5a6b7a; font-size: .9em; }
+.topbar form { margin: 0; }
+main { margin-left: 220px; padding: 74px 24px 28px; max-width: 72em; }
+.card { background: #fff; border-radius: 12px; box-shadow: 0 1px 4px rgba(11,34,57,.10); padding: 20px 22px; margin-bottom: 20px; }
+.card h2 { margin-top: 0; font-size: 1.15em; color: #0b2239; }
+.card-head { display: flex; align-items: center; justify-content: space-between; gap: 1em; }
+.card-head h2 { margin: 0; }
+table.data { border-collapse: collapse; width: 100%; }
+table.data th, table.data td { border-bottom: 1px solid #e3eae6; padding: .45em .6em; text-align: left; vertical-align: top; }
+table.data th { background: #f2f6f4; color: #33475b; font-weight: 600; }
+table.kv { border-collapse: collapse; width: 100%; }
+table.kv td { border-bottom: 1px solid #e3eae6; padding: .45em .6em; vertical-align: top; }
+table.kv td.k { width: 32%; font-weight: 600; color: #44586a; background: #f7faf8; }
+.pill { display: inline-block; border-radius: 999px; padding: .12em .75em; font-size: .82em; font-weight: 600; color: #fff; white-space: nowrap; }
+.pill.pass { background: #2e9e4f; } .pill.fail { background: #d32f2f; }
+.pill.warn { background: #ef8f00; } .pill.off { background: #9e9e9e; }
+button, .btn { display: inline-block; background: #f58220; color: #fff; border: 0; border-radius: 6px;
+  padding: .5em 1.15em; font: inherit; cursor: pointer; text-decoration: none; }
+button:hover, .btn:hover { filter: brightness(1.07); }
+.btn.danger, button.danger { background: #c62828; }
+.btn.grey, button.grey { background: #607d8b; }
+.btn.small, button.small { padding: .3em .8em; font-size: .9em; }
+label { display: block; margin: .6em 0 .25em; font-weight: 600; color: #33475b; }
+input[type=text], input[type=password], select { width: 100%; padding: .45em .6em; border: 1px solid #c3cec9; border-radius: 6px; background: #fff; font: inherit; }
+input[readonly] { background: #f0f3f1; }
+fieldset { border: 1px solid #e3eae6; border-radius: 8px; margin: 1em 0; }
+legend { font-weight: 600; color: #0b2239; padding: 0 .4em; }
+code { background: #f0f3f1; padding: 0 .25em; border-radius: 3px; }
+.notice { border: 1px solid #ef8f00; background: #fff7e0; border-radius: 8px; padding: .6em 1em; }
+.msg { border: 1px solid #2e9e4f; background: #e6f4ea; border-radius: 8px; padding: .6em 1em; }
+.err { border: 1px solid #d32f2f; background: #fce8e6; border-radius: 8px; padding: .6em 1em; }
+.banner-fail { background: #fdecea; border: 1px solid #f2b8b5; color: #8e1f1f; border-radius: 8px; padding: .7em 1em; margin-bottom: 1em; font-weight: 600; }
+pre.log { background: #0d1b2a; color: #d6e4f0; padding: 1em; border-radius: 8px; overflow: auto; font-size: .82em; line-height: 1.45; max-height: 34em; }
+.inline-form { display: flex; gap: 1em; flex-wrap: wrap; align-items: end; }
+.inline-form > div { flex: 1 1 10em; }
+.inline-form label { margin-top: 0; }
+.danger-row { display: flex; align-items: center; justify-content: space-between; gap: 1em; border-top: 1px solid #e3eae6; padding: .8em 0; }
+.danger-row:first-of-type { border-top: 0; }
+.danger-row p { margin: .2em 0; }
+.login-wrap { max-width: 400px; margin: 9vh auto; padding: 0 16px; }
+.login-card { background: #fff; border-radius: 12px; box-shadow: 0 2px 10px rgba(11,34,57,.14); padding: 30px 30px 24px; }
+.login-card h1 { font-size: 1.35em; margin: 0 0 .4em; color: #0b2239; }
+.login-card h1 .teal { color: #0aa5a0; }
+.login-card button { width: 100%; margin-top: 1.1em; }
+@media (max-width: 760px) { .sidebar { width: 168px; } .topbar { left: 168px; } main { margin-left: 168px; padding: 70px 14px 20px; } }
+"#;
+
+/// The sidebar entries, in the original UI's order.
+const NAV: [(&str, &str); 6] = [
+    ("/", "Home"),
+    ("/checker", "System Checker"),
+    ("/interfaces", "Interfaces"),
+    ("/settings", "Settings"),
+    ("/troubleshoot", "Troubleshoot"),
+    ("/advanced", "Advanced"),
+];
+
+/// The page frame: sidebar, topbar, and the content cards.
+/// `user` is the logged-in label for the topbar; the logout
+/// button only appears in password (session) mode.
+fn layout(title: &str, active: &str, user: Option<&str>, notice: &str, body: &str) -> String {
+    let nav = NAV
+        .iter()
+        .map(|(href, label)| {
+            if *href == active {
+                format!("<a class=\"active\" href=\"{href}\">{label}</a>")
+            } else {
+                format!("<a href=\"{href}\">{label}</a>")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("");
+    let who = match user {
+        Some(user) => format!(
+            "<span class=\"who\">{}</span><form method=\"post\" action=\"/logout\">\
+             <button class=\"grey small\" type=\"submit\">Logout</button></form>",
+            escape_html(user)
+        ),
+        None => String::new(),
+    };
     format!(
         "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
-         <title>{title} — reflexion-agent</title><style>\
-         body {{ font-family: system-ui, sans-serif; margin: 2em auto; max-width: 60em; padding: 0 1em; }}\
-         table {{ border-collapse: collapse; width: 100%; }}\
-         th, td {{ border: 1px solid #ccc; padding: 0.35em 0.6em; text-align: left; vertical-align: top; }}\
-         .pass {{ color: #137333; font-weight: 600; }} .warn {{ color: #b06000; font-weight: 600; }}\
-         .fail {{ color: #b3261e; font-weight: 600; }}\
-         .notice {{ border: 1px solid #b06000; background: #fff7e0; padding: 0.6em 1em; }}\
-         .msg {{ border: 1px solid #137333; background: #e6f4ea; padding: 0.6em 1em; }}\
-         .err {{ border: 1px solid #b3261e; background: #fce8e6; padding: 0.6em 1em; }}\
-         label {{ display: block; margin: 0.5em 0 0.2em; }} input[type=text], input[type=password] {{ width: 100%; padding: 0.4em; }}\
-         fieldset {{ margin: 1em 0; }} code {{ background: #f0f0f0; padding: 0 0.2em; }}\
-         </style></head><body><h1>reflexion-agent</h1><nav>{nav}</nav><hr>{notice}{body}</body></html>",
+         <title>{title} — reflexion</title><style>{CSS}</style></head><body>\
+         <aside class=\"sidebar\"><div class=\"side-head\"></div><nav>{nav}</nav>\
+         <div class=\"side-foot\">reflexion-agent {version}<br>protocol {protocol}</div></aside>\
+         <header class=\"topbar\"><span class=\"wordmark\"><span class=\"wm-a\">reflex</span><span class=\"wm-b\">ion</span></span>\
+         <span class=\"spacer\"></span>{who}</header>\
+         <main>{notice}{body}</main></body></html>",
         title = escape_html(title),
+        version = env!("CARGO_PKG_VERSION"),
+        protocol = crate::PROTOCOL_VERSION,
+    )
+}
+
+/// The standalone frame for the login page: no sidebar, one
+/// centered card on the mint background.
+fn login_layout(notice: &str, body: &str) -> String {
+    format!(
+        "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+         <title>Login — reflexion</title><style>{CSS}</style></head><body>\
+         <div class=\"login-wrap\"><div class=\"login-card\">{notice}{body}</div></div>\
+         </body></html>"
     )
 }
 
@@ -245,25 +448,141 @@ fn flash(query: &HashMap<String, String>) -> String {
     out
 }
 
+/// A status pill: `<span class="pill …">text</span>`.
+fn pill(class: &str, text: &str) -> String {
+    format!("<span class=\"pill {class}\">{}</span>", escape_html(text))
+}
+
+/// Checker severities as the original's Passed / Failed pills,
+/// with WARN as an amber pill.
+fn level_pill(level: sysinfo::Level) -> String {
+    match level {
+        sysinfo::Level::Pass => pill("pass", "Passed"),
+        sysinfo::Level::Warn => pill("warn", "Warning"),
+        sysinfo::Level::Fail => pill("fail", "Failed"),
+    }
+}
+
+/// A systemd state as a running / stopped pill.
+fn service_pill(state: &str) -> String {
+    match state {
+        "active" => pill("pass", "running"),
+        "inactive" => pill("fail", "stopped"),
+        "failed" => pill("fail", "failed"),
+        "not installed" => pill("off", "not installed"),
+        other => pill("warn", other),
+    }
+}
+
+/// Data shown on the Home page.
+pub struct HomeView {
+    pub hostname: String,
+    pub os_line: String,
+    pub agent_version: String,
+    pub protocol_version: String,
+    pub device_id: Option<String>,
+    pub registered: bool,
+    pub broker: Option<String>,
+    pub applied_version: Option<u64>,
+    /// (display label, systemd state) for the service rows.
+    pub services: Vec<(String, String)>,
+}
+
+/// Renders the Home page: the Device Information card, in the
+/// original's two-column label/value style.
+pub fn render_home(view: &HomeView, query: &HashMap<String, String>, user: Option<&str>) -> String {
+    let registration = if view.registered {
+        format!(
+            "{} &nbsp;broker <code>{}</code>",
+            pill("pass", "Registered"),
+            escape_html(view.broker.as_deref().unwrap_or("(unknown)"))
+        )
+    } else {
+        format!(
+            "{} &nbsp;register this device on the Settings page",
+            pill("off", "Not registered")
+        )
+    };
+    let applied = match view.applied_version {
+        Some(version) => format!("version {version}"),
+        None => "none applied yet".to_string(),
+    };
+    let mut rows = String::new();
+    let mut kv = |key: &str, value: String| {
+        rows.push_str(&format!(
+            "<tr><td class=\"k\">{}</td><td>{}</td></tr>",
+            escape_html(key),
+            value
+        ));
+    };
+    kv("Hostname", escape_html(&view.hostname));
+    kv("Operating system", escape_html(&view.os_line));
+    kv(
+        "Agent version",
+        format!(
+            "{} (protocol {})",
+            escape_html(&view.agent_version),
+            escape_html(&view.protocol_version)
+        ),
+    );
+    kv("Local UI version", escape_html(&view.agent_version));
+    kv(
+        "Device ID",
+        format!(
+            "<code>{}</code>",
+            escape_html(view.device_id.as_deref().unwrap_or("—"))
+        ),
+    );
+    kv("Registration", registration);
+    kv("Applied configuration", applied);
+    for (label, state) in &view.services {
+        kv(label, service_pill(state));
+    }
+    let body = format!(
+        "<section class=\"card\"><h2>Device Information</h2>\
+         <table class=\"kv\">{rows}</table></section>"
+    );
+    layout("Home", "/", user, &flash(query), &body)
+}
+
 /// Renders the System Checker page from evaluated checks.
-pub fn render_checks(checks: &[sysinfo::Check], query: &HashMap<String, String>) -> String {
+pub fn render_checks(
+    checks: &[sysinfo::Check],
+    query: &HashMap<String, String>,
+    user: Option<&str>,
+) -> String {
     let mut rows = String::new();
     for check in checks {
         rows.push_str(&format!(
-            "<tr><td>{}</td><td class=\"{}\">{}</td><td>{}</td></tr>",
+            "<tr><td>{}</td><td>{}</td><td>{}</td></tr>",
             escape_html(&check.name),
-            check.level.css_class(),
-            check.level.label(),
+            level_pill(check.level),
             escape_html(&check.detail),
         ));
     }
+    let banner = if checks
+        .iter()
+        .any(|check| check.level == sysinfo::Level::Fail)
+    {
+        "<p class=\"banner-fail\">Warning: There are failed system checks! \
+         You need to fix them before continuing.</p>"
+    } else if checks
+        .iter()
+        .any(|check| check.level == sysinfo::Level::Warn)
+    {
+        "<p class=\"notice\">Some checks need attention; see the Warning lines below.</p>"
+    } else {
+        ""
+    };
     let body = format!(
-        "<h2>System Checker</h2><p>Requirement checks for this host, evaluated when \
-         this page was loaded. Unlike the original flexiEdge checker there is no \
-         auto-fix: a WARN or FAIL line says what to change.</p>\
-         <table><tr><th>Check</th><th>Result</th><th>Detail</th></tr>{rows}</table>"
+        "<section class=\"card\"><div class=\"card-head\"><h2>System Checker</h2>\
+         <a class=\"btn\" href=\"/checker\">Run System Checker</a></div>\
+         <p>Requirement checks for this host, evaluated when this page was \
+         loaded. Unlike the original flexiEdge checker there is no auto-fix: \
+         a Warning or Failed line says what to change.</p>{banner}\
+         <table class=\"data\"><tr><th>Check</th><th>Result</th><th>Detail</th></tr>{rows}</table></section>"
     );
-    layout("System Checker", "/", &flash(query), &body)
+    layout("System Checker", "/checker", user, &flash(query), &body)
 }
 
 /// Renders the Interfaces page: the inventory plus one edit form
@@ -273,6 +592,7 @@ pub fn render_interfaces(
     edits: &sysinfo::InterfaceEdits,
     can_edit: bool,
     query: &HashMap<String, String>,
+    user: Option<&str>,
 ) -> String {
     let mut rows = String::new();
     for iface in interfaces {
@@ -333,7 +653,7 @@ pub fn render_interfaces(
                 forms.push_str(&format!(
                     "<form method=\"post\" action=\"/interfaces/remove\">\
                      <input type=\"hidden\" name=\"interface\" value=\"{name}\">\
-                     <button type=\"submit\">Remove UI-managed configuration</button></form>",
+                     <button class=\"grey\" type=\"submit\">Remove UI-managed configuration</button></form>",
                     name = escape_html(&iface.name),
                 ));
             }
@@ -351,11 +671,11 @@ pub fn render_interfaces(
          as root. The inventory above is read-only.</p>"
     };
     let body = format!(
-        "<h2>Interfaces</h2>\
-         <table><tr><th>Name</th><th>MAC</th><th>MTU</th><th>State</th><th>Carrier</th><th>Driver</th><th>Addresses</th></tr>{rows}</table>\
-         {edit_note}{forms}"
+        "<section class=\"card\"><h2>Interfaces</h2>\
+         <table class=\"data\"><tr><th>Name</th><th>MAC</th><th>MTU</th><th>State</th><th>Carrier</th><th>Driver</th><th>Addresses</th></tr>{rows}</table>\
+         {edit_note}{forms}</section>"
     );
-    layout("Interfaces", "/interfaces", &flash(query), &body)
+    layout("Interfaces", "/interfaces", user, &flash(query), &body)
 }
 
 /// Data shown on the Settings page.
@@ -369,10 +689,15 @@ pub struct SettingsView {
 }
 
 /// Renders the Settings page: registration state + the form.
-pub fn render_settings(view: &SettingsView, query: &HashMap<String, String>) -> String {
+pub fn render_settings(
+    view: &SettingsView,
+    query: &HashMap<String, String>,
+    user: Option<&str>,
+) -> String {
     let state = if view.registered {
         format!(
-            "<p>Registered. Channel broker: <code>{}</code></p>",
+            "<p>{} &nbsp;Channel broker: <code>{}</code></p>",
+            pill("pass", "Registered"),
             escape_html(view.broker.as_deref().unwrap_or("(unknown)"))
         )
     } else {
@@ -389,19 +714,387 @@ pub fn render_settings(view: &SettingsView, query: &HashMap<String, String>) -> 
         None => String::new(),
     };
     let body = format!(
-        "<h2>Settings</h2>{state}\
-         <p>Management server: <code>{server}</code><br>Machine name: <code>{machine}</code><br>{applied}</p>{service}\
+        "<section class=\"card\"><h2>Settings</h2>{state}\
+         <p>Management server: <code>{server}</code><br>Machine name: <code>{machine}</code><br>{applied}</p>{service}</section>\
+         <section class=\"card\"><h2>Register this device</h2>\
          <form method=\"post\" action=\"/settings/register\">\
          <label>Management server URL <input type=\"text\" name=\"server\" value=\"{server}\"></label>\
          <label>Organization registration token <input type=\"password\" name=\"token\" autocomplete=\"off\"></label>\
          <button type=\"submit\">Register this device</button></form>\
          <p>Registration uses the same request as <code>reflexion-agent register</code>. \
          After registering, approve the device in the management frontend and start \
-         the agent service (<code>systemctl start reflexion-agent</code>).</p>",
+         the agent service (<code>systemctl start reflexion-agent</code>).</p></section>",
         server = escape_html(&view.server),
         machine = escape_html(&view.machine_name),
     );
-    layout("Settings", "/settings", &flash(query), &body)
+    layout("Settings", "/settings", user, &flash(query), &body)
+}
+
+/// Renders the login page.
+pub fn render_login(query: &HashMap<String, String>) -> String {
+    let body = "<h1>Login to <span class=\"teal\">reflexion</span></h1>\
+         <p>Sign in with the local UI admin password.</p>\
+         <form method=\"post\" action=\"/login\">\
+         <label>Username <input type=\"text\" name=\"username\" value=\"admin\" readonly></label>\
+         <label>Password <input type=\"password\" name=\"password\" autocomplete=\"current-password\"></label>\
+         <button type=\"submit\">Login</button></form>"
+        .to_string();
+    login_layout(&flash(query), &body)
+}
+
+/// Data shown on the Troubleshoot page.
+pub struct TroubleshootView {
+    pub unit: String,
+    pub lines: u32,
+    pub filter: String,
+    pub log_text: String,
+    pub is_error: bool,
+}
+
+/// Renders the Troubleshoot page: the journal viewer form plus
+/// the log output, and the log-archive download.
+pub fn render_troubleshoot(
+    view: &TroubleshootView,
+    query: &HashMap<String, String>,
+    user: Option<&str>,
+) -> String {
+    let unit_options = sysinfo::JOURNAL_UNITS
+        .iter()
+        .map(|unit| {
+            if *unit == view.unit {
+                format!("<option value=\"{unit}\" selected>{unit}</option>")
+            } else {
+                format!("<option value=\"{unit}\">{unit}</option>")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("");
+    let line_options = sysinfo::JOURNAL_LINE_COUNTS
+        .iter()
+        .map(|count| {
+            if *count == view.lines {
+                format!("<option value=\"{count}\" selected>{count}</option>")
+            } else {
+                format!("<option value=\"{count}\">{count}</option>")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("");
+    let error = if view.is_error {
+        "<p class=\"err\">The journal could not be read; the output below says why.</p>"
+    } else {
+        ""
+    };
+    let body = format!(
+        "<section class=\"card\"><div class=\"card-head\"><h2>Logs</h2>\
+         <a class=\"btn\" href=\"/troubleshoot/download\">Download all logs</a></div>\
+         <form method=\"get\" action=\"/troubleshoot\"><div class=\"inline-form\">\
+         <div><label>Unit <select name=\"unit\">{unit_options}</select></label></div>\
+         <div><label>Lines <select name=\"lines\">{line_options}</select></label></div>\
+         <div><label>Filter <input type=\"text\" name=\"filter\" value=\"{filter}\"></label></div>\
+         <div><button type=\"submit\">Fetch Logs</button></div></div></form>{error}\
+         <pre class=\"log\">{log}</pre></section>",
+        filter = escape_html(&view.filter),
+        log = escape_html(&view.log_text),
+    );
+    layout("Troubleshoot", "/troubleshoot", user, &flash(query), &body)
+}
+
+/// Data shown on the Advanced page.
+pub struct AdvancedView {
+    /// (unit, display label, systemd state).
+    pub services: Vec<(String, String, String)>,
+    pub registered: bool,
+}
+
+/// Renders the Advanced page: the System Services table with a
+/// restart button per service, and the danger zone.
+pub fn render_advanced(
+    view: &AdvancedView,
+    query: &HashMap<String, String>,
+    user: Option<&str>,
+) -> String {
+    let mut rows = String::new();
+    for (unit, label, state) in &view.services {
+        rows.push_str(&format!(
+            "<tr><td>{label}<br><code>{unit}</code></td><td>{pill}</td>\
+             <td><form method=\"post\" action=\"/advanced/restart\">\
+             <input type=\"hidden\" name=\"unit\" value=\"{unit}\">\
+             <button class=\"small\" type=\"submit\">Restart</button></form></td></tr>",
+            label = escape_html(label),
+            unit = escape_html(unit),
+            pill = service_pill(state),
+        ));
+    }
+    let reset_note = if view.registered {
+        "This device is registered: delete it in the management frontend first, \
+         as the original requires, or it will reappear there as a stale entry."
+    } else {
+        "This device is not registered; resetting only clears local state."
+    };
+    let body = format!(
+        "<section class=\"card\"><h2>System Services</h2>\
+         <table class=\"data\"><tr><th>Service</th><th>Status</th><th>Action</th></tr>{rows}</table></section>\
+         <section class=\"card\"><h2>Advanced</h2>\
+         <div class=\"danger-row\"><div><strong>Clear Device Configuration</strong>\
+         <p>Deletes the applied device configuration (current and previous) \
+         from this device. The device stays registered; the backend will push \
+         its configuration again on the next sync.</p></div>\
+         <a class=\"btn danger\" href=\"/advanced/clear\">Clear configuration</a></div>\
+         <div class=\"danger-row\"><div><strong>Reset Device</strong>\
+         <p>Deletes the device identity and the applied configuration, \
+         returning this device to the unregistered state. {reset_note}</p></div>\
+         <a class=\"btn danger\" href=\"/advanced/reset\">Reset device</a></div></section>"
+    );
+    layout("Advanced", "/advanced", user, &flash(query), &body)
+}
+
+/// Renders a POST confirmation page for a danger-zone action
+/// (no JavaScript: a plain form, plus a cancel link).
+pub fn render_confirm(
+    title: &str,
+    text: &str,
+    post_path: &str,
+    button: &str,
+    user: Option<&str>,
+) -> String {
+    let body = format!(
+        "<section class=\"card\"><h2>{}</h2><p>{}</p>\
+         <form method=\"post\" action=\"{post_path}\">\
+         <button class=\"danger\" type=\"submit\">{}</button> \
+         <a class=\"btn grey\" href=\"/advanced\">Cancel</a></form></section>",
+        escape_html(title),
+        escape_html(text),
+        escape_html(button),
+    );
+    layout(title, "/advanced", user, "", &body)
+}
+
+// ----------------------------------------------------------------
+// Advanced actions: state files and services
+
+/// The services the Advanced page lists and may restart:
+/// (unit, display label). A closed whitelist — the unit name
+/// reaches a subprocess argument.
+pub const SERVICE_UNITS: [(&str, &str); 4] = [
+    ("reflexion-agent", "Device management"),
+    ("reflexion-agent-ui", "Local web UI"),
+    ("vpp", "Data plane (VPP)"),
+    ("frr", "Routing (FRR)"),
+];
+
+/// The applied-configuration state files: the applier's current
+/// / previous / staging documents and the sync engine's applied
+/// state (plus its staging file). The identity is *not* in this
+/// list — clearing the configuration keeps the registration.
+pub const APPLIED_STATE_FILES: [&str; 5] = [
+    "current.json",
+    "previous.json",
+    "staging.json",
+    "applied.json",
+    "applied-staging.json",
+];
+
+/// Removes `names` from `dir`, returning the names actually
+/// removed. Missing files are skipped; any other failure is
+/// reported after all removals were attempted.
+fn remove_state_files(dir: &Path, names: &[&str]) -> Result<Vec<String>, String> {
+    let mut removed = Vec::new();
+    let mut errors = Vec::new();
+    for name in names {
+        match std::fs::remove_file(dir.join(name)) {
+            Ok(()) => removed.push(name.to_string()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => errors.push(format!("{name}: {err}")),
+        }
+    }
+    if errors.is_empty() {
+        Ok(removed)
+    } else {
+        Err(format!("could not remove: {}", errors.join("; ")))
+    }
+}
+
+/// "Clear Device Configuration": deletes the applied state
+/// (see [`APPLIED_STATE_FILES`]); the identity is kept.
+pub fn clear_applied_state(state_dir: &Path) -> Result<Vec<String>, String> {
+    remove_state_files(state_dir, &APPLIED_STATE_FILES)
+}
+
+/// "Reset Device": deletes the identity plus the applied state,
+/// returning the device to unregistered.
+pub fn reset_device(state_dir: &Path) -> Result<Vec<String>, String> {
+    let mut names: Vec<&str> = vec!["identity.json"];
+    names.extend(APPLIED_STATE_FILES);
+    remove_state_files(state_dir, &names)
+}
+
+/// Restarts a whitelisted service with systemctl. Restarting
+/// the UI's own unit is scheduled through systemd-run instead,
+/// so the request escapes the UI's cgroup and survives the UI
+/// being stopped (with a detached-shell fallback).
+pub fn restart_service(unit: &str) -> Result<String, String> {
+    if !SERVICE_UNITS.iter().any(|(name, _)| *name == unit) {
+        return Err(format!("unknown service: {unit}"));
+    }
+    if unit == "reflexion-agent-ui" {
+        return schedule_self_restart();
+    }
+    systemctl_restart(unit)
+}
+
+fn systemctl_restart(unit: &str) -> Result<String, String> {
+    match std::process::Command::new("systemctl")
+        .args(["restart", unit])
+        .output()
+    {
+        Ok(output) if output.status.success() => Ok(format!("{unit} restarted")),
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            if stderr.is_empty() {
+                Err(format!(
+                    "systemctl restart {unit} failed ({})",
+                    output.status
+                ))
+            } else {
+                Err(format!("systemctl restart {unit} failed: {stderr}"))
+            }
+        }
+        Err(err) => Err(format!("cannot run systemctl: {err}")),
+    }
+}
+
+fn schedule_self_restart() -> Result<String, String> {
+    let scheduled = std::process::Command::new("systemd-run")
+        .args([
+            "--on-active=2s",
+            "systemctl",
+            "restart",
+            "reflexion-agent-ui",
+        ])
+        .output();
+    match scheduled {
+        Ok(output) if output.status.success() => {
+            Ok("reflexion-agent-ui restart scheduled; this page will disconnect".to_string())
+        }
+        _ => {
+            // Fallback: a detached shell that restarts the unit
+            // after this response has been delivered.
+            match std::process::Command::new("sh")
+                .args(["-c", "sleep 2; systemctl restart reflexion-agent-ui"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                Ok(_) => Ok(
+                    "reflexion-agent-ui restart scheduled; this page will disconnect".to_string(),
+                ),
+                Err(err) => Err(format!("cannot schedule the UI restart: {err}")),
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------
+// The log archive (the original's "fwdump")
+//
+// A .tar.gz assembled from what the UI already gathers: the
+// agent units' journals, the system-checker results, the
+// interface inventory, and version facts. The redaction rule is
+// by construction — the archive is built only from these texts,
+// never from state files: identity.json (the device token), the
+// ui-password file, registration tokens and the applied
+// configuration are never read, let alone included.
+
+/// Assembles the archive's members from pre-rendered texts:
+/// (member name, content) pairs.
+pub fn archive_entries(
+    journals: &[(&str, String)],
+    checker_text: &str,
+    interfaces_text: &str,
+    versions_text: &str,
+) -> Vec<(String, Vec<u8>)> {
+    let mut entries: Vec<(String, Vec<u8>)> = journals
+        .iter()
+        .map(|(unit, text)| (format!("journal/{unit}.log"), text.clone().into_bytes()))
+        .collect();
+    entries.push((
+        "system-checker.txt".to_string(),
+        checker_text.as_bytes().to_vec(),
+    ));
+    entries.push((
+        "interfaces.txt".to_string(),
+        interfaces_text.as_bytes().to_vec(),
+    ));
+    entries.push((
+        "versions.txt".to_string(),
+        versions_text.as_bytes().to_vec(),
+    ));
+    entries
+}
+
+/// Writes one ustar header block for a regular file.
+fn tar_header(name: &str, size: u64, mtime: u64) -> [u8; 512] {
+    fn put_octal(header: &mut [u8], offset: usize, width: usize, value: u64) {
+        let text = format!("{:0width$o}", value, width = width - 1);
+        header[offset..offset + width - 1].copy_from_slice(text.as_bytes());
+        header[offset + width - 1] = 0;
+    }
+    let mut header = [0u8; 512];
+    let name = name.as_bytes();
+    let kept = name.len().min(100);
+    header[..kept].copy_from_slice(&name[..kept]);
+    put_octal(&mut header, 100, 8, 0o644);
+    put_octal(&mut header, 108, 8, 0);
+    put_octal(&mut header, 116, 8, 0);
+    put_octal(&mut header, 124, 12, size);
+    put_octal(&mut header, 136, 12, mtime);
+    header[156] = b'0';
+    header[257..263].copy_from_slice(b"ustar\0");
+    header[263..265].copy_from_slice(b"00");
+    for byte in &mut header[148..156] {
+        *byte = b' ';
+    }
+    let sum: u32 = header.iter().map(|byte| u32::from(*byte)).sum();
+    let checksum = format!("{sum:06o}");
+    header[148..154].copy_from_slice(checksum.as_bytes());
+    header[154] = 0;
+    header[155] = b' ';
+    header
+}
+
+/// Builds an uncompressed ustar archive from (name, content)
+/// members, all stamped with `mtime`.
+pub fn build_tar(entries: &[(String, Vec<u8>)], mtime: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (name, data) in entries {
+        out.extend_from_slice(&tar_header(name, data.len() as u64, mtime));
+        out.extend_from_slice(data);
+        let pad = (512 - data.len() % 512) % 512;
+        out.extend(std::iter::repeat_n(0u8, pad));
+    }
+    out.extend(std::iter::repeat_n(0u8, 1024));
+    out
+}
+
+/// gzip-compresses `data` (flate2 is already an agent
+/// dependency, for the channel protocol).
+pub fn gzip(data: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    if encoder.write_all(data).is_err() {
+        return Vec::new();
+    }
+    encoder.finish().unwrap_or_default()
+}
+
+/// The current unix time in seconds (archive timestamps).
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 // ----------------------------------------------------------------
@@ -453,12 +1146,16 @@ fn parse_request(raw: &[u8]) -> Option<(Request, usize)> {
     ))
 }
 
-fn response(status: u16, content_type: &str, body: &str) -> Vec<u8> {
+fn respond(
+    status: u16,
+    content_type: &str,
+    body: &[u8],
+    extra_headers: &[(&str, &str)],
+) -> Vec<u8> {
     let reason = match status {
         200 => "OK",
         303 => "See Other",
         400 => "Bad Request",
-        401 => "Unauthorized",
         404 => "Not Found",
         500 => "Internal Server Error",
         _ => "Status",
@@ -467,20 +1164,31 @@ fn response(status: u16, content_type: &str, body: &str) -> Vec<u8> {
         "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
         body.len()
     );
-    if status == 401 {
-        head.push_str("WWW-Authenticate: Basic realm=\"reflexion-agent\"\r\n");
+    for (name, value) in extra_headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
     }
     head.push_str("\r\n");
     let mut bytes = head.into_bytes();
-    bytes.extend_from_slice(body.as_bytes());
+    bytes.extend_from_slice(body);
     bytes
 }
 
+fn response(status: u16, content_type: &str, body: &str) -> Vec<u8> {
+    respond(status, content_type, body.as_bytes(), &[])
+}
+
+fn response_html(body: &str) -> Vec<u8> {
+    response(200, "text/html; charset=utf-8", body)
+}
+
 fn redirect(location: &str) -> Vec<u8> {
-    format!(
-        "HTTP/1.1 303 See Other\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-    )
-    .into_bytes()
+    redirect_with(location, &[])
+}
+
+fn redirect_with(location: &str, extra_headers: &[(&str, &str)]) -> Vec<u8> {
+    let mut headers = vec![("Location", location)];
+    headers.extend_from_slice(extra_headers);
+    respond(303, "text/plain; charset=utf-8", b"", &headers)
 }
 
 fn redirect_flash(path: &str, key: &str, text: &str) -> Vec<u8> {
@@ -494,6 +1202,7 @@ struct Ui {
     config: AgentConfig,
     settings: UiSettings,
     netplan_dir: PathBuf,
+    sessions: SessionStore,
 }
 
 impl Ui {
@@ -503,10 +1212,65 @@ impl Ui {
 
     fn interfaces(&self) -> Vec<sysinfo::InterfaceInfo> {
         let ip_json = sysinfo::ip_addr_json();
-        sysinfo::gather_interfaces(std::path::Path::new("/sys/class/net"), ip_json.as_ref())
+        sysinfo::gather_interfaces(Path::new("/sys/class/net"), ip_json.as_ref())
     }
 
-    async fn checks_page(&self, query: &HashMap<String, String>) -> Vec<u8> {
+    /// The topbar's user label: `admin` in session mode, nothing
+    /// in the password-less loopback mode (no logout to offer).
+    fn user_label(&self) -> Option<&str> {
+        if self.settings.password.is_some() {
+            Some("admin")
+        } else {
+            None
+        }
+    }
+
+    fn session_token(&self, request: &Request) -> Option<String> {
+        let header = request.headers.get("cookie")?;
+        parse_cookies(header).get(SESSION_COOKIE).cloned()
+    }
+
+    fn authenticated(&self, request: &Request) -> bool {
+        match self.session_token(request) {
+            Some(token) => self.sessions.validate(&token, Instant::now()),
+            None => false,
+        }
+    }
+
+    fn post_login(&self, request: &Request) -> Vec<u8> {
+        let Some(password) = &self.settings.password else {
+            return redirect("/");
+        };
+        let fields = parse_form(&request.body);
+        let username = fields
+            .get("username")
+            .map(String::as_str)
+            .unwrap_or("admin");
+        let candidate = fields.get("password").map(String::as_str).unwrap_or("");
+        if username == "admin" && candidate == password {
+            let token = self.sessions.create(Instant::now());
+            let cookie = session_cookie_header(&token);
+            redirect_with("/", &[("Set-Cookie", &cookie)])
+        } else {
+            redirect_flash("/login", "err", "invalid username or password")
+        }
+    }
+
+    fn post_logout(&self, request: &Request) -> Vec<u8> {
+        if let Some(token) = self.session_token(request) {
+            self.sessions.invalidate(&token);
+        }
+        if self.settings.password.is_some() {
+            let cookie = clear_cookie_header();
+            redirect_with("/login", &[("Set-Cookie", &cookie)])
+        } else {
+            redirect("/")
+        }
+    }
+
+    /// Gathers facts and evaluates the system checks (shared by
+    /// the checker page and the log archive's text export).
+    async fn evaluate_checks(&self) -> Vec<sysinfo::Check> {
         let interfaces = self.interfaces();
         let mut facts = sysinfo::gather_facts(&interfaces);
         if let Some((host, port)) = sysinfo::server_host_port(&self.config.server) {
@@ -520,22 +1284,65 @@ impl Ui {
             .unwrap_or(false);
             facts.backend = Some((target, reachable));
         }
-        let checks = sysinfo::evaluate(&facts);
-        response(
-            200,
-            "text/html; charset=utf-8",
-            &render_checks(&checks, query),
-        )
+        sysinfo::evaluate(&facts)
+    }
+
+    async fn checks_page(&self, query: &HashMap<String, String>) -> Vec<u8> {
+        let checks = self.evaluate_checks().await;
+        response_html(&render_checks(&checks, query, self.user_label()))
+    }
+
+    fn home_page(&self, query: &HashMap<String, String>) -> Vec<u8> {
+        let interfaces = self.interfaces();
+        let facts = sysinfo::gather_facts(&interfaces);
+        let identity = Identity::load(&self.config.state_dir).ok().flatten();
+        let applied_version = Applier::new(&self.config.state_dir)
+            .ok()
+            .and_then(|applier| applier.current_version().ok().flatten());
+        let services = [
+            ("reflexion-agent", "Device management"),
+            ("vpp", "Data plane (VPP)"),
+            ("frr", "Routing (FRR)"),
+        ]
+        .iter()
+        .map(|(unit, label)| {
+            let state = if sysinfo::service_exists(unit) {
+                sysinfo::service_state(unit)
+            } else {
+                "not installed".to_string()
+            };
+            (label.to_string(), state)
+        })
+        .collect();
+        let os_line = if facts.os_pretty.is_empty() {
+            format!("unknown OS, kernel {}", facts.kernel)
+        } else {
+            format!("{}, kernel {}", facts.os_pretty, facts.kernel)
+        };
+        let view = HomeView {
+            hostname: self.config.machine_name.clone(),
+            os_line,
+            agent_version: env!("CARGO_PKG_VERSION").to_string(),
+            protocol_version: crate::PROTOCOL_VERSION.to_string(),
+            device_id: self.config.machine_id().ok(),
+            registered: identity.is_some(),
+            broker: identity.map(|identity| identity.server),
+            applied_version,
+            services,
+        };
+        response_html(&render_home(&view, query, self.user_label()))
     }
 
     fn interfaces_page(&self, query: &HashMap<String, String>) -> Vec<u8> {
         let interfaces = self.interfaces();
         let edits = sysinfo::load_edits(&self.config.state_dir);
-        response(
-            200,
-            "text/html; charset=utf-8",
-            &render_interfaces(&interfaces, &edits, sysinfo::is_root(), query),
-        )
+        response_html(&render_interfaces(
+            &interfaces,
+            &edits,
+            sysinfo::is_root(),
+            query,
+            self.user_label(),
+        ))
     }
 
     fn settings_page(&self, query: &HashMap<String, String>) -> Vec<u8> {
@@ -556,11 +1363,160 @@ impl Ui {
             applied_version,
             agent_service,
         };
-        response(
+        response_html(&render_settings(&view, query, self.user_label()))
+    }
+
+    fn troubleshoot_page(&self, query: &HashMap<String, String>) -> Vec<u8> {
+        let unit = query
+            .get("unit")
+            .map(String::as_str)
+            .filter(|unit| sysinfo::JOURNAL_UNITS.contains(unit))
+            .unwrap_or(sysinfo::JOURNAL_UNITS[0])
+            .to_string();
+        let lines: u32 = query
+            .get("lines")
+            .and_then(|value| value.parse().ok())
+            .filter(|count| sysinfo::JOURNAL_LINE_COUNTS.contains(count))
+            .unwrap_or(sysinfo::JOURNAL_LINE_COUNTS[0]);
+        let filter = query.get("filter").cloned().unwrap_or_default();
+        let (log_text, is_error) = match sysinfo::journal(&unit, lines) {
+            Ok(text) => (sysinfo::filter_log_lines(&text, &filter), false),
+            Err(err) => (err, true),
+        };
+        let view = TroubleshootView {
+            unit,
+            lines,
+            filter,
+            log_text,
+            is_error,
+        };
+        response_html(&render_troubleshoot(&view, query, self.user_label()))
+    }
+
+    async fn logs_download(&self) -> Vec<u8> {
+        let mut journals: Vec<(&str, String)> = Vec::new();
+        for unit in sysinfo::JOURNAL_UNITS {
+            let text = match sysinfo::journal(unit, 500) {
+                Ok(text) => text,
+                Err(err) => format!("(journal unavailable: {err})\n"),
+            };
+            journals.push((unit, text));
+        }
+        let checks = self.evaluate_checks().await;
+        let mut checker_text = String::from("System Checker results\n");
+        for check in &checks {
+            checker_text.push_str(&format!(
+                "{:<7} {} — {}\n",
+                check.level.label(),
+                check.name,
+                check.detail
+            ));
+        }
+        let interfaces = self.interfaces();
+        let mut interfaces_text = String::new();
+        for iface in &interfaces {
+            interfaces_text.push_str(&format!(
+                "{} mac={} mtu={} state={} carrier={} driver={} addresses={}\n",
+                iface.name,
+                iface.mac,
+                iface.mtu,
+                iface.operstate,
+                iface.carrier.map(|c| c.to_string()).unwrap_or_default(),
+                iface.driver.as_deref().unwrap_or(""),
+                iface.addresses.join(","),
+            ));
+        }
+        let facts = sysinfo::gather_facts(&interfaces);
+        let versions_text = format!(
+            "reflexion-agent {} (protocol {})\n\
+             hostname: {}\n\
+             os: {}\n\
+             kernel: {}\n\
+             generated: unix {}\n",
+            env!("CARGO_PKG_VERSION"),
+            crate::PROTOCOL_VERSION,
+            self.config.machine_name,
+            facts.os_pretty,
+            facts.kernel,
+            unix_now(),
+        );
+        let entries = archive_entries(&journals, &checker_text, &interfaces_text, &versions_text);
+        let tar = build_tar(&entries, unix_now());
+        let gz = gzip(&tar);
+        respond(
             200,
-            "text/html; charset=utf-8",
-            &render_settings(&view, query),
+            "application/gzip",
+            &gz,
+            &[(
+                "Content-Disposition",
+                "attachment; filename=\"reflexion-logs.tar.gz\"",
+            )],
         )
+    }
+
+    fn advanced_page(&self, query: &HashMap<String, String>) -> Vec<u8> {
+        let services = SERVICE_UNITS
+            .iter()
+            .map(|(unit, label)| {
+                let state = if sysinfo::service_exists(unit) {
+                    sysinfo::service_state(unit)
+                } else {
+                    "not installed".to_string()
+                };
+                (unit.to_string(), label.to_string(), state)
+            })
+            .collect();
+        let view = AdvancedView {
+            services,
+            registered: Identity::load(&self.config.state_dir)
+                .ok()
+                .flatten()
+                .is_some(),
+        };
+        response_html(&render_advanced(&view, query, self.user_label()))
+    }
+
+    fn post_restart(&self, body: &str) -> Vec<u8> {
+        let fields = parse_form(body);
+        let unit = fields.get("unit").cloned().unwrap_or_default();
+        match restart_service(&unit) {
+            Ok(summary) => redirect_flash("/advanced", "msg", &summary),
+            Err(err) => redirect_flash("/advanced", "err", &err),
+        }
+    }
+
+    fn post_clear(&self) -> Vec<u8> {
+        match clear_applied_state(&self.config.state_dir) {
+            Ok(removed) if removed.is_empty() => {
+                redirect_flash("/advanced", "msg", "no applied configuration to clear")
+            }
+            Ok(removed) => redirect_flash(
+                "/advanced",
+                "msg",
+                &format!(
+                    "applied configuration cleared (removed {})",
+                    removed.join(", ")
+                ),
+            ),
+            Err(err) => redirect_flash("/advanced", "err", &format!("clear refused: {err}")),
+        }
+    }
+
+    fn post_reset(&self) -> Vec<u8> {
+        match reset_device(&self.config.state_dir) {
+            Ok(removed) if removed.is_empty() => {
+                redirect_flash("/advanced", "msg", "device was already unregistered")
+            }
+            Ok(removed) => redirect_flash(
+                "/settings",
+                "msg",
+                &format!(
+                    "device reset to unregistered (removed {})",
+                    removed.join(", ")
+                ),
+            ),
+            Err(err) => redirect_flash("/advanced", "err", &format!("reset refused: {err}")),
+        }
     }
 
     fn post_interfaces(&self, body: &str) -> Vec<u8> {
@@ -668,21 +1624,62 @@ impl Ui {
     }
 
     async fn handle(&self, request: &Request) -> Vec<u8> {
-        if let Some(password) = &self.settings.password {
-            if !check_auth(
-                request.headers.get("authorization").map(String::as_str),
-                password,
-            ) {
-                return response(401, "text/plain; charset=utf-8", "authentication required");
+        // The login wall exists only in password mode; without a
+        // password the UI is loopback-only and skips it (the
+        // #17 rule, unchanged).
+        if self.settings.password.is_some() {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("GET", "/login") => {
+                    if self.authenticated(request) {
+                        return redirect("/");
+                    }
+                    return response_html(&render_login(&request.query));
+                }
+                ("POST", "/login") => return self.post_login(request),
+                ("POST", "/logout") => return self.post_logout(request),
+                _ => {
+                    if !self.authenticated(request) {
+                        return redirect("/login");
+                    }
+                }
             }
+        } else if matches!(request.path.as_str(), "/login" | "/logout") {
+            return redirect("/");
         }
         match (request.method.as_str(), request.path.as_str()) {
-            ("GET", "/") | ("GET", "/checks") => self.checks_page(&request.query).await,
+            ("GET", "/") => self.home_page(&request.query),
+            ("GET", "/checker") => self.checks_page(&request.query).await,
+            ("GET", "/checks") => redirect("/checker"),
             ("GET", "/interfaces") => self.interfaces_page(&request.query),
             ("POST", "/interfaces") => self.post_interfaces(&request.body),
             ("POST", "/interfaces/remove") => self.post_interfaces_remove(&request.body),
             ("GET", "/settings") => self.settings_page(&request.query),
             ("POST", "/settings/register") => self.post_register(&request.body).await,
+            ("GET", "/troubleshoot") => self.troubleshoot_page(&request.query),
+            ("GET", "/troubleshoot/download") => self.logs_download().await,
+            ("GET", "/advanced") => self.advanced_page(&request.query),
+            ("POST", "/advanced/restart") => self.post_restart(&request.body),
+            ("GET", "/advanced/clear") => response_html(&render_confirm(
+                "Clear Device Configuration",
+                "This deletes the applied device configuration (current and previous) \
+                 from this device. The device stays registered. This cannot be undone \
+                 from here — the backend pushes its configuration again on the next sync.",
+                "/advanced/clear",
+                "Clear configuration",
+                self.user_label(),
+            )),
+            ("POST", "/advanced/clear") => self.post_clear(),
+            ("GET", "/advanced/reset") => response_html(&render_confirm(
+                "Reset Device",
+                "This deletes the device identity and the applied configuration, \
+                 returning this device to the unregistered state. Delete the device \
+                 in the management frontend first, as the original requires, or it \
+                 will reappear there as a stale entry. This cannot be undone.",
+                "/advanced/reset",
+                "Reset device",
+                self.user_label(),
+            )),
+            ("POST", "/advanced/reset") => self.post_reset(),
             _ => response(404, "text/plain; charset=utf-8", "not found"),
         }
     }
@@ -701,6 +1698,7 @@ pub async fn serve(
         config,
         settings,
         netplan_dir,
+        sessions: SessionStore::new(),
     };
     let addr = SocketAddr::new(ui.settings.bind, ui.settings.port);
     let listener = TcpListener::bind(addr).await?;
@@ -713,12 +1711,12 @@ pub async fn serve(
     }
     if ui.settings.password.is_none() {
         eprintln!(
-            "reflexion-agent ui: no UI password configured; serving on {} without authentication (loopback only)",
+            "reflexion-agent ui: no UI password configured; serving on {} without a login (loopback only)",
             listener.local_addr()?
         );
     } else {
         eprintln!(
-            "reflexion-agent ui: serving on {} (Basic auth, user \"admin\")",
+            "reflexion-agent ui: serving on {} (form login, user \"admin\")",
             listener.local_addr()?
         );
     }
@@ -770,28 +1768,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn auth_parsing_and_checking() {
-        // "admin:secret" base64-encoded.
-        let header = "Basic YWRtaW46c2VjcmV0";
-        assert_eq!(
-            parse_basic_auth(header),
-            Some(("admin".to_string(), "secret".to_string()))
-        );
-        assert!(check_auth(Some(header), "secret"));
-        assert!(!check_auth(Some(header), "wrong"));
-        assert!(!check_auth(Some("Basic YWRtaW46c2VjcmV0"), "secret2"));
-        assert!(!check_auth(None, "secret"));
-        assert!(!check_auth(Some("Bearer xyz"), "secret"));
-        assert!(!check_auth(Some("Basic !!!not-base64!!!"), "secret"));
-        // Wrong user with the right password must not pass.
-        let other = format!(
-            "Basic {}",
-            base64::engine::general_purpose::STANDARD.encode("root:secret")
-        );
-        assert!(!check_auth(Some(&other), "secret"));
-    }
-
-    #[test]
     fn form_parsing() {
         let fields = parse_form("server=https%3A%2F%2Fmanage%3A3443&token=a+b%26c&empty=");
         assert_eq!(fields.get("server").unwrap(), "https://manage:3443");
@@ -829,6 +1805,218 @@ mod tests {
     }
 
     #[test]
+    fn session_lifecycle_and_expiry() {
+        let store = SessionStore::with_ttl(Duration::from_secs(60));
+        let t0 = Instant::now();
+        let token = store.create(t0);
+        assert_eq!(token.len(), 64);
+        assert!(store.validate(&token, t0));
+        assert!(store.validate(&token, t0 + Duration::from_secs(59)));
+        // Expired sessions no longer validate (and are purged).
+        assert!(!store.validate(&token, t0 + Duration::from_secs(61)));
+        assert!(!store.validate("no-such-token", t0));
+        // Logout invalidates immediately.
+        let token = store.create(t0);
+        store.invalidate(&token);
+        assert!(!store.validate(&token, t0));
+        // Tokens are unique per session.
+        assert_ne!(store.create(t0), store.create(t0));
+    }
+
+    #[test]
+    fn cookie_headers_and_parsing() {
+        let header = session_cookie_header("abc123");
+        assert!(header.starts_with("reflexion_session=abc123"));
+        assert!(header.contains("HttpOnly"));
+        assert!(header.contains("SameSite=Strict"));
+        assert!(header.contains("Path=/"));
+        assert!(header.contains("Max-Age=43200"));
+        assert!(clear_cookie_header().contains("Max-Age=0"));
+        let cookies = parse_cookies("theme=dark; reflexion_session=abc123; other=1");
+        assert_eq!(cookies.get("reflexion_session").unwrap(), "abc123");
+        assert_eq!(cookies.get("theme").unwrap(), "dark");
+    }
+
+    fn test_ui(password: Option<&str>) -> (tempfile::TempDir, Ui) {
+        let dir = tempfile::tempdir().unwrap();
+        let config = AgentConfig {
+            server: "https://localhost:3443".to_string(),
+            machine_name: "edge-test".to_string(),
+            state_dir: dir.path().to_path_buf(),
+        };
+        let settings = resolve_settings(None, 8080, password.map(str::to_string));
+        let ui = Ui {
+            config,
+            settings,
+            netplan_dir: dir.path().join("netplan"),
+            sessions: SessionStore::new(),
+        };
+        (dir, ui)
+    }
+
+    fn request(method: &str, target: &str, headers: &[(&str, &str)], body: &str) -> Request {
+        let (path, query) = match target.split_once('?') {
+            Some((path, query)) => (path.to_string(), parse_form(query)),
+            None => (target.to_string(), HashMap::new()),
+        };
+        Request {
+            method: method.to_string(),
+            path,
+            query,
+            headers: headers
+                .iter()
+                .map(|(name, value)| (name.to_ascii_lowercase(), value.to_string()))
+                .collect(),
+            body: body.to_string(),
+        }
+    }
+
+    fn text(bytes: &[u8]) -> String {
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+
+    fn session_token_from(response_text: &str) -> Option<String> {
+        let marker = format!("{SESSION_COOKIE}=");
+        let start = response_text.find(&marker)? + marker.len();
+        let rest = &response_text[start..];
+        let end = rest.find(';')?;
+        let token = &rest[..end];
+        if token.is_empty() {
+            None
+        } else {
+            Some(token.to_string())
+        }
+    }
+
+    #[tokio::test]
+    async fn login_flow() {
+        let (_dir, ui) = test_ui(Some("s3cret"));
+        // Unauthenticated requests redirect to the login page.
+        let page = text(&ui.handle(&request("GET", "/", &[], "")).await);
+        assert!(page.contains("303"), "{page}");
+        assert!(page.contains("Location: /login"), "{page}");
+        // The login page itself is reachable.
+        let page = text(&ui.handle(&request("GET", "/login", &[], "")).await);
+        assert!(page.contains("200 OK"), "{page}");
+        assert!(page.contains("Login to"), "{page}");
+        // A wrong password bounces back with an error, no cookie.
+        let page = text(
+            &ui.handle(&request(
+                "POST",
+                "/login",
+                &[],
+                "username=admin&password=wrong",
+            ))
+            .await,
+        );
+        assert!(page.contains("Location: /login?err="), "{page}");
+        assert!(session_token_from(&page).is_none(), "{page}");
+        // The right password issues a session cookie.
+        let page = text(
+            &ui.handle(&request(
+                "POST",
+                "/login",
+                &[],
+                "username=admin&password=s3cret",
+            ))
+            .await,
+        );
+        assert!(page.contains("Location: /\r\n"), "{page}");
+        let token = session_token_from(&page).expect("session cookie issued");
+        let cookie = format!("{SESSION_COOKIE}={token}");
+        // The cookie opens the pages.
+        let page = text(
+            &ui.handle(&request("GET", "/", &[("Cookie", &cookie)], ""))
+                .await,
+        );
+        assert!(page.contains("200 OK"), "{page}");
+        assert!(page.contains("Device Information"), "{page}");
+        // Logout kills the session server-side.
+        let page = text(
+            &ui.handle(&request("POST", "/logout", &[("Cookie", &cookie)], ""))
+                .await,
+        );
+        assert!(page.contains("Location: /login"), "{page}");
+        let page = text(
+            &ui.handle(&request("GET", "/", &[("Cookie", &cookie)], ""))
+                .await,
+        );
+        assert!(page.contains("Location: /login"), "{page}");
+    }
+
+    #[tokio::test]
+    async fn no_password_mode_skips_the_wall() {
+        let (_dir, ui) = test_ui(None);
+        let page = text(&ui.handle(&request("GET", "/", &[], "")).await);
+        assert!(page.contains("200 OK"), "{page}");
+        assert!(page.contains("Device Information"), "{page}");
+        // /login just bounces home when there is no wall.
+        let page = text(&ui.handle(&request("GET", "/login", &[], "")).await);
+        assert!(page.contains("Location: /\r\n"), "{page}");
+        // The old checker alias redirects to the new location.
+        let page = text(&ui.handle(&request("GET", "/checks", &[], "")).await);
+        assert!(page.contains("Location: /checker"), "{page}");
+    }
+
+    #[test]
+    fn home_page_renders_identity_and_service_pills() {
+        let view = HomeView {
+            hostname: "edge<1>".to_string(),
+            os_line: "Ubuntu 26.04 LTS, kernel 7.0.0".to_string(),
+            agent_version: "0.1.0".to_string(),
+            protocol_version: "6.5.1".to_string(),
+            device_id: Some("abc123".to_string()),
+            registered: true,
+            broker: Some("manage:3443".to_string()),
+            applied_version: Some(7),
+            services: vec![
+                ("Device management".to_string(), "active".to_string()),
+                ("Data plane (VPP)".to_string(), "inactive".to_string()),
+            ],
+        };
+        let page = render_home(&view, &HashMap::new(), Some("admin"));
+        assert!(page.contains("Device Information"));
+        assert!(page.contains("edge&lt;1&gt;"));
+        assert!(page.contains("<code>abc123</code>"));
+        assert!(page.contains("version 7"));
+        assert!(page.contains(">running</span>"));
+        assert!(page.contains(">stopped</span>"));
+        assert!(page.contains("Logout"));
+        // Sidebar order: Home before System Checker before Advanced.
+        let home = page.find(">Home<").unwrap();
+        let checker = page.find(">System Checker<").unwrap();
+        let advanced = page.find(">Advanced<").unwrap();
+        assert!(home < checker && checker < advanced);
+    }
+
+    #[test]
+    fn checks_page_renders_pills_and_banner() {
+        let checks = vec![
+            sysinfo::Check {
+                name: "CPU cores".to_string(),
+                level: sysinfo::Level::Pass,
+                detail: "4 core(s)".to_string(),
+            },
+            sysinfo::Check {
+                name: "Hugepages".to_string(),
+                level: sysinfo::Level::Warn,
+                detail: "0 pages".to_string(),
+            },
+            sysinfo::Check {
+                name: "Disk".to_string(),
+                level: sysinfo::Level::Fail,
+                detail: "8 GB".to_string(),
+            },
+        ];
+        let page = render_checks(&checks, &HashMap::new(), None);
+        assert!(page.contains(">Passed</span>"));
+        assert!(page.contains(">Warning</span>"));
+        assert!(page.contains(">Failed</span>"));
+        assert!(page.contains("failed system checks"));
+        assert!(page.contains("Run System Checker"));
+    }
+
+    #[test]
     fn settings_page_escapes_and_shows_state() {
         let view = SettingsView {
             server: "https://manage:3443".to_string(),
@@ -838,31 +2026,11 @@ mod tests {
             applied_version: None,
             agent_service: Some("inactive".to_string()),
         };
-        let page = render_settings(&view, &HashMap::new());
+        let page = render_settings(&view, &HashMap::new(), None);
         assert!(page.contains("Not registered yet"));
         assert!(page.contains("edge&lt;1&gt;"));
         assert!(!page.contains("edge<1>"));
         assert!(page.contains("action=\"/settings/register\""));
-    }
-
-    #[test]
-    fn checks_page_renders_levels() {
-        let checks = vec![
-            sysinfo::Check {
-                name: "CPU cores".to_string(),
-                level: sysinfo::Level::Pass,
-                detail: "4 core(s)".to_string(),
-            },
-            sysinfo::Check {
-                name: "Disk".to_string(),
-                level: sysinfo::Level::Fail,
-                detail: "8 GB".to_string(),
-            },
-        ];
-        let page = render_checks(&checks, &HashMap::new());
-        assert!(page.contains("PASS"));
-        assert!(page.contains("FAIL"));
-        assert!(page.contains("CPU cores"));
     }
 
     #[test]
@@ -881,9 +2049,148 @@ mod tests {
             &sysinfo::InterfaceEdits::new(),
             false,
             &HashMap::new(),
+            None,
         );
         assert!(page.contains("eth0"));
         assert!(page.contains("10.0.0.2/24"));
         assert!(page.contains("read-only"));
+    }
+
+    #[test]
+    fn troubleshoot_page_escapes_log_and_offers_download() {
+        let view = TroubleshootView {
+            unit: "reflexion-agent".to_string(),
+            lines: 100,
+            filter: String::new(),
+            log_text: "Jun 21 fwagent: <script>alert(1)</script>".to_string(),
+            is_error: false,
+        };
+        let page = render_troubleshoot(&view, &HashMap::new(), None);
+        assert!(page.contains("&lt;script&gt;"));
+        assert!(!page.contains("<script>alert"));
+        assert!(page.contains("/troubleshoot/download"));
+        assert!(page.contains("Fetch Logs"));
+    }
+
+    #[test]
+    fn advanced_page_renders_services_and_danger_zone() {
+        let view = AdvancedView {
+            services: vec![
+                (
+                    "reflexion-agent".to_string(),
+                    "Device management".to_string(),
+                    "active".to_string(),
+                ),
+                (
+                    "vpp".to_string(),
+                    "Data plane (VPP)".to_string(),
+                    "not installed".to_string(),
+                ),
+            ],
+            registered: true,
+        };
+        let page = render_advanced(&view, &HashMap::new(), None);
+        assert!(page.contains("System Services"));
+        assert!(page.contains("action=\"/advanced/restart\""));
+        assert!(page.contains(">running</span>"));
+        assert!(page.contains(">not installed</span>"));
+        assert!(page.contains("Clear Device Configuration"));
+        assert!(page.contains("Reset Device"));
+        assert!(page.contains("delete it in the management frontend first"));
+    }
+
+    #[test]
+    fn tar_roundtrip_and_archive_redaction() {
+        let entries = archive_entries(
+            &[("reflexion-agent", "log line\n".to_string())],
+            "checker text",
+            "interfaces text",
+            "versions text",
+        );
+        let names: Vec<&str> = entries.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "journal/reflexion-agent.log",
+                "system-checker.txt",
+                "interfaces.txt",
+                "versions.txt",
+            ]
+        );
+        // The redaction rule: nothing named like a secret source
+        // is ever a member.
+        for name in &names {
+            for banned in ["identity", "password", "token"] {
+                assert!(!name.contains(banned), "{name}");
+            }
+        }
+        // The tar walks back to exactly the input members.
+        let tar = build_tar(&entries, 1_700_000_000);
+        let mut found: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut offset = 0;
+        while offset + 512 <= tar.len() {
+            let header = &tar[offset..offset + 512];
+            if header.iter().all(|byte| *byte == 0) {
+                break;
+            }
+            let name = String::from_utf8_lossy(&header[..100])
+                .trim_end_matches('\0')
+                .to_string();
+            let size_text = String::from_utf8_lossy(&header[124..136])
+                .trim_matches(['\0', ' '])
+                .to_string();
+            let size = usize::from_str_radix(&size_text, 8).unwrap();
+            found.push((name, tar[offset + 512..offset + 512 + size].to_vec()));
+            offset += 512 + size.div_ceil(512) * 512;
+        }
+        assert_eq!(found, entries);
+        // gzip round-trips to the same tar bytes.
+        let gz = gzip(&tar);
+        assert_eq!(&gz[..2], &[0x1f, 0x8b]);
+        let mut decoder = flate2::read::GzDecoder::new(&gz[..]);
+        let mut roundtrip = Vec::new();
+        use std::io::Read;
+        decoder.read_to_end(&mut roundtrip).unwrap();
+        assert_eq!(roundtrip, tar);
+    }
+
+    #[test]
+    fn clear_and_reset_effects() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        for name in [
+            "identity.json",
+            "current.json",
+            "previous.json",
+            "staging.json",
+            "applied.json",
+            "ui-interfaces.json",
+        ] {
+            std::fs::write(state.join(name), "{}").unwrap();
+        }
+        // Clear removes the applied state, keeps the identity
+        // and unrelated files.
+        let removed = clear_applied_state(state).unwrap();
+        assert!(removed.contains(&"current.json".to_string()));
+        assert!(removed.contains(&"applied.json".to_string()));
+        assert!(!state.join("current.json").exists());
+        assert!(!state.join("applied.json").exists());
+        assert!(state.join("identity.json").exists());
+        assert!(state.join("ui-interfaces.json").exists());
+        // Clearing again is a no-op success.
+        assert!(clear_applied_state(state).unwrap().is_empty());
+        // Reset removes the identity too.
+        std::fs::write(state.join("current.json"), "{}").unwrap();
+        let removed = reset_device(state).unwrap();
+        assert!(removed.contains(&"identity.json".to_string()));
+        assert!(!state.join("identity.json").exists());
+        assert!(!state.join("current.json").exists());
+    }
+
+    #[test]
+    fn restart_refuses_unlisted_units() {
+        assert!(restart_service("sshd").unwrap_err().contains("unknown"));
+        assert!(restart_service("reflexion-agent-ui; reboot").is_err());
+        assert!(restart_service("").is_err());
     }
 }

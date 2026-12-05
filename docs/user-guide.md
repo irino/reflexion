@@ -245,15 +245,24 @@ Registration flow:
 of the original flexiEdge's :8080 web UI — as its own mode of the
 agent binary, so it works before the device is registered (the
 edge playbook installs it as the `reflexion-agent-ui` unit,
-enabled by default; `edge_agent_ui: false` turns it off). It has
-three pages:
+enabled by default; `edge_agent_ui: false` turns it off). Its
+presentation follows the original: a dark sidebar, a white
+topbar, white cards on a pale background, and pill-shaped
+status badges. It has six pages:
 
-- **System Checker** (`/`) — the host checked against the
-  flexiWAN system requirements (OS, CPU cores, memory, disk,
-  hugepages, the state of the vpp / routing-daemon / agent
-  services, NIC count, backend reachability), each line PASS,
-  WARN or FAIL. Unlike the original checker there is no
-  auto-fix: a failing line says what to change.
+- **Home** (`/`) — device information in the original's
+  label/value style: hostname, OS and kernel, agent and
+  protocol versions, the device ID, the registration state and
+  broker, the applied configuration version, and the device
+  management / data plane (VPP) / routing (FRR) service states
+  as running/stopped pills.
+- **System Checker** (`/checker`) — the host checked against
+  the flexiWAN system requirements (OS, CPU cores, memory,
+  disk, hugepages, the state of the vpp / routing-daemon /
+  agent services, NIC count, backend reachability), each line
+  shown as a Passed, Warning or Failed pill, with a warning
+  banner when anything failed. Unlike the original checker
+  there is no auto-fix: a failing line says what to change.
 - **Interfaces** (`/interfaces`) — the host's real interface
   inventory (MAC, MTU, link/carrier, driver, addresses). When
   the UI runs as root, an admin can also set a static IPv4
@@ -268,17 +277,38 @@ three pages:
   state) and the registration form: entering the organization
   token performs exactly the CLI `register` request. Approve
   the device in the frontend afterwards, as in step 3 above.
+- **Troubleshoot** (`/troubleshoot`) — the journals of the
+  `reflexion-agent` and `reflexion-agent-ui` units (line count
+  and a substring filter), plus **Download all logs**: a
+  `.tar.gz` with the journal exports, the system-checker
+  results, the interface inventory and version facts — the
+  counterpart of the original's fwdump. The archive is built
+  only from those texts; the device identity, the UI password
+  and registration tokens are never included.
+- **Advanced** (`/advanced`) — a System Services table
+  (device management, the UI itself, VPP, FRR) with a status
+  pill and a restart button per service, and the danger zone:
+  **Clear Device Configuration** deletes the applied
+  configuration (the device stays registered), and **Reset
+  Device** deletes the identity and the applied configuration,
+  back to unregistered — delete the device in the management
+  frontend first, as the original requires. Both actions ask
+  for confirmation on a separate page before they run.
 
 Access control: set an admin password with the
 `REFLEXION_UI_PASSWORD` environment variable or a `ui-password`
-file in the state directory; requests then need HTTP Basic auth
-(user `admin`). **With no password set, the UI binds the
-loopback interface only** — it is never served unauthenticated
-on a LAN address. `--bind` / `--port` (default 8080) override
-the listen address; a non-loopback `--bind` without a password
-is refused back to loopback. The UI speaks plain HTTP: on a LAN,
-treat it as a setup tool on a trusted segment (the original's
-management network), not as an internet-facing service.
+file in the state directory. The UI then serves a login form
+at `/login` (user `admin`); a successful login issues a
+session cookie (HttpOnly, 12-hour sessions, Logout in the
+topbar), and unauthenticated requests redirect to the login
+page. **With no password set, the UI binds the loopback
+interface only and skips the login** — it is never served
+unauthenticated on a LAN address. `--bind` / `--port` (default
+8080) override the listen address; a non-loopback `--bind`
+without a password is refused back to loopback. The UI speaks
+plain HTTP: on a LAN, treat it as a setup tool on a trusted
+segment (the original's management network), not as an
+internet-facing service.
 
 ## 4. The management workflow
 

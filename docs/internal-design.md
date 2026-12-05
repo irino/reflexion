@@ -143,7 +143,8 @@ protocol / translation / application seams:
   real interface discovery has not landed yet.
 - `sysinfo.rs` — host facts for the local web UI, split into a
   probing layer (file reads under `/proc` and `/sys`, plus
-  `systemctl` / `ip -json addr` / `df` subprocesses — the
+  `systemctl` / `ip -json addr` / `df` / `journalctl`
+  subprocesses — the
   mechanisms the agent already uses) and a pure evaluation
   layer: the system-checker thresholds (the flexiWAN system
   requirements), the parsers, the interface inventory merge
@@ -160,18 +161,36 @@ protocol / translation / application seams:
   state (initial setup is its purpose; `run` refuses to start
   unregistered). A hand-rolled HTTP/1.1 server on tokio with
   server-rendered pages embedded in the binary — no web
-  framework, no frontend build. Pages: System Checker
-  (read-only; no auto-fix, unlike the original), Interfaces
-  (real inventory from `sysinfo`, static IPv4 editing when
-  running as root), Settings (registration state plus a form
-  that registers through `client::register`, the CLI's own
-  code path). Auth/bind model: with an admin password
-  (`REFLEXION_UI_PASSWORD` or the `ui-password` state file)
-  every request needs HTTP Basic auth (user `admin`) and the
-  UI may bind any address; with no password the bind is forced
-  to loopback — the UI is never served unauthenticated on a
-  non-loopback address. Plain HTTP only; TLS is out of scope
-  for a setup tool on the management segment.
+  framework, no frontend build. The presentation follows the
+  original's design language (dark-navy sidebar, white topbar,
+  pale mint background, white cards, orange primary buttons,
+  pill status badges) from one embedded stylesheet; the
+  branding is reflexion's own. Pages: Home (device
+  information: versions, device ID, registration state,
+  service states), System Checker at `/checker` (read-only;
+  no auto-fix, unlike the original), Interfaces (real
+  inventory from `sysinfo`, static IPv4 editing when running
+  as root), Settings (registration state plus a form that
+  registers through `client::register`, the CLI's own code
+  path), Troubleshoot (the agent units' journals through
+  `sysinfo::journal`, plus a `.tar.gz` log archive assembled
+  from the journals, checker results, interface inventory
+  and versions — a hand-rolled ustar writer over the existing
+  flate2 dependency; the identity, the UI password and tokens
+  are never read into it), and Advanced (a whitelisted
+  service-restart table, and the danger zone: clear the
+  applied configuration files, or reset identity + applied
+  state, both behind POST confirmation pages). Auth/bind
+  model: with an admin password (`REFLEXION_UI_PASSWORD` or
+  the `ui-password` state file) the UI serves a form login at
+  `/login` (user `admin`) and holds the session server-side
+  (random token, HttpOnly + SameSite=Strict cookie, 12-hour
+  expiry, logout invalidates); unauthenticated requests
+  redirect to `/login`, and the UI may bind any address. With
+  no password the bind is forced to loopback and the login
+  wall is skipped — the UI is never served unauthenticated on
+  a non-loopback address. Plain HTTP only; TLS is out of
+  scope for a setup tool on the management segment.
 - `protocol.rs` — the frame envelope and the original
   agent's response packaging: zlib+base64 with
   `compressed: 1` and 8192-character `chunk`/`lastChunk`

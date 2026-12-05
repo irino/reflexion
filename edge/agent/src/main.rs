@@ -8,10 +8,12 @@
 //!   backoff), applying configurations and reporting statistics.
 //! - `status` — show the local registration state and the
 //!   applied configuration version.
-//! - `ui` — serve the local web UI (system checker, interface
-//!   inventory/editing, registration) on `--port` (default
-//!   8080). Independent of registration state: initial setup is
-//!   its purpose. See [`reflexion_agent::ui`].
+//! - `ui` — serve the local web UI (home / device information,
+//!   system checker, interface inventory/editing, registration,
+//!   log viewing and download, service restarts and the
+//!   clear/reset danger zone) on `--port` (default 8080).
+//!   Independent of registration state: initial setup is its
+//!   purpose. See [`reflexion_agent::ui`].
 //! - `rollback` — restore the previous configuration.
 //! - `plan FILE` — translate a sync-device request set (JSON:
 //!   a `{"requests": [...]}` object or a bare array) into the

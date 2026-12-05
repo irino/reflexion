@@ -47,7 +47,7 @@ reflexion_agent_bin: /usr/local/bin/reflexion-agent
 # it must run before the agent is registered. With
 # edge_agent_ui_password empty the UI binds the loopback interface
 # only and needs no login; set a password to serve it on the LAN
-# (HTTP Basic, user "admin"). Note the password is rendered into
+# (form login at /login, user "admin", session cookie). Note the password is rendered into
 # the unit file (mode 0644); for a tighter setup leave it empty
 # here and place the password in the ui-password file in the
 # agent state directory instead.

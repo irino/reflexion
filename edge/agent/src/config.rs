@@ -83,10 +83,14 @@ impl Identity {
 /// Generates a 32-hex-character machine id from the system
 /// random source.
 fn generate_machine_id() -> String {
+    use std::io::Read;
     let mut buf = [0u8; 16];
-    if let Ok(bytes) = fs::read("/dev/urandom") {
-        buf.copy_from_slice(&bytes[..16]);
-    } else {
+    // Read exactly 16 bytes: a plain `fs::read` on /dev/urandom
+    // never sees EOF and would grow without bound.
+    let filled = fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut buf))
+        .is_ok();
+    if !filled {
         // Last-resort entropy: time + pid. Only reached when the
         // machine has no /dev/urandom, which is not a real target.
         let seed = std::time::SystemTime::now()
