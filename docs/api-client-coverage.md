@@ -162,7 +162,7 @@ Model notes (closure of 51 schemas):
 | qosPoliciesIdPUT | PUT /qosPolicies/{id} | `update_qos_policy(id, &QosPolicyRequest, org)` | partially typed | Spec declares both 201 and 200 with `QOSPolicy`; the client accepts any 2xx. |
 | qosPoliciesIdDELETE | DELETE /qosPolicies/{id} | `delete_qos_policy(id, org)` | typed | Returns `()`; spec says 204 no-content (backend answers 200 with an empty body — see Disagreements). |
 | qosPoliciesListGET | GET /qosPolicies/list | `list_qos_policy_summaries(offset, limit, org)` | typed | Returns `Vec<QOSPolicyList>` (`_id` + `name` only). |
-| qosPoliciesMetaGET | GET /qosPolicies/meta | `list_qos_policy_meta(org)` | typed | Returns `Vec<QOSPolicyMetaData>` with nested `PolicyInstallCount`. Only the `org` query param exists on this operation (no offset/limit, unlike `/list`). Backend returns `{}` instead of the array — see Disagreements. |
+| qosPoliciesMetaGET | GET /qosPolicies/meta | `list_qos_policy_meta(org)` | typed | Returns `Vec<QOSPolicyMetaData>` with nested `PolicyInstallCount`. Only the `org` query param exists on this operation (no offset/limit, unlike `/list`). The backend implemented the fork's meta view in patch 29 (BE-04) — see Disagreements. |
 | qosTrafficMapGET | GET /qosTrafficMap | `get_qos_traffic_map(org)` | untyped-by-spec | `QOSTrafficMap` declares no properties (free-form map, example only) → `serde_json::Value`. |
 | qosTrafficMapPUT | PUT /qosTrafficMap | `update_qos_traffic_map(&serde_json::Value, org)` | untyped-by-spec | `QosTrafficMapRequest` declares no properties (free-form map, example only) → `serde_json::Value` in and out. |
 
@@ -237,7 +237,7 @@ Model notes:
 | membersIdPUT | PUT /members/{id} | `update_member(id, &MemberRequest)` | typed | Backend merges the body into the stored member payload. |
 | membersIdDELETE | DELETE /members/{id} | `delete_member(id)` | typed | Returns `()`. Backend answers 200 with an empty body instead of the declared 204 — see Disagreements. |
 | membersIdResetMfaGET | GET /members/{id}/resetMfa | `reset_member_mfa(id)` | typed | Returns `()`. Backend answers 200 with `{}` instead of the declared 204 no-content — see Disagreements. |
-| membersOptionsTypeGET | GET /members/options/{type} | `get_member_options(member_type)` | untyped (backend shape) | Returns `Vec<serde_json::Value>`; backend answers `{"value", "label"}` option objects, not `[Member]` — see Disagreements. Path argument renamed to `member_type` (spec name `type` is a Rust keyword). |
+| membersOptionsTypeGET | GET /members/options/{type} | `get_member_options(member_type)` | untyped (backend shape) | Returns `Vec<serde_json::Value>`; backend answers the fork's computed `{id, value}` option objects (patch 29, BE-04), not `[Member]` — see Disagreements. Path argument renamed to `member_type` (spec name `type` is a Rust keyword). |
 | accountsGET | GET /accounts | `list_accounts(offset, limit)` | typed | `offset`/`limit` are `Option<i64>`, omitted when `None`. |
 | accountsSelectPOST | POST /accounts/select | `select_account(&AccountSelectRequest)` | typed | 201 → `Account`; backend also rotates the JWT via the `Refresh-JWT` header (adopted by the shared transport). `AccountSelectRequest.account` is required, matching the backend's body struct. |
 | accountsIdGET | GET /accounts/{id} | `get_account(id)` | typed | |
@@ -355,7 +355,7 @@ as `null`.
 - **Write operations return the whole device, not the sub-resource** (`backend/src/generic.rs`, `save_device` → `device_response`): POST/PATCH static routes, POST/PUT/PATCH/DELETE DHCP and PUT OSPF all persist the device document and answer `200` with the full updated device payload (`_id`, `name`, `org`, …), where the spec declares `201 StaticRoute` (create route), `202 Dhcp` (DHCP create/update/patch), `200/202 OspfConfigs`, `204` no-content (DELETE static route) and `202` no-content (DELETE DHCP). The client keeps the spec's signatures and declared response types per the BE-02 task definition; against this backend the returned structs therefore parse tolerantly (all fields optional) and typically come back empty of sub-resource fields, while the `()` deletes work as declared. GET endpoints match the spec.
 - **PATCH /devices/{id}/dhcp/{dhcpId} body**: the spec declares no request body, and the client sends none (per the BE-02 signature). The backend handler (`patch_dhcp`) nevertheless extracts a JSON body (`Json<Value>`) and merges it into the stored entry, so against this backend a body-less PATCH is rejected by the extractor rather than performing the spec's body-less re-apply.
 - **GET /devices/{id}/traces response shape** (`device_traces`): the spec's `DevicePacketTraces` declares the lines under `logs` and `deviceStatus` as a `DeviceStatus` object (`sync`/`connection`/`isApproved`). The backend sends the lines under `traces` and `deviceStatus` as a plain string (`"connected"`/`"disconnected"`). The client models the backend shape and accepts `logs` as an alias.
-- **POST interface action, `reset` branch** (`device_interface_action`): the spec declares `200 InterfaceOperationResponse` (`error`, `deviceStatus`). For LTE `reset` the backend answers `202` with `{"method": "reset-lte", "data": {"device", "org", "shouldUpdateTunnel"}}`; `InterfaceOperationResponse` models those extra fields as optional so both shapes parse. The `pin` branch does return the spec shape.
+- **POST interface action, `reset` branch** (`device_interface_action`): the spec declares `200 InterfaceOperationResponse` (`error`, `deviceStatus`). For LTE `reset` the backend originally answered `202` with `{"method": "reset-lte", "data": {"device", "org", "shouldUpdateTunnel"}}`; since patch 29 (BE-04) it queues the job like the fork and answers the spec's `200` with `{"deviceStatus": "connected", "error": null}` (the `method`/`data` object now lives on the recorded job, as in the fork). `InterfaceOperationResponse` models those extra fields as optional so both shapes parse. The `pin` branch returns the spec shape as well.
 - **Interface status / BGP status payloads**: the backend returns the agent's cached or live message verbatim as `status` (for BGP it may also be `null` from an empty cache). The spec's inline BGP shape (`time`, `neighbors`) and the `LteStatus`/`WifiStatus` oneOf are therefore not guaranteed; both `status` fields are kept as `serde_json::Value` (partially typed).
 
 ### Statistics, tunnels, peers
@@ -400,7 +400,7 @@ and the divergence is recorded here.
 ### MultiLink and firewall policies
 
 - DELETE status: the golden master declares `204 no-content` for both DELETE operations; the backend (`backend/src/generic.rs`, `delete_coll`) answers `200` with an empty body. No client change needed — the transport decodes an empty success body as `null`, so both 200 and 204 work; the client implements the spec contract.
-- `/meta` body: the golden master declares an array of `MLPolicyMetaData` / `FirewallPolicyMetaData`; the backend's `policy_family!` meta handler answers an empty object `{}` ("field metadata not reproduced"). The client follows the mandated spec signature (`Vec<…MetaData>`); against the current backend this call would fail to decode until the backend implements the meta view.
+- `/meta` body: the golden master declares an array of `MLPolicyMetaData` / `FirewallPolicyMetaData`. The backend originally answered an empty object `{}`; since patch 29 (BE-04) it implements the fork's meta view — one entry per policy with the device install counts — and the client's spec-typed `Vec<…MetaData>` decodes it. Two fork-faithful edges remain: firewall entries also carry the policy's `rules` (the fork sends them; the schema does not declare them; serde ignores the extra field), and a policy stored without a `description` is emitted without one, exactly as the fork projects it, so the client's required `description` field would fail on such a document — against the fork as well.
 - `/list` body: the golden master declares summary arrays (`MLPolicyList` / `FirewallPolicyList`, `_id` + `name` only); the backend's list-view handler returns the full policy documents. The client models the spec's summary types; full documents still decode into them because extra fields are ignored and `_id`/`name` are present.
 - Query parameters: the backend's generic policy handlers do not read `offset`/`limit`/`org` (organization scope is resolved from the caller's session). The client sends them exactly as the golden master declares.
 
@@ -412,12 +412,12 @@ and the divergence is recorded here.
   here only.
 - **`/qosPolicies/meta` response shape**: spec declares
   `[QOSPolicyMetaData]`; the backend's policy-family `meta` handler
-  is a deliberate approximation that answers an **empty object `{}`
-  ** (the fork's field metadata is not reproduced; see the module
-  note in `backend/src/generic.rs`). The client keeps the spec-typed
-  `Vec<QOSPolicyMetaData>` signature required for this group, so a
-  call against this backend currently fails to decode; the spec
-  shape is what the fork returns.
+  originally answered an **empty object `{}`**, and since patch 29
+  (BE-04) it implements the fork's meta view (per-policy entries
+  with device install counts, including the fork's
+  interface-reference matching for this family), so the client's
+  spec-typed `Vec<QOSPolicyMetaData>` now decodes against this
+  backend as it does against the fork.
 - **`/qosPolicies/list` response shape**: spec declares entries of
   `_id` + `name` only (`QOSPolicyList`); the backend's `list_view`
   returns the **same full documents** as `GET /qosPolicies`. The
@@ -502,11 +502,13 @@ and the divergence is recorded here.
   `get_member(id) -> Member`.
 - `GET /members/options/{type}`: the golden master declares
   the 200 response as `[Member]`. The backend handler
-  (`member_options`) returns static option lists of
-  `{"value", "label"}` objects (e.g. `roles` →
-  admin/user, `permissions` → owner/viewer, anything else →
-  `[]`), which share no fields with `Member`. Implemented per
-  the backend: `get_member_options(member_type) ->
+  (`member_options`) originally returned static option lists
+  of `{"value", "label"}` objects; since patch 29 (BE-04) it
+  computes the fork's `{id, value}` lists (the caller's
+  account for `account`, the visible organizations / their
+  distinct groups for `organization` / `group`), which still
+  share no fields with `Member`. Implemented per the backend:
+  `get_member_options(member_type) ->
   Vec<serde_json::Value>` (untyped).
 - `GET /members/{id}/resetMfa`: the golden master declares
   204 no-content. The backend handler (`reset_member_mfa`)

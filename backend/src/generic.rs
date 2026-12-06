@@ -15,13 +15,18 @@
 //! request body's fields into the stored document, and a
 //! delete answers 200 with an empty body.
 //!
-//! Deliberate approximations, recorded in PLAN.md: policy
-//! `/meta` answers an empty object (the fork's field metadata
-//! is not reproduced), jobs are the records this backend
-//! persists for its own apply operations (its job queue is
-//! in-memory), and runtime device sub-resources that the fork
-//! proxies to the device answer through the Phase 4 channel
-//! only where a direct mapping exists.
+//! Remaining deliberate approximations, recorded in
+//! PLAN.md: jobs are the records this backend persists for
+//! its own apply operations (its job queue is in-memory),
+//! and runtime device sub-resources that the fork proxies
+//! to the device answer through the Phase 4 channel only
+//! where a direct mapping exists. (The policy `/meta`
+//! views, the members options, the VRRP status view, the
+//! logs filter's application resolution, the LTE reset's
+//! job queueing and the mailer's well-known-service
+//! shorthand — the Phase 3 approximations closed by
+//! BE-04 — are implemented in their handlers below and in
+//! [`crate::mail`].)
 
 use crate::app::{api_error, internal_error, AppState};
 use crate::auth;
@@ -485,9 +490,36 @@ pub async fn vrrp_device_interfaces(
     Ok(Json(json!(out)).into_response())
 }
 
-/// `GET /api/vrrp/status` — runtime status per group; this
-/// backend keeps no VRRP runtime, so groups report their
-/// stored state or `Initialize`.
+/// One device's VRRP status for one virtual router id,
+/// from the raw statistics entry the poll last stored for
+/// the device (the fork's `deviceStatus` cache, filled by
+/// the same `get-device-stats` polling this backend runs):
+/// the entry's `vrrp[<vrid>]` object, stamped with the
+/// entry's time when it carries none. Empty when the device
+/// was never polled or reported no VRRP state — the fork
+/// answers `{}` in that case, not a default state.
+fn vrrp_device_status(last_raw: Option<&Value>, vrid: &str) -> Value {
+    let Some(status) = last_raw
+        .and_then(|raw| raw.get("vrrp"))
+        .and_then(|vrrp| vrrp.get(vrid))
+        .and_then(Value::as_object)
+    else {
+        return json!({});
+    };
+    let mut out = status.clone();
+    if !out.contains_key("time") {
+        if let Some(time) = last_raw.and_then(|raw| raw.get("time")) {
+            out.insert("time".to_string(), time.clone());
+        }
+    }
+    Value::Object(out)
+}
+
+/// `GET /api/vrrp/status` — per-group runtime status, in
+/// the fork's `VrrpService.vrrpStatusGET` shape: each group
+/// with its member devices, and each device's last polled
+/// VRRP status object for the group's virtual router id
+/// (see `vrrp_device_status`).
 pub async fn vrrp_status(State(s): State<Arc<AppState>>, h: HeaderMap) -> ApiResult<Response> {
     let (_u, org_id, account_id) = scoped(&s, &h, Scope::Org).await?;
     let docs = s
@@ -495,15 +527,59 @@ pub async fn vrrp_status(State(s): State<Arc<AppState>>, h: HeaderMap) -> ApiRes
         .list_docs("vrrp", &org_id, &account_id)
         .await
         .map_err(internal_error)?;
-    let out: Vec<Value> = docs
-        .iter()
-        .map(|doc| {
-            json!({
-                "_id": doc.id,
-                "state": doc.payload.get("state").cloned().unwrap_or(json!("Initialize")),
-            })
-        })
-        .collect();
+    let mut out: Vec<Value> = Vec::new();
+    for doc in &docs {
+        let vrid = match doc.payload.get("virtualRouterId") {
+            Some(Value::Number(number)) => number.to_string(),
+            Some(Value::String(text)) => text.clone(),
+            _ => String::new(),
+        };
+        let mut devices_out: Vec<Value> = Vec::new();
+        if let Some(members) = doc.payload.get("devices").and_then(Value::as_array) {
+            for member in members {
+                let device_id = member
+                    .get("device")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let device = s
+                    .store
+                    .get_device(&device_id)
+                    .await
+                    .map_err(internal_error)?;
+                let (name, status) = match &device {
+                    Some(device) => {
+                        let stats = s
+                            .store
+                            .get_doc(STATS_COLLECTION, &device.id)
+                            .await
+                            .map_err(internal_error)?;
+                        let last_raw = stats
+                            .as_ref()
+                            .and_then(|doc| doc.payload.get("lastRaw"))
+                            .filter(|value| !value.is_null());
+                        (device.name.clone(), vrrp_device_status(last_raw, &vrid))
+                    }
+                    None => (String::new(), json!({})),
+                };
+                devices_out.push(json!({
+                    "_id": device_id,
+                    "priority": member.get("priority").cloned().unwrap_or(Value::Null),
+                    "name": name,
+                    "status": status,
+                }));
+            }
+        }
+        let mut group = serde_json::Map::new();
+        group.insert("_id".to_string(), json!(doc.id));
+        for key in ["name", "virtualRouterId", "virtualIp"] {
+            if let Some(value) = doc.payload.get(key) {
+                group.insert(key.to_string(), value.clone());
+            }
+        }
+        group.insert("devices".to_string(), json!(devices_out));
+        out.push(Value::Object(group));
+    }
     Ok(Json(json!(out)).into_response())
 }
 
@@ -513,7 +589,7 @@ pub async fn vrrp_status(State(s): State<Arc<AppState>>, h: HeaderMap) -> ApiRes
 // ----------------------------------------------------------------
 
 macro_rules! policy_family {
-    ($collection:literal,
+    ($collection:literal, $family:literal, $meta_rules:expr,
      $list:ident, $create:ident, $get:ident, $update:ident, $delete:ident,
      $list_view:ident, $meta:ident) => {
         /// Lists the family's policies.
@@ -560,18 +636,22 @@ macro_rules! policy_family {
         ) -> ApiResult<Response> {
             list_coll(&s, &h, $collection, Scope::Org).await
         }
-        /// The fork's `/meta` view: field metadata. Not
-        /// reproduced (see the module note); answers an empty
-        /// object, which the schema allows.
-        pub async fn $meta(State(s): State<Arc<AppState>>, h: HeaderMap) -> ApiResult<Response> {
-            let _ = current_user(&s, &h).await?;
-            Ok(Json(json!({})).into_response())
+        /// The fork's `/meta` view: per-policy metadata
+        /// with device install counts (see `policy_meta`).
+        pub async fn $meta(
+            State(s): State<Arc<AppState>>,
+            h: HeaderMap,
+            Query(q): Query<HashMap<String, String>>,
+        ) -> ApiResult<Response> {
+            policy_meta(&s, &h, &q, $collection, $family, $meta_rules).await
         }
     };
 }
 
 policy_family!(
     "firewallpolicies",
+    "firewall",
+    true,
     list_firewallpolicies,
     create_firewallpolicy,
     get_firewallpolicy,
@@ -582,6 +662,8 @@ policy_family!(
 );
 policy_family!(
     "mlpolicies",
+    "multilink",
+    false,
     list_mlpolicies,
     create_mlpolicy,
     get_mlpolicy,
@@ -592,6 +674,8 @@ policy_family!(
 );
 policy_family!(
     "qospolicies",
+    "qos",
+    false,
     list_qospolicies,
     create_qospolicy,
     get_qospolicy,
@@ -600,6 +684,138 @@ policy_family!(
     list_qospolicies_view,
     meta_qospolicies
 );
+
+/// Buckets one device policy status into an install count
+/// (installed / pending / failed / deleted), the fork's
+/// tally in the `*PoliciesService.*MetaGET` functions:
+/// `installing` and `uninstalling` count as pending, a
+/// status containing `fail` as failed, one containing
+/// `deleted` as deleted; anything else (including the empty
+/// default) counts nowhere.
+fn bucket_install_status(counts: &mut (i64, i64, i64, i64), status: Option<&str>) {
+    match status {
+        Some("installed") => counts.0 += 1,
+        Some("installing") | Some("uninstalling") => counts.1 += 1,
+        Some(text) if text.contains("fail") => counts.2 += 1,
+        Some(text) if text.contains("deleted") => counts.3 += 1,
+        _ => {}
+    }
+}
+
+/// The policy families' `/meta` view (the fork's
+/// `*PoliciesService.*MetaGET`): every policy of the
+/// caller's organizations — the `org` query parameter
+/// narrows the read to that one organization, as in the
+/// fork — in stored order, each with the number of devices
+/// that reference it, tallied from the devices' stored
+/// `policies.<family>` slots. The fork aggregates with a
+/// `$lookup` that carries no organization filter, so the
+/// device side is read unscoped. Two family quirks of the
+/// fork are kept: firewall entries also carry the policy's
+/// `rules` verbatim (the golden master's
+/// `FirewallPolicyMetaData` schema does not declare them,
+/// but the fork sends them), and the QoS tally also matches
+/// a device whose interface names the policy
+/// (`interfaces[].qosPolicy`), counts such a device once,
+/// and never counts a device with no interfaces (the fork's
+/// pipeline unwinds the interfaces array).
+async fn policy_meta(
+    state: &AppState,
+    headers: &HeaderMap,
+    query: &HashMap<String, String>,
+    collection: &str,
+    family: &str,
+    include_rules: bool,
+) -> ApiResult<Response> {
+    let user = current_user(state, headers).await?;
+    let mut org_ids = crate::resources::read_org_ids(state, &user).await;
+    if let Some(org) = query.get("org") {
+        if org_ids.iter().any(|id| id == org) {
+            org_ids = vec![org.clone()];
+        } else {
+            return Err(api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Organization not found",
+            ));
+        }
+    }
+    let mut policies = Vec::new();
+    for org_id in &org_ids {
+        policies.extend(
+            state
+                .store
+                .list_docs(collection, org_id, &user.account_id)
+                .await
+                .map_err(internal_error)?,
+        );
+    }
+    let devices = state
+        .store
+        .list_all_devices()
+        .await
+        .map_err(internal_error)?;
+    let out: Vec<Value> = policies
+        .iter()
+        .map(|policy| {
+            let mut counts = (0i64, 0i64, 0i64, 0i64);
+            for device in &devices {
+                let slot = device
+                    .payload
+                    .get("policies")
+                    .and_then(|policies| policies.get(family));
+                let references = slot
+                    .and_then(|slot| slot.get("policy"))
+                    .and_then(Value::as_str)
+                    == Some(policy.id.as_str());
+                let matched = if family == "qos" {
+                    match device.payload.get("interfaces").and_then(Value::as_array) {
+                        Some(interfaces) if !interfaces.is_empty() => {
+                            references
+                                || interfaces.iter().any(|iface| {
+                                    iface.get("qosPolicy").and_then(Value::as_str)
+                                        == Some(policy.id.as_str())
+                                })
+                        }
+                        _ => false,
+                    }
+                } else {
+                    references
+                };
+                if matched {
+                    bucket_install_status(
+                        &mut counts,
+                        slot.and_then(|slot| slot.get("status"))
+                            .and_then(Value::as_str),
+                    );
+                }
+            }
+            let mut entry = serde_json::Map::new();
+            entry.insert("_id".to_string(), json!(policy.id));
+            if let Some(name) = policy.payload.get("name") {
+                entry.insert("name".to_string(), name.clone());
+            }
+            if let Some(description) = policy.payload.get("description") {
+                entry.insert("description".to_string(), description.clone());
+            }
+            if include_rules {
+                if let Some(rules) = policy.payload.get("rules") {
+                    entry.insert("rules".to_string(), rules.clone());
+                }
+            }
+            entry.insert(
+                "installCount".to_string(),
+                json!({
+                    "installed": counts.0,
+                    "pending": counts.1,
+                    "failed": counts.2,
+                    "deleted": counts.3,
+                }),
+            );
+            Value::Object(entry)
+        })
+        .collect();
+    Ok(Json(json!(out)).into_response())
+}
 
 /// `GET /api/qosTrafficMap` — the organization's QoS traffic
 /// map singleton (empty until first written).
@@ -960,10 +1176,32 @@ pub async fn put_tunnel_notifications(
 // App store
 // ----------------------------------------------------------------
 
-/// `GET /api/appstore` — the catalog available to the
-/// account (empty until seeded).
+/// `GET /api/appstore` — the application catalogue. The
+/// fork's catalogue is global (its handler reads the whole
+/// store with no account or organization scope) and is
+/// maintained by the periodic feed in
+/// [`crate::applications`]; until the first successful poll
+/// it is simply empty, as in the fork.
 pub async fn list_appstore(State(s): State<Arc<AppState>>, h: HeaderMap) -> ApiResult<Response> {
-    list_coll(&s, &h, "appstoreCatalog", Scope::Account).await
+    let _ = current_user(&s, &h).await?;
+    let docs = s
+        .store
+        .list_docs(crate::applications::CATALOG_COLLECTION, "", "")
+        .await
+        .map_err(internal_error)?;
+    let out: Vec<Value> = docs.iter().map(doc_json).collect();
+    Ok(Json(json!(out)).into_response())
+}
+
+/// Loads one catalogue entry by id (the catalogue is
+/// global, so there is no scope check beyond existence).
+async fn load_catalog_app(state: &AppState, id: &str) -> ApiResult<DocRecord> {
+    state
+        .store
+        .get_doc(crate::applications::CATALOG_COLLECTION, id)
+        .await
+        .map_err(internal_error)?
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "Application not found"))
 }
 
 /// `GET /api/appstore/purchased`.
@@ -979,7 +1217,7 @@ pub async fn purchase_app(
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
     let user = current_user(&s, &h).await?;
-    let app = load_coll(&s, &user, "appstoreCatalog", Scope::Account, &id).await?;
+    let app = load_catalog_app(&s, &id).await?;
     let org_id = default_org(&user).ok_or_else(|| {
         api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1375,26 +1613,76 @@ pub async fn reset_member_mfa(
     Ok(Json(json!({})).into_response())
 }
 
-/// `GET /api/members/options/{type}` — the fork's static
-/// option lists for member forms.
+/// `GET /api/members/options/{type}` — the fork's
+/// `MembersService.membersOptionsTypeGET`: computed option
+/// lists of `{id, value}` pairs, not static tables. `account`
+/// answers the caller's own account; `group` and
+/// `organization` answer the distinct groups / the
+/// organizations of the account that are visible to the
+/// caller. The fork resolves visibility through its three
+/// membership tiers (account, group, organization); this
+/// backend keeps per-organization memberships only, so
+/// visibility is the caller's membership organizations —
+/// the same source `crate::resources::read_org_ids` reads.
+/// Any other `type` reproduces the fork's degenerate result:
+/// its option field stays empty, every visible organization
+/// collapses into a single `{"id": "undefined"}` entry (and
+/// the answer is empty when no organization is visible).
 pub async fn member_options(
     State(s): State<Arc<AppState>>,
     h: HeaderMap,
     Path(kind): Path<String>,
 ) -> ApiResult<Response> {
-    let _ = current_user(&s, &h).await?;
-    let out = match kind.as_str() {
-        "roles" => json!([
-            { "value": "admin", "label": "Admin" },
-            { "value": "user", "label": "User" },
-        ]),
-        "permissions" => json!([
-            { "value": "owner", "label": "Owner" },
-            { "value": "viewer", "label": "Viewer" },
-        ]),
-        _ => json!([]),
-    };
-    Ok(Json(out).into_response())
+    let user = current_user(&s, &h).await?;
+    if kind == "account" {
+        let account = s
+            .store
+            .get_account(&user.account_id)
+            .await
+            .map_err(internal_error)?
+            .ok_or_else(|| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Account not found"))?;
+        return Ok(Json(json!([{ "id": account.id, "value": account.name }])).into_response());
+    }
+    let visible: std::collections::HashSet<String> = s
+        .store
+        .member_org_ids(&user.id)
+        .await
+        .map_err(internal_error)?
+        .into_iter()
+        .collect();
+    let orgs = s
+        .store
+        .list_organizations(&user.account_id)
+        .await
+        .map_err(internal_error)?;
+    let mut seen: Vec<String> = Vec::new();
+    let mut out: Vec<Value> = Vec::new();
+    for org in orgs.iter().filter(|org| visible.contains(&org.id)) {
+        let (key, value) = match kind.as_str() {
+            "group" => {
+                let group = org
+                    .payload
+                    .get("group")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                (group.clone(), json!(group))
+            }
+            "organization" => (org.id.clone(), json!(org.name)),
+            _ => ("undefined".to_string(), Value::Null),
+        };
+        if seen.contains(&key) {
+            continue;
+        }
+        seen.push(key.clone());
+        let mut entry = serde_json::Map::new();
+        entry.insert("id".to_string(), json!(key));
+        if !value.is_null() {
+            entry.insert("value".to_string(), value);
+        }
+        out.push(Value::Object(entry));
+    }
+    Ok(Json(json!(out)).into_response())
 }
 
 /// `PUT /api/tokens/{id}` — updates a registration token's
@@ -2115,11 +2403,7 @@ pub async fn device_health(
 // empty data for the proxied reads, a device-side failure is
 // a 500 with the operation's fixed message, and a channel
 // timeout answers the fork's `handleRequestError` fallback
-// body. Deliberate approximations: the logs handler treats
-// every `filter` as a log filter (the fork's installed-app
-// lookup is not reproduced), and the LTE reset action records
-// and dispatches the job synchronously instead of queueing
-// it in a job broker.
+// body.
 // ----------------------------------------------------------------
 
 /// Why a channel round trip produced no device message.
@@ -2230,7 +2514,58 @@ fn logs_error_message(filter: &str) -> &'static str {
     }
 }
 
-/// `GET /api/devices/{id}/logs` — device log lines.
+/// Resolves a device-logs `filter` the way the fork's
+/// `devicesIdLogsGET` does before the device is contacted:
+/// when the filter names an application in the catalogue,
+/// the application must be installed in the device's
+/// organization — the fork answers 404 `Application is not
+/// installed` otherwise — and the device request is then
+/// rewritten (see [`device_logs`]). Returns the identifier
+/// for such a filter, or `None` for a built-in log filter.
+/// "Installed" is matched against the organization's
+/// purchased applications (this backend's installed-app
+/// records), by catalogue id or by identifier.
+async fn resolve_logs_application(
+    state: &AppState,
+    user: &UserRecord,
+    device: &crate::store::DeviceRecord,
+    filter: &str,
+) -> ApiResult<Option<String>> {
+    let catalogue = state
+        .store
+        .list_docs(crate::applications::CATALOG_COLLECTION, "", "")
+        .await
+        .map_err(internal_error)?;
+    let Some(app) = catalogue
+        .iter()
+        .find(|doc| doc.payload.get("identifier").and_then(Value::as_str) == Some(filter))
+    else {
+        return Ok(None);
+    };
+    let purchased = state
+        .store
+        .list_docs("appstorePurchased", &device.org_id, &user.account_id)
+        .await
+        .map_err(internal_error)?;
+    let installed = purchased.iter().any(|doc| {
+        doc.payload.get("appId").and_then(Value::as_str) == Some(app.id.as_str())
+            || doc.payload.get("identifier").and_then(Value::as_str) == Some(filter)
+    });
+    if !installed {
+        return Err(api_error(
+            StatusCode::NOT_FOUND,
+            "Application is not installed",
+        ));
+    }
+    Ok(Some(filter.to_string()))
+}
+
+/// `GET /api/devices/{id}/logs` — device log lines. A
+/// `filter` naming a catalogue application is resolved
+/// through the installed-app lookup first (see
+/// `resolve_logs_application`) and reaches the device as
+/// `filter: "application"` with the identifier alongside,
+/// as in the fork; built-in filters pass through unchanged.
 pub async fn device_logs(
     State(s): State<Arc<AppState>>,
     h: HeaderMap,
@@ -2239,20 +2574,28 @@ pub async fn device_logs(
 ) -> ApiResult<Response> {
     let user = current_user(&s, &h).await?;
     let device = visible_device(&s, &user, &id).await?;
+    let filter = query.get("filter").cloned().unwrap_or_else(|| "all".into());
+    let lines = query.get("limit").cloned().unwrap_or_else(|| "100".into());
+    let application = resolve_logs_application(&s, &user, &device, &filter).await?;
     if !device_connected(&s, &device) {
         return Ok(Json(json!({
             "error": null, "deviceStatus": "disconnected", "logs": [],
         }))
         .into_response());
     }
-    let filter = query.get("filter").cloned().unwrap_or_else(|| "all".into());
-    let lines = query.get("limit").cloned().unwrap_or_else(|| "100".into());
+    let params = match &application {
+        Some(identifier) => json!({
+            "lines": lines, "filter": "application",
+            "application": { "identifier": identifier },
+        }),
+        None => json!({ "lines": lines, "filter": filter }),
+    };
     match channel_message(
         &s,
         &device,
         json!({
             "entity": "agent", "message": "get-device-logs",
-            "params": { "lines": lines, "filter": filter },
+            "params": params,
         }),
     )
     .await
@@ -2862,8 +3205,17 @@ pub async fn device_interface_action(
     }
     match op {
         "reset" => {
-            // The fork queues a `reset-lte` job; the record
-            // is kept here and the task dispatched at once.
+            // The fork queues a `reset-lte` job in the
+            // device's job queue (Kue, consumed by the
+            // broker): the job — title, the agent task and
+            // the response data the fork keeps on the job —
+            // is recorded, the caller is answered at once
+            // with the plain connected envelope, and the
+            // queue processor
+            // (`device_api::dispatch_queued_jobs`) delivers
+            // the task when the device is connected:
+            // promptly if it already is, on its next
+            // connection otherwise.
             let job = DocRecord {
                 collection: "jobs".to_string(),
                 id: auth::new_id(),
@@ -2874,29 +3226,30 @@ pub async fn device_interface_action(
                     "device": device.id,
                     "method": "reset-lte",
                     "status": "pending",
+                    "task": {
+                        "entity": "agent",
+                        "message": "reset-lte",
+                        "params": params,
+                    },
+                    "response": {
+                        "method": "reset-lte",
+                        "data": {
+                            "device": device.id,
+                            "org": device.org_id,
+                            "shouldUpdateTunnel": false,
+                        },
+                    },
                 }),
             };
             s.store.insert_doc(&job).await.map_err(internal_error)?;
             if device_connected(&s, &device) {
-                let _ = channel_message(
-                    &s,
-                    &device,
-                    json!({ "entity": "agent", "message": "reset-lte", "params": params }),
-                )
-                .await;
+                let queue_state = s.clone();
+                let queue_device = device.clone();
+                tokio::spawn(async move {
+                    crate::device_api::dispatch_queued_jobs(&queue_state, &queue_device).await;
+                });
             }
-            Ok((
-                StatusCode::ACCEPTED,
-                Json(json!({
-                    "method": "reset-lte",
-                    "data": {
-                        "device": device.id,
-                        "org": device.org_id,
-                        "shouldUpdateTunnel": false,
-                    },
-                })),
-            )
-                .into_response())
+            Ok(Json(json!({ "deviceStatus": "connected", "error": null })).into_response())
         }
         "pin" => {
             if !device_connected(&s, &device) {

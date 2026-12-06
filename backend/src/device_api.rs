@@ -326,6 +326,69 @@ pub async fn device_channel(
     Ok(ws.on_upgrade(move |socket| handle_socket(socket, state, device)))
 }
 
+/// Dispatches the device's queued jobs over the channel:
+/// job documents that carry a stored `task` (recorded by
+/// handlers that queue work for the device — today the LTE
+/// reset) and are still `pending`, in recording order. Each
+/// record becomes `completed` when the device accepts its
+/// task and `failed` when it refuses it; a job whose
+/// delivery fails outright stays `pending` for the next
+/// connection. This is the broker role of the fork's
+/// `deviceQueues` (consumed by `broker.js` when a device
+/// connects): delivery happens promptly when the device is
+/// already connected and on its next connection otherwise.
+pub(crate) async fn dispatch_queued_jobs(state: &AppState, device: &DeviceRecord) {
+    let machine_id = device
+        .payload
+        .get("machineId")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if machine_id.is_empty() || !state.channels.is_connected(&machine_id) {
+        return;
+    }
+    let jobs = match state.store.list_docs("jobs", &device.org_id, "").await {
+        Ok(jobs) => jobs,
+        Err(_) => return,
+    };
+    for mut job in jobs {
+        let is_target =
+            job.payload.get("device").and_then(Value::as_str) == Some(device.id.as_str());
+        let is_pending = job.payload.get("status").and_then(Value::as_str) == Some("pending");
+        let Some(task) = job.payload.get("task").cloned() else {
+            continue;
+        };
+        if !is_target || !is_pending {
+            continue;
+        }
+        match state
+            .channels
+            .send_job(&machine_id, task, Duration::from_secs(30))
+            .await
+        {
+            Ok(response) => {
+                let ok = match response.get("ok") {
+                    Some(Value::Bool(value)) => *value,
+                    Some(Value::Number(number)) => number.as_i64() == Some(1),
+                    _ => false,
+                };
+                if let Some(obj) = job.payload.as_object_mut() {
+                    obj.insert(
+                        "status".to_string(),
+                        json!(if ok { "completed" } else { "failed" }),
+                    );
+                }
+                let _ = state.store.replace_doc(&job).await;
+            }
+            Err(_) => {
+                // Delivery failed outright: the record
+                // stays pending for the next connection, as
+                // the fork's queue leaves such jobs inactive.
+            }
+        }
+    }
+}
+
 /// Runs one device channel session: forwards queued jobs,
 /// resolves job responses, pings on an interval (the fork's
 /// keepalive), and maintains the device's `isConnected` flag.
@@ -345,6 +408,16 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, device: DeviceRe
         chunks: Arc::new(Mutex::new(HashMap::new())),
     });
     state.channels.register(&machine_id, handle.clone());
+    // Jobs queued while the device was away are delivered
+    // now that it connected (the fork's broker starts the
+    // device's queue on connection).
+    {
+        let queue_state = state.clone();
+        let queue_device = device.clone();
+        tokio::spawn(async move {
+            dispatch_queued_jobs(&queue_state, &queue_device).await;
+        });
+    }
     let (mut sink, mut stream) = socket.split();
     let mut ping = tokio::time::interval(Duration::from_secs(30));
     loop {

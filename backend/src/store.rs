@@ -889,6 +889,43 @@ impl Store {
         }
     }
 
+    /// Lists every device in every organization. The fork's
+    /// policy `/meta` aggregation looks devices up by policy
+    /// reference alone (its `$lookup` carries no organization
+    /// filter), so the tally needs the unscoped read.
+    pub async fn list_all_devices(&self) -> Result<Vec<DeviceRecord>, sqlx::Error> {
+        let sql = format!(
+            "SELECT id, org_id, name, {} FROM devices ORDER BY name",
+            self.payload_expr()
+        );
+        match self {
+            Store::Sqlite(pool) => {
+                let rows = sqlx::query(&sql).fetch_all(pool).await?;
+                Ok(rows
+                    .into_iter()
+                    .map(|row| DeviceRecord {
+                        id: row.get("id"),
+                        org_id: row.get("org_id"),
+                        name: row.get("name"),
+                        payload: parse_payload(&row.get::<String, _>("payload")),
+                    })
+                    .collect())
+            }
+            Store::Postgres(pool) => {
+                let rows = sqlx::query(&sql).fetch_all(pool).await?;
+                Ok(rows
+                    .into_iter()
+                    .map(|row| DeviceRecord {
+                        id: row.get("id"),
+                        org_id: row.get("org_id"),
+                        name: row.get("name"),
+                        payload: parse_payload(&row.get::<String, _>("payload")),
+                    })
+                    .collect())
+            }
+        }
+    }
+
     /// Replaces a device's name and payload.
     pub async fn update_device(&self, device: &DeviceRecord) -> Result<(), sqlx::Error> {
         let sql = format!(

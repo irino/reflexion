@@ -32,9 +32,9 @@ How to read an entry:
   ambiguous or split between sources; those entries say what to
   check. Do not act on them blindly.
 
-Counts (2026-12-05; updated 2026-12-06): Backend 6, Frontend 5,
+Counts (2026-12-05; updated 2026-12-06): Backend 3, Frontend 5,
 Agent 9, Edge and dataplane 17, Multilink 7, Deployment and
-operations 9, Project/process and licensing 4 — 57 open entries,
+operations 9, Project/process and licensing 4 — 54 open entries,
 plus a resolved appendix. The two items that gate almost everything else on the
 edge side are **AG-01** (registration still sends placeholder
 interfaces) and **ED-01** (no generic real PlanTarget: the shipped
@@ -60,17 +60,6 @@ daemon persists plans through `FileTarget` only).
 - Unblocks: Decision to either implement the diff or formally drop §6 step 2.
 - Confidence: needs coordinator check (absence-of-evidence finding).
 
-### BE-04 — Documented Phase 3 approximations still in place (minor, non-blocking)
-- Missing: (a) policy `/meta` returns empty object; (b) appstore catalogue empty until seeded;
-  (c) `members options` is a static set copied from the fork; (d) vrrp status returns saved state
-  or `Initialize`; (e) device `logs` filter is not resolved through installed-app lookup;
-  (f) LTE `reset` is dispatched synchronously, not queued through the broker;
-  (g) mailer `mailerService` well-known shorthand not reproduced (host/port only).
-- Evidence: PLAN §5.23 "documented as an approximation…", §5.25 "documented as an approximation: the logs filter is…; the LTE reset is dispatched synchronously instead of being queued through the broker", §5.26 "mailerService… is not reproduced… documented as an approximation".
-- Why deferred: Accepted approximations to close Phase 3 coverage (155/155 operations) without reproducing Node-internal mechanics.
-- Unblocks: A real consumer/operator hitting one of these paths, or a parity audit against the fork.
-- Confidence: high (that they are approximations; whether each still matters needs coordinator check).
-
 ### BE-05 — SQLite standalone form: IMPLEMENTED, but no packaged/operational deployment for it
 - Missing: Not the code — the store is dual-backend (`PgPool`/`SqlitePool`, default
   `sqlite://reflexion.db`, bundled libsqlite3) and contract+E2E tests pass on both.
@@ -85,20 +74,6 @@ daemon persists plans through `FileTarget` only).
 
 ---
 
-
-### BE-06 — The Rust backend has no TLS listener (HTTPS is config-only)
-- Missing: The shipped backend binds plain HTTP on `httpPort` (default 3000) only. `httpsPort` (3443) exists in configuration defaults, inherited from the Node backends, but no TLS listener is started; the frontend's and agent's default server URLs still point at the Node backend's `https://localhost:3443`.
-- Evidence: `backend/src/main.rs` (single `axum::serve` HTTP bind), `backend/src/config.rs`; found in the 2026-12-05 ground-truth pass.
-- Why deferred: Development ran on loopback/trusted segments; TLS termination was never sliced.
-- Unblocks: A decision — native TLS in the backend, or a documented reverse-proxy deployment pattern (ties into OP-01/OP-02).
-- Confidence: high.
-
-### BE-07 — No operation-by-operation audit that the backend route set equals the golden master's 155 operations
-- Missing: The route table is close to the golden master (102 `.route()` entries covering roughly 155+ method+path operations, including four non-golden routes), but equality has never been mechanically proven, and the contract tests sample flows (11 contract flows + 1 agent E2E) rather than exercising every operation.
-- Evidence: `backend/src/app.rs` route count vs `reference/golden-master.yaml`; `backend/tests/contract.rs`, `backend/tests/agent_e2e.rs`.
-- Why deferred: The frontend-as-reference-client strategy carried compatibility during Phase 3; an exhaustive audit was not a gate.
-- Unblocks: A scripted route-vs-golden-master diff, then closing or recording each delta (related to BE-03).
-- Confidence: high.
 
 ## Frontend
 
@@ -644,7 +619,10 @@ Do not re-add these. Each was closed by a later PLAN section / verify-full evide
 | PP-06: no vulnerability-reporting process | Maintainer decision 2026-12-06: reporting is private. `SECURITY.md` at the repository root points reporters to GitHub private vulnerability reporting / Security Advisories on irino/reflexion (latest `main` only, no e-mail route) |
 | PP-08: no video / academy material | Closed as not needed, maintainer decision 2026-12-06: no video material will be produced. What is needed instead is properly produced documentation screenshots — tracked as the new open item PP-09 |
 | BE-02: api-client scope was auth + one read only | Patch 26 (2026-12-06): all 155 golden-master operations now have typed client methods (150 added, grouped by resource; free-form bodies stay `serde_json::Value`, marked untyped-by-spec). The operation-by-operation checklist, incl. every golden-master vs Rust-backend disagreement found on the way, is `docs/api-client-coverage.md`. The divergences themselves are backend-side approximations tracked under BE-04/BE-07, not client gaps |
+| BE-04: documented Phase 3 approximations (policy `/meta`, appstore seeding, members options, VRRP status, logs filter, LTE reset dispatch, `mailerService`) | Patch 29 (2026-12-06): all seven closed against the fork's source. (a) `/meta` computes per-policy device install counts (firewall entries also carry `rules`, as the fork sends; QoS matches interface references and skips interface-less devices, as its pipeline does). (b) The catalogue is the fork's remote feed: a startup + hourly poll of `applicationsUrl` upserts by `identifier` (no local seed exists in the fork; a failed poll leaves the catalogue as it was). (c) Members options are computed (`account` / visible `organization` / distinct `group`, `{id, value}`; the fork's three membership tiers collapse to this backend's per-organization memberships). (d) VRRP status returns the fork's group shape with per-device status objects from the statistics poll's stored raw entries (`{}` when never polled). (e) The logs filter resolves catalogue identifiers through the installed-app lookup (404 `Application is not installed`, then the request is rewritten to `filter: "application"`). (f) LTE reset records a queued job with its task and answers `200 {deviceStatus, error}`; the queue processor delivers it over the channel when the device is connected (agent e2e: a reset queued offline completes on connect). (g) `mailerService` resolves nodemailer's well-known presets (host/port/TLS/auth-method; host/port ignored when set; credentials only when both user and password are set, as in the fork). The /meta and reset client-visible changes are recorded in `docs/api-client-coverage.md` |
+| BE-07: no operation-by-operation audit that the backend route set equals the golden master's 155 operations | Patch 30 (2026-12-06): the audit now exists as a mechanical test, `backend/tests/route_audit.rs` (re-run: `cargo test --test route_audit` in the backend crate), which parses both artifacts and compares `(method, path)` sets with path parameters normalized. Result: all 155 golden-master operations over 100 paths are served with matching method coverage — no missing routes, nothing to implement. The backend serves 157 operations over 102 paths; the two extras are the deliberate agent-facing device surface, `POST /api/connect/register` (device registration) and `GET /{machine_id}` (device WebSocket channel), which are not part of the user API the golden master derives from; both are allowlisted in the test, so future drift in either direction fails the suite. The entry's earlier "four non-golden routes" estimate resolves to these two operations. Full record: `docs/backend-route-audit.md` |
 | `backend/tests/agent_e2e.rs` did not compile (stale 4-argument `client::run` call after patch 19 added the `stop_flag` parameter) | Patch 27 (2026-12-06): both call sites pass `None` for `stop_flag` (no local-control stop in the test, matching `simulate`'s usage); backend suite green again (27 tests incl. the e2e test). Never registered as an open item — found during BE-02 (patch 26) |
+| BE-06: the Rust backend has no TLS listener (HTTPS is config-only) | Patch 31 (2026-12-06): native TLS, the option the maintainer chose and the fork's own design — the backend process itself terminates TLS (axum-server + rustls, no system OpenSSL), serving the same router on `httpsPort` (3443), so the device channel runs as WSS and the frontend/agent default `https://localhost:3443` is correct as shipped. Config keys are the fork's (`httpsCert` / `httpsCertKey`, env `HTTPS_CERT` / `HTTPS_CERT_KEY`); the fork's vendor-path defaults are not adopted — unset means *not configured* (HTTP only, logged), a set-but-broken pair (or only one of them set) fails startup naming the file, and a loaded pair enables HTTPS. The fork's redirect behaviour is mirrored: `shouldRedirectHttps` (base default true) makes the HTTP listener answer `307` to `https://<host>:<redirectHttpsPort>` (default 3443), exempting `/.well-known/acme-challenge`; false serves both listeners, as the fork's production profile does. The rustls server config pins the `ring` provider explicitly — the graph compiles in two providers and the process-default shortcut panics on the success path. Evidence: `backend/tests/tls.rs` (HTTPS serves the app, redirect on/off, a full device registration + WSS channel flow with real certificate verification against a fixture CA) plus the `tls` unit tests for the startup tri-state; the binary was also smoke-run in all three modes |
 | Organisation-create 500 (`reading 'rules'` / notifications seed) | PLAN §5.13 (root-caused; Rust backend does not reproduce it — golden-master-decisions item 14) |
 | defaultOrg-absent 500s as "measured behaviour" | PLAN §5.24 (found to be a wrong contract-test assumption; fixed to fork's real empty/aggregate behaviour) |
 | Official-compose Node version question; mongo-init TODO (§5.8) | PLAN §5.10 (Node 16 works) + §5.13 (seed ported into Ansible) |

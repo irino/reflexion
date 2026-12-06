@@ -11,10 +11,10 @@ LICENSING / Phase 5 設計・multilink 設計 / golden-master-decisions）、
 第一者ソースのマーカー grep、および flexiWAN 6.5.1 ドキュメントの
 全ページ走査（ドキュメントサイト側の COVERAGE.md）です。
 
-件数: Backend 6、Frontend 5、Agent 9、Edge・データプレーン 17、
-Multilink 7、運用・デプロイ 9、プロジェクト・ライセンス 4、合計57件
+件数: Backend 3、Frontend 5、Agent 9、Edge・データプレーン 17、
+Multilink 7、運用・デプロイ 9、プロジェクト・ライセンス 4、合計54件
 （2026-12-06 に PP-01／PP-03／PP-06 を解決済みへ移動し、PP-05／PP-08 を
-クローズ、PP-09 を追加。同日 BE-02 も解決済みへ移動）。
+クローズ、PP-09 を追加。同日 BE-02、BE-04、BE-07、BE-06 も解決済みへ移動）。
 Edge 側の大部分を塞いでいるのは **AG-01**（登録ペイロードの実検出）と
 **ED-01**（汎用実 PlanTarget の不在）の2件です。
 
@@ -27,10 +27,7 @@ Edge 側の大部分を塞いでいるのは **AG-01**（登録ペイロード�
 |---|---|---|---|
 | BE-01 | captcha の実地検証 | Turnstile の実装（fail-closed）はあるが、実キーを設定した Backend 相手のログイン／登録の通し確認は未実施。ローカルは `CAPTCHA_ENFORCED=false` で運用していた | 実キー対を設定した Backend で1回通す |
 | BE-03 | golden master との CI 差分 | PLAN §6 の utoipa 生成 OpenAPI と golden master の CI diff は未実装。互換は契約テスト＋E2E で保持している | diff を実装するか、§6 の方針を正式に取り下げる |
-| BE-04 | Phase 3 の近似群 | policy `/meta` は空オブジェクト、appstore はシード前提、members options は静的コピー、vrrp status は保存値、`logs` filter はアプリ引き当てなし、LTE reset は同期 dispatch、mailer の `mailerService` 略記は未再現。Phase 3 を閉じるために受け入れた近似 | 実利用で踏むか、fork とのパリティ監査 |
 | BE-05 | SQLite 単体形態の運用 | コードは実装済み（二重プール、同梱 libsqlite3、両 DB でテスト通過）。不足は配布・運用手順と、単一ライタ制約下での統計取り込みの規模検証 | 単体形態を実際に配備・運用する |
-| BE-06 | Backend の TLS | 出荷バイナリは平文 HTTP（既定3000）のみ。`httpsPort` 3443 は設定だけに存在し、TLS リスナはない | ネイティブ TLS か、リバースプロキシ前提の配備形を決める（OP-01/02 と連動） |
-| BE-07 | 155操作との突合監査 | ルート表は golden master に近いが、操作単位の完全一致は機械的には未証明。契約テストはフロー単位のサンプル | ルート表と golden master のスクリプト差分を取り、差を閉じるか記録する |
 
 ## Frontend
 
@@ -140,9 +137,56 @@ golden master の全155操作に型付きメソッドが揃った（150操作を
 自由形式のボディは `serde_json::Value` のまま untyped-by-spec と
 明記）。操作ごとのチェックリストと、途中で見つかった golden master と
 Rust バックエンドの食い違いの全リストは `docs/api-client-coverage.md`。
-食い違い自体はバックエンド側の近似として BE-04／BE-07 側の話。
+食い違い自体はバックエンド側の近似として BE-04／BE-07 側の話だった。
 また BE-02 の作業中に見つかった `backend/tests/agent_e2e.rs` の
 コンパイル不能（パッチ19の `client::run` 5引数化への未追随）は
 パッチ27 で修正済み（`stop_flag` には `None` を渡し、バックエンドの
 テスト全27件が通過）。
+同日さらに BE-04（Phase 3 の近似群7件）を解決: パッチ29 で
+fork の実ソースに合わせて全件を実装した。(a) policy `/meta` は
+導入台数つきの実データを返す。(b) appstore は fork と同じく
+`applicationsUrl` のリモートフィードを起動時＋1時間毎に取り込む
+（fork にローカルシードは存在しない）。(c) members options は
+実データから計算（account／見える organization／その group 集合、
+`{id, value}` 形式）。(d) VRRP status は fork のグループ形状で、
+デバイス別 status は統計ポーリングの保存生データから取る。
+(e) logs filter はカタログ識別子をインストール済みアプリ引き当てで
+解決する（未導入は 404）。(f) LTE reset は fork と同じくキュー投入
+（ジョブ記録＋200応答、接続時にチャネル配送。オフライン投入→
+接続で完了を e2e で確認）。(g) `mailerService` は nodemailer の
+既知プリセットを解決する（host/port 設定時は無視、認証情報は
+user/password 両方ある場合のみ、という fork の挙動まで再現）。
 詳細な対応表は英語版の付録を参照。
+同日さらに BE-06（Backend の TLS）を解決: パッチ31 で、本人が選んだ
+fork と同じ方式 — バックエンドプロセス自身が TLS を終端する
+ネイティブ TLS（axum-server + rustls、システム OpenSSL なし）を
+実装した。同じルータを `httpsPort`（3443）で提供するのでデバイス
+チャネルは WSS になり、Frontend/agent の既定値
+`https://localhost:3443` がそのまま正しくなった。設定キーは fork の
+`httpsCert` / `httpsCertKey`（環境変数 `HTTPS_CERT` /
+`HTTPS_CERT_KEY`）。fork のベンダパス既定値は採用せず、未設定＝
+未構成（平文のみ、ログに明記）、設定済みだが壊れている（片方だけ
+含む）はファイル名を挙げて起動エラー、正常なら HTTPS 有効、という
+三態にした。リダイレクトも fork を再現: `shouldRedirectHttps`
+（基本既定 true）の間 HTTP リスナは
+`https://<ホスト>:<redirectHttpsPort>`（既定 3443）へ `307` で
+応答し、`/.well-known/acme-challenge` だけ免除。false なら
+fork の production プロファイルと同じく両リスナで提供する。
+rustls のサーバ設定は crypto provider を `ring` に明示固定した
+（依存グラフには provider が2つ入り、プロセス既定の近道は成功
+パスで panic するため）。検証は `backend/tests/tls.rs`
+（HTTPS 提供、リダイレクト on/off、fixture CA に対する実検証つきの
+デバイス登録＋WSS チャネルの通し）と `tls` 単体テスト
+（起動三態）、加えてバイナリの3モード実走確認。
+同日さらに BE-07（155操作との突合監査）を解決: パッチ30 で
+機械的テスト `backend/tests/route_audit.rs` を新設し、両成果物を
+パースして (method, path) 集合を突合した（再実行は backend crate で
+`cargo test --test route_audit`）。結果: golden master の155操作
+（100パス）は全てメソッド込みで一致し、不足ルートはゼロ。
+Backend 側は157操作（102パス）で、差分は意図的な agent 向け
+デバイス面の2件のみ — `POST /api/connect/register`（デバイス登録）と
+`GET /{machine_id}`（デバイス WebSocket チャネル）。golden master が
+由来とするユーザ API には含まれない面であり、テスト側で
+許可リスト化したため、今後のずれは両方向ともテストで落ちる。
+旧記載の「非 golden ルート4件」という見積もりは、この2件に確定した。
+記録は `docs/backend-route-audit.md`。

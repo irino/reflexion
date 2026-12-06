@@ -30,7 +30,11 @@ cargo build --release
 
 起動時にバックエンドは設定を読み、ストアに接続し、必要なら
 スキーマを作成して、`httpPort`（既定 **3000**、平文 HTTP）で
-待ち受けます。設定は Node 版バックエンドの `configs.js` の
+待ち受けます。TLS 証明書が設定されていれば、それに加えて
+`httpsPort`（既定 **3443**）で同じ API を HTTPS で提供し、
+デバイスチャネルは WSS になります。TLS はバックエンド自身が
+終端します（rustls）— Node 版と同じ方式で、リバースプロキシは
+挟みません。設定は Node 版バックエンドの `configs.js` の
 流儀と互換です。
 
 - 任意の JSON オーバーレイファイルが同じキー名
@@ -54,6 +58,19 @@ cargo build --release
   ユーザートークンとデバイストークンに署名します。実値を
   設定してください。組み込みの既定値は開発用プレースホルダ
   です。
+- **TLS（任意）** — `HTTPS_CERT` と `HTTPS_CERT_KEY`
+  （キー `httpsCert` / `httpsCertKey`）が HTTPS リスナ用の
+  PEM 証明書（チェーン）と秘密鍵のファイルを指します。
+  Node 版と同じキーです。両方を設定すると `httpsPort` で
+  HTTPS が有効になります。証明書は fullchain 形式
+  （サーバ証明書が先、後ろに中間証明書）が想定で、fork の
+  Let's Encrypt 配置と同じ形です。設定したのに読めない・
+  解釈できない・鍵と合わない場合は、**ファイル名を挙げて
+  起動エラー**になります — 設定した HTTPS が黙って平文に
+  落ちることはありません。両方とも未設定なら平文 HTTP のみ
+  で、HTTPS が無効である旨がログに出ます（Node 版はこの
+  キーの既定値が自社ベンダの証明書パスで、ファイルが無いと
+  何も提供しません）。
 
 初回実行の前に知っておくべき挙動が2つあります。
 
@@ -71,6 +88,17 @@ cargo build --release
   `mailerPassword`、送信元は既定で `noreply@example.com`）。
   到達可能な SMTP サーバを指してください（評価用には mailpit
   のようなローカルの受信サーバで十分です）。
+- **TLS 有効時は HTTP から HTTPS へリダイレクトします。**
+  `shouldRedirectHttps` の既定は `true`（fork の基本既定値）
+  で、その間 HTTP リスナは全リクエストに
+  `https://<ホスト>:<redirectHttpsPort>` への `307` で
+  応答します（キー `redirectHttpsPort`、既定 **3443**。
+  クライアントが HTTPS 到達に使うポートで、ポートフォワード
+  の裏では待ち受けポートと異なることがあります）。
+  例外は `/.well-known/acme-challenge` 配下だけです。
+  `SHOULD_REDIRECT_HTTPS=false` にすると両リスナで API を
+  提供します — fork の production プロファイルの挙動です。
+  TLS 未設定の間はこのスイッチに効果はありません。
 
 このリポジトリに Rust 管理側向けの Ansible プレイブックは
 ありません — 単一バイナリとその設定だけです。（`reference/`
@@ -97,7 +125,9 @@ dx serve --platform web        # Web ビルド
 ログイン画面では **バックエンドのベース URL** を入力します
 （既定 `https://localhost:3443`、元のバックエンドの HTTPS
 アドレス）。1.1 の Rust バックエンドに対してはそのアドレスを
-入力してください — 既定設定なら `http://localhost:3000` です。
+入力してください — TLS 証明書を設定済みなら
+`https://localhost:3443`、既定設定なら
+`http://localhost:3000` です。
 Web ビルドではセッションはブラウザのローカルストレージに
 保持されます。
 

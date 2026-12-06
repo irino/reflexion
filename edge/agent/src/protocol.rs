@@ -164,7 +164,7 @@ pub fn decompress_decode(data: &str) -> Option<Value> {
 /// Packages a response into the wire frames the original
 /// agent sends (fwagent.package_and_send): one compressed
 /// frame, or chunked frames when the encoded body exceeds
-/// [`CHUNK_SIZE`]. The seq is rendered as a string, as in
+/// `CHUNK_SIZE`. The seq is rendered as a string, as in
 /// the original's frames.
 pub fn package_response(response: &Response) -> Vec<String> {
     let body = serde_json::to_string(&response.msg).expect("response body always serializes");

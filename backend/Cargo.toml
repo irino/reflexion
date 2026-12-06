@@ -25,8 +25,20 @@ rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 # Outgoing mail (SMTP client) for the verification flows.
 lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "builder", "rustls-tls", "ring"] }
+# Native TLS termination for the HTTPS listener (BE-06): the
+# backend itself serves httpsPort, as the Node backends do.
+# rustls only — no system OpenSSL dependency. The server
+# config is built with an explicit `ring` provider (the one
+# lettre already pins), so the provider set other crates
+# compile in cannot make startup ambiguous.
+axum-server = { version = "0.8", features = ["tls-rustls"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
+rustls-pki-types = "1"
 
 [dev-dependencies]
 reflexion-api-client = { path = "../api-client" }
 reflexion-agent = { path = "../edge/agent" }
 tempfile = "3"
+# TLS test client: a WebSocket client that can trust the
+# checked-in self-signed fixture certificate (tests/tls.rs).
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }

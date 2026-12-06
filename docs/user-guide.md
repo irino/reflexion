@@ -31,7 +31,12 @@ cargo build --release
 
 On startup the backend loads its configuration, connects to the
 store, creates the schema if needed, and listens on
-`httpPort` (default **3000**, plain HTTP). Configuration is
+`httpPort` (default **3000**, plain HTTP) — plus, when a TLS
+certificate is configured, on `httpsPort` (default **3443**)
+serving the same API over HTTPS, with the device channel as
+WSS. The backend terminates TLS itself (rustls), as the Node
+backends do; there is no reverse proxy in this topology.
+Configuration is
 compatible with the Node backends' `configs.js` conventions:
 
 - An optional JSON overlay file names the same keys
@@ -54,6 +59,20 @@ The two settings every install must make:
 - **Secrets** — `USER_SECRET_KEY` and `DEVICE_SECRET_KEY` sign
   the user and device tokens. Set real values; the built-in
   defaults are development placeholders.
+- **TLS (optional)** — `HTTPS_CERT` and `HTTPS_CERT_KEY`
+  (keys `httpsCert` / `httpsCertKey`) name the PEM certificate
+  (chain) and private-key files for the HTTPS listener, the
+  same keys the Node backends use. Set both to enable HTTPS
+  on `httpsPort`; a fullchain file (server certificate first,
+  then intermediates) is the expected certificate shape, as
+  with the fork's Let's Encrypt layout. If the pair is set
+  but unreadable, unparsable or mismatched, startup **fails
+  with an error naming the file** — a configured HTTPS
+  endpoint never silently degrades to plain HTTP. If neither
+  is set, the backend serves plain HTTP only and logs that
+  HTTPS is disabled (the Node backends instead default these
+  keys to their vendor's certificate paths and serve nothing
+  when the files are absent).
 
 Two behaviours to know before first run:
 
@@ -71,6 +90,18 @@ Two behaviours to know before first run:
   `noreply@example.com` by default). Point these at a reachable
   SMTP server (a local capture server such as mailpit is fine
   for evaluation).
+- **HTTP redirects to HTTPS while TLS is enabled.**
+  `shouldRedirectHttps` defaults to `true` (the fork's base
+  default): the HTTP listener then answers every request with
+  a `307` redirect to `https://<host>:<redirectHttpsPort>`
+  (key `redirectHttpsPort`, default **3443** — the port
+  clients use to reach HTTPS, which may differ from the
+  listen port behind port forwarding), exempting only
+  `/.well-known/acme-challenge` paths. Set
+  `SHOULD_REDIRECT_HTTPS=false` to serve the API on both
+  listeners instead — the fork's production-profile
+  behaviour. The switch has no effect while TLS is not
+  configured.
 
 There is no Ansible playbook in this repository for the Rust
 management side — it is a single binary plus its configuration.
@@ -98,7 +129,9 @@ desktop stack (see `frontend/README.md`).
 The login screen takes a **backend base URL** (default
 `https://localhost:3443`, the original backend's HTTPS
 address). Against the Rust backend of section 1.1, enter its
-address instead — with default settings, `http://localhost:3000`.
+address instead — `https://localhost:3443` when its TLS
+certificate is configured (see 1.1), or, with default
+settings, `http://localhost:3000`.
 On the web build the session persists in browser local storage.
 
 ### 1.3 First-run sequence

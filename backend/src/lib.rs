@@ -3,6 +3,7 @@
 //! API of the Rust flexiWAN-compatible backend.
 
 pub mod app;
+pub mod applications;
 pub mod auth;
 pub mod captcha;
 pub mod config;
@@ -11,3 +12,4 @@ pub mod generic;
 pub mod mail;
 pub mod resources;
 pub mod store;
+pub mod tls;

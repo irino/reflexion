@@ -122,7 +122,7 @@ pub fn load_password(state_dir: &Path) -> Option<String> {
 }
 
 /// Server-side store of login sessions: token → expiry. Tokens
-/// are random (see [`random_token`]); validation also purges
+/// are random (see `random_token`); validation also purges
 /// expired entries lazily. The clock is passed in so tests can
 /// drive expiry without sleeping.
 pub struct SessionStore {

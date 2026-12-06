@@ -54,6 +54,8 @@ const ENV_ALIASES: &[(&str, &str)] = &[
     ("redisUrl", "REDIS_URL"),
     ("httpPort", "HTTP_PORT"),
     ("httpsPort", "HTTPS_PORT"),
+    ("httpsCert", "HTTPS_CERT"),
+    ("httpsCertKey", "HTTPS_CERT_KEY"),
     ("mailerProvider", "MAILER_PROVIDER"),
 ];
 
@@ -195,6 +197,33 @@ impl Config {
         self.get_u64("httpsPort").unwrap_or(3443) as u16
     }
 
+    /// PEM certificate (chain) file for the HTTPS listener
+    /// (`httpsCert` / `HTTPS_CERT`); empty when TLS is not
+    /// configured.
+    pub fn https_cert(&self) -> String {
+        self.get_string("httpsCert").unwrap_or_default()
+    }
+
+    /// PEM private-key file for the HTTPS listener
+    /// (`httpsCertKey` / `HTTPS_CERT_KEY`); empty when TLS is
+    /// not configured.
+    pub fn https_cert_key(&self) -> String {
+        self.get_string("httpsCertKey").unwrap_or_default()
+    }
+
+    /// Whether plain-HTTP requests redirect to HTTPS while
+    /// the HTTPS listener is enabled (`shouldRedirectHttps`,
+    /// default true, the fork's base default).
+    pub fn should_redirect_https(&self) -> bool {
+        self.get_bool("shouldRedirectHttps").unwrap_or(true)
+    }
+
+    /// Port named in HTTP→HTTPS redirect targets
+    /// (`redirectHttpsPort`, default 3443).
+    pub fn redirect_https_port(&self) -> u16 {
+        self.get_u64("redirectHttpsPort").unwrap_or(3443) as u16
+    }
+
     /// Secret used to sign user JWTs (`userTokenSecretKey`).
     pub fn user_token_secret(&self) -> String {
         self.get_string("userTokenSecretKey")
@@ -248,6 +277,33 @@ impl Config {
         };
         put("httpPort", Value::from(3000));
         put("httpsPort", Value::from(3443));
+        // TLS certificate for the HTTPS listener (the fork's
+        // `httpsCert` / `httpsCertKey`, env HTTPS_CERT /
+        // HTTPS_CERT_KEY). The fork defaults these to its
+        // vendor's certificate paths
+        // (/cert.manage.miwide.com/certificate.pem and
+        // domain.key) and reads them unconditionally at
+        // startup, so a fork install without certificates
+        // serves nothing. reflexion is not that vendor and
+        // treats the pair as opt-in instead: empty (the
+        // default) means "not configured" and the backend
+        // serves plain HTTP only; when both are set the HTTPS
+        // listener starts, and an unreadable or invalid pair
+        // fails startup (see `tls::TlsSettings::resolve`).
+        put("httpsCert", Value::from(""));
+        put("httpsCertKey", Value::from(""));
+        // The fork's HTTP→HTTPS redirect switch: true in its
+        // base defaults (and therefore in its default
+        // development profile); its production / hosted /
+        // manage profiles set it false and serve the API on
+        // both listeners. The redirect applies only when the
+        // HTTPS listener is enabled.
+        put("shouldRedirectHttps", Value::from(true));
+        // The port named in the redirect target (the fork's
+        // `redirectHttpsPort`, env REDIRECT_HTTPS_PORT): the
+        // port clients use to reach HTTPS, which may differ
+        // from httpsPort behind port forwarding.
+        put("redirectHttpsPort", Value::from(3443));
         put("listenHost", Value::from(""));
         put("userTokenSecretKey", Value::from("CHANGE_ME_IN_PRODUCTION"));
         put(
@@ -285,6 +341,20 @@ impl Config {
             Value::from("reflexion <noreply@example.com>"),
         );
         put("mailerBypassCert", Value::from(false));
+        // The fork's nodemailer well-known-service shorthand
+        // (configs.js `mailerService`, env MAILER_SERVICE):
+        // when non-empty it replaces mailerHost/mailerPort
+        // with the provider's built-in settings. Empty (the
+        // fork's default) means host/port are used.
+        put("mailerService", Value::from(""));
+        // The fork polls its application catalogue from a
+        // remote JSON file (configs.js `applicationsUrl`,
+        // env APPLICATIONS_URL): once at startup, then
+        // hourly, upserting by application identifier.
+        put(
+            "applicationsUrl",
+            Value::from("https://sandbox.flexiwan.com/Templates/applications.json"),
+        );
         // The fork's own default names its production broker,
         // which is deployment-specific; the neutral default is
         // this host. Entries are `host:port` (comma-separated in
@@ -424,6 +494,29 @@ mod tests {
             Some("mongodb://example")
         );
         assert_eq!(config.get_u64("someForkOnlyKey"), Some(42));
+    }
+
+    #[test]
+    fn tls_keys_default_to_unconfigured_and_take_env_overrides() {
+        let config = Config::from_sources(None, &env(&[]));
+        assert_eq!(config.https_cert(), "");
+        assert_eq!(config.https_cert_key(), "");
+        assert!(config.should_redirect_https());
+        assert_eq!(config.redirect_https_port(), 3443);
+
+        let config = Config::from_sources(
+            None,
+            &env(&[
+                ("HTTPS_CERT", "/srv/tls/certificate.pem"),
+                ("HTTPS_CERT_KEY", "/srv/tls/domain.key"),
+                ("SHOULD_REDIRECT_HTTPS", "false"),
+                ("REDIRECT_HTTPS_PORT", "443"),
+            ]),
+        );
+        assert_eq!(config.https_cert(), "/srv/tls/certificate.pem");
+        assert_eq!(config.https_cert_key(), "/srv/tls/domain.key");
+        assert!(!config.should_redirect_https());
+        assert_eq!(config.redirect_https_port(), 443);
     }
 
     #[test]

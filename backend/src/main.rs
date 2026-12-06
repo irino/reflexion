@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 //! reflexion backend entry point: loads the configs.js-compatible
-//! configuration, opens the store and serves the HTTP API.
+//! configuration, opens the store and serves the HTTP API — plus
+//! the HTTPS API on the same application when a certificate is
+//! configured (native TLS, as in the Node backends).
 
 use reflexion_backend::app::{build_router, AppState};
 use reflexion_backend::config::Config;
 use reflexion_backend::store::Store;
+use reflexion_backend::tls::{redirect_router, TlsSettings};
+use std::net::SocketAddr;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -16,16 +20,64 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
              matching the aikonlee fork). Set CAPTCHA_KEY or CAPTCHA_ENFORCED=false."
         );
     }
+    // Resolve the HTTPS setup before anything binds: a
+    // configured-but-broken certificate fails startup here
+    // with a clear error instead of silently serving HTTP
+    // only (see tls::TlsSettings).
+    let tls = match TlsSettings::resolve(&config).await {
+        Ok(tls) => tls,
+        Err(error) => {
+            eprintln!("error: {error}");
+            std::process::exit(1);
+        }
+    };
     let store = Store::connect(&config.database_url()).await?;
     store.init_schema().await?;
     store.init_resource_schema().await?;
     store.init_device_schema().await?;
     store.init_doc_schema().await?;
     let port = config.http_port();
+    let redirect_https = config.should_redirect_https();
+    let redirect_port = config.redirect_https_port();
+    let https_port = config.https_port();
     let state = AppState::new(config, store);
+    // The application catalogue feed (the fork's
+    // check_applications periodic task): one poll now,
+    // then hourly.
+    reflexion_backend::applications::spawn_poller(state.clone());
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
-    eprintln!("reflexion backend listening on port {port}");
-    axum::serve(listener, app).await?;
+    match tls {
+        Some(tls) => {
+            // The fork serves the same application on both
+            // listeners; with shouldRedirectHttps the HTTP
+            // listener only redirects (and the device channel
+            // is WSS-only), without it both serve.
+            let http_app = if redirect_https {
+                redirect_router(redirect_port)
+            } else {
+                app.clone()
+            };
+            eprintln!(
+                "reflexion backend listening on port {port} (HTTP) \
+                 and port {https_port} (HTTPS)"
+            );
+            let https_addr = SocketAddr::from(([0, 0, 0, 0], https_port));
+            tokio::select! {
+                result = axum::serve(listener, http_app) => result?,
+                result = tls.serve(https_addr, app) => result?,
+            }
+        }
+        None => {
+            eprintln!("reflexion backend listening on port {port}");
+            eprintln!(
+                "note: httpsCert/httpsCertKey are not configured, so the \
+                 HTTPS listener is disabled and only plain HTTP is served; \
+                 set HTTPS_CERT and HTTPS_CERT_KEY to enable TLS on \
+                 httpsPort ({https_port})"
+            );
+            axum::serve(listener, app).await?;
+        }
+    }
     Ok(())
 }

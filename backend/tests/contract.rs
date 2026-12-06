@@ -844,7 +844,9 @@ async fn remaining_resources_flow() {
         .unwrap();
     assert_eq!(vrrp_status.as_array().unwrap().len(), 1);
     assert_eq!(vrrp_status[0]["_id"], vrrp["_id"]);
-    assert_eq!(vrrp_status[0]["state"], "Initialize");
+    assert_eq!(vrrp_status[0]["name"], "gw");
+    assert_eq!(vrrp_status[0]["virtualIp"], "10.0.0.1");
+    assert_eq!(vrrp_status[0]["devices"], serde_json::json!([]));
 
     // Members: the creator's membership answers GET {id} and
     // resetMfa.
@@ -1524,4 +1526,411 @@ async fn device_runtime_endpoints_offline() {
     .await
     .unwrap();
     assert_eq!(pin["deviceStatus"], "disconnected");
+
+    // An LTE reset is queued, not dispatched: the caller is
+    // answered with the plain connected envelope (BE-04 (f))
+    // and the job record waits, task and all, for the
+    // device's next connection.
+    let reset_response = action(
+        "0000:00:01.0",
+        serde_json::json!({ "op": "reset", "params": {} }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reset_response.status(), reqwest::StatusCode::OK);
+    let reset: serde_json::Value = reset_response.json().await.unwrap();
+    assert_eq!(reset["deviceStatus"], "connected");
+    assert_eq!(reset["error"], serde_json::Value::Null);
+    let jobs: serde_json::Value = get("/api/jobs").await.unwrap().json().await.unwrap();
+    let job = jobs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|job| job["method"] == "reset-lte")
+        .expect("the reset job was recorded");
+    assert_eq!(job["title"], "Reset LTE modem");
+    assert_eq!(job["status"], "pending");
+    assert_eq!(job["task"]["entity"], "agent");
+    assert_eq!(job["task"]["message"], "reset-lte");
+    assert_eq!(job["task"]["params"]["dev_id"], "0000:00:01.0");
+}
+
+/// The BE-04 parity closures: policy `/meta` install counts
+/// (a), the polled application catalogue behind the app
+/// store (b), the computed members options (c), the VRRP
+/// status view fed by the statistics poll (d), and the
+/// device-logs filter's installed-app resolution (e).
+#[tokio::test]
+async fn be04_parity_flow() {
+    use reflexion_backend::store::{DeviceRecord, DocRecord};
+
+    let (base_url, mailer, state) = start().await;
+    let mut client = Client::new(base_url.clone());
+    client
+        .register(&registration("frank@example.com"))
+        .await
+        .unwrap();
+    let (id, token) = verification_link_params(&mailer);
+    client
+        .verify_account(&VerifyAccountRequest { id, token })
+        .await
+        .unwrap();
+    let pw: String = ["correct", "horse", "battery", "staple"].join(" ");
+    client
+        .login(&LoginRequest {
+            username: "frank@example.com".to_string(),
+            password: pw,
+            captcha: None,
+        })
+        .await
+        .unwrap();
+    let jwt = client.token().unwrap().to_string();
+    let http = reqwest::Client::new();
+    let authed = |request: reqwest::RequestBuilder| request.bearer_auth(&jwt);
+
+    let org: serde_json::Value = authed(http.post(format!("{base_url}/api/organizations")))
+        .json(&serde_json::json!({ "name": "Fleet", "group": "default" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let org_id = org["_id"].as_str().unwrap().to_string();
+    let account_id = org["account"].as_str().unwrap().to_string();
+
+    // (c) Members options are computed from the caller's
+    // account and memberships, as {id, value} pairs.
+    let options: serde_json::Value =
+        authed(http.get(format!("{base_url}/api/members/options/account")))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+    assert_eq!(
+        options,
+        serde_json::json!([{ "id": account_id, "value": "Analytical Engines Ltd" }])
+    );
+    let options: serde_json::Value =
+        authed(http.get(format!("{base_url}/api/members/options/organization")))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+    assert_eq!(
+        options,
+        serde_json::json!([{ "id": org_id, "value": "Fleet" }])
+    );
+    let options: serde_json::Value =
+        authed(http.get(format!("{base_url}/api/members/options/group")))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+    assert_eq!(
+        options,
+        serde_json::json!([{ "id": "default", "value": "default" }])
+    );
+    // An unsupported type reproduces the fork's degenerate
+    // single entry (its option field stays empty).
+    let options: serde_json::Value =
+        authed(http.get(format!("{base_url}/api/members/options/roles")))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+    assert_eq!(options, serde_json::json!([{ "id": "undefined" }]));
+
+    // Policies for the /meta tallies.
+    let ml: serde_json::Value = authed(http.post(format!("{base_url}/api/mlpolicies")))
+        .json(&serde_json::json!({ "name": "ml-one", "description": "first" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ml_id = ml["_id"].as_str().unwrap().to_string();
+    let fw: serde_json::Value = authed(http.post(format!("{base_url}/api/firewallpolicies")))
+        .json(&serde_json::json!({
+            "name": "fw-one", "description": "wall",
+            "rules": [{ "name": "allow-web", "action": "allow" }],
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let fw_id = fw["_id"].as_str().unwrap().to_string();
+    let qos: serde_json::Value = authed(http.post(format!("{base_url}/api/qosPolicies")))
+        .json(&serde_json::json!({ "name": "qos-one", "description": "voice" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let qos_id = qos["_id"].as_str().unwrap().to_string();
+
+    // Devices carrying policy slots, seeded straight into
+    // the store (the tallies read stored device documents).
+    let seed_device = |id: String, payload: serde_json::Value| {
+        let state = state.clone();
+        let org_id = org_id.clone();
+        async move {
+            state
+                .store
+                .insert_device(&DeviceRecord {
+                    name: format!("edge-{id}"),
+                    id,
+                    org_id,
+                    payload,
+                })
+                .await
+                .unwrap();
+        }
+    };
+    seed_device(
+        "111111111111111111111111".to_string(),
+        serde_json::json!({
+            "machineId": "m-be04-1",
+            "interfaces": [{ "devId": "eth0" }],
+            "policies": {
+                "multilink": { "policy": ml_id, "status": "installed" },
+                "firewall": { "policy": fw_id, "status": "installing" },
+                "qos": { "policy": qos_id, "status": "installation failed" },
+            },
+        }),
+    )
+    .await;
+    seed_device(
+        "222222222222222222222222".to_string(),
+        serde_json::json!({
+            "machineId": "m-be04-2",
+            "interfaces": [{ "devId": "eth0" }],
+            "policies": {
+                "multilink": { "policy": ml_id, "status": "job deleted" },
+            },
+        }),
+    )
+    .await;
+    // A QoS reference through an interface only: the device
+    // matches, but it carries no qos status, so nothing is
+    // tallied for it.
+    seed_device(
+        "333333333333333333333333".to_string(),
+        serde_json::json!({
+            "machineId": "m-be04-3",
+            "interfaces": [{ "devId": "eth0", "qosPolicy": qos_id }],
+            "policies": {},
+        }),
+    )
+    .await;
+    // A QoS slot on a device with no interfaces is never
+    // counted (the fork's pipeline unwinds interfaces).
+    seed_device(
+        "444444444444444444444444".to_string(),
+        serde_json::json!({
+            "machineId": "m-be04-4",
+            "interfaces": [],
+            "policies": {
+                "qos": { "policy": qos_id, "status": "installed" },
+            },
+        }),
+    )
+    .await;
+
+    // (a) The /meta views tally the referencing devices.
+    let meta: serde_json::Value = authed(http.get(format!("{base_url}/api/mlpolicies/meta")))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(meta.as_array().unwrap().len(), 1);
+    assert_eq!(meta[0]["_id"], ml_id);
+    assert_eq!(meta[0]["name"], "ml-one");
+    assert_eq!(meta[0]["description"], "first");
+    assert_eq!(
+        meta[0]["installCount"],
+        serde_json::json!({ "installed": 1, "pending": 0, "failed": 0, "deleted": 1 })
+    );
+    let meta: serde_json::Value = authed(http.get(format!("{base_url}/api/firewallpolicies/meta")))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(meta[0]["installCount"]["pending"], 1);
+    // The fork sends the firewall rules along (its schema
+    // does not declare them).
+    assert_eq!(meta[0]["rules"][0]["name"], "allow-web");
+    let meta: serde_json::Value = authed(http.get(format!("{base_url}/api/qosPolicies/meta")))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        meta[0]["installCount"],
+        serde_json::json!({ "installed": 0, "pending": 0, "failed": 1, "deleted": 0 })
+    );
+    // The `org` parameter narrows the read; an organization
+    // the caller cannot see is an error, as in the fork.
+    let meta: serde_json::Value =
+        authed(http.get(format!("{base_url}/api/mlpolicies/meta?org={org_id}")))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+    assert_eq!(meta.as_array().unwrap().len(), 1);
+    let status = authed(http.get(format!(
+        "{base_url}/api/mlpolicies/meta?org=999999999999999999999999"
+    )))
+    .send()
+    .await
+    .unwrap()
+    .status();
+    assert_eq!(status, reqwest::StatusCode::INTERNAL_SERVER_ERROR);
+
+    // (d) VRRP status: the group view with per-device
+    // status objects from the statistics store.
+    let vrrp: serde_json::Value = authed(http.post(format!("{base_url}/api/vrrp")))
+        .json(&serde_json::json!({
+            "name": "gw", "virtualIp": "10.0.0.1", "virtualRouterId": 51,
+            "devices": [{ "device": "111111111111111111111111", "priority": 100 }],
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    state
+        .store
+        .insert_doc(&DocRecord {
+            id: "111111111111111111111111".to_string(),
+            collection: "devicestats".to_string(),
+            org_id: org_id.clone(),
+            account_id: String::new(),
+            payload: serde_json::json!({
+                "entries": [],
+                "lastRaw": {
+                    "time": 1234,
+                    "vrrp": { "51": { "state": "Master", "adjusted_priority": 105 } },
+                },
+            }),
+        })
+        .await
+        .unwrap();
+    let status: serde_json::Value = authed(http.get(format!("{base_url}/api/vrrp/status")))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let group = status
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|group| group["_id"] == vrrp["_id"])
+        .expect("the group is reported");
+    assert_eq!(group["name"], "gw");
+    assert_eq!(group["virtualRouterId"], 51);
+    assert_eq!(group["devices"][0]["_id"], "111111111111111111111111");
+    assert_eq!(group["devices"][0]["priority"], 100);
+    assert_eq!(group["devices"][0]["status"]["state"], "Master");
+    assert_eq!(group["devices"][0]["status"]["adjusted_priority"], 105);
+    assert_eq!(group["devices"][0]["status"]["time"], 1234);
+
+    // (b) The catalogue is global: a document maintained
+    // by the feed (seeded here) is listed for the caller,
+    // and purchasing it works against the global entry.
+    state
+        .store
+        .insert_doc(&DocRecord {
+            id: "555555555555555555555555".to_string(),
+            collection: "appstoreCatalog".to_string(),
+            org_id: String::new(),
+            account_id: String::new(),
+            payload: serde_json::json!({
+                "name": "Remote VPN",
+                "description": "Remote access VPN",
+                "identifier": "com.flexiwan.remotevpn",
+                "versions": [{ "version": "1.2", "components": { "agent": {} } }],
+                "creator": "flexiWAN",
+                "repositoryTime": 100,
+            }),
+        })
+        .await
+        .unwrap();
+    let catalogue: serde_json::Value = authed(http.get(format!("{base_url}/api/appstore")))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(catalogue.as_array().unwrap().len(), 1);
+    assert_eq!(catalogue[0]["identifier"], "com.flexiwan.remotevpn");
+
+    // (e) The logs filter resolves a catalogue identifier
+    // through the installed-app lookup: not installed is a
+    // 404 before the (disconnected) device is contacted.
+    let logs_status = authed(http.get(format!(
+        "{base_url}/api/devices/111111111111111111111111/logs?filter=com.flexiwan.remotevpn"
+    )))
+    .send()
+    .await
+    .unwrap()
+    .status();
+    assert_eq!(logs_status, reqwest::StatusCode::NOT_FOUND);
+    // A built-in filter passes straight through to the
+    // disconnected envelope.
+    let logs: serde_json::Value = authed(http.get(format!(
+        "{base_url}/api/devices/111111111111111111111111/logs?filter=fwagent"
+    )))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(logs["deviceStatus"], "disconnected");
+    // Purchase installs the application in the
+    // organization; the same filter now passes the lookup
+    // and reaches the disconnected envelope.
+    let purchased_response = authed(http.post(format!(
+        "{base_url}/api/appstore/purchase/555555555555555555555555"
+    )))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(purchased_response.status(), reqwest::StatusCode::CREATED);
+    let logs: serde_json::Value = authed(http.get(format!(
+        "{base_url}/api/devices/111111111111111111111111/logs?filter=com.flexiwan.remotevpn"
+    )))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(logs["deviceStatus"], "disconnected");
+    assert_eq!(logs["logs"], serde_json::json!([]));
 }

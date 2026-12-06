@@ -309,3 +309,126 @@ async fn agent_registers_connects_and_applies() {
     agent_task.abort();
     wait_for_device_flag(&http, &base_url, &jwt, &device_id, "isConnected", false).await;
 }
+
+/// A reset queued while the device is disconnected is
+/// delivered when the agent connects (BE-04 (f): the fork's
+/// broker-queued LTE reset).
+#[tokio::test]
+async fn queued_lte_reset_is_delivered_on_connect() {
+    let (base_url, mailer, _state) = start().await;
+    let http = reqwest::Client::new();
+    let (jwt, org_id) = user_and_org(&http, &base_url, &mailer).await;
+
+    let created: serde_json::Value = http
+        .post(format!("{base_url}/api/tokens"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({ "name": "fleet", "org": org_id }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let registration_token = created["token"].as_str().unwrap().to_string();
+
+    let state_dir = tempfile::tempdir().unwrap();
+    let agent_config = AgentConfig {
+        server: base_url.clone(),
+        machine_name: "e2e-lte".to_string(),
+        state_dir: state_dir.path().to_path_buf(),
+    };
+    let identity = reflexion_agent::client::register(&agent_config, &registration_token)
+        .await
+        .expect("agent registration succeeds");
+    let devices: serde_json::Value = http
+        .get(format!("{base_url}/api/devices"))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let device_id = devices[0]["_id"].as_str().unwrap().to_string();
+
+    // Approve the device and give it an LTE interface.
+    http.put(format!("{base_url}/api/devices/{device_id}"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({
+            "isApproved": true,
+            "interfaces": [{ "devId": "usb0", "deviceType": "lte", "name": "lte0" }],
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    // Queue the reset while the agent is not connected: the
+    // caller is answered at once and the job waits, pending.
+    let reset: serde_json::Value = http
+        .post(format!(
+            "{base_url}/api/devices/{device_id}/interfaces/usb0/action"
+        ))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({ "op": "reset", "params": {} }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reset["deviceStatus"], "connected");
+    assert_eq!(reset["error"], serde_json::Value::Null);
+    let jobs: serde_json::Value = http
+        .get(format!("{base_url}/api/jobs"))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let job = jobs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|job| job["method"] == "reset-lte")
+        .expect("the reset job was recorded");
+    assert_eq!(job["status"], "pending");
+    let job_id = job["_id"].as_str().unwrap().to_string();
+
+    // The agent connects; the queued job is dispatched over
+    // the channel and the record completes.
+    let run_config = agent_config.clone();
+    let run_identity = identity.clone();
+    let run_engine = SyncEngine::new(state_dir.path()).unwrap();
+    let agent_task = tokio::spawn(async move {
+        reflexion_agent::client::run(&run_config, &run_identity, &run_engine, None, None).await
+    });
+    wait_for_device_flag(&http, &base_url, &jwt, &device_id, "isConnected", true).await;
+    let mut status = String::new();
+    for _ in 0..50 {
+        let jobs: serde_json::Value = http
+            .get(format!("{base_url}/api/jobs"))
+            .bearer_auth(&jwt)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if let Some(job) = jobs
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|job| job["_id"] == job_id)
+        {
+            status = job["status"].as_str().unwrap_or_default().to_string();
+            if status == "completed" {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(status, "completed", "the queued reset was delivered");
+    agent_task.abort();
+}
