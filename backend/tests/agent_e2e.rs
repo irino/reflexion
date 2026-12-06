@@ -233,7 +233,7 @@ async fn agent_registers_connects_and_applies() {
 
     // Before approval the channel refuses the agent.
     let engine = SyncEngine::new(state_dir.path()).unwrap();
-    let refused = reflexion_agent::client::run(&agent_config, &identity, &engine, None).await;
+    let refused = reflexion_agent::client::run(&agent_config, &identity, &engine, None, None).await;
     assert!(refused.is_err(), "unapproved devices cannot connect");
 
     // Approve, then the agent connects and stays connected.
@@ -247,7 +247,7 @@ async fn agent_registers_connects_and_applies() {
     let run_identity = identity.clone();
     let run_engine = SyncEngine::new(state_dir.path()).unwrap();
     let agent_task = tokio::spawn(async move {
-        reflexion_agent::client::run(&run_config, &run_identity, &run_engine, None).await
+        reflexion_agent::client::run(&run_config, &run_identity, &run_engine, None, None).await
     });
     wait_for_device_flag(&http, &base_url, &jwt, &device_id, "isConnected", true).await;
 
