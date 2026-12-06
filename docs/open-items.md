@@ -33,8 +33,8 @@ How to read an entry:
   check. Do not act on them blindly.
 
 Counts (2026-12-05; updated 2026-12-06): Backend 3, Frontend 5,
-Agent 9, Edge and dataplane 17, Multilink 7, Deployment and
-operations 9, Project/process and licensing 4 — 54 open entries,
+Agent 8, Edge and dataplane 17, Multilink 7, Deployment and
+operations 9, Project/process and licensing 4 — 53 open entries,
 plus a resolved appendix. The two items that gate almost everything else on the
 edge side are **AG-01** (registration still sends placeholder
 interfaces) and **ED-01** (no generic real PlanTarget: the shipped
@@ -128,17 +128,6 @@ daemon persists plans through `FileTarget` only).
 - Evidence: `edge/agent/src/client.rs` module fn doc — "the single dummy interface sent here is a placeholder until real interface discovery lands" (code now sends two dummies, same doc intent); `docs/internal-design.md` §4 `client.rs` — "Registration currently sends placeholder interface entries; real interface discovery has not landed yet"; `docs/user-guide.md` §3 — same; PLAN §5.17/§5.18 UI residuals "real interface detection at registration time (a long-standing leftover… the registration payload is still a placeholder)".
 - Why deferred: Carried since Phase 4; UI inventory work (patches 17/18) did not wire it into `client::register`.
 - Unblocks: Wiring the `sysinfo` inventory (or equivalent probing) into `register`/`register_with_machine_id`, with devId formatting matching backend validation.
-- Confidence: high.
-
-### AG-02 — `REFLEXION_AGENT_STATE` is set by the systemd units but never read by the agent
-- Missing: Both unit templates export `Environment=REFLEXION_AGENT_STATE=%S/reflexion-agent`, but no
-  Rust source reads that variable (grep of `edge/agent/src/` = no hits). The agent instead uses
-  `--state-dir` or the hard default `/var/lib/reflexion-agent` (`main.rs:91`). It happens to coincide
-  with systemd's `%S/reflexion-agent` + `StateDirectory=reflexion-agent` today, so it works by
-  coincidence, not by contract — any StateDirectory rename silently desynchronises the agent.
-- Evidence: `ansible/edge/templates/reflexion-agent.service.j2:15`, `reflexion-agent-ui.service.j2:20`; `edge/agent/src/main.rs` state-dir resolution (flag/default only).
-- Why deferred: Not noted in any doc; found by source grep in this inventory.
-- Unblocks: Either read the env var as the default state dir, or remove it from the units. Small fix.
 - Confidence: high.
 
 ### AG-03 — Agent UI: System Checker has no auto-fix
@@ -623,6 +612,7 @@ Do not re-add these. Each was closed by a later PLAN section / verify-full evide
 | BE-07: no operation-by-operation audit that the backend route set equals the golden master's 155 operations | Patch 30 (2026-12-06): the audit now exists as a mechanical test, `backend/tests/route_audit.rs` (re-run: `cargo test --test route_audit` in the backend crate), which parses both artifacts and compares `(method, path)` sets with path parameters normalized. Result: all 155 golden-master operations over 100 paths are served with matching method coverage — no missing routes, nothing to implement. The backend serves 157 operations over 102 paths; the two extras are the deliberate agent-facing device surface, `POST /api/connect/register` (device registration) and `GET /{machine_id}` (device WebSocket channel), which are not part of the user API the golden master derives from; both are allowlisted in the test, so future drift in either direction fails the suite. The entry's earlier "four non-golden routes" estimate resolves to these two operations. Full record: `docs/backend-route-audit.md` |
 | `backend/tests/agent_e2e.rs` did not compile (stale 4-argument `client::run` call after patch 19 added the `stop_flag` parameter) | Patch 27 (2026-12-06): both call sites pass `None` for `stop_flag` (no local-control stop in the test, matching `simulate`'s usage); backend suite green again (27 tests incl. the e2e test). Never registered as an open item — found during BE-02 (patch 26) |
 | BE-06: the Rust backend has no TLS listener (HTTPS is config-only) | Patch 31 (2026-12-06): native TLS, the option the maintainer chose and the fork's own design — the backend process itself terminates TLS (axum-server + rustls, no system OpenSSL), serving the same router on `httpsPort` (3443), so the device channel runs as WSS and the frontend/agent default `https://localhost:3443` is correct as shipped. Config keys are the fork's (`httpsCert` / `httpsCertKey`, env `HTTPS_CERT` / `HTTPS_CERT_KEY`); the fork's vendor-path defaults are not adopted — unset means *not configured* (HTTP only, logged), a set-but-broken pair (or only one of them set) fails startup naming the file, and a loaded pair enables HTTPS. The fork's redirect behaviour is mirrored: `shouldRedirectHttps` (base default true) makes the HTTP listener answer `307` to `https://<host>:<redirectHttpsPort>` (default 3443), exempting `/.well-known/acme-challenge`; false serves both listeners, as the fork's production profile does. The rustls server config pins the `ring` provider explicitly — the graph compiles in two providers and the process-default shortcut panics on the success path. Evidence: `backend/tests/tls.rs` (HTTPS serves the app, redirect on/off, a full device registration + WSS channel flow with real certificate verification against a fixture CA) plus the `tls` unit tests for the startup tri-state; the binary was also smoke-run in all three modes |
+| AG-02: `REFLEXION_AGENT_STATE` set by the units but never read by the agent | Patch 33 (2026-12-06): the agent now honours the variable. State-directory resolution order is `--state-dir`, then `REFLEXION_AGENT_STATE` (an empty value counts as unset), then `/var/lib/reflexion-agent` — so renaming the units' `StateDirectory` stays in step instead of silently desynchronising. Resolution order is unit-tested in `edge/agent/src/main.rs`; user guide §3/§5.2 (EN/JA) updated |
 | Organisation-create 500 (`reading 'rules'` / notifications seed) | PLAN §5.13 (root-caused; Rust backend does not reproduce it — golden-master-decisions item 14) |
 | defaultOrg-absent 500s as "measured behaviour" | PLAN §5.24 (found to be a wrong contract-test assumption; fixed to fork's real empty/aggregate behaviour) |
 | Official-compose Node version question; mongo-init TODO (§5.8) | PLAN §5.10 (Node 16 works) + §5.13 (seed ported into Ansible) |

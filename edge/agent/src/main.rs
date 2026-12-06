@@ -45,8 +45,9 @@
 //! - `version` — component versions (this agent, the device
 //!   protocol, VPP/FRR when installed).
 //!
-//! `--state-dir DIR` (default `/var/lib/reflexion-agent`) and
-//! `--machine-name NAME` (default: hostname) apply to all
+//! `--state-dir DIR` (default: the `REFLEXION_AGENT_STATE`
+//! environment variable when set, else `/var/lib/reflexion-agent`)
+//! and `--machine-name NAME` (default: hostname) apply to all
 //! subcommands. Long option names accept the original's
 //! underscore spellings as well as kebab-case.
 
@@ -84,11 +85,25 @@ commands:
 global options: --state-dir DIR, --machine-name NAME, --server URL
 per-command options are listed in the user guide (section 3)";
 
+/// State-directory resolution order: the `--state-dir` flag, then the
+/// `REFLEXION_AGENT_STATE` environment variable (the systemd units
+/// export it pointing at their `StateDirectory`), then the built-in
+/// default. An empty environment value counts as unset.
+fn resolve_state_dir(flag: Option<&str>, env_value: Option<std::ffi::OsString>) -> PathBuf {
+    flag.map(PathBuf::from)
+        .or_else(|| {
+            env_value
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| PathBuf::from("/var/lib/reflexion-agent"))
+}
+
 fn build_config(args: &ParsedArgs) -> AgentConfig {
-    let state_dir = args
-        .value("state-dir")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/var/lib/reflexion-agent"));
+    let state_dir = resolve_state_dir(
+        args.value("state-dir"),
+        std::env::var_os("REFLEXION_AGENT_STATE"),
+    );
     let machine_name = args
         .value("machine-name")
         .map(str::to_string)
@@ -455,5 +470,36 @@ fn load_identity(config: &AgentConfig) -> Option<Identity> {
             eprintln!("cannot read identity: {err}");
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_state_dir;
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    #[test]
+    fn flag_wins_over_env_and_default() {
+        let dir = resolve_state_dir(Some("/flag/dir"), Some(OsString::from("/env/dir")));
+        assert_eq!(dir, PathBuf::from("/flag/dir"));
+    }
+
+    #[test]
+    fn env_is_the_default_when_no_flag() {
+        let dir = resolve_state_dir(None, Some(OsString::from("/env/dir")));
+        assert_eq!(dir, PathBuf::from("/env/dir"));
+    }
+
+    #[test]
+    fn empty_env_counts_as_unset() {
+        let dir = resolve_state_dir(None, Some(OsString::new()));
+        assert_eq!(dir, PathBuf::from("/var/lib/reflexion-agent"));
+    }
+
+    #[test]
+    fn built_in_default_is_the_last_resort() {
+        let dir = resolve_state_dir(None, None);
+        assert_eq!(dir, PathBuf::from("/var/lib/reflexion-agent"));
     }
 }

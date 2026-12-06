@@ -263,9 +263,10 @@ reflexion-agent simulate -c 10 --token <トークン>   # 負荷試験: 疑似�
 （`--dont_stop_vpp` は `--dont-stop-vpp` と同じ）。短い
 オプションは原典の文字を踏襲します。
 
-全サブコマンド共通のオプションは `--state-dir DIR`（既定
-`/var/lib/reflexion-agent`）と `--machine-name NAME`（既定:
-ホスト名）。`register` は `--server`（既定
+全サブコマンド共通のオプションは `--state-dir DIR`（既定:
+環境変数 `REFLEXION_AGENT_STATE` が設定されていればその値、
+なければ `/var/lib/reflexion-agent`）と `--machine-name NAME`
+（既定: ホスト名）。`register` は `--server`（既定
 `https://localhost:3443`）を取り、`--token` が必須です。
 `run` と `plan` は次を取ります。
 
@@ -489,7 +490,9 @@ notes に記します）。
 
 エージェントが永続化するものは全て状態ディレクトリにあり
 ます（既定 `/var/lib/reflexion-agent`。エッジのユニットは
-systemd の `StateDirectory` を使い、それは同じパスです）。
+systemd の `StateDirectory` を指す `REFLEXION_AGENT_STATE`
+を export し、エージェントはそれに従うため、ディレクトリ
+名を変えても両者は一致し続けます）。
 
 | ファイル | 内容 |
 |---|---|

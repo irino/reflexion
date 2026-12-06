@@ -269,8 +269,9 @@ underscore spellings (`--dont_stop_vpp` works like
 letters.
 
 Options that apply to all subcommands: `--state-dir DIR`
-(default `/var/lib/reflexion-agent`) and `--machine-name NAME`
-(default: the hostname). `register` takes `--server` (default
+(default: the `REFLEXION_AGENT_STATE` environment variable
+when set, else `/var/lib/reflexion-agent`) and
+`--machine-name NAME` (default: the hostname). `register` takes `--server` (default
 `https://localhost:3443`) and requires `--token`. `run` and
 `plan` take:
 
@@ -493,8 +494,10 @@ agent's sync engine keeps the dataplane converged:
 ### 5.2 State and logs on an edge
 
 Everything the agent persists lives in the state directory
-(default `/var/lib/reflexion-agent`; the edge unit uses
-systemd's `StateDirectory`, which is that same path):
+(default `/var/lib/reflexion-agent`; the edge units export
+`REFLEXION_AGENT_STATE` pointing at their systemd
+`StateDirectory`, and the agent honours it, so the two stay
+in step even if the directory is renamed):
 
 | File | Contents |
 |---|---|

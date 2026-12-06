@@ -11,8 +11,8 @@ LICENSING / Phase 5 設計・multilink 設計 / golden-master-decisions）、
 第一者ソースのマーカー grep、および flexiWAN 6.5.1 ドキュメントの
 全ページ走査（ドキュメントサイト側の COVERAGE.md）です。
 
-件数: Backend 3、Frontend 5、Agent 9、Edge・データプレーン 17、
-Multilink 7、運用・デプロイ 9、プロジェクト・ライセンス 4、合計54件
+件数: Backend 3、Frontend 5、Agent 8、Edge・データプレーン 17、
+Multilink 7、運用・デプロイ 9、プロジェクト・ライセンス 4、合計53件
 （2026-12-06 に PP-01／PP-03／PP-06 を解決済みへ移動し、PP-05／PP-08 を
 クローズ、PP-09 を追加。同日 BE-02、BE-04、BE-07、BE-06 も解決済みへ移動）。
 Edge 側の大部分を塞いでいるのは **AG-01**（登録ペイロードの実検出）と
@@ -44,7 +44,6 @@ Edge 側の大部分を塞いでいるのは **AG-01**（登録ペイロード�
 | ID | 項目 | 現状と理由 | 解除条件 |
 |---|---|---|---|
 | AG-01 | ★登録ペイロードの実検出 | `register` はダミー2件（`pci:0000:00:00.00` 等）と `ip_list: "127.0.0.1"` を送る。UI の一覧は実検出だが登録には未配線。Phase 4 以来の宿題 | `sysinfo` の棚卸しを `client::register` に配線する |
-| AG-02 | `REFLEXION_AGENT_STATE` 未読 | 両 systemd ユニットが環境変数を設定するが、agent は読まない。state dir はフラグ／既定値で決まり、`StateDirectory` と偶然一致しているだけ | 環境変数を既定値として読むか、ユニット側から外す（小修正） |
 | AG-03 | Checker の自動修復なし | System Checker は PASS/WARN/FAIL の読み取り専用。原典には auto-fix がある。パッチ17/18 で対象外にした | 安全に直せる項目を定めた UI 後続スライス |
 | AG-04 | UI の TLS なし | ローカル UI は平文 HTTP。前提はパスワードなし＝loopback 限定、あり＝ログイン、管理セグメント内利用 | 信頼できない区間へ出す要件が出たら |
 | AG-05 | `configure` ツリー未実装（intentional-deviation） | router interfaces/span、pppoe、jobs update は理由を表示して非対応。宣言的 sync の所有面への第二の書き手を作らない設計判断 | 設計判断の reversal 以外になし |
@@ -190,3 +189,11 @@ Backend 側は157操作（102パス）で、差分は意図的な agent 向け
 許可リスト化したため、今後のずれは両方向ともテストで落ちる。
 旧記載の「非 golden ルート4件」という見積もりは、この2件に確定した。
 記録は `docs/backend-route-audit.md`。
+同日さらに AG-02（`REFLEXION_AGENT_STATE` 未読）を解決: パッチ33 で
+状態ディレクトリの解決順を `--state-dir` → 環境変数
+`REFLEXION_AGENT_STATE`（空は未設定扱い）→
+`/var/lib/reflexion-agent` とし、ユニットが export する変数を
+agent が実際に読むようにした。`StateDirectory` を改名しても
+黙ってずれることはなくなる。解決順の単体テストを
+`edge/agent/src/main.rs` に追加し、ユーザガイド §3／§5.2
+（日英）を更新した。
