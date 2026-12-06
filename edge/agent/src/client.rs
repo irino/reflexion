@@ -5,8 +5,11 @@
 use crate::config::{AgentConfig, Identity};
 use crate::protocol::{package_response, parse_request, Request};
 use crate::sync::{SyncEngine, SyncReport};
+use crate::sysinfo;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::path::Path;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -19,15 +22,178 @@ pub fn user_agent() -> String {
     format!("reflexion-agent/{}", crate::PROTOCOL_VERSION)
 }
 
+/// The placeholder interface pair sent when a host has no
+/// interface with a usable devId (and by the load simulator,
+/// whose devices must not claim the host's real NICs). The
+/// pair is shaped to pass the backend's registration gates
+/// (a non-empty interface array with valid `pci:` devIds).
+fn placeholder_interfaces() -> Vec<Value> {
+    vec![
+        json!({ "devId": "pci:0000:00:00.00", "name": "dummy0", "driver": "dummy" }),
+        json!({ "devId": "pci:0000:00:01.00", "name": "dummy1", "driver": "dummy" }),
+    ]
+}
+
+/// The interfaces of `interfaces` that registration may
+/// report: everything except the loopback and interfaces
+/// without a devId (the original agent skips those entirely),
+/// deduplicated by devId, first occurrence wins.
+fn usable_interfaces(interfaces: &[sysinfo::InterfaceInfo]) -> Vec<&sysinfo::InterfaceInfo> {
+    let mut seen: HashSet<&str> = HashSet::new();
+    interfaces
+        .iter()
+        .filter(|iface| iface.name != "lo")
+        .filter(|iface| iface.dev_id.is_some())
+        .filter(|iface| seen.insert(iface.dev_id.as_deref().unwrap_or_default()))
+        .collect()
+}
+
+/// The `link` value reported for one interface: the
+/// operstate when it is a real link state, else empty.
+fn link_of(iface: &sysinfo::InterfaceInfo) -> &str {
+    match iface.operstate.as_str() {
+        "up" | "down" => &iface.operstate,
+        _ => "",
+    }
+}
+
+/// Splits one CIDR address ("192.168.1.1/24") into
+/// (address, prefix-length-as-string).
+fn split_cidr(cidr: &str) -> Option<(&str, &str)> {
+    cidr.split_once('/')
+}
+
+/// Builds the registration payload's `interfaces` JSON
+/// string and `ip_list` from an interface inventory.
+/// Returns `(interfaces, ip_list, used_fallback)`.
+///
+/// Per usable interface the entry carries `devId`, `name`,
+/// `driver`, `MAC`, `mtu`, `link`, the first IPv4 and IPv6
+/// CIDRs split into address/mask fields, and a `deviceType`
+/// of `vlan` for VLAN devIds, `dpdk` otherwise. No gateway
+/// or metric is sent. `ip_list` is the surviving interfaces'
+/// distinct IPv4 addresses in order (at most four), falling
+/// back to their IPv6 addresses, then to `127.0.0.1`. When
+/// no interface is usable the placeholder pair is returned
+/// with `used_fallback` set; the list is never padded.
+fn registration_interfaces(interfaces: &[sysinfo::InterfaceInfo]) -> (String, String, bool) {
+    let usable = usable_interfaces(interfaces);
+    if usable.is_empty() {
+        return (
+            Value::Array(placeholder_interfaces()).to_string(),
+            "127.0.0.1".to_string(),
+            true,
+        );
+    }
+    let mut entries = Vec::new();
+    let mut ipv4_list: Vec<String> = Vec::new();
+    let mut ipv6_list: Vec<String> = Vec::new();
+    for iface in &usable {
+        let dev_id = iface.dev_id.as_deref().unwrap_or_default();
+        let mut entry = json!({
+            "devId": dev_id,
+            "name": iface.name,
+            "driver": iface.driver.as_deref().unwrap_or(""),
+            "MAC": iface.mac,
+            "mtu": iface.mtu,
+            "link": link_of(iface),
+            "deviceType": if dev_id.starts_with("vlan.") { "vlan" } else { "dpdk" },
+        });
+        let mut ipv4: Option<(&str, &str)> = None;
+        let mut ipv6: Option<(&str, &str)> = None;
+        for cidr in &iface.addresses {
+            let Some((address, prefix)) = split_cidr(cidr) else {
+                continue;
+            };
+            let Ok(parsed) = address.parse::<std::net::IpAddr>() else {
+                continue;
+            };
+            if parsed.is_ipv4() {
+                if ipv4.is_none() {
+                    ipv4 = Some((address, prefix));
+                }
+                if ipv4_list.len() < 4 && !ipv4_list.iter().any(|a| a == address) {
+                    ipv4_list.push(address.to_string());
+                }
+            } else {
+                if ipv6.is_none() {
+                    ipv6 = Some((address, prefix));
+                }
+                if ipv6_list.len() < 4 && !ipv6_list.iter().any(|a| a == address) {
+                    ipv6_list.push(address.to_string());
+                }
+            }
+        }
+        if let Some((address, prefix)) = ipv4 {
+            entry["IPv4"] = json!(address);
+            entry["IPv4Mask"] = json!(prefix);
+        }
+        if let Some((address, prefix)) = ipv6 {
+            entry["IPv6"] = json!(address);
+            entry["IPv6Mask"] = json!(prefix);
+        }
+        entries.push(entry);
+    }
+    let ip_list = if !ipv4_list.is_empty() {
+        ipv4_list.join(", ")
+    } else if !ipv6_list.is_empty() {
+        ipv6_list.join(", ")
+    } else {
+        "127.0.0.1".to_string()
+    };
+    (Value::Array(entries).to_string(), ip_list, false)
+}
+
+/// Probes the host's interface inventory the way the local
+/// UI does (`ip -json addr` merged over `/sys/class/net`).
+fn probe_interfaces() -> Vec<sysinfo::InterfaceInfo> {
+    let ip_json = sysinfo::ip_addr_json();
+    sysinfo::gather_interfaces(Path::new("/sys/class/net"), ip_json.as_ref())
+}
+
+/// The interfaces the channel reports for this device
+/// (`get-device-info` / `get-device-stats`): the usable
+/// probed inventory as `(devId, name, link)` triples, or
+/// the placeholder pair when the fallback applies, so the
+/// channel never contradicts the registration payload.
+fn channel_interfaces() -> Vec<(String, String, String)> {
+    let inventory = probe_interfaces();
+    let usable = usable_interfaces(&inventory);
+    if usable.is_empty() {
+        return placeholder_interfaces()
+            .iter()
+            .map(|entry| {
+                (
+                    entry["devId"].as_str().unwrap_or_default().to_string(),
+                    entry["name"].as_str().unwrap_or_default().to_string(),
+                    "up".to_string(),
+                )
+            })
+            .collect();
+    }
+    usable
+        .iter()
+        .map(|iface| {
+            (
+                iface.dev_id.clone().unwrap_or_default(),
+                iface.name.clone(),
+                link_of(iface).to_string(),
+            )
+        })
+        .collect()
+}
+
 /// Registers this device with the management server
 /// (`POST /api/connect/register`) using an organization registration
 /// token and returns the persisted identity.
 ///
 /// The request mirrors `backend/routes/connect.js`: `interfaces`
 /// travels as a JSON *string* and must be a non-empty array.
-/// The interface `devId` values are validated server-side; the
-/// single dummy interface sent here is a placeholder until real
-/// interface discovery lands.
+/// The interface `devId` values are validated server-side
+/// (PCI / USB / VLAN forms); the payload carries the host's
+/// real inventory from `registration_interfaces` — the
+/// placeholder pair is sent only when the host has no
+/// interface with a usable devId.
 pub async fn register(
     config: &AgentConfig,
     registration_token: &str,
@@ -44,16 +210,62 @@ pub async fn register_with_machine_id(
     registration_token: &str,
     machine_id: Option<&str>,
 ) -> Result<Identity, Box<dyn std::error::Error + Send + Sync>> {
+    register_with_inventory(
+        config,
+        registration_token,
+        machine_id,
+        probe_interfaces(),
+        true,
+    )
+    .await
+}
+
+/// [`register_with_machine_id`] for the load simulator:
+/// simulated devices register with the placeholder pair,
+/// never the host's real NICs, and without the fallback
+/// warning (the placeholder is the intent, not a defect).
+pub async fn register_simulated(
+    config: &AgentConfig,
+    registration_token: &str,
+    machine_id: &str,
+) -> Result<Identity, Box<dyn std::error::Error + Send + Sync>> {
+    register_with_inventory(
+        config,
+        registration_token,
+        Some(machine_id),
+        Vec::new(),
+        false,
+    )
+    .await
+}
+
+/// The shared registration path: builds the payload from
+/// `inventory` and posts it. `warn_on_fallback` controls the
+/// placeholder warning (real registrations warn; the
+/// simulator's intentional placeholder does not).
+async fn register_with_inventory(
+    config: &AgentConfig,
+    registration_token: &str,
+    machine_id: Option<&str>,
+    inventory: Vec<sysinfo::InterfaceInfo>,
+    warn_on_fallback: bool,
+) -> Result<Identity, Box<dyn std::error::Error + Send + Sync>> {
     let machine_id = match machine_id {
         Some(id) => id.to_string(),
         None => config.machine_id()?,
     };
-    let interfaces = json!([{ "devId": "pci:0000:00:00.00", "name": "dummy0", "driver": "dummy" }, { "devId": "pci:0000:00:01.00", "name": "dummy1", "driver": "dummy" }]).to_string();
+    let (interfaces, ip_list, used_fallback) = registration_interfaces(&inventory);
+    if used_fallback && warn_on_fallback {
+        eprintln!(
+            "warning: no interfaces with a usable devId found; \
+             registering with placeholder interfaces"
+        );
+    }
     let body = json!({
         "token": registration_token,
         "machine_id": machine_id,
         "machine_name": config.machine_name,
-        "ip_list": "127.0.0.1",
+        "ip_list": ip_list,
         "interfaces": interfaces,
         // The registration-time version check reads
         // `agent_version` (newer field name; the backend
@@ -227,6 +439,10 @@ fn handle_request(
             // per component, and `network.interfaces` reports
             // the interfaces the device knows about. An empty
             // `reconfig` hash means "no local config change".
+            let reported: Vec<Value> = channel_interfaces()
+                .iter()
+                .map(|(dev_id, name, link)| json!({ "devId": dev_id, "name": name, "link": link }))
+                .collect();
             let info = json!({
                 "device": crate::PROTOCOL_VERSION,
                 "components": {
@@ -235,10 +451,7 @@ fn handle_request(
                     "vpp": { "version": crate::PROTOCOL_VERSION },
                     "frr": { "version": crate::PROTOCOL_VERSION },
                 },
-                "network": { "interfaces": [
-                    { "devId": "pci:0000:00:00.00", "name": "dummy0", "link": "up" },
-                    { "devId": "pci:0000:00:01.00", "name": "dummy1", "link": "up" },
-                ]},
+                "network": { "interfaces": reported },
                 "reconfig": "",
             });
             request.ok(info)
@@ -248,16 +461,20 @@ fn handle_request(
             // the backend's updateUserDeviceStats calls
             // Object.keys(entry.stats) unconditionally and the
             // whole poll round fails without it (live-verified).
+            let mut stats = serde_json::Map::new();
+            for (_dev_id, name, _link) in channel_interfaces() {
+                stats.insert(
+                    name,
+                    json!({ "rx_bytes": 0, "rx_pkts": 0, "tx_bytes": 0, "tx_pkts": 0 }),
+                );
+            }
             let entry = json!({
                 "ok": 1,
                 "period": stats_period_secs,
                 "utc": unix_now(),
                 "running": applier.router_running(),
                 "state": if applier.router_running() { "running" } else { "stopped" },
-                "stats": {
-                    "dummy0": { "rx_bytes": 0, "rx_pkts": 0, "tx_bytes": 0, "tx_pkts": 0 },
-                    "dummy1": { "rx_bytes": 0, "rx_pkts": 0, "tx_bytes": 0, "tx_pkts": 0 },
-                },
+                "stats": stats,
                 "tunnel_stats": {},
             });
             request.ok(json!([entry]))
@@ -401,6 +618,177 @@ mod handler_tests {
             host_id: None,
             jobid: None,
         }
+    }
+
+    fn iface(
+        name: &str,
+        dev_id: Option<&str>,
+        driver: Option<&str>,
+        operstate: &str,
+        addresses: &[&str],
+    ) -> sysinfo::InterfaceInfo {
+        sysinfo::InterfaceInfo {
+            name: name.to_string(),
+            mac: "52:54:00:12:34:56".to_string(),
+            mtu: 1500,
+            operstate: operstate.to_string(),
+            carrier: Some(true),
+            driver: driver.map(str::to_string),
+            addresses: addresses.iter().map(|a| a.to_string()).collect(),
+            dev_id: dev_id.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn registration_reports_two_pci_interfaces() {
+        let interfaces = vec![
+            iface(
+                "eth0",
+                Some("pci:0000:00:03.00"),
+                Some("virtio_net"),
+                "up",
+                &["10.0.0.2/24", "fe80::1/64"],
+            ),
+            iface(
+                "eth1",
+                Some("pci:0000:00:04.00"),
+                Some("e1000"),
+                "down",
+                &["10.0.1.2/24"],
+            ),
+        ];
+        let (payload, ip_list, used_fallback) = registration_interfaces(&interfaces);
+        assert!(!used_fallback);
+        assert_eq!(ip_list, "10.0.0.2, 10.0.1.2");
+        let parsed: Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(
+            parsed,
+            json!([
+                { "devId": "pci:0000:00:03.00", "name": "eth0", "driver": "virtio_net",
+                  "MAC": "52:54:00:12:34:56", "mtu": 1500, "link": "up",
+                  "IPv4": "10.0.0.2", "IPv4Mask": "24",
+                  "IPv6": "fe80::1", "IPv6Mask": "64", "deviceType": "dpdk" },
+                { "devId": "pci:0000:00:04.00", "name": "eth1", "driver": "e1000",
+                  "MAC": "52:54:00:12:34:56", "mtu": 1500, "link": "down",
+                  "IPv4": "10.0.1.2", "IPv4Mask": "24", "deviceType": "dpdk" },
+            ])
+        );
+    }
+
+    #[test]
+    fn registration_ip_list_caps_at_four_in_order() {
+        let interfaces: Vec<_> = (0..6)
+            .map(|i| {
+                iface(
+                    &format!("eth{i}"),
+                    Some(&format!("pci:0000:00:0{i}.00")),
+                    None,
+                    "unknown",
+                    &[&format!("10.0.0.{}/24", i + 2)],
+                )
+            })
+            .collect();
+        let (_payload, ip_list, used_fallback) = registration_interfaces(&interfaces);
+        assert!(!used_fallback);
+        assert_eq!(ip_list, "10.0.0.2, 10.0.0.3, 10.0.0.4, 10.0.0.5");
+    }
+
+    #[test]
+    fn registration_excludes_loopback_and_virtual() {
+        let interfaces = vec![
+            iface(
+                "lo",
+                Some("pci:0000:00:09.00"),
+                None,
+                "up",
+                &["127.0.0.1/8"],
+            ),
+            iface("host0", None, None, "up", &["10.9.9.9/24"]),
+            iface(
+                "eth0",
+                Some("pci:0000:00:03.00"),
+                None,
+                "up",
+                &["10.0.0.2/24"],
+            ),
+        ];
+        let (payload, ip_list, used_fallback) = registration_interfaces(&interfaces);
+        assert!(!used_fallback);
+        assert_eq!(ip_list, "10.0.0.2");
+        let parsed: Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(parsed.as_array().unwrap().len(), 1);
+        assert_eq!(parsed[0]["name"], "eth0");
+        // A missing driver is reported as an empty string.
+        assert_eq!(parsed[0]["driver"], "");
+    }
+
+    #[test]
+    fn registration_marks_vlan_device_type() {
+        let interfaces = vec![iface(
+            "eth0.10",
+            Some("vlan.10.pci:0000:00:03.00"),
+            None,
+            "up",
+            &["10.0.10.2/24"],
+        )];
+        let (payload, _ip_list, used_fallback) = registration_interfaces(&interfaces);
+        assert!(!used_fallback);
+        let parsed: Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(parsed[0]["deviceType"], "vlan");
+    }
+
+    #[test]
+    fn registration_single_usable_interface_is_not_padded() {
+        let interfaces = vec![iface(
+            "eth0",
+            Some("pci:0000:00:03.00"),
+            Some("virtio_net"),
+            "up",
+            &[],
+        )];
+        let (payload, ip_list, used_fallback) = registration_interfaces(&interfaces);
+        assert!(!used_fallback);
+        // No addresses at all: the ip_list fallback applies
+        // even though the interface list does not.
+        assert_eq!(ip_list, "127.0.0.1");
+        let parsed: Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(parsed.as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn registration_empty_inventory_falls_back_to_placeholders() {
+        let (payload, ip_list, used_fallback) = registration_interfaces(&[]);
+        assert!(used_fallback);
+        assert_eq!(ip_list, "127.0.0.1");
+        assert_eq!(
+            payload,
+            json!([{ "devId": "pci:0000:00:00.00", "name": "dummy0", "driver": "dummy" }, { "devId": "pci:0000:00:01.00", "name": "dummy1", "driver": "dummy" }]).to_string()
+        );
+    }
+
+    #[test]
+    fn registration_dedupes_by_dev_id_keeping_first() {
+        let interfaces = vec![
+            iface(
+                "eth0",
+                Some("pci:0000:00:03.00"),
+                None,
+                "up",
+                &["10.0.0.2/24"],
+            ),
+            iface(
+                "eth0-alias",
+                Some("pci:0000:00:03.00"),
+                None,
+                "up",
+                &["10.0.0.3/24"],
+            ),
+        ];
+        let (payload, ip_list, _used_fallback) = registration_interfaces(&interfaces);
+        let parsed: Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(parsed.as_array().unwrap().len(), 1);
+        assert_eq!(parsed[0]["name"], "eth0");
+        assert_eq!(ip_list, "10.0.0.2");
     }
 
     #[test]

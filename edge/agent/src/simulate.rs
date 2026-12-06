@@ -192,7 +192,7 @@ pub async fn run_simulation(
                 machine_id,
             };
             let config = device_config(base, &device);
-            match client::register_with_machine_id(&config, token, Some(&device.machine_id)).await {
+            match client::register_simulated(&config, token, &device.machine_id).await {
                 Ok(identity) => {
                     eprintln!(
                         "simulate: registered device {} ({})",

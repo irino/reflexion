@@ -292,13 +292,13 @@ the way to inspect what a configuration would do.
 Registration flow:
 
 1. `register` posts the machine's identity and its interface
-   list to the backend with the organization token. Interfaces
+   list to the backend with the organization token. The
+   interface list is the host's kernel-visible inventory
+   (from `/sys/class/net` and `ip addr`), each entry carrying
+   the `devId` derived from its sysfs path. Interfaces
    whose `devId` the backend does not accept (PCI / USB / VLAN
    forms are valid) are filtered out server-side; registration
-   fails if none survive. (Today the agent registers
-   placeholder interface entries — real interface discovery
-   has not landed yet; the validation and filtering above are
-   the backend's side of the contract.)
+   fails if none survive.
 2. The issued device identity is persisted in the state
    directory (`identity.json`, mode 0600, plus the `machine-id`
    file).

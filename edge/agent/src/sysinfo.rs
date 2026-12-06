@@ -449,6 +449,112 @@ pub struct InterfaceInfo {
     pub driver: Option<String>,
     /// CIDR addresses, IPv4 and IPv6 ("192.168.1.1/24").
     pub addresses: Vec<String>,
+    /// The backend-facing device id derived from the
+    /// canonical sysfs path (`pci:…`, `usb:…` or
+    /// `vlan.<tag>.pci:…`), when the interface has one.
+    /// Virtual interfaces have none; the original agent
+    /// skips those at registration time.
+    pub dev_id: Option<String>,
+}
+
+/// Derives the backend-facing device id from an interface's
+/// canonical sysfs path. Components are scanned
+/// right-to-left (nearest the device first): a USB
+/// configuration component (`<port>:<config>.<interface>`,
+/// preceded by its port component and a `usb<N>` bus
+/// component) yields `usb:usb<N>/<port>/<port>:<c>.<i>`, and
+/// a PCI address component (`DDDD:BB:SS.F`) yields
+/// `pci:DDDD:BB:SS.FF` — lowercased, with the function
+/// zero-padded to two hex digits, as the backend's
+/// validation requires (`0000:00:08.0` becomes
+/// `pci:0000:00:08.00`). Anything else (virtual devices,
+/// bridges, bonds) yields `None`.
+pub fn dev_id_from_sysfs_path(path: &Path, _name: &str) -> Option<String> {
+    let components: Vec<String> = path
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    for (index, component) in components.iter().enumerate().rev() {
+        if let Some(dev_id) = parse_pci_component(component) {
+            return Some(dev_id);
+        }
+        if let Some((port, config)) = component.split_once(':') {
+            // USB configuration component: its port must be
+            // the preceding component, with a usb<N> bus
+            // component somewhere before it.
+            if index >= 2
+                && components[index - 1] == port
+                && is_usb_port(port)
+                && is_usb_config(config)
+            {
+                if let Some(bus) = components[..index - 1]
+                    .iter()
+                    .rev()
+                    .find(|part| is_usb_bus(part))
+                {
+                    return Some(format!("usb:{bus}/{port}/{component}"));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Parses one sysfs path component as a PCI address
+/// (`DDDD:BB:SS.F`, hex) and formats it as a `pci:` devId.
+fn parse_pci_component(component: &str) -> Option<String> {
+    let (address, function) = component.split_once('.')?;
+    let mut fields = address.split(':');
+    let (domain, bus, slot) = (fields.next()?, fields.next()?, fields.next()?);
+    if fields.next().is_some()
+        || domain.len() != 4
+        || bus.len() != 2
+        || slot.len() != 2
+        || function.is_empty()
+        || function.len() > 2
+        || ![domain, bus, slot, function]
+            .iter()
+            .all(|field| field.chars().all(|c| c.is_ascii_hexdigit()))
+    {
+        return None;
+    }
+    let function = u8::from_str_radix(function, 16).ok()?;
+    Some(format!(
+        "pci:{}:{}:{}.{:02x}",
+        domain.to_lowercase(),
+        bus.to_lowercase(),
+        slot.to_lowercase(),
+        function
+    ))
+}
+
+/// Whether a component names a USB bus (`usb<N>`).
+fn is_usb_bus(component: &str) -> bool {
+    component
+        .strip_prefix("usb")
+        .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// Whether a component is a USB port path (`<a>-<b>`,
+/// plain digits on both sides).
+fn is_usb_port(component: &str) -> bool {
+    component.split_once('-').is_some_and(|(a, b)| {
+        !a.is_empty()
+            && !b.is_empty()
+            && a.chars().all(|c| c.is_ascii_digit())
+            && b.chars().all(|c| c.is_ascii_digit())
+    })
+}
+
+/// Whether the part after a USB port's `:` is a
+/// configuration/interface pair (`<c>.<i>`, digits).
+fn is_usb_config(component: &str) -> bool {
+    component.split_once('.').is_some_and(|(a, b)| {
+        !a.is_empty()
+            && !b.is_empty()
+            && a.chars().all(|c| c.is_ascii_digit())
+            && b.chars().all(|c| c.is_ascii_digit())
+    })
 }
 
 /// Parses `ip -json addr` output into (name, CIDR addresses).
@@ -495,7 +601,7 @@ pub fn gather_interfaces(sys_net: &Path, ip_json: Option<&Value>) -> Vec<Interfa
         })
         .unwrap_or_default();
     names.sort();
-    names
+    let mut interfaces: Vec<InterfaceInfo> = names
         .iter()
         .map(|name| {
             let dir = sys_net.join(name);
@@ -511,6 +617,9 @@ pub fn gather_interfaces(sys_net: &Path, ip_json: Option<&Value>) -> Vec<Interfa
                         .file_name()
                         .map(|name| name.to_string_lossy().into_owned())
                 });
+            let dev_id = std::fs::canonicalize(&dir)
+                .ok()
+                .and_then(|path| dev_id_from_sysfs_path(&path, name));
             InterfaceInfo {
                 name: name.clone(),
                 mac: read("address"),
@@ -523,9 +632,38 @@ pub fn gather_interfaces(sys_net: &Path, ip_json: Option<&Value>) -> Vec<Interfa
                 },
                 driver,
                 addresses: addresses.get(name).cloned().unwrap_or_default(),
+                dev_id,
             }
         })
-        .collect()
+        .collect();
+    // VLAN overlay: a `<parent>.<tag>` name whose parent is
+    // another enumerated interface takes the parent's devId
+    // in `vlan.<tag>.<parent devId>` form. Only a PCI parent
+    // qualifies (the backend's VLAN form embeds a PCI tail);
+    // a VLAN over a USB parent has no valid form and is left
+    // with no devId.
+    let parents: BTreeMap<String, Option<String>> = interfaces
+        .iter()
+        .map(|iface| (iface.name.clone(), iface.dev_id.clone()))
+        .collect();
+    for iface in &mut interfaces {
+        let Some((parent, tag)) = iface.name.rsplit_once('.') else {
+            continue;
+        };
+        let Ok(tag) = tag.parse::<u32>() else {
+            continue;
+        };
+        if !(1..=4094).contains(&tag) {
+            continue;
+        }
+        if let Some(parent_dev_id) = parents.get(parent) {
+            iface.dev_id = match parent_dev_id {
+                Some(dev_id) if dev_id.starts_with("pci:") => Some(format!("vlan.{tag}.{dev_id}")),
+                _ => None,
+            };
+        }
+    }
+    interfaces
 }
 
 /// The journal units the Troubleshoot page may show. A closed
@@ -1002,6 +1140,96 @@ mod tests {
         assert_eq!(eth0.carrier, Some(true));
         assert_eq!(eth0.addresses, vec!["10.0.0.2/24".to_string()]);
         assert_eq!(interfaces[1].carrier, None);
+    }
+
+    #[test]
+    fn dev_id_from_pci_sysfs_paths() {
+        // The function is zero-padded to two hex digits.
+        assert_eq!(
+            dev_id_from_sysfs_path(
+                Path::new("/sys/devices/pci0000:00/0000:00:03.0/net/eth0"),
+                "eth0"
+            ),
+            Some("pci:0000:00:03.00".to_string())
+        );
+        assert_eq!(
+            dev_id_from_sysfs_path(
+                Path::new("/sys/devices/pci0000:00/0000:00:08.0/net/eth0"),
+                "eth0"
+            ),
+            Some("pci:0000:00:08.00".to_string())
+        );
+        // A function at or above 0x10 keeps both digits.
+        assert_eq!(
+            dev_id_from_sysfs_path(
+                Path::new("/sys/devices/pci0000:00/0000:00:03.10/net/eth0"),
+                "eth0"
+            ),
+            Some("pci:0000:00:03.10".to_string())
+        );
+        // Uppercase input is lowercased.
+        assert_eq!(
+            dev_id_from_sysfs_path(
+                Path::new("/sys/devices/pci0000:00/0000:0A:1F.6/net/eth0"),
+                "eth0"
+            ),
+            Some("pci:0000:0a:1f.06".to_string())
+        );
+    }
+
+    #[test]
+    fn dev_id_from_usb_sysfs_path() {
+        assert_eq!(
+            dev_id_from_sysfs_path(
+                Path::new("/sys/devices/usb1/1-2/1-2:1.0/net/wlan0"),
+                "wlan0"
+            ),
+            Some("usb:usb1/1-2/1-2:1.0".to_string())
+        );
+    }
+
+    #[test]
+    fn dev_id_from_virtual_sysfs_path_is_none() {
+        assert_eq!(
+            dev_id_from_sysfs_path(Path::new("/sys/devices/virtual/net/lo"), "lo"),
+            None
+        );
+        assert_eq!(
+            dev_id_from_sysfs_path(Path::new("/sys/devices/virtual/net/host0"), "host0"),
+            None
+        );
+    }
+
+    #[test]
+    fn gather_interfaces_dev_ids_from_fake_sysfs() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let sys = dir.path().join("net");
+        std::fs::create_dir_all(&sys).unwrap();
+        let write_iface = |dir: &Path, mac: &str| {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("address"), format!("{mac}\n")).unwrap();
+            std::fs::write(dir.join("mtu"), "1500\n").unwrap();
+            std::fs::write(dir.join("operstate"), "up\n").unwrap();
+        };
+        // eth0 lives behind a PCI sysfs path, linked into
+        // the fake /sys/class/net like the real one.
+        let eth0_real = dir.path().join("devices/pci0000:00/0000:00:03.0/net/eth0");
+        write_iface(&eth0_real, "52:54:00:12:34:56");
+        symlink(&eth0_real, sys.join("eth0")).unwrap();
+        // Its VLAN child is a plain (virtual) directory; the
+        // devId comes from the name-based overlay.
+        write_iface(&sys.join("eth0.10"), "52:54:00:12:34:56");
+        // lo is virtual and gets no devId.
+        write_iface(&sys.join("lo"), "00:00:00:00:00:00");
+        let interfaces = gather_interfaces(&sys, None);
+        let by_name = |name: &str| interfaces.iter().find(|i| i.name == name).unwrap();
+        assert_eq!(by_name("eth0").dev_id.as_deref(), Some("pci:0000:00:03.00"));
+        assert_eq!(
+            by_name("eth0.10").dev_id.as_deref(),
+            Some("vlan.10.pci:0000:00:03.00")
+        );
+        assert_eq!(by_name("lo").dev_id, None);
     }
 
     #[test]

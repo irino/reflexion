@@ -1898,6 +1898,7 @@ mod tests {
             carrier: Some(true),
             driver: Some("virtio_net".to_string()),
             addresses: vec!["10.0.0.2/24".to_string()],
+            dev_id: Some("pci:0000:00:03.00".to_string()),
         }];
         let page = render_interfaces(
             &interfaces,

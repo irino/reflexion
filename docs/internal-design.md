@@ -181,9 +181,24 @@ protocol / translation / application seams:
   (`sync-device`, `get-device-stats`, `get-router-stats`).
   The loop also polls the connection-stopped flag
   (`control.rs`) once a second and drops the channel when it
-  appears — the `stop` mechanism. Registration currently
-  sends placeholder interface entries; real interface
-  discovery has not landed yet.
+  appears — the `stop` mechanism. Registration sends the
+  host's real interface inventory: `sysinfo` derives each
+  interface's devId from its canonical sysfs path (PCI
+  `pci:DDDD:BB:SS.FF` with the function zero-padded to two
+  hex digits, USB `usb:usb<N>/<port>/<port>:<c>.<i>`, and
+  the name-based VLAN form `vlan.<tag>.<parent devId>` for
+  `<parent>.<tag>` names over a PCI parent), and
+  registration reports the usable interfaces (loopback and
+  devId-less interfaces are excluded, duplicates by devId
+  dropped) with driver, MAC, MTU, link state and addresses,
+  plus an `ip_list` built from their addresses. A host with
+  no usable interface registers with the placeholder pair
+  and a warning on stderr; the list is never padded.
+  `get-device-info` and `get-device-stats` re-probe the
+  same inventory per call and report the same interfaces
+  (the placeholder pair when the fallback applies). Known
+  limitation: registration sends no gateway, so the
+  backend classifies every reported interface as LAN.
 - `sysinfo.rs` — host facts for the local web UI, split into a
   probing layer (file reads under `/proc` and `/sys`, plus
   `systemctl` / `ip -json addr` / `df` / `journalctl`
