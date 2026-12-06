@@ -4293,6 +4293,43 @@ mod tests {
     }
 
     #[test]
+    fn translated_psk_and_ikev2_transport_loopbacks_stay_out_of_the_attach_set() {
+        use crate::multilink::{attach_set, update_inventory, IfKind};
+
+        let wan = json!({"entity": "agent", "message": "add-interface", "params": {
+            "dev_id": "pci:0000:00:08.0", "deviceType": "dpdk", "type": "WAN",
+            "dhcp": "no", "addr": "203.0.113.2/30", "addr6": ""
+        }});
+        let mut ikev2_tunnel = psk_tunnel();
+        ikev2_tunnel["params"]["encryption-mode"] = json!("ikev2");
+        ikev2_tunnel["params"]
+            .as_object_mut()
+            .unwrap()
+            .remove("ipsec");
+        ikev2_tunnel["params"]["ikev2"] = json!({
+            "psk": "shared-secret", "role": "initiator",
+            "local-device-id": "edge-a", "remote-device-id": "edge-b",
+            "ike": {"crypto-alg": "aes-cbc-128", "integr-alg": "sha1-96", "dh-group": "modp2048"},
+            "esp": {"crypto-alg": "aes-cbc-128", "integr-alg": "sha1-96"},
+            "pfs": true, "lifetime": 3600, "ike_lifetime": 86400
+        });
+        // PSK and IKEv2 emit the same two-bridge shape:
+        // loop0 is the routing loopback, loop1 the
+        // internal transport loopback.
+        for tunnel in [psk_tunnel(), ikev2_tunnel] {
+            let requests = vec![wan.clone(), tunnel];
+            let plan = translate(&requests, &names()).unwrap();
+            let mut inventory = HashMap::new();
+            update_inventory(&plan, &mut inventory);
+            assert_eq!(inventory.get("loop0"), Some(&IfKind::TunnelLoopback));
+            assert_eq!(inventory.get("loop1"), Some(&IfKind::PeerTunnel));
+            let set = attach_set(&inventory, false);
+            assert!(set.contains(&"loop0".to_string()));
+            assert!(!set.contains(&"loop1".to_string()));
+        }
+    }
+
+    #[test]
     fn removes_a_tunnel_built_in_the_same_set() {
         let requests = vec![
             psk_tunnel(),

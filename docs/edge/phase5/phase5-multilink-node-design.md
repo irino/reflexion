@@ -121,14 +121,21 @@ has `apply-on-wan-rx` (downstream steering at an HQ node).
 *D5 implementation note*: the original derives the categories
 from its request bookkeeping; this agent derives them from the
 plan it applies (a bridge BVI is a tunnel loopback when another
-member of the bridge is a `gre*` interface, else a switch BVI;
-physical bridge members and `lcp create` names are LAN; a
-tunnel link line's interface is a tunnel loopback) plus
-explicit registrations/classifications the agent records.
-Known deviation: an internal transport loopback (PSK/ikev2)
-renders as a bridge BVI in the plan and can be classified a
-switch BVI, where the original's categories exclude it
-(`peer-tunnel`). Attach targets that are absent from the
+member of the bridge is a `gre*` interface; a bridge whose only
+tunnel member is a `vxlan_tunnel*` is a transport bridge, whose
+BVI is a tunnel loopback when it is mirrored to Linux via
+`lcp create` — the unencrypted mode's routing loopback — and a
+peer tunnel otherwise; any other BVI is a switch BVI; physical
+bridge members and `lcp create` names are LAN; a tunnel link
+line's interface is a tunnel loopback) plus explicit
+registrations/classifications the agent records. The internal
+transport loopback (PSK/ikev2) renders as a bridge BVI in the
+plan but is created without a Linux mirror, so it is classified
+`peer-tunnel` and excluded from attach sets, as in the
+original (ML-05, resolved in patch 35; the classification is
+recomputed unconditionally, so a state file persisted by an
+earlier version that recorded it as a switch BVI is repaired on
+the next converge). Attach targets that are absent from the
 dataplane are skipped, as the original ignores attach
 failures.
 

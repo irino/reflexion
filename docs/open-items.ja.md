@@ -12,9 +12,10 @@ LICENSING / Phase 5 設計・multilink 設計 / golden-master-decisions）、
 全ページ走査（ドキュメントサイト側の COVERAGE.md）です。
 
 件数: Backend 3、Frontend 5、Agent 8、Edge・データプレーン 16、
-Multilink 7、運用・デプロイ 9、プロジェクト・ライセンス 4、合計52件
+Multilink 6、運用・デプロイ 9、プロジェクト・ライセンス 4、合計51件
 （2026-12-06 に PP-01／PP-03／PP-06 を解決済みへ移動し、PP-05／PP-08 を
-クローズ、PP-09 を追加。同日 BE-02、BE-04、BE-07、BE-06 も解決済みへ移動）。
+クローズ、PP-09 を追加。同日 BE-02、BE-04、BE-07、BE-06、AG-02、ED-06、
+ML-05 も解決済みへ移動）。
 Edge 側の大部分を塞いでいるのは **AG-01**（登録ペイロードの実検出）と
 **ED-01**（汎用実 PlanTarget の不在）の2件です。
 
@@ -81,7 +82,6 @@ Edge 側の大部分を塞いでいるのは **AG-01**（登録ペイロード�
 | ML-02 | IPv6 は対象外 | attach は `ip4` のみ。原典 fwabf に合わせた範囲 | 原典が広げるか、新規要件 |
 | ML-03 | ポリシー単位の品質上書きなし | 要件表はプラグイン全体（実行時差し替え可）。ポリシー単位の上書きは .api 表面にない | ルール単位の閾値が要る運用要件 |
 | ML-04 | 単一 Mutex の簡略化 | 設計の worker 別シャードではなく、フレーム毎に1回の単一 Mutex。マルチコアのスループット影響は未測定 | ML-01 の性能結果で競合が見えたら |
-| ML-05 | 既知の逸脱: 輸送 loopback の誤分類 | PSK/IKEv2 の輸送 loopback が plan 上 BVI になるため、attach 集合で switch BVI に分類され得る。原典は peer-tunnel として除外 | 輸送 loopback と switch BVI を区別する修正 |
 | ML-06 | CLI トランスポートの制限 | この VPP ビルドには ACL 作成と統計リセットの CLI がなく、CLI 経路は精密なエラーを返す。完全なのはバイナリ API 経路のみ | VPP ビルド側に CLI が生える以外はなし（見える化済み） |
 | ML-07 | 品質値の供給源（モニタ）がない | ml-core／プラグインは loss/RTT/jitter を消費するだけで、ICMP プローブ等の生成側がどの crate にもない。値は外部から `fwabf quality` 等で入れた時だけ変わる | agent 側プローバ（トンネル loopback／WAN 次ホップ宛て）をバイナリ API で供給（ED-15 と関連） |
 
@@ -203,3 +203,21 @@ all.yml` の pin が zebra-rs 26.12.1／cradle-rs 1.1.10 で
 再上げは不要だった（生成時刻 22:03 のパッチファイル単体には
 含まれていなかったが、実際に push されたツリーには入って
 いた）。apt での実走確認そのものは ED-05 として残る。
+同日さらに ML-05（PSK/IKEv2 輸送 loopback の誤分類）を解決:
+パッチ35 で `edge/agent/src/multilink.rs` の `update_inventory` が
+`vxlan_tunnel*` のブリッジ所属もトンネルブリッジの印として扱い、
+三分類にした。`gre*` ブリッジの BVI はトンネル loopback、
+`vxlan_tunnel*` ブリッジの BVI は `lcp create` 行があれば
+トンネル loopback（ルーティング loopback と switch BVI は常に
+Linux へミラーされる。暗号化なしモードのルーティング loopback
+も同様）、なければ新設の `IfKind::PeerTunnel`（内部輸送
+loopback は Linux ミラーなしで作られる）となり、`attach_set`
+には決して含まれない。BVI 分類は無条件に再計算されるため、
+輸送 loopback を switch BVI と記録した永続状態は次回の収束で
+自己修復する。現在輸送 loopback に attach されているポリシーは
+修正後の初回収束で detach されるが、それが意図した是正である
+（原典の peer-tunnel 除外に一致）。ダウングレード時の注意:
+`PeerTunnel` バリアントの追加により、それを含む状態ファイルを
+旧バイナリは読めない。設計文書 §2.3 も更新し、単体テスト
+（PSK 形状の棚卸し、陳腐化状態の修復、暗号化なしモード）と
+PSK／IKEv2 フィクスチャによる変換の通しテストでカバーした。

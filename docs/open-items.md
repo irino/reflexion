@@ -33,8 +33,8 @@ How to read an entry:
   check. Do not act on them blindly.
 
 Counts (2026-12-05; updated 2026-12-06): Backend 3, Frontend 5,
-Agent 8, Edge and dataplane 16, Multilink 7, Deployment and
-operations 9, Project/process and licensing 4 — 52 open entries,
+Agent 8, Edge and dataplane 16, Multilink 6, Deployment and
+operations 9, Project/process and licensing 4 — 51 open entries,
 plus a resolved appendix. The two items that gate almost everything else on the
 edge side are **AG-01** (registration still sends placeholder
 interfaces) and **ED-01** (no generic real PlanTarget: the shipped
@@ -402,14 +402,6 @@ daemon persists plans through `FileTarget` only).
 - Unblocks: ML-01 performance results showing contention.
 - Confidence: high.
 
-### ML-05 — Known deviation: PSK/IKEv2 transport loopbacks can be misclassified as switch BVIs in attach sets
-- Missing: Attach-set derivation (design §2.3) can classify a PSK/ikev2 transport loopback —
-  which is a BVI on the plan — as a switch BVI, whereas the original excludes it as a peer-tunnel.
-- Evidence: PLAN D5 note — "one known deviation: a PSK/ikev2 transport loopback is a BVI in the plan, so it can be classified as a switch BVI; the original excludes it as a peer-tunnel. Recorded in the design doc, §2.3".
-- Why deferred: Recorded as a known deviation during D5; not fixed in that slice.
-- Unblocks: A translator/target fix distinguishing tunnel transport loopbacks from switch BVIs.
-- Confidence: high.
-
 ### ML-06 — CLI transport cannot create ACLs / reset stats on this VPP build (binary API is the only full path)
 - Missing: The `vppctl` (CLI) fallback transport returns precise errors for ACL creation and
   stats reset (those CLIs don't exist on the pinned build); only ACL-less policies work fully
@@ -602,6 +594,7 @@ Do not re-add these. Each was closed by a later PLAN section / verify-full evide
 | BE-06: the Rust backend has no TLS listener (HTTPS is config-only) | Patch 31 (2026-12-06): native TLS, the option the maintainer chose and the fork's own design — the backend process itself terminates TLS (axum-server + rustls, no system OpenSSL), serving the same router on `httpsPort` (3443), so the device channel runs as WSS and the frontend/agent default `https://localhost:3443` is correct as shipped. Config keys are the fork's (`httpsCert` / `httpsCertKey`, env `HTTPS_CERT` / `HTTPS_CERT_KEY`); the fork's vendor-path defaults are not adopted — unset means *not configured* (HTTP only, logged), a set-but-broken pair (or only one of them set) fails startup naming the file, and a loaded pair enables HTTPS. The fork's redirect behaviour is mirrored: `shouldRedirectHttps` (base default true) makes the HTTP listener answer `307` to `https://<host>:<redirectHttpsPort>` (default 3443), exempting `/.well-known/acme-challenge`; false serves both listeners, as the fork's production profile does. The rustls server config pins the `ring` provider explicitly — the graph compiles in two providers and the process-default shortcut panics on the success path. Evidence: `backend/tests/tls.rs` (HTTPS serves the app, redirect on/off, a full device registration + WSS channel flow with real certificate verification against a fixture CA) plus the `tls` unit tests for the startup tri-state; the binary was also smoke-run in all three modes |
 | AG-02: `REFLEXION_AGENT_STATE` set by the units but never read by the agent | Patch 33 (2026-12-06): the agent now honours the variable. State-directory resolution order is `--state-dir`, then `REFLEXION_AGENT_STATE` (an empty value counts as unset), then `/var/lib/reflexion-agent` — so renaming the units' `StateDirectory` stays in step instead of silently desynchronising. Resolution order is unit-tested in `edge/agent/src/main.rs`; user guide §3/§5.2 (EN/JA) updated |
 | ED-06: zebra-rs apt-repo patch version bump (26.12.1 / cradle-rs 1.1.10) confirmation ambiguous | Patch 34 (2026-12-06): confirmed against the pushed tree — `ansible/edge/group_vars/all.yml` at the pushed HEAD carries `zebrars_version: "26.12.1"` and `cradle_version: "1.1.10"`, and the user guide / Edge Ansible README agree. The bump did land in the final tree (the 22:03-generated patch file alone lacked it, but the versions were in the tree that was actually pushed); no re-bump was needed or done. The end-to-end `apt` install run itself remains ED-05 |
+| ML-05: PSK/IKEv2 transport loopbacks could be misclassified as switch BVIs in attach sets | Patch 35 (2026-12-06): `update_inventory` in `edge/agent/src/multilink.rs` now also treats `vxlan_tunnel*` bridge members as tunnel-bridge markers and classifies three ways — a `gre*`-bridged BVI is a tunnel loopback; a `vxlan_tunnel*`-bridged BVI is a tunnel loopback when it has an `lcp create` line (routing loopbacks and switch BVIs are always mirrored to Linux; the unencrypted mode's routing loopback is) and the new `IfKind::PeerTunnel` otherwise (the internal transport loopback is created with no Linux mirror), which `attach_set` never includes. Because the BVI classification is recomputed unconditionally, persisted state that recorded a transport loopback as a switch BVI self-repairs on the next converge; policies currently attached to transport loopbacks will be detached on the first fixed converge — that is the intended correction, matching the original's `peer-tunnel` exclusion. Downgrade caveat: adding the `PeerTunnel` variant means an older binary cannot read a state file containing it, relevant only on downgrade. Design doc §2.3 updated; covered by unit tests (PSK-shaped inventory, stale-state repair, unencrypted-mode loopback) and translator end-to-end tests over the PSK and IKEv2 fixtures |
 | Organisation-create 500 (`reading 'rules'` / notifications seed) | PLAN §5.13 (root-caused; Rust backend does not reproduce it — golden-master-decisions item 14) |
 | defaultOrg-absent 500s as "measured behaviour" | PLAN §5.24 (found to be a wrong contract-test assumption; fixed to fork's real empty/aggregate behaviour) |
 | Official-compose Node version question; mongo-init TODO (§5.8) | PLAN §5.10 (Node 16 works) + §5.13 (seed ported into Ansible) |

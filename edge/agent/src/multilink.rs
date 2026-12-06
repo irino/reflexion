@@ -160,6 +160,11 @@ pub enum IfKind {
     Lan,
     /// A routing tunnel's loopback.
     TunnelLoopback,
+    /// An internal peer-tunnel transport loopback
+    /// (PSK/IKEv2): carried in the plan as a bridge
+    /// BVI, but never attached — the original excludes
+    /// it as a `peer-tunnel`.
+    PeerTunnel,
     /// An application-owned LAN interface.
     AppLan,
     /// A WAN-side interface (attached only for
@@ -462,9 +467,24 @@ fn parse_policy_line(toks: &[&str]) -> Option<PolicyLine> {
 /// knowledge are kept unless the plan says otherwise):
 ///
 /// - a bridge's BVI (its `l2 bridge ... bvi` member)
-///   is a tunnel loopback when another member of the
-///   same bridge is a `gre*` tunnel interface, else a
-///   switch BVI;
+///   is classified by the bridge's other members and
+///   by whether the BVI is mirrored to Linux:
+///   a bridge with a `gre*` member is a routing
+///   tunnel bridge and its BVI is a tunnel loopback;
+///   a bridge whose only tunnel member is a
+///   `vxlan_tunnel*` is a transport bridge — its BVI
+///   is a tunnel loopback when it has an `lcp create`
+///   line (the unencrypted mode, where that loopback
+///   is the routing loopback), and a peer tunnel
+///   otherwise (the PSK/IKEv2 internal transport
+///   loopback, which the translator creates without
+///   a Linux mirror and the original excludes from
+///   attach sets as a `peer-tunnel`); any other BVI
+///   is a switch BVI. Routing loopbacks and switch
+///   BVIs are always mirrored via `lcp create`
+///   (translator `add_loopback` with a host name /
+///   `add_switch`); the internal transport loopback
+///   never is, which is what tells the two apart;
 /// - physical bridge members are LAN interfaces;
 /// - `lcp create` names and link-line interfaces are
 ///   physical interfaces (LAN unless already
@@ -473,14 +493,15 @@ fn parse_policy_line(toks: &[&str]) -> Option<PolicyLine> {
 /// - a tunnel link line's interface is a tunnel
 ///   loopback.
 ///
-/// Known deviation from the original: an internal
-/// transport loopback (PSK/ikev2) renders as a bridge
-/// BVI here and can be classified a switch BVI, where
-/// the original's request-derived categories exclude
-/// it (`peer-tunnel`). See the design doc, section 2.3.
-fn update_inventory(plan: &EdgePlan, inventory: &mut HashMap<String, IfKind>) {
+/// The BVI classification is written unconditionally,
+/// so a stale classification persisted by an earlier
+/// version (e.g. a transport loopback recorded as a
+/// switch BVI) is repaired on the next converge.
+pub(crate) fn update_inventory(plan: &EdgePlan, inventory: &mut HashMap<String, IfKind>) {
     let mut bvi_of: HashMap<String, String> = HashMap::new();
-    let mut tunnel_bridge: HashSet<String> = HashSet::new();
+    let mut gre_bridge: HashSet<String> = HashSet::new();
+    let mut vxlan_bridge: HashSet<String> = HashSet::new();
+    let mut lcp_created: HashSet<String> = HashSet::new();
     for line in &plan.vpp_cli {
         let toks: Vec<&str> = line.split_whitespace().collect();
         match toks.as_slice() {
@@ -489,21 +510,30 @@ fn update_inventory(plan: &EdgePlan, inventory: &mut HashMap<String, IfKind>) {
             }
             ["set", "interface", "l2", "bridge", name, bd] => {
                 if name.starts_with("gre") {
-                    tunnel_bridge.insert(bd.to_string());
+                    gre_bridge.insert(bd.to_string());
+                }
+                if name.starts_with("vxlan_tunnel") {
+                    vxlan_bridge.insert(bd.to_string());
                 }
                 inventory.entry(name.to_string()).or_insert(IfKind::Lan);
             }
             ["lcp", "create", name, ..] => {
+                lcp_created.insert(name.to_string());
                 inventory.entry(name.to_string()).or_insert(IfKind::Lan);
             }
             _ => {}
         }
     }
     for (bd, bvi) in &bvi_of {
-        let kind = if tunnel_bridge.contains(bd) {
-            IfKind::TunnelLoopback
-        } else {
-            IfKind::SwitchBvi
+        let kind = match (
+            gre_bridge.contains(bd),
+            vxlan_bridge.contains(bd),
+            lcp_created.contains(bvi),
+        ) {
+            (true, _, _) => IfKind::TunnelLoopback,
+            (false, true, false) => IfKind::PeerTunnel,
+            (false, true, true) => IfKind::TunnelLoopback,
+            (false, false, _) => IfKind::SwitchBvi,
         };
         inventory.insert(bvi.clone(), kind);
     }
@@ -526,12 +556,15 @@ fn update_inventory(plan: &EdgePlan, inventory: &mut HashMap<String, IfKind>) {
 /// The attach set of a policy (design 2.3): the LAN,
 /// switch-BVI, tunnel-loopback and application-LAN
 /// interfaces, plus the WAN interfaces when the policy
-/// is apply-on-wan-rx. Sorted for determinism.
+/// is apply-on-wan-rx. Peer tunnels (the internal
+/// PSK/IKEv2 transport loopbacks) are never attached.
+/// Sorted for determinism.
 pub fn attach_set(inventory: &HashMap<String, IfKind>, attach_wan: bool) -> Vec<String> {
     let mut set: Vec<String> = inventory
         .iter()
         .filter(|(_, kind)| match kind {
             IfKind::Lan | IfKind::SwitchBvi | IfKind::TunnelLoopback | IfKind::AppLan => true,
+            IfKind::PeerTunnel => false,
             IfKind::Wan => attach_wan,
         })
         .map(|(name, _)| name.clone())
@@ -1109,6 +1142,71 @@ mod tests {
         // Link lines classify their own interfaces.
         assert_eq!(inventory.get("loop9"), Some(&IfKind::TunnelLoopback));
         assert_eq!(inventory.get("eth7"), Some(&IfKind::Lan));
+    }
+
+    /// The plan shape of a PSK tunnel: a routing bridge
+    /// (loop0 BVI + gre0, loop0 mirrored via `lcp
+    /// create`) and a transport bridge (loop1 BVI +
+    /// vxlan_tunnel0, no `lcp create` for loop1).
+    /// IKEv2 emits identical plan lines for its two
+    /// bridges, so this shape covers both modes.
+    fn psk_shaped_plan() -> EdgePlan {
+        EdgePlan {
+            vpp_cli: vec![
+                "lcp create loop0 host-if vpp1".into(),
+                "set interface l2 bridge loop0 1 bvi".into(),
+                "set interface l2 bridge gre0 1".into(),
+                "set interface l2 bridge loop1 2 bvi".into(),
+                "set interface l2 bridge vxlan_tunnel0 2".into(),
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn inventory_classifies_a_psk_transport_loopback_as_a_peer_tunnel() {
+        let plan = psk_shaped_plan();
+        let mut inventory = HashMap::new();
+        update_inventory(&plan, &mut inventory);
+        assert_eq!(inventory.get("loop0"), Some(&IfKind::TunnelLoopback));
+        assert_eq!(inventory.get("loop1"), Some(&IfKind::PeerTunnel));
+        let set = attach_set(&inventory, false);
+        assert!(set.contains(&"loop0".to_string()));
+        assert!(!set.contains(&"loop1".to_string()));
+    }
+
+    #[test]
+    fn inventory_classifies_an_unencrypted_tunnel_loopback_with_lcp_as_a_tunnel_loopback() {
+        // Mode `none`: the single vxlan bridge's BVI is
+        // the routing loopback, and it is mirrored to
+        // Linux via `lcp create`.
+        let plan = EdgePlan {
+            vpp_cli: vec![
+                "lcp create loop0 host-if vpp0".into(),
+                "set interface l2 bridge loop0 1 bvi".into(),
+                "set interface l2 bridge vxlan_tunnel0 1".into(),
+            ],
+            ..Default::default()
+        };
+        let mut inventory = HashMap::new();
+        update_inventory(&plan, &mut inventory);
+        assert_eq!(inventory.get("loop0"), Some(&IfKind::TunnelLoopback));
+        assert!(attach_set(&inventory, false).contains(&"loop0".to_string()));
+    }
+
+    #[test]
+    fn inventory_repairs_a_stale_switch_bvi_classification() {
+        // State persisted before the peer-tunnel
+        // classification existed recorded the transport
+        // loopback as a switch BVI; the next converge
+        // must repair it and drop it from the attach set.
+        let plan = psk_shaped_plan();
+        let mut inventory = HashMap::new();
+        inventory.insert("loop1".to_string(), IfKind::SwitchBvi);
+        assert!(attach_set(&inventory, false).contains(&"loop1".to_string()));
+        update_inventory(&plan, &mut inventory);
+        assert_eq!(inventory.get("loop1"), Some(&IfKind::PeerTunnel));
+        assert!(!attach_set(&inventory, false).contains(&"loop1".to_string()));
     }
 
     /// A scripted transport: records every call and
