@@ -11,8 +11,8 @@ LICENSING / Phase 5 設計・multilink 設計 / golden-master-decisions）、
 第一者ソースのマーカー grep、および flexiWAN 6.5.1 ドキュメントの
 全ページ走査（ドキュメントサイト側の COVERAGE.md）です。
 
-件数: Backend 3、Frontend 5、Agent 8、Edge・データプレーン 17、
-Multilink 7、運用・デプロイ 9、プロジェクト・ライセンス 4、合計53件
+件数: Backend 3、Frontend 5、Agent 8、Edge・データプレーン 16、
+Multilink 7、運用・デプロイ 9、プロジェクト・ライセンス 4、合計52件
 （2026-12-06 に PP-01／PP-03／PP-06 を解決済みへ移動し、PP-05／PP-08 を
 クローズ、PP-09 を追加。同日 BE-02、BE-04、BE-07、BE-06 も解決済みへ移動）。
 Edge 側の大部分を塞いでいるのは **AG-01**（登録ペイロードの実検出）と
@@ -61,7 +61,6 @@ Edge 側の大部分を塞いでいるのは **AG-01**（登録ペイロード�
 | ED-03 | 汎用 VPP バイナリ API クライアント | 固定 VPP の `.api.json` から生成する方針は決定済みだが、実在するのは fwabf 専用クライアントのみ。汎用 `vpp_api`（ACL/NAT44）の実行器も vppctl バッチ実行器もない | ED-01 の実装 |
 | ED-04 | zebra-rs の一文書適用＋読み戻し | `routing_yaml`＋`system_config` を1文書に組んで `vtyctl apply --filename` し、読み戻しで検証する実ターゲットがない。ライブ確認は静的経路のみ。OSPF/BGP/prefix/policy と注記落ちするノブは未検証 | VM で `--plane zebrars` の ED-01/02 |
 | ED-05 | zebra-rs apt の通し未確認 | サンドボックスではプロキシ都合で apt 取得できず .deb 直取得で検証。playbook の keyring＋deb822＋pin の通しは実 VM 未実施 | VM で `edge_control_plane=zebrars` の Ansible 実行 |
-| ED-06 | apt-repo パッチの版数上げ確認 | 作業コピーは zebra-rs 26.12.1／cradle-rs 1.1.10 に上げたが、生成時刻の関係でパッチ側への反映が曖昧。現ツリーは新版数で揃っているため、盲目的な再上げは不要 | push 済みリモート HEAD の `group_vars/all.yml` の pin を照合する（要確認） |
 | ED-07 | カーネル系の QoS／multilink | kernel／cradle では QoS と multilink は生成されず、行数が plan の注記に入るだけ。tc への写像は未設計 | tc 写像の設計＋実装スライス |
 | ED-08 | cradle は有効化のみ | plan は eBPF 有効化（`system_config`）だけ。SRv6/EVPN 等の cradle ネイティブな verb 配線はなく、IPsec トンネルの cradle 形もない | 方式決定（SRv6/VXLAN 中心か XFRM 併用か）＋変換スライス |
 | ED-09 | SRv6 の先送り | 2026-12-01 本人決定で対象外。zebra-rs の seg6 経路が linux-cp を通るかも未検証。cradle tee と linux-cp の同時有効化は禁止のまま | SRv6 を使う要件が出たら |
@@ -197,3 +196,10 @@ agent が実際に読むようにした。`StateDirectory` を改名しても
 黙ってずれることはなくなる。解決順の単体テストを
 `edge/agent/src/main.rs` に追加し、ユーザガイド §3／§5.2
 （日英）を更新した。
+同日さらに ED-06（apt-repo パッチの版数上げ確認）を解決:
+パッチ34 で push 済みツリーを照合し、`ansible/edge/group_vars/
+all.yml` の pin が zebra-rs 26.12.1／cradle-rs 1.1.10 で
+あることを確認した。版数上げは最終ツリーに反映済みであり、
+再上げは不要だった（生成時刻 22:03 のパッチファイル単体には
+含まれていなかったが、実際に push されたツリーには入って
+いた）。apt での実走確認そのものは ED-05 として残る。
