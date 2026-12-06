@@ -11,8 +11,8 @@ LICENSING / Phase 5 設計・multilink 設計 / golden-master-decisions）、
 第一者ソースのマーカー grep、および flexiWAN 6.5.1 ドキュメントの
 全ページ走査（ドキュメントサイト側の COVERAGE.md）です。
 
-件数: Backend 3、Frontend 5、Agent 8、Edge・データプレーン 16、
-Multilink 6、運用・デプロイ 9、プロジェクト・ライセンス 4、合計51件
+件数: Backend 3、Frontend 4、Agent 8、Edge・データプレーン 16、
+Multilink 6、運用・デプロイ 9、プロジェクト・ライセンス 4、合計50件
 （2026-12-06 に PP-01／PP-03／PP-06 を解決済みへ移動し、PP-05／PP-08 を
 クローズ、PP-09 を追加。同日 BE-02、BE-04、BE-07、BE-06、AG-02、ED-06、
 ML-05 も解決済みへ移動）。
@@ -36,7 +36,6 @@ Edge 側の大部分を塞いでいるのは **AG-01**（登録ペイロード�
 |---|---|---|---|
 | FE-01 | モバイル対象 | Dioxus の初期対象は Web＋デスクトップのみ（2026-11-27 本人決定）。殻の分離だけ守っている | 本人がモバイルを再優先する |
 | FE-02 | リッチエディタ不在 | ポリシー群・IPsec peer・アプリ識別・VRRP・jobs・app store・invoices は名前一覧＋生 JSON 詳細のみ | 運用上の必要か、Frontend 仕上げフェーズ |
-| FE-03 | デスクトップのローカル検証 | Muse VM に GTK/WebKit 開発系を入れられず、デスクトップビルドのコンパイル確認は CI 側のみ | CI 結果の確認、または開発ライブラリのあるホスト |
 | FE-04 | api-client を使っていない | Frontend は自前の重複クライアントを持ち、`api-client` crate に依存していない（crate の利用者は Backend のテスト）。三層分離の前提と実物がずれている | crate へ寄せるリファクタ（前提だった BE-02 はパッチ26で解決済み）か、重複維持の決定と文書修正 |
 | FE-05 | ダッシュボード不足 | 原典の Network Connectivity／World Map／Traffic PPS/BPS ダッシュボードに相当する画面はない。組織サマリ（カウンタ）と Backend 側の bps/pps 集計はある | 統計ダッシュボードの Frontend スライス（集計は既存） |
 
@@ -196,6 +195,19 @@ agent が実際に読むようにした。`StateDirectory` を改名しても
 黙ってずれることはなくなる。解決順の単体テストを
 `edge/agent/src/main.rs` に追加し、ユーザガイド §3／§5.2
 （日英）を更新した。
+同日さらに FE-03（デスクトップビルドのローカル検証）を解決:
+パッチ36 で CI の証跡により閉じた。Muse VM でのローカル確認は
+今も不可能（GTK/WebKit 開発系が libzstd 競合で入らない）だが、
+これは環境の性質であってコードの欠落ではない。検証は
+`.github/workflows/frontend.yml` の `desktop` ジョブ
+（Ubuntu ランナーで GTK/WebKit 開発ライブラリを入れ、
+`cargo check --features desktop --all-targets`）が担い、
+run #5（2026-12-04、head `66d8880`）で `gates`／`desktop`
+両ジョブとも success。その head の `frontend/` ツリーは現在の
+push 済み HEAD と同一であり、緑の確認は現在のコードに及ぶ。
+範囲は `--features desktop` での lib／bin／テストの型チェック
+までで、バイナリのリンク、アプリの実行、`dx` のデスクトップ
+パッケージングは未検証のままであり、そう主張もしない。
 同日さらに ED-06（apt-repo パッチの版数上げ確認）を解決:
 パッチ34 で push 済みツリーを照合し、`ansible/edge/group_vars/
 all.yml` の pin が zebra-rs 26.12.1／cradle-rs 1.1.10 で
