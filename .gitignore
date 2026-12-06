@@ -1,0 +1,6 @@
+# Rust build artifacts. Each crate in this repository builds in its own
+# target directory, so match at any depth.
+target/
+
+# The VPP plug-in's second target directory for the VPP 27.02 build.
+target2702/
