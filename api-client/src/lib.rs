@@ -20,6 +20,18 @@
 //! reuse the field decisions of the Dioxus reference frontend, which
 //! was verified against both real backends.
 //!
+//! # Coverage
+//!
+//! The client covers every operation of the golden master:
+//! all 155 operations have a typed method on [`Client`], grouped
+//! by resource in the `client` submodules. The handful of bodies
+//! the golden master leaves free-form are passed through as
+//! [`serde_json::Value`] and marked as such. The full checklist,
+//! including every place where the Rust backend's measured
+//! behaviour diverges from the golden master and the client had
+//! to choose, lives in `docs/api-client-coverage.md` in the
+//! reflexion repository.
+//!
 //! # Behaviour notes (measured, not just specified)
 //!
 //! - Login returns the JWT in the `Refresh-JWT` response header; the
@@ -63,6 +75,4 @@ pub mod models;
 
 pub use client::Client;
 pub use error::ApiError;
-pub use models::{
-    Device, LoginRequest, LoginResponse, PublicConfig, RegisterRequest, VerifyAccountRequest,
-};
+pub use models::*;

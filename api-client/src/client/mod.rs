@@ -21,6 +21,34 @@ use crate::models::{
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
+pub mod apps;
+pub mod device_network;
+pub mod devices;
+pub mod jobs_tokens;
+pub mod members_accounts;
+pub mod misc;
+pub mod network_services;
+pub mod notifications;
+pub mod orgs_billing;
+pub mod policies;
+pub mod qos;
+pub mod stats_tunnels_peers;
+
+/// Pushes `value` into a query-pair list when it is `Some`.
+///
+/// Group endpoint methods build their query string with this
+/// helper so the wire encoding stays uniform: parameters the
+/// caller left as `None` are omitted entirely.
+pub(crate) fn push_opt<'a>(
+    query: &mut Vec<(&'a str, String)>,
+    name: &'a str,
+    value: Option<impl ToString>,
+) {
+    if let Some(value) = value {
+        query.push((name, value.to_string()));
+    }
+}
+
 /// Client for one backend, holding the JWT after a successful login
 /// and an optional API key.
 #[derive(Debug, Clone)]
@@ -218,7 +246,28 @@ impl Client {
         B: Serialize + ?Sized,
         T: DeserializeOwned,
     {
+        self.request_with_query(method, path, &[], body).await
+    }
+
+    /// Like [`Client::request_json`], with query parameters.
+    ///
+    /// `query` holds already-filtered name/value pairs (see
+    /// [`push_opt`]); the pairs are URL-encoded by the transport.
+    pub(crate) async fn request_with_query<B, T>(
+        &mut self,
+        method: reqwest::Method,
+        path: &str,
+        query: &[(&str, String)],
+        body: Option<&B>,
+    ) -> Result<T, ApiError>
+    where
+        B: Serialize + ?Sized,
+        T: DeserializeOwned,
+    {
         let mut request = self.http.request(method, self.url(path));
+        if !query.is_empty() {
+            request = request.query(query);
+        }
         if let Some(token) = &self.token {
             request = request.bearer_auth(token);
         }

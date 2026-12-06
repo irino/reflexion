@@ -12,6 +12,32 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod apps;
+pub mod device_network;
+pub mod devices;
+pub mod jobs_tokens;
+pub mod members_accounts;
+pub mod misc;
+pub mod network_services;
+pub mod notifications;
+pub mod orgs_billing;
+pub mod policies;
+pub mod qos;
+pub mod stats_tunnels_peers;
+
+pub use apps::*;
+pub use device_network::*;
+pub use devices::*;
+pub use jobs_tokens::*;
+pub use members_accounts::*;
+pub use misc::*;
+pub use network_services::*;
+pub use notifications::*;
+pub use orgs_billing::*;
+pub use policies::*;
+pub use qos::*;
+pub use stats_tunnels_peers::*;
+
 /// Credentials sent to `POST /api/users/login`.
 ///
 /// Golden master schema: `LoginRequest`.

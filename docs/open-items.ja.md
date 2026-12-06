@@ -11,10 +11,10 @@ LICENSING / Phase 5 設計・multilink 設計 / golden-master-decisions）、
 第一者ソースのマーカー grep、および flexiWAN 6.5.1 ドキュメントの
 全ページ走査（ドキュメントサイト側の COVERAGE.md）です。
 
-件数: Backend 7、Frontend 5、Agent 9、Edge・データプレーン 17、
-Multilink 7、運用・デプロイ 9、プロジェクト・ライセンス 4、合計58件
+件数: Backend 6、Frontend 5、Agent 9、Edge・データプレーン 17、
+Multilink 7、運用・デプロイ 9、プロジェクト・ライセンス 4、合計57件
 （2026-12-06 に PP-01／PP-03／PP-06 を解決済みへ移動し、PP-05／PP-08 を
-クローズ、PP-09 を追加）。
+クローズ、PP-09 を追加。同日 BE-02 も解決済みへ移動）。
 Edge 側の大部分を塞いでいるのは **AG-01**（登録ペイロードの実検出）と
 **ED-01**（汎用実 PlanTarget の不在）の2件です。
 
@@ -26,7 +26,6 @@ Edge 側の大部分を塞いでいるのは **AG-01**（登録ペイロード�
 | ID | 項目 | 現状と理由 | 解除条件 |
 |---|---|---|---|
 | BE-01 | captcha の実地検証 | Turnstile の実装（fail-closed）はあるが、実キーを設定した Backend 相手のログイン／登録の通し確認は未実施。ローカルは `CAPTCHA_ENFORCED=false` で運用していた | 実キー対を設定した Backend で1回通す |
-| BE-02 | api-client の対象範囲 | 型付きクライアントは認証＋`list_devices` の5操作のみ。残り約150操作のメソッドはない。生成器が golden master で壊れたため手書き最小構成にした | 利用側の需要が出た操作から追加 |
 | BE-03 | golden master との CI 差分 | PLAN §6 の utoipa 生成 OpenAPI と golden master の CI diff は未実装。互換は契約テスト＋E2E で保持している | diff を実装するか、§6 の方針を正式に取り下げる |
 | BE-04 | Phase 3 の近似群 | policy `/meta` は空オブジェクト、appstore はシード前提、members options は静的コピー、vrrp status は保存値、`logs` filter はアプリ引き当てなし、LTE reset は同期 dispatch、mailer の `mailerService` 略記は未再現。Phase 3 を閉じるために受け入れた近似 | 実利用で踏むか、fork とのパリティ監査 |
 | BE-05 | SQLite 単体形態の運用 | コードは実装済み（二重プール、同梱 libsqlite3、両 DB でテスト通過）。不足は配布・運用手順と、単一ライタ制約下での統計取り込みの規模検証 | 単体形態を実際に配備・運用する |
@@ -40,7 +39,7 @@ Edge 側の大部分を塞いでいるのは **AG-01**（登録ペイロード�
 | FE-01 | モバイル対象 | Dioxus の初期対象は Web＋デスクトップのみ（2026-11-27 本人決定）。殻の分離だけ守っている | 本人がモバイルを再優先する |
 | FE-02 | リッチエディタ不在 | ポリシー群・IPsec peer・アプリ識別・VRRP・jobs・app store・invoices は名前一覧＋生 JSON 詳細のみ | 運用上の必要か、Frontend 仕上げフェーズ |
 | FE-03 | デスクトップのローカル検証 | Muse VM に GTK/WebKit 開発系を入れられず、デスクトップビルドのコンパイル確認は CI 側のみ | CI 結果の確認、または開発ライブラリのあるホスト |
-| FE-04 | api-client を使っていない | Frontend は自前の重複クライアントを持ち、`api-client` crate に依存していない（crate の利用者は Backend のテスト）。三層分離の前提と実物がずれている | crate へ寄せるリファクタ（BE-02 が前提）か、重複維持の決定と文書修正 |
+| FE-04 | api-client を使っていない | Frontend は自前の重複クライアントを持ち、`api-client` crate に依存していない（crate の利用者は Backend のテスト）。三層分離の前提と実物がずれている | crate へ寄せるリファクタ（前提だった BE-02 はパッチ26で解決済み）か、重複維持の決定と文書修正 |
 | FE-05 | ダッシュボード不足 | 原典の Network Connectivity／World Map／Traffic PPS/BPS ダッシュボードに相当する画面はない。組織サマリ（カウンタ）と Backend 側の bps/pps 集計はある | 統計ダッシュボードの Frontend スライス（集計は既存） |
 
 ## Agent
@@ -110,7 +109,7 @@ Edge 側の大部分を塞いでいるのは **AG-01**（登録ペイロード�
 | ID | 項目 | 現状と理由 | 解除条件 |
 |---|---|---|---|
 | PP-02 | Phase 0 の実物確認2件 | (a) 原典 flexiEdge 実機のベース Ubuntu 版数、(b) 本人の過去の flexiEdge 試行でデバイス接続まで通ったか。どちらも本人の確認待ちのまま。VM アプライアンス経由の Phase 6 で (a) は実質不要になった可能性あり（要確認） | 本人へ確認（(a) は不要化の確認から） |
-| PP-04 | golden master の整形候補 | 生成器を壊した形（`GET /version` の operationId 欠落、`AppIdentification` の `_id`/`id` 衝突、enum の YAML 汚染9件）は実測優先で据え置き。生成への回帰（BE-02）を塞いでいる | 仕様整形＋両 Node Backend での再検証の決定 |
+| PP-04 | golden master の整形候補 | 生成器を壊した形（`GET /version` の operationId 欠落、`AppIdentification` の `_id`/`id` 衝突、enum の YAML 汚染9件）は実測優先で据え置き。生成への回帰を塞いでいる（BE-02 は手書きカバーで解決済み） | 仕様整形＋両 Node Backend での再検証の決定 |
 | PP-07 | リリースノート／互換表なし | 版数の pin は各文書に散在するが、reflexion 自体のリリース手順・互換マトリクス・変更履歴の規律がない | 初回タグ付きリリース（置き場所はドキュメントサイトが自然） |
 | PP-09 | ドキュメント用スクリーンショット未整備 | 管理 Frontend と agent ローカル UI のきちんとしたスクリーンショットがなく、ドキュメントサイトも repo 内ドキュメントもテキストのみ。代表画面・代表データ・解像度を揃えた撮影セットが必要（PP-08 クローズ時に本人が「必要なのは入力画像の方」と指摘） | 実働 UI（Phase 6 の VM 等）での撮影パス＋配置・命名の規約 |
 
@@ -136,4 +135,10 @@ GitHub の非公開脆弱性報告／Security Advisories への誘導とした�
 PP-05（参照資産は参照する必要がないため
 wontfix でクローズ）、PP-08（動画教材は不要としてクローズ。代わりに
 ドキュメント用スクリーンショットの整備を PP-09 として新規追加）。
+同日さらに BE-02（api-client の対象範囲）を解決: パッチ26 で
+golden master の全155操作に型付きメソッドが揃った（150操作を追加。
+自由形式のボディは `serde_json::Value` のまま untyped-by-spec と
+明記）。操作ごとのチェックリストと、途中で見つかった golden master と
+Rust バックエンドの食い違いの全リストは `docs/api-client-coverage.md`。
+食い違い自体はバックエンド側の近似として BE-04／BE-07 側の話。
 詳細な対応表は英語版の付録を参照。

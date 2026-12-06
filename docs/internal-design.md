@@ -77,24 +77,35 @@ YAML-contaminated enums, proc-macro panics — and producing
 tens of thousands of lines whose shapes mismatch measured
 backend behaviour where they did compile.
 
-- `models.rs` — the wire types, mirroring the frontend's
+- `models/` — the wire types, mirroring the frontend's
   models (which were verified against both real backends):
   tolerant `Option` fields, `_id` renamed to `id`, plain
   `String`s where the backend is the validation authority.
   Each type's doc comment names the golden master schema it
-  mirrors; unit tests pin the exact wire shapes.
-- `client.rs` / `error.rs` — the transport. It stores the JWT
-  from the `Refresh-JWT` header at login, adopts rotations
-  from any response, **ignores empty `Refresh-JWT` values**
-  (the Node auth middleware sets the header empty when not
-  rotating; adopting it would erase the session), decodes an
-  empty 2xx body as JSON `null`, and surfaces backend errors
-  as `ApiError::Http { status, message }` with the backend's
-  own `error` text.
+  mirrors; unit tests pin the exact wire shapes. Types live
+  in one module per resource group; a schema several
+  resources embed is defined once, in the module of the
+  resource that owns it.
+- `client/` / `error.rs` — the transport and the endpoint
+  methods (one module per resource group, mirroring
+  `models/`). The transport stores the JWT from the
+  `Refresh-JWT` header at login, adopts rotations from any
+  response, **ignores empty `Refresh-JWT` values** (the Node
+  auth middleware sets the header empty when not rotating;
+  adopting it would erase the session), decodes an empty 2xx
+  body as JSON `null`, and surfaces backend errors as
+  `ApiError::Http { status, message }` with the backend's own
+  `error` text.
 
-Scope today is the authentication surface plus an
-authenticated read (`list_devices`); the models and transport
-are the reusable part.
+Coverage is complete: every one of the golden master's 155
+operations has a method on the client (BE-02, patch 26). The
+operation-by-operation checklist — typing per operation and
+every place where the Rust backend's measured behaviour
+diverges from the golden master — is
+`docs/api-client-coverage.md`. Bodies the golden master
+leaves free-form are passed through as `serde_json::Value`
+and marked "untyped-by-spec" there rather than given
+invented types.
 
 ## 3. frontend (`frontend/`, Apache-2.0)
 

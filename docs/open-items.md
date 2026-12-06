@@ -32,9 +32,9 @@ How to read an entry:
   ambiguous or split between sources; those entries say what to
   check. Do not act on them blindly.
 
-Counts (2026-12-05; updated 2026-12-06): Backend 7, Frontend 5,
+Counts (2026-12-05; updated 2026-12-06): Backend 6, Frontend 5,
 Agent 9, Edge and dataplane 17, Multilink 7, Deployment and
-operations 9, Project/process and licensing 4 — 58 open entries,
+operations 9, Project/process and licensing 4 — 57 open entries,
 plus a resolved appendix. The two items that gate almost everything else on the
 edge side are **AG-01** (registration still sends placeholder
 interfaces) and **ED-01** (no generic real PlanTarget: the shipped
@@ -50,14 +50,6 @@ daemon persists plans through `FileTarget` only).
 - Evidence: PLAN §5.16 — "live captcha verification (against a Backend configured with CAPTCHA_KEY and a site key) has not been performed; to be done when the environment is rebuilt"; verify-full `backend/src/captcha.rs`, `docs/golden-master-decisions.md` item 20.
 - Why deferred: Needed a rebuilt environment with real keys; local work used `CAPTCHA_ENFORCED=false`.
 - Unblocks: A backend instance configured with a Turnstile key pair + one login/register run.
-- Confidence: high.
-
-### BE-02 — api-client scope is only auth + one read; no typed coverage of the other ~150 operations
-- Missing: Typed client methods/models-in-use for the rest of the golden master. Models/transport
-  are reusable, but callable surface is login/register/verify-account/public-config/`list_devices` only.
-- Evidence: `docs/internal-design.md` §2 — "Scope today is the authentication surface plus an authenticated read (`list_devices`)"; `api-client/src/client.rs` (only those 5 async methods).
-- Why deferred: Phase 1b deliberately hand-wrote the minimum proven by the frontend; generators (progenitor/typify) failed on the golden master.
-- Unblocks: A consumer needing more operations (backend contract tests, a second client, mobile/desktop work).
 - Confidence: high.
 
 ### BE-03 — No generated-OpenAPI / CI diff of the Rust backend against the golden master
@@ -140,7 +132,7 @@ daemon persists plans through `FileTarget` only).
 - Missing: The architecture's three-layer split assumed the frontend consumes the typed `api-client` crate. In the shipped code the frontend carries its own duplicate client and models (`frontend/src/api.rs`, `frontend/src/models.rs`) and does not depend on `api-client` at all; the crate is used by the backend's tests as a dev-dependency.
 - Evidence: `frontend/Cargo.toml` (no api-client dependency); `docs/architecture.md` section 1 and `docs/internal-design.md` sections 2-3 imply the opposite.
 - Why deferred: The frontend was built first, against the Node backends, before the crate existed in its final shape; the duplication was never reconciled.
-- Unblocks: A refactor slice moving the frontend onto the crate (which first needs BE-02's wider coverage), or a documented decision to keep the duplication and correct the architecture docs.
+- Unblocks: A refactor slice moving the frontend onto the crate (the BE-02 wider coverage it waited on now exists — patch 26), or a documented decision to keep the duplication and correct the architecture docs.
 - Confidence: high.
 
 ### FE-05 — Management dashboards parity: only summary counters exist
@@ -582,7 +574,8 @@ daemon persists plans through `FileTarget` only).
 - Missing: The golden master still contains the shapes that broke the generators in Phase 1b
   (`GET /version` missing operationId, `AppIdentification` `_id`/`id` collision, 9 YAML-contaminated
   enums). Deliberately left unchanged ("not changed for now, because measured behaviour takes priority"), but they block any future
-  return to generated clients (BE-02).
+  return to generated clients (BE-02 was instead resolved with
+  hand-written coverage — patch 26).
 - Evidence: PLAN §5.17 Phase 1b; `reference/api-client-spike/FINDINGS.md` (cited there).
 - Why deferred: Measured behaviour wins over spec tidiness for the contract of record.
 - Unblocks: A decision to clean the spec *and* re-verify against both Node backends.
@@ -650,6 +643,7 @@ Do not re-add these. Each was closed by a later PLAN section / verify-full evide
 | PP-05: fleximanage-ui `prompt.md` never read; hirino-fork diff never taken | Closed as won't-do, maintainer decision 2026-12-06: the reference assets never need to be consulted (the React UI was already ruled out as a spec source, and the aikonlee fork is the reference) |
 | PP-06: no vulnerability-reporting process | Maintainer decision 2026-12-06: reporting is private. `SECURITY.md` at the repository root points reporters to GitHub private vulnerability reporting / Security Advisories on irino/reflexion (latest `main` only, no e-mail route) |
 | PP-08: no video / academy material | Closed as not needed, maintainer decision 2026-12-06: no video material will be produced. What is needed instead is properly produced documentation screenshots — tracked as the new open item PP-09 |
+| BE-02: api-client scope was auth + one read only | Patch 26 (2026-12-06): all 155 golden-master operations now have typed client methods (150 added, grouped by resource; free-form bodies stay `serde_json::Value`, marked untyped-by-spec). The operation-by-operation checklist, incl. every golden-master vs Rust-backend disagreement found on the way, is `docs/api-client-coverage.md`. The divergences themselves are backend-side approximations tracked under BE-04/BE-07, not client gaps |
 | Organisation-create 500 (`reading 'rules'` / notifications seed) | PLAN §5.13 (root-caused; Rust backend does not reproduce it — golden-master-decisions item 14) |
 | defaultOrg-absent 500s as "measured behaviour" | PLAN §5.24 (found to be a wrong contract-test assumption; fixed to fork's real empty/aggregate behaviour) |
 | Official-compose Node version question; mongo-init TODO (§5.8) | PLAN §5.10 (Node 16 works) + §5.13 (seed ported into Ansible) |
