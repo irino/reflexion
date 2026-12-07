@@ -48,7 +48,7 @@ Edge 側の大部分を塞いでいるのは **ED-01**（汎用実 PlanTarget �
 | AG-06 | 欠けているサブシステム（intentional-deviation） | applications（コンテナ add-on）、LTE/WiFi の所有、接続回復 netplan ウォッチドッグがない。関連オプションは「適用不可」と報告する | add-on／モデム／ウォッチドッグの製品要件 |
 | AG-07 | `cli` はオフラインのみ等 | `cli inject_requests` は変換・検証だけで実デーモンへ適用しない（Pyro RPC がない）。`daemon -c/-d` は受理のみ。`dump` は原典の約100プローブと保持3世代を再現していない | 実デーモン注入や完全 fwdump 互換の運用要件 |
 | AG-08 | LTE／Linux 所有デバイスは注記のみ | `add-interface` の LTE/WiFi と `add-lte` は plan の注記止まりで、ホスト側モデム設定を行う適用層がない（ED-01 と連動） | 実 PlanTarget＋モデムツールの決定 |
-| AG-09 | 実読み取り verb がスタブ | `get-device-logs`／`get-device-packet-traces` は `[]`、`get-bgp-status` は `{}`、`get-device-os-routes` は `[]`、LTE/WiFi 情報は空形を返す。Backend 側ルートは実装済み | verb ごとの収集実装（journal、vtysh、VPP トレース等） |
+| AG-09 | 実読み取り verb の残り | パッチ38で実装済み：`get-device-os-routes`（`ip -json route`）、`get-device-logs`（ホワイトリスト済み filter の journal 読み、未対応 filter はエラー）、`get-bgp-status`（FRR 面は vtysh 通過）。`reset-lte`／`modify-lte-pin` は偽成功をやめエラー化。残り：VPP 面のパケットトレース（実 VPP 検証済み手順＋非同期収集設計が必要、現状は未実装エラー）、zebra-rs 面の BGP 状態（検証済み vtyctl surface が必要、Phase 6）、モデム搭載ホストでの LTE/WiFi verb（AG-08 のモデムツールと一体） | トレースは Phase 6 の実 VPP 検証、zebra-rs BGP は vtyctl surface の検証、LTE/WiFi は AG-08 |
 
 ## Edge・データプレーン
 

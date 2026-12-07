@@ -10,8 +10,9 @@
 //! rest of the agent already uses (`std::process::Command`, as
 //! in `fwabf.rs`, plus plain file reads).
 
+use crate::edge::ControlPlane;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
@@ -734,6 +735,162 @@ pub fn ip_addr_json() -> Option<Value> {
 }
 
 // ----------------------------------------------------------------
+// Live-read collectors (AG-09)
+//
+// The collectors behind the channel's runtime-read verbs
+// (`get-device-os-routes`, `get-device-logs`, `get-bgp-status`).
+// The channel handler is synchronous and the backend waits at
+// most ~10 s for an answer, so every collector is a single
+// bounded subprocess call — no retries, no sleeps. Each follows
+// the split used above: a pure parser over captured output plus
+// a thin `Command` runner, and any failure degrades to the
+// empty shape rather than an error.
+
+/// Passes `ip -json route show` output through as the route
+/// entries themselves. The backend renders the entries as-is,
+/// so no field is interpreted here; a non-array yields nothing.
+pub fn parse_ip_route_json(value: &Value) -> Vec<Value> {
+    value.as_array().cloned().unwrap_or_default()
+}
+
+/// Runs one `ip -json route show` family query. None when
+/// iproute2 is unavailable or the query fails.
+fn ip_route_json(ipv6: bool) -> Option<Value> {
+    let mut args = vec!["-json"];
+    if ipv6 {
+        args.push("-6");
+    }
+    args.extend(["route", "show"]);
+    let output = Command::new("ip").args(&args).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    serde_json::from_slice(&output.stdout).ok()
+}
+
+/// The host's OS routes: the IPv4 and IPv6 `ip route` tables
+/// concatenated. A family that cannot be read contributes
+/// nothing, so a host without iproute2 answers `[]`.
+pub fn os_routes() -> Vec<Value> {
+    let mut routes = Vec::new();
+    for ipv6 in [false, true] {
+        if let Some(value) = ip_route_json(ipv6) {
+            routes.extend(parse_ip_route_json(&value));
+        }
+    }
+    routes
+}
+
+/// Where one `get-device-logs` filter reads from. The variants
+/// are the whole whitelist: a unit name reaches a journalctl
+/// argument only as one of the literals [`log_source_for_filter`]
+/// returns, never as caller-supplied text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogSource {
+    /// `journalctl -u <unit>` for one of the device's services.
+    JournalUnit(&'static str),
+    /// `journalctl` with no unit filter (the whole journal).
+    JournalAll,
+}
+
+/// Maps a `get-device-logs` filter to its log source. Filters
+/// with no collector on this agent (`dhcp`, `hostapd`,
+/// `application_ids`, `application`, anything else) return
+/// `None`; the caller answers those with an error so the
+/// backend emits its filter-specific failure instead of a
+/// fake empty success.
+pub fn log_source_for_filter(filter: &str) -> Option<LogSource> {
+    match filter {
+        "fwagent" => Some(LogSource::JournalUnit("reflexion-agent")),
+        "agentui" => Some(LogSource::JournalUnit("reflexion-agent-ui")),
+        "vpp" => Some(LogSource::JournalUnit("vpp")),
+        "ospf" => Some(LogSource::JournalUnit("frr")),
+        "syslog" | "all" => Some(LogSource::JournalAll),
+        _ => None,
+    }
+}
+
+/// The default `get-device-logs` line count.
+pub const LOG_LINES_DEFAULT: u32 = 100;
+
+/// The most lines one `get-device-logs` answer carries.
+pub const LOG_LINES_MAX: u32 = 500;
+
+/// Parses the `lines` parameter of `get-device-logs`. The
+/// backend sends it as a *string* (the raw `limit` query
+/// parameter); an absent or unparsable value falls back to
+/// [`LOG_LINES_DEFAULT`] and any count is clamped to
+/// [`LOG_LINES_MAX`], keeping the journal read bounded.
+pub fn parse_log_lines(param: Option<&Value>) -> u32 {
+    let parsed = param.and_then(|value| match value {
+        Value::String(text) => text.trim().parse::<u32>().ok(),
+        Value::Number(number) => number.as_u64().and_then(|n| u32::try_from(n).ok()),
+        _ => None,
+    });
+    parsed.unwrap_or(LOG_LINES_DEFAULT).min(LOG_LINES_MAX)
+}
+
+/// Runs `journalctl -n <lines> --no-pager` for `source` and
+/// returns its lines. Any failure (no systemd, no journal)
+/// yields no lines: a log read that cannot run is an empty
+/// log, not a channel error.
+fn journal_lines(source: LogSource, lines: u32) -> Vec<String> {
+    let mut command = Command::new("journalctl");
+    command.args(["-n", &lines.to_string(), "--no-pager"]);
+    if let LogSource::JournalUnit(unit) = source {
+        command.args(["-u", unit]);
+    }
+    match command.output() {
+        Ok(output) if output.status.success() => String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The device log lines for one `get-device-logs` request:
+/// `Some(lines)` for a whitelisted filter, `None` for a
+/// filter this agent has no collector for.
+pub fn device_logs(filter: &str, lines_param: Option<&Value>) -> Option<Vec<String>> {
+    let source = log_source_for_filter(filter)?;
+    Some(journal_lines(source, parse_log_lines(lines_param)))
+}
+
+/// Parses `vtysh -c "show bgp summary json"` output. The
+/// parsed object passes through untouched (the backend reads
+/// the FRR shape directly); malformed output or a non-object
+/// yields the empty object.
+pub fn parse_bgp_summary_json(text: &str) -> Value {
+    serde_json::from_str::<Value>(text)
+        .ok()
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}))
+}
+
+/// The BGP status for the engine's control plane. The FRR
+/// plane is read from vtysh; a missing or failing vtysh (or
+/// malformed output) yields `{}`. The zebra-rs plane has no
+/// verified show-bgp surface in this repository, so it answers
+/// `{}` rather than fabricating one (AG-09).
+pub fn bgp_status(plane: ControlPlane) -> Value {
+    match plane {
+        ControlPlane::Frr => {
+            match Command::new("vtysh")
+                .args(["-c", "show bgp summary json"])
+                .output()
+            {
+                Ok(output) if output.status.success() => {
+                    parse_bgp_summary_json(&String::from_utf8_lossy(&output.stdout))
+                }
+                _ => json!({}),
+            }
+        }
+        ControlPlane::ZebraRs => json!({}),
+    }
+}
+
+// ----------------------------------------------------------------
 // Netplan editing (Interfaces page)
 //
 // The edge playbook deliberately does not manage the host's
@@ -1296,6 +1453,126 @@ mod tests {
             "one match here\nanother match"
         );
         assert_eq!(filter_log_lines(text, "absent"), "");
+    }
+
+    #[test]
+    fn ip_route_json_passes_entries_through() {
+        // Captured shape: a default route via a gateway and a
+        // connected route with a source address.
+        let value = serde_json::json!([
+            {"dst": "default", "gateway": "192.168.1.1", "dev": "eth0",
+             "protocol": "dhcp", "scope": "global", "metric": 100,
+             "flags": []},
+            {"dst": "192.168.1.0/24", "dev": "eth0", "protocol": "kernel",
+             "scope": "link", "prefsrc": "192.168.1.10", "flags": []}
+        ]);
+        assert_eq!(
+            parse_ip_route_json(&value),
+            value.as_array().unwrap().clone()
+        );
+        // IPv6 entries pass through the same way.
+        let v6 = serde_json::json!([
+            {"dst": "default", "gateway": "fe80::1", "dev": "eth0",
+             "protocol": "ra", "metric": 1024, "flags": []},
+            {"dst": "fe80::/64", "dev": "eth0", "protocol": "kernel",
+             "metric": 256, "flags": []}
+        ]);
+        assert_eq!(parse_ip_route_json(&v6), v6.as_array().unwrap().clone());
+        // A multipath route keeps its nexthops array intact.
+        let multipath = serde_json::json!([
+            {"dst": "10.0.0.0/24", "nexthops": [
+                {"gateway": "10.0.1.1", "dev": "eth0", "weight": 1, "flags": []},
+                {"gateway": "10.0.2.1", "dev": "eth1", "weight": 1, "flags": []}
+            ], "protocol": "static", "scope": "global", "flags": []}
+        ]);
+        let parsed = parse_ip_route_json(&multipath);
+        assert_eq!(parsed[0]["nexthops"].as_array().unwrap().len(), 2);
+        // Empty and non-array inputs yield no routes.
+        assert!(parse_ip_route_json(&serde_json::json!([])).is_empty());
+        assert!(parse_ip_route_json(&serde_json::json!({})).is_empty());
+        assert!(parse_ip_route_json(&Value::Null).is_empty());
+    }
+
+    #[test]
+    fn log_source_whitelist_mapping() {
+        assert_eq!(
+            log_source_for_filter("fwagent"),
+            Some(LogSource::JournalUnit("reflexion-agent"))
+        );
+        assert_eq!(
+            log_source_for_filter("agentui"),
+            Some(LogSource::JournalUnit("reflexion-agent-ui"))
+        );
+        assert_eq!(
+            log_source_for_filter("vpp"),
+            Some(LogSource::JournalUnit("vpp"))
+        );
+        assert_eq!(
+            log_source_for_filter("ospf"),
+            Some(LogSource::JournalUnit("frr"))
+        );
+        assert_eq!(log_source_for_filter("syslog"), Some(LogSource::JournalAll));
+        assert_eq!(log_source_for_filter("all"), Some(LogSource::JournalAll));
+        // Filters with no collector on this agent are unmapped.
+        for filter in [
+            "dhcp",
+            "hostapd",
+            "application_ids",
+            "application",
+            "",
+            "FWAGENT",
+        ] {
+            assert_eq!(log_source_for_filter(filter), None, "{filter}");
+        }
+        // An injection-shaped filter never maps to a source, so
+        // it can never reach a journalctl argument.
+        assert_eq!(log_source_for_filter("vpp; rm -rf /"), None);
+        assert_eq!(log_source_for_filter("vpp -n 1"), None);
+    }
+
+    #[test]
+    fn log_lines_parsing_and_clamping() {
+        // The backend sends `lines` as a string.
+        assert_eq!(parse_log_lines(Some(&json!("50"))), 50);
+        assert_eq!(parse_log_lines(Some(&json!("abc"))), LOG_LINES_DEFAULT);
+        assert_eq!(parse_log_lines(Some(&json!("99999"))), LOG_LINES_MAX);
+        assert_eq!(parse_log_lines(Some(&json!("500"))), 500);
+        assert_eq!(parse_log_lines(None), LOG_LINES_DEFAULT);
+        assert_eq!(parse_log_lines(Some(&Value::Null)), LOG_LINES_DEFAULT);
+        // A numeric value is accepted too.
+        assert_eq!(parse_log_lines(Some(&json!(25))), 25);
+    }
+
+    #[test]
+    fn bgp_summary_json_parsing() {
+        // Captured shape of `vtysh -c "show bgp summary json"`.
+        let text = r#"{
+            "routerId": "10.0.0.1",
+            "as": 65001,
+            "peers": {
+                "10.0.0.2": {"hostname": "peer1", "remoteAs": 65002,
+                             "state": "Established", "pfxRcd": 12},
+                "10.0.0.3": {"hostname": "peer2", "remoteAs": 65003,
+                             "state": "Idle", "pfxRcd": 0}
+            },
+            "failedPeers": 1,
+            "displayedPeers": 2,
+            "totalPeers": 2
+        }"#;
+        let parsed = parse_bgp_summary_json(text);
+        assert_eq!(parsed["routerId"], "10.0.0.1");
+        assert_eq!(parsed["peers"].as_object().unwrap().len(), 2);
+        assert_eq!(parsed["peers"]["10.0.0.2"]["state"], "Established");
+        // No neighbors: vtysh prints an object without peers,
+        // which passes through; an entirely empty object stays
+        // an empty object.
+        assert_eq!(parse_bgp_summary_json("{}"), json!({}));
+        let no_peers = parse_bgp_summary_json(r#"{"routerId": "10.0.0.1", "peers": {}}"#);
+        assert_eq!(no_peers["peers"], json!({}));
+        // Garbage and non-objects degrade to {}.
+        assert_eq!(parse_bgp_summary_json("not json at all"), json!({}));
+        assert_eq!(parse_bgp_summary_json(""), json!({}));
+        assert_eq!(parse_bgp_summary_json("[1, 2]"), json!({}));
     }
 
     #[test]

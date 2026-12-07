@@ -542,12 +542,46 @@ fn handle_request(
             }
         }
         // Runtime reads the management backend proxies to
-        // the device. The dummy data plane has nothing to
-        // report, so the answers are the empty shapes.
-        (Some("agent"), Some("get-device-os-routes")) => request.ok(json!([])),
-        (Some("agent"), Some("get-device-logs")) => request.ok(json!([])),
-        (Some("agent"), Some("get-device-packet-traces")) => request.ok(json!([])),
-        (Some("agent"), Some("get-bgp-status")) => request.ok(json!({})),
+        // the device. The collectors live in
+        // [`crate::sysinfo`] (AG-09): OS routes and device
+        // logs are read from the host, and BGP status from
+        // vtysh on the FRR plane. Verbs with no truthful
+        // answer on this device fail instead of returning a
+        // fake success shape.
+        (Some("agent"), Some("get-device-os-routes")) => {
+            request.ok(Value::Array(sysinfo::os_routes()))
+        }
+        (Some("agent"), Some("get-device-logs")) => {
+            let params = request.params();
+            let filter = params
+                .and_then(|params| params.get("filter"))
+                .and_then(Value::as_str)
+                .unwrap_or("all");
+            let lines = params.and_then(|params| params.get("lines"));
+            match sysinfo::device_logs(filter, lines) {
+                Some(lines) => request.ok(json!(lines)),
+                None => request.err(format!("no log source for filter: {filter}")),
+            }
+        }
+        (Some("agent"), Some("get-device-packet-traces")) => {
+            // A VPP packet trace is stateful (add / wait /
+            // show / clear) and cannot run inside this
+            // synchronous handler; on a VPP dataplane the
+            // honest answer is an error, not an empty trace
+            // list. Non-VPP planes have no tracing facility
+            // and keep the empty answer.
+            if engine.dataplane().uses_vpp() {
+                request.err("packet traces not implemented")
+            } else {
+                request.ok(json!([]))
+            }
+        }
+        (Some("agent"), Some("get-bgp-status")) => request.ok(sysinfo::bgp_status(engine.plane())),
+        // The LTE/WiFi empty shapes are byte-identical to
+        // the backend's own no-modem defaults and are the
+        // truthful answer on hosts without a modem or a
+        // WiFi radio; they stay until modem tooling exists
+        // (AG-08/AG-09).
         (Some("agent"), Some("get-lte-info")) => request.ok(json!({
             "connectivity": false, "simStatus": "", "signals": {},
             "hardwareInfo": {}, "packetServiceState": {}, "phoneNumber": "",
@@ -558,8 +592,8 @@ fn handle_request(
         (Some("agent"), Some("get-wifi-info")) => request.ok(json!({
             "clients": [], "accessPointStatus": false,
         })),
-        (Some("agent"), Some("reset-lte")) => request.ok(json!({})),
-        (Some("agent"), Some("modify-lte-pin")) => request.ok(json!({ "data": {} })),
+        (Some("agent"), Some("reset-lte")) => request.err("no LTE modem on this device"),
+        (Some("agent"), Some("modify-lte-pin")) => request.err("no LTE modem on this device"),
         (Some("agent"), Some("start-router")) => match applier.set_router_running(true) {
             Ok(()) => request.ok(json!({})),
             Err(err) => request.err(err.to_string()),
@@ -843,29 +877,103 @@ mod handler_tests {
 
     #[test]
     fn runtime_reads_answer_the_empty_shapes() {
+        use crate::edge::{ControlPlane, DataPlane};
         let dir = tempfile::tempdir().unwrap();
+        // The default engine: FRR plane, VPP (DPDK) dataplane.
         let engine = SyncEngine::new(dir.path()).unwrap();
         let _applier = engine.applier().clone();
-        for (verb, expected) in [
-            ("get-device-os-routes", json!([])),
-            ("get-device-logs", json!([])),
-            ("get-device-packet-traces", json!([])),
-            ("get-bgp-status", json!({})),
-            (
-                "get-wifi-info",
-                json!({ "clients": [], "accessPointStatus": false }),
-            ),
-            ("reset-lte", json!({})),
-            ("modify-lte-pin", json!({ "data": {} })),
-        ] {
+
+        // Live collectors (AG-09): the handler only pins the
+        // shape and the ok status — the collected content is
+        // host-dependent and is asserted at the parser level
+        // in sysinfo's tests.
+        for verb in ["get-device-os-routes", "get-device-logs"] {
             let response = handle_request(
                 &request(json!({ "entity": "agent", "message": verb })),
                 &engine,
                 30,
             );
             assert_eq!(response.msg.ok, 1, "{verb}");
-            assert_eq!(response.msg.message, expected, "{verb}");
+            assert!(response.msg.message.is_array(), "{verb}");
         }
+        let bgp = handle_request(
+            &request(json!({ "entity": "agent", "message": "get-bgp-status" })),
+            &engine,
+            30,
+        );
+        assert_eq!(bgp.msg.ok, 1);
+        assert!(bgp.msg.message.is_object());
+
+        // A logs filter with no collector on this agent is an
+        // error, so the backend emits its filter-specific
+        // failure instead of a fake empty success.
+        let logs = handle_request(
+            &request(json!({ "entity": "agent", "message": "get-device-logs",
+                "params": { "filter": "dhcp", "lines": "100" } })),
+            &engine,
+            30,
+        );
+        assert_eq!(logs.msg.ok, 0);
+        // A whitelisted filter answers ok with a lines array.
+        let logs = handle_request(
+            &request(json!({ "entity": "agent", "message": "get-device-logs",
+                "params": { "filter": "fwagent", "lines": "5" } })),
+            &engine,
+            30,
+        );
+        assert_eq!(logs.msg.ok, 1);
+        assert!(logs.msg.message.is_array());
+
+        // Packet traces on a VPP dataplane are an honest
+        // error (the trace sequence cannot run in this
+        // synchronous handler); on a non-VPP dataplane the
+        // empty answer stands.
+        let traces = handle_request(
+            &request(json!({ "entity": "agent", "message": "get-device-packet-traces" })),
+            &engine,
+            30,
+        );
+        assert_eq!(traces.msg.ok, 0);
+        assert_eq!(traces.msg.message, json!("packet traces not implemented"));
+        let kernel_dir = tempfile::tempdir().unwrap();
+        let kernel_engine =
+            SyncEngine::with_options(kernel_dir.path(), ControlPlane::Frr, DataPlane::Kernel)
+                .unwrap();
+        let traces = handle_request(
+            &request(json!({ "entity": "agent", "message": "get-device-packet-traces" })),
+            &kernel_engine,
+            30,
+        );
+        assert_eq!(traces.msg.ok, 1);
+        assert_eq!(traces.msg.message, json!([]));
+
+        // BGP status on the zebra-rs plane has no verified
+        // show-bgp surface: the answer stays the empty object.
+        let zebra_dir = tempfile::tempdir().unwrap();
+        let zebra_engine =
+            SyncEngine::with_options(zebra_dir.path(), ControlPlane::ZebraRs, DataPlane::Kernel)
+                .unwrap();
+        let bgp = handle_request(
+            &request(json!({ "entity": "agent", "message": "get-bgp-status" })),
+            &zebra_engine,
+            30,
+        );
+        assert_eq!(bgp.msg.ok, 1);
+        assert_eq!(bgp.msg.message, json!({}));
+
+        // LTE/WiFi info keep their empty shapes: they are the
+        // backend's own no-modem defaults and truthful on
+        // modem-less hosts.
+        let wifi = handle_request(
+            &request(json!({ "entity": "agent", "message": "get-wifi-info" })),
+            &engine,
+            30,
+        );
+        assert_eq!(wifi.msg.ok, 1);
+        assert_eq!(
+            wifi.msg.message,
+            json!({ "clients": [], "accessPointStatus": false })
+        );
         let lte = handle_request(
             &request(json!({ "entity": "agent", "message": "get-lte-info" })),
             &engine,
@@ -873,6 +981,22 @@ mod handler_tests {
         );
         assert_eq!(lte.msg.ok, 1);
         assert_eq!(lte.msg.message["connectivity"], false);
+
+        // LTE actions no longer fake success: there is no
+        // modem to reset or re-PIN.
+        for verb in ["reset-lte", "modify-lte-pin"] {
+            let response = handle_request(
+                &request(json!({ "entity": "agent", "message": verb })),
+                &engine,
+                30,
+            );
+            assert_eq!(response.msg.ok, 0, "{verb}");
+            assert_eq!(
+                response.msg.message,
+                json!("no LTE modem on this device"),
+                "{verb}"
+            );
+        }
     }
 
     #[test]

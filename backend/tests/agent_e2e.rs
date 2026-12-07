@@ -277,7 +277,11 @@ async fn agent_registers_connects_and_applies() {
         .await
         .unwrap();
     assert_eq!(logs["deviceStatus"], "connected");
-    assert_eq!(logs["logs"], serde_json::json!([]));
+    // AG-09: the agent collects the host journal for the
+    // default ("all") filter, so the content is host-dependent;
+    // the pinned shape is an array of log-line strings.
+    let log_lines = logs["logs"].as_array().expect("logs is an array");
+    assert!(log_lines.iter().all(|line| line.is_string()));
     let routes: serde_json::Value = http
         .get(format!("{base_url}/api/devices/{device_id}/routes"))
         .bearer_auth(&jwt)
@@ -288,7 +292,10 @@ async fn agent_registers_connects_and_applies() {
         .await
         .unwrap();
     assert_eq!(routes["deviceStatus"], "connected");
-    assert_eq!(routes["osRoutes"], serde_json::json!([]));
+    // AG-09: the agent passes the host's `ip -json route`
+    // entries through; the content is host-dependent, the
+    // pinned shape is an array.
+    assert!(routes["osRoutes"].is_array());
     // A statistics read polls once and stores the answer, so
     // it answers aggregated rows (not the raw entries).
     let statistics: serde_json::Value = http
@@ -397,7 +404,11 @@ async fn queued_lte_reset_is_delivered_on_connect() {
     let job_id = job["_id"].as_str().unwrap().to_string();
 
     // The agent connects; the queued job is dispatched over
-    // the channel and the record completes.
+    // the channel. The agent has no LTE modem, so since
+    // AG-09 it answers the reset with an honest error and
+    // the record fails — delivery is what this test proves;
+    // the old "completed" expectation pinned the agent's
+    // fake-success stub.
     let run_config = agent_config.clone();
     let run_identity = identity.clone();
     let run_engine = SyncEngine::new(state_dir.path()).unwrap();
@@ -423,12 +434,15 @@ async fn queued_lte_reset_is_delivered_on_connect() {
             .find(|job| job["_id"] == job_id)
         {
             status = job["status"].as_str().unwrap_or_default().to_string();
-            if status == "completed" {
+            if status == "completed" || status == "failed" {
                 break;
             }
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    assert_eq!(status, "completed", "the queued reset was delivered");
+    assert_eq!(
+        status, "failed",
+        "the queued reset was delivered and honestly refused (no LTE modem)"
+    );
     agent_task.abort();
 }
