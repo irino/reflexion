@@ -37,3 +37,4 @@ pub mod sysinfo;
 pub mod ui;
 pub mod vppapi;
 pub mod vppgen;
+pub mod watchdog;

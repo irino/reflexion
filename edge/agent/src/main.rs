@@ -409,7 +409,7 @@ async fn run_channel(config: &AgentConfig, args: &ParsedArgs) -> ExitCode {
         }
     };
     let engine = match build_engine(config, plane, dataplane, real_target) {
-        Ok(engine) => engine,
+        Ok(engine) => std::sync::Arc::new(engine),
         Err(err) => {
             eprintln!("cannot open state dir: {err}");
             return ExitCode::FAILURE;
@@ -425,6 +425,25 @@ async fn run_channel(config: &AgentConfig, args: &ParsedArgs) -> ExitCode {
     // file target and `simulate` never start it.
     let _quality_monitor = if real_target && dataplane.uses_vpp() {
         Some(reflexion_agent::monitor::spawn_quality_monitor(
+            config.state_dir.clone(),
+            reflexion_agent::realtarget::TargetConfig::default().vpp_api_socket,
+        ))
+    } else {
+        None
+    };
+    // ED-13: on the same daemon path, the VPP watchdog
+    // watches the API socket and re-applies the saved
+    // plan as a full sync through the shared engine when
+    // VPP restarts (design section 2; the original's
+    // watchdog + _restore_vpp equivalent). Process
+    // supervision stays systemd's job — the watchdog
+    // never starts or stops VPP. The file target has no
+    // dataplane to restore and kernel/cradle planes have
+    // no VPP, so it spawns under the same gate as the
+    // quality monitor.
+    let _vpp_watchdog = if real_target && dataplane.uses_vpp() {
+        Some(reflexion_agent::watchdog::spawn_vpp_watchdog(
+            engine.clone(),
             config.state_dir.clone(),
             reflexion_agent::realtarget::TargetConfig::default().vpp_api_socket,
         ))
