@@ -149,6 +149,49 @@ Fed by the agent's monitors (WAN monitor: loss/RTT of the WAN
 link; tunnel stats: loss of the tunnel peer). Quality is a
 per-interface value consumed by `link-quality` group selection.
 
+Producer side (patch 40, ML-07 resolved): the agent now has
+that monitor — `edge/agent/src/monitor.rs`. It mirrors the
+original's two monitors (`fwwan_monitor.py` /
+`fwtunnel_stats.py`): one ICMP echo probe per link per
+1-second tick, 1000 ms timeout, sliding loss window
+(tunnel 30 / WAN 20 samples, loss = window failure rate),
+RTT as an EWMA with divisor 16, feeding over the binary API
+only on change (Δloss ≥ 1 pt or ΔRTT ≥ 30 ms) — plus always
+on a link's first cycle, because an un-probed interface
+reads as perfect quality (all zeros) to the selection logic.
+Targets come from the persisted `MultilinkState.links`
+(tunnel links probe their next hop, the peer loopback; WAN
+links probe their gateway), and the monitor runs only while
+some applied policy carries a `link-quality` group (the
+original feeds only while its quality-rule count is
+non-zero). The probe is hand-rolled ICMP over a raw socket
+(`socket2`) instead of the original's external `fping`; the
+feeder runs on its own thread with its own binary-API
+connection, only on the real-target VPP daemon path.
+
+Two conscious deviations from the original:
+
+1. **Jitter is computed and fed, not the original's
+   constant 0.** The monitor estimates jitter with the
+   RFC 3550 estimator (fixed 1 s probe spacing, so it runs
+   on successive RTT differences) and sends it with every
+   feed. With the original's constant 0, the G.1010 jitter
+   bound in the requirement table could never exclude a
+   link — the bound was dead. The feed *trigger* remains
+   the original's loss/RTT hysteresis; jitter rides along.
+2. **A failed probe does not touch the RTT EWMA.** The
+   original's WAN monitor folds a failed probe's 0 ms into
+   its EWMA, dragging the reported delay toward zero while
+   the link is failing. Unified with the tunnel side here:
+   a failure adds one drop point to the loss window only.
+
+Not yet verified live (remains with ML-01 / Phase 6):
+probing a real tunnel peer, quality-driven re-selection
+under real traffic, coexistence of the feeder's second
+binary-API connection with the target's, and dual-WAN
+source binding (the original binds `fping -I <dev>`; this
+probe does not bind a source device).
+
 ### 2.5 Statistics (binary API)
 
 - `fwabf_policy_dump`: per policy, counters **matched**

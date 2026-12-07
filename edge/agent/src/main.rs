@@ -415,6 +415,22 @@ async fn run_channel(config: &AgentConfig, args: &ParsedArgs) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // ML-07: with the real target on a VPP dataplane, the
+    // multilink quality monitor probes the applied links
+    // and feeds the plug-in's quality values, on its own
+    // thread with its own binary-API connection (the socket
+    // is the same default build_engine's target config
+    // uses). Kernel/cradle planes compose no multilink
+    // component, so there is nothing to feed there; the
+    // file target and `simulate` never start it.
+    let _quality_monitor = if real_target && dataplane.uses_vpp() {
+        Some(reflexion_agent::monitor::spawn_quality_monitor(
+            config.state_dir.clone(),
+            reflexion_agent::realtarget::TargetConfig::default().vpp_api_socket,
+        ))
+    } else {
+        None
+    };
     let broker = args.value("broker");
     let stop_flag = config.state_dir.join(control::CONNECTION_STOPPED_FILE);
     let mut backoff = Duration::from_secs(1);

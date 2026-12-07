@@ -27,6 +27,7 @@ pub mod control;
 pub mod dump;
 pub mod edge;
 pub mod fwabf;
+pub mod monitor;
 pub mod multilink;
 pub mod protocol;
 pub mod realtarget;
