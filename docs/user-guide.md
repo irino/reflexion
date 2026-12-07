@@ -103,11 +103,17 @@ Two behaviours to know before first run:
   behaviour. The switch has no effect while TLS is not
   configured.
 
-There is no Ansible playbook in this repository for the Rust
-management side — it is a single binary plus its configuration.
-(The Ansible trees under `reference/` install the *original
-Node* backends; they are kept as the compatibility reference,
-not as the deployment route for reflexion itself.)
+For a repeatable install, this repository does carry an
+Ansible playbook for the Rust management side —
+`ansible/management/` installs the binary as a systemd service
+under a dedicated user, renders the configuration above into
+a mode-0600 EnvironmentFile (the secrets never enter the
+unit), refuses to run with placeholder secrets, and can place
+the TLS pair and a frontend dist. The manual route above and
+the playbook configure the same binary the same way. (The
+Ansible trees under `reference/` install the *original Node*
+backends; they are kept as the compatibility reference, not
+as the deployment route for reflexion itself.)
 
 ### 1.2 Frontend
 
@@ -133,6 +139,15 @@ address instead — `https://localhost:3443` when its TLS
 certificate is configured (see 1.1), or, with default
 settings, `http://localhost:3000`.
 On the web build the session persists in browser local storage.
+
+The backend does not serve the frontend dist — there is no
+static-file serving in it. Host the built dist with your own
+static server, and add that server's origin to the backend's
+CORS whitelist (`CORS_WHITELIST`), or the browser will reject
+the frontend's API calls. The `ansible/management/` playbook
+can place a built dist on the management host
+(`reflexion_frontend_dist_src`); serving it stays the static
+server's job.
 
 ### 1.3 First-run sequence
 

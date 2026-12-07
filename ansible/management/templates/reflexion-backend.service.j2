@@ -1,0 +1,27 @@
+[Unit]
+Description=reflexion management backend
+Documentation=https://github.com/irino/reflexion
+After=network-online.target{% if reflexion_database == 'postgres' and reflexion_postgres_install %} postgresql.service{% endif %}{{ "" }}
+Wants=network-online.target
+
+[Service]
+Type=simple
+User={{ reflexion_user }}
+Group={{ reflexion_group }}
+ExecStart={{ reflexion_backend_bin }}{{ "" }}
+Restart=on-failure
+RestartSec=5
+# All configuration arrives through the EnvironmentFile, which
+# holds the token secrets and is mode 0600. The unit itself is
+# world-readable (0644) and therefore carries no values -- the
+# opposite split from the edge UI unit, whose password is
+# rendered into the unit (noted there as the loose end).
+EnvironmentFile={{ reflexion_config_dir }}/backend.env
+# The state directory holds the SQLite database (default form)
+# and is the working directory, so nothing the backend resolves
+# relative to its CWD can land anywhere unexpected.
+StateDirectory=reflexion
+WorkingDirectory={{ reflexion_state_dir }}
+
+[Install]
+WantedBy=multi-user.target

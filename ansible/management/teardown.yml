@@ -1,0 +1,70 @@
+---
+# reflexion management teardown -- undo setup.yml.
+#
+# Stops and removes the reflexion-backend service, its unit, the
+# binary and the rendered configuration (including the 0600
+# EnvironmentFile and any TLS pair the playbook placed). The
+# state directory (SQLite database, placed frontend dist) and
+# the reflexion user are kept by default: set
+# reflexion_purge_data=true to delete them too. A locally
+# installed PostgreSQL server (reflexion_postgres_install) is
+# removed only when reflexion_purge_postgres=true -- its data is
+# never touched by this playbook either way.
+- name: Tear down a reflexion management host
+  hosts: all
+  become: true
+  vars:
+    reflexion_purge_data: false
+    reflexion_purge_postgres: false
+  tasks:
+    - name: Stop and disable reflexion-backend
+      ansible.builtin.systemd:
+        name: reflexion-backend
+        state: stopped
+        enabled: false
+      failed_when: false
+
+    - name: Remove the reflexion-backend unit and binary
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/systemd/system/reflexion-backend.service
+        - "{{ reflexion_backend_bin }}"
+
+    - name: Remove the rendered configuration (EnvironmentFile and TLS pair)
+      ansible.builtin.file:
+        path: "{{ reflexion_config_dir }}"
+        state: absent
+
+    - name: Remove the local PostgreSQL server (only when asked)
+      ansible.builtin.apt:
+        name: postgresql
+        state: absent
+        purge: true
+        autoremove: true
+      when:
+        - reflexion_postgres_install | bool
+        - reflexion_purge_postgres | bool
+
+    - name: Remove the state directory (database and frontend dist)
+      ansible.builtin.file:
+        path: "{{ reflexion_state_dir }}"
+        state: absent
+      when: reflexion_purge_data | bool
+
+    - name: Remove the reflexion user
+      ansible.builtin.user:
+        name: "{{ reflexion_user }}"
+        state: absent
+      when: reflexion_purge_data | bool
+
+    - name: Remove the reflexion group
+      ansible.builtin.group:
+        name: "{{ reflexion_group }}"
+        state: absent
+      when: reflexion_purge_data | bool
+
+    - name: Reload systemd
+      ansible.builtin.systemd:
+        daemon_reload: true

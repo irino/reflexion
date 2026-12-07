@@ -1,0 +1,225 @@
+---
+# reflexion management setup -- Ubuntu 26.04 (resolute), VM target.
+#
+# Installs the Rust management backend (reflexion-backend) as a
+# systemd service running as a dedicated user:
+#   1. The reflexion system user/group and its directories.
+#   2. The backend binary (built elsewhere, copied in -- the
+#      same pattern as ansible/edge/).
+#   3. Optionally a local PostgreSQL server, when the postgres
+#      database form is selected and reflexion_postgres_install
+#      is set. The default database form is embedded SQLite at
+#      an absolute path.
+#   4. Optionally the TLS certificate pair (only when BOTH the
+#      cert and the key are provided, matching the backend's
+#      all-or-nothing startup contract).
+#   5. The EnvironmentFile (mode 0600) carrying every backend
+#      setting including the secrets -- never the unit file.
+#   6. Optionally a built frontend dist, placed for the
+#      operator's own static server (the backend serves no
+#      static files).
+#
+# The play refuses to run with placeholder secrets or without
+# AGENT_BROKER_URL: a management host configured that way would
+# sign tokens with the public default key, or tell every edge
+# to connect to a broker address that is not this host.
+#
+# Usage:
+#   ansible-playbook -i <inventory> setup.yml \
+#       -e reflexion_agent_broker_url=manage.example.com:3443 \
+#       -e reflexion_user_secret_key=... \
+#       -e reflexion_device_secret_key=...
+- name: Set up a reflexion management host
+  hosts: all
+  become: true
+  tasks:
+    - name: Require Ubuntu 26.04
+      ansible.builtin.assert:
+        that:
+          - ansible_distribution == "Ubuntu"
+          - ansible_distribution_version == "26.04"
+        fail_msg: "This playbook targets Ubuntu 26.04 (resolute) only."
+
+    - name: Require real token secrets (no placeholders)
+      ansible.builtin.assert:
+        that:
+          - reflexion_user_secret_key | length > 0
+          - reflexion_user_secret_key != "CHANGE_ME_IN_PRODUCTION"
+          - reflexion_device_secret_key | length > 0
+          - reflexion_device_secret_key != "CHANGE_ME_IN_PRODUCTION"
+        fail_msg: >-
+          Set reflexion_user_secret_key and reflexion_device_secret_key
+          to real random values (vault or -e). The backend signs user
+          and device JWTs with them; its built-in defaults are public
+          development placeholders.
+
+    - name: Require the public agent broker address
+      ansible.builtin.assert:
+        that:
+          - reflexion_agent_broker_url | length > 0
+        fail_msg: >-
+          Set reflexion_agent_broker_url to the public host:port the
+          edges connect to (AGENT_BROKER_URL). The backend's own
+          default (localhost:3443) is never reachable from an edge.
+
+    - name: Require the TLS pair to be complete or absent
+      ansible.builtin.assert:
+        that:
+          - (reflexion_tls_cert_src | length > 0) == (reflexion_tls_key_src | length > 0)
+        fail_msg: >-
+          Set both reflexion_tls_cert_src and reflexion_tls_key_src,
+          or neither. The backend fails startup when only one of
+          HTTPS_CERT / HTTPS_CERT_KEY is set, so the playbook does
+          the same.
+
+    - name: Require a database URL for the postgres form
+      ansible.builtin.assert:
+        that:
+          - reflexion_database_url | length > 0
+        fail_msg: "reflexion_database=postgres needs reflexion_database_url (a postgres:// URL)."
+      when: reflexion_database == 'postgres'
+
+    # ------------------------------------------------------- user/dirs
+    - name: Create the reflexion group
+      ansible.builtin.group:
+        name: "{{ reflexion_group }}"
+        system: true
+        state: present
+
+    - name: Create the reflexion user
+      ansible.builtin.user:
+        name: "{{ reflexion_user }}"
+        group: "{{ reflexion_group }}"
+        system: true
+        home: "{{ reflexion_state_dir }}"
+        shell: /usr/sbin/nologin
+        create_home: false
+        state: present
+
+    - name: Create the configuration directory
+      ansible.builtin.file:
+        path: "{{ reflexion_config_dir }}"
+        state: directory
+        mode: "0755"
+
+    - name: Create the state directory
+      ansible.builtin.file:
+        path: "{{ reflexion_state_dir }}"
+        state: directory
+        owner: "{{ reflexion_user }}"
+        group: "{{ reflexion_group }}"
+        mode: "0755"
+
+    # ---------------------------------------------------------- binary
+    - name: Check the backend binary source exists
+      ansible.builtin.stat:
+        path: "{{ reflexion_backend_src }}"
+      delegate_to: localhost
+      become: false
+      register: reflexion_backend_src_stat
+      when: reflexion_backend_src | length > 0
+
+    - name: Fail early when the backend binary is missing
+      ansible.builtin.fail:
+        msg: >-
+          {{ reflexion_backend_src }} not found. Build it first:
+          cargo build --release (crate backend/), or set
+          reflexion_backend_src to "" if the binary is placed manually.
+      when:
+        - reflexion_backend_src | length > 0
+        - not reflexion_backend_src_stat.stat.exists
+
+    - name: Install the reflexion-backend binary
+      ansible.builtin.copy:
+        src: "{{ reflexion_backend_src }}"
+        dest: "{{ reflexion_backend_bin }}"
+        mode: "0755"
+      when: reflexion_backend_src | length > 0
+      notify: Restart reflexion-backend
+
+    # -------------------------------------------------------- postgres
+    - name: Install a local PostgreSQL server (optional branch)
+      ansible.builtin.apt:
+        name: postgresql
+        state: present
+        update_cache: true
+      when:
+        - reflexion_database == 'postgres'
+        - reflexion_postgres_install | bool
+
+    - name: Enable and start the local PostgreSQL server
+      ansible.builtin.systemd:
+        name: postgresql
+        enabled: true
+        state: started
+      when:
+        - reflexion_database == 'postgres'
+        - reflexion_postgres_install | bool
+
+    # ------------------------------------------------------------- TLS
+    - name: Create the TLS directory
+      ansible.builtin.file:
+        path: "{{ reflexion_tls_dir }}"
+        state: directory
+        mode: "0755"
+      when: reflexion_tls_cert_src | length > 0
+
+    - name: Install the TLS certificate (chain)
+      ansible.builtin.copy:
+        src: "{{ reflexion_tls_cert_src }}"
+        dest: "{{ reflexion_tls_dir }}/certificate.pem"
+        mode: "0644"
+      when: reflexion_tls_cert_src | length > 0
+      notify: Restart reflexion-backend
+
+    - name: Install the TLS private key
+      ansible.builtin.copy:
+        src: "{{ reflexion_tls_key_src }}"
+        dest: "{{ reflexion_tls_dir }}/domain.key"
+        owner: "{{ reflexion_user }}"
+        group: "{{ reflexion_group }}"
+        mode: "0600"
+      when: reflexion_tls_key_src | length > 0
+      notify: Restart reflexion-backend
+
+    # -------------------------------------------------- frontend dist
+    - name: Place the frontend dist for the operator's static server
+      ansible.builtin.copy:
+        src: "{{ reflexion_frontend_dist_src }}/"
+        dest: "{{ reflexion_frontend_dist_dir }}/"
+        owner: "{{ reflexion_user }}"
+        group: "{{ reflexion_group }}"
+        mode: "0644"
+        directory_mode: "0755"
+      when: reflexion_frontend_dist_src | length > 0
+
+    # ---------------------------------------------- config and service
+    - name: Render the backend EnvironmentFile (holds the secrets)
+      ansible.builtin.template:
+        src: backend.env.j2
+        dest: "{{ reflexion_config_dir }}/backend.env"
+        owner: root
+        group: root
+        mode: "0600"
+      notify: Restart reflexion-backend
+
+    - name: Install the reflexion-backend systemd unit
+      ansible.builtin.template:
+        src: reflexion-backend.service.j2
+        dest: /etc/systemd/system/reflexion-backend.service
+        mode: "0644"
+      notify: Restart reflexion-backend
+
+    - name: Enable and start reflexion-backend
+      ansible.builtin.systemd:
+        name: reflexion-backend
+        enabled: true
+        state: started
+        daemon_reload: true
+
+  handlers:
+    - name: Restart reflexion-backend
+      ansible.builtin.systemd:
+        name: reflexion-backend
+        state: restarted
+        daemon_reload: true

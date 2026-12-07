@@ -1,0 +1,130 @@
+# reflexion management -- default variables (Ubuntu 26.04, VM target)
+#
+# The backend is a single binary configured purely by environment
+# variables (backend/src/config.rs). The playbook renders those
+# variables into an EnvironmentFile (mode 0600, see below); the
+# systemd unit itself carries no values, so no secret ever lands
+# in a world-readable unit file.
+
+# reflexion-backend binary installed by the playbook. Build it with
+# `cargo build --release` (crate: backend/) and point this at the
+# result, or pre-place the binary on the target and set
+# reflexion_backend_src to "" to skip the copy (the same pattern
+# as ansible/edge/).
+reflexion_backend_src: "{{ playbook_dir }}/../../backend/target/release/reflexion-backend"
+reflexion_backend_bin: /usr/local/bin/reflexion-backend
+
+# The dedicated unprivileged user the backend runs as, and the
+# directories the playbook owns. The state directory is also the
+# systemd StateDirectory and the service's working directory.
+reflexion_user: reflexion
+reflexion_group: reflexion
+reflexion_config_dir: /etc/reflexion
+reflexion_state_dir: /var/lib/reflexion
+
+# Listen ports (backend keys httpPort / httpsPort).
+reflexion_http_port: 3000
+reflexion_https_port: 3443
+
+# --- Secrets (REQUIRED) -------------------------------------------
+# USER_SECRET_KEY / DEVICE_SECRET_KEY sign the user and device
+# JWTs (backend keys userTokenSecretKey / deviceTokenSecretKey).
+# The playbook refuses to run while either is empty or still the
+# backend's built-in default CHANGE_ME_IN_PRODUCTION. Set them in
+# a vault-encrypted vars file or with -e; they are written only
+# into the 0600 EnvironmentFile, never into the unit.
+reflexion_user_secret_key: ""
+reflexion_device_secret_key: ""
+
+# --- Agent broker (REQUIRED) --------------------------------------
+# AGENT_BROKER_URL (backend key agentBroker): the public host:port
+# the edges are told to connect to (the first entry is what
+# /api/connect answers). It must be reachable from the edges, so
+# the backend's own localhost default is never right for a real
+# deployment; the playbook asserts it is set. Comma-separate
+# several entries, as in the Node backends' configs.js.
+reflexion_agent_broker_url: ""
+#   reflexion_agent_broker_url: "manage.example.com:3443"
+
+# --- Database ------------------------------------------------------
+# DATABASE_URL (backend key databaseUrl). Two forms:
+#   sqlite   -- embedded SQLite. The URL is built from
+#               reflexion_sqlite_path as an ABSOLUTE path: the
+#               backend's own default (sqlite://reflexion.db) is
+#               relative to the process working directory, which
+#               is a trap under systemd.
+#   postgres -- PostgreSQL + JSONB; set reflexion_database_url to
+#               the full postgres:// URL (its password, if any,
+#               lives only in the 0600 EnvironmentFile).
+reflexion_database: sqlite
+reflexion_sqlite_path: "{{ reflexion_state_dir }}/reflexion.db"
+reflexion_database_url: ""
+#   reflexion_database_url: "postgres://reflexion:secret@127.0.0.1:5432/reflexion"
+# Optionally have the playbook install a local PostgreSQL server
+# (Ubuntu archive package) and enable its service. Creating the
+# role/database inside it stays the operator's job; the playbook
+# only guarantees the server the DATABASE_URL points at exists
+# when it is local.
+reflexion_postgres_install: false
+
+# --- TLS (optional) -------------------------------------------------
+# HTTPS_CERT / HTTPS_CERT_KEY (backend keys httpsCert /
+# httpsCertKey): controller-side paths of the PEM certificate
+# (chain) and private key to copy in. The backend's contract is
+# all-or-nothing: both set enables the HTTPS listener on
+# httpsPort, a set-but-broken pair fails startup, and neither set
+# serves plain HTTP only. The playbook mirrors that: it places
+# the pair only when BOTH sources are given and asserts against
+# a one-sided setting.
+reflexion_tls_cert_src: ""
+reflexion_tls_key_src: ""
+reflexion_tls_dir: "{{ reflexion_config_dir }}/tls"
+# HTTP -> HTTPS redirect (backend keys shouldRedirectHttps /
+# redirectHttpsPort). Empty leaves the backend defaults in
+# charge (redirect on, port 3443); only takes effect while TLS
+# is configured.
+reflexion_should_redirect_https: ""
+reflexion_redirect_https_port: ""
+
+# --- Profile / captcha ---------------------------------------------
+# NODE_ENV profile (empty = the backend default, development).
+# The production profile forces captcha enforcement on.
+reflexion_node_env: ""
+# CAPTCHA_ENFORCED / CAPTCHA_KEY / CAPTCHA_SITE_KEY (backend keys
+# captchaEnforced / captchaKey / captchaSiteKey). Empty leaves
+# the backend defaults in charge (enforced outside production
+# too, per the fork's default; an enforced captcha with an empty
+# key fails login closed). For a private install set
+# reflexion_captcha_enforced to false, or configure a Turnstile
+# key pair here.
+reflexion_captcha_enforced: ""
+reflexion_captcha_key: ""
+reflexion_captcha_site_key: ""
+
+# --- CORS ------------------------------------------------------------
+# CORS_WHITELIST (backend key corsWhiteList), comma-separated
+# origins. Empty keeps the backend's localhost defaults; set this
+# to the origin of a separately hosted frontend (see README).
+reflexion_cors_whitelist: ""
+
+# --- Mailer ----------------------------------------------------------
+# Account verification mail (backend keys mailerProvider /
+# mailerHost / mailerPort / mailerUser / mailerPassword /
+# mailerFromAddress). Empty values leave the backend defaults in
+# charge (smtp, 127.0.0.1:25, no credentials). The password, when
+# set, goes only into the 0600 EnvironmentFile.
+reflexion_mailer_provider: ""
+reflexion_mailer_host: ""
+reflexion_mailer_port: ""
+reflexion_mailer_user: ""
+reflexion_mailer_password: ""
+reflexion_mailer_from_address: ""
+
+# --- Frontend dist (optional) ---------------------------------------
+# Controller-side path of a built frontend web dist to copy to
+# reflexion_frontend_dist_dir. NOTE: the backend does NOT serve
+# static files -- nothing in the backend reads this directory.
+# It is placed purely as a convenience for the operator's own
+# static server; see the README's frontend section.
+reflexion_frontend_dist_src: ""
+reflexion_frontend_dist_dir: "{{ reflexion_state_dir }}/frontend-dist"
