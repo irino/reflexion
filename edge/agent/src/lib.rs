@@ -29,6 +29,7 @@ pub mod edge;
 pub mod fwabf;
 pub mod multilink;
 pub mod protocol;
+pub mod realtarget;
 pub mod simulate;
 pub mod sync;
 pub mod sysinfo;

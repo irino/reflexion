@@ -67,6 +67,7 @@ pub const GLOBAL_VALUE_OPTS: &[&str] = &[
     "port",
     "plane",
     "dataplane",
+    "target",
     "appl-id",
 ];
 
@@ -477,6 +478,18 @@ pub fn plane_dataplane(args: &ParsedArgs) -> Result<(ControlPlane, DataPlane), S
         return Err("--dataplane cradle requires --plane zebrars".to_string());
     }
     Ok((plane, dataplane))
+}
+
+/// The `--target` selection shared by the daemon path:
+/// `file` (the bundled [`crate::sync::FileTarget`], the
+/// default) or `real` (the generic real target, ED-01).
+/// Any other value is an error.
+pub fn target_is_real(args: &ParsedArgs) -> Result<bool, String> {
+    match args.value("target") {
+        None | Some("file") => Ok(false),
+        Some("real") => Ok(true),
+        Some(other) => Err(format!("--target expects file or real, got {other}")),
+    }
 }
 
 /// The `--ifname DEV=VPPNAME` resolutions, as `plan` collects.
@@ -1515,6 +1528,20 @@ mod tests {
 
     fn strings(args: &[&str]) -> Vec<String> {
         args.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn target_selection_defaults_to_file_and_rejects_bad_values() {
+        let spec = spec_for("run");
+        let args = parse(&strings(&[]), &spec).unwrap();
+        assert_eq!(target_is_real(&args), Ok(false));
+        let args = parse(&strings(&["--target", "file"]), &spec).unwrap();
+        assert_eq!(target_is_real(&args), Ok(false));
+        let args = parse(&strings(&["--target", "real"]), &spec).unwrap();
+        assert_eq!(target_is_real(&args), Ok(true));
+        let args = parse(&strings(&["--target", "bogus"]), &spec).unwrap();
+        let err = target_is_real(&args).unwrap_err();
+        assert!(err.contains("--target expects file or real"), "{err}");
     }
 
     fn test_config(dir: &Path) -> AgentConfig {

@@ -401,11 +401,14 @@ async fn run_channel(config: &AgentConfig, args: &ParsedArgs) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let engine = match reflexion_agent::sync::SyncEngine::with_options(
-        &config.state_dir,
-        plane,
-        dataplane,
-    ) {
+    let real_target = match cli::target_is_real(args) {
+        Ok(real) => real,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let engine = match build_engine(config, plane, dataplane, real_target) {
         Ok(engine) => engine,
         Err(err) => {
             eprintln!("cannot open state dir: {err}");
@@ -457,6 +460,63 @@ async fn run_channel(config: &AgentConfig, args: &ParsedArgs) -> ExitCode {
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(Duration::from_secs(60));
     }
+}
+
+/// Builds the sync engine for the channel loop. With
+/// `--target real` the engine drives the generic real
+/// target (ED-01): the multilink component is restored
+/// from the applied state's multilink part (as the
+/// original daemon restores its registry), and the
+/// multilink component is only composed on VPP data
+/// planes (kernel-family plans carry no multilink lines).
+fn build_engine(
+    config: &AgentConfig,
+    plane: reflexion_agent::edge::ControlPlane,
+    dataplane: reflexion_agent::edge::DataPlane,
+    real_target: bool,
+) -> Result<reflexion_agent::sync::SyncEngine, reflexion_agent::applier::ApplyError> {
+    use reflexion_agent::realtarget::{ProdVppApiOps, RealTarget, SystemRunner, TargetConfig};
+    if !real_target {
+        return reflexion_agent::sync::SyncEngine::with_options(
+            &config.state_dir,
+            plane,
+            dataplane,
+        );
+    }
+    let applier = Applier::new(&config.state_dir)?;
+    let cfg = TargetConfig {
+        state_dir: config.state_dir.clone(),
+        ..TargetConfig::default()
+    };
+    let multilink = if dataplane.uses_vpp() {
+        let restored = applier
+            .applied_state()?
+            .map(|state| state.multilink)
+            .unwrap_or_default();
+        let transport = reflexion_agent::fwabf::ApiTransport::new(cfg.vpp_api_socket.clone());
+        Some(reflexion_agent::multilink::MultilinkTarget::new(
+            Box::new(transport),
+            &config.state_dir,
+            restored,
+        )?)
+    } else {
+        None
+    };
+    let target = RealTarget::new(
+        Box::new(SystemRunner),
+        Box::new(ProdVppApiOps::new(cfg.vpp_api_socket.clone())),
+        &config.state_dir,
+        cfg,
+        plane,
+        dataplane,
+        multilink,
+    )?;
+    reflexion_agent::sync::SyncEngine::with_options_and_target(
+        &config.state_dir,
+        plane,
+        dataplane,
+        Box::new(target),
+    )
 }
 
 fn load_identity(config: &AgentConfig) -> Option<Identity> {

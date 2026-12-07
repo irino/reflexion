@@ -625,6 +625,13 @@ impl MultilinkTarget {
         self.state.interfaces.insert(vpp_name.to_string(), kind);
     }
 
+    /// Converges VPP's multilink state to `plan`'s
+    /// multilink content WITHOUT storing the file record
+    /// (the composed real target stores it last, itself).
+    pub fn converge_plan(&mut self, plan: &EdgePlan) -> Result<(), String> {
+        self.converge(plan)
+    }
+
     /// The current multilink state (what the sync
     /// engine persists after a successful apply).
     pub fn state(&self) -> &MultilinkState {

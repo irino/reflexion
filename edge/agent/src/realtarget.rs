@@ -1,0 +1,2244 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The generic real [`PlanTarget`] (ED-01): executes an
+//! [`EdgePlan`]'s sections against the live edge, section by
+//! section, instead of only persisting the plan text like
+//! [`FileTarget`].
+//!
+//! Section executors, in full-apply order:
+//!
+//! - `host_commands` first on kernel/cradle planes (the
+//!   interfaces the rest of the plan talks about are created
+//!   by them), one argv per line, shell-less;
+//! - `vpp_cli` through `vppctl`, one invocation per line
+//!   (`vppctl` exits 0 for rejected commands, so the output
+//!   is scanned for the CLI's error markers);
+//! - `vpp_api` through the typed [`VppApiOps`] seam — the
+//!   ACL family is implemented over the fwabf transport's
+//!   binary-API encodings; `nat44` / `ikev2` / `vrrp` (and
+//!   the `qos` / `lan-nat` line families) fail loudly with
+//!   an ED-03 error until the generated client lands.
+//!   `multilink ...` lines and `acl ml-*` lines are *not*
+//!   dispatched here: the composed [`MultilinkTarget`]
+//!   owns them and converges them from the whole plan;
+//! - `frr_config` through `vtysh`: staged to a file and
+//!   validated with `vtysh -C` before the daemon is
+//!   touched, applied as one `-c` sequence, persisted with
+//!   `write` only after success. Deltas negate the
+//!   retracted lines mechanically (see [`negate_frr`]);
+//! - `system_config` + `routing_yaml` (zebra-rs) assembled
+//!   into ONE document, staged with fsync+rename, applied
+//!   with `vtyctl apply --filename`, and verified by a
+//!   `show running-config` readback of the document's
+//!   top-level lines — the apply exit code alone cannot
+//!   decide the result (design 12.2);
+//! - `host_config` staged-written (fsync+rename) to the
+//!   configured sink (default `/etc/dhcp/dhcpd.conf`),
+//!   then the host service is reloaded only when its unit
+//!   exists;
+//! - the [`FileTarget`] store LAST, so `plan-current.txt`
+//!   only moves when everything physical succeeded.
+//!
+//! Deltas converge the stateful sections to the resulting
+//! plan (the trait's licence, as the FileTarget and
+//! MultilinkTarget already do); only `host_commands` are
+//! applied/retracted line by line, through
+//! [`invert_host_command`] and an nft flush-and-rebuild.
+//!
+//! Everything external goes through two seams —
+//! [`CommandRunner`] for processes and [`VppApiOps`] for
+//! the VPP binary API — so the whole target is testable
+//! with fakes and no live system. The target never panics
+//! and every executor is idempotent under re-apply: the
+//! sync engine re-applies whole plans for rollback and
+//! escalation, and surfaces these errors verbatim.
+//!
+//! Interface names (ED-12) resolve with the precedence:
+//! placeholder convention < persisted [`NameBook`] records
+//! < a live `sw_interface_dump`. The trait is infallible,
+//! so dump errors fall through silently to the records.
+
+use crate::applier::ApplyError;
+use crate::edge::{ControlPlane, DataPlane, EdgePlan};
+use crate::fwabf::{AclRule, ApiTransport, FwabfTransport};
+use crate::multilink::MultilinkTarget;
+use crate::sync::{FileTarget, PlanTarget};
+use crate::vppapi::{BeWriter, VppApiClient};
+use std::collections::HashMap;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+// ----------------------------------------------------------------
+// The command seam.
+// ----------------------------------------------------------------
+
+/// The outcome of one finished process.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CmdOutput {
+    /// Captured stdout.
+    pub stdout: String,
+    /// Captured stderr.
+    pub stderr: String,
+    /// Whether the process exited successfully.
+    pub success: bool,
+}
+
+impl CmdOutput {
+    /// A successful run with the given stdout.
+    pub fn ok(stdout: impl Into<String>) -> Self {
+        CmdOutput {
+            stdout: stdout.into(),
+            stderr: String::new(),
+            success: true,
+        }
+    }
+
+    /// A failed run with the given stderr.
+    pub fn failed(stderr: impl Into<String>) -> Self {
+        CmdOutput {
+            stdout: String::new(),
+            stderr: stderr.into(),
+            success: false,
+        }
+    }
+}
+
+/// Runs external commands (vtysh, vtyctl, vppctl, `ip`,
+/// `nft`, systemctl) for the real target. `argv` is
+/// shell-less: `argv[0]` is the program, the rest its
+/// arguments verbatim.
+pub trait CommandRunner: Send {
+    /// Runs `argv`, optionally feeding `stdin`, and
+    /// returns the captured outcome. An `Err` means the
+    /// process could not be started at all.
+    fn run(&mut self, argv: &[&str], stdin: Option<&str>) -> Result<CmdOutput, String>;
+}
+
+/// The production [`CommandRunner`]: `std::process`.
+#[derive(Debug, Default)]
+pub struct SystemRunner;
+
+impl CommandRunner for SystemRunner {
+    fn run(&mut self, argv: &[&str], stdin: Option<&str>) -> Result<CmdOutput, String> {
+        let (program, args) = argv.split_first().ok_or_else(|| "empty argv".to_string())?;
+        let mut command = Command::new(program);
+        command.args(args);
+        if stdin.is_some() {
+            command.stdin(std::process::Stdio::piped());
+        }
+        let mut child = command
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|err| format!("cannot run {program}: {err}"))?;
+        if let Some(input) = stdin {
+            if let Some(mut pipe) = child.stdin.take() {
+                // A process that exits early makes this a
+                // broken pipe; the exit status below is the
+                // authoritative outcome.
+                let _ = pipe.write_all(input.as_bytes());
+            }
+        }
+        let output = child
+            .wait_with_output()
+            .map_err(|err| format!("cannot collect {program} output: {err}"))?;
+        Ok(CmdOutput {
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            success: output.status.success(),
+        })
+    }
+}
+
+/// A test [`CommandRunner`]: records every call, fails
+/// calls whose joined argv contains a registered substring,
+/// and answers canned outputs for registered substrings.
+#[derive(Debug, Default)]
+pub struct FakeRunner {
+    /// Every call, as `(argv, stdin)`.
+    pub calls: Vec<(Vec<String>, Option<String>)>,
+    fail_on: Vec<String>,
+    responses: Vec<(String, CmdOutput)>,
+}
+
+impl FakeRunner {
+    /// A runner that succeeds at everything, silently.
+    pub fn new() -> Self {
+        FakeRunner::default()
+    }
+
+    /// A runner failing every call whose joined argv
+    /// contains `needle`.
+    pub fn failing(needle: &str) -> Self {
+        let mut runner = FakeRunner::new();
+        runner.fail_on.push(needle.to_string());
+        runner
+    }
+
+    /// Adds a failure needle (see [`FakeRunner::failing`]).
+    pub fn add_failure(&mut self, needle: &str) {
+        self.fail_on.push(needle.to_string());
+    }
+
+    /// Answers calls whose joined argv contains `needle`
+    /// with `output` (builder form).
+    pub fn respond(mut self, needle: &str, output: CmdOutput) -> Self {
+        self.responses.push((needle.to_string(), output));
+        self
+    }
+
+    /// How many recorded calls contain `needle` in their
+    /// joined argv.
+    pub fn calls_matching(&self, needle: &str) -> usize {
+        self.calls
+            .iter()
+            .filter(|(argv, _)| argv.join(" ").contains(needle))
+            .count()
+    }
+}
+
+impl CommandRunner for FakeRunner {
+    fn run(&mut self, argv: &[&str], _stdin: Option<&str>) -> Result<CmdOutput, String> {
+        let owned: Vec<String> = argv.iter().map(|arg| arg.to_string()).collect();
+        let joined = owned.join(" ");
+        self.calls.push((owned, _stdin.map(str::to_string)));
+        if let Some(needle) = self.fail_on.iter().find(|n| joined.contains(n.as_str())) {
+            return Ok(CmdOutput::failed(format!(
+                "fake failure injected for `{needle}`"
+            )));
+        }
+        if let Some((_, output)) = self
+            .responses
+            .iter()
+            .find(|(needle, _)| joined.contains(needle.as_str()))
+        {
+            return Ok(output.clone());
+        }
+        Ok(CmdOutput::default_ok())
+    }
+}
+
+impl CmdOutput {
+    fn default_ok() -> Self {
+        CmdOutput {
+            stdout: String::new(),
+            stderr: String::new(),
+            success: true,
+        }
+    }
+}
+
+// ----------------------------------------------------------------
+// The VPP binary-API seam.
+// ----------------------------------------------------------------
+
+/// A parsed `nat44 interface feature <if> <direction>` line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Nat44Feature {
+    /// The VPP interface name.
+    pub interface: String,
+    /// `in` or `out`.
+    pub direction: String,
+}
+
+/// A parsed `nat44 static-mapping ...` line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Nat44Mapping {
+    /// IP protocol number, when the line carries one.
+    pub proto: Option<u8>,
+    /// The external address (`ip` or `ip:port`).
+    pub external: String,
+    /// The local address (`ip` or `ip:port`).
+    pub local: String,
+}
+
+/// A parsed `ikev2 ...` line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ikev2Op {
+    /// `ikev2 profile add <name>`.
+    AddProfile(String),
+    /// `ikev2 profile del <name>`.
+    DelProfile(String),
+    /// `ikev2 profile set <name> <rest...>`.
+    SetProfile(String, Vec<String>),
+    /// `ikev2 initiate <name>`.
+    Initiate(String),
+}
+
+/// A parsed `vrrp vr add ...` line (fixed-position grammar).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VrrpVr {
+    /// The VPP interface name.
+    pub interface: String,
+    /// The virtual router id.
+    pub vr_id: String,
+    /// The priority token.
+    pub priority: String,
+    /// The advertisement interval token.
+    pub interval: String,
+    /// The virtual IP.
+    pub virtual_ip: String,
+    /// The preempt flag token.
+    pub preempt: String,
+    /// The accept-mode flag token.
+    pub accept: String,
+}
+
+/// The typed VPP binary-API operations the real target
+/// dispatches plan `vpp_api` lines to.
+pub trait VppApiOps: Send {
+    /// Creates the ACL under `tag`, or replaces the one
+    /// this target created under it earlier; returns the
+    /// ACL index.
+    fn acl_replace(&mut self, tag: &str, rules: &[AclRule]) -> Result<u32, String>;
+    /// Applies the ACL named `tag` as input ACL on
+    /// `interface`.
+    fn acl_apply(&mut self, interface: &str, tag: &str) -> Result<(), String>;
+    /// Enables a NAT44 interface feature.
+    fn nat44_interface_feature(&mut self, feature: &Nat44Feature) -> Result<(), String>;
+    /// Programs a NAT44 static mapping.
+    fn nat44_static_mapping(&mut self, mapping: &Nat44Mapping) -> Result<(), String>;
+    /// Applies one IKEv2 profile operation.
+    fn ikev2(&mut self, op: &Ikev2Op) -> Result<(), String>;
+    /// Programs one VRRP virtual router.
+    fn vrrp_vr(&mut self, vr: &VrrpVr) -> Result<(), String>;
+    /// The dataplane's interfaces as
+    /// `(sw_if_index, name)` pairs.
+    fn sw_interface_dump(&mut self) -> Result<Vec<(u32, String)>, String>;
+}
+
+/// The ED-03 remainder, stated at the seam: the generated
+/// binary-API client for these verbs is not built yet.
+fn ed03_pending(verb: &str) -> String {
+    format!(
+        "{verb}: not executable yet — the generated VPP binary-API client for this \
+         verb family is pending ED-03"
+    )
+}
+
+/// The production [`VppApiOps`]: the ACL family over the
+/// fwabf transport's binary-API encodings (the
+/// `acl_add_replace` encoding generalised from
+/// `fwabf.rs`); the remaining verb families return the
+/// ED-03 error until the generated client lands.
+pub struct ProdVppApiOps {
+    transport: ApiTransport,
+    client: VppApiClient,
+    tags: HashMap<String, u32>,
+}
+
+impl ProdVppApiOps {
+    /// Ops speaking to the API socket at `socket_path`
+    /// (connected lazily by the transports).
+    pub fn new(socket_path: impl Into<PathBuf>) -> Self {
+        let socket: PathBuf = socket_path.into();
+        ProdVppApiOps {
+            transport: ApiTransport::new(socket.clone()),
+            client: VppApiClient::new(socket, "reflexion-agent"),
+            tags: HashMap::new(),
+        }
+    }
+}
+
+impl VppApiOps for ProdVppApiOps {
+    fn acl_replace(&mut self, tag: &str, rules: &[AclRule]) -> Result<u32, String> {
+        let index = match self.tags.get(tag) {
+            Some(index) => self
+                .transport
+                .replace_acl(*index, tag, rules)
+                .map_err(String::from)?,
+            None => self
+                .transport
+                .create_acl(tag, rules)
+                .map_err(String::from)?,
+        };
+        self.tags.insert(tag.to_string(), index);
+        Ok(index)
+    }
+
+    fn acl_apply(&mut self, interface: &str, tag: &str) -> Result<(), String> {
+        let acl_index = *self
+            .tags
+            .get(tag)
+            .ok_or_else(|| format!("acl-apply: acl {tag} was not created by this target"))?;
+        let sw_if_index = self
+            .transport
+            .interfaces()
+            .map_err(String::from)?
+            .into_iter()
+            .find(|(_, name)| name == interface)
+            .map(|(index, _)| index)
+            .ok_or_else(|| format!("acl-apply: interface {interface} not in the dataplane"))?;
+        // vl_api_acl_interface_set_acl_list_t:
+        // {sw_if_index, count, acls[count]}.
+        let mut body = BeWriter::default();
+        body.u32(sw_if_index);
+        body.u8(1);
+        body.u32(acl_index);
+        let reply = self
+            .client
+            .call("acl_interface_set_acl_list", &body.0)
+            .map_err(|err| err.to_string())?;
+        crate::vppapi::check_retval(&reply, 6).map_err(|err| err.to_string())?;
+        Ok(())
+    }
+
+    fn nat44_interface_feature(&mut self, _feature: &Nat44Feature) -> Result<(), String> {
+        Err(ed03_pending("nat44 interface feature"))
+    }
+
+    fn nat44_static_mapping(&mut self, _mapping: &Nat44Mapping) -> Result<(), String> {
+        Err(ed03_pending("nat44 static-mapping"))
+    }
+
+    fn ikev2(&mut self, _op: &Ikev2Op) -> Result<(), String> {
+        Err(ed03_pending("ikev2 profile operation"))
+    }
+
+    fn vrrp_vr(&mut self, _vr: &VrrpVr) -> Result<(), String> {
+        Err(ed03_pending("vrrp vr"))
+    }
+
+    fn sw_interface_dump(&mut self) -> Result<Vec<(u32, String)>, String> {
+        self.transport.interfaces().map_err(String::from)
+    }
+}
+
+/// A test [`VppApiOps`]: records every dispatched
+/// operation as a descriptive string, serves a canned
+/// interface dump, and can be told to fail operations
+/// whose description contains a substring.
+#[derive(Debug)]
+pub struct FakeVppApiOps {
+    /// Every dispatched operation, in order.
+    pub calls: Vec<String>,
+    /// The canned `sw_interface_dump` result.
+    pub dump_result: Result<Vec<(u32, String)>, String>,
+    fail_on: Option<String>,
+    next_acl: u32,
+}
+
+impl Default for FakeVppApiOps {
+    fn default() -> Self {
+        FakeVppApiOps {
+            calls: Vec::new(),
+            dump_result: Ok(Vec::new()),
+            fail_on: None,
+            next_acl: 0,
+        }
+    }
+}
+
+impl FakeVppApiOps {
+    /// Ops whose every call fails with `needle` in its
+    /// description (builder form).
+    pub fn failing(mut self, needle: &str) -> Self {
+        self.fail_on = Some(needle.to_string());
+        self
+    }
+
+    fn record(&mut self, what: String) -> Result<(), String> {
+        self.calls.push(what.clone());
+        if let Some(needle) = &self.fail_on {
+            if what.contains(needle.as_str()) {
+                return Err(format!("fake vpp failure injected for `{needle}`"));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl VppApiOps for FakeVppApiOps {
+    fn acl_replace(&mut self, tag: &str, rules: &[AclRule]) -> Result<u32, String> {
+        self.record(format!("acl_replace {tag} rules={}", rules.len()))?;
+        let index = self.next_acl;
+        self.next_acl += 1;
+        Ok(index)
+    }
+
+    fn acl_apply(&mut self, interface: &str, tag: &str) -> Result<(), String> {
+        self.record(format!("acl_apply {interface} {tag}"))
+    }
+
+    fn nat44_interface_feature(&mut self, feature: &Nat44Feature) -> Result<(), String> {
+        self.record(format!(
+            "nat44_interface_feature {} {}",
+            feature.interface, feature.direction
+        ))
+    }
+
+    fn nat44_static_mapping(&mut self, mapping: &Nat44Mapping) -> Result<(), String> {
+        self.record(format!(
+            "nat44_static_mapping proto={:?} external={} local={}",
+            mapping.proto, mapping.external, mapping.local
+        ))
+    }
+
+    fn ikev2(&mut self, op: &Ikev2Op) -> Result<(), String> {
+        self.record(format!("ikev2 {op:?}"))
+    }
+
+    fn vrrp_vr(&mut self, vr: &VrrpVr) -> Result<(), String> {
+        self.record(format!(
+            "vrrp_vr {} vr-id={} virtual-ip={}",
+            vr.interface, vr.vr_id, vr.virtual_ip
+        ))
+    }
+
+    fn sw_interface_dump(&mut self) -> Result<Vec<(u32, String)>, String> {
+        self.calls.push("sw_interface_dump".to_string());
+        self.dump_result.clone()
+    }
+}
+
+// ----------------------------------------------------------------
+// Configuration and the name book.
+// ----------------------------------------------------------------
+
+/// Every environment fact the real target needs, as a
+/// field with the production default, so tests (and
+/// non-standard installs) can point the target elsewhere.
+#[derive(Debug, Clone)]
+pub struct TargetConfig {
+    /// The VPP CLI socket (`vppctl -s`).
+    pub vpp_cli_socket: PathBuf,
+    /// The VPP binary-API socket.
+    pub vpp_api_socket: PathBuf,
+    /// The `vppctl` binary.
+    pub vppctl: PathBuf,
+    /// The `vtysh` binary (FRR).
+    pub vtysh: PathBuf,
+    /// The `vtyctl` binary (zebra-rs).
+    pub vtyctl: PathBuf,
+    /// Where `host_config` is written (the ISC dhcpd
+    /// configuration on the original edge).
+    pub host_config_path: PathBuf,
+    /// The systemd unit reloaded after a `host_config`
+    /// write, when installed.
+    pub host_config_unit: String,
+    /// The agent state directory (staging files, the
+    /// name book, the file record).
+    pub state_dir: PathBuf,
+}
+
+impl Default for TargetConfig {
+    fn default() -> Self {
+        TargetConfig {
+            vpp_cli_socket: PathBuf::from("/run/vpp/cli.sock"),
+            vpp_api_socket: PathBuf::from("/run/vpp/api.sock"),
+            vppctl: PathBuf::from("vppctl"),
+            vtysh: PathBuf::from("vtysh"),
+            vtyctl: PathBuf::from("vtyctl"),
+            host_config_path: PathBuf::from("/etc/dhcp/dhcpd.conf"),
+            host_config_unit: "isc-dhcp-server".to_string(),
+            state_dir: PathBuf::from("/var/lib/reflexion-agent"),
+        }
+    }
+}
+
+/// The agent's own interface records (design 11.5):
+/// `dev_id <-> name` and `name -> sw_if_index`, persisted
+/// in the state directory as `name-book.json`. Populated
+/// from agent-registered interfaces and from live dumps;
+/// never derived from host naming conventions.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct NameBook {
+    /// Backend `dev_id` -> VPP interface name.
+    pub records: HashMap<String, String>,
+    /// VPP interface name -> `sw_if_index`.
+    pub indexes: HashMap<String, u32>,
+}
+
+impl NameBook {
+    fn load(state_dir: &Path) -> Self {
+        let path = state_dir.join("name-book.json");
+        let Ok(text) = fs::read_to_string(&path) else {
+            return NameBook::default();
+        };
+        serde_json::from_str(&text).unwrap_or_default()
+    }
+
+    fn save(&self, state_dir: &Path) -> Result<(), String> {
+        let text = serde_json::to_string(self)
+            .map_err(|err| format!("cannot serialize the name book: {err}"))?;
+        staged_write(&state_dir.join("name-book.json"), text.as_bytes())
+    }
+}
+
+/// Writes `content` to `path` with the store discipline
+/// used across the agent: stage in the same directory,
+/// fsync, rename.
+fn staged_write(path: &Path, content: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("cannot create {}: {err}", parent.display()))?;
+    }
+    let staging = path.with_extension("reflexion-staging");
+    let write = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&staging)?;
+        file.write_all(content)?;
+        file.sync_all()?;
+        fs::rename(&staging, path)
+    })();
+    write.map_err(|err| format!("cannot write {}: {err}", path.display()))
+}
+
+// ----------------------------------------------------------------
+// The vpp_api line parser.
+// ----------------------------------------------------------------
+
+/// One dispatched `vpp_api` operation (ACL definition
+/// lines are grouped by the executor, not represented
+/// here).
+enum ApiOp {
+    AclApply { interface: String, tag: String },
+    NatFeature(Nat44Feature),
+    NatMapping(Nat44Mapping),
+    Ikev2(Ikev2Op),
+    Vrrp(VrrpVr),
+}
+
+/// Whether a plan line belongs to the multilink section
+/// (owned by the composed [`MultilinkTarget`]).
+fn is_multilink_owned(line: &str) -> bool {
+    if line.starts_with("multilink ") {
+        return true;
+    }
+    // `acl ml-*` definition lines, and acl-apply lines
+    // applying an ml-* tag, are the multilink policies'
+    // classification ACLs.
+    if let Some((tag, _)) = AclRule::parse_plan_line(line) {
+        return tag.starts_with("ml-");
+    }
+    let toks: Vec<&str> = line.split_whitespace().collect();
+    matches!(toks.as_slice(), ["acl-apply", _, "input", tag] if tag.starts_with("ml-"))
+}
+
+/// Parses one non-ACL, non-multilink `vpp_api` line into
+/// its typed operation. Every line the translator emits
+/// must parse; anything else is an error, never a skip.
+fn parse_api_line(line: &str) -> Result<ApiOp, String> {
+    let toks: Vec<&str> = line.split_whitespace().collect();
+    let err = || format!("vpp api: unparseable plan line `{line}`");
+    match toks.as_slice() {
+        ["acl-apply", interface, "input", tag] => Ok(ApiOp::AclApply {
+            interface: interface.to_string(),
+            tag: tag.to_string(),
+        }),
+        ["nat44", "interface", "feature", interface, direction] => {
+            Ok(ApiOp::NatFeature(Nat44Feature {
+                interface: interface.to_string(),
+                direction: direction.to_string(),
+            }))
+        }
+        ["nat44", "static-mapping", "proto", proto, "external", external, "local", local] => {
+            Ok(ApiOp::NatMapping(Nat44Mapping {
+                proto: Some(proto.parse().map_err(|_| err())?),
+                external: external.to_string(),
+                local: local.to_string(),
+            }))
+        }
+        ["nat44", "static-mapping", "local", local, "external", external] => {
+            Ok(ApiOp::NatMapping(Nat44Mapping {
+                proto: None,
+                external: external.to_string(),
+                local: local.to_string(),
+            }))
+        }
+        ["ikev2", "profile", "add", name] => {
+            Ok(ApiOp::Ikev2(Ikev2Op::AddProfile(name.to_string())))
+        }
+        ["ikev2", "profile", "del", name] => {
+            Ok(ApiOp::Ikev2(Ikev2Op::DelProfile(name.to_string())))
+        }
+        ["ikev2", "profile", "set", name, rest @ ..] => Ok(ApiOp::Ikev2(Ikev2Op::SetProfile(
+            name.to_string(),
+            rest.iter().map(|tok| tok.to_string()).collect(),
+        ))),
+        ["ikev2", "initiate", name] => Ok(ApiOp::Ikev2(Ikev2Op::Initiate(name.to_string()))),
+        ["vrrp", "vr", "add", "interface", interface, "vr-id", vr_id, "priority", priority, "interval", interval, "virtual-ip", virtual_ip, "preempt", preempt, "accept", accept] => {
+            Ok(ApiOp::Vrrp(VrrpVr {
+                interface: interface.to_string(),
+                vr_id: vr_id.to_string(),
+                priority: priority.to_string(),
+                interval: interval.to_string(),
+                virtual_ip: virtual_ip.to_string(),
+                preempt: preempt.to_string(),
+                accept: accept.to_string(),
+            }))
+        }
+        ["qos", ..] => Err(ed03_pending("qos policy")),
+        ["lan-nat", ..] => Err(ed03_pending("lan-nat")),
+        _ => Err(err()),
+    }
+}
+
+// ----------------------------------------------------------------
+// FRR negation (delta retraction).
+// ----------------------------------------------------------------
+
+/// Builds the vtysh command sequence that retracts
+/// `lines` (a retract plan's `frr_config`): block headers
+/// (`interface ...`, `router ...`, `route-map ...`) are
+/// entered, their children negated one by one, and
+/// top-level statements negated directly (`ip route ...`
+/// -> `no ip route ...`; a line already carrying `no `
+/// loses it). Structural lines (`!`, `exit`,
+/// `exit-address-family`) carry no statement and are
+/// dropped. A line with no mechanical negation is an
+/// error, so the engine escalates to a full sync instead
+/// of silently keeping stale configuration.
+pub fn negate_frr(lines: &[String]) -> Result<Vec<String>, String> {
+    fn is_header(trimmed: &str) -> bool {
+        trimmed.starts_with("interface ")
+            || trimmed.starts_with("router ")
+            || trimmed.starts_with("route-map ")
+    }
+    let mut out = Vec::new();
+    let mut in_block = false;
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed == "!" {
+            continue;
+        }
+        let indented = line.starts_with([' ', '\t']);
+        if !indented {
+            if in_block {
+                out.push("exit".to_string());
+                in_block = false;
+            }
+            if is_header(trimmed) {
+                out.push(trimmed.to_string());
+                in_block = true;
+            } else if let Some(stripped) = trimmed.strip_prefix("no ") {
+                out.push(stripped.to_string());
+            } else if trimmed.starts_with("ip route ") || trimmed.starts_with("ip prefix-list ") {
+                out.push(format!("no {trimmed}"));
+            } else {
+                return Err(format!(
+                    "frr: cannot mechanically negate top-level line `{trimmed}`; \
+                     escalating to a full sync"
+                ));
+            }
+        } else {
+            if trimmed == "exit" || trimmed == "exit-address-family" {
+                continue;
+            }
+            if !in_block {
+                return Err(format!(
+                    "frr: indented line `{trimmed}` outside any block; \
+                     cannot negate it"
+                ));
+            }
+            match trimmed.strip_prefix("no ") {
+                Some(stripped) => out.push(stripped.to_string()),
+                None => out.push(format!("no {trimmed}")),
+            }
+        }
+    }
+    if in_block {
+        out.push("exit".to_string());
+    }
+    Ok(out)
+}
+
+// ----------------------------------------------------------------
+// Host commands: argv splitting and inversion.
+// ----------------------------------------------------------------
+
+/// Splits one `host_commands` line into argv. The
+/// translator emits no shell syntax beyond simple quoting
+/// (`iifname "vpp1"`, `enc 'cbc(aes)'`), which this
+/// splitter resolves; there is no expansion of any kind.
+pub fn split_argv(line: &str) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut started = false;
+    let mut quote: Option<char> = None;
+    for ch in line.chars() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            None => match ch {
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    started = true;
+                }
+                ch if ch.is_whitespace() => {
+                    if started {
+                        out.push(std::mem::take(&mut current));
+                        started = false;
+                    }
+                }
+                ch => {
+                    current.push(ch);
+                    started = true;
+                }
+            },
+        }
+    }
+    if quote.is_some() {
+        return Err(format!("host command `{line}`: unterminated quote"));
+    }
+    if started {
+        out.push(current);
+    }
+    if out.is_empty() {
+        return Err(format!("host command `{line}` is empty"));
+    }
+    Ok(out)
+}
+
+/// Whether a `host_commands` line is an nftables line
+/// (retraction of any nft line is a flush-and-rebuild of
+/// the `ip reflexion` table, never a line inversion).
+pub fn is_nft_line(line: &str) -> bool {
+    line.split_whitespace().next() == Some("nft")
+}
+
+/// The mechanical inverse of one `host_commands` line,
+/// for delta retraction:
+///
+/// - `Ok(Some(argv))` — run this to undo the line;
+/// - `Ok(None)` — an nft line: the caller flush-and-
+///   rebuilds the table from the resulting plan;
+/// - `Err` — no mechanical inverse exists (the spec of
+///   what was created is gone); the engine escalates.
+pub fn invert_host_command(line: &str) -> Result<Option<Vec<String>>, String> {
+    if is_nft_line(line) {
+        return Ok(None);
+    }
+    let toks = split_argv(line)?;
+    let strs: Vec<&str> = toks.iter().map(String::as_str).collect();
+    let owned = |parts: &[&str]| -> Option<Vec<String>> {
+        Some(parts.iter().map(|part| part.to_string()).collect())
+    };
+    let uninvertible =
+        || format!("host command `{line}` has no mechanical inverse; escalating to a full sync");
+    match strs.as_slice() {
+        ["ip", "address", "add", rest @ ..] => {
+            let mut inv = vec!["ip", "address", "del"];
+            inv.extend_from_slice(rest);
+            Ok(owned(&inv))
+        }
+        ["ip", "address", "del", rest @ ..] => {
+            let mut inv = vec!["ip", "address", "add"];
+            inv.extend_from_slice(rest);
+            Ok(owned(&inv))
+        }
+        ["ip", "link", "add", name, ..] => Ok(owned(&["ip", "link", "del", name])),
+        ["ip", "tunnel", "add", name, ..] => Ok(owned(&["ip", "tunnel", "del", name])),
+        ["ip", "link", "set", ..] => {
+            // `... up` <-> `... down` is the only set form
+            // the translator emits with a mechanical inverse.
+            let mut inv: Vec<&str> = strs.clone();
+            match inv.last() {
+                Some(&"up") => *inv.last_mut().expect("non-empty") = "down",
+                Some(&"down") => *inv.last_mut().expect("non-empty") = "up",
+                _ => return Err(uninvertible()),
+            }
+            Ok(owned(&inv))
+        }
+        ["ip", "route", "add", rest @ ..] => {
+            let mut inv = vec!["ip", "route", "del"];
+            inv.extend_from_slice(rest);
+            Ok(owned(&inv))
+        }
+        ["ip", "route", "del", rest @ ..] => {
+            let mut inv = vec!["ip", "route", "add"];
+            inv.extend_from_slice(rest);
+            Ok(owned(&inv))
+        }
+        ["ip", "xfrm", "state", "add", ..] => {
+            // The translator's delete form names the SA by
+            // (src, dst, proto, spi) — the first occurrence
+            // of each in the add line.
+            let pick = |key: &str| -> Option<&str> {
+                strs.windows(2)
+                    .find(|pair| pair[0] == key)
+                    .map(|pair| pair[1])
+            };
+            match (pick("src"), pick("dst"), pick("proto"), pick("spi")) {
+                (Some(src), Some(dst), Some(proto), Some(spi)) => Ok(owned(&[
+                    "ip", "xfrm", "state", "delete", "src", src, "dst", dst, "proto", proto, "spi",
+                    spi,
+                ])),
+                _ => Err(uninvertible()),
+            }
+        }
+        ["ip", "xfrm", "policy", "add", ..] => {
+            let pick = |key: &str| -> Option<&str> {
+                strs.windows(2)
+                    .find(|pair| pair[0] == key)
+                    .map(|pair| pair[1])
+            };
+            match (pick("src"), pick("dst"), pick("proto"), pick("dir")) {
+                (Some(src), Some(dst), Some(proto), Some(dir)) => Ok(owned(&[
+                    "ip", "xfrm", "policy", "delete", "src", src, "dst", dst, "proto", proto,
+                    "dir", dir,
+                ])),
+                _ => Err(uninvertible()),
+            }
+        }
+        _ => Err(uninvertible()),
+    }
+}
+
+// ----------------------------------------------------------------
+// The target.
+// ----------------------------------------------------------------
+
+/// How one apply treats the plan's sections.
+enum ApplyMode<'a> {
+    /// Every section is applied from the plan itself.
+    Full,
+    /// Stateful sections converge to the resulting plan;
+    /// `host_commands` move line by line.
+    Delta {
+        apply: &'a EdgePlan,
+        retract: &'a EdgePlan,
+    },
+}
+
+/// The pre-apply snapshot the target restores on failure:
+/// the name book and the previous contents of the two
+/// files the target owns outright (the host-config sink
+/// and the assembled zebra-rs document). The multilink
+/// component snapshots its own state internally, and the
+/// file record only moves after everything else succeeded.
+struct Snapshot {
+    names: NameBook,
+    host_file: Option<Vec<u8>>,
+    zebra_file: Option<Vec<u8>>,
+}
+
+/// The generic real [`PlanTarget`] (ED-01). See the
+/// module documentation for the executor discipline.
+pub struct RealTarget {
+    runner: Box<dyn CommandRunner>,
+    vpp: Box<dyn VppApiOps>,
+    fallback: FileTarget,
+    multilink: Option<MultilinkTarget>,
+    cfg: TargetConfig,
+    names: NameBook,
+    plane: ControlPlane,
+    dataplane: DataPlane,
+}
+
+impl RealTarget {
+    /// A real target over the given seams. `state_dir` is
+    /// the agent state directory (the file record and the
+    /// name book live there); `multilink` is the composed
+    /// multilink component, when the caller built one.
+    pub fn new(
+        runner: Box<dyn CommandRunner>,
+        vpp: Box<dyn VppApiOps>,
+        state_dir: impl AsRef<Path>,
+        cfg: TargetConfig,
+        plane: ControlPlane,
+        dataplane: DataPlane,
+        multilink: Option<MultilinkTarget>,
+    ) -> Result<Self, ApplyError> {
+        let state_dir = state_dir.as_ref();
+        Ok(RealTarget {
+            runner,
+            vpp,
+            fallback: FileTarget::new(state_dir)?,
+            multilink,
+            cfg,
+            names: NameBook::load(state_dir),
+            plane,
+            dataplane,
+        })
+    }
+
+    /// The control plane this target was built for
+    /// (each plan also carries its own; the engine forces
+    /// a full sync when they diverge).
+    pub fn plane(&self) -> ControlPlane {
+        self.plane
+    }
+
+    /// The data plane this target was built for.
+    pub fn dataplane(&self) -> DataPlane {
+        self.dataplane
+    }
+
+    /// Records a `dev_id <-> name` association the agent
+    /// itself created (design 11.5), persisted in the
+    /// name book.
+    pub fn register_interface(&mut self, dev_id: &str, name: &str) {
+        self.names
+            .records
+            .insert(dev_id.to_string(), name.to_string());
+        let _ = self.names.save(&self.cfg.state_dir);
+    }
+
+    // -- seam helpers -------------------------------------
+
+    fn run(&mut self, argv: &[&str]) -> Result<CmdOutput, String> {
+        self.runner.run(argv, None)
+    }
+
+    fn check(output: &CmdOutput, what: &str) -> Result<(), String> {
+        if output.success {
+            return Ok(());
+        }
+        let detail = if output.stderr.trim().is_empty() {
+            output.stdout.trim()
+        } else {
+            output.stderr.trim()
+        };
+        Err(format!("{what} failed: {detail}"))
+    }
+
+    // -- section executors --------------------------------
+
+    fn exec_vpp_cli(&mut self, lines: &[String]) -> Result<(), String> {
+        let socket = self.cfg.vpp_cli_socket.display().to_string();
+        let vppctl = self.cfg.vppctl.display().to_string();
+        for line in lines {
+            let output = self.run(&[&vppctl, "-s", &socket, line])?;
+            Self::check(&output, &format!("vppctl `{line}`"))?;
+            // vppctl exits 0 even for rejected commands;
+            // the CLI's own error markers decide.
+            let text = format!("{}{}", output.stdout, output.stderr);
+            for marker in ["unknown input", "parse error", "incomplete"] {
+                if text.contains(marker) {
+                    return Err(format!(
+                        "vpp cli line `{line}` rejected ({marker}): {}",
+                        text.trim()
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn exec_vpp_api(&mut self, lines: &[String]) -> Result<(), String> {
+        // ACL definition lines are grouped per tag and
+        // replaced once, at the tag's first line; the
+        // multilink-owned lines are not dispatched here.
+        let mut groups: Vec<(String, Vec<AclRule>)> = Vec::new();
+        for line in lines {
+            if is_multilink_owned(line) {
+                continue;
+            }
+            if let Some((tag, rule)) = AclRule::parse_plan_line(line) {
+                match groups.iter_mut().find(|(name, _)| *name == tag) {
+                    Some((_, rules)) => rules.push(rule),
+                    None => groups.push((tag, vec![rule])),
+                }
+            }
+        }
+        let mut replaced: Vec<String> = Vec::new();
+        for line in lines {
+            if is_multilink_owned(line) {
+                continue;
+            }
+            if let Some((tag, _)) = AclRule::parse_plan_line(line) {
+                if !replaced.contains(&tag) {
+                    let rules = &groups
+                        .iter()
+                        .find(|(name, _)| *name == tag)
+                        .expect("grouped above")
+                        .1;
+                    self.vpp.acl_replace(&tag, rules)?;
+                    replaced.push(tag);
+                }
+                continue;
+            }
+            match parse_api_line(line)? {
+                ApiOp::AclApply { interface, tag } => self.vpp.acl_apply(&interface, &tag)?,
+                ApiOp::NatFeature(feature) => self.vpp.nat44_interface_feature(&feature)?,
+                ApiOp::NatMapping(mapping) => self.vpp.nat44_static_mapping(&mapping)?,
+                ApiOp::Ikev2(op) => self.vpp.ikev2(&op)?,
+                ApiOp::Vrrp(vr) => self.vpp.vrrp_vr(&vr)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Stages `commands` as a vtysh config file and
+    /// validates it; the daemon is not touched on failure.
+    fn frr_validate(&mut self, commands: &[String]) -> Result<(), String> {
+        let staging = self.cfg.state_dir.join("frr-staging.conf");
+        let mut text = commands.join("\n");
+        text.push('\n');
+        staged_write(&staging, text.as_bytes())?;
+        let vtysh = self.cfg.vtysh.display().to_string();
+        let file = staging.display().to_string();
+        let output = self.run(&[&vtysh, "-f", &file, "-C"])?;
+        Self::check(&output, "vtysh validation of the staged FRR configuration")
+    }
+
+    /// Applies `commands` as ONE vtysh invocation
+    /// (`configure terminal` + one `-c` per command), then
+    /// persists with `write` — only after success.
+    fn frr_apply(&mut self, commands: &[String]) -> Result<(), String> {
+        if commands.is_empty() {
+            return Ok(());
+        }
+        self.frr_validate(commands)?;
+        let vtysh = self.cfg.vtysh.display().to_string();
+        let mut argv: Vec<&str> = vec![&vtysh, "-c", "configure terminal"];
+        for command in commands {
+            argv.push("-c");
+            argv.push(command);
+        }
+        let output = self.run(&argv)?;
+        Self::check(&output, "vtysh apply")?;
+        let output = self.run(&[&vtysh, "-c", "write"])?;
+        Self::check(&output, "vtysh write")
+    }
+
+    fn exec_frr_full(&mut self, lines: &[String]) -> Result<(), String> {
+        let commands: Vec<String> = lines
+            .iter()
+            .map(|line| line.trim().to_string())
+            .filter(|line| !line.is_empty() && line != "!")
+            .collect();
+        self.frr_apply(&commands)
+    }
+
+    fn exec_frr_delta(&mut self, apply: &[String], retract: &[String]) -> Result<(), String> {
+        let mut commands = negate_frr(retract)?;
+        commands.extend(
+            apply
+                .iter()
+                .map(|line| line.trim().to_string())
+                .filter(|line| !line.is_empty() && line != "!"),
+        );
+        self.frr_apply(&commands)
+    }
+
+    fn zebra_path(&self) -> PathBuf {
+        self.cfg.state_dir.join("zebra-config.yaml")
+    }
+
+    fn exec_zebra(&mut self, plan: &EdgePlan) -> Result<(), String> {
+        let mut doc: Vec<&str> = Vec::new();
+        doc.extend(plan.system_config.iter().map(String::as_str));
+        doc.extend(plan.routing_yaml.iter().map(String::as_str));
+        if doc.is_empty() {
+            return Ok(());
+        }
+        let mut text = doc.join("\n");
+        text.push('\n');
+        let path = self.zebra_path();
+        staged_write(&path, text.as_bytes())?;
+        let vtyctl = self.cfg.vtyctl.display().to_string();
+        let file = path.display().to_string();
+        let output = self.run(&[&vtyctl, "apply", "--filename", &file])?;
+        Self::check(&output, "vtyctl apply")?;
+        // Readback: the apply exit code alone cannot decide
+        // the result (design 12.2), so the running config
+        // must contain the document's top-level lines.
+        let output = self.run(&[&vtyctl, "vtysh", "-c", "show running-config"])?;
+        Self::check(&output, "vtyctl readback")?;
+        let present: Vec<String> = output
+            .stdout
+            .lines()
+            .map(|line| line.trim().to_string())
+            .collect();
+        for line in &doc {
+            let key = line.trim();
+            if key.is_empty() || line.starts_with([' ', '\t']) {
+                continue; // only top-level lines are key lines
+            }
+            if !present.iter().any(|seen| seen == key) {
+                return Err(format!(
+                    "zebra-rs readback does not contain the applied line `{key}`"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn exec_host_config(&mut self, lines: &[String]) -> Result<(), String> {
+        let path = self.cfg.host_config_path.clone();
+        if lines.is_empty() && !path.exists() {
+            // Nothing to retract: the sink was never written.
+            return Ok(());
+        }
+        let content = if lines.is_empty() {
+            // Convergent retraction: an empty section leaves
+            // a comment-only file, so retracted DHCP
+            // configuration disappears.
+            "# reflexion-agent: no host (DHCP) configuration\n".to_string()
+        } else {
+            let mut text = lines.join("\n");
+            text.push('\n');
+            text
+        };
+        staged_write(&path, content.as_bytes())?;
+        // Reload only when the unit exists (the
+        // control.rs skip-uninstalled pattern, through
+        // the runner seam so it stays testable).
+        let unit = self.cfg.host_config_unit.clone();
+        let probe = self.run(&["systemctl", "cat", &unit])?;
+        if probe.success {
+            let output = self.run(&["systemctl", "reload", &unit])?;
+            Self::check(&output, &format!("reload of {unit}"))?;
+        }
+        Ok(())
+    }
+
+    fn run_host_argv(&mut self, argv: &[String], line: &str) -> Result<(), String> {
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let output = self.run(&refs)?;
+        if output.success {
+            return Ok(());
+        }
+        // Re-applying a plan re-creates what already
+        // exists; the kernel's "File exists" is success
+        // for a convergent target.
+        let combined = format!("{}{}", output.stdout, output.stderr);
+        if combined.contains("File exists") {
+            return Ok(());
+        }
+        Err(format!(
+            "host command `{line}` failed: {}",
+            output.stderr.trim()
+        ))
+    }
+
+    fn exec_host_commands(&mut self, lines: &[String]) -> Result<(), String> {
+        for line in lines {
+            let argv = split_argv(line)?;
+            self.run_host_argv(&argv, line)?;
+        }
+        Ok(())
+    }
+
+    fn exec_host_delta(
+        &mut self,
+        apply: &EdgePlan,
+        retract: &EdgePlan,
+        resulting: &EdgePlan,
+    ) -> Result<(), String> {
+        let nft_retract = retract.host_commands.iter().any(|line| is_nft_line(line));
+        if nft_retract {
+            // Any nft retraction flush-and-rebuilds the
+            // table from the resulting plan.
+            for argv in [
+                vec!["nft", "flush", "table", "ip", "reflexion"],
+                vec!["nft", "delete", "table", "ip", "reflexion"],
+            ] {
+                let refs: Vec<&str> = argv.to_vec();
+                let output = self.run(&refs)?;
+                let combined = format!("{}{}", output.stdout, output.stderr);
+                if !output.success
+                    && !combined.contains("does not exist")
+                    && !combined.contains("No such file")
+                {
+                    return Err(format!(
+                        "nft table rebuild failed: {}",
+                        output.stderr.trim()
+                    ));
+                }
+            }
+            for line in resulting.host_commands.iter().filter(|l| is_nft_line(l)) {
+                let argv = split_argv(line)?;
+                self.run_host_argv(&argv, line)?;
+            }
+        }
+        for line in &retract.host_commands {
+            if is_nft_line(line) {
+                continue; // handled by the rebuild above
+            }
+            match invert_host_command(line)? {
+                Some(argv) => self.run_host_argv(&argv, line)?,
+                None => unreachable!("nft lines returned above"),
+            }
+        }
+        for line in &apply.host_commands {
+            if nft_retract && is_nft_line(line) {
+                continue; // already rebuilt from the resulting plan
+            }
+            let argv = split_argv(line)?;
+            self.run_host_argv(&argv, line)?;
+        }
+        Ok(())
+    }
+
+    // -- apply orchestration -------------------------------
+
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            names: self.names.clone(),
+            host_file: fs::read(&self.cfg.host_config_path).ok(),
+            zebra_file: fs::read(self.zebra_path()).ok(),
+        }
+    }
+
+    fn restore(&mut self, snapshot: Snapshot) {
+        self.names = snapshot.names;
+        let _ = self.names.save(&self.cfg.state_dir);
+        for (path, previous) in [
+            (self.cfg.host_config_path.clone(), snapshot.host_file),
+            (self.zebra_path(), snapshot.zebra_file),
+        ] {
+            match previous {
+                Some(bytes) => {
+                    let _ = staged_write(&path, &bytes);
+                }
+                None => {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+    }
+
+    fn refresh_names_from_dump(&mut self) {
+        if !self.dataplane.uses_vpp() {
+            return;
+        }
+        if let Ok(dump) = self.vpp.sw_interface_dump() {
+            for (index, name) in dump {
+                self.names.indexes.insert(name, index);
+            }
+            let _ = self.names.save(&self.cfg.state_dir);
+        }
+    }
+
+    fn apply_inner(&mut self, plan: &EdgePlan, mode: ApplyMode) -> Result<(), String> {
+        // host_commands first on kernel-family planes (and
+        // line-by-line for every delta): they create the
+        // interfaces the other sections talk about.
+        match &mode {
+            ApplyMode::Full => {
+                if !plan.host_commands.is_empty() {
+                    self.exec_host_commands(&plan.host_commands)?;
+                }
+            }
+            ApplyMode::Delta { apply, retract } => {
+                self.exec_host_delta(apply, retract, plan)?;
+            }
+        }
+        self.exec_vpp_cli(&plan.vpp_cli)?;
+        self.exec_vpp_api(&plan.vpp_api)?;
+        if let Some(multilink) = &mut self.multilink {
+            multilink.converge_plan(plan)?;
+        }
+        if plan.plane == ControlPlane::ZebraRs {
+            self.exec_zebra(plan)?;
+        } else {
+            match &mode {
+                ApplyMode::Full => self.exec_frr_full(&plan.frr_config)?,
+                ApplyMode::Delta { apply, retract } => {
+                    self.exec_frr_delta(&apply.frr_config, &retract.frr_config)?
+                }
+            }
+        }
+        self.exec_host_config(&plan.host_config)?;
+        self.refresh_names_from_dump();
+        // The file record moves LAST: it is the engine's
+        // picture of what the edge runs, so it may only
+        // advance when everything physical succeeded.
+        self.fallback.apply_full(plan)
+    }
+
+    fn apply_guarded(&mut self, plan: &EdgePlan, mode: ApplyMode) -> Result<(), String> {
+        let snapshot = self.snapshot();
+        match self.apply_inner(plan, mode) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                self.restore(snapshot);
+                Err(err)
+            }
+        }
+    }
+}
+
+impl PlanTarget for RealTarget {
+    fn interface_names(&mut self, dev_ids: &[String]) -> HashMap<String, String> {
+        // Precedence: placeholder < persisted records <
+        // live dump. The trait is infallible: a failed
+        // dump falls through silently to the records.
+        let mut names = self.fallback.interface_names(dev_ids);
+        for dev_id in dev_ids {
+            if let Some(name) = self.names.records.get(dev_id) {
+                names.insert(dev_id.clone(), name.clone());
+            }
+        }
+        if self.dataplane.uses_vpp() {
+            if let Ok(dump) = self.vpp.sw_interface_dump() {
+                for (index, name) in &dump {
+                    self.names.indexes.insert(name.clone(), *index);
+                }
+                let _ = self.names.save(&self.cfg.state_dir);
+                // A recorded name confirmed by the dump
+                // stays authoritative; the dump also
+                // confirms placeholder names it lists.
+                for dev_id in dev_ids {
+                    if let Some(recorded) = self.names.records.get(dev_id) {
+                        if dump.iter().any(|(_, name)| name == recorded) {
+                            names.insert(dev_id.clone(), recorded.clone());
+                        }
+                    }
+                }
+            }
+        }
+        names
+    }
+
+    fn apply_full(&mut self, plan: &EdgePlan) -> Result<(), String> {
+        self.apply_guarded(plan, ApplyMode::Full)
+    }
+
+    fn apply_delta(
+        &mut self,
+        apply: &EdgePlan,
+        retract: &EdgePlan,
+        resulting: &EdgePlan,
+    ) -> Result<(), String> {
+        self.apply_guarded(resulting, ApplyMode::Delta { apply, retract })
+    }
+
+    fn multilink_state(&self) -> crate::multilink::MultilinkState {
+        self.multilink
+            .as_ref()
+            .map(|target| target.state().clone())
+            .unwrap_or_default()
+    }
+
+    fn router_stats(&mut self, reset: bool) -> Result<crate::multilink::MultilinkStats, String> {
+        match &mut self.multilink {
+            Some(target) => target.collect_stats(reset),
+            None => Ok(crate::multilink::MultilinkStats::default()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sync::{SyncEngine, SyncMode};
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+
+    /// A runner shared with the test, so call counts stay
+    /// observable after the runner moves into the target.
+    #[derive(Clone, Default)]
+    struct SharedRunner(Arc<Mutex<FakeRunner>>);
+
+    impl SharedRunner {
+        fn calls(&self) -> Vec<(Vec<String>, Option<String>)> {
+            self.0.lock().expect("runner lock").calls.clone()
+        }
+        fn calls_matching(&self, needle: &str) -> usize {
+            self.0.lock().expect("runner lock").calls_matching(needle)
+        }
+        fn fail_on(&self, needle: &str) {
+            self.0.lock().expect("runner lock").add_failure(needle);
+        }
+    }
+
+    impl CommandRunner for SharedRunner {
+        fn run(&mut self, argv: &[&str], stdin: Option<&str>) -> Result<CmdOutput, String> {
+            self.0.lock().expect("runner lock").run(argv, stdin)
+        }
+    }
+
+    fn cfg_for(dir: &Path) -> TargetConfig {
+        TargetConfig {
+            state_dir: dir.to_path_buf(),
+            host_config_path: dir.join("dhcpd.conf"),
+            ..TargetConfig::default()
+        }
+    }
+
+    fn make_target(
+        dir: &Path,
+        runner: Box<dyn CommandRunner>,
+        vpp: Box<dyn VppApiOps>,
+        dataplane: DataPlane,
+    ) -> RealTarget {
+        RealTarget::new(
+            runner,
+            vpp,
+            dir,
+            cfg_for(dir),
+            ControlPlane::Frr,
+            dataplane,
+            None,
+        )
+        .unwrap()
+    }
+
+    fn boxed(runner: FakeRunner) -> Box<dyn CommandRunner> {
+        Box::new(runner)
+    }
+
+    // -- vpp_cli ------------------------------------------
+
+    #[test]
+    fn vpp_cli_runs_one_invocation_per_line_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner::default();
+        let mut target = make_target(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::VppDpdk,
+        );
+        let plan = EdgePlan {
+            vpp_cli: vec![
+                "create loopback interface instance 0".to_string(),
+                "set interface state loop0 up".to_string(),
+            ],
+            ..Default::default()
+        };
+        target.apply_full(&plan).unwrap();
+        let calls = runner.calls();
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert!(calls[0]
+            .0
+            .join(" ")
+            .contains("create loopback interface instance 0"));
+        assert!(calls[1]
+            .0
+            .join(" ")
+            .contains("set interface state loop0 up"));
+        assert!(calls[0].0.join(" ").contains("/run/vpp/cli.sock"));
+    }
+
+    #[test]
+    fn vpp_cli_error_markers_fail_and_name_the_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = FakeRunner::new().respond(
+            "bogus command",
+            CmdOutput::ok("bogus command\nunknown input `bogus'"),
+        );
+        let mut target = make_target(
+            dir.path(),
+            boxed(runner),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::VppDpdk,
+        );
+        let plan = EdgePlan {
+            vpp_cli: vec!["bogus command".to_string()],
+            ..Default::default()
+        };
+        let err = target.apply_full(&plan).unwrap_err();
+        assert!(err.contains("bogus command"), "{err}");
+        // The file record must not move on failure.
+        assert!(!dir.path().join("plan-current.txt").exists());
+    }
+
+    // -- frr ----------------------------------------------
+
+    #[test]
+    fn frr_validate_precedes_apply_precedes_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner::default();
+        let mut target = make_target(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::VppDpdk,
+        );
+        let plan = EdgePlan {
+            frr_config: vec![
+                "router ospf".to_string(),
+                " ospf router-id 1.1.1.1".to_string(),
+                "!".to_string(),
+                "ip route 10.0.0.0/8 192.0.2.1".to_string(),
+            ],
+            ..Default::default()
+        };
+        target.apply_full(&plan).unwrap();
+        let calls = runner.calls();
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        let validate = calls[0].0.join(" ");
+        assert!(
+            validate.contains("-C") && validate.contains("frr-staging.conf"),
+            "{validate}"
+        );
+        let apply = calls[1].0.join(" ");
+        assert!(apply.contains("configure terminal"), "{apply}");
+        assert!(apply.contains("ospf router-id 1.1.1.1"), "{apply}");
+        assert!(apply.contains("ip route 10.0.0.0/8 192.0.2.1"), "{apply}");
+        assert!(!apply.contains(" ! "), "{apply}");
+        assert_eq!(calls[2].0.join(" "), "vtysh -c write");
+    }
+
+    #[test]
+    fn frr_validation_failure_never_touches_the_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner(Arc::new(Mutex::new(FakeRunner::failing("-C"))));
+        let mut target = make_target(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::VppDpdk,
+        );
+        let plan = EdgePlan {
+            frr_config: vec!["ip route 10.0.0.0/8 192.0.2.1".to_string()],
+            ..Default::default()
+        };
+        assert!(target.apply_full(&plan).is_err());
+        assert_eq!(runner.calls().len(), 1);
+    }
+
+    #[test]
+    fn negate_frr_handles_the_translators_forms() {
+        let lines: Vec<String> = [
+            "ip prefix-list rm_x permit 8.8.8.8/24",
+            "route-map rm permit 10",
+            " match ip address prefix-list rm_x",
+            "!",
+            "interface vpp1",
+            " ip ospf cost 10",
+            "!",
+            "router ospf",
+            " redistribute static",
+            "!",
+            "ip route 10.0.0.0/8 192.0.2.1",
+            "no ip route 10.9.0.0/16 192.0.2.1",
+        ]
+        .iter()
+        .map(|line| line.to_string())
+        .collect();
+        let negated = negate_frr(&lines).unwrap();
+        assert_eq!(
+            negated,
+            vec![
+                "no ip prefix-list rm_x permit 8.8.8.8/24",
+                "route-map rm permit 10",
+                "no match ip address prefix-list rm_x",
+                "exit",
+                "interface vpp1",
+                "no ip ospf cost 10",
+                "exit",
+                "router ospf",
+                "no redistribute static",
+                "exit",
+                "no ip route 10.0.0.0/8 192.0.2.1",
+                "ip route 10.9.0.0/16 192.0.2.1",
+            ]
+        );
+    }
+
+    #[test]
+    fn negate_frr_rejects_unnegatable_lines() {
+        let err = negate_frr(&["hostname edge-1".to_string()]).unwrap_err();
+        assert!(err.contains("cannot mechanically negate"), "{err}");
+        let err = negate_frr(&[" stray child".to_string()]).unwrap_err();
+        assert!(err.contains("outside any block"), "{err}");
+    }
+
+    // -- zebra-rs ------------------------------------------
+
+    fn zebra_plan() -> EdgePlan {
+        EdgePlan {
+            plane: ControlPlane::ZebraRs,
+            dataplane: DataPlane::Kernel,
+            system_config: vec![
+                "system:".to_string(),
+                "  ebpf:".to_string(),
+                "    enabled: true".to_string(),
+            ],
+            routing_yaml: vec![
+                "router:".to_string(),
+                "  static:".to_string(),
+                "    ipv4:".to_string(),
+                "      route:".to_string(),
+                "      - prefix: 10.20.0.0/16".to_string(),
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn zebra_assembles_one_document_and_verifies_readback() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = FakeRunner::new().respond(
+            "show running-config",
+            CmdOutput::ok("system:\n  ebpf:\n    enabled: true\nrouter:\n  static:\n"),
+        );
+        let shared = SharedRunner(Arc::new(Mutex::new(runner)));
+        let mut target = make_target(
+            dir.path(),
+            Box::new(shared.clone()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::Kernel,
+        );
+        target.apply_full(&zebra_plan()).unwrap();
+        let calls = shared.calls();
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert_eq!(
+            calls[0].0.join(" ").split(' ').take(3).collect::<Vec<_>>(),
+            ["vtyctl", "apply", "--filename"]
+        );
+        let assembled = fs::read_to_string(dir.path().join("zebra-config.yaml")).unwrap();
+        assert_eq!(
+            assembled,
+            "system:\n  ebpf:\n    enabled: true\nrouter:\n  static:\n    ipv4:\n      route:\n      - prefix: 10.20.0.0/16\n"
+        );
+    }
+
+    #[test]
+    fn zebra_readback_mismatch_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = FakeRunner::new().respond(
+            "show running-config",
+            CmdOutput::ok("system:\n  ebpf:\n    enabled: true\n"),
+        );
+        let mut target = make_target(
+            dir.path(),
+            boxed(runner),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::Kernel,
+        );
+        let err = target.apply_full(&zebra_plan()).unwrap_err();
+        assert!(err.contains("readback"), "{err}");
+        assert!(err.contains("router:"), "{err}");
+    }
+
+    // -- host_config ---------------------------------------
+
+    #[test]
+    fn host_config_writes_the_sink_and_reloads_an_installed_unit() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner::default();
+        let mut target = make_target(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::VppDpdk,
+        );
+        let plan = EdgePlan {
+            host_config: vec![
+                "subnet 192.168.1.0 netmask 255.255.255.0 {".to_string(),
+                "}".to_string(),
+            ],
+            ..Default::default()
+        };
+        target.apply_full(&plan).unwrap();
+        let written = fs::read_to_string(dir.path().join("dhcpd.conf")).unwrap();
+        assert_eq!(written, "subnet 192.168.1.0 netmask 255.255.255.0 {\n}\n");
+        // systemctl cat succeeded in the fake, so a reload
+        // must have followed the write.
+        assert_eq!(runner.calls_matching("systemctl reload isc-dhcp-server"), 1);
+    }
+
+    #[test]
+    fn host_config_empty_section_truncates_and_failure_restores() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("dhcpd.conf"), "old dhcp config\n").unwrap();
+        // Empty plan: convergent write leaves a comment-only
+        // file (retracted DHCP configuration disappears).
+        let mut target = make_target(
+            dir.path(),
+            boxed(FakeRunner::new()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::VppDpdk,
+        );
+        target.apply_full(&EdgePlan::default()).unwrap();
+        let written = fs::read_to_string(dir.path().join("dhcpd.conf")).unwrap();
+        assert!(written.starts_with("# reflexion-agent"), "{written}");
+
+        // A failing reload restores the previous content.
+        fs::write(dir.path().join("dhcpd.conf"), "old dhcp config\n").unwrap();
+        let mut target = make_target(
+            dir.path(),
+            boxed(FakeRunner::failing("reload")),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::VppDpdk,
+        );
+        let plan = EdgePlan {
+            host_config: vec!["subnet 10.0.0.0 netmask 255.0.0.0 {".to_string()],
+            ..Default::default()
+        };
+        assert!(target.apply_full(&plan).is_err());
+        let restored = fs::read_to_string(dir.path().join("dhcpd.conf")).unwrap();
+        assert_eq!(restored, "old dhcp config\n");
+    }
+
+    // -- host_commands -------------------------------------
+
+    #[test]
+    fn split_argv_resolves_the_translators_quoting() {
+        assert_eq!(
+            split_argv("nft add rule ip reflexion forward iifname \"vpp1\" accept").unwrap(),
+            [
+                "nft",
+                "add",
+                "rule",
+                "ip",
+                "reflexion",
+                "forward",
+                "iifname",
+                "vpp1",
+                "accept"
+            ]
+        );
+        let argv = split_argv("ip xfrm state add src 10.0.0.1 dst 10.0.0.2 proto esp spi 7 mode tunnel enc 'cbc(aes)' 0xaa").unwrap();
+        assert!(argv.contains(&"cbc(aes)".to_string()));
+        assert!(split_argv("ip link set dev 'x up").is_err());
+    }
+
+    #[test]
+    fn host_commands_tolerate_file_exists_but_not_other_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = FakeRunner::new().respond(
+            "ip link add",
+            CmdOutput::failed("RTNETLINK answers: File exists"),
+        );
+        let mut target = make_target(
+            dir.path(),
+            boxed(runner),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::Kernel,
+        );
+        let plan = EdgePlan {
+            dataplane: DataPlane::Kernel,
+            host_commands: vec![
+                "ip link add fwvx1 type vxlan id 1 local 10.0.0.1 remote 10.0.0.2 dstport 4789"
+                    .to_string(),
+            ],
+            ..Default::default()
+        };
+        target.apply_full(&plan).unwrap();
+
+        let mut target = make_target(
+            dir.path(),
+            boxed(FakeRunner::failing("ip link add")),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::Kernel,
+        );
+        let err = target.apply_full(&plan).unwrap_err();
+        assert!(err.contains("ip link add fwvx1"), "{err}");
+    }
+
+    #[test]
+    fn invert_host_command_covers_the_translators_forms() {
+        let inv = |line: &str| invert_host_command(line).unwrap();
+        let v = |parts: &[&str]| -> Option<Vec<String>> {
+            Some(parts.iter().map(|part| part.to_string()).collect())
+        };
+        assert_eq!(
+            inv("ip address add 10.0.0.1/24 dev fwvx1"),
+            v(&["ip", "address", "del", "10.0.0.1/24", "dev", "fwvx1"])
+        );
+        assert_eq!(
+            inv("ip link add fwvx1 type vxlan id 1 local 10.0.0.1 remote 10.0.0.2 dstport 4789"),
+            v(&["ip", "link", "del", "fwvx1"])
+        );
+        assert_eq!(
+            inv("ip link set dev fwvx1 up"),
+            v(&["ip", "link", "set", "dev", "fwvx1", "down"])
+        );
+        assert_eq!(
+            inv("ip xfrm state add src 10.0.0.1 dst 10.0.0.2 proto esp spi 2010 mode tunnel enc 'cbc(aes)' 0xaa"),
+            v(&[
+                "ip", "xfrm", "state", "delete", "src", "10.0.0.1", "dst", "10.0.0.2", "proto",
+                "esp", "spi", "2010"
+            ])
+        );
+        assert_eq!(
+            inv("ip xfrm policy add src 10.0.0.1 dst 10.0.0.2 proto gre dir out tmpl src 10.0.0.1 dst 10.0.0.2 proto esp mode tunnel"),
+            v(&[
+                "ip", "xfrm", "policy", "delete", "src", "10.0.0.1", "dst", "10.0.0.2", "proto",
+                "gre", "dir", "out"
+            ])
+        );
+        // nft lines are the flush-and-rebuild case.
+        assert_eq!(inv("nft add table ip reflexion"), None);
+        // No mechanical inverse: the created thing's spec
+        // is not in the line.
+        assert!(invert_host_command("ip link del fwvx1").is_err());
+        assert!(invert_host_command(
+            "ip xfrm state delete src 10.0.0.1 dst 10.0.0.2 proto esp spi 1"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn delta_nft_retraction_flushes_and_rebuilds_from_the_resulting_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner::default();
+        let mut target = make_target(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::Kernel,
+        );
+        let resulting = EdgePlan {
+            dataplane: DataPlane::Kernel,
+            host_commands: vec![
+                "nft add table ip reflexion".to_string(),
+                "nft add rule ip reflexion forward accept".to_string(),
+                "ip address add 10.0.0.1/24 dev eth0".to_string(),
+            ],
+            ..Default::default()
+        };
+        let apply = EdgePlan {
+            dataplane: DataPlane::Kernel,
+            host_commands: vec![
+                "nft add rule ip reflexion forward accept".to_string(),
+                "ip address add 10.0.0.1/24 dev eth0".to_string(),
+            ],
+            ..Default::default()
+        };
+        let retract = EdgePlan {
+            dataplane: DataPlane::Kernel,
+            host_commands: vec![
+                "nft add rule ip reflexion forward drop".to_string(),
+                "ip address add 10.0.0.9/24 dev eth0".to_string(),
+            ],
+            ..Default::default()
+        };
+        target.apply_delta(&apply, &retract, &resulting).unwrap();
+        let calls = runner.calls();
+        let joined: Vec<String> = calls.iter().map(|(argv, _)| argv.join(" ")).collect();
+        assert!(
+            joined.iter().any(|c| c == "nft delete table ip reflexion"),
+            "{joined:?}"
+        );
+        // The resulting plan's nft lines ran exactly once
+        // (the rebuild), the apply set's nft line was not
+        // run a second time.
+        assert_eq!(
+            joined.iter().filter(|c| c.contains("nft add rule")).count(),
+            1,
+            "{joined:?}"
+        );
+        // The non-nft retraction was inverted, the apply
+        // line ran.
+        assert!(
+            joined
+                .iter()
+                .any(|c| c == "ip address del 10.0.0.9/24 dev eth0"),
+            "{joined:?}"
+        );
+        assert!(
+            joined
+                .iter()
+                .any(|c| c == "ip address add 10.0.0.1/24 dev eth0"),
+            "{joined:?}"
+        );
+    }
+
+    #[test]
+    fn delta_uninvertible_retraction_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut target = make_target(
+            dir.path(),
+            boxed(FakeRunner::new()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::Kernel,
+        );
+        let resulting = EdgePlan {
+            dataplane: DataPlane::Kernel,
+            ..Default::default()
+        };
+        let retract = EdgePlan {
+            dataplane: DataPlane::Kernel,
+            host_commands: vec!["ip link del fwvx1".to_string()],
+            ..Default::default()
+        };
+        let err = target
+            .apply_delta(&EdgePlan::default(), &retract, &resulting)
+            .unwrap_err();
+        assert!(err.contains("no mechanical inverse"), "{err}");
+    }
+
+    // -- vpp_api -------------------------------------------
+
+    #[test]
+    fn vpp_api_dispatches_the_golden_line_families() {
+        let dir = tempfile::tempdir().unwrap();
+        // Keep the ops in a shared cell by using a target
+        // built around a recording fake we inspect via a
+        // second target run below; here the fake is moved
+        // in, so assert through a wrapper instead.
+        struct SharedOps(Arc<Mutex<FakeVppApiOps>>);
+        impl VppApiOps for SharedOps {
+            fn acl_replace(&mut self, tag: &str, rules: &[AclRule]) -> Result<u32, String> {
+                self.0.lock().unwrap().acl_replace(tag, rules)
+            }
+            fn acl_apply(&mut self, interface: &str, tag: &str) -> Result<(), String> {
+                self.0.lock().unwrap().acl_apply(interface, tag)
+            }
+            fn nat44_interface_feature(&mut self, f: &Nat44Feature) -> Result<(), String> {
+                self.0.lock().unwrap().nat44_interface_feature(f)
+            }
+            fn nat44_static_mapping(&mut self, m: &Nat44Mapping) -> Result<(), String> {
+                self.0.lock().unwrap().nat44_static_mapping(m)
+            }
+            fn ikev2(&mut self, op: &Ikev2Op) -> Result<(), String> {
+                self.0.lock().unwrap().ikev2(op)
+            }
+            fn vrrp_vr(&mut self, vr: &VrrpVr) -> Result<(), String> {
+                self.0.lock().unwrap().vrrp_vr(vr)
+            }
+            fn sw_interface_dump(&mut self) -> Result<Vec<(u32, String)>, String> {
+                self.0.lock().unwrap().sw_interface_dump()
+            }
+        }
+        let ops = Arc::new(Mutex::new(FakeVppApiOps::default()));
+        let mut target = make_target(
+            dir.path(),
+            boxed(FakeRunner::new()),
+            Box::new(SharedOps(ops.clone())),
+            DataPlane::VppDpdk,
+        );
+        let plan = EdgePlan {
+            vpp_api: vec![
+                "acl fw-r1 deny src 192.168.1.0/24 sport any dst 203.0.113.0/24 proto 6 dport 80-80".to_string(),
+                "acl fw-r1 permit src any sport any dst any proto any dport any".to_string(),
+                "acl-apply GigabitEthernet0/9/0 input fw-r1".to_string(),
+                "nat44 interface feature GigabitEthernet0/8/0 out".to_string(),
+                "nat44 static-mapping proto 6 external 203.0.113.2:8080 local 192.168.1.10:80".to_string(),
+                "nat44 static-mapping local 192.168.1.10 external 203.0.113.2".to_string(),
+                "ikev2 profile add tunnel-3".to_string(),
+                "ikev2 profile set tunnel-3 auth shared-key shared-secret".to_string(),
+                "ikev2 initiate tunnel-3".to_string(),
+                "vrrp vr add interface GigabitEthernet0/8/0 vr-id 51 priority 110 interval 100 virtual-ip 203.0.113.1 preempt true accept false".to_string(),
+                // Multilink-owned lines in the same plan:
+                // never dispatched here.
+                "acl ml-r1 permit src any sport any dst 8.8.8.8/32 proto any dport any".to_string(),
+                "multilink link add pci:1 labels gold via 192.0.2.1 if GigabitEthernet0/8/0".to_string(),
+                "multilink policy rule r1 priority 10 acl ml-r1 fallback drop order priority attach lan-rx override-default-route false class default groups g".to_string(),
+            ],
+            ..Default::default()
+        };
+        target.apply_full(&plan).unwrap();
+        let calls = ops.lock().unwrap().calls.clone();
+        // Both fw-r1 rules went in ONE replace.
+        assert!(
+            calls.contains(&"acl_replace fw-r1 rules=2".to_string()),
+            "{calls:?}"
+        );
+        assert!(calls.contains(&"acl_apply GigabitEthernet0/9/0 fw-r1".to_string()));
+        assert!(calls
+            .iter()
+            .any(|c| c.starts_with("nat44_interface_feature")));
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|c| c.starts_with("nat44_static_mapping"))
+                .count(),
+            2
+        );
+        assert_eq!(calls.iter().filter(|c| c.starts_with("ikev2")).count(), 3);
+        assert!(calls.iter().any(|c| c.starts_with("vrrp_vr")));
+        // The tag-prefix boundary: nothing multilink-owned
+        // was dispatched.
+        assert!(!calls.iter().any(|c| c.contains("ml-r1")), "{calls:?}");
+        assert!(!calls.iter().any(|c| c.contains("multilink")), "{calls:?}");
+    }
+
+    #[test]
+    fn vpp_api_malformed_lines_are_errors_never_skips() {
+        let dir = tempfile::tempdir().unwrap();
+        for line in [
+            "acl-apply onlyone",
+            "frobnicate the lot",
+            "nat44 static-mapping sideways",
+        ] {
+            let mut target = make_target(
+                dir.path(),
+                boxed(FakeRunner::new()),
+                Box::new(FakeVppApiOps::default()),
+                DataPlane::VppDpdk,
+            );
+            let plan = EdgePlan {
+                vpp_api: vec![line.to_string()],
+                ..Default::default()
+            };
+            let err = target.apply_full(&plan).unwrap_err();
+            assert!(err.contains("unparseable"), "{line}: {err}");
+        }
+    }
+
+    #[test]
+    fn prod_ops_report_the_ed03_remainder_loudly() {
+        let mut ops = ProdVppApiOps::new("/nonexistent/api.sock");
+        let err = ops
+            .nat44_interface_feature(&Nat44Feature {
+                interface: "loop0".to_string(),
+                direction: "out".to_string(),
+            })
+            .unwrap_err();
+        assert!(err.contains("ED-03"), "{err}");
+        let err = ops
+            .vrrp_vr(&VrrpVr {
+                interface: "loop0".to_string(),
+                vr_id: "1".to_string(),
+                priority: "100".to_string(),
+                interval: "100".to_string(),
+                virtual_ip: "192.0.2.1".to_string(),
+                preempt: "true".to_string(),
+                accept: "false".to_string(),
+            })
+            .unwrap_err();
+        assert!(err.contains("ED-03"), "{err}");
+    }
+
+    // -- interface names ------------------------------------
+
+    #[test]
+    fn interface_names_precedence_records_then_dump_then_placeholder() {
+        let dir = tempfile::tempdir().unwrap();
+        let ops = FakeVppApiOps {
+            dump_result: Ok(vec![(3, "GigabitEthernet0/8/0".to_string())]),
+            ..Default::default()
+        };
+        let mut target = make_target(
+            dir.path(),
+            boxed(FakeRunner::new()),
+            Box::new(ops),
+            DataPlane::VppDpdk,
+        );
+        target.register_interface("pci:0000:00:08.0", "GigabitEthernet0/8/0");
+        let names = target.interface_names(&[
+            "pci:0000:00:08.0".to_string(),
+            "pci:0000:00:09.0".to_string(),
+        ]);
+        // The record beats the placeholder convention.
+        assert_eq!(names["pci:0000:00:08.0"], "GigabitEthernet0/8/0");
+        // No record: the placeholder convention.
+        assert_eq!(names["pci:0000:00:09.0"], "pci-0000-00-09-0");
+        // The dump refreshed the name->index records.
+        let book = NameBook::load(dir.path());
+        assert_eq!(book.indexes.get("GigabitEthernet0/8/0"), Some(&3));
+
+        // A failing dump falls through silently to the
+        // records/placeholder (the trait is infallible).
+        let ops = FakeVppApiOps {
+            dump_result: Err("socket gone".to_string()),
+            ..Default::default()
+        };
+        let mut target = make_target(
+            dir.path(),
+            boxed(FakeRunner::new()),
+            Box::new(ops),
+            DataPlane::VppDpdk,
+        );
+        let names = target.interface_names(&["pci:0000:00:08.0".to_string()]);
+        assert_eq!(names["pci:0000:00:08.0"], "GigabitEthernet0/8/0");
+
+        // Kernel planes never dump.
+        let mut target = make_target(
+            dir.path(),
+            boxed(FakeRunner::new()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::Kernel,
+        );
+        let names = target.interface_names(&["pci:0000:00:08.0".to_string()]);
+        assert_eq!(names["pci:0000:00:08.0"], "GigabitEthernet0/8/0");
+    }
+
+    // -- engine level ----------------------------------------
+
+    fn iface(dev_id: &str, addr: &str) -> serde_json::Value {
+        json!({
+            "entity": "interfaces", "message": "add-interface",
+            "params": {
+                "dev_id": dev_id, "deviceType": "dpdk", "type": "WAN",
+                "addr": addr, "isAssigned": true,
+            },
+        })
+    }
+
+    fn engine_with(dir: &Path, runner: SharedRunner) -> SyncEngine {
+        let cfg = cfg_for(dir);
+        let target = RealTarget::new(
+            Box::new(runner),
+            Box::new(FakeVppApiOps::default()),
+            dir,
+            cfg,
+            ControlPlane::Frr,
+            DataPlane::VppDpdk,
+            None,
+        )
+        .unwrap();
+        SyncEngine::with_options_and_target(
+            dir,
+            ControlPlane::Frr,
+            DataPlane::VppDpdk,
+            Box::new(target),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn engine_first_sync_full_second_noop_then_smart_delta() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner::default();
+        let engine = engine_with(dir.path(), runner.clone());
+        let set = vec![iface("pci:0000:00:08.0", "10.0.0.1/24")];
+        let report = engine.sync(&set, false).unwrap();
+        assert_eq!(report.mode, SyncMode::Full);
+        let after_first = runner.calls().len();
+        assert!(after_first > 0);
+        // The file record moved (store-last succeeded).
+        assert!(dir.path().join("plan-current.txt").exists());
+
+        let report = engine.sync(&set, false).unwrap();
+        assert_eq!(report.mode, SyncMode::Noop);
+        assert_eq!(
+            runner.calls().len(),
+            after_first,
+            "a noop must not run any command"
+        );
+
+        let changed = vec![iface("pci:0000:00:08.0", "10.0.0.2/24")];
+        let report = engine.sync(&changed, false).unwrap();
+        assert_eq!(report.mode, SyncMode::Smart);
+        assert!(runner.calls().len() > after_first);
+    }
+
+    #[test]
+    fn engine_delta_failure_rolls_back_with_the_old_plans_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner::default();
+        let engine = engine_with(dir.path(), runner.clone());
+        let set = vec![iface("pci:0000:00:08.0", "10.0.0.1/24")];
+        engine.sync(&set, false).unwrap();
+        let before = runner.calls().len();
+        // The new address's commands fail; the old plan's
+        // do not.
+        runner.fail_on("10.0.0.2");
+        let changed = vec![iface("pci:0000:00:08.0", "10.0.0.2/24")];
+        let err = engine.sync(&changed, false).unwrap_err();
+        assert!(err.contains("previous plan restored"), "{err}");
+        let rollback_calls = &runner.calls()[before..];
+        assert!(
+            rollback_calls
+                .iter()
+                .any(|(argv, _)| argv.join(" ").contains("10.0.0.1")),
+            "rollback must re-issue the OLD plan's commands: {rollback_calls:?}"
+        );
+        let state = engine.applier().applied_state().unwrap().unwrap();
+        assert!(!state.failed);
+        assert_eq!(state.requests, set);
+    }
+
+    #[test]
+    fn engine_total_failure_marks_the_state_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner::default();
+        let engine = engine_with(dir.path(), runner.clone());
+        let set = vec![iface("pci:0000:00:08.0", "10.0.0.1/24")];
+        engine.sync(&set, false).unwrap();
+        // Every interface command fails now: delta,
+        // rollback and the escalated full sync all fail.
+        runner.fail_on("set interface");
+        let changed = vec![iface("pci:0000:00:08.0", "10.0.0.2/24")];
+        let err = engine.sync(&changed, false).unwrap_err();
+        assert!(err.contains("full sync"), "{err}");
+        let state = engine.applier().applied_state().unwrap().unwrap();
+        assert!(state.failed, "a total failure persists failed:true");
+    }
+}

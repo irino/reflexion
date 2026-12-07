@@ -11,12 +11,13 @@ LICENSING / Phase 5 設計・multilink 設計 / golden-master-decisions）、
 第一者ソースのマーカー grep、および flexiWAN 6.5.1 ドキュメントの
 全ページ走査（ドキュメントサイト側の COVERAGE.md）です。
 
-件数: Backend 3、Frontend 4、Agent 7、Edge・データプレーン 16、
-Multilink 6、運用・デプロイ 9、プロジェクト・ライセンス 4、合計49件
+件数: Backend 3、Frontend 4、Agent 7、Edge・データプレーン 14、
+Multilink 6、運用・デプロイ 9、プロジェクト・ライセンス 4、合計47件
 （2026-12-06 に PP-01／PP-03／PP-06 を解決済みへ移動し、PP-05／PP-08 を
 クローズ、PP-09 を追加。同日 BE-02、BE-04、BE-07、BE-06、AG-02、ED-06、
-ML-05、AG-01 も解決済みへ移動）。
-Edge 側の大部分を塞いでいるのは **ED-01**（汎用実 PlanTarget の不在）です。
+ML-05、AG-01、ED-01、ED-12 も解決済みへ移動）。
+Edge 側の大部分を塞いでいた **ED-01**（汎用実 PlanTarget の不在）は
+パッチ39で解決し、残るのは実 VM での実地実行（ED-02）です。
 
 凡例: 「解除条件」は項目を閉じる最小の一手。`intentional-deviation`
 は意図的な差異（再発見防止のため記載）。
@@ -47,24 +48,22 @@ Edge 側の大部分を塞いでいるのは **ED-01**（汎用実 PlanTarget �
 | AG-05 | `configure` ツリー未実装（intentional-deviation） | router interfaces/span、pppoe、jobs update は理由を表示して非対応。宣言的 sync の所有面への第二の書き手を作らない設計判断 | 設計判断の reversal 以外になし |
 | AG-06 | 欠けているサブシステム（intentional-deviation） | applications（コンテナ add-on）、LTE/WiFi の所有、接続回復 netplan ウォッチドッグがない。関連オプションは「適用不可」と報告する | add-on／モデム／ウォッチドッグの製品要件 |
 | AG-07 | `cli` はオフラインのみ等 | `cli inject_requests` は変換・検証だけで実デーモンへ適用しない（Pyro RPC がない）。`daemon -c/-d` は受理のみ。`dump` は原典の約100プローブと保持3世代を再現していない | 実デーモン注入や完全 fwdump 互換の運用要件 |
-| AG-08 | LTE／Linux 所有デバイスは注記のみ | `add-interface` の LTE/WiFi と `add-lte` は plan の注記止まりで、ホスト側モデム設定を行う適用層がない（ED-01 と連動） | 実 PlanTarget＋モデムツールの決定 |
+| AG-08 | LTE／Linux 所有デバイスは注記のみ | `add-interface` の LTE/WiFi と `add-lte` は plan の注記止まりで、ホスト側モデム設定を行う適用層がない（実 PlanTarget はパッチ39で入ったがモデム設定はその節にない） | モデムツールの決定 |
 | AG-09 | 実読み取り verb の残り | パッチ38で実装済み：`get-device-os-routes`（`ip -json route`）、`get-device-logs`（ホワイトリスト済み filter の journal 読み、未対応 filter はエラー）、`get-bgp-status`（FRR 面は vtysh 通過）。`reset-lte`／`modify-lte-pin` は偽成功をやめエラー化。残り：VPP 面のパケットトレース（実 VPP 検証済み手順＋非同期収集設計が必要、現状は未実装エラー）、zebra-rs 面の BGP 状態（検証済み vtyctl surface が必要、Phase 6）、モデム搭載ホストでの LTE/WiFi verb（AG-08 のモデムツールと一体） | トレースは Phase 6 の実 VPP 検証、zebra-rs BGP は vtyctl surface の検証、LTE/WiFi は AG-08 |
 
 ## Edge・データプレーン
 
 | ID | 項目 | 現状と理由 | 解除条件 |
 |---|---|---|---|
-| ED-01 | ★汎用実 PlanTarget がない | 既定の sync エンジンは `FileTarget`（plan テキスト保存＋プレースホルダ名前解決）だけ。`vpp_cli`／汎用 `vpp_api`／`frr_config`／`routing_yaml`／`host_config`／`host_commands` を実機へ実行するターゲットがない。MultilinkTarget は multilink 節専用 | Phase 6 として実 VM で実装 |
 | ED-02 | 実トラフィック／実 VM 検証（Phase 6） | 傘項目。(a) 転送・NAT・トンネルの通し、(b) multilink のカウンタ増減・品質再選択・キャリアダウン切替、(c) DPDK PMD バインド（vm-nic）、(d) FRR のライブ投入＋読み戻し、(e) `FRR_NAME_PREFIX` の実機照合、(f) zebra-rs の静的経路以外の読み戻し、(g) zebra-rs apt の通し、(h) Edge Ansible の通し（2026-12-05 に初回実行済みで 15/16 のバグを修正。残りはデータプレーン系）。サンドボックスでは tap 作成とパケット注入が塞がれていた | LAN 対向（第2 VM／ホスト）、PCI パススルー設定、Phase 6 の実行時間 |
-| ED-03 | 汎用 VPP バイナリ API クライアント | 固定 VPP の `.api.json` から生成する方針は決定済みだが、実在するのは fwabf 専用クライアントのみ。汎用 `vpp_api`（ACL/NAT44）の実行器も vppctl バッチ実行器もない | ED-01 の実装 |
-| ED-04 | zebra-rs の一文書適用＋読み戻し | `routing_yaml`＋`system_config` を1文書に組んで `vtyctl apply --filename` し、読み戻しで検証する実ターゲットがない。ライブ確認は静的経路のみ。OSPF/BGP/prefix/policy と注記落ちするノブは未検証 | VM で `--plane zebrars` の ED-01/02 |
+| ED-03 | 汎用 VPP バイナリ API クライアント | `.api.json` から生成する方針は決定済み。パッチ39で実ターゲットの型付き seam（`VppApiOps`）と ACL 系（`acl_add_replace` 符号化の汎用化＋acl-apply）と vppctl 実行器は入ったが、生成クライアント自体は未構築で、nat44／ikev2／vrrp（と qos／lan-nat）は型付き操作まで変換され seam で「ED-03 待ち」の明示エラーを返す | nat44/ikev2/vrrp 系の生成スライス |
+| ED-04 | zebra-rs のライブ検証は静的経路のみ | 一文書適用＋読み戻しはパッチ39で実装済み（`system_config`＋`routing_yaml` を1文書に組み fsync+rename で stage、`vtyctl apply --filename`、`show running-config` 読み戻しでトップレベル行の存在を検証。フェイクによる単体検証済み）。残るのはライブ半分のみ: OSPF/BGP/prefix/policy と注記落ちするノブは実 zebra-rs で未読み戻し | ED-02f（VM で `--plane zebrars` の通し） |
 | ED-05 | zebra-rs apt の通し未確認 | サンドボックスではプロキシ都合で apt 取得できず .deb 直取得で検証。playbook の keyring＋deb822＋pin の通しは実 VM 未実施 | VM で `edge_control_plane=zebrars` の Ansible 実行 |
 | ED-07 | カーネル系の QoS／multilink | kernel／cradle では QoS と multilink は生成されず、行数が plan の注記に入るだけ。tc への写像は未設計 | tc 写像の設計＋実装スライス |
 | ED-08 | cradle は有効化のみ | plan は eBPF 有効化（`system_config`）だけ。SRv6/EVPN 等の cradle ネイティブな verb 配線はなく、IPsec トンネルの cradle 形もない | 方式決定（SRv6/VXLAN 中心か XFRM 併用か）＋変換スライス |
 | ED-09 | SRv6 の先送り | 2026-12-01 本人決定で対象外。zebra-rs の seg6 経路が linux-cp を通るかも未検証。cradle tee と linux-cp の同時有効化は禁止のまま | SRv6 を使う要件が出たら |
 | ED-10 | カーネル系 IKEv2 は注記のみ | VPP 系の IKEv2 変換は実装済みだが、カーネル系は IKE デーモン連携がなく注記のみ。VPP 系でも証明書ファイルの配置は適用層（ED-01）待ち | IKE デーモン選定＋ホスト設定の描画 |
 | ED-11 | アプリ識別が未設計 | アプリ分類ルールは全プレーンで注記落ち。分類はデータプレーン外（agent 側＋マーキング）という位置づけだが、その設計・実装がない | agent 側分類＋マーキングの別途設計 |
-| ED-12 | 実 `sw_interface_dump` 名前解決は multilink 経路のみ | MultilinkTarget は VPP へ問い合わせて実解決するが、既定経路（ED-01）はプレースホルダ規則のみ | ED-01 で multilink 経路の解決を汎用化 |
 | ED-13 | VPP 再起動時の再投入なし | 設計では agent が VPP 異常終了を検知して保存済み plan を再投入する想定だが、ウォッチドッグは未発見（不在証拠ベース、要確認） | ED-01 の後、ソケット監視＋全再適用ループ |
 | ED-14 | FRR ライブ検証の不足 | サンドボックスでは権限不足で FRR デーモンを起動できず、生成設定のライブ投入＋読み戻しは未記録（`vtysh -C` の構文受理まで） | VM の FRR へ生成済み OSPF＋静的設定を投入し読み戻す |
 | ED-15 | リンクモニタの Edge 実装なし | Backend はリンクモニタ文書を持つが、変換 verb がなく、agent に WAN リンク監視（プローブと状態報告）がない | 監視設計（対象・間隔・報告先）＋変換と実行時（ML-07 と関連） |
@@ -259,3 +258,52 @@ loopback と devId なしを除外し、devId で重複を除き、
 §3（日英）を更新。サンドボックスの agent_e2e はフォール
 バック経路を通る（このホストは `lo` と仮想インタフェース
 のみ）。
+同日さらに ED-01（汎用実 PlanTarget の不在）を解決: パッチ39 で
+`edge/agent/src/realtarget.rs` に汎用実ターゲットを実装し、
+コード完成＋単体検証済みとした。全セクションに2つの seam
+（プロセス実行の `CommandRunner`、VPP バイナリ API の
+`VppApiOps`）越しの実行器が入った: host_commands はカーネル系で
+最初に argv 実行（File exists は成功扱い。差分は機械的な逆操作化
+＋nft テーブル `ip reflexion` の flush-and-rebuild）、vpp_cli は
+vppctl で1行ずつ（出力のエラーマーカーで判定）、vpp_api は型付き
+操作へディスパッチ（ACL 系は fwabf の符号化を汎用化して実装。
+`multilink ...` 行と `acl ml-*` は合成した MultilinkTarget が所有し
+タグ接頭辞の境界を単体テストで固定。不正な行は黙って落とさず
+エラー）、frr_config は stage＋`vtysh -f -C` 検証（デーモンに触れる
+前に中断）→`-c` 列の一括投入→成功後のみ `write`（差分の撤回は
+`negate_frr` による機械的な否定化）、zebra-rs は ED-04 の一文書
+適用＋読み戻し、host_config は設定可能なシンク（既定
+`/etc/dhcp/dhcpd.conf`）へ fsync+rename で書き単体が存在する
+場合のみ reload、FileTarget の保存は最後（物理適用が全て成功
+した時だけ記録が進む）。差分は状態を持つセクションを結果プラン
+へ収束させ、失敗時は名前帳とターゲット所有ファイルを復元する
+（multilink 部品は自身を snapshot 復元）。配線は
+`SyncEngine::with_options_and_target`（旧 `with_target` の
+プレーン固定は両コンストラクタの再基底化で是正）、
+`--target file|real`（既定 file、不正値はエラー）、デーモンは
+Applier を先に作り適用済み状態から MultilinkState を復元して
+ApiTransport 上の MultilinkTarget を合成する。simulate は
+FileTarget のまま。Edge Ansible の agent ユニットは
+`--target real` を渡す。テストはフェイク先行（実行器ごとの
+argv 列の固定、zebra の組立と読み戻しの一致／不一致、
+host_config のシンク／復元／空での切り捨て、host_commands の
+逆操作化と nft 再構築、vpp_api のゴールデン行、名前解決の
+優先順位、エンジン水準の full／noop（ランナ呼び出しゼロ）／
+smart／ロールバック／全失敗（failed:true の永続化））。
+実 VM での実地実行は ED-02 に残る — 実 VPP／FRR／zebra-rs に
+対しては一切実行していない。
+同日さらに ED-12（実 `sw_interface_dump` 名前解決は multilink
+経路のみ）を解決: ただし前提の是正つき。multilink 経路は
+dump による dev_id 解決をしていなかった — `MultilinkTarget` の
+`interface_names` は登録済み名の記録をプレースホルダに重ねる
+だけで、実 `sw_interface_dump` は fwabf トランスポート側
+（multilink の名前→index 解決用）にあった。パッチ39で汎用化
+したのはそのトランスポートの dump を実ターゲットの解決連鎖へ
+組み込んだこと: プレースホルダ＜永続化した NameBook 記録
+（dev_id⇔名前、名前→index。状態ディレクトリの
+`name-book.json` に保存し、agent が登録したインタフェースと
+dump の一致から蓄積）＜`VppApiOps` 経由の実
+`sw_interface_dump`（カーネル系では実施しない。呼び出し毎に
+1回。トレイトが infallible のため dump の失敗は記録／
+プレースホルダへ黙ってフォールバック）。優先順位と失敗時
+フォールバックは単体検証済み。

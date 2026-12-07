@@ -33,11 +33,12 @@ How to read an entry:
   check. Do not act on them blindly.
 
 Counts (2026-12-05; updated 2026-12-06): Backend 3, Frontend 4,
-Agent 7, Edge and dataplane 16, Multilink 6, Deployment and
-operations 9, Project/process and licensing 4 — 49 open entries,
+Agent 7, Edge and dataplane 14, Multilink 6, Deployment and
+operations 9, Project/process and licensing 4 — 47 open entries,
 plus a resolved appendix. The item that gates almost everything else on the
-edge side is **ED-01** (no generic real PlanTarget: the shipped
-daemon persists plans through `FileTarget` only).
+edge side was **ED-01** (no generic real PlanTarget), resolved by
+patch 39 — what remains on the edge side is its live execution on
+the VM, **ED-02**.
 
 ---
 
@@ -152,10 +153,10 @@ daemon persists plans through `FileTarget` only).
 ### AG-08 — LTE / Linux-owned device types are notes-only in the translator
 - Missing: `add-interface` with LTE/WiFi (Linux-owned) deviceType, and `add-lte`, produce plan
   `notes` ("deferred to a later slice" / "modem is configured on the host by the applier") — but
-  no applier currently performs that host configuration (see ED-01: the generic real target doesn't exist).
+  no applier currently performs that host configuration (the generic real target exists since patch 39 / ED-01, but modem configuration is not one of its sections).
 - Evidence: `edge/agent/src/edge.rs:494` "deviceType {device_type} is Linux-owned; deferred to a later slice"; `edge.rs` `add_lte` note (~3156); module doc "notes: decisions… (deferred device types, DHCP direction, lifecycle verbs)".
 - Why deferred: LTE/WiFi stay kernel-owned by design (tap to VPP); host-side modem config was left to a future applier.
-- Unblocks: The real PlanTarget work (ED-01) plus modem tooling decisions.
+- Unblocks: Modem tooling decisions, now that the real PlanTarget exists (ED-01, patch 39).
 - Confidence: high.
 
 ---
@@ -170,19 +171,6 @@ daemon persists plans through `FileTarget` only).
 - Confidence: high.
 
 ## Edge and dataplane
-
-### ED-01 — Generic real PlanTarget does not exist: only FileTarget (+ MultilinkTarget for multilink lines) ★ core item
-- Missing: The default sync engine (`SyncEngine::with_options`, used by `run`) is built on
-  `FileTarget`, which only persists `plan-current.txt` (stage+fsync+rename) and resolves interface
-  names by a placeholder convention (`dev_id` with `:`/`.` → `-`). There is no target that executes
-  a plan's `vpp_cli` lines, generic `vpp_api` lines (ACL plugin / NAT44), `frr_config`,
-  `routing_yaml`/`system_config`, `host_config`, or `host_commands` against a live system.
-  `MultilinkTarget` is real but only for the multilink section, delegating all other sections to its
-  inner `FileTarget`.
-- Evidence: `edge/agent/src/sync.rs` FileTarget + trait doc — "the seam the VPP binary-API / vtysh target plugs into later"; `docs/internal-design.md` §4 `sync.rs` — "`FileTarget` is the bundled target… the seam the physical targets plug into"; phase5-design §11.6 "the physical targets (…) go in together with Phase 6"; phase5-design final leftover list "a physical PlanTarget for each section (VPP binary API, vtysh, vtyctl apply, host command execution)".
-- Why deferred: Phase 5 built translator + engine + multilink target in-sandbox; physical targets were explicitly Phase 6 work.
-- Unblocks: Phase 6 implementation time on a real VM (ED-02).
-- Confidence: high.
 
 ### ED-02 — Real-traffic / real-VM validation (Phase 6) — the umbrella open item ★ core item
 - Missing, as sub-items (all need a real VM/hardware, most need a LAN peer the current VM lacks —
@@ -212,25 +200,35 @@ daemon persists plans through `FileTarget` only).
 
 ### ED-03 — Generic VPP binary-API generated client (beyond multilink) not built
 - Missing: The 2026-12-02 decision was to generate a client from the pinned VPP's `.api.json`
-  (only the commands used) with a hand-written Unix-socket transport. What exists today is only
-  the fwabf-specific client (`vppapi.rs`/`fwabf.rs`, for the multilink plugin, incl. its
-  `sw_interface_dump` call). The plan's generic `vpp_api` section (ACL/NAT44 operations rendered
-  as text lines) has no executor, and `vpp_cli` lines have no vppctl-batch executor either.
-- Evidence: phase5-design §11 item 2 + §11.6; PLAN §5.48 (decision B) vs §5.49 "the remaining applier work is the physical PlanTarget (VPP binary-API client generation + vtysh application + host_config application)"; `docs/internal-design.md` §4 (`multilink.rs`/`vppapi.rs` are the only VPP-API client described).
-- Why deferred: Same Phase 6 coupling as ED-01.
-- Unblocks: ED-01 implementation; the .api.json generation approach is already decided.
+  (only the commands used) with a hand-written Unix-socket transport. What exists today is the
+  fwabf-specific client (`vppapi.rs`/`fwabf.rs`, for the multilink plugin, incl. its
+  `sw_interface_dump` call) plus — since patch 39 (ED-01) — the real target's typed
+  [`VppApiOps`] seam in `edge/agent/src/realtarget.rs`, whose production implementation covers
+  the ACL family (create/replace via the generalised `acl_add_replace` encoding, plus
+  acl-apply) and `sw_interface_dump`. The generated client itself is still not built: the
+  `nat44`, `ikev2` and `vrrp` verb families (and the `qos` / `lan-nat` line families) parse
+  into typed operations but return an explicit "pending ED-03" error at the seam, so plans
+  using those verbs fail loudly instead of silently skipping them. (`vpp_cli` lines do have
+  an executor since patch 39: one `vppctl` invocation per line, output-scanned for the CLI's
+  error markers.)
+- Evidence: phase5-design §11 item 2 + §11.6; PLAN §5.48 (decision B) vs §5.49 "the remaining applier work is the physical PlanTarget (VPP binary-API client generation + vtysh application + host_config application)"; `docs/internal-design.md` §4 (`multilink.rs`/`vppapi.rs` are the only VPP-API client described); patch 39 (`realtarget.rs` `ProdVppApiOps`).
+- Why deferred: Same Phase 6 coupling as ED-01; patch 39 landed the seam and the ACL family, the generation step itself remains.
+- Unblocks: The .api.json generation slice for the nat44/ikev2/vrrp (+ qos/lan-nat) families; the approach is already decided.
 - Confidence: high.
 
-### ED-04 — zebra-rs targets: `system_config` / `routing_yaml` one-document apply + readback not built, and only a static route ever verified live
-- Missing: (a) No real target assembles `routing_yaml` (+ `system_config` for cradle) into one
-  document, runs `vtyctl apply --filename`, and verifies by `show running-config` readback.
-  (b) Live verification to date covers only a static-route YAML; OSPF, BGP, prefix-set/policy,
-  and the un-mappable knobs that the translator drops to `notes` (send-community, keepalive,
-  multipath-relax, priority, custom lines, route-map redistribution) have never been read back
-  on a real zebra-rs.
-- Evidence: PLAN §5.50 "cross-checking the YAML form on real hardware… is Phase 6"; §5.52 + phase5-design §12.2 (static route applied + read back in a 26.04 container; "readback is required, because the apply exit code alone cannot decide the result"); phase5-design §11.7 "cross-checking on real hardware is Phase 6".
+### ED-04 — zebra-rs targets: only a static route ever verified live (the one-document apply + readback is implemented)
+- Missing: Only the live half. Live verification to date covers only a static-route YAML;
+  OSPF, BGP, prefix-set/policy, and the un-mappable knobs that the translator drops to
+  `notes` (send-community, keepalive, multipath-relax, priority, custom lines, route-map
+  redistribution) have never been read back on a real zebra-rs.
+- Implemented (patch 39, with ED-01): the real target assembles `system_config` +
+  `routing_yaml` into ONE document, stages it with fsync+rename, runs
+  `vtyctl apply --filename`, and verifies by `vtyctl vtysh -c 'show running-config'`
+  readback — the document's normalised top-level lines must all be present, else the
+  apply fails (unit-verified with a fake runner, incl. the mismatch case).
+- Evidence: PLAN §5.50 "cross-checking the YAML form on real hardware… is Phase 6"; §5.52 + phase5-design §12.2 (static route applied + read back in a 26.04 container; "readback is required, because the apply exit code alone cannot decide the result"); phase5-design §11.7 "cross-checking on real hardware is Phase 6"; patch 39 (`realtarget.rs` `exec_zebra`).
 - Why deferred: Container verification was the Muse-side limit; full readback needs the VM.
-- Unblocks: ED-01/ED-02 with `--plane zebrars` on the VM.
+- Unblocks: ED-02f — a `--plane zebrars` run on the VM exercising OSPF/BGP/prefix/policy YAML.
 - Confidence: high.
 
 ### ED-05 — zebra-rs apt-repo: end-to-end `apt` install on a real VM not yet confirmed
@@ -274,7 +272,7 @@ daemon persists plans through `FileTarget` only).
 - Missing: VPP-plane IKEv2 tunnels are fully translated (profile lines in `vpp_api`), but on
   kernel/cradle planes an ikev2 tunnel renders only a note — it needs a userspace IKE daemon
   (e.g. strongSwan) integration that doesn't exist. Also on the VPP plane, IKEv2 certificate
-  *files* are noted as "provisioned on the host by the applier" — and that applier doesn't exist yet (ED-01).
+  *files* are noted as "provisioned on the host by the applier" — the generic real target exists since patch 39 (ED-01) but certificate provisioning is not one of its executors yet.
 - Evidence: `edge/agent/src/edge.rs` (~1434) "ikev2 tunnels need a userspace IKE daemon on the kernel data plane; not generated"; (~1112) certificate-provisioning note; phase5-design §12.1 "ikev2 is… notes only".
 - Why deferred: PSK/none modes covered the base; IKE daemon coupling was left as a later slice (original slice-2 note).
 - Unblocks: IKE-daemon selection + host-command/config rendering for the kernel plane.
@@ -289,24 +287,13 @@ daemon persists plans through `FileTarget` only).
 - Unblocks: A separate design for agent-side classification/marking.
 - Confidence: high.
 
-### ED-12 — Real `sw_interface_dump` name resolution exists only on the multilink path
-- Missing: `MultilinkTarget::interface_names` does consult VPP (via `vppapi.rs`/`fwabf.rs`,
-  including a real `sw_interface_dump`) and merges over the FileTarget placeholder map, but the
-  *default* engine path (ED-01) still uses only the placeholder convention, and resolution for
-  the generic VPP/FRR sections (dev_id ↔ sw_if_index records, per design §11.5) is not a
-  standalone real target.
-- Evidence: `edge/agent/src/multilink.rs` `interface_names` (fallback + VPP merge); `sync.rs` FileTarget placeholder doc; phase5-design §11 item 5; `docs/internal-design.md` §4 `sync.rs`.
-- Why deferred: Real resolution arrived as a by-product of D5 multilink wiring, not as the general applier.
-- Unblocks: ED-01 (generalise the multilink path's resolution).
-- Confidence: needs coordinator check (exact merge semantics in `multilink.rs:991ff`).
-
 ### ED-13 — VPP-restart re-application / agent watchdog not present
 - Missing: The design says the agent should detect a VPP crash and re-apply its saved plan
   (original's watchdog + `_restore_vpp` equivalent). The Edge Ansible README flags this as
   "part of the applier work"; no such watchdog was found in the agent sources in this pass.
 - Evidence: phase5-design §2 "when the agent detects an abnormal VPP termination… it re-applies"; `ansible/edge/README.md` — "Re-applying the saved plan after a VPP restart is the agent's own job (VPP API socket watchdog, part of the applier work)".
-- Why deferred: Coupled to the missing real target (ED-01).
-- Unblocks: ED-01, then a socket-watch + full re-apply loop.
+- Why deferred: Was coupled to the missing real target (ED-01, resolved by patch 39); the watchdog itself was never sliced.
+- Unblocks: A socket-watch + full re-apply loop on top of the real target.
 - Confidence: needs coordinator check (absence-of-evidence finding).
 
 ### ED-14 — FRR live-daemon verification gap carries into the VM era
@@ -572,6 +559,8 @@ Do not re-add these. Each was closed by a later PLAN section / verify-full evide
 | BE-06: the Rust backend has no TLS listener (HTTPS is config-only) | Patch 31 (2026-12-06): native TLS, the option the maintainer chose and the fork's own design — the backend process itself terminates TLS (axum-server + rustls, no system OpenSSL), serving the same router on `httpsPort` (3443), so the device channel runs as WSS and the frontend/agent default `https://localhost:3443` is correct as shipped. Config keys are the fork's (`httpsCert` / `httpsCertKey`, env `HTTPS_CERT` / `HTTPS_CERT_KEY`); the fork's vendor-path defaults are not adopted — unset means *not configured* (HTTP only, logged), a set-but-broken pair (or only one of them set) fails startup naming the file, and a loaded pair enables HTTPS. The fork's redirect behaviour is mirrored: `shouldRedirectHttps` (base default true) makes the HTTP listener answer `307` to `https://<host>:<redirectHttpsPort>` (default 3443), exempting `/.well-known/acme-challenge`; false serves both listeners, as the fork's production profile does. The rustls server config pins the `ring` provider explicitly — the graph compiles in two providers and the process-default shortcut panics on the success path. Evidence: `backend/tests/tls.rs` (HTTPS serves the app, redirect on/off, a full device registration + WSS channel flow with real certificate verification against a fixture CA) plus the `tls` unit tests for the startup tri-state; the binary was also smoke-run in all three modes |
 | AG-02: `REFLEXION_AGENT_STATE` set by the units but never read by the agent | Patch 33 (2026-12-06): the agent now honours the variable. State-directory resolution order is `--state-dir`, then `REFLEXION_AGENT_STATE` (an empty value counts as unset), then `/var/lib/reflexion-agent` — so renaming the units' `StateDirectory` stays in step instead of silently desynchronising. Resolution order is unit-tested in `edge/agent/src/main.rs`; user guide §3/§5.2 (EN/JA) updated |
 | AG-01: registration sent placeholder interfaces instead of the host inventory | Patch 37 (2026-12-06): registration now sends the host's real inventory. `sysinfo::InterfaceInfo` gained a `dev_id` derived from the canonical sysfs path by the pure `dev_id_from_sysfs_path` (PCI with the function zero-padded to two hex digits — `0000:00:08.0` → `pci:0000:00:08.00` — USB chains, and the name-based VLAN overlay `vlan.<tag>.<parent devId>` over a PCI parent; USB parents and virtual interfaces get none, matching the original agent's skip rule). `client::registration_interfaces` builds the payload: loopback and devId-less interfaces excluded, devIds deduplicated, driver/MAC/MTU/link/IPv4/IPv6 reported, `deviceType` `vlan` or `dpdk`, no gateway/metric sent (so the backend classifies all reported interfaces as LAN — a known limitation), and `ip_list` from the surviving interfaces' distinct IPv4 addresses (cap 4; IPv6 fallback, then `127.0.0.1`). The list is never padded: exactly one usable interface registers as one. Only a host with zero usable interfaces falls back to the placeholder pair, with a warning on stderr. The load simulator keeps registering with the placeholder pair via an explicit entry point (`register_simulated`, empty inventory, no warning) — its wire payload is unchanged. `get-device-info` / `get-device-stats` re-probe per call and report the same real interfaces (placeholder pair under the fallback), since the backend compares channel-reported interfaces against the registered ones. Internal design §4 and user guide §3 (EN/JA) updated; the sandbox's agent_e2e exercises the fallback path (this host has only `lo` plus a virtual interface) |
+| ED-01: generic real PlanTarget does not exist (only FileTarget + MultilinkTarget for multilink lines) ★ core item | Patch 39 (2026-12-06): the generic real target is implemented in `edge/agent/src/realtarget.rs` and is code-complete and unit-verified. Every plan section has an executor behind two seams (`CommandRunner` for processes, `VppApiOps` for the VPP binary API): `host_commands` first on kernel/cradle planes (argv execution, "File exists" tolerated; deltas invert lines mechanically and flush-and-rebuild the `ip reflexion` nft table), `vpp_cli` via one `vppctl` invocation per line with output error-marker scanning, `vpp_api` parsed into typed ops (ACL family implemented over the fwabf transport's encodings; `multilink ...` and `acl ml-*` lines are owned by the composed MultilinkTarget, which converges from the whole plan — the tag-prefix boundary is unit-tested; malformed lines error, never skip), `frr_config` via vtysh (stage + `vtysh -f -C` validate before touching the daemon, one `-c` apply sequence, `write` only after success; delta retraction via the mechanical `negate_frr`), zebra-rs via the ED-04 one-document apply + readback, `host_config` staged-written to the configurable sink (default `/etc/dhcp/dhcpd.conf`) with reload only when the unit exists, and the FileTarget store LAST. Deltas converge stateful sections to the resulting plan; failure restores the name book and the target-owned files (the multilink component snapshots itself). Wiring: `SyncEngine::with_options_and_target` (the old `with_target` plane hard-coding is fixed by rebasing both constructors on it), `--target file|real` (default file; bad values error), the daemon builds the Applier first, restores `MultilinkState` from the applied state, and composes the MultilinkTarget over `ApiTransport`; `simulate` stays on FileTarget; the Edge Ansible agent unit passes `--target real`. Tests are fake-first: argv-sequence assertions per executor, zebra assembly + readback match/mismatch, host-config sink/rollback/truncation, host-command inversion and nft rebuild, vpp_api golden lines, name precedence, and engine-level full/noop (zero runner calls)/smart/rollback/total-failure (`failed:true` persisted). Scope boundary: live execution on the VM remains ED-02 — nothing here was run against a live VPP/FRR/zebra-rs |
+| ED-12: real `sw_interface_dump` name resolution exists only on the multilink path | Patch 39 (2026-12-06), with the premise correction: the multilink path never did dump-based dev_id resolution — `MultilinkTarget::interface_names` merges only its registered-name records over the placeholder map, and the real `sw_interface_dump` lived in the fwabf transports (`ApiTransport::interfaces`, used for multilink's name→index resolution). What patch 39 generalised is that transport dump into the real target's resolution chain: `RealTarget::interface_names` resolves placeholder < persisted NameBook records (`dev_id<->name`, `name->index`, stored as `name-book.json` in the state dir, populated from agent-registered interfaces and successful dump matches) < live `sw_interface_dump` via `VppApiOps` (skipped on kernel/cradle planes; one dump per call; dump errors fall through silently, as the trait is infallible). Unit-verified for precedence and the dump-error fallback |
 | ED-06: zebra-rs apt-repo patch version bump (26.12.1 / cradle-rs 1.1.10) confirmation ambiguous | Patch 34 (2026-12-06): confirmed against the pushed tree — `ansible/edge/group_vars/all.yml` at the pushed HEAD carries `zebrars_version: "26.12.1"` and `cradle_version: "1.1.10"`, and the user guide / Edge Ansible README agree. The bump did land in the final tree (the 22:03-generated patch file alone lacked it, but the versions were in the tree that was actually pushed); no re-bump was needed or done. The end-to-end `apt` install run itself remains ED-05 |
 | FE-03: desktop build not compile-verified in the Muse VM | Patch 36 (2026-12-06): resolved by CI evidence. Local verification in the Muse VM remains impossible (GTK/WebKit dev packages uninstallable — libzstd conflict), which is an environment property, not a code gap. The `desktop` job in `.github/workflows/frontend.yml` (Ubuntu runner; installs libgtk-3-dev / libwebkit2gtk-4.1-dev / libayatana-appindicator3-dev / librsvg2-dev; `cargo check --features desktop --all-targets`) ran green in workflow run #5 (2026-12-04, head `66d8880`, https://github.com/irino/reflexion/actions/runs/47342473864 — both `gates` and `desktop` jobs success), and the `frontend/` tree at that head is identical to the current pushed HEAD, so the green check covers today's frontend code. Scope of that verification: type-check of lib+bin+tests under `--features desktop`. It does not link a binary, run the app, or exercise `dx` desktop packaging; those remain unverified and are not claimed |
 | ML-05: PSK/IKEv2 transport loopbacks could be misclassified as switch BVIs in attach sets | Patch 35 (2026-12-06): `update_inventory` in `edge/agent/src/multilink.rs` now also treats `vxlan_tunnel*` bridge members as tunnel-bridge markers and classifies three ways — a `gre*`-bridged BVI is a tunnel loopback; a `vxlan_tunnel*`-bridged BVI is a tunnel loopback when it has an `lcp create` line (routing loopbacks and switch BVIs are always mirrored to Linux; the unencrypted mode's routing loopback is) and the new `IfKind::PeerTunnel` otherwise (the internal transport loopback is created with no Linux mirror), which `attach_set` never includes. Because the BVI classification is recomputed unconditionally, persisted state that recorded a transport loopback as a switch BVI self-repairs on the next converge; policies currently attached to transport loopbacks will be detached on the first fixed converge — that is the intended correction, matching the original's `peer-tunnel` exclusion. Downgrade caveat: adding the `PeerTunnel` variant means an older binary cannot read a state file containing it, relevant only on downgrade. Design doc §2.3 updated; covered by unit tests (PSK-shaped inventory, stale-state repair, unencrypted-mode loopback) and translator end-to-end tests over the PSK and IKEv2 fixtures |

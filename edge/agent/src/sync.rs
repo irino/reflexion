@@ -204,24 +204,44 @@ impl SyncEngine {
         plane: ControlPlane,
         dataplane: DataPlane,
     ) -> Result<Self, ApplyError> {
+        let target = FileTarget::new(&state_dir)?;
+        Self::with_options_and_target(state_dir, plane, dataplane, Box::new(target))
+    }
+
+    /// An engine over `state_dir` with a caller-provided
+    /// target and the given control and data planes — the
+    /// constructor the daemon's `--target real` path uses
+    /// (previously `with_target` silently forced the
+    /// FRR/VPP-DPDK planes regardless of the CLI selection).
+    pub fn with_options_and_target(
+        state_dir: impl AsRef<std::path::Path>,
+        plane: ControlPlane,
+        dataplane: DataPlane,
+        target: Box<dyn PlanTarget>,
+    ) -> Result<Self, ApplyError> {
         let applier = Applier::new(&state_dir)?;
-        let target = FileTarget::new(state_dir)?;
-        Ok(SyncEngine {
-            applier,
-            target: Mutex::new(Box::new(target)),
-            plane,
-            dataplane,
-        })
+        Ok(SyncEngine::from_parts(applier, plane, dataplane, target))
     }
 
     /// An engine with a caller-provided target (tests, and the
-    /// real dataplane target later).
+    /// real dataplane target later). The planes default to
+    /// FRR / VPP-DPDK; callers that selected other planes use
+    /// [`SyncEngine::with_options_and_target`].
     pub fn with_target(applier: Applier, target: Box<dyn PlanTarget>) -> Self {
+        SyncEngine::from_parts(applier, ControlPlane::Frr, DataPlane::VppDpdk, target)
+    }
+
+    fn from_parts(
+        applier: Applier,
+        plane: ControlPlane,
+        dataplane: DataPlane,
+        target: Box<dyn PlanTarget>,
+    ) -> Self {
         SyncEngine {
             applier,
             target: Mutex::new(target),
-            plane: ControlPlane::Frr,
-            dataplane: DataPlane::VppDpdk,
+            plane,
+            dataplane,
         }
     }
 

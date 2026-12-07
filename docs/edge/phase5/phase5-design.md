@@ -120,6 +120,8 @@ reflexion の適用層もこれに合わせる。
 
 エンジン部分は実装済み（agent crate の sync モジュール）。差分抽出（エンティティ単位＋プラン行単位）、smart／full の切替、ロールバックと failed 状態の永続化、増分 verb の畳み込みまで入り、物理適用は PlanTarget トレイトの seam に分離した。同梱の FileTarget は結果プランをファイルに保存する実装で、実物ターゲット（VPP バイナリ API の生成クライアント、vtysh 投入、host_config 適用）は Phase 6 と一体で入れる。名前解決は翻訳前に target へ問い合わせる形にした（add-interface 等は名前なしでは描画できないため）。
 
+**実装状況の更新（2026-12-06、パッチ39 / ED-01）:** 汎用実 PlanTarget は実装済み（agent crate の `realtarget` モジュール）。セクション実行器は次のとおり: host_commands はカーネル系で最初に argv 実行（差分は逆操作化＋nft の flush-and-rebuild）、vpp_cli は vppctl で1行ずつ（出力のエラーマーカーで判定）、vpp_api は型付き操作へディスパッチ（ACL 系は fwabf トランスポートのバイナリ API 符号化を汎用化。nat44／ikev2／vrrp は生成クライアント待ちとして ED-03 のエラーを明示的に返す。multilink 行と `acl ml-*` は合成した MultilinkTarget が所有）、frr_config は `vtysh -f -C` 検証→`-c` 列の一括投入→成功後のみ `write`（差分の撤回は機械的な否定化）、zebra-rs は system_config＋routing_yaml を1文書に組んで `vtyctl apply --filename` し `show running-config` の読み戻しでトップレベル行の存在を検証、host_config は既定シンク `/etc/dhcp/dhcpd.conf` へ fsync+rename で書き単体が存在する場合のみ reload、FileTarget の保存は最後（物理適用が全て成功した時だけ記録が進む）。名前解決はプレースホルダ＜永続化した NameBook 記録＜実 `sw_interface_dump` の優先順位に汎用化した（ED-12 解決）。デーモンは `--target file|real`（既定 file）で選択し、Edge Ansible の agent ユニットは `--target real` を渡す。コード完成＋単体検証済み（フェイク seam による実行器・エンジン試験）であり、実 VM での実地実行は ED-02 に残る。
+
 ### 11.7 制御プレーンの選択（2026-12-02 実装）
 
 FRR 前提だった変換層に ControlPlane（Frr／ZebraRs）を入れ、選択式にした。zebra-rs 向けは routing_yaml セクションに YAML（vtyctl apply 形式）を出す。形式は zebra-rs 本家の BDD フィクスチャで裏取りし、確認できないノブは注記に落とす。プランは plane を保持し、sync エンジンは plane 変更を検知して full sync を強制する。agent は --plane、Edge Ansible は edge_control_plane 変数で選ぶ。実機照合は Phase 6。
