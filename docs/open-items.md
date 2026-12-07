@@ -192,22 +192,48 @@ the VM, **ED-02**.
 - Unblocks: A LAN peer (second VM/host on the internal network), `vm-nic` PCI passthrough config, and Phase 6 run time.
 - Confidence: high for a–g; ED-02h = needs coordinator check (how much of the 2026-12-05 run closes it).
 
-### ED-03 — Generic VPP binary-API generated client (beyond multilink) not built
-- Missing: The 2026-12-02 decision was to generate a client from the pinned VPP's `.api.json`
-  (only the commands used) with a hand-written Unix-socket transport. What exists today is the
-  fwabf-specific client (`vppapi.rs`/`fwabf.rs`, for the multilink plugin, incl. its
-  `sw_interface_dump` call) plus — since patch 39 (ED-01) — the real target's typed
-  [`VppApiOps`] seam in `edge/agent/src/realtarget.rs`, whose production implementation covers
-  the ACL family (create/replace via the generalised `acl_add_replace` encoding, plus
-  acl-apply) and `sw_interface_dump`. The generated client itself is still not built: the
-  `nat44`, `ikev2` and `vrrp` verb families (and the `qos` / `lan-nat` line families) parse
-  into typed operations but return an explicit "pending ED-03" error at the seam, so plans
-  using those verbs fail loudly instead of silently skipping them. (`vpp_cli` lines do have
-  an executor since patch 39: one `vppctl` invocation per line, output-scanned for the CLI's
-  error markers.)
-- Evidence: phase5-design §11 item 2 + §11.6; PLAN §5.48 (decision B) vs §5.49 "the remaining applier work is the physical PlanTarget (VPP binary-API client generation + vtysh application + host_config application)"; `docs/internal-design.md` §4 (`multilink.rs`/`vppapi.rs` are the only VPP-API client described); patch 39 (`realtarget.rs` `ProdVppApiOps`).
-- Why deferred: Same Phase 6 coupling as ED-01; patch 39 landed the seam and the ACL family, the generation step itself remains.
-- Unblocks: The .api.json generation slice for the nat44/ikev2/vrrp (+ qos/lan-nat) families; the approach is already decided.
+### ED-03 — QoS / LAN-NAT on upstream VPP: no mapping exists; a strategy decision is open (the nat44/ikev2/vrrp generated client is built)
+- Resolved majority (patch 43, 2026-12-07): the generated-client slice for the `nat44`,
+  `ikev2` and `vrrp` families is built in `edge/agent/src/vppgen.rs` — typed body builders
+  transcribed from the pinned VPP's `.api.json` (message CRCs recorded in the module doc),
+  following the shape patch 39 established for the ACL family (the vendored api-gen generates
+  plugin-side types, not client encoders, so generation is by hand, byte-fixture-tested).
+  `ProdVppApiOps` now executes: `nat44_interface_add_del_feature` (in = NAT_IS_INSIDE,
+  out = NAT_IS_OUTSIDE), `nat44_add_del_static_mapping` (port-forward form STATIC; the
+  address-only 1:1 form STATIC|ADDR_ONLY; `ENTRY_ALREADY_EXISTS` tolerated for convergent
+  re-apply), the IKEv2 profile set (add/del, auth — shared-key, or RSA with the original's
+  remote-certificate path rule — id with the original's type table, traffic selectors with
+  the original's defaults, tunnel interface, responder for the `gateway` line, IKE/ESP
+  transforms with the original's algorithm tables, child-SA lifetime with the original's
+  jitter/handover constants, initiate), and VRRP (`vrrp_vr_add_del` then
+  `vrrp_vr_start_stop`, the original's sequence). Plans using those verbs no longer fail
+  with "pending ED-03". Three IKEv2 plan settings are fork-only messages with no upstream
+  counterpart (`ikev2_profile_replay_check_update`, `ikev2_set_ike_lifetime`,
+  `ikev2_set_pfs`): they are accepted with a loud journal note rather than failing every
+  IKEv2 tunnel over knobs the upstream dataplane does not expose. Unit-verified only
+  (byte fixtures + grammar/table tests); live execution on a real VPP remains ED-02.
+- Missing (the remaining decision): the `qos` and `lan-nat` line families have **no upstream
+  binary-API mapping to generate**. QoS in the original is an HQoS subsystem
+  (`fwqos.py`: scheduler hierarchies, egress maps, classifier policers, runtime-derived
+  per-interface bandwidth — the plan lines deliberately omit the derived parameters), and
+  the pinned upstream VPP ships no HQoS API at all (no `hqos.api.json` in the tree). LAN
+  NAT 1:1 in the original runs on the fork-only `nat44_1to1_add_del_acl_actions` /
+  `nat44_1to1_attach_detach_match_acls` messages (match ACLs + per-host actions), which do
+  not exist upstream; the plan lines are prefix→prefix, so an upstream rendering would have
+  to choose an approximation (per-host static-mapping expansion — unbounded for large
+  prefixes and missing the match-ACL scoping — the `det44` deterministic-NAT plugin, or a
+  reduced subset). Both families now fail with an explicit fork-divergence error naming
+  this, instead of the misleading "pending ED-03".
+- Evidence: phase5-design §11 item 2 + §11.6 (incl. the 2026-12-07 patch-43 update); PLAN
+  §5.48 (decision B); the pinned tree's `usr/share/vpp/api` (absence of `hqos.api.json` and
+  of any `nat44_1to1_*` message, checked 2026-12-07); the original's `fwqos.py` and
+  `fwtranslate_add_lan_nat_policy.py`; patch 43 (`vppgen.rs`, `realtarget.rs`
+  `ProdVppApiOps` / `fork_only_family`).
+- Why deferred: The decidable majority needed no decision and is done; the remainder is a
+  genuine product/engineering choice (approximate the fork's QoS/LAN-NAT semantics on
+  upstream primitives, with the approximation's limits stated, or declare both families
+  unsupported on upstream VPP and keep the explicit error).
+- Unblocks: A maintainer decision on the QoS / LAN-NAT strategy above.
 - Confidence: high.
 
 ### ED-04 — zebra-rs targets: only a static route ever verified live (the one-document apply + readback is implemented)

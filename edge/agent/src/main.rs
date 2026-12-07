@@ -520,7 +520,10 @@ fn build_engine(
     };
     let target = RealTarget::new(
         Box::new(SystemRunner),
-        Box::new(ProdVppApiOps::new(cfg.vpp_api_socket.clone())),
+        Box::new(
+            ProdVppApiOps::new(cfg.vpp_api_socket.clone())
+                .with_ikev2_cert_dir(cfg.state_dir.join("ikev2")),
+        ),
         &config.state_dir,
         cfg,
         plane,

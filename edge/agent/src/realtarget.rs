@@ -14,9 +14,13 @@
 //!   is scanned for the CLI's error markers);
 //! - `vpp_api` through the typed [`VppApiOps`] seam — the
 //!   ACL family is implemented over the fwabf transport's
-//!   binary-API encodings; `nat44` / `ikev2` / `vrrp` (and
-//!   the `qos` / `lan-nat` line families) fail loudly with
-//!   an ED-03 error until the generated client lands.
+//!   binary-API encodings, and the `nat44` / `ikev2` /
+//!   `vrrp` families over the generated-client slice in
+//!   [`vppgen`] (ED-03). The `qos` /
+//!   `lan-nat` line families fail loudly with a
+//!   fork-divergence error: the original implements them
+//!   through flexiWAN-fork-only mechanisms with no
+//!   upstream binary-API counterpart (ED-03 finding).
 //!   `multilink ...` lines and `acl ml-*` lines are *not*
 //!   dispatched here: the composed [`MultilinkTarget`]
 //!   owns them and converges them from the whole plan;
@@ -62,7 +66,8 @@ use crate::edge::{ControlPlane, DataPlane, EdgePlan};
 use crate::fwabf::{AclRule, ApiTransport, FwabfTransport};
 use crate::multilink::MultilinkTarget;
 use crate::sync::{FileTarget, PlanTarget};
-use crate::vppapi::{BeWriter, VppApiClient};
+use crate::vppapi::{BeWriter, VppApiClient, VppApiError};
+use crate::vppgen::{self, Ikev2Setting};
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
@@ -308,24 +313,43 @@ pub trait VppApiOps: Send {
     fn sw_interface_dump(&mut self) -> Result<Vec<(u32, String)>, String>;
 }
 
-/// The ED-03 remainder, stated at the seam: the generated
-/// binary-API client for these verbs is not built yet.
-fn ed03_pending(verb: &str) -> String {
+/// The `qos` / `lan-nat` remainder, stated at the seam
+/// (ED-03 finding): the original implements both through
+/// flexiWAN-fork-only mechanisms — HQoS machinery with
+/// no API in the pinned upstream VPP at all, and the
+/// fork-only `nat44_1to1_*` ACL-action messages — so
+/// there is no upstream binary-API encoding to generate.
+/// The error stays loud and names the divergence instead
+/// of silently skipping the lines.
+fn fork_only_family(verb: &str) -> String {
     format!(
-        "{verb}: not executable yet — the generated VPP binary-API client for this \
-         verb family is pending ED-03"
+        "{verb}: not executable on the pinned upstream VPP — the original implements \
+         this family through flexiWAN-fork-only mechanisms with no upstream \
+         binary-API counterpart (ED-03 finding in docs/open-items.md)"
     )
 }
+
+/// `VNET_API_ERROR_ENTRY_ALREADY_EXISTS` (the pinned
+/// tree's `vnet/error.h`). The real target's executors
+/// converge stateful sections by re-applying the whole
+/// resulting plan, so an add that finds its object
+/// already programmed is success, not failure.
+const RETVAL_ENTRY_ALREADY_EXISTS: i32 = -116;
+/// `VNET_API_ERROR_NO_SUCH_ENTRY` (same source); the
+/// mirror tolerance for deletes.
+const RETVAL_NO_SUCH_ENTRY: i32 = -6;
 
 /// The production [`VppApiOps`]: the ACL family over the
 /// fwabf transport's binary-API encodings (the
 /// `acl_add_replace` encoding generalised from
-/// `fwabf.rs`); the remaining verb families return the
-/// ED-03 error until the generated client lands.
+/// `fwabf.rs`), and the `nat44` / `ikev2` / `vrrp`
+/// families over the generated-client slice in
+/// [`vppgen`] (ED-03).
 pub struct ProdVppApiOps {
     transport: ApiTransport,
     client: VppApiClient,
     tags: HashMap<String, u32>,
+    ikev2_cert_dir: PathBuf,
 }
 
 impl ProdVppApiOps {
@@ -337,6 +361,170 @@ impl ProdVppApiOps {
             transport: ApiTransport::new(socket.clone()),
             client: VppApiClient::new(socket, "reflexion-agent"),
             tags: HashMap::new(),
+            ikev2_cert_dir: PathBuf::from("/var/lib/reflexion-agent/ikev2"),
+        }
+    }
+
+    /// The directory holding the IKEv2 certificate files
+    /// (the original's `IKEV2_FOLDER` rule:
+    /// `remote_certificate_<device-id>.pem`). The files
+    /// themselves are provisioned on the host (ED-10);
+    /// the auth call only names the path, exactly as the
+    /// original's does.
+    pub fn with_ikev2_cert_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.ikev2_cert_dir = dir.into();
+        self
+    }
+
+    /// Resolves an interface name to its `sw_if_index`
+    /// through the live dump (the same lookup
+    /// `acl_apply` performs inline).
+    fn if_index(&mut self, interface: &str) -> Result<u32, String> {
+        self.transport
+            .interfaces()
+            .map_err(String::from)?
+            .into_iter()
+            .find(|(_, name)| name == interface)
+            .map(|(index, _)| index)
+            .ok_or_else(|| format!("interface {interface} not in the dataplane"))
+    }
+
+    /// One binary-API call whose standard reply retval is
+    /// checked, tolerating the given retval codes as
+    /// success (convergent re-apply; see
+    /// [`RETVAL_ENTRY_ALREADY_EXISTS`]).
+    fn call_checked(&mut self, name: &str, body: &[u8], tolerate: &[i32]) -> Result<(), String> {
+        let reply = self
+            .client
+            .call(name, body)
+            .map_err(|err| err.to_string())?;
+        match crate::vppapi::check_retval(&reply, 6) {
+            Ok(()) => Ok(()),
+            Err(VppApiError::Retval(code)) if tolerate.contains(&code) => Ok(()),
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
+    /// Executes one parsed `ikev2 profile set` setting.
+    /// Three settings are fork-only on the wire
+    /// (`ikev2_profile_replay_check_update`,
+    /// `ikev2_set_ike_lifetime`, `ikev2_set_pfs` do not
+    /// exist in the pinned upstream `ikev2.api.json`);
+    /// they are accepted with a loud journal note rather
+    /// than failing every IKEv2 tunnel over a knob the
+    /// upstream dataplane does not expose (ED-03
+    /// finding, recorded in the design doc).
+    fn ikev2_setting(&mut self, name: &str, setting: &Ikev2Setting) -> Result<(), String> {
+        match setting {
+            Ikev2Setting::TunnelInterface(interface) => {
+                let sw_if_index = self.if_index(interface)?;
+                let body = vppgen::ikev2_set_tunnel_interface_body(name, sw_if_index);
+                self.call_checked("ikev2_set_tunnel_interface", &body, &[])
+            }
+            Ikev2Setting::Gateway { interface, address } => {
+                // The plan's gateway binding (the
+                // interface + local address the tunnel's
+                // IKE endpoint sits on) is the upstream
+                // responder record; the fork's separate
+                // set-gateway message (next-hop binding
+                // for peer tunnels) has no upstream form.
+                let sw_if_index = self.if_index(interface)?;
+                let (addr, _) = vppgen::address_bytes(address)?;
+                let body = vppgen::ikev2_set_responder_body(name, sw_if_index, &addr);
+                self.call_checked("ikev2_set_responder", &body, &[])
+            }
+            Ikev2Setting::AuthSharedKey(psk) => {
+                let body = vppgen::ikev2_profile_set_auth_body(
+                    name,
+                    vppgen::IKEV2_AUTH_SHARED_KEY,
+                    psk.as_bytes(),
+                );
+                self.call_checked("ikev2_profile_set_auth", &body, &[])
+            }
+            Ikev2Setting::AuthCertificate(remote_id) => {
+                // The original's auth data is the remote
+                // certificate's file path (its
+                // remote_certificate_filename_get rule);
+                // the file itself is host-provisioned
+                // (ED-10).
+                let path = self
+                    .ikev2_cert_dir
+                    .join(format!("remote_certificate_{remote_id}.pem"));
+                let body = vppgen::ikev2_profile_set_auth_body(
+                    name,
+                    vppgen::IKEV2_AUTH_RSA_SIG,
+                    path.to_string_lossy().as_bytes(),
+                );
+                self.call_checked("ikev2_profile_set_auth", &body, &[])
+            }
+            Ikev2Setting::ReplayCheck(enabled) => {
+                eprintln!(
+                    "reflexion-agent: ikev2 profile {name}: replay-check {} has no \
+                     upstream binary-API counterpart (fork-only \
+                     ikev2_profile_replay_check_update); the profile is applied \
+                     without it (ED-03 finding)",
+                    if *enabled { "on" } else { "off" }
+                );
+                Ok(())
+            }
+            Ikev2Setting::Id { local, value } => {
+                let (id_type, data) = vppgen::ikev2_id_data(value);
+                let body = vppgen::ikev2_profile_set_id_body(name, *local, id_type, &data);
+                self.call_checked("ikev2_profile_set_id", &body, &[])
+            }
+            Ikev2Setting::TrafficSelector {
+                local,
+                proto,
+                addrs,
+                ports,
+            } => {
+                let addr_refs = addrs
+                    .as_ref()
+                    .map(|(start, end)| (start.as_str(), end.as_str()));
+                let body =
+                    vppgen::ikev2_profile_set_ts_body(name, *local, *proto, addr_refs, *ports)?;
+                self.call_checked("ikev2_profile_set_ts", &body, &[])
+            }
+            Ikev2Setting::IkeProposal { crypto, integ, dh } => {
+                let (alg, bits) = vppgen::ikev2_crypto_alg(crypto)?;
+                let integ = vppgen::ikev2_integ_alg(integ)?;
+                let dh = match dh {
+                    Some(group) => vppgen::ikev2_dh_group(group)?,
+                    None => 0,
+                };
+                let body = vppgen::ikev2_set_ike_transforms_body(name, alg, bits, integ, dh);
+                self.call_checked("ikev2_set_ike_transforms", &body, &[])
+            }
+            Ikev2Setting::EspProposal { crypto, integ } => {
+                let (alg, bits) = vppgen::ikev2_crypto_alg(crypto)?;
+                let integ = vppgen::ikev2_integ_alg(integ)?;
+                let body = vppgen::ikev2_set_esp_transforms_body(name, alg, bits, integ);
+                self.call_checked("ikev2_set_esp_transforms", &body, &[])
+            }
+            Ikev2Setting::Lifetime { ike, child, pfs } => {
+                if let Some(seconds) = ike {
+                    eprintln!(
+                        "reflexion-agent: ikev2 profile {name}: IKE SA lifetime \
+                         {seconds}s has no upstream binary-API counterpart \
+                         (fork-only ikev2_set_ike_lifetime); skipped (ED-03 finding)"
+                    );
+                }
+                if let Some(enabled) = pfs {
+                    eprintln!(
+                        "reflexion-agent: ikev2 profile {name}: pfs {} has no \
+                         upstream binary-API counterpart (fork-only \
+                         ikev2_set_pfs); skipped (ED-03 finding)",
+                        if *enabled { "on" } else { "off" }
+                    );
+                }
+                match child {
+                    Some(seconds) => {
+                        let body = vppgen::ikev2_set_sa_lifetime_body(name, *seconds);
+                        self.call_checked("ikev2_set_sa_lifetime", &body, &[])
+                    }
+                    None => Ok(()),
+                }
+            }
         }
     }
 }
@@ -384,20 +572,118 @@ impl VppApiOps for ProdVppApiOps {
         Ok(())
     }
 
-    fn nat44_interface_feature(&mut self, _feature: &Nat44Feature) -> Result<(), String> {
-        Err(ed03_pending("nat44 interface feature"))
+    fn nat44_interface_feature(&mut self, feature: &Nat44Feature) -> Result<(), String> {
+        let flags = match feature.direction.as_str() {
+            "in" => vppgen::NAT_FLAG_INSIDE,
+            "out" => vppgen::NAT_FLAG_OUTSIDE,
+            other => {
+                return Err(format!(
+                    "nat44 interface feature: unknown direction `{other}`"
+                ))
+            }
+        };
+        let sw_if_index = self.if_index(&feature.interface)?;
+        let body = vppgen::nat44_interface_feature_body(true, flags, sw_if_index);
+        self.call_checked(
+            "nat44_interface_add_del_feature",
+            &body,
+            &[RETVAL_ENTRY_ALREADY_EXISTS],
+        )
     }
 
-    fn nat44_static_mapping(&mut self, _mapping: &Nat44Mapping) -> Result<(), String> {
-        Err(ed03_pending("nat44 static-mapping"))
+    fn nat44_static_mapping(&mut self, mapping: &Nat44Mapping) -> Result<(), String> {
+        let (external_ip, external_port) = vppgen::split_host_port(&mapping.external)?;
+        let (local_ip, local_port) = vppgen::split_host_port(&mapping.local)?;
+        let external = vppgen::ip4_bytes(&external_ip)?;
+        let local = vppgen::ip4_bytes(&local_ip)?;
+        // The address-only plan form (no protocol, no
+        // ports) is the 1:1 NAT entry: STATIC|ADDR_ONLY.
+        // The port-forward form carries protocol and
+        // ports and is STATIC only.
+        let address_only =
+            mapping.proto.is_none() && external_port.is_none() && local_port.is_none();
+        let flags = if address_only {
+            vppgen::NAT_FLAG_STATIC | vppgen::NAT_FLAG_ADDR_ONLY
+        } else {
+            vppgen::NAT_FLAG_STATIC
+        };
+        let body = vppgen::nat44_static_mapping_body(
+            true,
+            flags,
+            local,
+            external,
+            mapping.proto.unwrap_or(0),
+            local_port.unwrap_or(0),
+            external_port.unwrap_or(0),
+        );
+        self.call_checked(
+            "nat44_add_del_static_mapping",
+            &body,
+            &[RETVAL_ENTRY_ALREADY_EXISTS],
+        )
     }
 
-    fn ikev2(&mut self, _op: &Ikev2Op) -> Result<(), String> {
-        Err(ed03_pending("ikev2 profile operation"))
+    fn ikev2(&mut self, op: &Ikev2Op) -> Result<(), String> {
+        match op {
+            Ikev2Op::AddProfile(name) => {
+                let body = vppgen::ikev2_profile_add_del_body(name, true);
+                self.call_checked(
+                    "ikev2_profile_add_del",
+                    &body,
+                    &[RETVAL_ENTRY_ALREADY_EXISTS],
+                )
+            }
+            Ikev2Op::DelProfile(name) => {
+                let body = vppgen::ikev2_profile_add_del_body(name, false);
+                self.call_checked("ikev2_profile_add_del", &body, &[RETVAL_NO_SUCH_ENTRY])
+            }
+            Ikev2Op::Initiate(name) => {
+                let body = vppgen::ikev2_initiate_sa_init_body(name);
+                self.call_checked("ikev2_initiate_sa_init", &body, &[])
+            }
+            Ikev2Op::SetProfile(name, rest) => {
+                let setting = vppgen::parse_ikev2_setting(rest)?;
+                self.ikev2_setting(name, &setting)
+            }
+        }
     }
 
-    fn vrrp_vr(&mut self, _vr: &VrrpVr) -> Result<(), String> {
-        Err(ed03_pending("vrrp vr"))
+    fn vrrp_vr(&mut self, vr: &VrrpVr) -> Result<(), String> {
+        fn parse<T: std::str::FromStr>(what: &str, text: &str) -> Result<T, String> {
+            text.parse()
+                .map_err(|_| format!("vrrp vr: unparseable {what} `{text}`"))
+        }
+        let vr_id: u8 = parse("vr-id", &vr.vr_id)?;
+        let priority: u8 = parse("priority", &vr.priority)?;
+        let interval: u16 = parse("interval", &vr.interval)?;
+        let flag = |what: &str, text: &str, bit: u32| -> Result<u32, String> {
+            match text {
+                "true" => Ok(bit),
+                "false" => Ok(0),
+                _ => Err(format!("vrrp vr: unparseable {what} `{text}`")),
+            }
+        };
+        let mut flags = flag("preempt", &vr.preempt, vppgen::VRRP_FLAG_PREEMPT)?
+            | flag("accept", &vr.accept, vppgen::VRRP_FLAG_ACCEPT)?;
+        let (addr, is_v6) = vppgen::address_bytes(&vr.virtual_ip)?;
+        if is_v6 {
+            flags |= vppgen::VRRP_FLAG_IPV6;
+        }
+        let sw_if_index = self.if_index(&vr.interface)?;
+        // The original's sequence: create the VR, then
+        // start it (fwtranslate_add_vrrp_group.py).
+        let body = vppgen::vrrp_vr_add_del_body(
+            true,
+            sw_if_index,
+            vr_id,
+            priority,
+            interval,
+            flags,
+            std::slice::from_ref(&addr),
+        );
+        self.call_checked("vrrp_vr_add_del", &body, &[RETVAL_ENTRY_ALREADY_EXISTS])?;
+        let body = vppgen::vrrp_vr_start_stop_body(sw_if_index, vr_id, is_v6, true);
+        self.call_checked("vrrp_vr_start_stop", &body, &[])
     }
 
     fn sw_interface_dump(&mut self) -> Result<Vec<(u32, String)>, String> {
@@ -668,8 +954,8 @@ fn parse_api_line(line: &str) -> Result<ApiOp, String> {
                 accept: accept.to_string(),
             }))
         }
-        ["qos", ..] => Err(ed03_pending("qos policy")),
-        ["lan-nat", ..] => Err(ed03_pending("lan-nat")),
+        ["qos", ..] => Err(fork_only_family("qos policy")),
+        ["lan-nat", ..] => Err(fork_only_family("lan-nat")),
         _ => Err(err()),
     }
 }
@@ -2062,7 +2348,11 @@ mod tests {
     }
 
     #[test]
-    fn prod_ops_report_the_ed03_remainder_loudly() {
+    fn prod_ops_no_longer_report_ed03_pending() {
+        // With no dataplane behind the socket, the
+        // ED-03 families now fail at interface
+        // resolution / connection — never with the old
+        // "pending ED-03" placeholder.
         let mut ops = ProdVppApiOps::new("/nonexistent/api.sock");
         let err = ops
             .nat44_interface_feature(&Nat44Feature {
@@ -2070,7 +2360,7 @@ mod tests {
                 direction: "out".to_string(),
             })
             .unwrap_err();
-        assert!(err.contains("ED-03"), "{err}");
+        assert!(!err.contains("pending ED-03"), "{err}");
         let err = ops
             .vrrp_vr(&VrrpVr {
                 interface: "loop0".to_string(),
@@ -2082,7 +2372,34 @@ mod tests {
                 accept: "false".to_string(),
             })
             .unwrap_err();
-        assert!(err.contains("ED-03"), "{err}");
+        assert!(!err.contains("pending ED-03"), "{err}");
+        let err = ops
+            .ikev2(&Ikev2Op::AddProfile("tunnel-3".to_string()))
+            .unwrap_err();
+        assert!(!err.contains("pending ED-03"), "{err}");
+    }
+
+    #[test]
+    fn qos_and_lan_nat_lines_name_the_fork_divergence() {
+        let dir = tempfile::tempdir().unwrap();
+        for line in [
+            "qos policy gold interface GigabitEthernet0/8/0 inbound-policer high 90 medium 70 low 50",
+            "lan-nat 1to1 src match 10.0.0.0/24 action 100.64.0.0/24 interface GigabitEthernet0/9/0",
+        ] {
+            let mut target = make_target(
+                dir.path(),
+                boxed(FakeRunner::new()),
+                Box::new(FakeVppApiOps::default()),
+                DataPlane::VppDpdk,
+            );
+            let plan = EdgePlan {
+                vpp_api: vec![line.to_string()],
+                ..Default::default()
+            };
+            let err = target.apply_full(&plan).unwrap_err();
+            assert!(err.contains("fork-only"), "{line}: {err}");
+            assert!(!err.contains("pending ED-03"), "{line}: {err}");
+        }
     }
 
     // -- interface names ------------------------------------

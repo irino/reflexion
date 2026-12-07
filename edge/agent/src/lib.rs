@@ -36,3 +36,4 @@ pub mod sync;
 pub mod sysinfo;
 pub mod ui;
 pub mod vppapi;
+pub mod vppgen;
