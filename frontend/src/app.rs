@@ -24,10 +24,14 @@
 //! the slice is a reference client for checking backend compatibility, and
 //! deep links are not a requirement yet.
 
-use crate::api::{ApiClient, ApiError, DEFAULT_BASE_URL};
-use crate::models::{doc_id, doc_str, doc_title, mask_secret};
 use crate::session::{default_store, Session};
 use dioxus::prelude::*;
+use reflexion_api_client::{
+    AccessTokenRequest, AccountSelectRequest, ApiError, Client, DeviceCommand, DeviceRequest,
+    LoginRequest, MemberRequest, NotificationsIDPutRequest, OrganizationRequest,
+    OrganizationSelectRequest, PathLabelRequest, RegisterRequest, StaticRouteRequest, Token,
+    TokenRequest, VerifyAccountRequest,
+};
 use serde_json::Value;
 
 /// Which screen the shell is showing.
@@ -65,8 +69,8 @@ enum View {
 ///
 /// Development builds accept the backend's self-signed localhost
 /// certificate; this matches how the official backend is run locally.
-fn client_for(session: &Session) -> ApiClient {
-    let mut client = ApiClient::with_options(session.base_url.clone(), true);
+fn client_for(session: &Session) -> Client {
+    let mut client = Client::with_options(session.base_url.clone(), true);
     client.set_token(session.token.clone());
     client
 }
@@ -76,11 +80,7 @@ fn client_for(session: &Session) -> ApiClient {
 ///
 /// The stored session keeps its base URL and user name; only the token
 /// is replaced with the client's current one.
-fn persist_rotated_session(
-    session: Signal<Option<Session>>,
-    client: &ApiClient,
-    current: &Session,
-) {
+fn persist_rotated_session(session: Signal<Option<Session>>, client: &Client, current: &Session) {
     let mut session = session;
     if let Some(token) = client.token() {
         if token != current.token {
@@ -101,7 +101,7 @@ fn persist_rotated_session(
 /// the notification endpoints) in addition to any rotated JWT.
 fn persist_org_selection(
     session: Signal<Option<Session>>,
-    client: &ApiClient,
+    client: &Client,
     current: &Session,
     org_id: &str,
 ) {
@@ -234,7 +234,7 @@ fn TurnstileChallenge(
         let generation = *reset_key.read();
         let target = base_url.read().clone();
         spawn(async move {
-            let mut client = ApiClient::with_options(target, true);
+            let mut client = Client::with_options(target, true);
             let config = client.public_config().await.ok();
             let enforced = config.as_ref().is_some_and(|cfg| {
                 cfg.captcha_enforced
@@ -310,8 +310,15 @@ fn LoginScreen(session: Signal<Option<Session>>) -> Element {
             }
         };
         spawn(async move {
-            let mut client = ApiClient::with_options(target.clone(), true);
-            match client.login(&credentials.0, &credentials.1, captcha).await {
+            let mut client = Client::with_options(target.clone(), true);
+            match client
+                .login(&LoginRequest {
+                    username: credentials.0,
+                    password: credentials.1,
+                    captcha,
+                })
+                .await
+            {
                 Ok(response) => {
                     let stored = Session {
                         base_url: target,
@@ -586,7 +593,7 @@ fn DeviceDetail(session: Signal<Option<Session>>, active: Session, id: String) -
     let mut device_resource = use_resource(move || {
         let mut client = client.clone();
         let id = fetch_id.clone();
-        async move { client.get_device(&id).await }
+        async move { client.get_device(&id, None).await }
     });
     expire_session_on_auth_error(session, device_resource);
 
@@ -598,7 +605,18 @@ fn DeviceDetail(session: Signal<Option<Session>>, active: Session, id: String) -
             let id = id.clone();
             message.set(None);
             spawn(async move {
-                match client.approve_device(&id).await {
+                match client
+                    .update_device(
+                        &id,
+                        &DeviceRequest {
+                            is_approved: Some(true),
+                            ..Default::default()
+                        },
+                        None,
+                        None,
+                    )
+                    .await
+                {
                     Ok(_) => device_resource.restart(),
                     Err(problem) => message.set(Some(problem.to_string())),
                 }
@@ -650,7 +668,7 @@ fn OrganizationList(session: Signal<Option<Session>>, active: Session) -> Elemen
     let client = client_for(&active);
     let mut organizations = use_resource(move || {
         let mut client = client.clone();
-        async move { client.list_organizations().await }
+        async move { client.list_organizations(None, None).await }
     });
     expire_session_on_auth_error(session, organizations);
 
@@ -664,7 +682,17 @@ fn OrganizationList(session: Signal<Option<Session>>, active: Session) -> Elemen
             let stored = active.clone();
             message.set(None);
             spawn(async move {
-                match client.create_organization(&org_name, &org_group).await {
+                match client
+                    .create_organization(&OrganizationRequest {
+                        name: org_name,
+                        description: None,
+                        group: org_group,
+                        encryption_method: None,
+                        vxlan_port: None,
+                        tunnel_range: None,
+                    })
+                    .await
+                {
                     Ok(created) => {
                         persist_org_selection(session, &client, &stored, &created.id);
                         organizations.restart();
@@ -732,7 +760,7 @@ fn OrganizationList(session: Signal<Option<Session>>, active: Session) -> Elemen
                                                 let stored = active.clone();
                                                 message.set(None);
                                                 spawn(async move {
-                                                    match client.select_organization(&org_id).await {
+                                                    match client.select_organization(&OrganizationSelectRequest { org: org_id.clone() }).await {
                                                         Ok(_) => {
                                                             persist_org_selection(session, &client, &stored, &org_id);
                                                             organizations.restart();
@@ -780,11 +808,11 @@ fn TokenList(session: Signal<Option<Session>>, active: Session) -> Element {
     let mut name = use_signal(String::new);
     let mut org = use_signal(String::new);
     let mut message = use_signal(|| Option::<String>::None);
-    let mut created = use_signal(|| Option::<crate::models::Token>::None);
+    let mut created = use_signal(|| Option::<Token>::None);
     let client = client_for(&active);
     let mut tokens = use_resource(move || {
         let mut client = client.clone();
-        async move { client.list_tokens().await }
+        async move { client.list_tokens(None, None, None, None).await }
     });
     expire_session_on_auth_error(session, tokens);
 
@@ -797,7 +825,18 @@ fn TokenList(session: Signal<Option<Session>>, active: Session) -> Element {
             let token_org = org.read().clone();
             message.set(None);
             spawn(async move {
-                match client.create_token(&token_name, &token_org).await {
+                match client
+                    .create_token(
+                        &TokenRequest {
+                            name: Some(token_name),
+                            description: None,
+                            server: None,
+                            org: Some(token_org),
+                        },
+                        None,
+                    )
+                    .await
+                {
                     Ok(token) => {
                         created.set(Some(token));
                         tokens.restart();
@@ -814,7 +853,7 @@ fn TokenList(session: Signal<Option<Session>>, active: Session) -> Element {
             p { class: "error", "{text}" }
         }
         if let Some(token) = created.read().clone() {
-            p { "Created token {token.name}: {token.token} (shown once; store it safely)" }
+            p { {format!("Created token {}: {} (shown once; store it safely)", token.name.clone().unwrap_or_default(), token.token.clone().unwrap_or_default())} }
         }
         match &*tokens.read() {
             None => rsx! { p { "Loading..." } },
@@ -834,22 +873,22 @@ fn TokenList(session: Signal<Option<Session>>, active: Session) -> Element {
                     tbody {
                         for token in list.iter() {
                             tr {
-                                key: "{token.id}",
-                                td { "{token.name}" }
-                                td { {mask_secret(&token.token)} }
+                                key: "{token.id.clone().unwrap_or_default()}",
+                                td { {token.name.clone().unwrap_or_default()} }
+                                td { {mask_secret(token.token.as_deref().unwrap_or_default())} }
                                 td { {token.org.clone().unwrap_or_default()} }
                                 td { {token.created_at.clone().unwrap_or_default()} }
                                 td {
                                     button { class: "danger",
                                         onclick: {
                                             let active = active.clone();
-                                            let token_id = token.id.clone();
+                                            let token_id = token.id.clone().unwrap_or_default();
                                             move |_| {
                                                 let mut client = client_for(&active);
                                                 let token_id = token_id.clone();
                                                 message.set(None);
                                                 spawn(async move {
-                                                    match client.delete_token(&token_id).await {
+                                                    match client.delete_token(&token_id, None).await {
                                                         Ok(()) => tokens.restart(),
                                                         Err(problem) => {
                                                             message.set(Some(problem.to_string()))
@@ -902,7 +941,7 @@ fn MemberList(session: Signal<Option<Session>>, active: Session) -> Element {
     let client = client_for(&active);
     let mut members = use_resource(move || {
         let mut client = client.clone();
-        async move { client.list_members().await }
+        async move { client.list_members(None, None, None, None, None).await }
     });
     expire_session_on_auth_error(session, members);
 
@@ -911,22 +950,30 @@ fn MemberList(session: Signal<Option<Session>>, active: Session) -> Element {
         move |event: FormEvent| {
             event.prevent_default();
             let mut client = client_for(&active);
-            let request = crate::models::InviteMemberRequest {
-                email: email.read().clone(),
-                user_first_name: first_name.read().clone(),
-                user_last_name: last_name.read().clone(),
-                user_job_title: job_title.read().clone(),
-                user_permission_to: scope.read().clone(),
-                user_role: role.read().clone(),
-                user_entity: entity.read().clone(),
+            let request = MemberRequest {
+                email: Some(email.read().clone()),
+                user_id: None,
+                user_first_name: Some(first_name.read().clone()),
+                user_last_name: Some(last_name.read().clone()),
+                user_job_title: Some(job_title.read().clone()),
+                user_permission_to: Some(scope.read().clone()),
+                user_role: Some(role.read().clone()),
+                user_entity: Some(entity.read().clone()),
             };
             message.set(None);
             spawn(async move {
-                match client.invite_member(&request).await {
+                match client.create_member(&request).await {
                     Ok(response) => {
                         invited.set(Some(format!(
-                            "{} ({}) — {}",
-                            response.name, response.email, response.status
+                            "{} ({})",
+                            response
+                                .user_name
+                                .clone()
+                                .unwrap_or_else(|| request.email.clone().unwrap_or_default()),
+                            response
+                                .user_email
+                                .clone()
+                                .unwrap_or_else(|| request.email.clone().unwrap_or_default())
                         )));
                         members.restart();
                     }
@@ -963,7 +1010,7 @@ fn MemberList(session: Signal<Option<Session>>, active: Session) -> Element {
                     tbody {
                         for member in list.iter() {
                             tr {
-                                key: "{member.id}",
+                                key: "{member.id.clone().unwrap_or_default()}",
                                 td { {member.user_name.clone().unwrap_or_default()} }
                                 td { {member.user_email.clone().unwrap_or_default()} }
                                 td { {member.to.clone().unwrap_or_default()} }
@@ -982,7 +1029,7 @@ fn MemberList(session: Signal<Option<Session>>, active: Session) -> Element {
                                     button { class: "danger",
                                         onclick: {
                                             let active = active.clone();
-                                            let member_id = member.id.clone();
+                                            let member_id = member.id.clone().unwrap_or_default();
                                             move |_| {
                                                 let mut client = client_for(&active);
                                                 let member_id = member_id.clone();
@@ -1068,7 +1115,11 @@ fn TunnelList(session: Signal<Option<Session>>, active: Session) -> Element {
     let client = client_for(&active);
     let tunnels = use_resource(move || {
         let mut client = client.clone();
-        async move { client.list_tunnels().await }
+        async move {
+            client
+                .list_tunnels(None, None, None, None, None, None, None)
+                .await
+        }
     });
     expire_session_on_auth_error(session, tunnels);
 
@@ -1085,7 +1136,7 @@ fn TunnelList(session: Signal<Option<Session>>, active: Session) -> Element {
                             th { "Number" }
                             th { "Device A" }
                             th { "Device B" }
-                            th { "Encryption" }
+                            th { "Status" }
                             th { "Active" }
                         }
                     }
@@ -1099,7 +1150,7 @@ fn TunnelList(session: Signal<Option<Session>>, active: Session) -> Element {
                                         tunnel
                                             .device_a
                                             .as_ref()
-                                            .and_then(|device| device.name.clone())
+                                            .and_then(|device| device.get("name")).and_then(Value::as_str).map(str::to_string)
                                             .unwrap_or_default()
                                     }
                                 }
@@ -1108,11 +1159,11 @@ fn TunnelList(session: Signal<Option<Session>>, active: Session) -> Element {
                                         tunnel
                                             .device_b
                                             .as_ref()
-                                            .and_then(|device| device.name.clone())
+                                            .and_then(|device| device.get("name")).and_then(Value::as_str).map(str::to_string)
                                             .unwrap_or_default()
                                     }
                                 }
-                                td { {tunnel.encryption_method.clone().unwrap_or_default()} }
+                                td { {tunnel.tunnel_status.clone().unwrap_or_default()} }
                                 td { {yes_no(tunnel.is_active)} }
                             }
                         }
@@ -1121,6 +1172,68 @@ fn TunnelList(session: Signal<Option<Session>>, active: Session) -> Element {
             },
         }
     }
+}
+
+/// Base URL used when the user does not configure another backend.
+const DEFAULT_BASE_URL: &str = "https://localhost:3443";
+
+/// Extracts a display string from a loosely-typed API document.
+///
+/// Several collections (policies, peers, jobs, store entries) have
+/// large nested schemas; the reference UI lists them by their most
+/// identifying fields instead of modelling every property. The first
+/// non-empty of `keys` wins.
+fn doc_str<'a>(doc: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|key| doc.get(key)?.as_str())
+}
+
+/// Best-effort title for a loosely-typed API document: its `name`,
+/// then `title`, then its `_id`.
+fn doc_title(doc: &Value) -> String {
+    doc_str(doc, &["name", "title"])
+        .or_else(|| doc_str(doc, &["_id"]))
+        .unwrap_or("(unnamed)")
+        .to_string()
+}
+
+/// The `_id` of a loosely-typed API document, if present.
+fn doc_id(doc: &Value) -> Option<&str> {
+    doc_str(doc, &["_id"])
+}
+
+/// Masks a secret for display, keeping only a short prefix.
+///
+/// Tokens longer than eight characters are shown as their first eight
+/// characters followed by an ellipsis marker; shorter values are fully
+/// masked. The result never reveals more than the first eight characters.
+fn mask_secret(secret: &str) -> String {
+    if secret.chars().count() > 8 {
+        let prefix: String = secret.chars().take(8).collect();
+        format!("{prefix}…")
+    } else {
+        "*".repeat(secret.chars().count().max(1))
+    }
+}
+
+/// Renders one counter section of the organization summary
+/// (`{connected: 1, total: 3}`) as `1 connected / 3 total`.
+///
+/// The api-client crate carries the summary's counter sections as
+/// untyped JSON (the golden master declares them as plain objects
+/// with no properties), so the counters are read out of the document
+/// here; a missing section or counter renders as 0.
+fn summary_line(section: &Option<Value>, keys: &[&str]) -> String {
+    keys.iter()
+        .map(|key| {
+            let count = section
+                .as_ref()
+                .and_then(|doc| doc.get(key))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            format!("{count} {key}")
+        })
+        .collect::<Vec<_>>()
+        .join(" / ")
 }
 
 /// Renders an optional boolean as user-facing text.
@@ -1151,6 +1264,33 @@ mod tests {
         assert_eq!(yes_no(Some(true)), "yes");
         assert_eq!(yes_no(Some(false)), "no");
         assert_eq!(yes_no(None), "-");
+    }
+
+    #[test]
+    fn mask_secret_hides_the_tail() {
+        assert_eq!(mask_secret("0123456789abcdef"), "01234567…");
+        assert_eq!(mask_secret("short"), "*****");
+        assert_eq!(mask_secret(""), "*");
+    }
+
+    #[test]
+    fn doc_helpers_pick_identifying_fields() {
+        let doc = serde_json::json!({ "_id": "id1", "title": "Hello", "status": "ok" });
+        assert_eq!(doc_title(&doc), "Hello");
+        assert_eq!(doc_id(&doc), Some("id1"));
+        assert_eq!(doc_str(&doc, &["missing", "status"]), Some("ok"));
+        let bare = serde_json::json!({ "_id": "id2" });
+        assert_eq!(doc_title(&bare), "id2");
+    }
+
+    #[test]
+    fn summary_line_reads_counters_from_untyped_sections() {
+        let section = Some(serde_json::json!({ "connected": 1, "total": 3 }));
+        assert_eq!(
+            summary_line(&section, &["connected", "approved", "total"]),
+            "1 connected / 0 approved / 3 total"
+        );
+        assert_eq!(summary_line(&None, &["connected"]), "0 connected");
     }
 }
 
@@ -1320,7 +1460,7 @@ fn SummaryScreen(session: Signal<Option<Session>>, active: Session) -> Element {
     let client = client_for(&active);
     let summary = use_resource(move || {
         let mut client = client.clone();
-        async move { client.organization_summary().await }
+        async move { client.get_organization_summary(None).await }
     });
     expire_session_on_auth_error(session, summary);
 
@@ -1334,15 +1474,11 @@ fn SummaryScreen(session: Signal<Option<Session>>, active: Session) -> Element {
                     tbody {
                         tr {
                             th { "Devices" }
-                            td {
-                                "{summary.devices.connected} connected / {summary.devices.approved} approved / {summary.devices.running} running / {summary.devices.total} total"
-                            }
+                            td { {summary_line(&summary.devices, &["connected", "approved", "running", "total"])} }
                         }
                         tr {
                             th { "Tunnels" }
-                            td {
-                                "{summary.tunnels.connected} connected / {summary.tunnels.total} total"
-                            }
+                            td { {summary_line(&summary.tunnels, &["connected", "total"])} }
                         }
                     }
                 }
@@ -1359,7 +1495,7 @@ fn AccountList(session: Signal<Option<Session>>, active: Session) -> Element {
     let client = client_for(&active);
     let mut accounts = use_resource(move || {
         let mut client = client.clone();
-        async move { client.list_accounts().await }
+        async move { client.list_accounts(None, None).await }
     });
     expire_session_on_auth_error(session, accounts);
 
@@ -1385,22 +1521,22 @@ fn AccountList(session: Signal<Option<Session>>, active: Session) -> Element {
                     tbody {
                         for account in list.iter() {
                             tr {
-                                key: "{account.id}",
-                                td { "{account.name}" }
-                                td { "{account.id}" }
+                                key: "{account.id.clone().unwrap_or_default()}",
+                                td { {account.name.clone().unwrap_or_default()} }
+                                td { {account.id.clone().unwrap_or_default()} }
                                 td { {yes_no(account.force_mfa)} }
                                 td {
                                     button {
                                         onclick: {
                                             let active = active.clone();
-                                            let account_id = account.id.clone();
+                                            let account_id = account.id.clone().unwrap_or_default();
                                             move |_| {
                                                 let mut client = client_for(&active);
                                                 let account_id = account_id.clone();
                                                 let stored = active.clone();
                                                 message.set(None);
                                                 spawn(async move {
-                                                    match client.select_account(&account_id).await {
+                                                    match client.select_account(&AccountSelectRequest { account: account_id }).await {
                                                         Ok(_) => {
                                                             persist_rotated_session(session, &client, &stored);
                                                             accounts.restart();
@@ -1457,9 +1593,21 @@ fn AccessTokenScreen(session: Signal<Option<Session>>, active: Session) -> Eleme
             );
             message.set(None);
             spawn(async move {
-                match client.create_access_token(&n, &s, &r, &e).await {
-                    Ok(doc) => {
-                        created_key.set(doc_str(&doc, &["token"]).map(str::to_string));
+                match client
+                    .create_access_token(
+                        &AccessTokenRequest {
+                            name: Some(n),
+                            access_key_permission_to: s,
+                            access_key_role: r,
+                            access_key_entity: e,
+                            validity_entity: None,
+                        },
+                        None,
+                    )
+                    .await
+                {
+                    Ok(created) => {
+                        created_key.set(created.token);
                         keys.restart();
                     }
                     Err(problem) => message.set(Some(problem.to_string())),
@@ -1623,8 +1771,8 @@ fn NotificationList(session: Signal<Option<Session>>, active: Session) -> Elemen
                                                     let org = org.clone();
                                                     message.set(None);
                                                     spawn(async move {
-                                                        match client.resolve_notification(&id, &org).await {
-                                                            Ok(()) => notifications.restart(),
+                                                        match client.update_notification(&id, &NotificationsIDPutRequest { status: None, resolve: Some(true) }, Some(&org)).await {
+                                                            Ok(_) => notifications.restart(),
                                                             Err(problem) => {
                                                                 message.set(Some(problem.to_string()))
                                                             }
@@ -1656,7 +1804,7 @@ fn NotificationSettings(session: Signal<Option<Session>>, active: Session) -> El
         let org_id = org_id.clone();
         async move {
             match org_id {
-                Some(id) => client.notifications_conf(&id).await,
+                Some(id) => client.get_notifications_conf(Some(&id), None, None).await,
                 None => Err(ApiError::MissingToken),
             }
         }
@@ -1705,7 +1853,18 @@ fn PathLabelScreen(session: Signal<Option<Session>>, active: Session) -> Element
             );
             message.set(None);
             spawn(async move {
-                match client.create_path_label(&n, &d, &c, &t).await {
+                match client
+                    .create_path_label(
+                        &PathLabelRequest {
+                            name: n,
+                            description: d,
+                            color: c,
+                            label_type: Some(t),
+                        },
+                        None,
+                    )
+                    .await
+                {
                     Ok(_) => labels.restart(),
                     Err(problem) => message.set(Some(problem.to_string())),
                 }
@@ -1848,7 +2007,11 @@ fn DeviceSections(session: Signal<Option<Session>>, active: Session, id: String)
     let mut routes = use_resource(move || {
         let mut client = routes_client.clone();
         let device_id = device_id.clone();
-        async move { client.list_static_routes(&device_id).await }
+        async move {
+            client
+                .list_device_static_routes(&device_id, None, None, None)
+                .await
+        }
     });
     expire_session_on_auth_error(session, routes);
 
@@ -1860,7 +2023,10 @@ fn DeviceSections(session: Signal<Option<Session>>, active: Session, id: String)
             let id = id.clone();
             message.set(None);
             spawn(async move {
-                match client.apply_device(&id).await {
+                match client
+                    .apply_device(&id, &DeviceCommand::default(), None)
+                    .await
+                {
                     Ok(_) => message.set(Some("Configuration apply requested.".to_string())),
                     Err(problem) => message.set(Some(problem.to_string())),
                 }
@@ -1876,7 +2042,7 @@ fn DeviceSections(session: Signal<Option<Session>>, active: Session, id: String)
             let id = id.clone();
             message.set(None);
             spawn(async move {
-                match client.delete_device(&id).await {
+                match client.delete_device(&id, None, None).await {
                     Ok(()) => view.set(View::Devices),
                     Err(problem) => message.set(Some(problem.to_string())),
                 }
@@ -1891,6 +2057,7 @@ fn DeviceSections(session: Signal<Option<Session>>, active: Session, id: String)
             event.prevent_default();
             let mut client = client_for(&active);
             let id = id.clone();
+            let org = active.org_id.clone().unwrap_or_default();
             let (d, g, i, m) = (
                 destination.read().clone(),
                 gateway.read().clone(),
@@ -1899,7 +2066,20 @@ fn DeviceSections(session: Signal<Option<Session>>, active: Session, id: String)
             );
             message.set(None);
             spawn(async move {
-                match client.create_static_route(&id, &d, &g, &i, &m).await {
+                match client
+                    .create_device_static_route(
+                        &id,
+                        &StaticRouteRequest {
+                            destination: Some(d),
+                            gateway: Some(g),
+                            ifname: Some(i),
+                            metric: Some(m),
+                            ..Default::default()
+                        },
+                        &org,
+                    )
+                    .await
+                {
                     Ok(_) => routes.restart(),
                     Err(problem) => message.set(Some(problem.to_string())),
                 }
@@ -1934,13 +2114,13 @@ fn DeviceSections(session: Signal<Option<Session>>, active: Session, id: String)
                     tbody {
                         for route in list.iter() {
                             tr {
-                                key: "{doc_title(route)}",
-                                td { {doc_str(route, &["destination"]).unwrap_or_default().to_string()} }
-                                td { {doc_str(route, &["gateway"]).unwrap_or_default().to_string()} }
-                                td { {doc_str(route, &["ifname"]).unwrap_or_default().to_string()} }
-                                td { {doc_str(route, &["metric"]).unwrap_or_default().to_string()} }
+                                key: "{route.id.clone().unwrap_or_else(|| route.destination.clone().unwrap_or_default())}",
+                                td { {route.destination.clone().unwrap_or_default()} }
+                                td { {route.gateway.clone().unwrap_or_default()} }
+                                td { {route.ifname.clone().unwrap_or_default()} }
+                                td { {route.metric.clone().unwrap_or_default()} }
                                 td {
-                                    if let Some(route_id) = doc_id(route) {
+                                    if let Some(route_id) = route.id.clone() {
                                         button { class: "danger",
                                             onclick: {
                                                 let active = active.clone();
@@ -1951,7 +2131,7 @@ fn DeviceSections(session: Signal<Option<Session>>, active: Session, id: String)
                                                     let (device, route_id) = (device.clone(), route_id.clone());
                                                     message.set(None);
                                                     spawn(async move {
-                                                        match client.delete_static_route(&device, &route_id).await {
+                                                        match client.delete_device_static_route(&device, &route_id, None).await {
                                                             Ok(()) => routes.restart(),
                                                             Err(problem) => {
                                                                 message.set(Some(problem.to_string()))
@@ -2093,13 +2273,14 @@ fn RegisterScreen(base_url: Signal<String>, show_register: Signal<bool>) -> Elem
             };
             error.set(None);
             spawn(async move {
-                let mut client = ApiClient::with_options(target, true);
-                let request = crate::models::RegisterRequest {
+                let mut client = Client::with_options(target, true);
+                let request = RegisterRequest {
                     email: fields.0,
                     password: fields.1,
                     user_first_name: fields.2,
                     user_last_name: fields.3,
                     user_job_title: fields.4,
+                    user_phone_number: None,
                     account_name: fields.5,
                     country: fields.6,
                     company_size: fields.7,
@@ -2132,8 +2313,11 @@ fn RegisterScreen(base_url: Signal<String>, show_register: Signal<bool>) -> Elem
             let (id, token) = (verify_id.read().clone(), verify_token.read().clone());
             error.set(None);
             spawn(async move {
-                let mut client = ApiClient::with_options(target, true);
-                match client.verify_account(&id, &token).await {
+                let mut client = Client::with_options(target, true);
+                match client
+                    .verify_account(&VerifyAccountRequest { id, token })
+                    .await
+                {
                     Ok(()) => {
                         message.set(Some("Account verified. You can log in now.".to_string()))
                     }

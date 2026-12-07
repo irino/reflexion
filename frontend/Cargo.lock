@@ -4247,11 +4247,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "reflexion-api-client"
+version = "0.1.0"
+dependencies = [
+ "reqwest",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "reflexion-frontend"
 version = "0.1.0"
 dependencies = [
  "dioxus",
- "reqwest",
+ "reflexion-api-client",
  "serde",
  "serde_json",
  "web-sys",

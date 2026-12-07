@@ -35,7 +35,7 @@ specification.
 | Component | Contract it offers | Contract it consumes |
 |---|---|---|
 | backend | The Northbound API (golden master); the device API (registration + channel) | The store (PostgreSQL/SQLite); SMTP for verification mail |
-| frontend | The operator UI | The Northbound API via `api-client` models |
+| frontend | The operator UI | The Northbound API via the `api-client` crate |
 | api-client | Typed Rust access to the Northbound API | The golden master shapes |
 | agent | Converges an edge host to the backend's request sets; reports statistics | The device API; the dataplane surfaces (VPP CLI/binary API, vtysh, `vtyctl`, host commands) |
 | ml-core | The multilink decision: given ACL/FIB results and quality inputs, a per-packet decision and the control tables | Nothing (pure, VPP-independent) |

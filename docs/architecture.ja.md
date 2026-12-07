@@ -33,7 +33,7 @@
 | コンポーネント | 提供する契約 | 消費する契約 |
 |---|---|---|
 | backend | Northbound API（ゴールデンマスター）、デバイス API（登録 + チャネル） | ストア（PostgreSQL/SQLite）、確認メール用 SMTP |
-| frontend | 運用者 UI | `api-client` のモデル経由で Northbound API |
+| frontend | 運用者 UI | `api-client` crate 経由で Northbound API |
 | api-client | Northbound API への型付き Rust アクセス | ゴールデンマスターの形状 |
 | agent | エッジホストをバックエンドのリクエストセットへ収束させる、統計を報告する | デバイス API、データプレーンの表面（VPP CLI／バイナリ API、vtysh、`vtyctl`、ホストコマンド） |
 | ml-core | multilink の判定: ACL/FIB の結果と品質入力を与えると、パケットごとの判定と制御テーブルを返す | なし（純粋、VPP 非依存） |

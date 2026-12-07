@@ -4,10 +4,12 @@ on:
   push:
     paths:
       - "frontend/**"
+      - "api-client/**"
       - ".github/workflows/frontend.yml"
   pull_request:
     paths:
       - "frontend/**"
+      - "api-client/**"
       - ".github/workflows/frontend.yml"
 
 defaults:

@@ -8,17 +8,17 @@
 //!
 //! # Layout
 //!
-//! - [`api`] — the HTTP client for the Northbound API, including the login
-//!   flow whose JWT arrives in the `Refresh-JWT` response header.
-//! - [`models`] — serde data models matching the OpenAPI golden master.
+//! - The HTTP client and the wire models come from the shared
+//!   `reflexion-api-client` crate (typed methods for the golden
+//!   master's operations, plus untyped `Value` helpers for the
+//!   loosely-typed collections); this crate carries no client or
+//!   models of its own.
 //! - [`session`] — login session persistence (local storage on the web,
 //!   in-memory elsewhere).
 //! - [`app`] — the Dioxus components: login, devices, organizations,
 //!   tokens and members.
 
-pub mod api;
 pub mod app;
-pub mod models;
 pub mod session;
 
 pub use app::App;

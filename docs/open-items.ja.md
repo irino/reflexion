@@ -11,11 +11,11 @@ LICENSING / Phase 5 設計・multilink 設計 / golden-master-decisions）、
 第一者ソースのマーカー grep、および flexiWAN 6.5.1 ドキュメントの
 全ページ走査（ドキュメントサイト側の COVERAGE.md）です。
 
-件数: Backend 3、Frontend 4、Agent 7、Edge・データプレーン 14、
-Multilink 5、運用・デプロイ 8、プロジェクト・ライセンス 4、合計45件
+件数: Backend 3、Frontend 3、Agent 7、Edge・データプレーン 14、
+Multilink 5、運用・デプロイ 8、プロジェクト・ライセンス 4、合計44件
 （2026-12-06 に PP-01／PP-03／PP-06 を解決済みへ移動し、PP-05／PP-08 を
 クローズ、PP-09 を追加。同日 BE-02、BE-04、BE-07、BE-06、AG-02、ED-06、
-ML-05、AG-01、ED-01、ED-12、ML-07、OP-02 も解決済みへ移動）。
+ML-05、AG-01、ED-01、ED-12、ML-07、OP-02、FE-04 も解決済みへ移動）。
 Edge 側の大部分を塞いでいた **ED-01**（汎用実 PlanTarget の不在）は
 パッチ39で解決し、残るのは実 VM での実地実行（ED-02）です。
 
@@ -36,7 +36,6 @@ Edge 側の大部分を塞いでいた **ED-01**（汎用実 PlanTarget の不�
 |---|---|---|---|
 | FE-01 | モバイル対象 | Dioxus の初期対象は Web＋デスクトップのみ（2026-11-27 本人決定）。殻の分離だけ守っている | 本人がモバイルを再優先する |
 | FE-02 | リッチエディタ不在 | ポリシー群・IPsec peer・アプリ識別・VRRP・jobs・app store・invoices は名前一覧＋生 JSON 詳細のみ | 運用上の必要か、Frontend 仕上げフェーズ |
-| FE-04 | api-client を使っていない | Frontend は自前の重複クライアントを持ち、`api-client` crate に依存していない（crate の利用者は Backend のテスト）。三層分離の前提と実物がずれている | crate へ寄せるリファクタ（前提だった BE-02 はパッチ26で解決済み）か、重複維持の決定と文書修正 |
 | FE-05 | ダッシュボード不足 | 原典の Network Connectivity／World Map／Traffic PPS/BPS ダッシュボードに相当する画面はない。組織サマリ（カウンタ）と Backend 側の bps/pps 集計はある | 統計ダッシュボードの Frontend スライス（集計は既存） |
 
 ## Agent
@@ -377,3 +376,36 @@ sqlite／postgres × TLS あり／なしでの行単位の描画確認、
 assert 経路の確認まで — 実地実行はまだない。実ホストでの
 初回実行（管理側が手作業で立っている本人の VM）は未実施で、
 OP-04 の先例と同じ姿勢である。
+同日さらに FE-04（Frontend が共有 api-client を使っていない）を解決:
+パッチ42 で Frontend は crate を消費する側になった。
+`frontend/Cargo.toml` が `reflexion-api-client` に依存し、
+自前のクライアントとモデルは削除した（`frontend/src/api.rs`
+655行、`frontend/src/models.rs` 697行。疎結合ドキュメント用の
+表示ヘルパー `doc_str`/`doc_title`/`doc_id`/`mask_secret` は
+`app.rs` のプライベート関数へ移し、サマリのカウンタは crate の
+無型サマリ節から読む）。全画面を crate の型付きメソッドと
+リクエスト構造体へ配線し直した（ログイン／アカウント検証を含む。
+デバイス承認は `isApproved` 付きの `update_device`、静的経路の
+作成はセッションの組織を `org` クエリに渡す型付きリクエスト、
+通知の解決は `resolve: true` の `update_notification`、サマリは
+`get_organization_summary` 経由）。疎結合な画面はこのために
+crate へ追加した `get_value`/`list_values`/`delete_value`
+ヘルパーを使う。crate 側の前提変更は2件: `danger_accept_invalid_certs`
+を wasm32 では cfg で外した（旧 Frontend クライアントと同じ型）、
+`.github/workflows/api-client.yml` を新設して crate のゲートと
+wasm32 チェックを回す（Frontend のワークフローも `api-client/**`
+の変更で再実行される）。意図的な挙動変更が1件あり、これは改善である:
+エラー文 — crate はバックエンドの `error`/`message` フィールドを
+`ApiError::Http` へ抽出する（旧クライアントはレスポンスボディの
+生文をそのまま出していた）。crate の golden master 形状に
+強制された画面側の適応も2件: トンネル一覧は暗号化方式の代わりに
+トンネル状態を表示する（crate の `Tunnel` モデルに当該フィールドが
+ないため）、メンバー／トークン／アカウントの識別子は crate の
+モデルでは任意のため旧モデルが必須としていた箇所は空文字へ
+フォールバックする。`docs/architecture.md` §1（日英）は
+「Frontend は crate を消費する」という記述に直した — ようやく
+事実になった。検証: 両 crate のフルゲート（api-client 255件、
+frontend 7件）に加え、両 crate の
+`cargo check --target wasm32-unknown-unknown` をローカルで実施。
+デスクトップ feature のチェックは CI の担当のまま（この VM では
+GTK/WebKit の開発パッケージを入れられない — FE-03 参照）。

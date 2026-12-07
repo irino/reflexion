@@ -224,6 +224,43 @@ impl Client {
         .await
     }
 
+    /// Fetches an arbitrary JSON document (`GET`, full `/api/...`
+    /// path) as an untyped [`serde_json::Value`].
+    ///
+    /// For loosely-typed collections whose schemas are large and
+    /// nested (policies, configurations, statistics) and for
+    /// callers — the reference frontend's generic screens — that
+    /// render documents without modelling every property. Typed
+    /// methods remain the preferred surface where they exist.
+    pub async fn get_value(&mut self, path: &str) -> Result<serde_json::Value, ApiError> {
+        self.request_json(reqwest::Method::GET, path, None::<&serde_json::Value>)
+            .await
+    }
+
+    /// Fetches a JSON array of loosely-typed documents (`GET`,
+    /// full `/api/...` path); see [`Client::get_value`].
+    ///
+    /// Fails with [`ApiError::Decode`] when the response is not a
+    /// JSON array.
+    pub async fn list_values(&mut self, path: &str) -> Result<Vec<serde_json::Value>, ApiError> {
+        let value = self.get_value(path).await?;
+        match value {
+            serde_json::Value::Array(items) => Ok(items),
+            other => Err(ApiError::Decode(format!(
+                "expected a JSON array, got {other}"
+            ))),
+        }
+    }
+
+    /// Sends a DELETE request (full `/api/...` path) and discards
+    /// the JSON body, if any; see [`Client::get_value`].
+    pub async fn delete_value(&mut self, path: &str) -> Result<(), ApiError> {
+        let _: serde_json::Value = self
+            .request_json(reqwest::Method::DELETE, path, None::<&serde_json::Value>)
+            .await?;
+        Ok(())
+    }
+
     /// Joins a path onto the base URL. `path` must start with `/`.
     fn url(&self, path: &str) -> String {
         format!("{}{}", self.base_url, path)
@@ -300,14 +337,23 @@ impl Client {
     }
 }
 
-/// Builds the underlying HTTP client.
+/// Builds the underlying HTTP client for the current platform.
+///
+/// `danger_accept_invalid_certs` does not exist on wasm32
+/// reqwest's builder (the browser enforces certificate validity
+/// there), so the option is cfg-gated exactly as the frontend's
+/// own client gated it before the frontend moved onto this
+/// crate.
 fn build_http_client(allow_invalid_certs: bool) -> reqwest::Client {
     let builder = reqwest::Client::builder();
+    #[cfg(not(target_arch = "wasm32"))]
     let builder = if allow_invalid_certs {
         builder.danger_accept_invalid_certs(true)
     } else {
         builder
     };
+    #[cfg(target_arch = "wasm32")]
+    let _ = allow_invalid_certs;
     builder.build().unwrap_or_else(|_| reqwest::Client::new())
 }
 
