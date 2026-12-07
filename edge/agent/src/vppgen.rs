@@ -61,13 +61,32 @@
 //! fork-only messages `ikev2_profile_replay_check_update`,
 //! `ikev2_set_ike_lifetime` and `ikev2_set_pfs` do not
 //! exist in the pinned tree's `ikev2.api.json`. The same
-//! is true of the whole `qos` and `lan-nat` line families
-//! (fork HQoS machinery and the fork-only
-//! `nat44_1to1_*` ACL-action messages); those stay
+//! is true of the whole `qos` line family (fork HQoS
+//! machinery with no upstream API at all); those stay
 //! explicit errors at the line parser — see the ED-03
 //! entry in `docs/open-items.md`.
+//!
+//! The `lan-nat` family is served by reflexion's own VPP
+//! plugin instead (`edge/vpp-plugin-lannat`, the ED-03
+//! plugin slice): the fork's `nat44_1to1_*` ACL-action
+//! messages and its ACL `user_value` encoding have no
+//! upstream counterpart, so the plugin carries the same
+//! action/match semantics in its own namespace. Its
+//! messages, from the `.api.json` committed beside the
+//! plugin's `.api` file
+//! (`edge/vpp-plugin-lannat/reflexion_lannat.api.json`,
+//! file CRC `0x1c7b14fe`):
+//!
+//! | Message | CRC |
+//! |---|---|
+//! | `reflexion_lannat_action_add_del` | `0x0b72684c` |
+//! | `reflexion_lannat_attach_detach_match_acls` | `0x35b75871` |
+//! | `reflexion_lannat_action_dump` | `0x51077d14` |
+//! | `reflexion_lannat_action_details` | `0xa6a2fce1` |
+//! | `reflexion_lannat_attach_dump` | `0x51077d14` |
+//! | `reflexion_lannat_attach_details` | `0xe3ff6668` |
 
-use crate::vppapi::BeWriter;
+use crate::vppapi::{BeReader, BeWriter};
 use std::net::IpAddr;
 
 // ----------------------------------------------------------------
@@ -709,6 +728,200 @@ pub fn ikev2_initiate_sa_init_body(name: &str) -> Vec<u8> {
     body.0
 }
 
+// ----------------------------------------------------------------
+// LAN NAT (the reflexion-lannat plugin, ED-03).
+// ----------------------------------------------------------------
+
+/// One IPv4 prefix in `reflexion_lannat.api` form:
+/// four address octets plus a prefix length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LanNatPrefix {
+    /// The prefix address octets.
+    pub address: [u8; 4],
+    /// The prefix length (0..=32).
+    pub len: u8,
+}
+
+impl LanNatPrefix {
+    /// Parses a plan prefix token (`10.0.0.0/24`; a bare
+    /// address is a `/32`).
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let (addr, len) = match text.split_once('/') {
+            Some((addr, len)) => {
+                let len: u8 = len
+                    .parse()
+                    .map_err(|_| format!("not a prefix length in `{text}`"))?;
+                if len > 32 {
+                    return Err(format!("prefix length over 32 in `{text}`"));
+                }
+                (addr, len)
+            }
+            None => (text, 32),
+        };
+        Ok(LanNatPrefix {
+            address: ip4_bytes(addr)?,
+            len,
+        })
+    }
+
+    fn write(&self, body: &mut BeWriter) {
+        body.bytes(&self.address);
+        body.u8(self.len);
+    }
+
+    fn read(reader: &mut BeReader) -> Result<Self, String> {
+        let raw = reader.bytes(4).map_err(|err| err.to_string())?;
+        let mut address = [0u8; 4];
+        address.copy_from_slice(raw);
+        let len = reader.u8().map_err(|err| err.to_string())?;
+        Ok(LanNatPrefix { address, len })
+    }
+}
+
+/// One translation action of the reflexion-lannat
+/// plugin: the optional source and destination prefix
+/// substitutions (the fork's `nat_src` / `nat_dst`
+/// members, absent when `None`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LanNatAction {
+    /// The source-address substitution, if any.
+    pub nat_src: Option<LanNatPrefix>,
+    /// The destination-address substitution, if any.
+    pub nat_dst: Option<LanNatPrefix>,
+}
+
+impl LanNatAction {
+    fn write(&self, body: &mut BeWriter) {
+        for part in [self.nat_src, self.nat_dst] {
+            match part {
+                Some(prefix) => {
+                    body.u8(1);
+                    prefix.write(body);
+                }
+                None => {
+                    body.u8(0);
+                    body.bytes(&[0u8; 5]);
+                }
+            }
+        }
+    }
+
+    fn read(reader: &mut BeReader) -> Result<Self, String> {
+        let mut parts = [None, None];
+        for part in &mut parts {
+            let has = reader.u8().map_err(|err| err.to_string())?;
+            let prefix = LanNatPrefix::read(reader)?;
+            if has != 0 {
+                *part = Some(prefix);
+            }
+        }
+        Ok(LanNatAction {
+            nat_src: parts[0],
+            nat_dst: parts[1],
+        })
+    }
+}
+
+/// One match entry of the reflexion-lannat plugin: a
+/// packet whose source falls in `src` and whose
+/// destination falls in `dst` is translated by the
+/// action at `action_index`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LanNatMatch {
+    /// The source match prefix.
+    pub src: LanNatPrefix,
+    /// The destination match prefix.
+    pub dst: LanNatPrefix,
+    /// The index into the actions array.
+    pub action_index: u32,
+}
+
+impl LanNatMatch {
+    fn write(&self, body: &mut BeWriter) {
+        self.src.write(body);
+        self.dst.write(body);
+        body.u32(self.action_index);
+    }
+
+    fn read(reader: &mut BeReader) -> Result<Self, String> {
+        Ok(LanNatMatch {
+            src: LanNatPrefix::read(reader)?,
+            dst: LanNatPrefix::read(reader)?,
+            action_index: reader.u32().map_err(|err| err.to_string())?,
+        })
+    }
+}
+
+/// The body of `reflexion_lannat_action_add_del`:
+/// `{bool is_add, u32 count, actions[count]}`. The add
+/// carries the whole array and replaces it; the delete
+/// is the clear-all form (no array), as in the fork.
+pub fn lannat_action_add_del_body(is_add: bool, actions: &[LanNatAction]) -> Vec<u8> {
+    let mut body = BeWriter::default();
+    body.u8(is_add as u8);
+    body.u32(if is_add { actions.len() as u32 } else { 0 });
+    if is_add {
+        for action in actions {
+            action.write(&mut body);
+        }
+    }
+    body.0
+}
+
+/// The body of
+/// `reflexion_lannat_attach_detach_match_acls`:
+/// `{bool is_add, interface_index sw_if_index,
+/// u32 total_match_count, u32 input_match_count,
+/// matches[total_match_count]}`. The attach carries the
+/// interface's whole list and replaces it; the first
+/// `input_count` entries are the input matches. The
+/// detach carries no list.
+pub fn lannat_attach_body(
+    is_add: bool,
+    sw_if_index: u32,
+    matches: &[LanNatMatch],
+    input_count: usize,
+) -> Vec<u8> {
+    let mut body = BeWriter::default();
+    body.u8(is_add as u8);
+    body.u32(sw_if_index);
+    if is_add {
+        body.u32(matches.len() as u32);
+        body.u32(input_count as u32);
+        for entry in matches {
+            entry.write(&mut body);
+        }
+    } else {
+        body.u32(0);
+        body.u32(0);
+    }
+    body.0
+}
+
+/// Parses one `reflexion_lannat_action_details` payload
+/// (the whole reply, starting with the message ID) into
+/// `(action_index, action)`.
+pub fn lannat_action_details_parse(reply: &[u8]) -> Result<(u32, LanNatAction), String> {
+    let mut reader = BeReader::new(reply);
+    let _id = reader.u16().map_err(|err| err.to_string())?;
+    let _context = reader.u32().map_err(|err| err.to_string())?;
+    let index = reader.u32().map_err(|err| err.to_string())?;
+    let action = LanNatAction::read(&mut reader)?;
+    Ok((index, action))
+}
+
+/// Parses one `reflexion_lannat_attach_details` payload
+/// into `(sw_if_index, is_input, match)`.
+pub fn lannat_attach_details_parse(reply: &[u8]) -> Result<(u32, bool, LanNatMatch), String> {
+    let mut reader = BeReader::new(reply);
+    let _id = reader.u16().map_err(|err| err.to_string())?;
+    let _context = reader.u32().map_err(|err| err.to_string())?;
+    let sw_if_index = reader.u32().map_err(|err| err.to_string())?;
+    let is_input = reader.u8().map_err(|err| err.to_string())? != 0;
+    let entry = LanNatMatch::read(&mut reader)?;
+    Ok((sw_if_index, is_input, entry))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -982,6 +1195,143 @@ mod tests {
         expected.extend(5u32.to_be_bytes());
         expected.extend(0u64.to_be_bytes());
         assert_eq!(body, expected);
+    }
+
+    // -- lan-nat (reflexion-lannat) ------------------------------
+
+    fn pfx(text: &str) -> LanNatPrefix {
+        LanNatPrefix::parse(text).unwrap()
+    }
+
+    /// The translator's example policy (edge.rs
+    /// `translates_lan_nat`) as the fork's action pair:
+    /// forward = (source.action, destination.action),
+    /// return = (destination.match with destination.
+    /// action's length, source.match with source.action's
+    /// length).
+    fn example_actions() -> Vec<LanNatAction> {
+        vec![
+            LanNatAction {
+                nat_src: Some(pfx("100.64.0.0/24")),
+                nat_dst: Some(pfx("10.0.1.0/24")),
+            },
+            LanNatAction {
+                nat_src: Some(pfx("100.64.1.0/24")),
+                nat_dst: Some(pfx("10.0.0.0/24")),
+            },
+        ]
+    }
+
+    #[test]
+    fn lannat_prefix_parsing() {
+        assert_eq!(
+            pfx("10.0.0.0/24"),
+            LanNatPrefix {
+                address: [10, 0, 0, 0],
+                len: 24
+            }
+        );
+        assert_eq!(pfx("192.0.2.1").len, 32);
+        assert_eq!(pfx("0.0.0.0/0").len, 0);
+        assert!(LanNatPrefix::parse("10.0.0.0/33").is_err());
+        assert!(LanNatPrefix::parse("10.0.0.0/x").is_err());
+        assert!(LanNatPrefix::parse("2001:db8::/32").is_err());
+        assert!(LanNatPrefix::parse("10.0.0/24").is_err());
+    }
+
+    #[test]
+    fn lannat_bodies_match_the_api_definition() {
+        // action_add_del: is_add, count, then per action
+        // (has_src, prefix, has_dst, prefix); a prefix is
+        // 4 octets + len.
+        let body = lannat_action_add_del_body(true, &example_actions());
+        let mut expected = vec![1];
+        expected.extend(2u32.to_be_bytes());
+        expected.extend([1, 100, 64, 0, 0, 24, 1, 10, 0, 1, 0, 24]);
+        expected.extend([1, 100, 64, 1, 0, 24, 1, 10, 0, 0, 0, 24]);
+        assert_eq!(body, expected);
+
+        // The delete is the clear-all form.
+        assert_eq!(
+            lannat_action_add_del_body(false, &example_actions()),
+            vec![0, 0, 0, 0, 0]
+        );
+
+        // An action with an absent part writes has=0 and a
+        // zeroed prefix.
+        let body = lannat_action_add_del_body(
+            true,
+            &[LanNatAction {
+                nat_src: Some(pfx("100.64.0.0/24")),
+                nat_dst: None,
+            }],
+        );
+        let mut expected = vec![1];
+        expected.extend(1u32.to_be_bytes());
+        expected.extend([1, 100, 64, 0, 0, 24, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(body, expected);
+
+        // attach: is_add, sw_if_index, total, input, then
+        // per match (src prefix, dst prefix, action u32).
+        let entry = LanNatMatch {
+            src: pfx("10.0.0.0/24"),
+            dst: pfx("100.64.1.0/24"),
+            action_index: 0,
+        };
+        let body = lannat_attach_body(true, 2, &[entry], 1);
+        let mut expected = vec![1];
+        expected.extend(2u32.to_be_bytes());
+        expected.extend(1u32.to_be_bytes());
+        expected.extend(1u32.to_be_bytes());
+        expected.extend([10, 0, 0, 0, 24, 100, 64, 1, 0, 24]);
+        expected.extend(0u32.to_be_bytes());
+        assert_eq!(body, expected);
+
+        // The detach carries no list.
+        let mut expected = vec![0];
+        expected.extend(2u32.to_be_bytes());
+        expected.extend(0u32.to_be_bytes());
+        expected.extend(0u32.to_be_bytes());
+        assert_eq!(lannat_attach_body(false, 2, &[entry], 0), expected);
+    }
+
+    #[test]
+    fn lannat_details_parse_round_trip() {
+        // action_details: id, context, action_index,
+        // action.
+        let mut reply = Vec::new();
+        reply.extend(1234u16.to_be_bytes());
+        reply.extend(9u32.to_be_bytes());
+        reply.extend(1u32.to_be_bytes());
+        reply.extend([1, 100, 64, 1, 0, 24, 1, 10, 0, 0, 0, 24]);
+        let (index, action) = lannat_action_details_parse(&reply).unwrap();
+        assert_eq!(index, 1);
+        assert_eq!(action, example_actions()[1]);
+
+        // attach_details: id, context, sw_if_index,
+        // is_input, match.
+        let mut reply = Vec::new();
+        reply.extend(1235u16.to_be_bytes());
+        reply.extend(9u32.to_be_bytes());
+        reply.extend(2u32.to_be_bytes());
+        reply.push(1);
+        reply.extend([10, 0, 0, 0, 24, 100, 64, 1, 0, 24]);
+        reply.extend(0u32.to_be_bytes());
+        let (sw_if_index, is_input, entry) = lannat_attach_details_parse(&reply).unwrap();
+        assert_eq!(sw_if_index, 2);
+        assert!(is_input);
+        assert_eq!(
+            entry,
+            LanNatMatch {
+                src: pfx("10.0.0.0/24"),
+                dst: pfx("100.64.1.0/24"),
+                action_index: 0,
+            }
+        );
+
+        // Truncated replies are errors, not panics.
+        assert!(lannat_action_details_parse(&reply[..8]).is_err());
+        assert!(lannat_attach_details_parse(&[]).is_err());
     }
 
     // -- helpers ------------------------------------------------

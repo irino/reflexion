@@ -17,7 +17,9 @@ Multilink 5、運用・デプロイ 8、プロジェクト・ライセンス 4�
 クローズ、PP-09 を追加。同日 BE-02、BE-04、BE-07、BE-06、AG-02、ED-06、
 ML-05、AG-01、ED-01、ED-12、ML-07、OP-02、FE-04 も解決済みへ移動。
 2026-12-07 に ED-13 も解決済みへ移動し、ED-03 は nat44/ikev2/vrrp の
-生成クライアント実装により QoS／LAN-NAT の判断事項へ縮小）。
+生成クライアント実装により QoS／LAN-NAT の判断事項へ縮小。さらに同日
+パッチ45で LAN-NAT 半分を自前プラグインで解決し、ED-03 は QoS の判断
+のみに縮小（ED-03 自体は未決のままなので件数は43で不変）。
 Edge 側の大部分を塞いでいた **ED-01**（汎用実 PlanTarget の不在）は
 パッチ39で解決し、残るのは実 VM での実地実行（ED-02）です。
 
@@ -57,7 +59,7 @@ Edge 側の大部分を塞いでいた **ED-01**（汎用実 PlanTarget の不�
 | ID | 項目 | 現状と理由 | 解除条件 |
 |---|---|---|---|
 | ED-02 | 実トラフィック／実 VM 検証（Phase 6） | 傘項目。(a) 転送・NAT・トンネルの通し、(b) multilink のカウンタ増減・品質再選択・キャリアダウン切替、(c) DPDK PMD バインド（vm-nic）、(d) FRR のライブ投入＋読み戻し、(e) `FRR_NAME_PREFIX` の実機照合、(f) zebra-rs の静的経路以外の読み戻し、(g) zebra-rs apt の通し、(h) Edge Ansible の通し（2026-12-05 に初回実行済みで 15/16 のバグを修正。残りはデータプレーン系）。サンドボックスでは tap 作成とパケット注入が塞がれていた | LAN 対向（第2 VM／ホスト）、PCI パススルー設定、Phase 6 の実行時間 |
-| ED-03 | QoS／LAN-NAT の上流 VPP 写像（nat44/ikev2/vrrp の生成クライアントは構築済み） | パッチ43（2026-12-07）で nat44／ikev2／vrrp の生成クライアントを `vppgen.rs` に実装し `ProdVppApiOps` が実行するようになった（.api.json から起こした型付き符号化、バイトフィクスチャで検証。ikev2 の replay-check／IKE寿命／pfs は fork 専用メッセージで上流に対応がなく、警告ログ付きで受理）。残るのは判断事項のみ: QoS は原典が HQoS 機構依存でピン版数上流 VPP に API 自体がなく、LAN-NAT 1:1 は fork 専用 `nat44_1to1_*` 依存で、接頭辞→接頭辞の写像は近似方式の選択が要る。両系は fork 乖離を名指しする明示エラーを返す | QoS／LAN-NAT の方針判断（上流プリミティブへの近似写像か、上流では非対応と宣言するか） |
+| ED-03 | QoS の上流 VPP 写像（LAN-NAT は自前プラグインで解決済み） | パッチ43（2026-12-07）で nat44／ikev2／vrrp の生成クライアントを `vppgen.rs` に実装し `ProdVppApiOps` が実行するようになった（.api.json から起こした型付き符号化、バイトフィクスチャで検証。ikev2 の replay-check／IKE寿命／pfs は fork 専用メッセージで上流に対応がなく、警告ログ付きで受理）。LAN-NAT 1:1 はパッチ45（2026-12-07）で本人の決定により自前 VPP プラグイン `edge/vpp-plugin-lannat/` で解決: 上流 nat44 への近似でも VPP 本体へのパッチでもなく multilink と同じプラグイン方式。ノードは ip4-unicast アーク上で acl-plugin-in-ip4-fa の後・ip4-lookup の前（原典の順序）。上流 `acl_rule` に `user_value` が無いため fork の符号化は再現せず、（src, dst）プレフィックス対→アクションの対応とマッチ判定はプラグイン内部に保持し、fork の意味論（ルール毎2アクション、return の長さの癖を含む）はそのまま再現。agent は `vppgen` 符号化＋ `realtarget` の `lan_nat_converge` でプラグインの dump を真実として収束（ポリシー削除は空への収束）。両ツリー（26.06／27.02）で警告なしビルド＋ライブ smoke 検証済み、実トラフィック検証は ED-02。残るのは QoS の判断のみ: 原典が HQoS 機構依存でピン版数上流 VPP に API 自体がなく（HQoS コード自体も上流 20.01 以降に削除済み）、fork 乖離を名指しする明示エラーを返す | QoS の方針判断（上流プリミティブへの近似写像か、上流では非対応と宣言するか、HQoS を自前保守するか） |
 | ED-04 | zebra-rs のライブ検証は静的経路のみ | 一文書適用＋読み戻しはパッチ39で実装済み（`system_config`＋`routing_yaml` を1文書に組み fsync+rename で stage、`vtyctl apply --filename`、`show running-config` 読み戻しでトップレベル行の存在を検証。フェイクによる単体検証済み）。残るのはライブ半分のみ: OSPF/BGP/prefix/policy と注記落ちするノブは実 zebra-rs で未読み戻し | ED-02f（VM で `--plane zebrars` の通し） |
 | ED-05 | zebra-rs apt の通し未確認 | サンドボックスではプロキシ都合で apt 取得できず .deb 直取得で検証。playbook の keyring＋deb822＋pin の通しは実 VM 未実施 | VM で `edge_control_plane=zebrars` の Ansible 実行 |
 | ED-07 | カーネル系の QoS／multilink | kernel／cradle では QoS と multilink は生成されず、行数が plan の注記に入るだけ。tc への写像は未設計 | tc 写像の設計＋実装スライス |
@@ -421,3 +423,32 @@ agent 生成インタフェースが dump から全て消えた＝空起動／�
 監督は systemd の担当とし、ウォッチドッグは VPP を起動も停止も
 しない（設計書 §2 に記録）。実 VPP 再起動に対する実地確認は
 ED-02／Phase 6 に残る。
+2026-12-07 に ED-03 の LAN-NAT 半分を解決: パッチ45 で自前 VPP
+プラグイン `edge/vpp-plugin-lannat/`（AGPL-3.0-or-later）を新設し、
+LAN NAT 1:1 を実装した（本人の決定: 上流 nat44 への近似写像でも
+VPP 本体パッチでもなく、multilink と同じプラグイン方式）。ノード
+`reflexion-lannat` は ip4-unicast アーク上で `acl-plugin-in-ip4-fa`
+の後・`ip4-lookup` の前（原典の順序＝ファイアウォールの後、ルート
+検索の前）に置き、共有 loopback の de-NAT は同じノードが loopback
+の output マッチとして処理する。fork の符号化は再現していない:
+上流の `acl_rule` にはアクション index を運ぶ `user_value` が無い
+ため、（送信元, 宛先）プレフィックス対→アクションの対応は
+プラグインが内部に保持し、マッチ判定もプラグイン内で行う。fork の
+意味論はそのまま再現した（アクション配列は全体置換・全消去が削除、
+ルール毎に forward／return の2アクション、return アクションの
+アドレスは match 側・長さは action 側から取る原典の癖を含む）。
+API は fork の2メッセージに倣った自前名前空間
+`reflexion_lannat_action_add_del`／
+`reflexion_lannat_attach_detach_match_acls` と読み戻し用 dump 対。
+agent 側は `vppgen` の型付き符号化（バイトフィクスチャ）と
+`realtarget` の `lan_nat_converge` seam（プランの src／dst 行を
+ルールに組み、loopback 名は `169.254.0.1/32` の vpp_cli 行から解決、
+収束はプラグインの dump を入力とする純粋関数で計画。lan-nat 行の
+ないプランはプラグインを空へ収束させる＝削除経路）。証跡:
+ピン版数ツリー両方（26.06／27.02）で警告なしビルド、抽出済み VPP
+でのライブ smoke 13項目（ロード、API 登録、変換層の例ポリシーの
+投入、dump 読み戻しのバイト一致、show CLI、detach＋全消去での
+空への収束。27.02 では `show features` でアーク順序を実測）。
+agent のフルゲート（fmt／clippy／テスト 216＋4件／cargo doc）も
+通過。パケット変換の実トラフィック検証は ED-02／Phase 6 に残る。
+ED-03 は QoS の判断のみで未決のまま。

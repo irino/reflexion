@@ -35,7 +35,10 @@ How to read an entry:
 Counts (2026-12-05; updated 2026-12-07): Backend 3, Frontend 3,
 Agent 7, Edge and dataplane 13, Multilink 5, Deployment and
 operations 8, Project/process and licensing 4 — 43 open entries,
-plus a resolved appendix. The item that gates almost everything else on the
+plus a resolved appendix. Patch 45 (2026-12-07) narrowed ED-03 to
+the QoS decision only (its LAN-NAT half is resolved — see the
+appendix); the entry count is unchanged because ED-03 stays open
+for QoS. The item that gates almost everything else on the
 edge side was **ED-01** (no generic real PlanTarget), resolved by
 patch 39 — what remains on the edge side is its live execution on
 the VM, **ED-02**.
@@ -192,7 +195,7 @@ the VM, **ED-02**.
 - Unblocks: A LAN peer (second VM/host on the internal network), `vm-nic` PCI passthrough config, and Phase 6 run time.
 - Confidence: high for a–g; ED-02h = needs coordinator check (how much of the 2026-12-05 run closes it).
 
-### ED-03 — QoS / LAN-NAT on upstream VPP: no mapping exists; a strategy decision is open (the nat44/ikev2/vrrp generated client is built)
+### ED-03 — QoS on upstream VPP: no mapping exists; a strategy decision is open (nat44/ikev2/vrrp built; LAN-NAT resolved by reflexion's own plugin, patch 45)
 - Resolved majority (patch 43, 2026-12-07): the generated-client slice for the `nat44`,
   `ikev2` and `vrrp` families is built in `edge/agent/src/vppgen.rs` — typed body builders
   transcribed from the pinned VPP's `.api.json` (message CRCs recorded in the module doc),
@@ -212,28 +215,43 @@ the VM, **ED-02**.
   `ikev2_set_pfs`): they are accepted with a loud journal note rather than failing every
   IKEv2 tunnel over knobs the upstream dataplane does not expose. Unit-verified only
   (byte fixtures + grammar/table tests); live execution on a real VPP remains ED-02.
-- Missing (the remaining decision): the `qos` and `lan-nat` line families have **no upstream
-  binary-API mapping to generate**. QoS in the original is an HQoS subsystem
-  (`fwqos.py`: scheduler hierarchies, egress maps, classifier policers, runtime-derived
-  per-interface bandwidth — the plan lines deliberately omit the derived parameters), and
-  the pinned upstream VPP ships no HQoS API at all (no `hqos.api.json` in the tree). LAN
-  NAT 1:1 in the original runs on the fork-only `nat44_1to1_add_del_acl_actions` /
-  `nat44_1to1_attach_detach_match_acls` messages (match ACLs + per-host actions), which do
-  not exist upstream; the plan lines are prefix→prefix, so an upstream rendering would have
-  to choose an approximation (per-host static-mapping expansion — unbounded for large
-  prefixes and missing the match-ACL scoping — the `det44` deterministic-NAT plugin, or a
-  reduced subset). Both families now fail with an explicit fork-divergence error naming
-  this, instead of the misleading "pending ED-03".
-- Evidence: phase5-design §11 item 2 + §11.6 (incl. the 2026-12-07 patch-43 update); PLAN
-  §5.48 (decision B); the pinned tree's `usr/share/vpp/api` (absence of `hqos.api.json` and
-  of any `nat44_1to1_*` message, checked 2026-12-07); the original's `fwqos.py` and
-  `fwtranslate_add_lan_nat_policy.py`; patch 43 (`vppgen.rs`, `realtarget.rs`
-  `ProdVppApiOps` / `fork_only_family`).
+- LAN-NAT half resolved (patch 45, 2026-12-07): the maintainer chose the plugin route —
+  neither an approximation on upstream nat44 nor a VPP patch. LAN NAT 1:1 is implemented
+  by reflexion's own VPP plugin `edge/vpp-plugin-lannat/` (AGPL-3.0-or-later, the
+  multilink plugin's model): a `reflexion-lannat` node on the ip4-unicast arc after
+  `acl-plugin-in-ip4-fa` and before `ip4-lookup` (the original's ordering), with the
+  plugin holding the (src, dst) prefix-pair → action table internally. The fork's
+  encoding could not be reproduced — upstream's `acl_rule` has no `user_value` field to
+  carry the action index — so matching is done inside the plugin from the configured
+  prefix pairs, while the fork's semantics are kept exactly (two actions per rule,
+  forward/return; the return action's prefix lengths taken from the action side, the
+  fork's quirk included). The plugin API mirrors the fork's two messages in reflexion's
+  namespace (`reflexion_lannat_action_add_del`,
+  `reflexion_lannat_attach_detach_match_acls`) plus dump pairs; the agent converges it
+  from the plan (`vppgen` encoders + `realtarget` `lan_nat_converge`, dump-truth
+  convergence, policy removal = converge to empty). Verified: warning-free builds against
+  both pinned trees (26.06 / 27.02) and a live smoke on the extracted VPP (plugin load,
+  API answers, configure → dump readback byte-equal, detach + clear-all converging to
+  empty, feature-arc order measured on 27.02). Packet-level traffic verification remains
+  Phase 6 (ED-02). See the appendix row.
+- Missing (the remaining decision): the `qos` line family has **no upstream binary-API
+  mapping to generate**. QoS in the original is an HQoS subsystem (`fwqos.py`: scheduler
+  hierarchies, egress maps, classifier policers, runtime-derived per-interface bandwidth —
+  the plan lines deliberately omit the derived parameters), and the pinned upstream VPP
+  ships no HQoS API at all (no `hqos.api.json` in the tree; the HQoS code itself was
+  removed from upstream VPP after 20.01 and survives only inside the flexiWAN fork). The
+  family fails with an explicit fork-divergence error naming this, instead of the
+  misleading "pending ED-03".
+- Evidence: phase5-design §11 item 2 + §11.6 (incl. the 2026-12-07 patch-43 and patch-45
+  updates); PLAN §5.48 (decision B); the pinned tree's `usr/share/vpp/api` (absence of
+  `hqos.api.json`, checked 2026-12-07); the original's `fwqos.py`; patch 43 (`vppgen.rs`,
+  `realtarget.rs` `ProdVppApiOps` / `fork_only_family` — now naming QoS only).
 - Why deferred: The decidable majority needed no decision and is done; the remainder is a
-  genuine product/engineering choice (approximate the fork's QoS/LAN-NAT semantics on
-  upstream primitives, with the approximation's limits stated, or declare both families
-  unsupported on upstream VPP and keep the explicit error).
-- Unblocks: A maintainer decision on the QoS / LAN-NAT strategy above.
+  genuine product/engineering choice (approximate the fork's QoS semantics on upstream
+  primitives, with the approximation's limits stated, declare the family unsupported on
+  upstream VPP and keep the explicit error, or take on maintaining the HQoS code as a
+  plugin/fork component).
+- Unblocks: A maintainer decision on the QoS strategy above.
 - Confidence: high.
 
 ### ED-04 — zebra-rs targets: only a static route ever verified live (the one-document apply + readback is implemented)
@@ -563,6 +581,7 @@ Do not re-add these. Each was closed by a later PLAN section / verify-full evide
 | FE-04: the frontend does not use the shared api-client crate | Patch 42 (2026-12-06): the frontend now consumes the crate. `frontend/Cargo.toml` depends on `reflexion-api-client` and the hand-rolled client and models are deleted (`frontend/src/api.rs`, 655 lines, and `frontend/src/models.rs`, 697 lines; the display helpers for loosely-typed documents — `doc_str`/`doc_title`/`doc_id`/`mask_secret` — moved into `app.rs` as private functions, and the summary counters are read from the crate's untyped summary sections). Every screen was rewired to the crate's typed methods and request structs (login/verify-account included; device approval goes through `update_device` with `isApproved`, static-route creation through the typed request with the session's organization as the `org` query parameter, notification resolving through `update_notification` with `resolve: true`, the summary through `get_organization_summary`), and the loosely-typed screens use the crate's new `get_value`/`list_values`/`delete_value` helpers, added to `Client` for exactly this. Two enabling changes in the crate: `danger_accept_invalid_certs` is now cfg-gated off wasm32 (the same pattern the frontend's own client used), and a new `.github/workflows/api-client.yml` runs the crate's gates plus a wasm32 check (the frontend workflow also re-runs on `api-client/**` changes, since the frontend now builds against it). One deliberate behaviour change, an improvement: error text — the crate extracts the backend's `error`/`message` fields into `ApiError::Http`, where the old frontend client surfaced the raw response body. Two screen adaptations forced by the crate's golden-master shapes: the tunnel list shows the tunnel status instead of an encryption method (the crate's `Tunnel` model has no such field), and member/token/account identifiers are optional in the crate's models, so rows fall back to empty strings where the old models required them. `docs/architecture.md` §1 (EN/JA) now states the frontend consumes the crate — which is finally true. Verification: full hook gate for both crates (api-client 255 tests, frontend 7 tests) plus `cargo check --target wasm32-unknown-unknown` for both crates locally; the desktop feature check remains CI's job (this VM cannot install the GTK/WebKit dev packages — see FE-03) |
 | ML-07: no monitor feeder for multilink quality values (no ICMP probing) | Patch 40 (2026-12-06): the producer side is implemented in `edge/agent/src/monitor.rs`, modelled on the original's `fwwan_monitor.py` / `fwtunnel_stats.py` (measured from the reference sources). One ICMP echo probe per link per 1 s tick, 1000 ms timeout, hand-rolled over a raw socket (`socket2`, the patch's only new dependency) instead of the original's external `fping`; sliding loss window (tunnel 30 / WAN 20 samples, loss = window failure rate, empty start as on the original's tunnel side); RTT as an EWMA with divisor 16 seeded by the first sample; feeds over the binary API only on change (Δloss ≥ 1 pt or ΔRTT ≥ 30 ms against the last fed values) plus always on a link's first cycle — an un-probed interface reads as perfect quality to ml-core, so a never-fed link would silently win every quality selection. Targets come from the persisted `MultilinkState.links` (tunnel links probe `next_hop`, the peer loopback; WAN links probe `next_hop`, the gateway; `0.0.0.0`/unparseable next hops are skipped), and the monitor runs only while some applied policy carries a `link-quality` group (the original's quality-rule-count gate). The feeder owns its own `ApiTransport` (a second binary-API connection) and runs on a dedicated thread re-reading the persisted applied state each tick — never synchronous IO in the channel-loop task; it starts only on the `--target real` VPP daemon path (no-op on kernel/cradle planes, absent from the file target and `simulate`). Two conscious deviations, recorded in the multilink design doc §2.4: (1) jitter is estimated with the RFC 3550 estimator and actually fed (the original's constant 0 left the G.1010 jitter bound in the requirement table dead; the feed trigger stays loss/RTT-only, jitter rides along); (2) a failed probe never folds 0 ms into the RTT EWMA (the original WAN monitor's quirk) — unified with the tunnel side: a failure adds only a loss-window drop point. ml-core stays pure logic; all monitor math and scheduling is unit-tested against a `FakeProbeTransport`/`FakeFeed` (17 tests: checksum/packet round-trip, EWMA seeding and smoothing, window sliding, jitter estimator values, hysteresis and first-cycle feed, gate, target derivation, failed-feed retry, vanished/new links). NOT live-verified, and not claimed: live probing against a real tunnel peer, quality-driven re-selection under real traffic, coexistence of the feeder's second binary-API connection with the target's, and dual-WAN source binding (the original binds `fping -I <dev>`; this probe binds no source device) all remain with ML-01 / Phase 6 on the user's VM. ED-15 stays open: it is about link-monitor configuration (translator verbs and WAN monitoring configuration), of which this prober is only the quality-feeding part |
 | ED-13: VPP-restart re-application / agent watchdog not present | Patch 44 (2026-12-07): the watchdog is implemented in `edge/agent/src/watchdog.rs`. Detection watches the VPP API socket (a `sw_interface_dump` probe over a dedicated connection every 2 s) with two triggers: the socket stops answering and later answers again, or the applied plan's agent-created interfaces (GRE/VXLAN tunnels, loopbacks beyond `loop0` — objects VPP never creates at startup) are all absent from the dump, which covers a restart too fast for the poll and a VPP that booted empty before the agent started (the device-reboot case). A restore is a full sync of the current saved request set through the shared sync engine (the engine's target mutex serialises it against channel-driven syncs), so it converges to the current plan, never a superseded one. Loop protection: at most 5 attempts per episode with exponential backoff (~6/10/20/40 s), then the watchdog stalls until the next down→up transition re-arms it. Conscious divergence from the original, recorded in phase5-design §2: the original watched the VPP *process* (pidof) and restarted VPP itself after cleaning its derived-state DBs; here process supervision is systemd's (the design's boot order), so the watchdog never starts or stops VPP. The state machine is pure and unit-tested with fake probe/restorer seams (8 tests: steady state, down→up, empty boot, missed restart, backoff schedule and stall/re-arm, marker derivation, driver glue); it spawns only on the `--target real` VPP daemon path, under the quality monitor's gate. The Edge Ansible README's promise ("VPP API socket watchdog") needed no wording change — it is now simply true. NOT live-verified: a restore against a real restarted VPP remains ED-02 / Phase 6 |
+| ED-03 (LAN-NAT half): LAN NAT 1:1 has no upstream VPP mapping (fork-only `nat44_1to1_*`) | Patch 45 (2026-12-07): resolved by reflexion's own VPP plugin `edge/vpp-plugin-lannat/` (AGPL-3.0-or-later), per the maintainer's decision to implement it the plugin way (the multilink model) — not an approximation on upstream nat44 and not a VPP patch. The plugin's `reflexion-lannat` node sits on the ip4-unicast arc after `acl-plugin-in-ip4-fa`, before `ip4-lookup` (the original's ordering: after firewall, before route lookup); the shared-loopback de-NAT falls out of the same node seeing the return matches as output matches on the loopback. The fork's encoding is NOT reproduced: upstream's `acl_rule` has no `user_value` field, so the plugin keeps the (src, dst) prefix-pair -> action table internally and matches in-plugin; the fork's semantics are reproduced exactly (actions array replaced as a whole, clear-all delete; two actions per rule — forward (source.action, destination.action), return (destination.match, source.match) with the return lengths taken from the ACTION prefixes, the fork's quirk; forward matches are input matches on the LAN interface, return matches output matches on the loopback). API: `reflexion_lannat_action_add_del` / `reflexion_lannat_attach_detach_match_acls` + `reflexion_lannat_action_dump` / `reflexion_lannat_attach_dump` (CRCs in the plugin's `.api.json`, mirrored in the `vppgen` module doc). Agent side: `vppgen` typed encoders (byte fixtures) and `realtarget`'s `lan_nat_converge` seam (plan src/dst lines paired into rules, loopback name resolved from the plan's `169.254.0.1/32` vpp_cli line, convergence planned as a pure function from the plugin's dumps; a plan with no lan-nat lines converges the plugin to empty, which is the delete path). Evidence: warning-free plugin builds against BOTH pinned trees (26.06 and 27.02) and a live smoke against the extracted VPP of each tree (13 checks: load, API registration, configure the translator's example policy, dump readback byte-equal, show CLI, detach + clear-all converging to empty; on 27.02 the arc order acl-plugin-in-ip4-fa -> reflexion-lannat -> ip4-lookup was measured via `show features`). Agent gate: fmt / clippy -D warnings / 216 lib + 4 bin tests / cargo doc gate all green. NOT traffic-verified: packet translation under real traffic remains ED-02 / Phase 6. ED-03 itself stays open for the QoS decision only |
 | Organisation-create 500 (`reading 'rules'` / notifications seed) | PLAN §5.13 (root-caused; Rust backend does not reproduce it — golden-master-decisions item 14) |
 | defaultOrg-absent 500s as "measured behaviour" | PLAN §5.24 (found to be a wrong contract-test assumption; fixed to fork's real empty/aggregate behaviour) |
 | Official-compose Node version question; mongo-init TODO (§5.8) | PLAN §5.10 (Node 16 works) + §5.13 (seed ported into Ansible) |

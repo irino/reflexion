@@ -1,0 +1,404 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/*
+ * lannat.c - the reflexion-lannat plugin: node, feature
+ * registration, show CLI.
+ *
+ * Data path: one node on the ip4-unicast feature arc,
+ * ordered after the firewall (the ACL plugin's input
+ * feature, acl-plugin-in-ip4-fa) and before ip4-lookup -
+ * the position the original's design specifies ("applied
+ * before route-lookup and after firewall"). Per packet,
+ * the interface's input matches are tried in order, then
+ * its output matches; the first entry whose src AND dst
+ * prefixes both cover the packet selects the action,
+ * whose prefix substitutions are applied (host bits
+ * preserved), with the IPv4 header checksum recomputed
+ * and the TCP/UDP checksum updated incrementally
+ * (RFC 1624). In the deployed policy each interface
+ * carries only one kind of match: the LAN interfaces
+ * carry the input (forward) matches and the shared LAN
+ * NAT loopback carries the output (return) matches, so
+ * the input-then-output order never mixes directions on
+ * one interface.
+ */
+
+#include "lannat.h"
+
+#include <vlib/unix/plugin.h>
+#include <vnet/feature/feature.h>
+#include <vnet/interface_funcs.h>
+#include <vpp/app/version.h>
+
+lannat_main_t lannat_main;
+
+typedef struct
+{
+  u32 sw_if_index;
+  u32 action_index;
+  u8 matched;
+} reflexion_lannat_trace_t;
+
+static u8 *
+format_reflexion_lannat_trace (u8 *s, va_list *args)
+{
+  CLIB_UNUSED (vlib_main_t * vm) = va_arg (*args, vlib_main_t *);
+  CLIB_UNUSED (vlib_node_t * node) = va_arg (*args, vlib_node_t *);
+  reflexion_lannat_trace_t *t = va_arg (*args, reflexion_lannat_trace_t *);
+
+  if (t->matched)
+    s = format (s, "reflexion-lannat: sw_if_index %d action %d",
+		t->sw_if_index, t->action_index);
+  else
+    s = format (s, "reflexion-lannat: sw_if_index %d no match",
+		t->sw_if_index);
+  return s;
+}
+
+static u8 *
+format_lannat_prefix (u8 *s, va_list *args)
+{
+  lannat_prefix_t *p = va_arg (*args, lannat_prefix_t *);
+  s = format (s, "%U/%d", format_ip4_address, &p->address, p->len);
+  return s;
+}
+
+/* An optional action prefix: "-" when the rewrite is absent. */
+static u8 *
+format_lannat_action_prefix (u8 *s, va_list *args)
+{
+  int has = va_arg (*args, int);
+  lannat_prefix_t *p = va_arg (*args, lannat_prefix_t *);
+  if (!has)
+    return format (s, "-");
+  return format (s, "%U", format_lannat_prefix, p);
+}
+
+/* The host-order bitmask for a prefix length. */
+static_always_inline u32
+lannat_mask (u8 len)
+{
+  if (len == 0)
+    return 0;
+  if (len >= 32)
+    return 0xffffffff;
+  return 0xffffffffu << (32 - len);
+}
+
+static_always_inline int
+lannat_prefix_covers (const lannat_prefix_t *pfx, const ip4_address_t *addr)
+{
+  u32 mask = lannat_mask (pfx->len);
+  u32 want = clib_net_to_host_u32 (pfx->address.as_u32) & mask;
+  u32 have = clib_net_to_host_u32 (addr->as_u32) & mask;
+  return want == have;
+}
+
+/* One 1:1 prefix substitution, host bits preserved. */
+static_always_inline void
+lannat_substitute (ip4_address_t *addr, const lannat_prefix_t *action)
+{
+  u32 mask = lannat_mask (action->len);
+  u32 cur = clib_net_to_host_u32 (addr->as_u32);
+  u32 base = clib_net_to_host_u32 (action->address.as_u32);
+  addr->as_u32 = clib_host_to_net_u32 ((cur & ~mask) | (base & mask));
+}
+
+/*
+ * RFC 1624 incremental update of a TCP/UDP checksum for
+ * one address change. All values are the 16-bit words as
+ * they appear on the wire. A UDP checksum of 0 means "no
+ * checksum" and is left alone; a computed UDP checksum of
+ * 0 is stored as 0xffff (RFC 768).
+ */
+static_always_inline void
+lannat_l4_checksum_update (u16 *checksum_field, int is_udp,
+			   const u8 old_addr[4], const u8 new_addr[4])
+{
+  u32 sum, hc;
+  u16 old0, old1, new0, new1;
+
+  hc = clib_net_to_host_u16 (*checksum_field);
+  if (is_udp && hc == 0)
+    return;
+  old0 = (u16) (old_addr[0] << 8) | old_addr[1];
+  old1 = (u16) (old_addr[2] << 8) | old_addr[3];
+  new0 = (u16) (new_addr[0] << 8) | new_addr[1];
+  new1 = (u16) (new_addr[2] << 8) | new_addr[3];
+  sum = (u16) ~hc;
+  sum += (u16) ~old0;
+  sum += (u16) ~old1;
+  sum += new0;
+  sum += new1;
+  sum = (sum & 0xffff) + (sum >> 16);
+  sum = (sum & 0xffff) + (sum >> 16);
+  hc = (u16) ~sum;
+  if (is_udp && hc == 0)
+    hc = 0xffff;
+  *checksum_field = clib_host_to_net_u16 ((u16) hc);
+}
+
+/*
+ * Apply one action to the packet whose IPv4 header is at
+ * b's current data. L4 checksums are fixed only when the
+ * L4 header is present in the first segment: non-first
+ * fragments carry none and are left alone (the first
+ * fragment carries the header and is fixed).
+ */
+static_always_inline void
+lannat_apply_action (vlib_buffer_t *b, ip4_header_t *ip,
+		     const lannat_action_t *action)
+{
+  u8 old_src[4], old_dst[4];
+  int rewrite_src = action->has_src;
+  int rewrite_dst = action->has_dst;
+
+  clib_memcpy (old_src, ip->src_address.data, 4);
+  clib_memcpy (old_dst, ip->dst_address.data, 4);
+
+  if (rewrite_src)
+    lannat_substitute (&ip->src_address, &action->nat_src);
+  if (rewrite_dst)
+    lannat_substitute (&ip->dst_address, &action->nat_dst);
+
+  ip->checksum = 0;
+  ip->checksum = ip4_header_checksum (ip);
+
+  if (ip->protocol != IP_PROTOCOL_TCP && ip->protocol != IP_PROTOCOL_UDP)
+    return;
+  if (ip4_get_fragment_offset (ip) != 0)
+    return;
+  {
+    u8 *l4 = (u8 *) ip + ip4_header_bytes (ip);
+    u16 *field;
+    u32 l4_offset = ip4_header_bytes (ip);
+    if (ip->protocol == IP_PROTOCOL_TCP)
+      {
+	if (l4_offset + 18 > b->current_length)
+	  return;
+	field = (u16 *) (l4 + 16);
+      }
+    else
+      {
+	if (l4_offset + 8 > b->current_length)
+	  return;
+	field = (u16 *) (l4 + 6);
+      }
+    if (rewrite_src)
+      lannat_l4_checksum_update (field, ip->protocol == IP_PROTOCOL_UDP,
+				 old_src, ip->src_address.data);
+    if (rewrite_dst)
+      lannat_l4_checksum_update (field, ip->protocol == IP_PROTOCOL_UDP,
+				 old_dst, ip->dst_address.data);
+  }
+}
+
+/* First match wins, over one match list. */
+static_always_inline const lannat_action_t *
+lannat_lookup (lannat_main_t *lm, const lannat_match_t *matches,
+	       const ip4_header_t *ip)
+{
+  uword i;
+  vec_foreach_index (i, matches)
+    {
+      const lannat_match_t *m = &matches[i];
+      if (m->action_index >= vec_len (lm->actions))
+	continue;
+      if (lannat_prefix_covers (&m->src, &ip->src_address)
+	  && lannat_prefix_covers (&m->dst, &ip->dst_address))
+	return &lm->actions[m->action_index];
+    }
+  return 0;
+}
+
+#define foreach_reflexion_lannat_error \
+  _ (TRANSLATED, "packets translated") \
+  _ (NO_MATCH, "packets not matched (passed)")
+
+typedef enum
+{
+#define _(sym, str) REFLEXION_LANNAT_ERROR_##sym,
+  foreach_reflexion_lannat_error
+#undef _
+    REFLEXION_LANNAT_N_ERROR,
+} reflexion_lannat_error_t;
+
+static char *reflexion_lannat_error_strings[] = {
+#define _(sym, string) string,
+  foreach_reflexion_lannat_error
+#undef _
+};
+
+typedef enum
+{
+  REFLEXION_LANNAT_NEXT_LOOKUP,
+  REFLEXION_LANNAT_N_NEXT,
+} reflexion_lannat_next_t;
+
+VLIB_NODE_FN (reflexion_lannat_node)
+(vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
+{
+  lannat_main_t *lm = &lannat_main;
+  u32 n_left_from, *from, *to_next;
+  reflexion_lannat_next_t next_index;
+
+  from = vlib_frame_vector_args (frame);
+  n_left_from = frame->n_vectors;
+  next_index = node->cached_next_index;
+
+  while (n_left_from > 0)
+    {
+      u32 n_left_to_next;
+
+      vlib_get_next_frame (vm, node, next_index, to_next, n_left_to_next);
+
+      while (n_left_from > 0 && n_left_to_next > 0)
+	{
+	  u32 bi0;
+	  vlib_buffer_t *b0;
+	  u32 next0 = REFLEXION_LANNAT_NEXT_LOOKUP;
+	  u32 sw_if_index0;
+	  ip4_header_t *ip0;
+	  const lannat_action_t *action0 = 0;
+	  u32 action_index0 = ~0;
+
+	  bi0 = from[0];
+	  from += 1;
+	  n_left_from -= 1;
+	  to_next[0] = bi0;
+	  to_next += 1;
+	  n_left_to_next -= 1;
+
+	  b0 = vlib_get_buffer (vm, bi0);
+	  sw_if_index0 = vnet_buffer (b0)->sw_if_index[VLIB_RX];
+	  ip0 = vlib_buffer_get_current (b0);
+
+	  if (sw_if_index0 < vec_len (lm->ifaces))
+	    {
+	      lannat_iface_t *iface = &lm->ifaces[sw_if_index0];
+	      action0 = lannat_lookup (lm, iface->input_matches, ip0);
+	      if (action0 == 0)
+		action0 = lannat_lookup (lm, iface->output_matches, ip0);
+	      if (action0 != 0)
+		action_index0 =
+		  (u32) (action0 - lm->actions);
+	    }
+
+	  if (action0 != 0)
+	    {
+	      lannat_apply_action (b0, ip0, action0);
+	      vlib_node_increment_counter (vm, reflexion_lannat_node.index,
+					   REFLEXION_LANNAT_ERROR_TRANSLATED,
+					   1);
+	    }
+	  else
+	    {
+	      vlib_node_increment_counter (vm, reflexion_lannat_node.index,
+					   REFLEXION_LANNAT_ERROR_NO_MATCH, 1);
+	    }
+
+	  if (PREDICT_FALSE ((node->flags & VLIB_NODE_FLAG_TRACE)
+			     && (b0->flags & VLIB_BUFFER_IS_TRACED)))
+	    {
+	      reflexion_lannat_trace_t *t =
+		vlib_add_trace (vm, node, b0, sizeof (*t));
+	      t->sw_if_index = sw_if_index0;
+	      t->action_index = action_index0;
+	      t->matched = action0 != 0;
+	    }
+
+	  vnet_feature_next (&next0, b0);
+	  vlib_validate_buffer_enqueue_x1 (vm, node, next_index, to_next,
+					   n_left_to_next, bi0, next0);
+	}
+
+      vlib_put_next_frame (vm, node, next_index, n_left_to_next);
+    }
+
+  return frame->n_vectors;
+}
+
+VLIB_REGISTER_NODE (reflexion_lannat_node) = {
+  .name = "reflexion-lannat",
+  .vector_size = sizeof (u32),
+  .format_trace = format_reflexion_lannat_trace,
+  .type = VLIB_NODE_TYPE_INTERNAL,
+  .n_errors = ARRAY_LEN (reflexion_lannat_error_strings),
+  .error_strings = reflexion_lannat_error_strings,
+  .n_next_nodes = REFLEXION_LANNAT_N_NEXT,
+  .next_nodes = {
+    [REFLEXION_LANNAT_NEXT_LOOKUP] = "ip4-lookup",
+  },
+};
+
+VNET_FEATURE_INIT (reflexion_lannat, static) = {
+  .arc_name = "ip4-unicast",
+  .node_name = "reflexion-lannat",
+  .runs_before = VNET_FEATURES ("ip4-lookup"),
+  .runs_after = VNET_FEATURES ("acl-plugin-in-ip4-fa"),
+};
+
+static clib_error_t *
+show_reflexion_lannat_fn (vlib_main_t *vm, unformat_input_t *input,
+			  vlib_cli_command_t *cmd)
+{
+  lannat_main_t *lm = &lannat_main;
+  uword i, j;
+
+  vlib_cli_output (vm, "actions (%u):", (u32) vec_len (lm->actions));
+  vec_foreach_index (i, lm->actions)
+    {
+      lannat_action_t *a = &lm->actions[i];
+      vlib_cli_output (vm, "  [%u] src %U dst %U", (u32) i,
+		       format_lannat_action_prefix, (int) a->has_src,
+		       &a->nat_src, format_lannat_action_prefix,
+		       (int) a->has_dst, &a->nat_dst);
+    }
+  vec_foreach_index (i, lm->ifaces)
+    {
+      lannat_iface_t *iface = &lm->ifaces[i];
+      const char *kind;
+      int k;
+      if (vec_len (iface->input_matches) == 0
+	  && vec_len (iface->output_matches) == 0)
+	continue;
+      vlib_cli_output (vm, "interface %U:", format_vnet_sw_if_index_name,
+		       lm->vnet_main, (u32) i);
+      for (k = 0; k < 2; k++)
+	{
+	  lannat_match_t *matches =
+	    k == 0 ? iface->input_matches : iface->output_matches;
+	  kind = k == 0 ? "input" : "output";
+	  vec_foreach_index (j, matches)
+	    {
+	      lannat_match_t *m = &matches[j];
+	      vlib_cli_output (vm, "  %s match src %U dst %U action %u",
+			       kind, format_lannat_prefix, &m->src,
+			       format_lannat_prefix, &m->dst,
+			       m->action_index);
+	    }
+	}
+    }
+  return 0;
+}
+
+VLIB_CLI_COMMAND (show_reflexion_lannat_command, static) = {
+  .path = "show reflexion-lannat",
+  .short_help = "show reflexion-lannat",
+  .function = show_reflexion_lannat_fn,
+};
+
+static clib_error_t *
+reflexion_lannat_init (vlib_main_t *vm)
+{
+  lannat_main_t *lm = &lannat_main;
+  lm->vlib_main = vm;
+  lm->vnet_main = vnet_get_main ();
+  return 0;
+}
+
+VLIB_INIT_FUNCTION (reflexion_lannat_init);
+
+VLIB_PLUGIN_REGISTER () = {
+  .version = VPP_BUILD_VER,
+  .description = "reflexion LAN NAT 1:1 (prefix translation, own plugin)",
+};

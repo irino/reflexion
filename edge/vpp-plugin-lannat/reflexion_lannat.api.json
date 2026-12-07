@@ -1,0 +1,293 @@
+{
+    "module": "reflexion_lannat",
+    "types": [
+        [
+            "reflexion_lannat_prefix",
+            [
+                "u8",
+                "address",
+                4
+            ],
+            [
+                "u8",
+                "len"
+            ],
+            {
+                "comment": "/* An IPv4 prefix: address bytes in network order plus a\n   prefix length (0..32). A length of 0 matches every\n   address. */"
+            }
+        ],
+        [
+            "reflexion_lannat_action",
+            [
+                "bool",
+                "has_src"
+            ],
+            [
+                "vl_api_reflexion_lannat_prefix_t",
+                "nat_src"
+            ],
+            [
+                "bool",
+                "has_dst"
+            ],
+            [
+                "vl_api_reflexion_lannat_prefix_t",
+                "nat_dst"
+            ],
+            {
+                "comment": "/*\n * One translation action: the prefix substitutions to\n * apply to a matched packet. has_src/has_dst say which of\n * the two rewrites the action carries (the fork encodes\n * the same optionality by omitting the nat_src/nat_dst\n * member). A rewrite replaces the top len bits of the\n * packet address with the action prefix, preserving the\n * host bits (1:1 subnet translation).\n */"
+            }
+        ],
+        [
+            "reflexion_lannat_match",
+            [
+                "vl_api_reflexion_lannat_prefix_t",
+                "src"
+            ],
+            [
+                "vl_api_reflexion_lannat_prefix_t",
+                "dst"
+            ],
+            [
+                "u32",
+                "action_index"
+            ],
+            {
+                "comment": "/*\n * One match entry: a packet whose source address falls in\n * src and whose destination address falls in dst (both\n * must match) is translated by the action at action_index\n * in the actions array.\n */"
+            }
+        ]
+    ],
+    "messages": [
+        [
+            "reflexion_lannat_action_add_del",
+            [
+                "u16",
+                "_vl_msg_id"
+            ],
+            [
+                "u32",
+                "client_index"
+            ],
+            [
+                "u32",
+                "context"
+            ],
+            [
+                "bool",
+                "is_add"
+            ],
+            [
+                "u32",
+                "count"
+            ],
+            [
+                "vl_api_reflexion_lannat_action_t",
+                "actions",
+                0,
+                "count"
+            ],
+            {
+                "crc": "0x0b72684c",
+                "options": {},
+                "comment": "/** @brief Replace or clear the global actions array.\n    Mirrors nat44_1to1_add_del_acl_actions: an add carries\n    the whole array (the action's identity is its position)\n    and replaces any previous array; a delete carries no\n    array and clears it.\n    @param is_add - 1 to replace the array, 0 to clear it\n    @param count - number of actions that follow (add only)\n    @param actions - the actions array\n*/"
+            }
+        ],
+        [
+            "reflexion_lannat_action_add_del_reply",
+            [
+                "u16",
+                "_vl_msg_id"
+            ],
+            [
+                "u32",
+                "context"
+            ],
+            [
+                "i32",
+                "retval"
+            ],
+            {
+                "crc": "0xe8d4e804",
+                "options": {}
+            }
+        ],
+        [
+            "reflexion_lannat_attach_detach_match_acls",
+            [
+                "u16",
+                "_vl_msg_id"
+            ],
+            [
+                "u32",
+                "client_index"
+            ],
+            [
+                "u32",
+                "context"
+            ],
+            [
+                "bool",
+                "is_add"
+            ],
+            [
+                "u32",
+                "sw_if_index"
+            ],
+            [
+                "u32",
+                "total_match_count"
+            ],
+            [
+                "u32",
+                "input_match_count"
+            ],
+            [
+                "vl_api_reflexion_lannat_match_t",
+                "matches",
+                0,
+                "total_match_count"
+            ],
+            {
+                "crc": "0x35b75871",
+                "options": {},
+                "comment": "/** @brief Attach or detach one interface's match list.\n    Mirrors nat44_1to1_attach_detach_match_acls: an attach\n    carries the interface's whole match list (it replaces\n    any previous list) and enables the reflexion-lannat\n    feature on the interface; the first input_match_count\n    entries are the input matches, the remaining entries\n    are the output matches. A detach carries no list,\n    clears the interface's matches and disables the\n    feature.\n    @param is_add - 1 to attach, 0 to detach\n    @param sw_if_index - the interface\n    @param total_match_count - number of matches that\n           follow (attach only)\n    @param input_match_count - how many of the matches are\n           input matches\n    @param matches - the match list\n*/"
+            }
+        ],
+        [
+            "reflexion_lannat_attach_detach_match_acls_reply",
+            [
+                "u16",
+                "_vl_msg_id"
+            ],
+            [
+                "u32",
+                "context"
+            ],
+            [
+                "i32",
+                "retval"
+            ],
+            {
+                "crc": "0xe8d4e804",
+                "options": {}
+            }
+        ],
+        [
+            "reflexion_lannat_action_dump",
+            [
+                "u16",
+                "_vl_msg_id"
+            ],
+            [
+                "u32",
+                "client_index"
+            ],
+            [
+                "u32",
+                "context"
+            ],
+            {
+                "crc": "0x51077d14",
+                "options": {},
+                "comment": "/** @brief Dump the global actions array. */"
+            }
+        ],
+        [
+            "reflexion_lannat_action_details",
+            [
+                "u16",
+                "_vl_msg_id"
+            ],
+            [
+                "u32",
+                "context"
+            ],
+            [
+                "u32",
+                "action_index"
+            ],
+            [
+                "vl_api_reflexion_lannat_action_t",
+                "action"
+            ],
+            {
+                "crc": "0xa6a2fce1",
+                "options": {}
+            }
+        ],
+        [
+            "reflexion_lannat_attach_dump",
+            [
+                "u16",
+                "_vl_msg_id"
+            ],
+            [
+                "u32",
+                "client_index"
+            ],
+            [
+                "u32",
+                "context"
+            ],
+            {
+                "crc": "0x51077d14",
+                "options": {},
+                "comment": "/** @brief Dump every interface's match list, one details\n    message per match entry. */"
+            }
+        ],
+        [
+            "reflexion_lannat_attach_details",
+            [
+                "u16",
+                "_vl_msg_id"
+            ],
+            [
+                "u32",
+                "context"
+            ],
+            [
+                "u32",
+                "sw_if_index"
+            ],
+            [
+                "bool",
+                "is_input"
+            ],
+            [
+                "vl_api_reflexion_lannat_match_t",
+                "match"
+            ],
+            {
+                "crc": "0xe3ff6668",
+                "options": {}
+            }
+        ]
+    ],
+    "unions": [],
+    "enums": [],
+    "enumflags": [],
+    "services": {
+        "reflexion_lannat_action_add_del": {
+            "reply": "reflexion_lannat_action_add_del_reply"
+        },
+        "reflexion_lannat_attach_detach_match_acls": {
+            "reply": "reflexion_lannat_attach_detach_match_acls_reply"
+        },
+        "reflexion_lannat_action_dump": {
+            "reply": "reflexion_lannat_action_details",
+            "stream": true
+        },
+        "reflexion_lannat_attach_dump": {
+            "reply": "reflexion_lannat_attach_details",
+            "stream": true
+        }
+    },
+    "options": {
+        "version": "0.1.0"
+    },
+    "aliases": {},
+    "vl_api_version": "0x1c7b14fe",
+    "imports": [],
+    "counters": [],
+    "paths": []
+}

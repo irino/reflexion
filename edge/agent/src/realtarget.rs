@@ -16,11 +16,14 @@
 //!   ACL family is implemented over the fwabf transport's
 //!   binary-API encodings, and the `nat44` / `ikev2` /
 //!   `vrrp` families over the generated-client slice in
-//!   [`vppgen`] (ED-03). The `qos` /
-//!   `lan-nat` line families fail loudly with a
-//!   fork-divergence error: the original implements them
-//!   through flexiWAN-fork-only mechanisms with no
-//!   upstream binary-API counterpart (ED-03 finding).
+//!   [`vppgen`] (ED-03). The `lan-nat` lines are paired
+//!   into rules at section level and converged against
+//!   reflexion's own VPP plugin (`edge/vpp-plugin-lannat`)
+//!   through the same slice. The `qos` line family fails
+//!   loudly with a fork-divergence error: the original
+//!   implements it through flexiWAN-fork-only HQoS
+//!   machinery with no upstream binary-API counterpart
+//!   (the remaining ED-03 finding).
 //!   `multilink ...` lines and `acl ml-*` lines are *not*
 //!   dispatched here: the composed [`MultilinkTarget`]
 //!   owns them and converges them from the whole plan;
@@ -68,7 +71,7 @@ use crate::multilink::MultilinkTarget;
 use crate::sync::{FileTarget, PlanTarget};
 use crate::vppapi::{BeWriter, VppApiClient, VppApiError};
 use crate::vppgen::{self, Ikev2Setting};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -290,6 +293,30 @@ pub struct VrrpVr {
     pub accept: String,
 }
 
+/// One LAN NAT rule, paired at section level from the
+/// translator's `lan-nat` lines: a `src` line (with the
+/// LAN interface it applies on) and the optional `dst`
+/// line that follows it (the same policy rule's
+/// destination half). The pairing is the translator's
+/// rule structure: in the original, one rule's in-ACL
+/// matches source AND destination together, so the two
+/// lines are one rule, not two independent ones.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LanNatRule {
+    /// The VPP name of the LAN interface (from the
+    /// `src` line).
+    pub interface: String,
+    /// The source match prefix (`src` line).
+    pub src_match: String,
+    /// The source action prefix (`src` line).
+    pub src_action: String,
+    /// The destination match prefix (`dst` line), when
+    /// the rule has a destination half.
+    pub dst_match: Option<String>,
+    /// The destination action prefix (`dst` line).
+    pub dst_action: Option<String>,
+}
+
 /// The typed VPP binary-API operations the real target
 /// dispatches plan `vpp_api` lines to.
 pub trait VppApiOps: Send {
@@ -308,19 +335,30 @@ pub trait VppApiOps: Send {
     fn ikev2(&mut self, op: &Ikev2Op) -> Result<(), String>;
     /// Programs one VRRP virtual router.
     fn vrrp_vr(&mut self, vr: &VrrpVr) -> Result<(), String>;
+    /// Converges the reflexion-lannat plugin to the
+    /// plan's LAN NAT rules (an empty rule set converges
+    /// it to empty). `loopback` is the name of the LAN
+    /// NAT loopback the plan's `vpp_cli` section creates;
+    /// it is required when `rules` is non-empty.
+    fn lan_nat_converge(
+        &mut self,
+        rules: &[LanNatRule],
+        loopback: Option<&str>,
+    ) -> Result<(), String>;
     /// The dataplane's interfaces as
     /// `(sw_if_index, name)` pairs.
     fn sw_interface_dump(&mut self) -> Result<Vec<(u32, String)>, String>;
 }
 
-/// The `qos` / `lan-nat` remainder, stated at the seam
-/// (ED-03 finding): the original implements both through
-/// flexiWAN-fork-only mechanisms — HQoS machinery with
-/// no API in the pinned upstream VPP at all, and the
-/// fork-only `nat44_1to1_*` ACL-action messages — so
-/// there is no upstream binary-API encoding to generate.
-/// The error stays loud and names the divergence instead
-/// of silently skipping the lines.
+/// The `qos` remainder, stated at the seam (the
+/// remaining ED-03 finding): the original implements it
+/// through flexiWAN-fork-only HQoS machinery with no API
+/// in the pinned upstream VPP at all, so there is no
+/// upstream binary-API encoding to generate. The error
+/// stays loud and names the divergence instead of
+/// silently skipping the lines. (The `lan-nat` family,
+/// the other half of the original finding, is served by
+/// reflexion's own plugin — see [`LanNatRule`].)
 fn fork_only_family(verb: &str) -> String {
     format!(
         "{verb}: not executable on the pinned upstream VPP — the original implements \
@@ -686,9 +724,268 @@ impl VppApiOps for ProdVppApiOps {
         self.call_checked("vrrp_vr_start_stop", &body, &[])
     }
 
+    fn lan_nat_converge(
+        &mut self,
+        rules: &[LanNatRule],
+        loopback: Option<&str>,
+    ) -> Result<(), String> {
+        let (desired_actions, by_name) = lannat_desired_state(rules, loopback)?;
+        let mut desired: LanNatAttachMap = BTreeMap::new();
+        for (name, input, output) in by_name {
+            let index = self.if_index(&name)?;
+            desired.insert(index, (input, output));
+        }
+        // The current state comes from the plugin's own
+        // dumps — the ground truth, so an agent restart
+        // loses nothing.
+        let current_actions = self.lannat_dump_actions()?;
+        let current = self.lannat_dump_attaches()?;
+        let plan = lannat_converge_plan(&current_actions, &current, &desired_actions, &desired);
+        for call in plan {
+            match call {
+                LanNatCall::Detach(index) => {
+                    let body = vppgen::lannat_attach_body(false, index, &[], 0);
+                    self.call_checked("reflexion_lannat_attach_detach_match_acls", &body, &[])?;
+                }
+                LanNatCall::SetActions(actions) => {
+                    let body = vppgen::lannat_action_add_del_body(!actions.is_empty(), &actions);
+                    self.call_checked("reflexion_lannat_action_add_del", &body, &[])?;
+                }
+                LanNatCall::Attach {
+                    sw_if_index,
+                    input,
+                    output,
+                } => {
+                    let mut all = input.clone();
+                    all.extend(output.iter().copied());
+                    let body = vppgen::lannat_attach_body(true, sw_if_index, &all, input.len());
+                    self.call_checked("reflexion_lannat_attach_detach_match_acls", &body, &[])?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn sw_interface_dump(&mut self) -> Result<Vec<(u32, String)>, String> {
         self.transport.interfaces().map_err(String::from)
     }
+}
+
+impl ProdVppApiOps {
+    /// The plugin's current actions array, by index.
+    fn lannat_dump_actions(&mut self) -> Result<Vec<vppgen::LanNatAction>, String> {
+        let rows = self
+            .client
+            .dump(
+                "reflexion_lannat_action_dump",
+                "reflexion_lannat_action_details",
+                &[],
+            )
+            .map_err(|err| err.to_string())?;
+        let mut actions: Vec<vppgen::LanNatAction> = Vec::new();
+        for row in &rows {
+            let (index, action) = vppgen::lannat_action_details_parse(row)?;
+            let slot = index as usize;
+            if actions.len() <= slot {
+                actions.resize(slot + 1, vppgen::LanNatAction::default());
+            }
+            actions[slot] = action;
+        }
+        Ok(actions)
+    }
+
+    /// The plugin's current per-interface match lists:
+    /// `sw_if_index -> (input, output)`.
+    fn lannat_dump_attaches(&mut self) -> Result<LanNatAttachMap, String> {
+        let rows = self
+            .client
+            .dump(
+                "reflexion_lannat_attach_dump",
+                "reflexion_lannat_attach_details",
+                &[],
+            )
+            .map_err(|err| err.to_string())?;
+        let mut map: LanNatAttachMap = BTreeMap::new();
+        for row in &rows {
+            let (index, is_input, entry) = vppgen::lannat_attach_details_parse(row)?;
+            let slot = map.entry(index).or_default();
+            if is_input {
+                slot.0.push(entry);
+            } else {
+                slot.1.push(entry);
+            }
+        }
+        Ok(map)
+    }
+}
+
+/// One interface's LAN NAT match lists: `(input,
+/// output)`.
+type LanNatLists = (Vec<vppgen::LanNatMatch>, Vec<vppgen::LanNatMatch>);
+
+/// Per-interface LAN NAT match lists keyed by
+/// `sw_if_index`.
+type LanNatAttachMap = BTreeMap<u32, LanNatLists>;
+
+/// Per-interface LAN NAT match lists keyed by interface
+/// name (before index resolution).
+type LanNatNamedLists = Vec<(String, Vec<vppgen::LanNatMatch>, Vec<vppgen::LanNatMatch>)>;
+
+/// The desired reflexion-lannat state for a plan's LAN
+/// NAT rules, in the fork's shape: two actions per rule
+/// (forward at `2k`, return at `2k+1`), the forward match
+/// an input match on the rule's LAN interface, the return
+/// match an output match on the shared loopback. Returns
+/// the actions array and the per-interface lists keyed by
+/// interface *name* (index resolution is the caller's).
+///
+/// The return action follows the fork's construction
+/// exactly, including its quirk: its addresses are the
+/// *match* prefixes, but its prefix lengths are the
+/// *action* prefixes' lengths.
+fn lannat_desired_state(
+    rules: &[LanNatRule],
+    loopback: Option<&str>,
+) -> Result<(Vec<vppgen::LanNatAction>, LanNatNamedLists), String> {
+    use vppgen::{LanNatAction, LanNatMatch, LanNatPrefix};
+    let wildcard = LanNatPrefix {
+        address: [0, 0, 0, 0],
+        len: 0,
+    };
+    let mut actions: Vec<LanNatAction> = Vec::new();
+    let mut by_name: LanNatNamedLists = Vec::new();
+    let entry_for = |by_name: &mut LanNatNamedLists, name: &str| -> usize {
+        match by_name.iter().position(|(n, _, _)| n == name) {
+            Some(pos) => pos,
+            None => {
+                by_name.push((name.to_string(), Vec::new(), Vec::new()));
+                by_name.len() - 1
+            }
+        }
+    };
+    for rule in rules {
+        let src_match = LanNatPrefix::parse(&rule.src_match)?;
+        let src_action = LanNatPrefix::parse(&rule.src_action)?;
+        let dst_match = rule
+            .dst_match
+            .as_deref()
+            .map(LanNatPrefix::parse)
+            .transpose()?;
+        let dst_action = rule
+            .dst_action
+            .as_deref()
+            .map(LanNatPrefix::parse)
+            .transpose()?;
+        if dst_match.is_some() != dst_action.is_some() {
+            return Err("lan-nat: a rule with only half a destination part".into());
+        }
+        let loopback = loopback.ok_or_else(|| {
+            "lan-nat: the plan creates no LAN NAT loopback \
+             (no `set interface ip address <name> 169.254.0.1/32` vpp_cli line)"
+                .to_string()
+        })?;
+
+        let fwd_index = actions.len() as u32;
+        actions.push(LanNatAction {
+            nat_src: Some(src_action),
+            nat_dst: dst_action,
+        });
+        let ret_index = actions.len() as u32;
+        actions.push(LanNatAction {
+            nat_src: match (dst_match, dst_action) {
+                (Some(m), Some(a)) => Some(LanNatPrefix {
+                    address: m.address,
+                    len: a.len,
+                }),
+                _ => None,
+            },
+            nat_dst: Some(LanNatPrefix {
+                address: src_match.address,
+                len: src_action.len,
+            }),
+        });
+
+        let fwd_match = LanNatMatch {
+            src: src_match,
+            dst: dst_match.unwrap_or(wildcard),
+            action_index: fwd_index,
+        };
+        let ret_match = LanNatMatch {
+            src: dst_action.unwrap_or(wildcard),
+            dst: src_action,
+            action_index: ret_index,
+        };
+        let pos = entry_for(&mut by_name, &rule.interface);
+        by_name[pos].1.push(fwd_match);
+        let pos = entry_for(&mut by_name, loopback);
+        by_name[pos].2.push(ret_match);
+    }
+    Ok((actions, by_name))
+}
+
+/// One call of a LAN NAT convergence, in execution
+/// order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LanNatCall {
+    /// Detach one interface's matches.
+    Detach(u32),
+    /// Replace the actions array (an empty vec is the
+    /// clear-all delete).
+    SetActions(Vec<vppgen::LanNatAction>),
+    /// Attach (replace) one interface's match lists.
+    Attach {
+        /// The interface index.
+        sw_if_index: u32,
+        /// The input matches.
+        input: Vec<vppgen::LanNatMatch>,
+        /// The output matches.
+        output: Vec<vppgen::LanNatMatch>,
+    },
+}
+
+/// The calls that converge the plugin from the dumped
+/// current state to the desired state. When the actions
+/// array changes, every attach is rebuilt (indexes may
+/// have shifted); when it does not, only the interfaces
+/// whose lists differ are touched. Identical states plan
+/// no calls, so a convergent re-apply is a no-op beyond
+/// the two dumps.
+fn lannat_converge_plan(
+    current_actions: &[vppgen::LanNatAction],
+    current: &LanNatAttachMap,
+    desired_actions: &[vppgen::LanNatAction],
+    desired: &LanNatAttachMap,
+) -> Vec<LanNatCall> {
+    let mut calls = Vec::new();
+    if current_actions != desired_actions {
+        for index in current.keys() {
+            calls.push(LanNatCall::Detach(*index));
+        }
+        calls.push(LanNatCall::SetActions(desired_actions.to_vec()));
+        for (index, (input, output)) in desired {
+            calls.push(LanNatCall::Attach {
+                sw_if_index: *index,
+                input: input.clone(),
+                output: output.clone(),
+            });
+        }
+        return calls;
+    }
+    for index in current.keys() {
+        if !desired.contains_key(index) {
+            calls.push(LanNatCall::Detach(*index));
+        }
+    }
+    for (index, lists) in desired {
+        if current.get(index) != Some(lists) {
+            calls.push(LanNatCall::Attach {
+                sw_if_index: *index,
+                input: lists.0.clone(),
+                output: lists.1.clone(),
+            });
+        }
+    }
+    calls
 }
 
 /// A test [`VppApiOps`]: records every dispatched
@@ -769,6 +1066,18 @@ impl VppApiOps for FakeVppApiOps {
         self.record(format!(
             "vrrp_vr {} vr-id={} virtual-ip={}",
             vr.interface, vr.vr_id, vr.virtual_ip
+        ))
+    }
+
+    fn lan_nat_converge(
+        &mut self,
+        rules: &[LanNatRule],
+        loopback: Option<&str>,
+    ) -> Result<(), String> {
+        self.record(format!(
+            "lan_nat_converge rules={} loopback={}",
+            rules.len(),
+            loopback.unwrap_or("-")
         ))
     }
 
@@ -955,9 +1264,68 @@ fn parse_api_line(line: &str) -> Result<ApiOp, String> {
             }))
         }
         ["qos", ..] => Err(fork_only_family("qos policy")),
-        ["lan-nat", ..] => Err(fork_only_family("lan-nat")),
         _ => Err(err()),
     }
+}
+
+/// One parsed `lan-nat` plan line. The lines are
+/// section-level (see [`LanNatRule`]): a `dst` line
+/// pairs with the `src` line before it.
+enum LanNatLine {
+    /// `lan-nat 1to1 src match .. action .. interface ..`.
+    Src(LanNatRule),
+    /// `lan-nat 1to1 dst match .. action ..`.
+    Dst {
+        /// The destination match prefix.
+        match_prefix: String,
+        /// The destination action prefix.
+        action_prefix: String,
+    },
+}
+
+/// Parses one `lan-nat` line; `Ok(None)` for lines of
+/// other families. A malformed `lan-nat` line is an
+/// error, never a skip.
+fn parse_lan_nat_line(line: &str) -> Result<Option<LanNatLine>, String> {
+    let toks: Vec<&str> = line.split_whitespace().collect();
+    match toks.as_slice() {
+        ["lan-nat", "1to1", "src", "match", matched, "action", action, "interface", interface] => {
+            Ok(Some(LanNatLine::Src(LanNatRule {
+                interface: interface.to_string(),
+                src_match: matched.to_string(),
+                src_action: action.to_string(),
+                dst_match: None,
+                dst_action: None,
+            })))
+        }
+        ["lan-nat", "1to1", "dst", "match", matched, "action", action] => {
+            Ok(Some(LanNatLine::Dst {
+                match_prefix: matched.to_string(),
+                action_prefix: action.to_string(),
+            }))
+        }
+        ["lan-nat", ..] => Err(format!("vpp api: unparseable plan line `{line}`")),
+        _ => Ok(None),
+    }
+}
+
+/// Whether a plan line belongs to the LAN NAT family
+/// (dispatched at section level, not per line).
+fn is_lan_nat_line(line: &str) -> bool {
+    line.split_whitespace().next() == Some("lan-nat")
+}
+
+/// The LAN NAT loopback's name in a plan: the interface
+/// the `vpp_cli` section gives the original's loopback
+/// address (`169.254.0.1/32`) to.
+fn lan_nat_loopback_name(vpp_cli: &[String]) -> Option<String> {
+    vpp_cli.iter().find_map(|line| {
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        match toks.as_slice() {
+            ["set", "interface", "ip", "address", name, "169.254.0.1/32"] => Some(name.to_string()),
+            _ => None,
+        }
+    })
 }
 
 // ----------------------------------------------------------------
@@ -1307,13 +1675,38 @@ impl RealTarget {
         Ok(())
     }
 
-    fn exec_vpp_api(&mut self, lines: &[String]) -> Result<(), String> {
+    fn exec_vpp_api(&mut self, plan: &EdgePlan) -> Result<(), String> {
+        let lines = &plan.vpp_api;
+        // LAN NAT lines are paired into rules first and
+        // converged once, at section level (the pairing
+        // is the translator's rule structure; see
+        // LanNatRule).
+        let mut lan_rules: Vec<LanNatRule> = Vec::new();
+        for line in lines {
+            match parse_lan_nat_line(line)? {
+                Some(LanNatLine::Src(rule)) => lan_rules.push(rule),
+                Some(LanNatLine::Dst {
+                    match_prefix,
+                    action_prefix,
+                }) => {
+                    let rule = lan_rules
+                        .last_mut()
+                        .filter(|rule| rule.dst_match.is_none())
+                        .ok_or_else(|| {
+                            format!("lan-nat: dst line `{line}` has no unpaired src line")
+                        })?;
+                    rule.dst_match = Some(match_prefix);
+                    rule.dst_action = Some(action_prefix);
+                }
+                None => {}
+            }
+        }
         // ACL definition lines are grouped per tag and
         // replaced once, at the tag's first line; the
         // multilink-owned lines are not dispatched here.
         let mut groups: Vec<(String, Vec<AclRule>)> = Vec::new();
         for line in lines {
-            if is_multilink_owned(line) {
+            if is_multilink_owned(line) || is_lan_nat_line(line) {
                 continue;
             }
             if let Some((tag, rule)) = AclRule::parse_plan_line(line) {
@@ -1325,7 +1718,7 @@ impl RealTarget {
         }
         let mut replaced: Vec<String> = Vec::new();
         for line in lines {
-            if is_multilink_owned(line) {
+            if is_multilink_owned(line) || is_lan_nat_line(line) {
                 continue;
             }
             if let Some((tag, _)) = AclRule::parse_plan_line(line) {
@@ -1347,6 +1740,15 @@ impl RealTarget {
                 ApiOp::Ikev2(op) => self.vpp.ikev2(&op)?,
                 ApiOp::Vrrp(vr) => self.vpp.vrrp_vr(&vr)?,
             }
+        }
+        // The LAN NAT convergence runs on every apply on
+        // a VPP plane (the MultilinkTarget's discipline):
+        // with no rules in the resulting plan it converges
+        // the plugin to empty, which is what removes a
+        // deleted policy from the dataplane.
+        if self.dataplane.uses_vpp() {
+            let loopback = lan_nat_loopback_name(&plan.vpp_cli);
+            self.vpp.lan_nat_converge(&lan_rules, loopback.as_deref())?;
         }
         Ok(())
     }
@@ -1609,7 +2011,7 @@ impl RealTarget {
             }
         }
         self.exec_vpp_cli(&plan.vpp_cli)?;
-        self.exec_vpp_api(&plan.vpp_api)?;
+        self.exec_vpp_api(plan)?;
         if let Some(multilink) = &mut self.multilink {
             multilink.converge_plan(plan)?;
         }
@@ -2267,6 +2669,13 @@ mod tests {
             fn vrrp_vr(&mut self, vr: &VrrpVr) -> Result<(), String> {
                 self.0.lock().unwrap().vrrp_vr(vr)
             }
+            fn lan_nat_converge(
+                &mut self,
+                rules: &[LanNatRule],
+                loopback: Option<&str>,
+            ) -> Result<(), String> {
+                self.0.lock().unwrap().lan_nat_converge(rules, loopback)
+            }
             fn sw_interface_dump(&mut self) -> Result<Vec<(u32, String)>, String> {
                 self.0.lock().unwrap().sw_interface_dump()
             }
@@ -2380,26 +2789,213 @@ mod tests {
     }
 
     #[test]
-    fn qos_and_lan_nat_lines_name_the_fork_divergence() {
+    fn qos_lines_name_the_fork_divergence() {
         let dir = tempfile::tempdir().unwrap();
-        for line in [
-            "qos policy gold interface GigabitEthernet0/8/0 inbound-policer high 90 medium 70 low 50",
-            "lan-nat 1to1 src match 10.0.0.0/24 action 100.64.0.0/24 interface GigabitEthernet0/9/0",
-        ] {
-            let mut target = make_target(
-                dir.path(),
-                boxed(FakeRunner::new()),
-                Box::new(FakeVppApiOps::default()),
-                DataPlane::VppDpdk,
-            );
-            let plan = EdgePlan {
-                vpp_api: vec![line.to_string()],
-                ..Default::default()
-            };
-            let err = target.apply_full(&plan).unwrap_err();
-            assert!(err.contains("fork-only"), "{line}: {err}");
-            assert!(!err.contains("pending ED-03"), "{line}: {err}");
+        let mut target = make_target(
+            dir.path(),
+            boxed(FakeRunner::new()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::VppDpdk,
+        );
+        let plan = EdgePlan {
+            vpp_api: vec![
+                "qos policy gold interface GigabitEthernet0/8/0 inbound-policer high 90 medium 70 low 50"
+                    .to_string(),
+            ],
+            ..Default::default()
+        };
+        let err = target.apply_full(&plan).unwrap_err();
+        assert!(err.contains("fork-only"), "{err}");
+        assert!(!err.contains("pending ED-03"), "{err}");
+    }
+
+    #[test]
+    fn lan_nat_lines_converge_with_paired_rules_and_loopback() {
+        struct SharedOps(Arc<Mutex<FakeVppApiOps>>);
+        impl VppApiOps for SharedOps {
+            fn acl_replace(&mut self, tag: &str, rules: &[AclRule]) -> Result<u32, String> {
+                self.0.lock().unwrap().acl_replace(tag, rules)
+            }
+            fn acl_apply(&mut self, interface: &str, tag: &str) -> Result<(), String> {
+                self.0.lock().unwrap().acl_apply(interface, tag)
+            }
+            fn nat44_interface_feature(&mut self, feature: &Nat44Feature) -> Result<(), String> {
+                self.0.lock().unwrap().nat44_interface_feature(feature)
+            }
+            fn nat44_static_mapping(&mut self, mapping: &Nat44Mapping) -> Result<(), String> {
+                self.0.lock().unwrap().nat44_static_mapping(mapping)
+            }
+            fn ikev2(&mut self, op: &Ikev2Op) -> Result<(), String> {
+                self.0.lock().unwrap().ikev2(op)
+            }
+            fn vrrp_vr(&mut self, vr: &VrrpVr) -> Result<(), String> {
+                self.0.lock().unwrap().vrrp_vr(vr)
+            }
+            fn lan_nat_converge(
+                &mut self,
+                rules: &[LanNatRule],
+                loopback: Option<&str>,
+            ) -> Result<(), String> {
+                self.0.lock().unwrap().lan_nat_converge(rules, loopback)
+            }
+            fn sw_interface_dump(&mut self) -> Result<Vec<(u32, String)>, String> {
+                self.0.lock().unwrap().sw_interface_dump()
+            }
         }
+        let dir = tempfile::tempdir().unwrap();
+        let ops = Arc::new(Mutex::new(FakeVppApiOps::default()));
+        let mut target = make_target(
+            dir.path(),
+            boxed(FakeRunner::new()),
+            Box::new(SharedOps(ops.clone())),
+            DataPlane::VppDpdk,
+        );
+        // The translator's example policy (edge.rs
+        // `translates_lan_nat`), with the loopback its
+        // vpp_cli section creates.
+        let plan = EdgePlan {
+            vpp_cli: vec![
+                "create loopback interface instance 0".to_string(),
+                "set interface ip address loop0 169.254.0.1/32".to_string(),
+            ],
+            vpp_api: vec![
+                "lan-nat 1to1 src match 10.0.0.0/24 action 100.64.0.0/24 interface GigabitEthernet0/9/0"
+                    .to_string(),
+                "lan-nat 1to1 dst match 100.64.1.0/24 action 10.0.1.0/24".to_string(),
+            ],
+            ..Default::default()
+        };
+        target.apply_full(&plan).unwrap();
+        let calls = ops.lock().unwrap().calls.clone();
+        assert!(
+            calls.contains(&"lan_nat_converge rules=1 loopback=loop0".to_string()),
+            "{calls:?}"
+        );
+
+        // A dst line with no src line before it is a
+        // pairing error, not a silent skip.
+        let plan = EdgePlan {
+            vpp_api: vec!["lan-nat 1to1 dst match 100.64.1.0/24 action 10.0.1.0/24".to_string()],
+            ..Default::default()
+        };
+        let err = target.apply_full(&plan).unwrap_err();
+        assert!(err.contains("no unpaired src line"), "{err}");
+
+        // A removed policy converges to empty: an apply
+        // with no lan-nat lines still converges, with
+        // zero rules.
+        let plan = EdgePlan::default();
+        target.apply_full(&plan).unwrap();
+        let calls = ops.lock().unwrap().calls.clone();
+        assert!(
+            calls.contains(&"lan_nat_converge rules=0 loopback=-".to_string()),
+            "{calls:?}"
+        );
+    }
+
+    #[test]
+    fn lannat_desired_state_follows_the_forks_action_pairs() {
+        let rules = vec![LanNatRule {
+            interface: "GigabitEthernet0/9/0".to_string(),
+            src_match: "10.0.0.0/24".to_string(),
+            src_action: "100.64.0.0/24".to_string(),
+            dst_match: Some("100.64.1.0/24".to_string()),
+            dst_action: Some("10.0.1.0/24".to_string()),
+        }];
+        let (actions, by_name) = lannat_desired_state(&rules, Some("loop0")).unwrap();
+        assert_eq!(actions.len(), 2);
+        // Forward: (source.action, destination.action).
+        assert_eq!(
+            actions[0],
+            vppgen::LanNatAction {
+                nat_src: Some(vppgen::LanNatPrefix::parse("100.64.0.0/24").unwrap()),
+                nat_dst: Some(vppgen::LanNatPrefix::parse("10.0.1.0/24").unwrap()),
+            }
+        );
+        // Return: (destination.match, source.match).
+        assert_eq!(
+            actions[1],
+            vppgen::LanNatAction {
+                nat_src: Some(vppgen::LanNatPrefix::parse("100.64.1.0/24").unwrap()),
+                nat_dst: Some(vppgen::LanNatPrefix::parse("10.0.0.0/24").unwrap()),
+            }
+        );
+        // The forward match is an input match on the LAN
+        // interface; the return match an output match on
+        // the loopback.
+        assert_eq!(by_name.len(), 2);
+        assert_eq!(by_name[0].0, "GigabitEthernet0/9/0");
+        assert_eq!(by_name[0].1.len(), 1);
+        assert_eq!(by_name[0].1[0].action_index, 0);
+        assert_eq!(by_name[1].0, "loop0");
+        assert_eq!(by_name[1].2.len(), 1);
+        assert_eq!(by_name[1].2[0].action_index, 1);
+
+        // Rules without a loopback in the plan are an
+        // error; a source-only rule gets a wildcard
+        // destination match and no return nat_src.
+        assert!(lannat_desired_state(&rules, None).is_err());
+        let rules = vec![LanNatRule {
+            dst_match: None,
+            dst_action: None,
+            ..rules[0].clone()
+        }];
+        let (actions, by_name) = lannat_desired_state(&rules, Some("loop0")).unwrap();
+        assert_eq!(actions[0].nat_dst, None);
+        assert_eq!(actions[1].nat_src, None);
+        assert_eq!(by_name[0].1[0].dst.len, 0);
+    }
+
+    #[test]
+    fn lannat_converge_plan_diffs_actions_and_attaches() {
+        use vppgen::{LanNatAction, LanNatMatch, LanNatPrefix};
+        let p = |text: &str| LanNatPrefix::parse(text).unwrap();
+        let action = LanNatAction {
+            nat_src: Some(p("100.64.0.0/24")),
+            nat_dst: None,
+        };
+        let entry = LanNatMatch {
+            src: p("10.0.0.0/24"),
+            dst: p("0.0.0.0/0"),
+            action_index: 0,
+        };
+        let mut current = BTreeMap::new();
+        current.insert(2u32, (vec![entry], Vec::new()));
+        let mut desired = BTreeMap::new();
+        desired.insert(2u32, (vec![entry], Vec::new()));
+
+        // Identical states: no calls.
+        assert!(lannat_converge_plan(&[action], &current, &[action], &desired).is_empty());
+
+        // Actions changed: detach all, set, re-attach all.
+        let changed = LanNatAction {
+            nat_src: Some(p("100.64.9.0/24")),
+            nat_dst: None,
+        };
+        let calls = lannat_converge_plan(&[action], &current, &[changed], &desired);
+        assert_eq!(
+            calls,
+            vec![
+                LanNatCall::Detach(2),
+                LanNatCall::SetActions(vec![changed]),
+                LanNatCall::Attach {
+                    sw_if_index: 2,
+                    input: vec![entry],
+                    output: Vec::new(),
+                },
+            ]
+        );
+
+        // Same actions, interface dropped: detach only.
+        let calls = lannat_converge_plan(&[action], &current, &[action], &BTreeMap::new());
+        assert_eq!(calls, vec![LanNatCall::Detach(2)]);
+
+        // Full removal: detach + the clear-all set.
+        let calls = lannat_converge_plan(&[action], &current, &[], &BTreeMap::new());
+        assert_eq!(
+            calls,
+            vec![LanNatCall::Detach(2), LanNatCall::SetActions(Vec::new())]
+        );
     }
 
     // -- interface names ------------------------------------

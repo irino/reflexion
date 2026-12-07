@@ -1,0 +1,74 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/*
+ * lannat.h - shared state for the reflexion-lannat plugin.
+ *
+ * The plugin implements flexiWAN's LAN NAT semantics
+ * (prefix-to-prefix 1:1 SNAT/SDNAT for overlapping LAN
+ * subnets) as its own feature node on the ip4-unicast arc.
+ * See reflexion_lannat.api for why the fork's encoding
+ * (ACL-plugin rules carrying a user_value action index
+ * into the fork's nat44) is not reproducible on the
+ * pinned upstream VPP, and what this plugin carries
+ * instead: the same action/match separation, with the
+ * match prefixes held by the plugin itself.
+ */
+
+#ifndef included_reflexion_lannat_h
+#define included_reflexion_lannat_h
+
+#include <vlib/vlib.h>
+#include <vnet/vnet.h>
+#include <vnet/ip/ip.h>
+
+/* One IPv4 prefix, host-side form. */
+typedef struct
+{
+  ip4_address_t address;
+  u8 len;
+} lannat_prefix_t;
+
+/* One translation action (see the .api file). */
+typedef struct
+{
+  u8 has_src;
+  u8 has_dst;
+  lannat_prefix_t nat_src;
+  lannat_prefix_t nat_dst;
+} lannat_action_t;
+
+/* One match entry, bound to an action by index. */
+typedef struct
+{
+  lannat_prefix_t src;
+  lannat_prefix_t dst;
+  u32 action_index;
+} lannat_match_t;
+
+/* Per-interface state, indexed by sw_if_index. */
+typedef struct
+{
+  lannat_match_t *input_matches;  /* vec */
+  lannat_match_t *output_matches; /* vec */
+} lannat_iface_t;
+
+typedef struct
+{
+  lannat_action_t *actions; /* vec: the global actions array */
+  lannat_iface_t *ifaces;   /* vec, indexed by sw_if_index */
+  u16 msg_id_base;
+  vlib_main_t *vlib_main;
+  vnet_main_t *vnet_main;
+} lannat_main_t;
+
+extern lannat_main_t lannat_main;
+extern vlib_node_registration_t reflexion_lannat_node;
+
+/* The interface record for sw_if_index, grown on demand. */
+static_always_inline lannat_iface_t *
+lannat_iface_get (lannat_main_t *lm, u32 sw_if_index)
+{
+  vec_validate (lm->ifaces, sw_if_index);
+  return &lm->ifaces[sw_if_index];
+}
+
+#endif /* included_reflexion_lannat_h */
