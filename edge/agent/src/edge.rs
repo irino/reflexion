@@ -311,6 +311,35 @@ struct ZebraPolicyEntry {
     prefix_set: Option<String>,
 }
 
+/// One locally configured interface (the `configure` tree's
+/// `add-local-interface`, AG-05): everything a delete needs
+/// to render the teardown, kept beside the interface table
+/// because the request is self-describing by design.
+struct LocalIface {
+    /// The VPP tap id the local store allocated.
+    tap_id: u64,
+    /// The host-side interface name (`host-if-name`).
+    host_if_name: String,
+    /// The tap flavour was requested (the original's
+    /// `--tap`); the kernel form honours it, the VPP form
+    /// always creates a tapv2 device.
+    tap: bool,
+    /// The configured CIDR address, when not `NONE`.
+    addr: Option<String>,
+}
+
+/// One deferred routing announcement of a local interface:
+/// decided in `finish`, when the set's routing state is
+/// known (a BGP announcement needs a BGP configuration in
+/// the same set to attach to; the original announces
+/// unconditionally against its live daemons).
+struct LocalAnnounce {
+    addr_cidr: String,
+    host_name: String,
+    ospf: bool,
+    bgp: bool,
+}
+
 /// The zebra-rs BGP state of a request set.
 struct ZebraBgp {
     asn: u64,
@@ -405,6 +434,16 @@ struct Translator {
     /// params. Collected in a pre-pass so the request
     /// order in the set does not matter.
     iface_rx_mbps: HashMap<String, u64>,
+    /// Locally configured interfaces (AG-05), by dev_id.
+    local_ifaces: Vec<(String, LocalIface)>,
+    /// Kernel-family device-creation lines of local
+    /// interfaces, rendered by `finish` ahead of the
+    /// generated address commands (a device must exist
+    /// before it is addressed).
+    local_creates: Vec<String>,
+    /// Deferred OSPF/BGP announcements of local
+    /// interfaces (AG-05), resolved in `finish`.
+    local_announce: Vec<LocalAnnounce>,
 }
 
 impl Default for Translator {
@@ -450,6 +489,9 @@ impl Default for Translator {
             vxlan_port: None,
             switches: Vec::new(),
             iface_rx_mbps: HashMap::new(),
+            local_ifaces: Vec::new(),
+            local_creates: Vec::new(),
+            local_announce: Vec::new(),
         }
     }
 }
@@ -872,6 +914,251 @@ impl Translator {
         self.vpp_cli.push(cmd);
         self.vpp_cli.push(format!("set interface state {name} up"));
         Ok(name)
+    }
+
+    /// `add-local-interface` (AG-05): the `configure router
+    /// interfaces create` branch, as a request. The original
+    /// creates a VPPSB tap in the running VPP on the spot
+    /// (`fwutils.create_tun_tap_in_vpp`); here the request
+    /// renders the upstream equivalent through the normal
+    /// plan: a tapv2 device with the store-allocated id
+    /// (`create tap id <tap_id>` — the id makes the resulting
+    /// name, `tap<tap_id>`, deterministic, so a delete can
+    /// name it exactly), or a kernel tun/tap device on the
+    /// kernel-family data planes. The interface is
+    /// registered in the table like a backend one, so
+    /// same-set verbs can reference it.
+    ///
+    /// Deliberate differences from the original, all noted
+    /// in the plan: the fork's tun flavour and its
+    /// `no-vppsb` form have no upstream equivalent (a tapv2
+    /// device is always a tap with a host side), and the
+    /// create-time feature attach is imperative there —
+    /// here features are declarative, so policies in the
+    /// set naming this dev_id resolve against it and there
+    /// is no attach step of its own.
+    fn add_local_interface(&mut self, params: &Value) -> Result<(), EdgeError> {
+        let dev_id = str_field(params, "dev_id")?;
+        let host_if_name = str_field(params, "host_if_name")?;
+        if host_if_name.chars().count() > 15 {
+            return Err(EdgeError::Invalid(format!(
+                "add-local-interface {dev_id}: host_if_name {host_if_name} is longer than 15 characters"
+            )));
+        }
+        let addr_raw = str_field(params, "addr")?;
+        let addr = (addr_raw != "NONE").then_some(addr_raw);
+        let tap_id = params
+            .get("tap_id")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| {
+                EdgeError::Invalid(format!("add-local-interface {dev_id} without a tap_id"))
+            })?;
+        let tap_flavour = params.get("tap").and_then(Value::as_bool).unwrap_or(false);
+        let iface_type = params
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("lan")
+            .to_ascii_uppercase();
+        let (host_name, resolved_name) = if self.dataplane.uses_vpp() {
+            let name = format!("tap{tap_id}");
+            self.vpp_cli.push(format!(
+                "create tap id {tap_id} host-if-name {host_if_name}"
+            ));
+            if let Some(addr) = addr {
+                self.vpp_cli
+                    .push(format!("set interface ip address {name} {addr}"));
+            }
+            self.vpp_cli.push(format!("set interface state {name} up"));
+            if !tap_flavour {
+                self.notes.push(format!(
+                    "add-local-interface {dev_id}: rendered as a tapv2 tap — upstream VPP has no tun device type (the fork's VPPSB provided it)"
+                ));
+            }
+            (host_if_name.to_string(), name)
+        } else {
+            let mode = if tap_flavour { "tap" } else { "tun" };
+            self.local_creates
+                .push(format!("ip tuntap add name {host_if_name} mode {mode}"));
+            (host_if_name.to_string(), host_if_name.to_string())
+        };
+        if params
+            .get("no_vppsb")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            self.notes.push(format!(
+                "add-local-interface {dev_id}: no_vppsb has no upstream equivalent — a tapv2 device always has a host side (the fork's VPPSB tap was its own device type)"
+            ));
+        }
+        if params
+            .get("features")
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+        {
+            self.notes.push(format!(
+                "add-local-interface {dev_id}: feature attachment is declarative in this agent — firewall, NAT and QoS policies naming this dev_id attach through their own requests; there is no imperative attach step"
+            ));
+        }
+        self.ifaces.push(Iface {
+            dev_id: dev_id.to_string(),
+            host_name,
+            iface_type,
+            addr: addr.map(|a| strip_prefix(a).to_string()),
+            addr_cidr: addr.map(str::to_string),
+            addr_programmed: addr.is_some(),
+            resolved_name,
+            ml_labels: Vec::new(),
+        });
+        let local = LocalIface {
+            tap_id,
+            host_if_name: host_if_name.to_string(),
+            tap: tap_flavour,
+            addr: addr.map(str::to_string),
+        };
+        match self.local_ifaces.iter_mut().find(|(id, _)| id == dev_id) {
+            Some(slot) => slot.1 = local,
+            None => self.local_ifaces.push((dev_id.to_string(), local)),
+        }
+        let ospf = params.get("ospf").and_then(Value::as_bool).unwrap_or(true);
+        let bgp = params.get("bgp").and_then(Value::as_bool).unwrap_or(true);
+        match addr {
+            Some(addr) if ospf || bgp => self.local_announce.push(LocalAnnounce {
+                addr_cidr: addr.to_string(),
+                host_name: host_if_name.to_string(),
+                ospf,
+                bgp,
+            }),
+            None if ospf => self.notes.push(format!(
+                "add-local-interface {dev_id}: no address to announce to OSPF (addr is NONE)"
+            )),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// `remove-local-interface` (AG-05): the delete branch.
+    /// Unlike `remove-interface`, whose teardown needs the
+    /// interface record a same-set add built, the local
+    /// request is self-describing (the store put the tap id
+    /// and the address in it), so the teardown also renders
+    /// standalone — that is what lets a `configure … delete`
+    /// converge carry the `delete tap` line in its resulting
+    /// plan, which is how the real target removes the
+    /// device. OSPF/BGP announcements need no lines here:
+    /// they are rendered from the add's presence, so their
+    /// absence retracts them (FRR negation / zebra document
+    /// replacement), as with the backend verbs.
+    fn remove_local_interface(&mut self, params: &Value) -> Result<(), EdgeError> {
+        let dev_id = str_field(params, "dev_id")?;
+        self.ifaces.retain(|iface| iface.dev_id != dev_id);
+        let recorded = self
+            .local_ifaces
+            .iter()
+            .position(|(id, _)| id == dev_id)
+            .map(|pos| self.local_ifaces.remove(pos).1);
+        let local = match recorded {
+            Some(local) => Some(local),
+            None => params.get("tap_id").and_then(Value::as_u64).map(|tap_id| {
+                let addr = params.get("addr").and_then(Value::as_str);
+                LocalIface {
+                    tap_id,
+                    host_if_name: params
+                        .get("host_if_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    tap: params.get("tap").and_then(Value::as_bool).unwrap_or(false),
+                    addr: addr.filter(|addr| *addr != "NONE").map(str::to_string),
+                }
+            }),
+        };
+        let Some(local) = local else {
+            self.notes.push(format!(
+                "remove-local-interface {dev_id}: interface not built in this set and the request carries no tap_id; teardown is derived from the previous plan by the applier"
+            ));
+            return Ok(());
+        };
+        // A same-set create is retracted with its delete:
+        // the kernel creation line and the announcement.
+        let create_line = format!(
+            "ip tuntap add name {} mode {}",
+            local.host_if_name,
+            if local.tap { "tap" } else { "tun" }
+        );
+        self.local_creates.retain(|line| line != &create_line);
+        self.local_announce
+            .retain(|item| item.host_name != local.host_if_name);
+        if self.dataplane.uses_vpp() {
+            let name = format!("tap{}", local.tap_id);
+            if let Some(addr) = &local.addr {
+                self.vpp_cli
+                    .push(format!("set interface ip address del {name} {addr}"));
+            }
+            self.vpp_cli
+                .push(format!("set interface state {name} down"));
+            self.vpp_cli.push(format!("delete tap {name}"));
+        }
+        Ok(())
+    }
+
+    /// `add-local-span` / `remove-local-span` (AG-05): the
+    /// `configure router span` branches. SPAN is a VPP
+    /// feature; on the kernel-family data planes the verb
+    /// is noted, not generated (the original has no kernel
+    /// form either — its span is a VPP CLI line). The source
+    /// name resolves: a local interface's own name first
+    /// (the translator created that device and knows its
+    /// name exactly — the target's name map only has a
+    /// placeholder for it), then the plan's name map (the
+    /// target-resolved names of backend interfaces), then
+    /// this set's interface table.
+    fn local_span(
+        &mut self,
+        params: &Value,
+        names: &HashMap<String, String>,
+        remove: bool,
+    ) -> Result<(), EdgeError> {
+        let src_dev_id = str_field(params, "src_dev_id")?;
+        let verb = if remove {
+            "remove-local-span"
+        } else {
+            "add-local-span"
+        };
+        if !self.dataplane.uses_vpp() {
+            self.notes.push(format!(
+                "{verb} {src_dev_id}: SPAN mirroring is a VPP feature; not generated on the {} data plane",
+                self.dataplane.as_str()
+            ));
+            return Ok(());
+        }
+        let local_name = self
+            .local_ifaces
+            .iter()
+            .find(|(id, _)| id == src_dev_id)
+            .map(|(_, local)| format!("tap{}", local.tap_id));
+        let src = match local_name {
+            Some(name) => name,
+            None => match names.get(src_dev_id) {
+                Some(name) => name.clone(),
+                None => match self.ifaces.iter().find(|iface| iface.dev_id == src_dev_id) {
+                    Some(iface) => iface.resolved_name.clone(),
+                    None => {
+                        return Err(EdgeError::Invalid(format!(
+                            "{verb}: no VPP interface name resolved for dev_id {src_dev_id}"
+                        )))
+                    }
+                },
+            },
+        };
+        if remove {
+            self.vpp_cli
+                .push(format!("set interface span {src} disable"));
+        } else {
+            let dest = str_field(params, "dest_vpp_if_name")?;
+            self.vpp_cli
+                .push(format!("set interface span {src} destination {dest}"));
+        }
+        Ok(())
     }
 
     fn add_tunnel(&mut self, params: &Value) -> Result<(), EdgeError> {
@@ -3355,6 +3642,48 @@ impl Translator {
     }
 
     fn finish(mut self) -> EdgePlan {
+        // Local interfaces' routing announcements (AG-05)
+        // are decided now, with the set's routing state
+        // complete: OSPF announces into area 0.0.0.0, as the
+        // original's create does; a BGP announcement needs
+        // a BGP configuration in the same set to attach to
+        // (the original announces against its live daemon
+        // unconditionally — here, with none, the skip is
+        // noted instead).
+        let announce = std::mem::take(&mut self.local_announce);
+        for item in announce {
+            if item.ospf {
+                if self.plane == ControlPlane::ZebraRs {
+                    self.zebra_ospf_add_iface(
+                        "0.0.0.0",
+                        ZebraOspfIface {
+                            if_name: item.host_name.clone(),
+                            network_type: None,
+                            cost: None,
+                        },
+                    );
+                } else {
+                    self.frr_ospf
+                        .push(format!(" network {} area 0.0.0.0", item.addr_cidr));
+                }
+            }
+            if item.bgp {
+                let skipped = format!(
+                    "local interface {}: BGP announcement of {} skipped — no BGP configuration in this set",
+                    item.host_name, item.addr_cidr
+                );
+                if self.plane == ControlPlane::ZebraRs {
+                    match &mut self.zebra_bgp {
+                        Some(bgp) => bgp.networks.push(item.addr_cidr.clone()),
+                        None => self.notes.push(skipped),
+                    }
+                } else if self.frr_bgp_asn.is_some() {
+                    self.frr_bgp.push(format!("  network {}", item.addr_cidr));
+                } else {
+                    self.notes.push(skipped);
+                }
+            }
+        }
         let mut vpp_cli = std::mem::take(&mut self.vpp_cli);
         let mut vpp_api = std::mem::take(&mut self.vpp_api);
         let host_config = std::mem::take(&mut self.host_config);
@@ -3367,8 +3696,10 @@ impl Translator {
             // commands against the resolved interface
             // names, and the constructs with no kernel
             // equivalent (QoS, multilink) are counted in
-            // the notes, never dropped silently.
-            let mut ip_cmds = Vec::new();
+            // the notes, never dropped silently. Local
+            // interfaces' device-creation lines lead: a
+            // device must exist before it is addressed.
+            let mut ip_cmds = std::mem::take(&mut self.local_creates);
             for iface in &self.ifaces {
                 if iface.addr_programmed {
                     if let Some(cidr) = &iface.addr_cidr {
@@ -4076,6 +4407,10 @@ pub fn translate_with_options(
         match verb {
             "add-interface" => translator.add_interface(&params, names)?,
             "remove-interface" => translator.remove_interface(&params, names)?,
+            "add-local-interface" => translator.add_local_interface(&params)?,
+            "remove-local-interface" => translator.remove_local_interface(&params)?,
+            "add-local-span" => translator.local_span(&params, names, false)?,
+            "remove-local-span" => translator.local_span(&params, names, true)?,
             "add-ospf-interface" => translator.add_ospf_interface(&params)?,
             "add-route" => translator.add_route(&params, false)?,
             "remove-route" => translator.add_route(&params, true)?,
@@ -5458,5 +5793,194 @@ mod tests {
             translate(&requests, &names()),
             Err(EdgeError::Invalid(_))
         ));
+    }
+
+    // -- local interfaces and spans (AG-05, the configure tree) ----
+
+    fn local_iface_request() -> Value {
+        json!({"entity": "agent", "message": "add-local-interface", "params": {
+            "dev_id": "app_ntop0", "addr": "10.72.25.25/24",
+            "host_if_name": "vpp-vpn1", "type": "lan", "tap_id": 3,
+            "tap": false, "no_vppsb": false, "features": true,
+            "ospf": true, "bgp": true,
+        }})
+    }
+
+    #[test]
+    fn local_interface_renders_a_tapv2_create_and_announces() {
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-routing-bgp", "params": {
+                "localAsn": 65000, "networks": []
+            }}),
+            local_iface_request(),
+        ];
+        let plan = translate(&requests, &names()).unwrap();
+        assert!(plan
+            .vpp_cli
+            .contains(&"create tap id 3 host-if-name vpp-vpn1".to_string()));
+        assert!(plan
+            .vpp_cli
+            .contains(&"set interface ip address tap3 10.72.25.25/24".to_string()));
+        assert!(plan
+            .vpp_cli
+            .contains(&"set interface state tap3 up".to_string()));
+        // OSPF announces into area 0.0.0.0; BGP into the
+        // set's router bgp block.
+        assert!(plan
+            .frr_config
+            .contains(&" network 10.72.25.25/24 area 0.0.0.0".to_string()));
+        assert!(plan
+            .frr_config
+            .contains(&"  network 10.72.25.25/24".to_string()));
+        // The tun flavour's substitution is disclosed.
+        assert!(plan
+            .notes
+            .iter()
+            .any(|note| note.contains("no tun device type")));
+    }
+
+    #[test]
+    fn local_interface_bgp_announcement_without_bgp_is_noted() {
+        let requests = vec![local_iface_request()];
+        let plan = translate(&requests, &names()).unwrap();
+        assert!(plan
+            .notes
+            .iter()
+            .any(|note| note.contains("BGP announcement of 10.72.25.25/24 skipped")));
+        assert!(plan
+            .frr_config
+            .contains(&" network 10.72.25.25/24 area 0.0.0.0".to_string()));
+    }
+
+    #[test]
+    fn local_interface_none_addr_creates_without_addressing() {
+        let mut request = local_iface_request();
+        request["params"]["addr"] = json!("NONE");
+        let plan = translate(&[request], &names()).unwrap();
+        assert!(plan
+            .vpp_cli
+            .contains(&"create tap id 3 host-if-name vpp-vpn1".to_string()));
+        assert!(!plan.vpp_cli.iter().any(|line| line.contains("ip address")));
+        assert!(plan
+            .notes
+            .iter()
+            .any(|note| note.contains("no address to announce to OSPF")));
+    }
+
+    #[test]
+    fn local_interface_rejects_an_overlong_host_name() {
+        let mut request = local_iface_request();
+        request["params"]["host_if_name"] = json!("0123456789abcdef");
+        assert!(matches!(
+            translate(&[request], &names()),
+            Err(EdgeError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn local_interface_remove_renders_teardown_in_set_and_standalone() {
+        // In-set: add then remove renders create + teardown.
+        let remove = json!({"entity": "agent", "message": "remove-local-interface", "params": {
+            "dev_id": "app_ntop0", "addr": "10.72.25.25/24",
+            "host_if_name": "vpp-vpn1", "tap_id": 3,
+        }});
+        let plan = translate(&[local_iface_request(), remove.clone()], &names()).unwrap();
+        assert!(plan
+            .vpp_cli
+            .contains(&"set interface ip address del tap3 10.72.25.25/24".to_string()));
+        assert!(plan.vpp_cli.contains(&"delete tap tap3".to_string()));
+        // The announcement went with the add.
+        assert!(!plan
+            .frr_config
+            .iter()
+            .any(|line| line.contains("10.72.25.25/24")));
+        // Standalone (the configure delete converge): the
+        // self-describing request renders the teardown alone.
+        let plan = translate(&[remove], &names()).unwrap();
+        assert!(plan.vpp_cli.contains(&"delete tap tap3".to_string()));
+    }
+
+    #[test]
+    fn local_interface_on_the_kernel_dataplane_creates_a_tun_device() {
+        let plan = translate_with_options(
+            &[local_iface_request()],
+            &names(),
+            ControlPlane::Frr,
+            DataPlane::Kernel,
+        )
+        .unwrap();
+        // Creation leads the generated address commands.
+        assert_eq!(
+            plan.host_commands.first().map(String::as_str),
+            Some("ip tuntap add name vpp-vpn1 mode tun")
+        );
+        assert!(plan
+            .host_commands
+            .contains(&"ip address add 10.72.25.25/24 dev vpp-vpn1".to_string()));
+        assert!(plan
+            .host_commands
+            .contains(&"ip link set dev vpp-vpn1 up".to_string()));
+    }
+
+    #[test]
+    fn local_span_renders_and_resolves_its_source() {
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": "pci:0000:00:08.0", "deviceType": "dpdk", "type": "WAN",
+                "dhcp": "no", "addr": "203.0.113.2/30", "addr6": ""
+            }}),
+            json!({"entity": "agent", "message": "add-local-span", "params": {
+                "src_dev_id": "pci:0000:00:08.0", "dest_vpp_if_name": "tap3"
+            }}),
+        ];
+        let plan = translate(&requests, &names()).unwrap();
+        assert!(plan
+            .vpp_cli
+            .contains(&"set interface span GigabitEthernet0/8/0 destination tap3".to_string()));
+        let remove = vec![
+            json!({"entity": "agent", "message": "remove-local-span", "params": {
+                "src_dev_id": "pci:0000:00:08.0"
+            }}),
+        ];
+        let plan = translate(&remove, &names()).unwrap();
+        assert!(plan
+            .vpp_cli
+            .contains(&"set interface span GigabitEthernet0/8/0 disable".to_string()));
+        // A span on a local interface resolves to the
+        // local device's own name (tap3), not a name-map
+        // placeholder for its dev_id.
+        let requests = vec![
+            local_iface_request(),
+            json!({"entity": "agent", "message": "add-local-span", "params": {
+                "src_dev_id": "app_ntop0", "dest_vpp_if_name": "tap9"
+            }}),
+        ];
+        let plan = translate(&requests, &names()).unwrap();
+        assert!(plan
+            .vpp_cli
+            .contains(&"set interface span tap3 destination tap9".to_string()));
+        // On a kernel data plane the verb is noted, not
+        // generated.
+        let plan =
+            translate_with_options(&requests, &names(), ControlPlane::Frr, DataPlane::Kernel)
+                .unwrap();
+        assert!(plan
+            .notes
+            .iter()
+            .any(|note| note.contains("SPAN mirroring is a VPP feature")));
+    }
+
+    #[test]
+    fn local_interface_announces_on_the_zebra_plane() {
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-routing-bgp", "params": {
+                "localAsn": 65000, "networks": []
+            }}),
+            local_iface_request(),
+        ];
+        let plan = translate_with_plane(&requests, &names(), ControlPlane::ZebraRs).unwrap();
+        let yaml = plan.routing_yaml.join("\n");
+        assert!(yaml.contains("10.72.25.25/24"), "{yaml}");
+        assert!(yaml.contains("vpp-vpn1"), "{yaml}");
     }
 }

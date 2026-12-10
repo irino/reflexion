@@ -377,6 +377,23 @@ Cross-cutting differences:
   disk on every sync, and systemd owns the process
   lifecycle (`reflexion-agent.service` ↔ the original's
   `flexiwan-router`).
+- **Local configuration (the `configure` tree).** The
+  original's `configure router …` commands are imperative
+  RPC writes to the running router. Here they are a
+  second *producer* of desired state, never a second
+  writer: the commands edit a local request store
+  (`local-requests.json` in the state directory) and
+  converge the union of the applied set and the store
+  through the sync engine — the one applier — using new
+  local-only verbs (`add-local-*` / `remove-local-*`)
+  that render through the normal translation layer.
+  Precedence mirrors the original's actual relationship
+  to flexiManage, whose stored configuration knows
+  nothing of these commands (a configuration rebuild
+  drops them): the backend's configuration is
+  authoritative, its next `sync-device` push supersedes
+  and retracts the local slice and clears the store,
+  while incremental jobs leave it in place.
 - **Root.** The original refuses to run most commands
   without root. There is no explicit gate here; the state
   directory's permissions govern, which in the playbook
@@ -415,7 +432,7 @@ Cross-cutting differences:
 | `configure agent connection recovery stop` | not applicable: no recovery-netplan watchdog (see above); `stop` covers the connection itself |
 | `configure jobs update …` | not supported: no local jobs database |
 | `configure pppoe interfaces create/delete …` | not supported: no PPPoE subsystem (see `reset -p`) |
-| `configure router interfaces create/delete …`, `configure router span create/delete …` | not supported: these are imperative writes to the running router. Interfaces and spans here are owned by the sync engine translating the backend's declarative configuration — a second writer would fight it. Preview with `plan`/`cli`, change via the backend |
+| `configure router interfaces create/delete …`, `configure router span create/delete …` | implemented (AG-05) via the local request store + sync engine (see "Local configuration" above) — never as direct writes. The interface renders as a tapv2 device with a store-allocated id (`create tap id <n>`, so its name `tap<n>` is deterministic) or a kernel `ip tuntap` device; OSPF/BGP announcements attach to the set's routing configuration. Deliberate differences, each noted in the affected plan: the fork's VPPSB tun flavour and `--no-vppsb` have no upstream equivalent (tapv2 is always a tap with a host side); the original's create-time feature attach is imperative — here features are declarative, so policies naming the dev_id attach through their own requests; delete is keyed by `--dev-id` (the original's `--vpp-if-name` spelling is accepted and resolved against the store); a BGP announcement with no BGP configuration in the set is noted, not announced |
 | `--appl_id` (internal) | accepted, ignored |
 | `fwkill` (`tools/common/fwkill.py`) — stop daemon + VPP, restore startup.conf, optional config reset | `ansible/edge/fwkill.sh`, installed to `/usr/local/sbin/fwkill`: `reflexion-agent stop -r -q`, stop the agent/UI/VPP/FRR services, restore `startup.conf.baseline`, `netplan apply`; `--clean_cfg` maps to `reflexion-agent reset -s -p -q` |
 

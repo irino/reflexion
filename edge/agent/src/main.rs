@@ -30,8 +30,11 @@
 //!   interactive stdin).
 //! - `simulate -c N [-r] [-d]` — register and hold N fake
 //!   devices against the backend (load-test tool).
-//! - `configure ...` — the original's dynamic command tree;
-//!   reports per path why it is not applicable to this agent.
+//! - `configure ...` — the original's dynamic command tree
+//!   (router interfaces / span): edits the local request
+//!   store and converges it through the sync engine, the
+//!   one applier; the branches with no counterpart here
+//!   (pppoe, jobs) report why.
 //! - `status` — show the local registration state and the
 //!   applied configuration version.
 //! - `rollback` — restore the previous configuration.
@@ -76,7 +79,7 @@ commands:
   dump        write a support archive (-f FILE, -p DIR, --full, -c clean log)
   cli         run flexiManage requests offline (-f FILE, -i API, or stdin)
   simulate    register and hold fake devices (-c COUNT, -r reconnect, -d clear registry)
-  configure   the original's dynamic command tree (reports applicability)
+  configure   the original's dynamic command tree (router interfaces / span, via the sync engine)
   status      registration state and applied configuration version
   rollback    restore the previous configuration
   plan        print the edge plan a request-set file implies
@@ -421,7 +424,7 @@ async fn run_channel(config: &AgentConfig, args: &ParsedArgs) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let engine = match build_engine(config, plane, dataplane, real_target) {
+    let engine = match cli::build_engine(config, plane, dataplane, real_target) {
         Ok(engine) => std::sync::Arc::new(engine),
         Err(err) => {
             eprintln!("cannot open state dir: {err}");
@@ -432,7 +435,7 @@ async fn run_channel(config: &AgentConfig, args: &ParsedArgs) -> ExitCode {
     // multilink quality monitor probes the applied links
     // and feeds the plug-in's quality values, on its own
     // thread with its own binary-API connection (the socket
-    // is the same default build_engine's target config
+    // is the same default cli::build_engine's target config
     // uses). Kernel/cradle planes compose no multilink
     // component, so there is nothing to feed there; the
     // file target and `simulate` never start it.
@@ -508,66 +511,6 @@ async fn run_channel(config: &AgentConfig, args: &ParsedArgs) -> ExitCode {
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(Duration::from_secs(60));
     }
-}
-
-/// Builds the sync engine for the channel loop. With
-/// `--target real` the engine drives the generic real
-/// target (ED-01): the multilink component is restored
-/// from the applied state's multilink part (as the
-/// original daemon restores its registry), and the
-/// multilink component is only composed on VPP data
-/// planes (kernel-family plans carry no multilink lines).
-fn build_engine(
-    config: &AgentConfig,
-    plane: reflexion_agent::edge::ControlPlane,
-    dataplane: reflexion_agent::edge::DataPlane,
-    real_target: bool,
-) -> Result<reflexion_agent::sync::SyncEngine, reflexion_agent::applier::ApplyError> {
-    use reflexion_agent::realtarget::{ProdVppApiOps, RealTarget, SystemRunner, TargetConfig};
-    if !real_target {
-        return reflexion_agent::sync::SyncEngine::with_options(
-            &config.state_dir,
-            plane,
-            dataplane,
-        );
-    }
-    let applier = Applier::new(&config.state_dir)?;
-    let cfg = TargetConfig {
-        state_dir: config.state_dir.clone(),
-        ..TargetConfig::default()
-    };
-    let multilink = if dataplane.uses_vpp() {
-        let restored = applier
-            .applied_state()?
-            .map(|state| state.multilink)
-            .unwrap_or_default();
-        let transport = reflexion_agent::fwabf::ApiTransport::new(cfg.vpp_api_socket.clone());
-        Some(reflexion_agent::multilink::MultilinkTarget::new(
-            Box::new(transport),
-            &config.state_dir,
-            restored,
-        )?)
-    } else {
-        None
-    };
-    let target = RealTarget::new(
-        Box::new(SystemRunner),
-        Box::new(
-            ProdVppApiOps::new(cfg.vpp_api_socket.clone())
-                .with_ikev2_cert_dir(cfg.state_dir.join("ikev2")),
-        ),
-        &config.state_dir,
-        cfg,
-        plane,
-        dataplane,
-        multilink,
-    )?;
-    reflexion_agent::sync::SyncEngine::with_options_and_target(
-        &config.state_dir,
-        plane,
-        dataplane,
-        Box::new(target),
-    )
 }
 
 fn load_identity(config: &AgentConfig) -> Option<Identity> {

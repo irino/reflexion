@@ -11,8 +11,8 @@ LICENSING / Phase 5 設計・multilink 設計 / golden-master-decisions）、
 第一者ソースのマーカー grep、および flexiWAN 6.5.1 ドキュメントの
 全ページ走査（ドキュメントサイト側の COVERAGE.md）です。
 
-件数: Backend 2、Frontend 3、Agent 5、Edge・データプレーン 13、
-Multilink 5、運用・デプロイ 8、プロジェクト・ライセンス 2、合計38件
+件数: Backend 2、Frontend 3、Agent 4、Edge・データプレーン 13、
+Multilink 5、運用・デプロイ 8、プロジェクト・ライセンス 2、合計37件
 （2026-12-06 に PP-01／PP-03／PP-06 を解決済みへ移動し、PP-05／PP-08 を
 クローズ、PP-09 を追加。同日 BE-02、BE-04、BE-07、BE-06、AG-02、ED-06、
 ML-05、AG-01、ED-01、ED-12、ML-07、OP-02、FE-04 も解決済みへ移動。
@@ -33,7 +33,9 @@ ED-03 は解決済みへ移動した（合計43→42件、Edge・データプレ
 の整形）を解決（プロジェクト・ライセンス 3→2件、合計40件）。
 同日パッチ53で AG-03（Checker の安全範囲 auto-fix）を解決
 （Agent 7→6件、合計39件）。2026-12-09 にパッチ54で AG-04
-（UI の TLS なし）を解決（Agent 6→5件、合計38件）。
+（UI の TLS なし）を解決（Agent 6→5件、合計38件）。同日パッチ55で
+AG-05（`configure` ツリー未実装）を、router 分岐を sync エンジン
+経由で実装して解決（Agent 5→4件、合計37件）。
 Edge 側の大部分を塞いでいた **ED-01**（汎用実 PlanTarget の不在）は
 パッチ39で解決し、残るのは実 VM での実地実行（ED-02）です。
 
@@ -59,7 +61,6 @@ Edge 側の大部分を塞いでいた **ED-01**（汎用実 PlanTarget の不�
 
 | ID | 項目 | 現状と理由 | 解除条件 |
 |---|---|---|---|
-| AG-05 | `configure` ツリー未実装（intentional-deviation） | router interfaces/span、pppoe、jobs update は理由を表示して非対応。宣言的 sync の所有面への第二の書き手を作らない設計判断 | 設計判断の reversal 以外になし |
 | AG-06 | 欠けているサブシステム（intentional-deviation） | applications（コンテナ add-on）、LTE/WiFi の所有、接続回復 netplan ウォッチドッグがない。関連オプションは「適用不可」と報告する | add-on／モデム／ウォッチドッグの製品要件 |
 | AG-07 | `cli` はオフラインのみ等 | `cli inject_requests` は変換・検証だけで実デーモンへ適用しない（Pyro RPC がない）。`daemon -c/-d` は受理のみ。`dump` は原典の約100プローブと保持3世代を再現していない | 実デーモン注入や完全 fwdump 互換の運用要件 |
 | AG-08 | LTE／Linux 所有デバイスは注記のみ | `add-interface` の LTE/WiFi と `add-lte` は plan の注記止まりで、ホスト側モデム設定を行う適用層がない（実 PlanTarget はパッチ39で入ったがモデム設定はその節にない） | モデムツールの決定 |
@@ -653,3 +654,62 @@ HTTPS）。テストは三態とパス解決の単体テストに加え、
 の回帰実行まで通した（フィクスチャは Backend と同じ配置で
 `edge/agent/tests/fixtures/tls/`）。internal-design §4 と
 user-guide §3.1（日英）を更新した。
+2026-12-09 に AG-05（fwagent `configure` ツリー未実装）を解決:
+パッチ55 で、本人の指示によりパッチ19の決定を覆し、router
+分岐を実装した。ただし第二の書き手ではなく、望ましい状態の
+第二の*生産者*としてである。`configure router interfaces
+create/delete` と `configure router span create/delete` は
+ローカルリクエストストア（状態ディレクトリの
+`local-requests.json`、`edge/agent/src/localcfg.rs`）を編集し、
+適用済み（バックエンド）集合とストアの和集合を、チャネルが
+使うのと同じ sync エンジンで converge する。エンジン構築は
+`cli::build_engine` に移し、デーモンと逐語的に共有する。
+新しいローカル専用 verb（`add-local-interface` /
+`remove-local-interface`、`add-local-span` /
+`remove-local-span`）が通常の変換層を通る。VPP データ
+プレーンではストア割当 id 付き tapv2 デバイス
+（`create tap id <n> host-if-name …`。明示 id はピン版数
+27.02 ツリーで検証済みで、名前 `tap<n>` が決定的になる。
+自己記述的なリクエストにより delete が単独で teardown を
+描けるため、delete の converge の結果プランが
+`delete tap tap<n>` をターゲットへ運ぶ）。カーネル系
+プレーンでは `ip tuntap` デバイスで、作成／削除行は実
+ターゲットで機械的に反転する。インタフェースは変換の
+インタフェース表に登録されるため、同一集合のポリシーや
+スパンから参照できる。OSPF はアドレスをエリア 0.0.0.0 へ
+広告し、BGP は集合に BGP 設定があればそこへ広告する
+（無ければ注記）。原典が稼働中デーモンに対して無条件に
+広告する形の写しである。zebra-rs プレーンでは両方とも
+YAML 文書に入る。優先順位は原典と flexiManage の実際の
+関係を写す。原典の命令的変更（`fwagent.py` の
+`handle_cli_command` → `fwutils` / `fwrouter_api`）は
+保存済み設定に入らず、start-router の再構築で消える。
+すなわち、バックエンド設定が権威であり、バックエンドの
+`sync-device` プッシュはエンジンの差分でローカル slice を
+撤回しストアを消去する。増分ジョブはそのまま残し、
+`reset`／設定クリアはストアも適用済み状態と一緒に消す。
+開示する差異（いずれも影響するプランに注記）: fork の
+VPPSB tun フレーバー（原典の既定）と `--no-vppsb` は上流に
+等価物がない（tapv2 は常にホスト側を持つ tap で、上流に
+tun デバイスタイプはない。ピン版数ツリーに tun プラグイン
+は同梱されていない）。原典の作成時 feature attach
+（`apply_features_on_interface` による NAT/firewall/QoS/
+multilink）は命令的だが、ここでは宣言的である。delete は
+`--dev-id` キーである（原典は `--vpp-if-name` キー。その
+表記も受理しストアに対して解決する）。`--addr NONE` で
+OSPF 有効の場合は、デーモンに対して失敗する代わりに
+何も広告しない。対象が実在しない分岐はパッチ19の経路別
+回答を維持する。`pppoe interfaces …`（PPPoE サブシステム
+なし。原典はデーモンの pppoe マネージャ状態を書く）、
+`jobs update`（ローカルのジョブ DB なし。原典は
+`.jobs.sqlite` の行を更新する）、`agent connection
+recovery stop`（回復 netplan ウォッチドッグなし。AG-06）。
+テスト: ストアの往復／upsert／マージ、4 verb の VPP／
+カーネル／zebra プレーンでの変換（NONE アドレス、長すぎる
+ホスト名、同一集合内と単独の teardown、名前マップと
+インタフェース表によるスパン送信元解決を含む）、ファイル
+ターゲットに対する CLI の create/delete/span の end-to-end、
+検証エラー、非対応経路、設定プッシュ時のチャネルによる
+ストア消去。internal-design §4（日英）を更新した。新しい
+プラン行の実 VPP での実地実行は、他の全プラン節と同様に
+ED-02 に残る。

@@ -56,6 +56,11 @@ pub struct Applier {
 impl Applier {
     /// Creates an applier for `dir`, creating the directory when
     /// missing.
+    /// The state directory this applier owns.
+    pub fn state_dir(&self) -> &Path {
+        &self.dir
+    }
+
     pub fn new(dir: impl AsRef<Path>) -> Result<Self, ApplyError> {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir)?;

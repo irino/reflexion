@@ -486,6 +486,12 @@ pub fn entity_key(request: &Value) -> String {
         "add-interface" | "remove-interface" | "modify-interface" => {
             format!("interface:{}", field("dev_id"))
         }
+        "add-local-interface" | "remove-local-interface" => {
+            format!("local-interface:{}", field("dev_id"))
+        }
+        "add-local-span" | "remove-local-span" => {
+            format!("local-span:{}", field("src_dev_id"))
+        }
         "add-tunnel" | "remove-tunnel" | "modify-tunnel" => {
             format!("tunnel:{}", field("tunnel-id"))
         }

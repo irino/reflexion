@@ -356,6 +356,21 @@ Dioxus アプリケーションで、最初の仕事は **基準クライアン�
   読み直します。プロセスのライフサイクルは systemd が
   持ちます（`reflexion-agent.service` ↔ 原典の
   `flexiwan-router`）。
+- **ローカル設定（`configure` ツリー）。** 原典の
+  `configure router …` コマンドは、稼働中ルータへの
+  命令的な RPC 書き込みです。ここでは第二の*生産者*で
+  あって第二の書き手にはしません。コマンドはローカル
+  リクエストストア（状態ディレクトリの
+  `local-requests.json`）を編集し、適用済み集合と
+  ストアの和集合を sync エンジン（唯一の適用者）で
+  converge します。新しいローカル専用 verb
+  （`add-local-*` / `remove-local-*`）が通常の変換層を
+  通ります。優先順位は、原典と flexiManage の実際の
+  関係を写します（保存済み設定はこれらのコマンドを
+  知らず、設定の再構築で消えます）。バックエンドの
+  設定が権威であり、次の `sync-device` プッシュが
+  ローカル slice を上書き・撤回してストアを消去し、
+  増分ジョブはそのまま残します。
 - **root。** 原典は大半のコマンドで root がなければ
   拒否します。ここに明示的なゲートはありません。状態
   ディレクトリのパーミッションが支配し、playbook の
@@ -394,7 +409,7 @@ Dioxus アプリケーションで、最初の仕事は **基準クライアン�
 | `configure agent connection recovery stop` | 適用不可: 回復 netplan ウォッチドッグはありません（上記参照）。接続自体は `stop` が扱います |
 | `configure jobs update …` | 非対応: ローカルのジョブ DB がありません |
 | `configure pppoe interfaces create/delete …` | 非対応: PPPoE サブシステムがありません（`reset -p` 参照） |
-| `configure router interfaces create/delete …`、`configure router span create/delete …` | 非対応: 稼働中ルータへの命令的な書き込みです。ここではインタフェースとスパンは、バックエンドの宣言的設定を変換する sync エンジンが所有します — 第二の書き手は競合します。事前確認は `plan`/`cli`、変更はバックエンドから |
+| `configure router interfaces create/delete …`、`configure router span create/delete …` | 実装済み（AG-05）: ローカルリクエストストア＋sync エンジン経由（上記「ローカル設定」参照）— 直接書き込みはしません。インタフェースはストア割当 id 付き tapv2 デバイス（`create tap id <n>` で名前 `tap<n>` が決定的）またはカーネルの `ip tuntap` デバイスとして描かれ、OSPF/BGP の広告は集合のルーティング設定に付きます。意図的な差異（いずれも影響するプランに注記）: fork の VPPSB tun フレーバーと `--no-vppsb` は上流に等価物がありません（tapv2 は常にホスト側を持つ tap）。原典の作成時 feature attach は命令的ですが、ここでは宣言的です。delete は `--dev-id` キーです（原典の `--vpp-if-name` 表記も受理し、ストアに対して解決します）。集合に BGP 設定が無い場合の BGP 広告は、広告せず注記します |
 | `--appl_id`（内部用） | 受理して無視 |
 | `fwkill`（`tools/common/fwkill.py`）— デーモン＋VPP 停止、startup.conf 復元、任意で設定リセット | `ansible/edge/fwkill.sh`（`/usr/local/sbin/fwkill` へ導入）: `reflexion-agent stop -r -q`、agent/UI/VPP/FRR サービス停止、`startup.conf.baseline` の復元、`netplan apply`。`--clean_cfg` は `reflexion-agent reset -s -p -q` に対応 |
 

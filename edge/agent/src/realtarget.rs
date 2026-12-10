@@ -1904,6 +1904,27 @@ pub fn invert_host_command(line: &str) -> Result<Option<Vec<String>>, String> {
         }
         ["ip", "link", "add", name, ..] => Ok(owned(&["ip", "link", "del", name])),
         ["ip", "tunnel", "add", name, ..] => Ok(owned(&["ip", "tunnel", "del", name])),
+        // Local interfaces (AG-05): the kernel form creates
+        // the device with `ip tuntap add name <n> mode <m>`;
+        // its retraction is the matching delete, and back.
+        ["ip", "tuntap", verb, ..] if *verb == "add" || *verb == "del" => {
+            let pick = |key: &str| -> Option<&str> {
+                strs.windows(2)
+                    .find(|pair| pair[0] == key)
+                    .map(|pair| pair[1])
+            };
+            match pick("name").or_else(|| pick("dev")) {
+                Some(name) => {
+                    let mode = pick("mode").unwrap_or("tap");
+                    if *verb == "add" {
+                        Ok(owned(&["ip", "tuntap", "del", "dev", name, "mode", mode]))
+                    } else {
+                        Ok(owned(&["ip", "tuntap", "add", "name", name, "mode", mode]))
+                    }
+                }
+                None => Err(uninvertible()),
+            }
+        }
         ["ip", "link", "set", ..] => {
             // `... up` <-> `... down` is the only set form
             // the translator emits with a mechanical inverse.
@@ -3226,6 +3247,16 @@ mod tests {
                 "ip", "xfrm", "policy", "delete", "src", "10.0.0.1", "dst", "10.0.0.2", "proto",
                 "gre", "dir", "out"
             ])
+        );
+        // Local interfaces (AG-05): the tuntap create and
+        // its delete invert into each other.
+        assert_eq!(
+            inv("ip tuntap add name vpp-vpn1 mode tun"),
+            v(&["ip", "tuntap", "del", "dev", "vpp-vpn1", "mode", "tun"])
+        );
+        assert_eq!(
+            inv("ip tuntap del dev vpp-vpn1 mode tap"),
+            v(&["ip", "tuntap", "add", "name", "vpp-vpn1", "mode", "tap"])
         );
         // nft lines are the flush-and-rebuild case.
         assert_eq!(inv("nft add table ip reflexion"), None);

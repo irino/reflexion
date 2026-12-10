@@ -169,6 +169,46 @@ pub fn spec_for(command: &str) -> ArgSpec {
             flag_opts: &[],
             shorts: &[],
         },
+        // The configure tree's options (AG-05), across all
+        // its branches: the router branches' arguments, plus
+        // the pppoe / jobs branches' (parsed so those paths
+        // reach their not-supported answer, not a parse
+        // error).
+        "configure" => ArgSpec {
+            value_opts: &[
+                "type",
+                "addr",
+                "host-if-name",
+                "dev-id",
+                "vpp-if-name",
+                "src-dev-id",
+                "dest-vpp-if-name",
+                "job-id",
+                "request",
+                "command",
+                "job-error",
+                "if-name",
+                "user",
+                "password",
+                "mtu",
+                "mru",
+                "usepeerdns",
+                "metric",
+                "enabled",
+                "nameserver1",
+                "nameserver2",
+            ],
+            multi_opts: &[],
+            flag_opts: &[
+                "no-vppsb",
+                "no-features",
+                "no-ospf",
+                "no-bgp",
+                "tap",
+                "ignore-errors",
+            ],
+            shorts: &[],
+        },
         _ => ArgSpec {
             value_opts: &[],
             multi_opts: &[],
@@ -492,6 +532,64 @@ pub fn target_is_real(args: &ParsedArgs) -> Result<bool, String> {
         Some("real") => Ok(true),
         Some(other) => Err(format!("--target expects file or real, got {other}")),
     }
+}
+
+/// Builds the sync engine, for the channel loop and for
+/// the `configure` tree alike — one construction, so a CLI
+/// converge drives exactly the target the daemon would.
+/// With `--target real` the engine drives the generic real
+/// target (ED-01): the multilink component is restored
+/// from the applied state's multilink part (as the
+/// original daemon restores its registry), and the
+/// multilink component is only composed on VPP data
+/// planes (kernel-family plans carry no multilink lines).
+pub fn build_engine(
+    config: &AgentConfig,
+    plane: ControlPlane,
+    dataplane: DataPlane,
+    real_target: bool,
+) -> Result<crate::sync::SyncEngine, crate::applier::ApplyError> {
+    use crate::realtarget::{ProdVppApiOps, RealTarget, SystemRunner, TargetConfig};
+    if !real_target {
+        return crate::sync::SyncEngine::with_options(&config.state_dir, plane, dataplane);
+    }
+    let applier = Applier::new(&config.state_dir)?;
+    let cfg = TargetConfig {
+        state_dir: config.state_dir.clone(),
+        ..TargetConfig::default()
+    };
+    let multilink = if dataplane.uses_vpp() {
+        let restored = applier
+            .applied_state()?
+            .map(|state| state.multilink)
+            .unwrap_or_default();
+        let transport = crate::fwabf::ApiTransport::new(cfg.vpp_api_socket.clone());
+        Some(crate::multilink::MultilinkTarget::new(
+            Box::new(transport),
+            &config.state_dir,
+            restored,
+        )?)
+    } else {
+        None
+    };
+    let target = RealTarget::new(
+        Box::new(SystemRunner),
+        Box::new(
+            ProdVppApiOps::new(cfg.vpp_api_socket.clone())
+                .with_ikev2_cert_dir(cfg.state_dir.join("ikev2")),
+        ),
+        &config.state_dir,
+        cfg,
+        plane,
+        dataplane,
+        multilink,
+    )?;
+    crate::sync::SyncEngine::with_options_and_target(
+        &config.state_dir,
+        plane,
+        dataplane,
+        Box::new(target),
+    )
 }
 
 /// The `--ifname DEV=VPPNAME` resolutions, as `plan` collects.
@@ -1472,52 +1570,357 @@ pub fn cmd_cli(config: &AgentConfig, args: &ParsedArgs) -> (i32, String) {
 // ----------------------------------------------------------------
 // configure (the original's dynamically-registered command tree)
 
-/// `reflexion-agent configure ...` — the original registers a
-/// `configure` tree from its `cli/` modules: imperative
-/// commands that manipulate the *running daemon's* subsystems
-/// over RPC (router interfaces and spans in VPP, PPPoE
-/// interfaces, job records, the connection-recovery watchdog).
+/// `reflexion-agent configure ...` (AG-05) — the original
+/// registers a `configure` tree from its `cli/` modules:
+/// imperative commands that manipulate the *running
+/// daemon's* subsystems over RPC (router interfaces and
+/// spans in VPP, PPPoE interfaces, job records, the
+/// connection-recovery watchdog).
 ///
-/// This agent is deliberately not given a second, imperative
-/// writer: interfaces and spans are owned by the sync engine
-/// translating the backend's declarative configuration, jobs
-/// live in the backend, and there is no PPPoE subsystem or
-/// recovery-netplan watchdog. The command therefore reports,
-/// per path, what the original does and what to use instead,
-/// and exits non-zero — it never pretends to have acted.
-pub fn cmd_configure(_config: &AgentConfig, args: &ParsedArgs) -> (i32, String) {
+/// The router branches are implemented here, but not the
+/// original's way: this agent has one applier of
+/// configuration, the sync engine, so a configure command
+/// never touches VPP, FRR or the host itself. It edits the
+/// local request store ([`crate::localcfg`]) and converges
+/// the union of the applied (backend) set and the store
+/// through the same engine the channel uses — the tree is
+/// a second *producer* of desired state, never a second
+/// writer.
+///
+/// Precedence, as in the original's relationship to
+/// flexiManage (whose stored configuration knows nothing
+/// of these commands — a configuration rebuild drops
+/// them): backend-issued configuration is authoritative.
+/// Local changes live in the local slice of the desired
+/// state until the backend pushes a new configuration,
+/// which supersedes and retracts them; backend incremental
+/// jobs leave them in place. The branches whose target
+/// genuinely does not exist here (PPPoE, the local jobs
+/// database, the recovery watchdog) keep the per-path
+/// not-supported answers.
+pub fn cmd_configure(config: &AgentConfig, args: &ParsedArgs) -> (i32, String) {
     let path: Vec<&str> = args.positional.iter().map(String::as_str).collect();
-    let text = match path.as_slice() {
-        ["agent", "connection", "recovery", "stop"] => {
+    match path.as_slice() {
+        ["router", "interfaces", "create"] => configure_interfaces_create(config, args),
+        ["router", "interfaces", "delete"] => configure_interfaces_delete(config, args),
+        ["router", "span", "create"] => configure_span(config, args, false),
+        ["router", "span", "delete"] => configure_span(config, args, true),
+        ["agent", "connection", "recovery", "stop"] => (
+            1,
             "not applicable: the original stops its connection-recovery watchdog \
              (a recovery netplan applied while the management connection is down). \
              This agent has no recovery netplan; its recovery is the daemon's \
              reconnect loop. To stop the connection itself, use `reflexion-agent stop`.\n"
-        }
-        ["jobs", "update", ..] => {
+                .to_string(),
+        ),
+        ["jobs", "update", ..] => (
+            1,
             "not supported: the original updates a record in the daemon's local \
              jobs database. This agent keeps no jobs database; job outcomes are \
              reported to the backend over the channel.\n"
-        }
-        ["pppoe", ..] => {
+                .to_string(),
+        ),
+        ["pppoe", ..] => (
+            1,
             "not supported: the original creates/removes PPPoE interfaces in the \
              running daemon. This agent has no PPPoE subsystem; PPPoE-shaped \
              entries in the local UI's netplan store are cleared by \
              `reflexion-agent reset -p`.\n"
+                .to_string(),
+        ),
+        _ => (
+            1,
+            "usage: reflexion-agent configure <router interfaces create|delete | \
+             router span create|delete | agent connection recovery stop | \
+             jobs update | pppoe interfaces ...>\n\n\
+             Local router changes are stored as local desired state and applied \
+             through the sync engine; the backend's configuration is authoritative \
+             and supersedes them on its next push.\n"
+                .to_string(),
+        ),
+    }
+}
+
+/// Converges the union of the applied set and the local
+/// store (plus one-shot `extra` requests, the delete
+/// branches' teardown carriers) through a sync engine
+/// built exactly as the daemon builds its own.
+fn configure_converge(
+    config: &AgentConfig,
+    args: &ParsedArgs,
+    store: &crate::localcfg::LocalStore,
+    extra: &[Value],
+) -> Result<crate::sync::SyncReport, String> {
+    let (plane, dataplane) = plane_dataplane(args)?;
+    let real_target = target_is_real(args)?;
+    let engine = build_engine(config, plane, dataplane, real_target)
+        .map_err(|err| format!("cannot open state dir: {err}"))?;
+    let applied = engine
+        .applier()
+        .applied_state()
+        .map_err(|err| format!("cannot read the applied state: {err}"))?
+        .map(|state| state.requests)
+        .unwrap_or_default();
+    let mut desired = crate::localcfg::merge_with_store(&applied, store);
+    desired.extend(extra.iter().cloned());
+    engine
+        .sync(&desired, false)
+        .map_err(|err| format!("sync failed: {err}"))
+}
+
+fn configure_report(verb_line: &str, report: &crate::sync::SyncReport) -> String {
+    format!(
+        "{verb_line}\nsync: {} (added {}, removed {}, modified {})\n\
+         note: local configuration lives in the local desired state; the backend's \
+         next configuration push supersedes it.\n",
+        report.mode.as_str(),
+        report.added,
+        report.removed,
+        report.modified
+    )
+}
+
+/// A required configure option, or the branch's usage error.
+fn configure_required<'a>(
+    args: &'a ParsedArgs,
+    name: &str,
+    usage: &str,
+) -> Result<&'a str, String> {
+    args.value(name)
+        .ok_or_else(|| format!("missing --{}: {usage}", name.replace('_', "-")))
+}
+
+/// The original's address validation: `NONE`, or an IPv4
+/// address with an optional prefix length (its
+/// `ipaddress.ip_network(..., strict=False)` accepts a
+/// bare address and host bits set under a prefix).
+fn configure_addr_valid(addr: &str) -> bool {
+    if addr == "NONE" {
+        return true;
+    }
+    let (ip, prefix) = match addr.split_once('/') {
+        Some((ip, prefix)) => (ip, Some(prefix)),
+        None => (addr, None),
+    };
+    if ip.parse::<std::net::Ipv4Addr>().is_err() {
+        return false;
+    }
+    match prefix {
+        None => true,
+        Some(prefix) => prefix.parse::<u32>().is_ok_and(|len| len <= 32),
+    }
+}
+
+const INTERFACES_CREATE_USAGE: &str =
+    "usage: reflexion-agent configure router interfaces create --type <wan|lan> \
+     --addr <CIDR|NONE> --host-if-name <name> --dev-id <dev_id> \
+     [--no-vppsb] [--no-features] [--no-ospf] [--no-bgp] [--tap]";
+
+fn configure_interfaces_create(config: &AgentConfig, args: &ParsedArgs) -> (i32, String) {
+    let parsed = (|| -> Result<(crate::localcfg::LocalStore, Value, u64), String> {
+        let ty = configure_required(args, "type", INTERFACES_CREATE_USAGE)?;
+        if ty != "wan" && ty != "lan" {
+            return Err(format!("--type expects wan or lan, got {ty}"));
         }
-        ["router", ..] => {
-            "not supported: the original creates/removes router interfaces and \
-             spans imperatively in VPP. Here interfaces are owned by the sync \
-             engine translating the backend's configuration; change them in the \
-             management frontend, and preview the result offline with \
-             `reflexion-agent plan` or `reflexion-agent cli`.\n"
+        let addr = configure_required(args, "addr", INTERFACES_CREATE_USAGE)?;
+        if !configure_addr_valid(addr) {
+            return Err(format!(
+                "--addr expects an IPv4 address or CIDR (or NONE), got {addr}"
+            ));
         }
-        _ => {
-            "usage: reflexion-agent configure <agent connection recovery stop | \
-             jobs update | pppoe interfaces ... | router interfaces ... | router span ...>\n"
+        let host_if_name = configure_required(args, "host_if_name", INTERFACES_CREATE_USAGE)?;
+        if host_if_name.chars().count() > 15 {
+            return Err(format!(
+                "--host-if-name is longer than 15 characters: {host_if_name}"
+            ));
+        }
+        let dev_id = configure_required(args, "dev_id", INTERFACES_CREATE_USAGE)?;
+        let mut store = crate::localcfg::load(&config.state_dir)?;
+        // Recreating an interface keeps its tap id (the
+        // original deletes and recreates the same device).
+        let key = format!("local-interface:{dev_id}");
+        let existing_tap = store
+            .find(&key)
+            .and_then(|existing| existing["params"]["tap_id"].as_u64());
+        let tap_id = match existing_tap {
+            Some(id) => id,
+            None => store.alloc_tap_id(),
+        };
+        let request = json!({
+            "entity": "agent",
+            "message": "add-local-interface",
+            "params": {
+                "dev_id": dev_id,
+                "addr": addr,
+                "host_if_name": host_if_name,
+                "type": ty,
+                "tap_id": tap_id,
+                "tap": args.flag("tap"),
+                "no_vppsb": args.flag("no_vppsb"),
+                "features": !args.flag("no_features"),
+                "ospf": !args.flag("no_ospf"),
+                "bgp": !args.flag("no_bgp"),
+            },
+        });
+        Ok((store, request, tap_id))
+    })();
+    let (mut store, request, tap_id) = match parsed {
+        Ok(parsed) => parsed,
+        Err(err) => return (1, format!("{err}\n")),
+    };
+    let params = request["params"].clone();
+    store.upsert(request);
+    if let Err(err) = crate::localcfg::save(&config.state_dir, &store) {
+        return (1, format!("{err}\n"));
+    }
+    match configure_converge(config, args, &store, &[]) {
+        Ok(report) => (
+            0,
+            configure_report(
+                &format!(
+                    "local interface created: dev_id {} (host-if {}, addr {}, type {}); \
+                     on VPP data planes its name is tap{tap_id}",
+                    params["dev_id"].as_str().unwrap_or_default(),
+                    params["host_if_name"].as_str().unwrap_or_default(),
+                    params["addr"].as_str().unwrap_or_default(),
+                    params["type"].as_str().unwrap_or_default(),
+                ),
+                &report,
+            ),
+        ),
+        Err(err) => (1, format!("{err}\n")),
+    }
+}
+
+const INTERFACES_DELETE_USAGE: &str = "usage: reflexion-agent configure router interfaces delete \
+     (--dev-id <dev_id> | --vpp-if-name <tapN>) [--ignore-errors] \
+     [--no-features] [--no-ospf] [--no-bgp]";
+
+fn configure_interfaces_delete(config: &AgentConfig, args: &ParsedArgs) -> (i32, String) {
+    let ignore_errors = args.flag("ignore_errors");
+    let fail = |text: String| -> (i32, String) {
+        if ignore_errors {
+            (0, format!("{text} (--ignore-errors: continuing)\n"))
+        } else {
+            (1, format!("{text}\n"))
         }
     };
-    (1, text.to_string())
+    let mut store = match crate::localcfg::load(&config.state_dir) {
+        Ok(store) => store,
+        Err(err) => return fail(err),
+    };
+    // The store keys local interfaces by dev_id (the
+    // original's delete keys on the VPP name instead; that
+    // spelling is accepted and resolved against the store).
+    let key = match (args.value("dev_id"), args.value("vpp_if_name")) {
+        (Some(dev_id), _) => format!("local-interface:{dev_id}"),
+        (None, Some(vpp_name)) => {
+            match store.requests.iter().find_map(|request| {
+                let tap_id = request["params"]["tap_id"].as_u64()?;
+                (format!("tap{tap_id}") == vpp_name).then(|| crate::sync::entity_key(request))
+            }) {
+                Some(key) => key,
+                None => {
+                    return fail(format!(
+                        "no locally configured interface with VPP name {vpp_name}"
+                    ))
+                }
+            }
+        }
+        (None, None) => {
+            return fail(format!(
+                "missing --dev-id or --vpp-if-name: {INTERFACES_DELETE_USAGE}"
+            ))
+        }
+    };
+    let Some(stored) = store.take(&key) else {
+        return fail(format!("no locally configured interface {key}"));
+    };
+    if let Err(err) = crate::localcfg::save(&config.state_dir, &store) {
+        return fail(err);
+    }
+    // The teardown rides this converge as a one-shot remove
+    // request built from the stored create: its resulting
+    // plan carries the teardown lines, which is how the
+    // target removes the device.
+    let remove = json!({
+        "entity": "agent",
+        "message": "remove-local-interface",
+        "params": stored["params"].clone(),
+    });
+    match configure_converge(config, args, &store, std::slice::from_ref(&remove)) {
+        Ok(report) => (
+            0,
+            configure_report(&format!("local interface deleted: {key}"), &report),
+        ),
+        Err(err) => fail(err),
+    }
+}
+
+const SPAN_USAGE: &str =
+    "usage: reflexion-agent configure router span create --src-dev-id <dev_id> \
+     --dest-vpp-if-name <name> | span delete --src-dev-id <dev_id> [--ignore-errors]";
+
+fn configure_span(config: &AgentConfig, args: &ParsedArgs, delete: bool) -> (i32, String) {
+    let ignore_errors = delete && args.flag("ignore_errors");
+    let fail = |text: String| -> (i32, String) {
+        if ignore_errors {
+            (0, format!("{text} (--ignore-errors: continuing)\n"))
+        } else {
+            (1, format!("{text}\n"))
+        }
+    };
+    let src_dev_id = match configure_required(args, "src_dev_id", SPAN_USAGE) {
+        Ok(value) => value.to_string(),
+        Err(err) => return fail(err),
+    };
+    let key = format!("local-span:{src_dev_id}");
+    let mut store = match crate::localcfg::load(&config.state_dir) {
+        Ok(store) => store,
+        Err(err) => return fail(err),
+    };
+    if delete {
+        let Some(stored) = store.take(&key) else {
+            return fail(format!("no locally configured span {key}"));
+        };
+        if let Err(err) = crate::localcfg::save(&config.state_dir, &store) {
+            return fail(err);
+        }
+        let remove = json!({
+            "entity": "agent",
+            "message": "remove-local-span",
+            "params": stored["params"].clone(),
+        });
+        return match configure_converge(config, args, &store, std::slice::from_ref(&remove)) {
+            Ok(report) => (
+                0,
+                configure_report(&format!("local span deleted: {key}"), &report),
+            ),
+            Err(err) => fail(err),
+        };
+    }
+    let dest = match configure_required(args, "dest_vpp_if_name", SPAN_USAGE) {
+        Ok(value) => value.to_string(),
+        Err(err) => return fail(err),
+    };
+    store.upsert(json!({
+        "entity": "agent",
+        "message": "add-local-span",
+        "params": { "src_dev_id": src_dev_id, "dest_vpp_if_name": dest },
+    }));
+    if let Err(err) = crate::localcfg::save(&config.state_dir, &store) {
+        return fail(err);
+    }
+    match configure_converge(config, args, &store, &[]) {
+        Ok(report) => (
+            0,
+            configure_report(
+                &format!("local span created: {key} destination {dest}"),
+                &report,
+            ),
+        ),
+        Err(err) => fail(err),
+    }
 }
 
 #[cfg(test)]
@@ -1878,22 +2281,266 @@ mod tests {
 
     // -- configure ----------------------------------------------------
 
+    fn configure_args(argv: &[&str]) -> ParsedArgs {
+        parse(&strings(argv), &spec_for("configure")).unwrap()
+    }
+
     #[test]
-    fn configure_paths_are_documented_non_actions() {
+    fn configure_create_converges_through_the_sync_engine() {
         let dir = tempfile::tempdir().unwrap();
         let config = test_config(dir.path());
-        let args = parse(
-            &strings(&["router", "interfaces", "create"]),
-            &spec_for("configure"),
-        )
-        .unwrap();
+        let args = configure_args(&[
+            "router",
+            "interfaces",
+            "create",
+            "--type",
+            "lan",
+            "--addr",
+            "10.72.25.25/24",
+            "--host-if-name",
+            "vpp-vpn1",
+            "--dev-id",
+            "pci:0000:00:08.0",
+        ]);
+        let (code, out) = cmd_configure(&config, &args);
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains("local interface created"), "{out}");
+        assert!(out.contains("tap0"), "{out}");
+        // The store holds the request, and the engine's
+        // file target recorded the plan the create implies.
+        let store = crate::localcfg::load(dir.path()).unwrap();
+        assert_eq!(store.requests.len(), 1);
+        assert_eq!(store.requests[0]["message"], "add-local-interface");
+        assert_eq!(store.next_tap_id, 1);
+        let plan = std::fs::read_to_string(dir.path().join("plan-current.txt")).unwrap();
+        assert!(
+            plan.contains("create tap id 0 host-if-name vpp-vpn1"),
+            "{plan}"
+        );
+        assert!(
+            plan.contains("set interface ip address tap0 10.72.25.25/24"),
+            "{plan}"
+        );
+        // The applied state carries the local entity.
+        let engine = crate::sync::SyncEngine::new(dir.path()).unwrap();
+        let applied = engine.applier().applied_state().unwrap().unwrap();
+        assert_eq!(applied.requests.len(), 1);
+        assert_eq!(
+            crate::sync::entity_key(&applied.requests[0]),
+            "local-interface:pci:0000:00:08.0"
+        );
+    }
+
+    #[test]
+    fn configure_create_validates_like_the_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        // Bad type.
+        let args = configure_args(&[
+            "router",
+            "interfaces",
+            "create",
+            "--type",
+            "dmz",
+            "--addr",
+            "10.0.0.1/24",
+            "--host-if-name",
+            "x",
+            "--dev-id",
+            "d",
+        ]);
         let (code, out) = cmd_configure(&config, &args);
         assert_eq!(code, 1);
-        assert!(out.contains("not supported"));
-        let args = parse(&strings(&["bogus"]), &spec_for("configure")).unwrap();
+        assert!(out.contains("--type expects wan or lan"), "{out}");
+        // Bad address.
+        let args = configure_args(&[
+            "router",
+            "interfaces",
+            "create",
+            "--type",
+            "lan",
+            "--addr",
+            "999.0.0.1/24",
+            "--host-if-name",
+            "x",
+            "--dev-id",
+            "d",
+        ]);
         let (code, out) = cmd_configure(&config, &args);
         assert_eq!(code, 1);
-        assert!(out.contains("usage:"));
+        assert!(out.contains("--addr expects"), "{out}");
+        // Host name over the original's 15 characters.
+        let args = configure_args(&[
+            "router",
+            "interfaces",
+            "create",
+            "--type",
+            "lan",
+            "--addr",
+            "NONE",
+            "--host-if-name",
+            "0123456789abcdef",
+            "--dev-id",
+            "d",
+        ]);
+        let (code, out) = cmd_configure(&config, &args);
+        assert_eq!(code, 1);
+        assert!(out.contains("15 characters"), "{out}");
+        // Missing required option.
+        let args = configure_args(&["router", "interfaces", "create", "--type", "lan"]);
+        let (code, out) = cmd_configure(&config, &args);
+        assert_eq!(code, 1);
+        assert!(out.contains("missing --addr"), "{out}");
+        // Nothing was stored by the failures.
+        assert!(crate::localcfg::load(dir.path())
+            .unwrap()
+            .requests
+            .is_empty());
+    }
+
+    #[test]
+    fn configure_delete_is_symmetric_and_carries_the_teardown() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        let create = configure_args(&[
+            "router",
+            "interfaces",
+            "create",
+            "--type",
+            "wan",
+            "--addr",
+            "10.0.0.1/24",
+            "--host-if-name",
+            "wan-local",
+            "--dev-id",
+            "pci:0000:00:09.0",
+        ]);
+        let (code, out) = cmd_configure(&config, &create);
+        assert_eq!(code, 0, "{out}");
+        // Delete by the original's key spelling (the VPP name).
+        let delete = configure_args(&["router", "interfaces", "delete", "--vpp-if-name", "tap0"]);
+        let (code, out) = cmd_configure(&config, &delete);
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains("local interface deleted"), "{out}");
+        // The store is empty and the applied set no longer
+        // holds the create; the delete converge's plan (the
+        // file target's record of what was applied last)
+        // carries the teardown lines.
+        assert!(crate::localcfg::load(dir.path())
+            .unwrap()
+            .requests
+            .is_empty());
+        let engine = crate::sync::SyncEngine::new(dir.path()).unwrap();
+        let applied = engine.applier().applied_state().unwrap().unwrap();
+        assert!(
+            applied
+                .requests
+                .iter()
+                .all(|request| request["message"] != "add-local-interface"),
+            "{applied:?}"
+        );
+        let plan = std::fs::read_to_string(dir.path().join("plan-current.txt")).unwrap();
+        assert!(plan.contains("delete tap tap0"), "{plan}");
+        assert!(
+            plan.contains("set interface ip address del tap0 10.0.0.1/24"),
+            "{plan}"
+        );
+        // Deleting again fails — unless --ignore-errors.
+        let (code, out) = cmd_configure(&config, &delete);
+        assert_eq!(code, 1);
+        assert!(out.contains("no locally configured interface"), "{out}");
+        let delete_lenient = configure_args(&[
+            "router",
+            "interfaces",
+            "delete",
+            "--dev-id",
+            "pci:0000:00:09.0",
+            "--ignore-errors",
+        ]);
+        let (code, _) = cmd_configure(&config, &delete_lenient);
+        assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn configure_span_create_and_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        // A backend-shaped interface in the applied set, so
+        // the span source resolves through the plan's name
+        // map like the daemon's translation would.
+        let engine = crate::sync::SyncEngine::new(dir.path()).unwrap();
+        engine
+            .sync(
+                &[json!({
+                    "entity": "agent",
+                    "message": "add-interface",
+                    "params": { "dev_id": "pci:0000:00:08.0", "addr": "192.168.1.1/24" },
+                })],
+                false,
+            )
+            .unwrap();
+        drop(engine);
+        let create = configure_args(&[
+            "router",
+            "span",
+            "create",
+            "--src-dev-id",
+            "pci:0000:00:08.0",
+            "--dest-vpp-if-name",
+            "tap0",
+        ]);
+        let (code, out) = cmd_configure(&config, &create);
+        assert_eq!(code, 0, "{out}");
+        let plan = std::fs::read_to_string(dir.path().join("plan-current.txt")).unwrap();
+        assert!(plan.contains("destination tap0"), "{plan}");
+        let delete = configure_args(&[
+            "router",
+            "span",
+            "delete",
+            "--src-dev-id",
+            "pci:0000:00:08.0",
+        ]);
+        let (code, out) = cmd_configure(&config, &delete);
+        assert_eq!(code, 0, "{out}");
+        let plan = std::fs::read_to_string(dir.path().join("plan-current.txt")).unwrap();
+        assert!(plan.contains("disable"), "{plan}");
+        assert!(crate::localcfg::load(dir.path())
+            .unwrap()
+            .requests
+            .is_empty());
+    }
+
+    #[test]
+    fn configure_unsupported_paths_keep_their_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        let args = configure_args(&["pppoe", "interfaces", "create", "--if-name", "ppp0"]);
+        let (code, out) = cmd_configure(&config, &args);
+        assert_eq!(code, 1);
+        assert!(out.contains("not supported"), "{out}");
+        let args = configure_args(&[
+            "jobs",
+            "update",
+            "--job-id",
+            "1",
+            "--request",
+            "x",
+            "--command",
+            "y",
+            "--job-error",
+            "z",
+        ]);
+        let (code, out) = cmd_configure(&config, &args);
+        assert_eq!(code, 1);
+        assert!(out.contains("not supported"), "{out}");
+        let args = configure_args(&["agent", "connection", "recovery", "stop"]);
+        let (code, out) = cmd_configure(&config, &args);
+        assert_eq!(code, 1);
+        assert!(out.contains("not applicable"), "{out}");
+        let args = configure_args(&["bogus"]);
+        let (code, out) = cmd_configure(&config, &args);
+        assert_eq!(code, 1);
+        assert!(out.contains("usage:"), "{out}");
     }
 
     // -- version --------------------------------------------------------

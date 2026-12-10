@@ -17,15 +17,19 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// The applied-configuration state files: the applier's current
-/// / previous / staging documents and the sync engine's applied
-/// state (plus its staging file). The identity is *not* in this
-/// list — clearing the configuration keeps the registration.
-pub const APPLIED_STATE_FILES: [&str; 5] = [
+/// / previous / staging documents, the sync engine's applied
+/// state (plus its staging file) and the local configure store
+/// (AG-05 — locally configured state is configuration too, and
+/// clearing it must not leave the tree able to resurrect what
+/// was cleared). The identity is *not* in this list — clearing
+/// the configuration keeps the registration.
+pub const APPLIED_STATE_FILES: [&str; 6] = [
     "current.json",
     "previous.json",
     "staging.json",
     "applied.json",
     "applied-staging.json",
+    crate::localcfg::LOCAL_REQUESTS_FILE,
 ];
 
 /// Removes `names` from `dir`, returning the names actually

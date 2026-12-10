@@ -521,6 +521,22 @@ fn handle_request(
             let full_sync = params.get("type").and_then(Value::as_str) == Some("full-sync");
             match engine.sync(requests, full_sync) {
                 Ok(report) => {
+                    // A backend configuration push supersedes
+                    // the local configure slice (AG-05): the
+                    // sync above has just diffed the local
+                    // entities out of the applied state, and
+                    // clearing the store keeps a later
+                    // `configure` command from resurrecting
+                    // them. (Incremental jobs do not come
+                    // through here and leave the slice alone,
+                    // as the original's imperative state
+                    // survived non-rebuild applies.) A failed
+                    // clear is not fatal — the store is
+                    // re-cleared by the next successful push —
+                    // but it is logged, not swallowed.
+                    if let Err(err) = crate::localcfg::clear(applier.state_dir()) {
+                        eprintln!("warning: could not clear the local configure store: {err}");
+                    }
                     // The Phase 4 configuration record (and its
                     // version counter) is kept as the bookkeeping
                     // of what the backend last pushed; it only
@@ -1014,6 +1030,53 @@ mod handler_tests {
         );
         assert_eq!(response.msg.ok, 1);
         assert_eq!(applier.current_version().unwrap(), Some(1));
+    }
+
+    #[test]
+    fn sync_device_supersedes_the_local_configure_slice() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = SyncEngine::new(dir.path()).unwrap();
+        // A local configure entity is applied and stored.
+        let local = json!({
+            "entity": "agent",
+            "message": "add-local-interface",
+            "params": {
+                "dev_id": "app_ntop0", "addr": "10.72.25.25/24",
+                "host_if_name": "vpp-vpn1", "type": "lan", "tap_id": 0,
+            },
+        });
+        let mut store = crate::localcfg::LocalStore::default();
+        store.upsert(local.clone());
+        crate::localcfg::save(dir.path(), &store).unwrap();
+        engine.sync(std::slice::from_ref(&local), false).unwrap();
+        // A backend configuration push retracts the local
+        // entity and clears the store, so a later configure
+        // command cannot resurrect it.
+        let response = handle_request(
+            &request(json!({
+                "entity": "agent", "message": "sync-device",
+                "params": { "requests": [] }
+            })),
+            &engine,
+            0,
+        );
+        assert_eq!(response.msg.ok, 1);
+        assert!(!dir.path().join("local-requests.json").exists());
+        let applied = engine.applier().applied_state().unwrap().unwrap();
+        assert!(applied.requests.is_empty());
+        // The apply-record form (no request set) is not a
+        // configuration push: it leaves the store alone.
+        crate::localcfg::save(dir.path(), &store).unwrap();
+        let response = handle_request(
+            &request(json!({
+                "entity": "agent", "message": "sync-device",
+                "params": { "version": 7, "device": "edge-1", "interfaces": [] }
+            })),
+            &engine,
+            0,
+        );
+        assert_eq!(response.msg.ok, 1);
+        assert!(dir.path().join("local-requests.json").exists());
     }
 
     #[test]
