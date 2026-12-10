@@ -230,10 +230,13 @@ smart sync + full sync フォールバック — は
 - 2つの VPP プレーンの違いは VPP が NIC に接続する方法だけ
   です（DPDK ポーリングモードドライバか AF_XDP ソケット）。
   プランは同一です。
-- **multilink は VPP 専用機能です**（§7）。kernel と cradle
-  では multilink にプラン上の等価物がなく、`notes` に報告
-  されます。QoS はそれらのプレーンではホストの `tc`（HTB）
-  コマンドとして描画されます（設計 12.3）。
+- **multilink の完全な形は VPP の機能です**（§7）。
+  kernel プレーンでは同じポリシーが経路レベルの形を取り
+  ます（ml-core の適格性を共用し、agent 専有の `ip rule`
+  とテーブルで駆動 — 設計 12.3）。cradle では multilink
+  に等価物がなく、`notes` に報告されます。QoS はそれらの
+  プレーンではホストの `tc`（HTB）コマンドとして描画
+  されます（設計 12.3）。
 - プレーン／データプレーンの選択変更は full sync を強制
   します。
 
@@ -277,6 +280,22 @@ multilink（flexiWAN の Path Selection）は分類したトラフィック
   （ポリシー matched/applied/dropped/fallback、ラベル
   hits/misses/enforced hits/misses）を保ち、エージェントが
   `get-router-stats` のために管理側 ID へ戻します。
+- **カーネルデータプレーンでは、同じポリシーがパケット
+  ではなく経路を操舵します**: エージェントは `ip rule`
+  優先度とルーティングテーブルの帯域（20000 以降／
+  200 以降。ルーティングデーモン自身の割当と衝突しない
+  よう割り当て — 設計 12.3）を所有し、ポリシーの
+  ルール毎に rule＋テーブルを1つずつ持ち、常駐の操舵
+  ループが品質モニタからの選択を同じ ml-core エンジンで
+  再評価します（priority／link-quality／load-balancing。
+  by-destination は rule の除去、drop は blackhole
+  経路）。load-balancing は ECMP マルチパスになります
+  — カーネルはフローハッシュで分散し、プラグインの
+  パケット毎分散とは違います。この差はポリシーが
+  記述される場所で文書化します。wan-rx attach は経路
+  レベルでは表現できず、数えて注記する縮退になります。
+  cradle には multilink の形がありません（その eBPF
+  転送はカーネルのポリシー経路を参照しません）。
 
 完全な仕様は
 `docs/edge/phase5/phase5-multilink-node-design.md`

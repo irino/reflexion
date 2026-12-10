@@ -196,7 +196,7 @@ overrides) choose the stack:
 |---|---|---|
 | `vpp-dpdk` (default) | VPP with DPDK poll-mode drivers | Fastest on physical NICs; the original-compatible base |
 | `vpp-af-xdp` | VPP attached via AF_XDP | The kernel keeps owning the NICs; list them in `edge_af_xdp_interfaces` |
-| `kernel` | No VPP; the routing daemon's kernel FIB forwards | The agent renders `ip` addressing, VXLAN / GRE+xfrm tunnels, nftables NAT/firewall and tc QoS as host commands. Multilink has no kernel equivalent in the plan yet |
+| `kernel` | No VPP; the routing daemon's kernel FIB forwards | The agent renders `ip` addressing, VXLAN / GRE+xfrm tunnels, nftables NAT/firewall and tc QoS as host commands, and steers multilink policies at route level with its own `ip rule`s and tables (section 4.1) |
 | `cradle` | cradle-rs 1.1.10, the eBPF (XDP + TC) engine zebra-rs spawns and supervises | Requires `edge_control_plane: zebrars` |
 
 For the VPP planes, `dpdk_mode` selects how VPP treats PCI
@@ -509,10 +509,21 @@ via the plugin's `fwabf quality-requirements` CLI) is in
 `docs/edge/phase5/phase5-multilink-node-design.md`
 section 9.
 
-Multilink exists only on the VPP data planes. On the kernel
-and cradle planes a multilink policy has no equivalent and the
-agent's plan says so in its notes instead of applying
-something approximate.
+On the kernel data plane, multilink takes a route-level
+form: for each policy rule the agent owns an `ip rule` and a
+routing table (rule priorities 20000 and up, tables 200 and
+up — a band the routing daemons do not allocate) and steers
+the rule's prefix to the selected link, re-evaluating with
+the same quality eligibility as the VPP form. Two
+differences are inherent to the form and are stated rather
+than hidden: load-balancing renders as ECMP multipath (the
+kernel distributes flows by hash, not packets, unlike the
+VPP form's per-packet selection), and a rule asking for
+wan-rx attach cannot be expressed at route level — it is
+counted in the plan's notes. On the cradle plane a multilink
+policy has no equivalent (cradle's forwarding does not
+consult kernel policy routes) and the plan says so in its
+notes.
 
 ### 4.2 QoS
 
@@ -587,9 +598,10 @@ rollback` restores the previous configuration snapshot.
   forwarding under traffic, DPDK on physical NICs, carrier-down
   failover) is Phase 6 and pending a real VM/hardware — see the
   project status in `README.md`.
-- The kernel data plane has no multilink equivalent in the
-  plan yet; it is noted in the plan instead of applied. (QoS
-  is rendered as tc HTB trees — see section 4.2.)
+- On the cradle data plane, multilink policies are noted in
+  the plan instead of applied. (The kernel data plane steers
+  them at route level — section 4.1 — and QoS is rendered
+  as tc HTB trees — section 4.2.)
 - The frontend presents several policy collections (path
   selection, QoS, firewall, ...) as named lists with raw-JSON
   detail; rich per-field editors for those are not implemented.

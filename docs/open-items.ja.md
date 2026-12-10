@@ -11,8 +11,8 @@ LICENSING / Phase 5 設計・multilink 設計 / golden-master-decisions）、
 第一者ソースのマーカー grep、および flexiWAN 6.5.1 ドキュメントの
 全ページ走査（ドキュメントサイト側の COVERAGE.md）です。
 
-件数: Backend 2、Frontend 3、Agent 2、Edge・データプレーン 13、
-Multilink 5、運用・デプロイ 8、プロジェクト・ライセンス 2、合計35件
+件数: Backend 2、Frontend 3、Agent 2、Edge・データプレーン 12、
+Multilink 5、運用・デプロイ 8、プロジェクト・ライセンス 2、合計34件
 （2026-12-06 に PP-01／PP-03／PP-06 を解決済みへ移動し、PP-05／PP-08 を
 クローズ、PP-09 を追加。同日 BE-02、BE-04、BE-07、BE-06、AG-02、ED-06、
 ML-05、AG-01、ED-01、ED-12、ML-07、OP-02、FE-04 も解決済みへ移動。
@@ -53,7 +53,10 @@ AG-08 を本人のカーネル委任の決定と、それに伴う挙動の整�
 （Kernel／Cradle プレーンの tc HTB 写像。phase5-design §12.3）を
 実装して解決し、カーネル版 multilink の精密な設計提案を §12.3 に
 記録したため、ED-07 は multilink に絞って開いたまま、合計35件で
-不変。
+不変。同日パッチ61で ED-07（カーネル版 multilink）を、本人の
+実装決定と §12.3 の提案方向での3判断点の確定により実装して
+解決（Edge・データプレーン 13→12件、合計34件）。cradle の
+multilink 残件は ED-08 に畳んだ。
 Edge 側の大部分を塞いでいた **ED-01**（汎用実 PlanTarget の不在）は
 パッチ39で解決し、残るのは実 VM での実地実行（ED-02）です。
 
@@ -89,8 +92,7 @@ Edge 側の大部分を塞いでいた **ED-01**（汎用実 PlanTarget の不�
 | ED-02 | 実トラフィック／実 VM 検証（Phase 6） | 傘項目。(a) 転送・NAT・トンネルの通し、(b) multilink のカウンタ増減・品質再選択・キャリアダウン切替、(c) DPDK PMD バインド（vm-nic）、(d) FRR のライブ投入＋読み戻し、(e) `FRR_NAME_PREFIX` の実機照合、(f) zebra-rs の静的経路以外の読み戻し、(g) zebra-rs apt の通し、(h) Edge Ansible の通し（2026-12-05 に初回実行済みで 15/16 のバグを修正。残りはデータプレーン系）。サンドボックスでは tap 作成とパケット注入が塞がれていた | LAN 対向（第2 VM／ホスト）、PCI パススルー設定、Phase 6 の実行時間 |
 | ED-04 | zebra-rs のライブ検証は静的経路のみ | 一文書適用＋読み戻しはパッチ39で実装済み（`system_config`＋`routing_yaml` を1文書に組み fsync+rename で stage、`vtyctl apply --filename`、`show running-config` 読み戻しでトップレベル行の存在を検証。フェイクによる単体検証済み）。残るのはライブ半分のみ: OSPF/BGP/prefix/policy と注記落ちするノブは実 zebra-rs で未読み戻し | ED-02f（VM で `--plane zebrars` の通し） |
 | ED-05 | zebra-rs apt の通し未確認 | サンドボックスではプロキシ都合で apt 取得できず .deb 直取得で検証。playbook の keyring＋deb822＋pin の通しは実 VM 未実施 | VM で `edge_control_plane=zebrars` の Ansible 実行 |
-| ED-07 | カーネル系の multilink（QoS はパッチ60で tc HTB 化） | QoS 半分は解決（パッチ60）: kernel／cradle の QoS は host の `tc` コマンドで描画（WAN 毎の egress HTB ツリー＝ポートクラス＋5キューのリーフクラス、DSCP 分類＋pedit マーキング、RX 全量の ingress ポリサ）。tc に対応物のない要素（トラフィックマップ、重要度別分類ポリサ）はパッチ47と同じ規律で数えて注記。tc 行は実ターゲットで撤去＋再構築により収束。実 tc の実行はこの環境では未検証（ED-02 側）。残るは multilink のみ: 経路レベルの操舵が無く、行数は plan の注記に入るだけ。カーネル形態の精密な設計提案は phase5-design §12.3 に記録済みで、判断事項は3点（ルーティング権限＝agent 専有の ip rule／テーブル、load-balancing の経路レベルの意味、表現できない wan-rx attach）と操舵ループのフェイルセーフ設計。VPP+AF-XDP プレーンは対象外で、VPP 側のパッチ47の縮退を共有する | §12.3 の提案への本人判断（3点の受け入れ＋wan-rx 縮退の注記）、その後で操舵ターゲットの実装スライス |
-| ED-08 | cradle は有効化のみ | plan は eBPF 有効化（`system_config`）だけ。SRv6/EVPN 等の cradle ネイティブな verb 配線はなく、IPsec トンネルの cradle 形もない | 方式決定（SRv6/VXLAN 中心か XFRM 併用か）＋変換スライス |
+| ED-08 | cradle は有効化のみ | plan は eBPF 有効化（`system_config`）だけ。SRv6/EVPN 等の cradle ネイティブな verb 配線はなく、IPsec トンネルの cradle 形もない。multilink も注記のみ（パッチ61で ED-07 から畳み込み: cradle の転送は独自 eBPF パイプラインで経路は zebra-rs からの gRPC tee 供給のため、カーネルの経路レベル操舵は合成しない） | 方式決定（SRv6/VXLAN 中心か XFRM 併用か）＋変換スライス |
 | ED-09 | SRv6 の先送り | 2026-12-01 本人決定で対象外。zebra-rs の seg6 経路が linux-cp を通るかも未検証。cradle tee と linux-cp の同時有効化は禁止のまま | SRv6 を使う要件が出たら |
 | ED-10 | カーネル系 IKEv2 は注記のみ | VPP 系の IKEv2 変換は実装済みだが、カーネル系は IKE デーモン連携がなく注記のみ。VPP 系でも証明書ファイルの配置は適用層（ED-01）待ち | IKE デーモン選定＋ホスト設定の描画 |
 | ED-11 | アプリ識別が未設計 | アプリ分類ルールは全プレーンで注記落ち。分類はデータプレーン外（agent 側＋マーキング）という位置づけだが、その設計・実装がない | agent 側分類＋マーキングの別途設計 |
@@ -960,3 +962,46 @@ RECOVERED は新しい失敗列に対して IDLE と同様に武装する
 復元する運用者停止）。開発環境では実際のネットワーク
 再設定は行っていない。実機での実挙動は ED-02 の範囲。
 エージェントのゲート通過、327 lib＋4 bin テスト。
+2026-12-09 に ED-07 を解決: QoS 半分はパッチ60（上記の
+ED-07 行のとおり）、multilink 半分はパッチ61。本人の
+決定（4つのデータプレーン選択肢がある以上、Kernel でも
+multilink を持つ）を受け、§12.3 の提案の3判断点を提案の
+方向で確定した: (1) ルーティング権限 — agent 専有の
+`ip rule` と専有テーブルを許容し、帯域を文書化して
+割り当てた（rule 優先度 20000〜20052、テーブル 200〜252、
+ルール53件分。カーネルの既定 rule は 0／32766／32767、
+テーブル 253／254／255 は予約、FRR／zebra-rs は main
+テーブルへの経路投入だけで fib rule は割り当てないため
+衝突しない。容量超過は変換エラー）。(2) load-balancing
+— 経路レベルの等価物は ECMP（フローハッシュ）とし、
+VPP 形態のパケット毎分散との意味の差はポリシーの
+記述場所（設計 §12.3 と変換の開示注記）で明示する。
+(3) wan-rx attach — 経路レベルでは表現できず、数えて
+注記する縮退。実装（`edge/agent/src/kernelml.rs`）:
+変換は Kernel プランにポリシー行とトンネルのリンク行を
+操舵の入力として残し、prefix ルール毎に agent 専有の
+rule＋テーブル（中身は選択中リンクへの経路。drop は
+blackhole、by-destination は rule を置かない）を置く。
+選択は ml-core を共用（agent が ml-core に依存）:
+priority は usable な最初のラベル、link-quality は
+VPP 形態と同一の適格性・ヒステリシス・best-effort、
+load-balancing は usable な全ラベルの ECMP 集合。
+usable はデバイスの operstate、品質は link-quality に
+のみ効く。適用は sync 時（実ターゲット経由、品質は
+10秒以内の保存済みサンプル）と常駐操舵ループ
+（ML-07 モニタの周期で applied 状態を読み直し冪等に
+reconcile、自前の帯域にしか触らない）の二経路。状態は
+`kernel-multilink.json` に永続化。フェイルセーフ:
+10秒より古い品質は使わず、applied 状態が読めない／
+reconcile が3サイクル連続失敗したら帯域を全て外して
+通常経路へ戻す。ポリシーレベルの load-balancing に
+よるグループ回転は再現しない（パケットレベルの仕掛け。
+設計 §12.3 に明記）。cradle には適用しない（転送は
+独自 eBPF パイプラインで経路は zebra-rs からの gRPC
+tee 供給、カーネルのポリシー経路を参照しないため）。
+残件は ED-08 に畳んだ。検証はフェイクのカーネルと
+品質供給に対する操舵判断・reconcile のテストと
+sync エンジンの統合テストまで。実経路の操作はこの
+環境では不可（cap_net_admin なし）で、実機確認は
+ED-02／Phase 6。エージェントのゲート通過、
+348 lib＋4 bin テスト。

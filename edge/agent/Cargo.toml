@@ -10,6 +10,11 @@ tokio = { version = "1", features = ["full"] }
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-native-roots"] }
 futures-util = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "json"] }
+# The multilink decision core (label/link/policy tables and
+# the SLA eligibility algorithm), shared with the VPP
+# plug-in: the kernel data plane's route steering (ED-07)
+# evaluates the same engine the plug-in embeds.
+ml-core = { path = "../ml-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # YAML for the original's two daemon configuration files and

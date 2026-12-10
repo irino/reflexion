@@ -540,9 +540,11 @@ pub fn target_is_real(args: &ParsedArgs) -> Result<bool, String> {
 /// With `--target real` the engine drives the generic real
 /// target (ED-01): the multilink component is restored
 /// from the applied state's multilink part (as the
-/// original daemon restores its registry), and the
-/// multilink component is only composed on VPP data
-/// planes (kernel-family plans carry no multilink lines).
+/// original daemon restores its registry) and composed
+/// on VPP data planes; on the kernel data plane the
+/// kernel steering component is composed instead (the
+/// plan's multilink lines are its input, ED-07), and on
+/// cradle no multilink component exists (ED-08).
 pub fn build_engine(
     config: &AgentConfig,
     plane: ControlPlane,
@@ -572,7 +574,7 @@ pub fn build_engine(
     } else {
         None
     };
-    let target = RealTarget::new(
+    let mut target = RealTarget::new(
         Box::new(SystemRunner),
         Box::new(
             ProdVppApiOps::new(cfg.vpp_api_socket.clone())
@@ -584,6 +586,11 @@ pub fn build_engine(
         dataplane,
         multilink,
     )?;
+    if dataplane == DataPlane::Kernel {
+        let steering = crate::kernelml::KernelMultilinkTarget::load(&config.state_dir)
+            .map_err(crate::applier::ApplyError::Invalid)?;
+        target.set_kernel_multilink(steering);
+    }
     crate::sync::SyncEngine::with_options_and_target(
         &config.state_dir,
         plane,

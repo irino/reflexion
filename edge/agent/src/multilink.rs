@@ -317,41 +317,41 @@ pub struct MultilinkStats {
 
 /// One parsed multilink policy line.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct PolicyLine {
-    rule_id: String,
-    priority: u32,
-    acl_tag: String,
-    fallback_drop: bool,
-    order: String,
-    attach_wan: bool,
-    override_route: bool,
-    class: String,
-    groups: Vec<(String, Vec<String>)>,
+pub(crate) struct PolicyLine {
+    pub(crate) rule_id: String,
+    pub(crate) priority: u32,
+    pub(crate) acl_tag: String,
+    pub(crate) fallback_drop: bool,
+    pub(crate) order: String,
+    pub(crate) attach_wan: bool,
+    pub(crate) override_route: bool,
+    pub(crate) class: String,
+    pub(crate) groups: Vec<(String, Vec<String>)>,
 }
 
 /// One parsed multilink link line.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct LinkLine {
-    key: String,
-    labels: Vec<String>,
-    next_hop: String,
-    if_name: String,
+pub(crate) struct LinkLine {
+    pub(crate) key: String,
+    pub(crate) labels: Vec<String>,
+    pub(crate) next_hop: String,
+    pub(crate) if_name: String,
 }
 
 /// The multilink content of one plan.
 #[derive(Debug, Default)]
-struct Desired {
-    links: Vec<LinkLine>,
-    policies: Vec<PolicyLine>,
+pub(crate) struct Desired {
+    pub(crate) links: Vec<LinkLine>,
+    pub(crate) policies: Vec<PolicyLine>,
     /// ACL rules by tag (the `ml-<rule>` classification
     /// ACLs), in plan order.
-    acl_rules: HashMap<String, Vec<AclRule>>,
+    pub(crate) acl_rules: HashMap<String, Vec<AclRule>>,
 }
 
 /// Parses the multilink lines of a plan's API section
 /// (the grammar the D1 translator emits; anything else
 /// is ignored — other targets own the other lines).
-fn parse_desired(plan: &EdgePlan) -> Desired {
+pub(crate) fn parse_desired(plan: &EdgePlan) -> Desired {
     let mut desired = Desired::default();
     for line in &plan.vpp_api {
         if let Some((tag, rule)) = AclRule::parse_plan_line(line) {

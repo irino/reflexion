@@ -30,6 +30,7 @@ pub mod dump;
 pub mod edge;
 pub mod fwabf;
 pub mod inject;
+pub mod kernelml;
 pub mod localcfg;
 pub mod monitor;
 pub mod multilink;

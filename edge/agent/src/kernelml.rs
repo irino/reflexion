@@ -1,0 +1,1766 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Kernel-plane multilink: route-level steering (ED-07,
+//! phase5-design section 12.3, as built by patch 61).
+//!
+//! The maintainer's decision (2026-12-09): with four data
+//! planes to choose from, multilink must exist on the
+//! kernel plane too. The VPP form decides per packet
+//! inside the plug-in; the kernel has no per-packet
+//! decision point in the agent's reach, so the kernel
+//! form steers at route level:
+//!
+//! - one agent-owned routing table and one `ip rule` per
+//!   steered policy rule (`ip rule add to <prefix>
+//!   lookup <table>`), the prefix being the rule's
+//!   classification prefix (its `ml-*` ACL's destination);
+//! - the rule priorities and table numbers come from the
+//!   agent's allocated band — priorities
+//!   [`RULE_PRIORITY_BASE`]..+[`MAX_STEERED_RULES`],
+//!   tables [`TABLE_BASE`]..+[`MAX_STEERED_RULES`] —
+//!   outside everything the routing daemons use: the
+//!   kernel's own rules sit at 0 / 32766 / 32767 and its
+//!   reserved tables at 253 / 254 / 255, and FRR and
+//!   zebra-rs (the repo's evidence) install daemon routes
+//!   in the main table (254) only and allocate no fib
+//!   rules at all. Reconciliation only ever touches
+//!   rules and tables inside the band;
+//! - group orders map as the maintainer accepted:
+//!   `priority` is the first usable label, `link-quality`
+//!   is evaluated by the shared ml-core engine (the same
+//!   SLA eligibility, hysteresis and best-effort metric
+//!   semantics the VPP plug-in embeds), and
+//!   `load-balancing` is ECMP multipath — the kernel
+//!   distributes *flows* by hash, not packets, a semantic
+//!   difference from the VPP form that the translator
+//!   discloses in the plan notes wherever such a policy
+//!   renders on this plane. The policy-level
+//!   load-balancing group rotation is a packet-level
+//!   distribution device and is not reproduced: groups
+//!   are tried in declared order;
+//! - fallback `by-destination` removes the rule (the
+//!   normal FIB decides), fallback `drop` installs a
+//!   blackhole route in the rule's table;
+//! - `wan-rx` rules are not rendered at all (the
+//!   translator counts them in a note): the return
+//!   direction is the peer site's decision and has no
+//!   route-level expression here.
+//!
+//! Two writers share the work, one discipline: the
+//! [`KernelMultilinkTarget`] composed into the real
+//! target converges the rules/tables whenever a plan is
+//! applied (using the last quality the steering loop
+//! fed, when it is still fresh), and the resident
+//! steering loop ([`spawn_kernel_steering`]) re-evaluates
+//! selections as the ML-07 quality monitor reports, on
+//! the monitor's 1-second tick. Both go through
+//! [`reconcile`], which is idempotent and only ever
+//! touches the agent's band. Steering state (the desired
+//! set, the fed quality, the current selections) is
+//! persisted as `kernel-multilink.json` in the state
+//! directory, with the store's stage + fsync + rename
+//! discipline.
+//!
+//! Fail-safe design (the loop sits on the forwarding
+//! path, so its failure modes are part of the design):
+//!
+//! - a probe failure is loss: the monitor's trackers
+//!   count it in the link's loss window, so a dying link
+//!   degrades in link-quality selection exactly as on
+//!   the VPP form (priority groups, as in ml-core, do
+//!   not consult quality — a link whose device is *down*
+//!   is unusable via its operstate instead);
+//! - quality older than [`QUALITY_STALE_SECS`] is never
+//!   trusted: a converge that finds only stale samples
+//!   computes with the no-data defaults, the same
+//!   starting point the VPP plug-in has;
+//! - a loop that cannot read the applied state (or
+//!   fails to reconcile) [`FAILSAFE_FAILURES`] cycles in
+//!   a row retracts every agent rule and table: stale
+//!   steering must not outlive the loop's knowledge.
+//!   The same retraction runs when the applied
+//!   configuration disappears or stops carrying
+//!   multilink rules.
+//!
+//! Cradle planes do not take this steering (recorded in
+//! ED-08): cradle's forwarding is its own eBPF pipeline
+//! fed by zebra-rs over the gRPC tee and does not
+//! consult kernel policy rules, so route steering
+//! cannot compose with it; the translator notes the
+//! policies there instead.
+//!
+//! Live route manipulation is not exercisable in the
+//! development environment (no `CAP_NET_ADMIN`): the
+//! steering decisions and the reconciliation are
+//! verified against fake quality feeds and a fake
+//! command runner; live confirmation joins ED-02.
+
+use crate::applier::Applier;
+use crate::edge::{DataPlane, EdgePlan};
+use crate::monitor::{IcmpProbe, ProbeTransport, QualityFeed, QualityMonitor};
+use crate::multilink::{parse_desired, AppliedLink, AppliedPolicy, MultilinkState};
+use crate::realtarget::{CmdOutput, CommandRunner, SystemRunner};
+use ml_core::{Decision, Engine, Fallback, FibInfo, Group, GroupOrder, Link, Policy, Quality, Rng};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// The first `ip rule` priority of the agent's band.
+pub const RULE_PRIORITY_BASE: u32 = 20000;
+/// The first routing-table number of the agent's band.
+pub const TABLE_BASE: u32 = 200;
+/// How many rules the band holds: tables
+/// `TABLE_BASE..TABLE_BASE + MAX` stay clear of the
+/// reserved 253 (default) / 254 (main) / 255 (local).
+pub const MAX_STEERED_RULES: usize = 53;
+/// Fed quality older than this is ignored (the
+/// steering loop feeds every second; ten missed feeds
+/// mean the feeder is gone, not that the values are
+/// merely old).
+pub const QUALITY_STALE_SECS: u64 = 10;
+/// Consecutive failed steering cycles before the
+/// fail-safe retraction runs.
+pub const FAILSAFE_FAILURES: u32 = 3;
+
+/// The state file's name in the agent state directory.
+pub const STATE_FILE: &str = "kernel-multilink.json";
+
+// ----------------------------------------------------------------
+// The desired set.
+// ----------------------------------------------------------------
+
+/// One steering nexthop: out `dev`, optionally `via` a
+/// next hop (the WAN gateway, or the tunnel peer).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Nexthop {
+    /// The egress device (kernel interface name).
+    pub dev: String,
+    /// The next-hop address, when the link has one.
+    pub via: Option<String>,
+}
+
+/// What one rule currently steers its prefix to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SteeringSelection {
+    /// Route via these nexthops (more than one is an
+    /// ECMP multipath route).
+    Forward(Vec<Nexthop>),
+    /// No rule installed: the normal FIB decides.
+    ByDestination,
+    /// A blackhole route in the rule's table.
+    Drop,
+}
+
+/// One link of the desired set (the plan's `multilink
+/// link add` content, kernel-shaped).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KernelLink {
+    /// The link's plan key (`dev_id`, or `tunnel-<id>`).
+    pub key: String,
+    /// The kernel interface name.
+    pub if_name: String,
+    /// The probe target / route next hop as rendered in
+    /// the plan line (`0.0.0.0` for a direct link).
+    pub next_hop: String,
+    /// The link's label names, in plan order.
+    pub labels: Vec<String>,
+}
+
+/// One steered rule of the desired set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KernelRule {
+    /// The management rule ID.
+    pub rule_id: String,
+    /// The classification destination prefix (the
+    /// rule's `ip rule ... to` key).
+    pub prefix: String,
+    /// The rule's attach priority (evaluation order:
+    /// ascending, ties by rule ID).
+    pub priority: u32,
+    /// `fallback drop` (else by-destination).
+    pub fallback_drop: bool,
+    /// The policy-level order token of the plan line.
+    pub order: String,
+    /// `override-default-route`.
+    pub override_route: bool,
+    /// The quality profile name.
+    pub class: String,
+    /// The groups as (order token, label names).
+    pub groups: Vec<(String, Vec<String>)>,
+}
+
+/// The kernel multilink content of one plan.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KernelDesired {
+    /// The links, in plan order.
+    pub links: Vec<KernelLink>,
+    /// The rules, sorted into evaluation order
+    /// (priority, then rule ID); a rule's index here is
+    /// its band allocation (priority and table offsets).
+    pub rules: Vec<KernelRule>,
+}
+
+/// Derives the kernel desired set from a plan's
+/// multilink lines (the same parse the VPP multilink
+/// target performs; the rule's prefix is its
+/// classification ACL's destination).
+pub fn desired_from_plan(plan: &EdgePlan) -> Result<KernelDesired, String> {
+    let desired = parse_desired(plan);
+    let links = desired
+        .links
+        .iter()
+        .map(|link| KernelLink {
+            key: link.key.clone(),
+            if_name: link.if_name.clone(),
+            next_hop: link.next_hop.clone(),
+            labels: link.labels.clone(),
+        })
+        .collect();
+    let mut rules = Vec::new();
+    for policy in &desired.policies {
+        let acl = desired
+            .acl_rules
+            .get(&policy.acl_tag)
+            .and_then(|rules| rules.first())
+            .ok_or_else(|| {
+                format!(
+                    "kernel multilink: rule {} has no classification ACL to take its prefix from",
+                    policy.rule_id
+                )
+            })?;
+        rules.push(KernelRule {
+            rule_id: policy.rule_id.clone(),
+            prefix: format!("{}/{}", acl.dst.0, acl.dst.1),
+            priority: policy.priority,
+            fallback_drop: policy.fallback_drop,
+            order: policy.order.clone(),
+            override_route: policy.override_route,
+            class: policy.class.clone(),
+            groups: policy.groups.clone(),
+        });
+    }
+    rules.sort_by(|a, b| (a.priority, &a.rule_id).cmp(&(b.priority, &b.rule_id)));
+    if rules.len() > MAX_STEERED_RULES {
+        return Err(format!(
+            "kernel multilink: {} steered rules exceed the allocated band capacity ({MAX_STEERED_RULES} rules, priorities {RULE_PRIORITY_BASE}.., tables {TABLE_BASE}..)",
+            rules.len()
+        ));
+    }
+    Ok(KernelDesired { links, rules })
+}
+
+// ----------------------------------------------------------------
+// Persisted steering state.
+// ----------------------------------------------------------------
+
+/// One fed quality sample for an interface.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct QualitySample {
+    /// Loss, percent.
+    pub loss_pct: f64,
+    /// RTT, milliseconds.
+    pub delay_ms: f64,
+    /// Jitter, milliseconds.
+    pub jitter_ms: f64,
+    /// When the steering loop fed it (unix seconds).
+    pub at_unix: u64,
+}
+
+/// Everything the kernel steering must remember across
+/// restarts; persisted as [`STATE_FILE`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct KernelMlState {
+    /// The desired set last converged.
+    pub desired: KernelDesired,
+    /// The last quality the steering loop fed, by
+    /// interface name.
+    #[serde(default)]
+    pub quality: HashMap<String, QualitySample>,
+    /// The selections last reconciled, by rule ID.
+    #[serde(default)]
+    pub selections: HashMap<String, SteeringSelection>,
+}
+
+fn state_path(state_dir: &Path) -> PathBuf {
+    state_dir.join(STATE_FILE)
+}
+
+/// Loads the persisted steering state (the default,
+/// empty state when none was ever written).
+pub fn load_state(state_dir: &Path) -> Result<KernelMlState, String> {
+    match std::fs::read_to_string(state_path(state_dir)) {
+        Ok(text) => {
+            serde_json::from_str(&text).map_err(|err| format!("cannot parse {}: {err}", STATE_FILE))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(KernelMlState::default()),
+        Err(err) => Err(format!("cannot read {}: {err}", STATE_FILE)),
+    }
+}
+
+/// Persists the steering state (stage + fsync +
+/// rename, the state store's discipline).
+pub fn save_state(state_dir: &Path, state: &KernelMlState) -> Result<(), String> {
+    let staging = state_dir.join(format!("{STATE_FILE}.staging"));
+    let target = state_path(state_dir);
+    let write = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&staging)?;
+        file.write_all(serde_json::to_string(state).unwrap_or_default().as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&staging, &target)
+    })();
+    write.map_err(|err| format!("cannot persist {STATE_FILE}: {err}"))
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// The quality view a computation may use at `now`:
+/// only samples fed within [`QUALITY_STALE_SECS`].
+fn fresh_quality_view(state: &KernelMlState, now: u64) -> HashMap<String, (f64, f64, f64)> {
+    state
+        .quality
+        .iter()
+        .filter(|(_, sample)| now.saturating_sub(sample.at_unix) <= QUALITY_STALE_SECS)
+        .map(|(name, sample)| {
+            (
+                name.clone(),
+                (sample.loss_pct, sample.delay_ms, sample.jitter_ms),
+            )
+        })
+        .collect()
+}
+
+// ----------------------------------------------------------------
+// Link usability.
+// ----------------------------------------------------------------
+
+/// Whether a link's device is usable, from the host's
+/// view of the device. A seam so tests can script it.
+pub trait LinkStateSource: Send {
+    /// True when the device is up and usable.
+    fn usable(&mut self, if_name: &str) -> bool;
+}
+
+/// The production source: the device's `operstate`
+/// (`up` and `unknown` — tunnel devices commonly
+/// report `unknown` — are usable; `down`, and a device
+/// that is not there, are not).
+pub struct SysLinkState;
+
+impl LinkStateSource for SysLinkState {
+    fn usable(&mut self, if_name: &str) -> bool {
+        match std::fs::read_to_string(format!("/sys/class/net/{if_name}/operstate")) {
+            Ok(text) => matches!(text.trim(), "up" | "unknown"),
+            Err(_) => false,
+        }
+    }
+}
+
+fn usable_map(desired: &KernelDesired, source: &mut dyn LinkStateSource) -> HashMap<String, bool> {
+    desired
+        .links
+        .iter()
+        .map(|link| (link.if_name.clone(), source.usable(&link.if_name)))
+        .collect()
+}
+
+// ----------------------------------------------------------------
+// Selection.
+// ----------------------------------------------------------------
+
+/// The selection machinery: one ml-core engine per
+/// (rule, link-quality group), kept across steering
+/// cycles so eligibility hysteresis (three consecutive
+/// evaluations) has the same memory the VPP plug-in's
+/// engine has. Rebuilt whenever the desired set
+/// changes.
+pub struct SteeringEngine {
+    fingerprint: u64,
+    engines: HashMap<(String, usize), Engine>,
+    rng: Rng,
+}
+
+impl Default for SteeringEngine {
+    fn default() -> Self {
+        SteeringEngine {
+            fingerprint: 0,
+            engines: HashMap::new(),
+            rng: Rng::new(0xED07),
+        }
+    }
+}
+
+fn fingerprint(desired: &KernelDesired) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    format!("{desired:?}").hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Label name → ml-core label ID, allocated in desired
+/// order (links first, then group references), stable
+/// for a given desired set.
+fn label_ids(desired: &KernelDesired) -> HashMap<String, u8> {
+    fn assign(ids: &mut HashMap<String, u8>, next: &mut u8, name: &str) {
+        if !ids.contains_key(name) {
+            ids.insert(name.to_string(), *next);
+            *next = next.wrapping_add(1);
+        }
+    }
+    let mut ids: HashMap<String, u8> = HashMap::new();
+    let mut next = 0u8;
+    for link in &desired.links {
+        for label in &link.labels {
+            assign(&mut ids, &mut next, label);
+        }
+    }
+    for rule in &desired.rules {
+        for (_, labels) in &rule.groups {
+            for label in labels {
+                assign(&mut ids, &mut next, label);
+            }
+        }
+    }
+    ids
+}
+
+fn nexthop_of(link: &KernelLink) -> Nexthop {
+    Nexthop {
+        dev: link.if_name.clone(),
+        via: if link.next_hop == "0.0.0.0" {
+            None
+        } else {
+            Some(link.next_hop.clone())
+        },
+    }
+}
+
+/// Computes every rule's selection for one steering
+/// evaluation. `quality` is keyed by interface name,
+/// `usable` likewise; `default_via_label` is the label
+/// whose link the main table's default route currently
+/// egresses through, when known (the ml-core
+/// override-default-route gate's input).
+pub fn compute_selections(
+    engine: &mut SteeringEngine,
+    desired: &KernelDesired,
+    quality: &HashMap<String, (f64, f64, f64)>,
+    usable: &HashMap<String, bool>,
+    default_via_label: Option<&str>,
+) -> HashMap<String, SteeringSelection> {
+    let print = fingerprint(desired);
+    if engine.fingerprint != print {
+        engine.fingerprint = print;
+        engine.engines.clear();
+    }
+    let ids = label_ids(desired);
+    let link_usable = |link: &KernelLink| usable.get(&link.if_name).copied().unwrap_or(false);
+    // First usable link per label, in plan order.
+    let first_usable: HashMap<&str, &KernelLink> = {
+        let mut map: HashMap<&str, &KernelLink> = HashMap::new();
+        for link in &desired.links {
+            if !link_usable(link) {
+                continue;
+            }
+            for label in &link.labels {
+                map.entry(label.as_str()).or_insert(link);
+            }
+        }
+        map
+    };
+
+    let mut out = HashMap::new();
+    for rule in &desired.rules {
+        // The override-default-route gate (ml-core step
+        // 2): a rule classifying the default prefix does
+        // not steer a default route that egresses
+        // outside the policy, unless it overrides.
+        if rule.prefix == "0.0.0.0/0" {
+            let via_in_groups = default_via_label.is_some_and(|label| {
+                rule.groups
+                    .iter()
+                    .any(|(_, labels)| labels.iter().any(|l| l == label))
+            });
+            if !via_in_groups && !rule.override_route {
+                out.insert(rule.rule_id.clone(), SteeringSelection::ByDestination);
+                continue;
+            }
+        }
+        let mut selection: Option<SteeringSelection> = None;
+        for (group_idx, (order, labels)) in rule.groups.iter().enumerate() {
+            let usable_labels: Vec<&String> = labels
+                .iter()
+                .filter(|label| first_usable.contains_key(label.as_str()))
+                .collect();
+            if usable_labels.is_empty() {
+                continue;
+            }
+            match order.as_str() {
+                "load-balancing" => {
+                    // ECMP: every usable label of the
+                    // group contributes its first usable
+                    // link as a nexthop.
+                    let mut hops: Vec<Nexthop> = Vec::new();
+                    for label in &usable_labels {
+                        let hop = nexthop_of(first_usable[label.as_str()]);
+                        if !hops.contains(&hop) {
+                            hops.push(hop);
+                        }
+                    }
+                    selection = Some(SteeringSelection::Forward(hops));
+                    break;
+                }
+                "link-quality" => {
+                    if let Some(hop) = engine.decide_quality(
+                        desired,
+                        rule,
+                        group_idx,
+                        labels,
+                        &ids,
+                        quality,
+                        usable,
+                        default_via_label,
+                    ) {
+                        selection = Some(SteeringSelection::Forward(vec![hop]));
+                        break;
+                    }
+                }
+                _ => {
+                    // Priority: the first usable label.
+                    let link = first_usable[usable_labels[0].as_str()];
+                    selection = Some(SteeringSelection::Forward(vec![nexthop_of(link)]));
+                    break;
+                }
+            }
+        }
+        let selection = selection.unwrap_or(if rule.fallback_drop {
+            SteeringSelection::Drop
+        } else {
+            SteeringSelection::ByDestination
+        });
+        out.insert(rule.rule_id.clone(), selection);
+    }
+    out
+}
+
+impl SteeringEngine {
+    /// Evaluates one link-quality group through its
+    /// persistent ml-core engine: all of the desired
+    /// set's links, this rule's single group as the
+    /// policy. Returns the chosen link's nexthop, or
+    /// `None` when the group yields nothing (the caller
+    /// has already established a usable link exists, so
+    /// this is the defensive path only).
+    #[allow(clippy::too_many_arguments)]
+    fn decide_quality(
+        &mut self,
+        desired: &KernelDesired,
+        rule: &KernelRule,
+        group_idx: usize,
+        labels: &[String],
+        ids: &HashMap<String, u8>,
+        quality: &HashMap<String, (f64, f64, f64)>,
+        usable: &HashMap<String, bool>,
+        default_via_label: Option<&str>,
+    ) -> Option<Nexthop> {
+        let key = (rule.rule_id.clone(), group_idx);
+        if !self.engines.contains_key(&key) {
+            let mut core = Engine::new();
+            for (idx, link) in desired.links.iter().enumerate() {
+                let if_index = (idx + 1) as u32;
+                core.set_interface_state(
+                    if_index,
+                    true,
+                    usable.get(&link.if_name).copied().unwrap_or(false),
+                );
+                if let Some(&(loss, delay, jitter)) = quality.get(&link.if_name) {
+                    core.set_quality(
+                        if_index,
+                        Quality {
+                            loss_pct: loss,
+                            delay_ms: delay,
+                            jitter_ms: jitter,
+                        },
+                    );
+                }
+                core.add_link(Link {
+                    labels: link
+                        .labels
+                        .iter()
+                        .filter_map(|label| ids.get(label).copied())
+                        .collect(),
+                    next_hop: link
+                        .next_hop
+                        .parse()
+                        .unwrap_or(std::net::Ipv4Addr::UNSPECIFIED),
+                    if_index,
+                });
+            }
+            core.add_policy(Policy {
+                id: 1,
+                acl_index: None,
+                override_default_route: rule.override_route,
+                fallback: if rule.fallback_drop {
+                    Fallback::Drop
+                } else {
+                    Fallback::ByDestination
+                },
+                select_group_random: false,
+                class: rule.class.clone(),
+                groups: vec![Group {
+                    order: GroupOrder::LinkQuality,
+                    labels: labels
+                        .iter()
+                        .filter_map(|label| ids.get(label).copied())
+                        .collect(),
+                }],
+            });
+            self.engines.insert(key.clone(), core);
+        }
+        let core = self.engines.get_mut(&key).expect("inserted above");
+        // Refresh the dynamic inputs; the hysteresis
+        // state is what persists.
+        for (idx, link) in desired.links.iter().enumerate() {
+            let if_index = (idx + 1) as u32;
+            core.set_interface_state(
+                if_index,
+                true,
+                usable.get(&link.if_name).copied().unwrap_or(false),
+            );
+            let (loss, delay, jitter) = quality
+                .get(&link.if_name)
+                .copied()
+                .unwrap_or((0.0, 0.0, 0.0));
+            core.set_quality(
+                if_index,
+                Quality {
+                    loss_pct: loss,
+                    delay_ms: delay,
+                    jitter_ms: jitter,
+                },
+            );
+        }
+        let fib = FibInfo {
+            is_default_route: rule.prefix == "0.0.0.0/0",
+            via_label: default_via_label.and_then(|label| ids.get(label).copied()),
+        };
+        match core.decide(1, fib, &mut self.rng) {
+            Decision::Forward { link, .. } => Some(nexthop_of(&desired.links[link])),
+            _ => None,
+        }
+    }
+}
+
+// ----------------------------------------------------------------
+// Reconciliation against the live rule/table state.
+// ----------------------------------------------------------------
+
+/// The route content of one agent table, parsed from
+/// `ip route show table <n>` output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TableRoute {
+    /// A blackhole route for the prefix.
+    Blackhole(String),
+    /// A route for the prefix via the nexthops, in
+    /// order.
+    Route(String, Vec<Nexthop>),
+}
+
+struct LiveRule {
+    priority: u32,
+    prefix: Option<String>,
+    table: u32,
+}
+
+fn parse_rules(text: &str) -> Vec<LiveRule> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let Some((prio, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let Ok(priority) = prio.trim().parse::<u32>() else {
+            continue;
+        };
+        let toks: Vec<&str> = rest.split_whitespace().collect();
+        let mut prefix = None;
+        let mut table = None;
+        let mut iter = toks.iter().peekable();
+        while let Some(tok) = iter.next() {
+            match *tok {
+                "to" => prefix = iter.next().map(|s| s.to_string()),
+                "lookup" => table = iter.next().and_then(|s| s.parse::<u32>().ok()),
+                _ => {}
+            }
+        }
+        if let Some(table) = table {
+            out.push(LiveRule {
+                priority,
+                prefix,
+                table,
+            });
+        }
+    }
+    out
+}
+
+fn parse_table_route(text: &str) -> Option<TableRoute> {
+    let mut prefix: Option<String> = None;
+    let mut hops: Vec<Nexthop> = Vec::new();
+    let mut pending_via: Option<String> = None;
+    for line in text.lines() {
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        if toks.is_empty() {
+            continue;
+        }
+        if toks[0] == "blackhole" {
+            return toks.get(1).map(|p| TableRoute::Blackhole(p.to_string()));
+        }
+        if prefix.is_none() {
+            prefix = Some(if toks[0] == "default" {
+                "0.0.0.0/0".to_string()
+            } else {
+                toks[0].to_string()
+            });
+        }
+        let mut iter = toks.iter().peekable();
+        while let Some(tok) = iter.next() {
+            match *tok {
+                "via" => pending_via = iter.next().map(|s| s.to_string()),
+                "dev" => {
+                    if let Some(dev) = iter.next() {
+                        hops.push(Nexthop {
+                            dev: dev.to_string(),
+                            via: pending_via.take(),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    prefix.map(|prefix| TableRoute::Route(prefix, hops))
+}
+
+fn run_checked(
+    runner: &mut dyn CommandRunner,
+    argv: &[&str],
+    what: &str,
+) -> Result<CmdOutput, String> {
+    let output = runner.run(argv, None)?;
+    if output.success || format!("{}{}", output.stdout, output.stderr).contains("File exists") {
+        return Ok(output);
+    }
+    let detail = if output.stderr.trim().is_empty() {
+        output.stdout.trim()
+    } else {
+        output.stderr.trim()
+    };
+    Err(format!("{what} failed: {detail}"))
+}
+
+fn route_argv(prefix: &str, route: &TableRoute, table: u32) -> Vec<String> {
+    let mut argv: Vec<String> = vec!["ip".into(), "route".into(), "replace".into()];
+    match route {
+        TableRoute::Blackhole(prefix) => {
+            argv.push("blackhole".into());
+            argv.push(prefix.clone());
+        }
+        TableRoute::Route(_, hops) => {
+            argv.push(prefix.to_string());
+            if hops.len() == 1 {
+                if let Some(via) = &hops[0].via {
+                    argv.push("via".into());
+                    argv.push(via.clone());
+                }
+                argv.push("dev".into());
+                argv.push(hops[0].dev.clone());
+            } else {
+                for hop in hops {
+                    argv.push("nexthop".into());
+                    if let Some(via) = &hop.via {
+                        argv.push("via".into());
+                        argv.push(via.clone());
+                    }
+                    argv.push("dev".into());
+                    argv.push(hop.dev.clone());
+                }
+            }
+        }
+    }
+    argv.push("table".into());
+    argv.push(table.to_string());
+    argv
+}
+
+/// Converges the live `ip rule` / table state to
+/// `selections` over `desired`, touching only the
+/// agent's band. Idempotent: when the live state
+/// already matches, no mutating command runs.
+pub fn reconcile(
+    runner: &mut dyn CommandRunner,
+    desired: &KernelDesired,
+    selections: &HashMap<String, SteeringSelection>,
+) -> Result<(), String> {
+    let in_band = |priority: u32, table: u32| {
+        (RULE_PRIORITY_BASE..RULE_PRIORITY_BASE + MAX_STEERED_RULES as u32).contains(&priority)
+            && (TABLE_BASE..TABLE_BASE + MAX_STEERED_RULES as u32).contains(&table)
+    };
+    // The rules that should be installed, by band slot.
+    let mut wanted: Vec<(u32, u32, &KernelRule, &SteeringSelection)> = Vec::new();
+    for (idx, rule) in desired.rules.iter().enumerate() {
+        if let Some(sel @ (SteeringSelection::Forward(_) | SteeringSelection::Drop)) =
+            selections.get(&rule.rule_id)
+        {
+            wanted.push((
+                RULE_PRIORITY_BASE + idx as u32,
+                TABLE_BASE + idx as u32,
+                rule,
+                sel,
+            ));
+        }
+    }
+    let wanted_keys: HashSet<(u32, u32, String)> = wanted
+        .iter()
+        .map(|(prio, table, rule, _)| (*prio, *table, rule.prefix.clone()))
+        .collect();
+    let wanted_tables: HashSet<u32> = wanted.iter().map(|(_, table, _, _)| *table).collect();
+
+    let output = run_checked(runner, &["ip", "rule", "show"], "ip rule show")?;
+    let live = parse_rules(&output.stdout);
+    // Retract agent rules that no longer match a wanted
+    // (priority, table, prefix) triple, and flush
+    // tables no wanted rule uses.
+    let mut flushed: HashSet<u32> = HashSet::new();
+    for rule in &live {
+        if !in_band(rule.priority, rule.table) {
+            continue;
+        }
+        let Some(prefix) = &rule.prefix else {
+            continue; // not a shape this agent installs
+        };
+        if wanted_keys.contains(&(rule.priority, rule.table, prefix.clone())) {
+            continue;
+        }
+        let prio = rule.priority.to_string();
+        let table = rule.table.to_string();
+        run_checked(
+            runner,
+            &[
+                "ip", "rule", "del", "to", prefix, "priority", &prio, "table", &table,
+            ],
+            "ip rule del",
+        )?;
+        if !wanted_tables.contains(&rule.table) && flushed.insert(rule.table) {
+            run_checked(
+                runner,
+                &["ip", "route", "flush", "table", &table],
+                "ip route flush",
+            )?;
+        }
+    }
+    // Install missing rules and converge table content.
+    for (prio, table, rule, sel) in &wanted {
+        let prio_s = prio.to_string();
+        let table_s = table.to_string();
+        let present = live.iter().any(|live| {
+            live.priority == *prio
+                && live.table == *table
+                && live.prefix.as_deref() == Some(rule.prefix.as_str())
+        });
+        if !present {
+            run_checked(
+                runner,
+                &[
+                    "ip",
+                    "rule",
+                    "add",
+                    "to",
+                    &rule.prefix,
+                    "priority",
+                    &prio_s,
+                    "table",
+                    &table_s,
+                ],
+                "ip rule add",
+            )?;
+        }
+        let want = match sel {
+            SteeringSelection::Drop => TableRoute::Blackhole(rule.prefix.clone()),
+            SteeringSelection::Forward(hops) => {
+                TableRoute::Route(rule.prefix.clone(), hops.clone())
+            }
+            SteeringSelection::ByDestination => unreachable!("filtered above"),
+        };
+        let output = run_checked(
+            runner,
+            &["ip", "route", "show", "table", &table_s],
+            "ip route show",
+        )?;
+        if parse_table_route(&output.stdout).as_ref() != Some(&want) {
+            let argv = route_argv(&rule.prefix, &want, *table);
+            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+            run_checked(runner, &refs, "ip route replace")?;
+        }
+    }
+    Ok(())
+}
+
+/// The label whose link the main table's default route
+/// egresses through, when it egresses through a link of
+/// the desired set at all (the override gate's input).
+/// Best-effort: any failure reads as "unknown" (None).
+fn default_via_label(runner: &mut dyn CommandRunner, desired: &KernelDesired) -> Option<String> {
+    let output = runner.run(&["ip", "route", "show", "default"], None).ok()?;
+    if !output.success {
+        return None;
+    }
+    let dev = output
+        .stdout
+        .lines()
+        .next()?
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .windows(2)
+        .find(|pair| pair[0] == "dev")
+        .map(|pair| pair[1].to_string())?;
+    desired
+        .links
+        .iter()
+        .find(|link| link.if_name == dev)
+        .and_then(|link| link.labels.first().cloned())
+}
+
+// ----------------------------------------------------------------
+// The composed target (plan applies).
+// ----------------------------------------------------------------
+
+/// The kernel multilink component of the real target:
+/// converges the steering rules/tables whenever a
+/// kernel plan is applied, through the target's own
+/// runner. Selections are computed from the steering
+/// loop's last fed quality when fresh (the loop
+/// re-evaluates every second regardless); the persisted
+/// state only advances after a successful reconcile,
+/// mirroring the VPP multilink target's discipline.
+pub struct KernelMultilinkTarget {
+    state_dir: PathBuf,
+    state: KernelMlState,
+    link_states: Box<dyn LinkStateSource>,
+}
+
+impl KernelMultilinkTarget {
+    /// A target over `state_dir`, restoring the
+    /// persisted steering state when present.
+    pub fn load(state_dir: impl AsRef<Path>) -> Result<Self, String> {
+        let state_dir = state_dir.as_ref().to_path_buf();
+        let state = load_state(&state_dir)?;
+        Ok(KernelMultilinkTarget {
+            state_dir,
+            state,
+            link_states: Box::new(SysLinkState),
+        })
+    }
+
+    /// A target with a scripted link-state source
+    /// (tests).
+    #[cfg(test)]
+    pub(crate) fn with_link_states(
+        state_dir: impl AsRef<Path>,
+        link_states: Box<dyn LinkStateSource>,
+    ) -> Result<Self, String> {
+        let mut target = Self::load(state_dir)?;
+        target.link_states = link_states;
+        Ok(target)
+    }
+
+    /// The persisted steering state.
+    pub fn state(&self) -> &KernelMlState {
+        &self.state
+    }
+
+    /// Converges the steering to `plan`'s multilink
+    /// content. Non-kernel plans are ignored (the
+    /// component is only composed for the kernel data
+    /// plane, and the engine forces full syncs across
+    /// plane changes, so a stray plan must not steer).
+    pub fn converge_plan(
+        &mut self,
+        plan: &EdgePlan,
+        runner: &mut dyn CommandRunner,
+    ) -> Result<(), String> {
+        if plan.dataplane != DataPlane::Kernel {
+            return Ok(());
+        }
+        let snapshot = self.state.clone();
+        let result = (|| {
+            let desired = desired_from_plan(plan)?;
+            let quality = fresh_quality_view(&self.state, now_unix());
+            let usable = usable_map(&desired, &mut *self.link_states);
+            let default_label = default_via_label(runner, &desired);
+            let mut engine = SteeringEngine::default();
+            let selections = compute_selections(
+                &mut engine,
+                &desired,
+                &quality,
+                &usable,
+                default_label.as_deref(),
+            );
+            reconcile(runner, &desired, &selections)?;
+            self.state.desired = desired;
+            self.state.selections = selections;
+            save_state(&self.state_dir, &self.state)
+        })();
+        if result.is_err() {
+            self.state = snapshot;
+        }
+        result
+    }
+}
+
+// ----------------------------------------------------------------
+// The resident steering loop.
+// ----------------------------------------------------------------
+
+/// The monitor view of the desired set: the persisted
+/// shapes the ML-07 quality monitor consumes.
+fn monitor_view(desired: &KernelDesired) -> MultilinkState {
+    let mut view = MultilinkState::default();
+    for link in &desired.links {
+        view.links.insert(
+            link.key.clone(),
+            AppliedLink {
+                if_name: link.if_name.clone(),
+                next_hop: link.next_hop.clone(),
+                labels: link.labels.clone(),
+            },
+        );
+    }
+    for rule in &desired.rules {
+        view.policies.insert(
+            rule.rule_id.clone(),
+            AppliedPolicy {
+                policy_id: 0,
+                acl_index: None,
+                rules: Vec::new(),
+                priority: rule.priority,
+                attach_wan: false,
+                fallback_drop: rule.fallback_drop,
+                order: rule.order.clone(),
+                override_route: rule.override_route,
+                class: rule.class.clone(),
+                groups: rule.groups.clone(),
+                attached: Vec::new(),
+            },
+        );
+    }
+    view
+}
+
+/// A [`QualityFeed`] that captures the monitor's fed
+/// values into a map instead of a dataplane: the
+/// steering computation is the consumer here. Interface
+/// indexes are synthetic (desired order); the monitor
+/// only needs a stable name <-> index mapping.
+struct CaptureFeed {
+    indexes: HashMap<String, u32>,
+    quality: HashMap<String, (f64, f64, f64)>,
+}
+
+impl CaptureFeed {
+    fn new(desired: &KernelDesired) -> Self {
+        CaptureFeed {
+            indexes: desired
+                .links
+                .iter()
+                .enumerate()
+                .map(|(idx, link)| (link.if_name.clone(), (idx + 1) as u32))
+                .collect(),
+            quality: HashMap::new(),
+        }
+    }
+}
+
+impl QualityFeed for CaptureFeed {
+    fn interfaces(&mut self) -> Result<Vec<(u32, String)>, String> {
+        Ok(self
+            .indexes
+            .iter()
+            .map(|(name, idx)| (*idx, name.clone()))
+            .collect())
+    }
+
+    fn set_quality(
+        &mut self,
+        sw_if_index: u32,
+        loss_pct: f64,
+        delay_ms: f64,
+        jitter_ms: f64,
+    ) -> Result<(), String> {
+        if let Some((name, _)) = self.indexes.iter().find(|(_, idx)| **idx == sw_if_index) {
+            self.quality
+                .insert(name.clone(), (loss_pct, delay_ms, jitter_ms));
+        }
+        Ok(())
+    }
+}
+
+/// One steering cycle (see [`spawn_kernel_steering`]).
+/// Factored out of the thread so tests can drive it
+/// with fakes.
+#[allow(clippy::too_many_arguments)]
+fn steering_cycle<P: ProbeTransport>(
+    state_dir: &Path,
+    applier: &Applier,
+    runner: &mut dyn CommandRunner,
+    link_states: &mut dyn LinkStateSource,
+    monitor: &mut QualityMonitor<P>,
+    engine: &mut SteeringEngine,
+) -> Result<(), String> {
+    let mut stored = load_state(state_dir)?;
+    let applied = applier.applied_state().map_err(|err| err.to_string())?;
+    let Some(applied) = applied else {
+        // No applied configuration: nothing may stay
+        // steered.
+        if !stored.desired.rules.is_empty() {
+            reconcile(runner, &KernelDesired::default(), &HashMap::new())?;
+            stored = KernelMlState::default();
+            save_state(state_dir, &stored)?;
+        }
+        return Ok(());
+    };
+    if applied.plan.dataplane != DataPlane::Kernel {
+        return Ok(());
+    }
+    let desired = desired_from_plan(&applied.plan)?;
+    if desired.rules.is_empty() {
+        if !stored.desired.rules.is_empty() {
+            reconcile(runner, &KernelDesired::default(), &HashMap::new())?;
+            stored.desired = KernelDesired::default();
+            stored.selections.clear();
+            save_state(state_dir, &stored)?;
+        }
+        return Ok(());
+    }
+    // Probe the links and capture the fed quality (the
+    // monitor feeds only while a link-quality group
+    // exists, exactly as on the VPP form; priority and
+    // ECMP selections run on operstate alone).
+    let view = monitor_view(&desired);
+    let mut feed = CaptureFeed::new(&desired);
+    monitor.cycle(&view, &mut feed)?;
+    let now = now_unix();
+    for (if_name, values) in &feed.quality {
+        stored.quality.insert(
+            if_name.clone(),
+            QualitySample {
+                loss_pct: values.0,
+                delay_ms: values.1,
+                jitter_ms: values.2,
+                at_unix: now,
+            },
+        );
+    }
+    let quality = fresh_quality_view(&stored, now);
+    let usable = usable_map(&desired, link_states);
+    let default_label = default_via_label(runner, &desired);
+    let selections = compute_selections(
+        engine,
+        &desired,
+        &quality,
+        &usable,
+        default_label.as_deref(),
+    );
+    reconcile(runner, &desired, &selections)?;
+    stored.desired = desired;
+    stored.selections = selections;
+    save_state(state_dir, &stored)?;
+    Ok(())
+}
+
+/// Spawns the production steering thread: every
+/// monitor tick it re-reads the persisted applied state
+/// (so it follows whatever the sync engine last
+/// converged, across restarts and re-applies), probes
+/// the applied links through the ML-07 quality monitor,
+/// re-evaluates the selections, and reconciles the
+/// agent's rules/tables. After [`FAILSAFE_FAILURES`]
+/// consecutive failed cycles it retracts all agent
+/// steering (see the module documentation). All route
+/// manipulation happens on this thread and in plan
+/// applies — never inside the channel-loop task.
+pub fn spawn_kernel_steering(state_dir: PathBuf) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let applier = match Applier::new(&state_dir) {
+            Ok(applier) => applier,
+            Err(err) => {
+                eprintln!("kernel multilink steering: cannot open state dir: {err}");
+                return;
+            }
+        };
+        let mut runner = SystemRunner;
+        let mut link_states = SysLinkState;
+        let mut monitor = QualityMonitor::new(IcmpProbe::new());
+        let mut engine = SteeringEngine::default();
+        let mut failures = 0u32;
+        loop {
+            match steering_cycle(
+                &state_dir,
+                &applier,
+                &mut runner,
+                &mut link_states,
+                &mut monitor,
+                &mut engine,
+            ) {
+                Ok(()) => failures = 0,
+                Err(err) => {
+                    failures += 1;
+                    eprintln!("kernel multilink steering: cycle failed: {err}");
+                    if failures >= FAILSAFE_FAILURES {
+                        if let Err(err) =
+                            reconcile(&mut runner, &KernelDesired::default(), &HashMap::new())
+                        {
+                            eprintln!(
+                                "kernel multilink steering: fail-safe retraction failed: {err}"
+                            );
+                        }
+                        failures = 0;
+                    }
+                }
+            }
+            std::thread::sleep(crate::monitor::TICK);
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::edge::{ControlPlane, EdgePlan};
+    use std::collections::VecDeque;
+    use std::time::Duration;
+
+    // -- fakes ------------------------------------------------
+
+    /// A stateful fake kernel: holds the rule list and
+    /// per-table routes, answers the `show` commands
+    /// from the model, and applies the mutating ones.
+    #[derive(Default)]
+    struct FakeKernel {
+        rules: Vec<(u32, String, u32)>,
+        routes: HashMap<u32, TableRoute>,
+        calls: Vec<Vec<String>>,
+        fail_on: Vec<String>,
+    }
+
+    impl FakeKernel {
+        fn mutating_calls(&self) -> usize {
+            self.calls
+                .iter()
+                .filter(|argv| {
+                    argv.iter()
+                        .any(|arg| ["add", "del", "replace", "flush"].contains(&arg.as_str()))
+                })
+                .count()
+        }
+        fn calls_containing(&self, needle: &str) -> usize {
+            self.calls
+                .iter()
+                .filter(|argv| argv.join(" ").contains(needle))
+                .count()
+        }
+    }
+
+    impl CommandRunner for FakeKernel {
+        fn run(&mut self, argv: &[&str], _stdin: Option<&str>) -> Result<CmdOutput, String> {
+            let owned: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+            self.calls.push(owned.clone());
+            let joined = owned.join(" ");
+            if self.fail_on.iter().any(|n| joined.contains(n)) {
+                return Ok(CmdOutput::failed("fake failure"));
+            }
+            let a: Vec<&str> = argv.to_vec();
+            match a.as_slice() {
+                ["ip", "rule", "show"] => {
+                    let mut rules = self.rules.clone();
+                    rules.sort();
+                    let text = rules
+                        .iter()
+                        .map(|(prio, prefix, table)| {
+                            format!("{prio}:\tfrom all to {prefix} lookup {table}")
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    Ok(CmdOutput::ok(text))
+                }
+                ["ip", "rule", "add", "to", prefix, "priority", prio, "table", table] => {
+                    let entry = (
+                        prio.parse().unwrap(),
+                        prefix.to_string(),
+                        table.parse().unwrap(),
+                    );
+                    if self.rules.contains(&entry) {
+                        return Ok(CmdOutput::failed("RTNETLINK answers: File exists"));
+                    }
+                    self.rules.push(entry);
+                    Ok(CmdOutput::ok(""))
+                }
+                ["ip", "rule", "del", "to", prefix, "priority", prio, "table", table] => {
+                    let entry = (
+                        prio.parse().unwrap(),
+                        prefix.to_string(),
+                        table.parse().unwrap(),
+                    );
+                    if let Some(pos) = self.rules.iter().position(|r| *r == entry) {
+                        self.rules.remove(pos);
+                        Ok(CmdOutput::ok(""))
+                    } else {
+                        Ok(CmdOutput::failed("RTNETLINK answers: No such file"))
+                    }
+                }
+                ["ip", "route", "show", "table", table] => {
+                    let table: u32 = table.parse().unwrap();
+                    let text = match self.routes.get(&table) {
+                        None => String::new(),
+                        Some(TableRoute::Blackhole(prefix)) => {
+                            format!("blackhole {prefix} proto static")
+                        }
+                        Some(TableRoute::Route(prefix, hops)) => {
+                            if hops.len() == 1 {
+                                match &hops[0].via {
+                                    Some(via) => format!(
+                                        "{prefix} via {via} dev {} proto static",
+                                        hops[0].dev
+                                    ),
+                                    None => format!("{prefix} dev {} proto static", hops[0].dev),
+                                }
+                            } else {
+                                let mut text = format!("{prefix} proto static");
+                                for hop in hops {
+                                    text.push_str("\n\tnexthop ");
+                                    if let Some(via) = &hop.via {
+                                        text.push_str(&format!("via {via} "));
+                                    }
+                                    text.push_str(&format!("dev {} weight 1", hop.dev));
+                                }
+                                text
+                            }
+                        }
+                    };
+                    Ok(CmdOutput::ok(text))
+                }
+                ["ip", "route", "replace", ..] => {
+                    // argv: ip route replace <prefix|blackhole prefix>
+                    // [via X] dev Y [nexthop ...] table T
+                    let table: u32 = a[a.len() - 1].parse().unwrap();
+                    let body = &a[3..a.len() - 2];
+                    let route = if body[0] == "blackhole" {
+                        TableRoute::Blackhole(body[1].to_string())
+                    } else {
+                        let prefix = body[0].to_string();
+                        let mut hops = Vec::new();
+                        let mut via: Option<String> = None;
+                        let mut iter = body[1..].iter().peekable();
+                        while let Some(tok) = iter.next() {
+                            match *tok {
+                                "via" => via = iter.next().map(|s| s.to_string()),
+                                "dev" => {
+                                    if let Some(dev) = iter.next() {
+                                        hops.push(Nexthop {
+                                            dev: dev.to_string(),
+                                            via: via.take(),
+                                        });
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        TableRoute::Route(prefix, hops)
+                    };
+                    self.routes.insert(table, route);
+                    Ok(CmdOutput::ok(""))
+                }
+                ["ip", "route", "flush", "table", table] => {
+                    self.routes.remove(&table.parse().unwrap());
+                    Ok(CmdOutput::ok(""))
+                }
+                ["ip", "route", "show", "default"] => Ok(CmdOutput::ok(
+                    "default via 203.0.113.1 dev eth1 proto static",
+                )),
+                _ => Ok(CmdOutput::ok("")),
+            }
+        }
+    }
+
+    /// A link-state source with a scripted map (default
+    /// usable).
+    #[derive(Default)]
+    struct FakeLinkStates {
+        down: HashSet<String>,
+    }
+
+    impl LinkStateSource for FakeLinkStates {
+        fn usable(&mut self, if_name: &str) -> bool {
+            !self.down.contains(if_name)
+        }
+    }
+
+    /// A probe with scripted per-address outcomes.
+    #[derive(Default)]
+    struct FakeProbe {
+        script: HashMap<std::net::Ipv4Addr, VecDeque<Option<Duration>>>,
+    }
+
+    impl ProbeTransport for FakeProbe {
+        fn probe(&mut self, target: std::net::Ipv4Addr, _timeout: Duration) -> Option<Duration> {
+            self.script
+                .get_mut(&target)
+                .and_then(|queue| queue.pop_front())
+                .unwrap_or(None)
+        }
+    }
+
+    // -- fixtures ----------------------------------------------
+
+    fn plan_with(lines: Vec<&str>) -> EdgePlan {
+        EdgePlan {
+            plane: ControlPlane::Frr,
+            dataplane: DataPlane::Kernel,
+            vpp_api: lines.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    /// Two links (gold on eth1 via a gateway, backup on
+    /// eth2 direct) and one rule over both.
+    fn two_link_plan(groups: &str, fallback: &str, class_order: &str) -> EdgePlan {
+        plan_with(vec![
+            "multilink link add pci:1 labels gold via 203.0.113.1 if eth1",
+            "multilink link add pci:2 labels backup via ? if eth2",
+            "acl ml-r1 permit src any sport any dst 10.50.0.0/16 proto any dport any",
+            &format!(
+                "multilink policy rule r1 priority 10 acl ml-r1 fallback {fallback} order {class_order} attach lan-rx override-default-route false class default groups {groups}"
+            ),
+        ])
+    }
+
+    fn usable_all(desired: &KernelDesired) -> HashMap<String, bool> {
+        desired
+            .links
+            .iter()
+            .map(|link| (link.if_name.clone(), true))
+            .collect()
+    }
+
+    // -- tests --------------------------------------------------
+
+    #[test]
+    fn desired_parses_prefixes_and_sorts_rules() {
+        let plan = plan_with(vec![
+            "multilink link add tunnel-1 labels to-hq via 10.100.0.3 if fwvx1",
+            "acl ml-b permit src any sport any dst 10.60.0.0/16 proto any dport any",
+            "multilink policy rule b priority 20 acl ml-b fallback drop order priority attach lan-rx override-default-route false class default groups priority:to-hq",
+            "acl ml-a permit src any sport any dst 10.50.0.0/16 proto any dport any",
+            "multilink policy rule a priority 10 acl ml-a fallback by-destination order priority attach lan-rx override-default-route false class default groups priority:to-hq",
+        ]);
+        let desired = desired_from_plan(&plan).unwrap();
+        assert_eq!(desired.links.len(), 1);
+        assert_eq!(desired.links[0].if_name, "fwvx1");
+        // Evaluation order is (priority, rule id): a
+        // takes band slot 0, b slot 1.
+        assert_eq!(desired.rules[0].rule_id, "a");
+        assert_eq!(desired.rules[0].prefix, "10.50.0.0/16");
+        assert_eq!(desired.rules[1].rule_id, "b");
+        assert!(desired.rules[1].fallback_drop);
+    }
+
+    #[test]
+    fn priority_steering_installs_and_reconcile_is_idempotent() {
+        let plan = two_link_plan("priority:gold,backup", "by-destination", "priority");
+        let desired = desired_from_plan(&plan).unwrap();
+        let mut engine = SteeringEngine::default();
+        let selections = compute_selections(
+            &mut engine,
+            &desired,
+            &HashMap::new(),
+            &usable_all(&desired),
+            None,
+        );
+        assert_eq!(
+            selections["r1"],
+            SteeringSelection::Forward(vec![Nexthop {
+                dev: "eth1".into(),
+                via: Some("203.0.113.1".into()),
+            }])
+        );
+        let mut kernel = FakeKernel::default();
+        reconcile(&mut kernel, &desired, &selections).unwrap();
+        assert_eq!(kernel.rules, vec![(20000, "10.50.0.0/16".to_string(), 200)]);
+        assert_eq!(
+            kernel.routes[&200],
+            TableRoute::Route(
+                "10.50.0.0/16".into(),
+                vec![Nexthop {
+                    dev: "eth1".into(),
+                    via: Some("203.0.113.1".into()),
+                }],
+            )
+        );
+        let mutations = kernel.mutating_calls();
+        reconcile(&mut kernel, &desired, &selections).unwrap();
+        assert_eq!(
+            kernel.mutating_calls(),
+            mutations,
+            "a second reconcile must not mutate anything"
+        );
+    }
+
+    #[test]
+    fn link_quality_switches_after_hysteresis_and_best_effort_holds() {
+        // low-latency class: ranks by delay, loss
+        // ceiling 1%. Gold is faster; backup is slower.
+        let plan = plan_with(vec![
+            "multilink link add pci:1 labels gold via 203.0.113.1 if eth1",
+            "multilink link add pci:2 labels backup via ? if eth2",
+            "acl ml-r1 permit src any sport any dst 10.50.0.0/16 proto any dport any",
+            "multilink policy rule r1 priority 10 acl ml-r1 fallback by-destination order link-quality attach lan-rx override-default-route false class low-latency groups link-quality:gold,backup",
+        ]);
+        let desired = desired_from_plan(&plan).unwrap();
+        let usable = usable_all(&desired);
+        let mut engine = SteeringEngine::default();
+        let mut quality: HashMap<String, (f64, f64, f64)> = HashMap::new();
+        quality.insert("eth1".into(), (0.0, 100.0, 0.0));
+        quality.insert("eth2".into(), (0.0, 300.0, 0.0));
+        let pick =
+            |engine: &mut SteeringEngine, quality: &HashMap<String, (f64, f64, f64)>| -> String {
+                match &compute_selections(engine, &desired, quality, &usable, None)["r1"] {
+                    SteeringSelection::Forward(hops) => hops[0].dev.clone(),
+                    other => panic!("expected Forward, got {other:?}"),
+                }
+            };
+        assert_eq!(pick(&mut engine, &quality), "eth1");
+        // Gold's loss jumps over the ceiling; its delay
+        // stays best. Hysteresis: two evaluations keep
+        // it, the third flips eligibility to backup.
+        quality.insert("eth1".into(), (5.0, 100.0, 0.0));
+        assert_eq!(pick(&mut engine, &quality), "eth1", "1st evaluation");
+        assert_eq!(pick(&mut engine, &quality), "eth1", "2nd evaluation");
+        assert_eq!(pick(&mut engine, &quality), "eth2", "3rd evaluation flips");
+        // Best-effort: with both links over the default
+        // class's loss ceiling, the lower-loss one is
+        // used anyway (a fresh engine, the default
+        // class profile).
+        let plan = two_link_plan("link-quality:gold,backup", "by-destination", "link-quality");
+        let desired = desired_from_plan(&plan).unwrap();
+        let usable = usable_all(&desired);
+        let mut engine = SteeringEngine::default();
+        let mut quality: HashMap<String, (f64, f64, f64)> = HashMap::new();
+        quality.insert("eth1".into(), (20.0, 50.0, 0.0));
+        quality.insert("eth2".into(), (8.0, 50.0, 0.0));
+        let selections = compute_selections(&mut engine, &desired, &quality, &usable, None);
+        match &selections["r1"] {
+            SteeringSelection::Forward(hops) => assert_eq!(hops[0].dev, "eth2"),
+            other => panic!("expected Forward, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fallback_by_destination_retracts_and_drop_blackholes() {
+        let plan = two_link_plan("priority:gold,backup", "by-destination", "priority");
+        let desired = desired_from_plan(&plan).unwrap();
+        let mut engine = SteeringEngine::default();
+        let mut kernel = FakeKernel::default();
+        let selections = compute_selections(
+            &mut engine,
+            &desired,
+            &HashMap::new(),
+            &usable_all(&desired),
+            None,
+        );
+        reconcile(&mut kernel, &desired, &selections).unwrap();
+        assert_eq!(kernel.rules.len(), 1);
+        // Both devices go down: nothing is usable, the
+        // by-destination fallback removes the rule and
+        // flushes the table.
+        let mut down: HashMap<String, bool> = HashMap::new();
+        down.insert("eth1".into(), false);
+        down.insert("eth2".into(), false);
+        let selections = compute_selections(&mut engine, &desired, &HashMap::new(), &down, None);
+        assert_eq!(selections["r1"], SteeringSelection::ByDestination);
+        reconcile(&mut kernel, &desired, &selections).unwrap();
+        assert!(kernel.rules.is_empty());
+        assert!(kernel.routes.is_empty());
+
+        // The drop fallback blackholes instead.
+        let plan = two_link_plan("priority:gold,backup", "drop", "priority");
+        let desired = desired_from_plan(&plan).unwrap();
+        let selections = compute_selections(&mut engine, &desired, &HashMap::new(), &down, None);
+        assert_eq!(selections["r1"], SteeringSelection::Drop);
+        reconcile(&mut kernel, &desired, &selections).unwrap();
+        assert_eq!(kernel.rules.len(), 1);
+        assert_eq!(
+            kernel.routes[&200],
+            TableRoute::Blackhole("10.50.0.0/16".into())
+        );
+    }
+
+    #[test]
+    fn load_balancing_renders_ecmp_and_shrinks_with_the_usable_set() {
+        let plan = two_link_plan(
+            "load-balancing:gold,backup",
+            "by-destination",
+            "load-balancing",
+        );
+        let desired = desired_from_plan(&plan).unwrap();
+        let mut engine = SteeringEngine::default();
+        let mut kernel = FakeKernel::default();
+        let selections = compute_selections(
+            &mut engine,
+            &desired,
+            &HashMap::new(),
+            &usable_all(&desired),
+            None,
+        );
+        match &selections["r1"] {
+            SteeringSelection::Forward(hops) => {
+                assert_eq!(hops.len(), 2, "ECMP carries both usable labels");
+                assert_eq!(hops[0].dev, "eth1");
+                assert_eq!(hops[1].dev, "eth2");
+            }
+            other => panic!("expected Forward, got {other:?}"),
+        }
+        reconcile(&mut kernel, &desired, &selections).unwrap();
+        assert_eq!(
+            kernel.routes[&200],
+            TableRoute::Route(
+                "10.50.0.0/16".into(),
+                vec![
+                    Nexthop {
+                        dev: "eth1".into(),
+                        via: Some("203.0.113.1".into()),
+                    },
+                    Nexthop {
+                        dev: "eth2".into(),
+                        via: None,
+                    },
+                ],
+            )
+        );
+        // eth2 goes down: the multipath shrinks to the
+        // surviving nexthop.
+        let mut usable = usable_all(&desired);
+        usable.insert("eth2".into(), false);
+        let selections = compute_selections(&mut engine, &desired, &HashMap::new(), &usable, None);
+        reconcile(&mut kernel, &desired, &selections).unwrap();
+        match &kernel.routes[&200] {
+            TableRoute::Route(_, hops) => assert_eq!(hops.len(), 1),
+            other => panic!("expected a route, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn retraction_only_touches_the_agent_band() {
+        let mut kernel = FakeKernel::default();
+        // A foreign rule (another owner's band) and an
+        // agent rule.
+        kernel.rules.push((1000, "10.0.0.0/8".to_string(), 100));
+        kernel.rules.push((20000, "10.50.0.0/16".to_string(), 200));
+        kernel.routes.insert(
+            200,
+            TableRoute::Route(
+                "10.50.0.0/16".into(),
+                vec![Nexthop {
+                    dev: "eth1".into(),
+                    via: None,
+                }],
+            ),
+        );
+        reconcile(&mut kernel, &KernelDesired::default(), &HashMap::new()).unwrap();
+        assert_eq!(kernel.rules, vec![(1000, "10.0.0.0/8".to_string(), 100)]);
+        assert!(kernel.routes.is_empty());
+    }
+
+    #[test]
+    fn target_converge_uses_fresh_quality_and_ignores_stale() {
+        // Fresh quality says the gold link is dead
+        // (loss 100 under the default class): the
+        // converge steers to backup.
+        let plan = two_link_plan("link-quality:gold,backup", "by-destination", "link-quality");
+        for (age_secs, expect_dev) in [(0u64, "eth2"), (3600u64, "eth1")] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut state = KernelMlState::default();
+            state.quality.insert(
+                "eth1".into(),
+                QualitySample {
+                    loss_pct: 100.0,
+                    delay_ms: 50.0,
+                    jitter_ms: 0.0,
+                    at_unix: now_unix().saturating_sub(age_secs),
+                },
+            );
+            save_state(dir.path(), &state).unwrap();
+            let mut target = KernelMultilinkTarget::with_link_states(
+                dir.path(),
+                Box::new(FakeLinkStates::default()),
+            )
+            .unwrap();
+            let mut kernel = FakeKernel::default();
+            target.converge_plan(&plan, &mut kernel).unwrap();
+            match &target.state().selections["r1"] {
+                SteeringSelection::Forward(hops) => {
+                    assert_eq!(hops[0].dev, expect_dev, "age {age_secs}s")
+                }
+                other => panic!("expected Forward, got {other:?}"),
+            }
+            assert_eq!(kernel.rules.len(), 1);
+        }
+    }
+
+    #[test]
+    fn steering_cycle_installs_then_retracts_with_the_applied_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let applier = Applier::new(dir.path()).unwrap();
+        let plan = two_link_plan("priority:gold,backup", "by-destination", "priority");
+        applier
+            .save_applied(&crate::applier::AppliedState {
+                requests: Vec::new(),
+                plan,
+                failed: false,
+                multilink: MultilinkState::default(),
+            })
+            .unwrap();
+        let mut kernel = FakeKernel::default();
+        let mut states = FakeLinkStates::default();
+        let mut monitor = QualityMonitor::new(FakeProbe::default());
+        let mut engine = SteeringEngine::default();
+        steering_cycle(
+            dir.path(),
+            &applier,
+            &mut kernel,
+            &mut states,
+            &mut monitor,
+            &mut engine,
+        )
+        .unwrap();
+        assert_eq!(kernel.rules.len(), 1);
+        assert_eq!(kernel.calls_containing("ip rule add"), 1);
+        // The applied state disappears (a reset): the
+        // next cycle retracts the steering.
+        std::fs::remove_file(dir.path().join("applied.json")).unwrap();
+        steering_cycle(
+            dir.path(),
+            &applier,
+            &mut kernel,
+            &mut states,
+            &mut monitor,
+            &mut engine,
+        )
+        .unwrap();
+        assert!(kernel.rules.is_empty());
+        assert!(kernel.routes.is_empty());
+    }
+}

@@ -39,7 +39,11 @@
 //!   counted note the converter puts in the plan.
 //!   `multilink ...` lines and `acl ml-*` lines are *not*
 //!   dispatched here: the composed [`MultilinkTarget`]
-//!   owns them and converges them from the whole plan;
+//!   owns them and converges them from the whole plan
+//!   (on the kernel data plane the composed kernel
+//!   steering component, [`crate::kernelml`], owns them
+//!   instead and converges them as `ip rule` / routing
+//!   table state — ED-07);
 //! - `frr_config` through `vtysh`: staged to a file and
 //!   validated with `vtysh -C` before the daemon is
 //!   touched, applied as one `-c` sequence, persisted with
@@ -2039,6 +2043,7 @@ pub struct RealTarget {
     vpp: Box<dyn VppApiOps>,
     fallback: FileTarget,
     multilink: Option<MultilinkTarget>,
+    kernel_ml: Option<crate::kernelml::KernelMultilinkTarget>,
     cfg: TargetConfig,
     names: NameBook,
     plane: ControlPlane,
@@ -2065,11 +2070,22 @@ impl RealTarget {
             vpp,
             fallback: FileTarget::new(state_dir)?,
             multilink,
+            kernel_ml: None,
             cfg,
             names: NameBook::load(state_dir),
             plane,
             dataplane,
         })
+    }
+
+    /// Composes the kernel-plane multilink steering
+    /// component (ED-07): on kernel data planes the
+    /// plan's multilink lines are converged as route
+    /// steering by this component, through this target's
+    /// runner, in the same apply position the VPP
+    /// multilink component holds on VPP planes.
+    pub fn set_kernel_multilink(&mut self, target: crate::kernelml::KernelMultilinkTarget) {
+        self.kernel_ml = Some(target);
     }
 
     /// The control plane this target was built for
@@ -2613,6 +2629,9 @@ impl RealTarget {
         }
         if let Some(multilink) = &mut self.multilink {
             multilink.converge_plan(plan)?;
+        }
+        if let Some(kernel_ml) = &mut self.kernel_ml {
+            kernel_ml.converge_plan(plan, &mut *self.runner)?;
         }
         if plan.plane == ControlPlane::ZebraRs {
             self.exec_zebra(plan)?;
@@ -4235,6 +4254,91 @@ mod tests {
             Box::new(target),
         )
         .unwrap()
+    }
+
+    // -- kernel multilink steering (ED-07) ------------
+
+    /// A link-state source reporting every device
+    /// usable (the test host has no such devices).
+    struct AllUsable;
+
+    impl crate::kernelml::LinkStateSource for AllUsable {
+        fn usable(&mut self, _if_name: &str) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn engine_kernel_plane_converges_multilink_steering() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner::default();
+        let cfg = cfg_for(dir.path());
+        let mut target = RealTarget::new(
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            dir.path(),
+            cfg,
+            ControlPlane::Frr,
+            DataPlane::Kernel,
+            None,
+        )
+        .unwrap();
+        let steering = crate::kernelml::KernelMultilinkTarget::with_link_states(
+            dir.path(),
+            Box::new(AllUsable),
+        )
+        .unwrap();
+        target.set_kernel_multilink(steering);
+        let engine = SyncEngine::with_options_and_target(
+            dir.path(),
+            ControlPlane::Frr,
+            DataPlane::Kernel,
+            Box::new(target),
+        )
+        .unwrap();
+        let wan = |dev_id: &str, addr: &str, gateway: &str, label: &str| {
+            json!({
+                "entity": "interfaces", "message": "add-interface",
+                "params": {
+                    "dev_id": dev_id, "deviceType": "dpdk", "type": "WAN",
+                    "addr": addr, "gateway": gateway, "isAssigned": true,
+                    "multilink": {"labels": [label]},
+                },
+            })
+        };
+        let set = vec![
+            wan("pci:1", "203.0.113.2/24", "203.0.113.1", "gold"),
+            wan("pci:2", "198.51.100.2/24", "198.51.100.1", "backup"),
+            json!({
+                "entity": "agent", "message": "add-multilink-policy",
+                "params": {
+                    "id": "mlp1",
+                    "rules": [{
+                        "id": "mlr1", "priority": 10,
+                        "classification": {"prefix": {"ip": "10.50.0.0/16", "ports": "", "protocols": []}},
+                        "apply-on-wan-rx": false, "override-default-route": false,
+                        "action": {"links": ["gold", "backup"], "fallback": "by-destination", "order": "priority"}
+                    }],
+                },
+            }),
+        ];
+        let report = engine.sync(&set, false).unwrap();
+        assert_eq!(report.mode, SyncMode::Full);
+        // The steering component installed its rule
+        // through the target's runner and persisted its
+        // state next to the applied state.
+        assert!(
+            runner.calls_matching("ip rule add to 10.50.0.0/16 priority 20000 table 200") >= 1,
+            "{:?}",
+            runner.calls()
+        );
+        assert!(dir.path().join("kernel-multilink.json").exists());
+        // A second identical sync is a noop and issues
+        // no further steering commands.
+        let before = runner.calls_matching("ip rule");
+        let report = engine.sync(&set, false).unwrap();
+        assert_eq!(report.mode, SyncMode::Noop);
+        assert_eq!(runner.calls_matching("ip rule"), before);
     }
 
     #[test]

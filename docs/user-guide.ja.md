@@ -193,7 +193,7 @@ Edge Ansible（`ansible/edge/`）の対象は **Ubuntu 26.04 を
 |---|---|---|
 | `vpp-dpdk`（既定） | DPDK ポーリングモードドライバの VPP | 物理 NIC で最速、原典互換の土台 |
 | `vpp-af-xdp` | AF_XDP 経由で接続する VPP | NIC の所有はカーネルが保持。対象は `edge_af_xdp_interfaces` に列挙 |
-| `kernel` | VPP なし。ルーティングデーモンのカーネル FIB が転送 | エージェントは `ip` アドレス設定、VXLAN / GRE+xfrm トンネル、nftables の NAT／ファイアウォール、tc の QoS をホストコマンドとして描く。multilink にはまだカーネル等価物がプランにない |
+| `kernel` | VPP なし。ルーティングデーモンのカーネル FIB が転送 | エージェントは `ip` アドレス設定、VXLAN / GRE+xfrm トンネル、nftables の NAT／ファイアウォール、tc の QoS をホストコマンドとして描き、multilink ポリシーを自前の `ip rule` とテーブルで経路レベルに操舵する（4.1節） |
 | `cradle` | cradle-rs 1.1.10、zebra-rs が起動・監督する eBPF（XDP + TC）エンジン | `edge_control_plane: zebrars` が必要 |
 
 VPP プレーンでは `dpdk_mode` が PCI デバイスの扱いを選び
@@ -500,10 +500,20 @@ link-quality については **UI で調整するものは何もありま
 `docs/edge/phase5/phase5-multilink-node-design.md`
 の §9 にあります。
 
-multilink は VPP データプレーンでのみ存在します。カーネル
-プレーンと cradle プレーンでは multilink ポリシーに等価物が
-なく、エージェントのプランは近似を適用する代わりに、その
-旨を notes に記します。
+カーネルデータプレーンでは、multilink は経路レベルの形を
+取ります: ポリシーのルール毎にエージェントが自前の
+`ip rule` とルーティングテーブル（rule 優先度 20000 以降、
+テーブル 200 以降 — ルーティングデーモンが割り当てない
+帯域）を所有し、VPP 形態と同じ品質適格性でルールの
+プレフィックスを選択中リンクへ操舵し、再評価します。
+この形に固有の差異は2つあり、隠さず明記します:
+load-balancing は ECMP マルチパスとして描画されます
+（カーネルはフローハッシュで分散し、VPP 形態のパケット毎
+選択とは違います）。wan-rx attach を求めるルールは経路
+レベルでは表現できず、プランの notes に数えて記されます。
+cradle プレーンでは multilink ポリシーに等価物がなく
+（cradle の転送はカーネルのポリシー経路を参照しません）、
+プランはその旨を notes に記します。
 
 ### 4.2 QoS
 
@@ -577,9 +587,10 @@ rollback` は前の設定スナップショットを復元します。
   の multilink 転送、物理 NIC での DPDK、キャリアダウン時の
   フェイルオーバー）は Phase 6 で、実 VM／ハードウェア待ち
   です — `README.md` のプロジェクト状態を参照してください。
-- カーネルデータプレーンには multilink の等価物がまだ
-  プランにありません。適用せずプランに記されます（QoS は
-  tc HTB ツリーとして描画されます — 4.2 節）。
+- cradle データプレーンでは multilink ポリシーは適用せず
+  プランに記されます（カーネルデータプレーンでは経路
+  レベルに操舵します — 4.1 節。QoS は tc HTB ツリー
+  として描画されます — 4.2 節）。
 - フロントエンドはいくつかのポリシーコレクション（パス
   選択、QoS、ファイアウォールなど）を名前付きリストと
   raw JSON 詳細で提示します。これらのフィールド単位の

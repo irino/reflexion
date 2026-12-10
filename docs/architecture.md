@@ -231,10 +231,13 @@ Control plane (who owns routing configuration) × data plane
 - The two VPP planes differ only in how VPP attaches to the
   NICs (DPDK poll-mode drivers vs AF_XDP sockets); the plan
   is identical.
-- **Multilink is a VPP-only feature** (section 7): on kernel
-  and cradle, multilink has no equivalent in the plan and is
-  reported in `notes`. QoS on those planes is rendered as
-  host `tc` (HTB) commands (design 12.3).
+- **Multilink's full form is a VPP feature** (section 7):
+  on the kernel plane the same policies take a route-level
+  form (agent-owned `ip rule`s and tables driven by the
+  same ml-core eligibility — design 12.3); on cradle,
+  multilink has no equivalent and is reported in `notes`.
+  QoS on those planes is rendered as host `tc` (HTB)
+  commands (design 12.3).
 - Changing the plane or dataplane selection forces a full
   sync.
 
@@ -276,6 +279,21 @@ traffic across labelled paths. The architecture:
   original shapes (policy matched/applied/dropped/fallback;
   label hits/misses/enforced hits/misses), which the agent
   maps back to management IDs for `get-router-stats`.
+- **On the kernel data plane the same policies steer routes
+  instead of packets**: the agent owns a band of `ip rule`
+  priorities and routing tables (20000+ / 200+, allocated
+  clear of the routing daemons' own use — design 12.3), one
+  rule + table per policy rule, and a resident steering loop
+  re-evaluates the selections from the quality monitor
+  through the same ml-core engine (priority / link-quality /
+  load-balancing, with by-destination = rule removal and
+  drop = a blackhole route). Load-balancing becomes ECMP
+  multipath — the kernel distributes flows by hash, not
+  packets as the plugin does; the difference is documented
+  wherever the policy is described. wan-rx attach is not
+  expressible at route level and degrades to a counted note.
+  Cradle has no multilink form: its eBPF forwarding never
+  consults kernel policy routes.
 
 The full specification is
 `docs/edge/phase5/phase5-multilink-node-design.md`.

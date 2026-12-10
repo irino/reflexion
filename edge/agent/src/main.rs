@@ -489,13 +489,29 @@ async fn run_channel(config: &AgentConfig, args: &ParsedArgs) -> ExitCode {
     // and feeds the plug-in's quality values, on its own
     // thread with its own binary-API connection (the socket
     // is the same default cli::build_engine's target config
-    // uses). Kernel/cradle planes compose no multilink
-    // component, so there is nothing to feed there; the
-    // file target and `simulate` never start it.
+    // uses). Cradle planes compose no multilink component,
+    // so there is nothing to feed there; the file target
+    // and `simulate` never start it.
     let _quality_monitor = if real_target && dataplane.uses_vpp() {
         Some(reflexion_agent::monitor::spawn_quality_monitor(
             config.state_dir.clone(),
             reflexion_agent::realtarget::TargetConfig::default().vpp_api_socket,
+        ))
+    } else {
+        None
+    };
+    // ED-07: on the kernel data plane, the resident
+    // multilink steering loop: it probes the applied
+    // links through the same ML-07 quality monitor,
+    // re-evaluates the route-level selections with the
+    // shared ml-core eligibility, and reconciles the
+    // agent's `ip rule` / table band (with the fail-safe
+    // retraction the kernelml module documents). It
+    // runs only with the real target — the file target
+    // has no routes to steer.
+    let _kernel_steering = if real_target && dataplane == reflexion_agent::edge::DataPlane::Kernel {
+        Some(reflexion_agent::kernelml::spawn_kernel_steering(
+            config.state_dir.clone(),
         ))
     } else {
         None
