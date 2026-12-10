@@ -370,7 +370,22 @@ struct Iface {
     /// AG-08): it is addressed through host `ip` commands
     /// on every data plane and never enters VPP.
     kernel_owned: bool,
+    /// Whether this interface is an operator-configured
+    /// Edge Loopback (ED-16): a virtual device the plan
+    /// itself creates (a VPP loopback instance, or a
+    /// kernel dummy device), so its teardown deletes the
+    /// device, not just its addresses.
+    edge_loopback: bool,
 }
+
+/// The VPP loopback instance range the original edge
+/// reserves for Edge Loopback (logical) interfaces
+/// (`LOOPBACK_ID_LOGICAL_INTERFACE` in the original's
+/// globals): the request's `loopback:<n>` index maps to
+/// instance `16290 + n`, so at most ten edge loopbacks
+/// exist per device, named `loop<instance>` in VPP.
+const EDGE_LOOPBACK_INSTANCE_MIN: u64 = 16290;
+const EDGE_LOOPBACK_INSTANCE_MAX: u64 = 16299;
 
 /// The QoS scheduling queues in their fixed order —
 /// the order `add_qos_policy` walks them — with the
@@ -864,6 +879,15 @@ impl Translator {
         names: &HashMap<String, String>,
     ) -> Result<(), EdgeError> {
         let dev_id = str_field(params, "dev_id")?;
+        // An Edge Loopback (ED-16) is classified by its
+        // dev_id alone, as on the original edge
+        // (`fwutils.is_loopback_interface`): the request is
+        // an ordinary add-interface whose dev_id is
+        // `loopback:<n>`, independent of the deviceType
+        // fields a physical device carries.
+        if dev_id.starts_with("loopback:") {
+            return self.add_edge_loopback(params);
+        }
         let device_type = params
             .get("deviceType")
             .and_then(Value::as_str)
@@ -970,6 +994,7 @@ impl Translator {
             resolved_name: vpp_name.clone(),
             ml_labels,
             kernel_owned: false,
+            edge_loopback: false,
         });
         // Link monitoring (ED-15) attaches through the
         // WAN interface's `monitorInternet` setting —
@@ -983,6 +1008,134 @@ impl Translator {
             self.vpp_cli
                 .push(format!("set interface l2 bridge {vpp_name} {bridge}"));
             self.switches[switch_idx].joined.push(dev_id.to_string());
+        }
+        Ok(())
+    }
+
+    /// `add-interface` for an Edge Loopback (ED-16,
+    /// design 12.8): the operator-configured per-device
+    /// loopback — an always-up local address, independent
+    /// of the LAN/WAN interfaces' state, reachable from
+    /// the other edges (the address an operator uses to
+    /// reach the device itself when its LAN is down, and
+    /// an inter-edge contact point that does not collide
+    /// with site LAN ranges). The original classifies the
+    /// request by dev_id alone
+    /// (`fwutils.is_loopback_interface`: `loopback:<n>`)
+    /// and maps the index into its reserved VPP loopback
+    /// instance range (`get_loopback_interface_id`:
+    /// 16290..=16299), creating the loopback with
+    /// `create_loopback_instance`. An index outside the
+    /// range has no instance on the original and its
+    /// translation fails; here it is a conversion error
+    /// naming the range.
+    ///
+    /// Rendering: on the VPP planes, a loopback of the
+    /// reserved instance carrying the address, exposed to
+    /// Linux through linux-cp like the routing loopbacks
+    /// (the original reflects it into its netplan
+    /// configuration the same way). On the kernel-family
+    /// planes, a dummy device of the same name, created
+    /// and addressed with host `ip` commands — the
+    /// kernel-owned treatment, except that the plan
+    /// creates this device, so its remove deletes it
+    /// again. The loopback registers in the interface
+    /// table, so routes and `add-ospf-interface` resolve
+    /// it like any other interface.
+    ///
+    /// OSPF advertisement follows the original's generic
+    /// interface rule (its add-interface translation calls
+    /// `ospf_network_add` when the request's `routing`
+    /// names OSPF): the loopback's address joins the
+    /// routing rendering — a `network <addr> area <area>`
+    /// line in the FRR `router ospf` block (area from
+    /// `ospf.area`, default 0.0.0.0), and on the zebra-rs
+    /// plane the per-interface area entry that is that
+    /// model's equivalent (the form the local interfaces'
+    /// announcements take in `finish`).
+    fn add_edge_loopback(&mut self, params: &Value) -> Result<(), EdgeError> {
+        let dev_id = str_field(params, "dev_id")?;
+        let suffix = dev_id.strip_prefix("loopback:").unwrap_or_default();
+        let index: u64 = suffix.parse().map_err(|_| {
+            EdgeError::Invalid(format!(
+                "add-interface {dev_id}: not a loopback index (expected loopback:<n>)"
+            ))
+        })?;
+        let instance = EDGE_LOOPBACK_INSTANCE_MIN + index;
+        if instance > EDGE_LOOPBACK_INSTANCE_MAX {
+            return Err(EdgeError::Invalid(format!(
+                "add-interface {dev_id}: loopback index {index} is outside the original's logical loopback range (instances {EDGE_LOOPBACK_INSTANCE_MIN}..={EDGE_LOOPBACK_INSTANCE_MAX})"
+            )));
+        }
+        let name = format!("loop{instance}");
+        let addr_cidr = loopback_addr(params, "addr", dev_id)?.ok_or_else(|| {
+            EdgeError::Invalid(format!("add-interface {dev_id}: loopback without an addr"))
+        })?;
+        let addr6_cidr = loopback_addr(params, "addr6", dev_id)?;
+        let iface_type = params
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let (host_name, addr_programmed) = if self.dataplane.uses_vpp() {
+            let host_name = self.alloc_host();
+            self.vpp_cli
+                .push(format!("create loopback interface instance {instance}"));
+            self.vpp_cli
+                .push(format!("set interface ip address {name} {addr_cidr}"));
+            if let Some(addr6) = &addr6_cidr {
+                self.vpp_cli
+                    .push(format!("set interface ip address {name} {addr6}"));
+            }
+            self.vpp_cli.push(format!("set interface state {name} up"));
+            self.vpp_cli
+                .push(format!("lcp create {name} host-if {host_name}"));
+            (host_name, true)
+        } else {
+            self.host_commands
+                .push(format!("ip link add {name} type dummy"));
+            self.host_commands
+                .push(format!("ip address add {addr_cidr} dev {name}"));
+            if let Some(addr6) = &addr6_cidr {
+                self.host_commands
+                    .push(format!("ip address add {addr6} dev {name}"));
+            }
+            self.host_commands
+                .push(format!("ip link set dev {name} up"));
+            (name.clone(), false)
+        };
+        self.ifaces.push(Iface {
+            dev_id: dev_id.to_string(),
+            host_name: host_name.clone(),
+            iface_type,
+            addr: Some(strip_prefix(&addr_cidr).to_string()),
+            addr_cidr: Some(addr_cidr.clone()),
+            addr_programmed,
+            resolved_name: name,
+            ml_labels: Vec::new(),
+            kernel_owned: false,
+            edge_loopback: true,
+        });
+        if routing_includes_ospf(params) {
+            let area = params
+                .get("ospf")
+                .and_then(|ospf| ospf.get("area"))
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .unwrap_or("0.0.0.0");
+            if self.plane == ControlPlane::ZebraRs {
+                self.zebra_ospf_add_iface(
+                    area,
+                    ZebraOspfIface {
+                        if_name: host_name,
+                        network_type: None,
+                        cost: None,
+                    },
+                );
+            } else {
+                self.frr_ospf
+                    .push(format!(" network {addr_cidr} area {area}"));
+            }
         }
         Ok(())
     }
@@ -1067,6 +1220,7 @@ impl Translator {
             resolved_name: name.clone(),
             ml_labels: Vec::new(),
             kernel_owned: true,
+            edge_loopback: false,
         });
         // A kernel-owned WAN device (an LTE modem is
         // the original's monitored case) attaches to
@@ -1095,6 +1249,27 @@ impl Translator {
         // A removed interface leaves link monitoring
         // with it (ED-15).
         self.monitored_links.retain(|link| link.dev_id != dev_id);
+        if iface.edge_loopback {
+            // Edge Loopback (ED-16): the plan created the
+            // device, so the teardown deletes it — the
+            // VPP loopback instance on the VPP planes
+            // (the form remove-tunnel uses for its
+            // loopbacks), the dummy device on the
+            // kernel-family planes (deleting the device
+            // takes its addresses with it).
+            if self.dataplane.uses_vpp() {
+                self.vpp_cli
+                    .push(format!("lcp delete {}", iface.resolved_name));
+                self.vpp_cli
+                    .push(format!("delete loopback interface {}", iface.resolved_name));
+            } else {
+                self.host_commands
+                    .push(format!("ip link set dev {} down", iface.resolved_name));
+                self.host_commands
+                    .push(format!("ip link del {}", iface.resolved_name));
+            }
+            return Ok(());
+        }
         if iface.kernel_owned {
             // Kernel-owned device (AG-08): the teardown is
             // the host-command mirror of the add — the
@@ -1464,6 +1639,7 @@ impl Translator {
             resolved_name,
             ml_labels: Vec::new(),
             kernel_owned: false,
+            edge_loopback: false,
         });
         let local = LocalIface {
             tap_id,
@@ -6590,6 +6766,56 @@ fn strip_prefix(addr: &str) -> &str {
     addr.split('/').next().unwrap_or(addr)
 }
 
+/// One Edge Loopback address parameter (ED-16),
+/// normalised to CIDR form: a bare IP — the management
+/// form of the feature (the operator "enters an IP";
+/// the fork's device field validates a plain IPv4
+/// address) — becomes a host prefix (`/32`, `/128`),
+/// and a CIDR value passes through after validation.
+/// A malformed address or prefix length is a
+/// conversion error, never a guessed rendering.
+/// Absent or empty parameters stay absent.
+fn loopback_addr(params: &Value, key: &str, dev_id: &str) -> Result<Option<String>, EdgeError> {
+    let raw = match params.get(key).and_then(Value::as_str) {
+        Some(raw) if !raw.is_empty() => raw,
+        _ => return Ok(None),
+    };
+    let invalid = || {
+        EdgeError::Invalid(format!(
+            "add-interface {dev_id}: invalid {key} address {raw}"
+        ))
+    };
+    let ip: std::net::IpAddr = strip_prefix(raw).parse().map_err(|_| invalid())?;
+    if let Some((_, plen)) = raw.split_once('/') {
+        let plen: u32 = plen.parse().map_err(|_| invalid())?;
+        let max = if ip.is_ipv4() { 32 } else { 128 };
+        if plen > max {
+            return Err(invalid());
+        }
+        Ok(Some(raw.to_string()))
+    } else {
+        let host = if ip.is_ipv4() { 32 } else { 128 };
+        Ok(Some(format!("{raw}/{host}")))
+    }
+}
+
+/// Whether an `add-interface` request's `routing`
+/// names OSPF (ED-16): the device document carries the
+/// string form (`routing: "OSPF"`), the original
+/// agent's job parameters the list form
+/// (`routing: ["OSPF", ...]`); both are accepted,
+/// case-insensitively.
+fn routing_includes_ospf(params: &Value) -> bool {
+    match params.get("routing") {
+        Some(Value::String(text)) => text.eq_ignore_ascii_case("ospf"),
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|item| item.eq_ignore_ascii_case("ospf")),
+        _ => false,
+    }
+}
+
 /// The internal transport loopback addresses of a PSK
 /// tunnel: the routing loopback's address shifted by
 /// 0.1.0.0 (10.100.0.7 → 10.101.0.7, the original edge's
@@ -9888,5 +10114,214 @@ mod tests {
         )
         .unwrap();
         assert!(plan.monitored_links.is_empty());
+    }
+
+    // -- Edge Loopback (ED-16) ----------------------------
+
+    fn loopback_request(params: serde_json::Value) -> Value {
+        json!({"entity": "agent", "message": "add-interface", "params": params})
+    }
+
+    #[test]
+    fn edge_loopback_renders_a_reserved_instance_on_vpp() {
+        // The management form: a bare IP (the fork's
+        // device field validates a plain IPv4 address)
+        // becomes a host prefix on the reserved instance
+        // 16290 + 0, exposed to Linux through linux-cp.
+        let plan = translate(
+            &[loopback_request(json!({
+                "dev_id": "loopback:0", "addr": "10.100.0.1"
+            }))],
+            &names(),
+        )
+        .unwrap();
+        assert_eq!(
+            plan.vpp_cli,
+            vec![
+                "create loopback interface instance 16290",
+                "set interface ip address loop16290 10.100.0.1/32",
+                "set interface state loop16290 up",
+                "lcp create loop16290 host-if vpp0",
+            ]
+        );
+        assert!(plan.host_commands.is_empty());
+        assert!(plan.notes.is_empty());
+    }
+
+    #[test]
+    fn edge_loopback_indexes_and_cidr_forms() {
+        // The top of the original's range, an explicit
+        // CIDR kept verbatim, and an IPv6 loopback.
+        let plan = translate(
+            &[
+                loopback_request(json!({
+                    "dev_id": "loopback:9", "addr": "10.100.0.9/24"
+                })),
+                loopback_request(json!({
+                    "dev_id": "loopback:1", "addr6": "fd00::1", "addr": "10.100.0.2"
+                })),
+            ],
+            &names(),
+        )
+        .unwrap();
+        assert!(plan
+            .vpp_cli
+            .contains(&"create loopback interface instance 16299".to_string()));
+        assert!(plan
+            .vpp_cli
+            .contains(&"set interface ip address loop16299 10.100.0.9/24".to_string()));
+        assert!(plan
+            .vpp_cli
+            .contains(&"set interface ip address loop16291 fd00::1/128".to_string()));
+    }
+
+    #[test]
+    fn edge_loopback_rejects_out_of_range_and_malformed() {
+        for params in [
+            json!({"dev_id": "loopback:10", "addr": "10.100.0.1"}),
+            json!({"dev_id": "loopback:x", "addr": "10.100.0.1"}),
+            json!({"dev_id": "loopback:0"}),
+            json!({"dev_id": "loopback:0", "addr": "not-an-ip"}),
+            json!({"dev_id": "loopback:0", "addr": "10.100.0.1/33"}),
+        ] {
+            let result = translate(&[loopback_request(params)], &names());
+            assert!(result.is_err(), "{result:?}");
+        }
+    }
+
+    #[test]
+    fn edge_loopback_renders_a_dummy_on_kernel_planes() {
+        for dataplane in [DataPlane::Kernel, DataPlane::Cradle] {
+            let plan = translate_with_options(
+                &[loopback_request(json!({
+                    "dev_id": "loopback:0", "addr": "10.100.0.1"
+                }))],
+                &names(),
+                ControlPlane::Frr,
+                dataplane,
+            )
+            .unwrap();
+            assert!(plan.vpp_cli.is_empty(), "{dataplane:?}");
+            assert_eq!(
+                plan.host_commands,
+                vec![
+                    "ip link add loop16290 type dummy",
+                    "ip address add 10.100.0.1/32 dev loop16290",
+                    "ip link set dev loop16290 up",
+                ],
+                "{dataplane:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn edge_loopback_advertises_over_ospf_on_frr() {
+        // The device document's string form of `routing`,
+        // with the area from the interface's ospf block:
+        // the original's ospf_network_add equivalent — a
+        // network statement for the loopback's address in
+        // the router ospf block.
+        let plan = translate(
+            &[
+                loopback_request(json!({
+                    "dev_id": "loopback:0", "addr": "10.100.0.1",
+                    "routing": "OSPF", "ospf": {"area": "0.0.0.1"}
+                })),
+                json!({"entity": "agent", "message": "start-router", "params": {}}),
+            ],
+            &names(),
+        )
+        .unwrap();
+        assert!(
+            plan.frr_config
+                .contains(&" network 10.100.0.1/32 area 0.0.0.1".to_string()),
+            "{:?}",
+            plan.frr_config
+        );
+        // The agent job list form advertises the same
+        // way, into the default area.
+        let plan = translate(
+            &[loopback_request(json!({
+                "dev_id": "loopback:0", "addr": "10.100.0.1",
+                "routing": ["OSPF"]
+            }))],
+            &names(),
+        )
+        .unwrap();
+        assert!(plan
+            .frr_config
+            .contains(&" network 10.100.0.1/32 area 0.0.0.0".to_string()));
+        // Without `routing`, nothing is advertised.
+        let plan = translate(
+            &[loopback_request(json!({
+                "dev_id": "loopback:0", "addr": "10.100.0.1"
+            }))],
+            &names(),
+        )
+        .unwrap();
+        assert!(!plan
+            .frr_config
+            .iter()
+            .any(|line| line.contains("10.100.0.1")));
+    }
+
+    #[test]
+    fn edge_loopback_advertises_on_the_zebra_plane() {
+        // The zebra-rs equivalent of the network
+        // statement: the loopback's host name joins the
+        // area's interface list, activated.
+        let plan = translate_with_plane(
+            &[loopback_request(json!({
+                "dev_id": "loopback:0", "addr": "10.100.0.1",
+                "routing": "OSPF"
+            }))],
+            &names(),
+            ControlPlane::ZebraRs,
+        )
+        .unwrap();
+        let yaml = plan.routing_yaml.join("\n");
+        assert!(yaml.contains("- area-id: 0.0.0.0"), "{yaml}");
+        assert!(yaml.contains("- if-name: vpp0"), "{yaml}");
+        assert!(yaml.contains("enabled: true"), "{yaml}");
+    }
+
+    #[test]
+    fn edge_loopback_remove_is_symmetric_per_plane() {
+        // In-set remove on a VPP plane deletes the
+        // instance (the remove-tunnel form).
+        let plan = translate(
+            &[
+                loopback_request(json!({
+                    "dev_id": "loopback:0", "addr": "10.100.0.1"
+                })),
+                json!({"entity": "agent", "message": "remove-interface", "params": {
+                    "dev_id": "loopback:0"
+                }}),
+            ],
+            &names(),
+        )
+        .unwrap();
+        assert!(plan.vpp_cli.contains(&"lcp delete loop16290".to_string()));
+        assert!(plan
+            .vpp_cli
+            .contains(&"delete loopback interface loop16290".to_string()));
+        // On a kernel-family plane the dummy device goes.
+        let plan = translate_with_options(
+            &[
+                loopback_request(json!({
+                    "dev_id": "loopback:0", "addr": "10.100.0.1"
+                })),
+                json!({"entity": "agent", "message": "remove-interface", "params": {
+                    "dev_id": "loopback:0"
+                }}),
+            ],
+            &names(),
+            ControlPlane::Frr,
+            DataPlane::Kernel,
+        )
+        .unwrap();
+        assert!(plan
+            .host_commands
+            .contains(&"ip link del loop16290".to_string()));
     }
 }

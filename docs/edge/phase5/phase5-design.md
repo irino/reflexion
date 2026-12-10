@@ -926,3 +926,116 @@ threshold での down／回復、any-target-up、既定値と
 backend の実走による `wan_monitoring` 検証は Joi
 スキーマのソース確認まで（稼働中の Node backend では
 未実施）。
+
+### 12.8 Edge Loopback（2026-12-10、パッチ66 / ED-16）
+
+原典の裏取り（公式ドキュメント、flexiagent-src、
+aikonlee backend）:
+
+- 目的: 拠点ごとの安定したローカル IP。LAN サブネット
+  から独立し、常時 up で、他エッジから到達可能。
+  ユースケースは、LAN インタフェースが落ちていても
+  デバイスへ直接アクセスできること（公式ドキュメント
+  Management > Edge Loopback）。管理操作は Device
+  settings → Interfaces タブ → Actions →「Add Edge
+  Loopback」で一意な IP を入力し、Update device で
+  反映する。OSPF 使用時はループバック IP が他エッジへ
+  伝播される。
+- 原典 agent のワイヤ: 通常の `add-interface` で、
+  `dev_id` が `loopback:` で始まるもの
+  （`fwutils.is_loopback_interface` は接頭辞判定）。
+  `get_loopback_interface_id` は `loopback:<n>` を
+  VPP ループバックインスタンス 16290+n に写像する
+  （予約範囲 `LOOPBACK_ID_LOGICAL_INTERFACE =
+  [16290, 16299]`、名前は `loop<16290+n>`、範囲外は
+  None で変換が失敗する）。変換は
+  `create_loopback_instance`（is_specified=1、
+  user_instance=loopback_id）で作り、`params['addr']`
+  を付け、netplan にも反映する。revert は
+  `delete_loopback`。
+- OSPF 広告は汎用の add-interface 規則そのもの:
+  `routing` に 'OSPF' が含まれれば
+  `ospf_network_add(dev_id, address=None,
+  area=ospf.area（既定 0.0.0.0）)` が走り、ospfd.conf
+  の `router ospf` ブロックに
+  `network <インタフェースアドレス> area <area>` が
+  追加される。
+- fork backend の形状: デバイス文書の
+  `edgeLoopbacks` 配列（`{name: 必須・最大50文字,
+  ip: 必須・IPv4 バリデーション}`、モデルコメントは
+  「Management-side only」）。参照先の
+  `deviceLogic/edgeLoopback.js` はツリーに存在せず
+  （ED-15 と同じ半構築パターン）、golden master にも
+  loopback の記載は無い（fork の OpenAPI 未宣言
+  フィールド）。fork の React frontend は DeviceInfo
+  ページに一覧＋追加ダイアログ＋削除を持ち、
+  `PUT /devices/{deviceId}` に `{edgeLoopbacks: next}`
+  を送る。
+
+reflexion の実装:
+
+1. backend は変更なし: `update_device` が body の
+   任意キーをデバイス文書へマージするため、汎用
+   CRUD が `edgeLoopbacks` をそのまま運ぶことを確認
+   した。api-client には型付きの実ギャップがあった
+   ため `EdgeLoopback`（name/ip）と
+   `DeviceRequest.edge_loopbacks`（wire 名
+   `edgeLoopbacks`）を追加した。
+2. 変換層（edge.rs）: `add-interface` の冒頭で
+   `dev_id` が `loopback:` で始まれば
+   `add_edge_loopback` へ dispatch する（原典と同じ
+   dev_id 分類）。`<n>` は 0..=9 の整数でなければ
+   変換エラー（インスタンス 16290+n、名前
+   `loop<16290+n>`）。
+   - VPP プレーン: `create loopback interface
+     instance <16290+n>`、`set interface ip address
+     loop<…> <addr>`、`set interface state … up`、
+     `lcp create loop<…> host-if <alloc_host()>`。
+     MAC は原典が設定しないので付けない（トンネル用
+     ループバック機械 `add_loopback` の MAC/MTU/l2
+     learn は内部機械向けであり、こちらでは原典の
+     形に合わせる）。
+   - Kernel/Cradle プレーン: host コマンドで
+     `ip link add loop<…> type dummy`、
+     `ip address add <addr> dev loop<…>`、
+     `ip link set dev loop<…> up` を add 側で emit
+     し、`addr_programmed=false` で登録する
+     （finish の表駆動との二重化回避。カーネル所有
+     デバイスと同じ規律）。
+   - アドレス: 裸 IP（'/' なし）は /32（IPv6 は
+     /128）を付ける。ドキュメントの手順と fork
+     フィールドが裸 IP のため。不正なアドレス・
+     プレフィックス長は変換エラー。
+   - OSPF 広告: `routing` が文字列 "OSPF"（デバイス
+     文書形）でも配列に "OSPF" を含む形（原典 agent
+     の list 形）でも発火する。area は `ospf.area`
+     （既定 0.0.0.0）。FRR は `network <addr_cidr>
+     area <area>`、zebra-rs は host 名による
+     per-interface の area エントリ（AG-05 の local
+     announce と同じ形）。通常インタフェースの
+     routing フィールドの扱いは変更していない
+     （既存の乖離は本パッチの範囲外）。
+3. remove は対称: `Iface.edge_loopback` 枝で、
+   カーネル系は `ip link set … down` → `ip link del`、
+   VPP は `lcp delete` → `delete loopback
+   interface`。sync エンジンの entity キーは
+   add-interface を `interface:<dev_id>` でキーイング
+   するため、loopback エンティティは自動的に独立に
+   収束する。
+4. Frontend（Dioxus）: DeviceSections に「Edge
+   loopbacks」節を追加した。fork の DeviceInfo に
+   相当する画面には Interfaces タブ／アクション自体が
+   無かったため、節として実装する: 読み取りは
+   `GET /api/devices/{id}` の完全なデバイス文書から
+   `edgeLoopbacks` を型付きで解釈し、一覧表示＋追加
+   フォーム（name、IP）＋行ごとの削除を持ち、
+   書き込みは `update_device` に
+   `{edgeLoopbacks: next}` を送る（fork の React 版と
+   同じワイヤ）。
+
+検証境界: 変換フィクスチャ（プレーン毎の描画、
+FRR／zebra-rs の OSPF 広告、remove の対称性、範囲外
+dev_id・不正アドレスのエラー）、api-client の
+往復テスト、frontend の wasm check まで。実 OSPF
+広告のライブ確認（他エッジからの到達性を含む）は
+Phase 6／ED-02 の領分で、この環境では実施できない。

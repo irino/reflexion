@@ -11,8 +11,8 @@ LICENSING / Phase 5 設計・multilink 設計 / golden-master-decisions）、
 第一者ソースのマーカー grep、および flexiWAN 6.5.1 ドキュメントの
 全ページ走査（ドキュメントサイト側の COVERAGE.md）です。
 
-件数: Backend 2、Frontend 3、Agent 2、Edge・データプレーン 9、
-Multilink 5、運用・デプロイ 8、プロジェクト・ライセンス 2、合計31件
+件数: Backend 2、Frontend 3、Agent 2、Edge・データプレーン 8、
+Multilink 5、運用・デプロイ 8、プロジェクト・ライセンス 2、合計30件
 （2026-12-06 に PP-01／PP-03／PP-06 を解決済みへ移動し、PP-05／PP-08 を
 クローズ、PP-09 を追加。同日 BE-02、BE-04、BE-07、BE-06、AG-02、ED-06、
 ML-05、AG-01、ED-01、ED-12、ML-07、OP-02、FE-04 も解決済みへ移動。
@@ -68,7 +68,11 @@ multilink 残件は ED-08 に畳んだ。同日パッチ63で ED-10
 fork の半構築機能を reflexion 側で補完 — 変換 verb、
 プランに載る定義／アタッチモデル、プローブ実行時、
 fork 自身の報告形状）を解決（Edge・データプレーン
-10→9件、合計31件）。
+10→9件、合計31件）。同日パッチ66で ED-16（Edge
+Loopback の運用者向け機能化: 全プレーンでの変換層の
+`loopback:<n>` 描画と原典の OSPF 広告、api-client の
+フィールド、Frontend の追加／削除節）を解決
+（Edge・データプレーン 9→8件、合計30件）。
 Edge 側の大部分を塞いでいた **ED-01**（汎用実 PlanTarget の不在）は
 パッチ39で解決し、残るのは実 VM での実地実行（ED-02）です。
 
@@ -107,7 +111,6 @@ Edge 側の大部分を塞いでいた **ED-01**（汎用実 PlanTarget の不�
 | ED-08 | cradle の verb 配線は完了（パッチ62）。残るは multilink 操舵 | パッチ62（2026-12-09）で verb ごとの形を設計 §12.4 に確定：`add-switch` は cradle ネイティブ（zebra 文書のブリッジドメイン＝`bridge:` 一覧＋ポートの `bridge:` リーフの段階的バインド、転送は eBPF。ブリッジデバイスとアドレスはホストコマンド — 同一コミットで作成されるデバイスへの interface アドレスは zebra-rs が落とすことが YANG に明記され、bridge 作成（CREATE｜REPLACE）がホスト作成分を引き継ぐ）。経路 verb は構造上ネイティブ（zebra-rs の経路が tee で cradle に届く）。トンネル（none/psk）・ファイアウォール・LAN-NAT は §12.1 のカーネルハイブリッドのままで、cradle 固有の開示注記（数つき）を追加（cradle に ESP と経路トンネルの形はなく、policy ステージは k8s 寄りで等価未検証、NAT はルータ用途で未成熟 — 比較ドキュメント要点1・2）。ブリッジドメインの EVPN 拡張は描画しない（VNI や対向を運ぶ verb が無い）。残件は multilink 操舵のみ：zebra-rs の RIB／設定文書への agent 専有の書き込み経路が要るが、文書は sync エンジンが所有し（二重の書き手）、設定モデルに品質駆動のネクストホップ選択の面が無い | zebra-rs／cradle に操舵の面（tee 経由の SR ポリシー等）が生まれるか、sync エンジン所有の注入経路が設計されること |
 | ED-09 | SRv6：cradle プレーンは先送り解除（パッチ62）。残るは VPP 変換範囲と verb レベルの要件 | パッチ62で縮小：cradle の制御プレーン（zebra-rs）は SRv6 ネイティブ（ロケータ、EVPN over SRv6）で、§12.4 の配線も同じモデルの上にあるため、「SRv6 は使わない」という全体の先送りは cradle プレーンには適用しない。ただし verb から SRv6 構成を描画する箇所は全プレーンで無い（verb 集合にロケータ／SID／VNI のフィールドが無い）。残り：(1) zebra-rs の seg6 encap 経路が linux-cp の変換を通るか未検証（cradle tee と linux-cp の同時有効化は禁止のまま）、(2) verb レベルで SRv6 を要求する将来の要件への設計 | VPP プレーンで SRv6 を使う要件、または verb レベルの SRv6 要件 |
 | ED-14 | FRR ライブ検証の不足 | サンドボックスでは権限不足で FRR デーモンを起動できず、生成設定のライブ投入＋読み戻しは未記録（`vtysh -C` の構文受理まで） | VM の FRR へ生成済み OSPF＋静的設定を投入し読み戻す |
-| ED-16 | Edge Loopback 機能がない | 原典の「拠点ごとの到達可能な loopback を Interfaces のアクションから追加」は未実装。loopback はトンネル／NAT の内部機構としてのみ存在 | デバイス単位の loopback verb＋Frontend アクション |
 | ED-17 | AI ネットワークヒーリングなし | 原典のトンネル AI ヒーリングに相当するものは全コンポーネントにない | 監視入力は両方とも揃った（ML-07 はパッチ40、ED-15 はパッチ65）。範囲を切った設計 |
 | ED-18 | カーネル tc ホップ経由の VPP+DPDK 送出スケジューリング（提案・未設計） | 本人提案（2026-12-08）: WAN ポートを DPDK に bind せずカーネル所有のままにし、VPP から tap で接続、物理 WAN netdev の tc HTB で送出スケジューリングする（分類は VPP 側が既に書く DSCP マーク、HTB クラスが subport/pipe の代わり）。VPP フォークは不要だが、そのポートは DPDK 高速経路を外れ上限はカーネル＋tap のレートになり、Ansible／ウォッチドッグの管理ホップが増え、トンネル粒度は DSCP キーイングの範囲に限られる。提案の記録のみで未設計。設計書 §11.8 に相互参照あり。変種の確認（2026-12-08）: AF-XDP の送信はカーネル qdisc を迂回するため、WAN=AF-XDP だけでは tc は VPP の送出に効かない。LAN=DPDK のまま使える変種は (a) WAN を af-packet にし送信を dev_queue_xmit 経由にする（af-packet 級の速度、WAN 回線速度が天井なら十分）、(b) AF-XDP を受信専用に保ち送出を tap→カーネルブリッジ→WAN netdev に逃がす（高速受信を保てるがトポロジが大幅に複雑化）。いずれも提案への注記で未設計。本人は変種 (a) を現時点の本命候補と指定（2026-12-08）、(b) はフォールバックとして残す。ステータスは提案・未設計のまま | VPP プレーンで送出スケジューリングが必須になる配置の具体化（§11.8 の再検討条件） |
 
@@ -1278,3 +1281,69 @@ http 不探、撤回、設定変更リセット、状態ファイル
 fork backend の実走による `wan_monitoring` の検証は
 Joi スキーマのソース確認まで（稼働中の Node backend
 では未実施）。
+2026-12-10 に ED-16 を解決: 設計は phase5-design
+§12.8。原典の裏取り（公式ドキュメント、原典 agent
+ソース、fork backend）: 機能の目的は拠点ごとの安定
+したローカル IP で、LAN サブネットから独立し、常時
+up で、他エッジから到達可能。ユースケースは LAN
+インタフェースが落ちていてもデバイスへ直接アクセス
+できること（Management > Edge Loopback）。原典
+agent のワイヤは通常の `add-interface` で `dev_id`
+が `loopback:<n>` のもの（`fwutils.
+is_loopback_interface` が接頭辞で分類）。
+`get_loopback_interface_id` が `loopback:<n>` を
+VPP ループバックインスタンス 16290+n に写像し
+（予約範囲 16290..=16299、名前 `loop<…>`、範囲外は
+変換失敗）、`create_loopback_instance` で作成、
+`params['addr']` を付け、netplan にも反映する。
+OSPF 広告は汎用の add-interface 規則で、`routing`
+に OSPF が含まれれば `ospf_network_add` が
+`network <アドレス> area <ospf.area（既定
+0.0.0.0）>` を `router ospf` ブロックへ追加する。
+fork backend の管理形状はデバイス文書の
+`edgeLoopbacks[]`（`{name: 必須・最大50文字,
+ip: 必須・IPv4}`）だが、参照先の
+`deviceLogic/edgeLoopback.js` はツリーに存在せず
+（ED-15 と同じ半構築）、golden master にも記載が
+無い（fork の OpenAPI 未宣言フィールド）。fork の
+React 版 DeviceInfo は一覧＋追加＋削除を持ち
+`PUT /devices/{id}` に `{edgeLoopbacks: next}` を
+送る。reflexion の実装: backend は変更なし
+（`update_device` が任意キーをデバイス文書へ
+マージし汎用 CRUD がそのまま運ぶことを確認）。
+型付きの実ギャップだった api-client に
+`EdgeLoopback`（name/ip）と
+`DeviceRequest.edge_loopbacks`（wire 名
+`edgeLoopbacks`）を追加。変換層は `dev_id` 接頭辞で
+`add_edge_loopback` へ dispatch し（原典と同じ
+分類）、`<n>` は 0..=9 でなければ範囲を名指す変換
+エラー。VPP プレーンでは予約インスタンスの
+loopback 作成＋アドレス＋up＋`lcp create`（MAC は
+原典が設定しないので付けない）、Kernel/Cradle
+プレーンでは同名の dummy デバイスを host コマンド
+で作成・アドレス付けし `addr_programmed=false` で
+登録（カーネル所有デバイスと同じ規律）。裸 IP は
+/32（IPv6 は /128）を付け、不正なアドレスは変換
+エラー。OSPF 広告は原典の規則どおりで、`routing`
+の文字列形・配列形の両方を受け、FRR は
+`network <addr> area <area>`、zebra-rs は host 名の
+per-interface area エントリ（AG-05 の local
+announce と同じ形）。インタフェース表に登録される
+ため経路や `add-ospf-interface` から通常どおり解決
+され、sync エンジンの `interface:<dev_id>` キーで
+独立に収束する。remove は対称で、VPP は
+`lcp delete`＋`delete loopback interface`、
+カーネル系は `ip link set down`＋`ip link del`。
+Frontend は Dioxus のデバイス詳細に Interfaces
+タブ／アクション自体が無かったため、「Edge
+loopbacks」節として実装した（完全なデバイス文書
+から型付きで読み、一覧＋追加フォーム＋行削除、
+書き込みは fork と同じ `{edgeLoopbacks: next}` を
+`update_device` で送信）。検証はプレーン毎の変換
+フィクスチャ（VPP インスタンス描画、index／CIDR／
+IPv6 形、範囲外・不正の拒否、カーネル系 dummy
+描画、FRR の network 文（両 routing 形と無指定時の
+非広告）、zebra の area エントリ、remove の対称性）、
+api-client の往復テスト、frontend の wasm check
+まで。実 OSPF 広告と他エッジからの到達性のライブ
+確認は Phase 6（ED-02）の領分。

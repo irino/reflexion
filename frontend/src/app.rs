@@ -28,7 +28,7 @@ use crate::session::{default_store, Session};
 use dioxus::prelude::*;
 use reflexion_api_client::{
     AccessTokenRequest, AccountSelectRequest, ApiError, Client, DeviceCommand, DeviceRequest,
-    LoginRequest, MemberRequest, NotificationsIDPutRequest, OrganizationRequest,
+    EdgeLoopback, LoginRequest, MemberRequest, NotificationsIDPutRequest, OrganizationRequest,
     OrganizationSelectRequest, PathLabelRequest, RegisterRequest, StaticRouteRequest, Token,
     TokenRequest, VerifyAccountRequest,
 };
@@ -1990,8 +1990,8 @@ fn DeviceJsonSection(
     }
 }
 
-/// Device detail extras: apply / delete actions, static routes and
-/// the JSON sub-resources of a device.
+/// Device detail extras: apply / delete actions, static routes,
+/// edge loopbacks and the JSON sub-resources of a device.
 #[component]
 fn DeviceSections(session: Signal<Option<Session>>, active: Session, id: String) -> Element {
     let view = use_context::<Signal<View>>();
@@ -2001,6 +2001,8 @@ fn DeviceSections(session: Signal<Option<Session>>, active: Session, id: String)
     let mut gateway = use_signal(String::new);
     let mut ifname = use_signal(String::new);
     let mut metric = use_signal(String::new);
+    let mut lb_name = use_signal(String::new);
+    let mut lb_ip = use_signal(String::new);
     let client = client_for(&active);
     let routes_client = client.clone();
     let device_id = id.clone();
@@ -2014,6 +2016,30 @@ fn DeviceSections(session: Signal<Option<Session>>, active: Session, id: String)
         }
     });
     expire_session_on_auth_error(session, routes);
+
+    // Edge loopbacks (ED-16) live in the device document's
+    // `edgeLoopbacks` field, which the typed device model
+    // does not carry; the section reads the full document
+    // and parses the field, and writes the whole list back
+    // through the generic device update — the fork's own
+    // DeviceInfo page does the same.
+    let loopbacks_client = client.clone();
+    let device_id = id.clone();
+    let mut loopbacks = use_resource(move || {
+        let mut client = loopbacks_client.clone();
+        let device_id = device_id.clone();
+        async move {
+            let document = client
+                .get_value(&format!("/api/devices/{device_id}"))
+                .await?;
+            let entries = document
+                .get("edgeLoopbacks")
+                .cloned()
+                .unwrap_or(Value::Null);
+            Ok(serde_json::from_value::<Vec<EdgeLoopback>>(entries).unwrap_or_default())
+        }
+    });
+    expire_session_on_auth_error(session, loopbacks);
 
     let apply = {
         let active = active.clone();
@@ -2081,6 +2107,42 @@ fn DeviceSections(session: Signal<Option<Session>>, active: Session, id: String)
                     .await
                 {
                     Ok(_) => routes.restart(),
+                    Err(problem) => message.set(Some(problem.to_string())),
+                }
+            });
+        }
+    };
+
+    let add_loopback = {
+        let active = active.clone();
+        let id = id.clone();
+        move |event: FormEvent| {
+            event.prevent_default();
+            let mut client = client_for(&active);
+            let id = id.clone();
+            let mut next = match &*loopbacks.read() {
+                Some(Ok(list)) => list.clone(),
+                _ => Vec::new(),
+            };
+            next.push(EdgeLoopback {
+                name: Some(lb_name.read().clone()),
+                ip: Some(lb_ip.read().clone()),
+            });
+            message.set(None);
+            spawn(async move {
+                match client
+                    .update_device(
+                        &id,
+                        &DeviceRequest {
+                            edge_loopbacks: Some(next),
+                            ..Default::default()
+                        },
+                        None,
+                        None,
+                    )
+                    .await
+                {
+                    Ok(_) => loopbacks.restart(),
                     Err(problem) => message.set(Some(problem.to_string())),
                 }
             });
@@ -2177,6 +2239,84 @@ fn DeviceSections(session: Signal<Option<Session>>, active: Session, id: String)
                 }
             }
             button { r#type: "submit", "Add route" }
+        }
+        h3 { "Edge loopbacks" }
+        match &*loopbacks.read() {
+            None => rsx! { p { "Loading..." } },
+            Some(Err(problem)) => rsx! { p { class: "error", "{problem}" } },
+            Some(Ok(list)) if list.is_empty() => rsx! { p { "No edge loopbacks." } },
+            Some(Ok(list)) => rsx! {
+                table {
+                    thead {
+                        tr {
+                            th { "Name" }
+                            th { "IP address" }
+                            th {}
+                        }
+                    }
+                    tbody {
+                        for (index, entry) in list.iter().enumerate() {
+                            tr {
+                                key: "{index}",
+                                td { {entry.name.clone().unwrap_or_default()} }
+                                td { {entry.ip.clone().unwrap_or_default()} }
+                                td {
+                                    button { class: "danger",
+                                        onclick: {
+                                            let active = active.clone();
+                                            let device = id.clone();
+                                            let mut next = list.clone();
+                                            next.remove(index);
+                                            move |_| {
+                                                let mut client = client_for(&active);
+                                                let device = device.clone();
+                                                let next = next.clone();
+                                                message.set(None);
+                                                spawn(async move {
+                                                    match client
+                                                        .update_device(
+                                                            &device,
+                                                            &DeviceRequest {
+                                                                edge_loopbacks: Some(next),
+                                                                ..Default::default()
+                                                            },
+                                                            None,
+                                                            None,
+                                                        )
+                                                        .await
+                                                    {
+                                                        Ok(_) => loopbacks.restart(),
+                                                        Err(problem) => {
+                                                            message.set(Some(problem.to_string()))
+                                                        }
+                                                    }
+                                                });
+                                            }
+                                        },
+                                        "Delete"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+        }
+        form { class: "card", onsubmit: add_loopback,
+            h4 { "Add Edge Loopback" }
+            label { "Name"
+                input {
+                    value: "{lb_name}",
+                    oninput: move |event| lb_name.set(event.value()),
+                }
+            }
+            label { "IP address"
+                input {
+                    value: "{lb_ip}",
+                    oninput: move |event| lb_ip.set(event.value()),
+                }
+            }
+            button { r#type: "submit", "Add loopback" }
         }
         DeviceJsonSection {
             session,

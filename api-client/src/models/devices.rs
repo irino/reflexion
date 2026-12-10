@@ -252,6 +252,26 @@ pub struct BandwidthMbps {
     pub rx: Option<f64>,
 }
 
+/// One Edge Loopback entry (ED-16): an always-available
+/// local IP for the device, independent of its LAN/WAN
+/// interfaces' state. The shape is the fork's device
+/// document field (`edgeLoopbacks[]` in its device
+/// model: `name` required, at most 50 characters; `ip`
+/// required, a valid IPv4 address). The golden master
+/// does not declare the field — a fork extension — and
+/// the backend's generic device update carries it
+/// verbatim; on the device, each entry becomes an
+/// `add-interface` request with dev_id `loopback:<n>`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct EdgeLoopback {
+    /// Operator-chosen name for the loopback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The loopback's IPv4 address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip: Option<String>,
+}
+
 /// A network interface of a device.
 ///
 /// Golden master schema: `Interface`. The schema declares no
@@ -711,6 +731,16 @@ pub struct DeviceRequest {
     /// Network interfaces.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interfaces: Option<Vec<Interface>>,
+    /// Edge Loopbacks (ED-16): always-available local
+    /// IPs for the device. A fork extension the golden
+    /// master does not declare; the backend's generic
+    /// device update carries the field verbatim.
+    #[serde(
+        rename = "edgeLoopbacks",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub edge_loopbacks: Option<Vec<EdgeLoopback>>,
     /// Whether device-specific firewall rules are enabled.
     #[serde(
         rename = "deviceSpecificRulesEnabled",
@@ -1081,7 +1111,8 @@ mod tests {
                         "neighbors": [{"ip": "192.168.1.250", "remoteASN": 65002}]},
                 "cpuInfo": {"powerSaving": true, "vppCores": 3},
                 "interfaces": [{"name": "eth0", "type": "WAN", "IPv4": "10.0.0.1",
-                                "IPv4Mask": "24", "metric": 0, "mtu": 1500}]
+                                "IPv4Mask": "24", "metric": 0, "mtu": 1500}],
+                "edgeLoopbacks": [{"name": "mgmt", "ip": "10.100.0.1"}]
             }"#,
         )
         .unwrap();
@@ -1097,11 +1128,16 @@ mod tests {
         assert_eq!(iface.ipv4.as_deref(), Some("10.0.0.1"));
         assert_eq!(iface.metric, Some(serde_json::json!(0)));
 
+        let loopbacks = request.edge_loopbacks.as_ref().unwrap();
+        assert_eq!(loopbacks[0].name.as_deref(), Some("mgmt"));
+        assert_eq!(loopbacks[0].ip.as_deref(), Some("10.100.0.1"));
+
         let value = serde_json::to_value(&request).unwrap();
         assert_eq!(value["isApproved"], true);
         assert_eq!(value["bgp"]["localASN"], "65001");
         assert_eq!(value["cpuInfo"]["vppCores"], 3.0);
         assert_eq!(value["interfaces"][0]["IPv4Mask"], "24");
+        assert_eq!(value["edgeLoopbacks"][0]["ip"], "10.100.0.1");
         assert!(value.get("is_approved").is_none());
     }
 
