@@ -162,12 +162,28 @@ several upstream endpoints that fail their own validation).
 - Resource screens fall into two tiers: fully modelled
   screens (devices, organizations, tokens, members, tunnels,
   path labels, accounts, notifications) and loosely-typed
-  collections shown by name with a raw-JSON detail view
-  (path selection and QoS policies, firewall, IPsec peers,
-  application identifications, VRRP groups, jobs, app store,
-  invoices). The second tier is a deliberate staging choice,
-  not an oversight: the golden master is the authoritative
-  shape for those resources.
+  collections (path selection and QoS policies, firewall,
+  IPsec peers, application identifications, VRRP groups, jobs,
+  app store, invoices) listed by name with a per-field editor
+  (`frontend/src/editor.rs`, FE-02): the modelled fields —
+  names, scalar types, enum values, required markers — come
+  from the golden master, which stays the authoritative shape
+  for those resources. An edit operates on a draft clone of
+  the fetched document and controls mutate only the paths
+  they model, so fields the editor does not model survive an
+  edit round-trip verbatim (the backend is permissive generic
+  CRUD for most of these collections; losing unmodelled fields
+  would be data loss). Subtrees the golden master itself
+  declares free-form (QoS `outbound`/`inbound`, ML/firewall
+  `classification`, a purchased application's `configuration`,
+  job payloads) are edited as JSON inside the structured form,
+  and the raw-JSON document view remains as an advanced
+  fallback. Collections with no write endpoint (jobs, the app
+  store catalog, invoices) get the same form read-only; the
+  catalog additionally offers purchase. Validation is not
+  stricter than the backend's acceptance: required markers
+  are shown, saving is always attempted, and backend errors
+  surface as-is.
 
 ## 4. agent (`edge/agent/`, AGPL-3.0-or-later)
 

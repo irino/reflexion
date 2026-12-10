@@ -29,8 +29,11 @@
 //! [`serde_json::Value`] and marked as such. For loosely-typed
 //! collections a caller renders without modelling, the client
 //! also offers the untyped [`Client::get_value`],
-//! [`Client::list_values`] and [`Client::delete_value`] helpers
-//! (the reference frontend's generic screens use them). The full checklist,
+//! [`Client::list_values`], [`Client::create_value`],
+//! [`Client::update_value`] and [`Client::delete_value`] helpers
+//! (the reference frontend's generic screens and per-field editors
+//! use them, sending whole edited drafts so unmodelled fields
+//! survive). The full checklist,
 //! including every place where the Rust backend's measured
 //! behaviour diverges from the golden master and the client had
 //! to choose, lives in `docs/api-client-coverage.md` in the

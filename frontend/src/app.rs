@@ -18,12 +18,15 @@
 //! - notifications and per-organization notification settings,
 //! - path labels, IPsec peers, device jobs, invoices,
 //! - policy collections (path selection, firewall, QoS,
-//!   application identifications), VRRP groups and the app store.
+//!   application identifications), VRRP groups and the app store,
+//!   each with a per-field editor (see [`crate::editor`]) over the
+//!   loosely-typed documents, plus the raw-JSON fallback view.
 //!
 //! Navigation is a simple in-memory view state rather than a router:
 //! the slice is a reference client for checking backend compatibility, and
 //! deep links are not a requirement yet.
 
+use crate::editor::{self, Collection, FieldKind, FieldSpec, PathSeg, WriteMode};
 use crate::session::{default_store, Session};
 use dioxus::prelude::*;
 use reflexion_api_client::{
@@ -1196,9 +1199,15 @@ fn doc_title(doc: &Value) -> String {
         .to_string()
 }
 
-/// The `_id` of a loosely-typed API document, if present.
-fn doc_id(doc: &Value) -> Option<&str> {
-    doc_str(doc, &["_id"])
+/// The `_id` of a loosely-typed API document, if present. Most
+/// collections use string ids; jobs carry an integer `_id` in the
+/// golden master, so numbers are rendered too.
+fn doc_id(doc: &Value) -> Option<String> {
+    match doc.get("_id")? {
+        Value::String(id) => Some(id.clone()),
+        Value::Number(id) => Some(id.to_string()),
+        _ => None,
+    }
 }
 
 /// Masks a secret for display, keeping only a short prefix.
@@ -1277,7 +1286,7 @@ mod tests {
     fn doc_helpers_pick_identifying_fields() {
         let doc = serde_json::json!({ "_id": "id1", "title": "Hello", "status": "ok" });
         assert_eq!(doc_title(&doc), "Hello");
-        assert_eq!(doc_id(&doc), Some("id1"));
+        assert_eq!(doc_id(&doc), Some("id1".to_string()));
         assert_eq!(doc_str(&doc, &["missing", "status"]), Some("ok"));
         let bare = serde_json::json!({ "_id": "id2" });
         assert_eq!(doc_title(&bare), "id2");
@@ -1304,8 +1313,9 @@ fn JsonView(value: Value) -> Element {
 /// The loosely-typed collections that share one list screen.
 ///
 /// Policies, peers, jobs and store entries have large nested schemas;
-/// the reference UI lists them by name and shows the full document on
-/// demand instead of modelling every property.
+/// they are listed by name and edited through the per-field editors
+/// in [`crate::editor`] (fields from the golden master), with the
+/// raw document still available on demand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DocKind {
     /// IPsec peers (`/api/peers`).
@@ -1347,20 +1357,25 @@ impl DocKind {
         }
     }
 
+    /// The editor collection modelling this screen's documents.
+    fn collection(self) -> Collection {
+        match self {
+            DocKind::Peers => Collection::Peers,
+            DocKind::Jobs => Collection::Jobs,
+            DocKind::MlPolicies => Collection::MlPolicies,
+            DocKind::FirewallPolicies => Collection::FirewallPolicies,
+            DocKind::QosPolicies => Collection::QosPolicies,
+            DocKind::AppIdentifications => Collection::AppIdentifications,
+            DocKind::Vrrp => Collection::Vrrp,
+            DocKind::AppStore => Collection::AppStore,
+            DocKind::PurchasedApps => Collection::PurchasedApps,
+            DocKind::Invoices => Collection::Invoices,
+        }
+    }
+
     /// List endpoint (full `/api/...` path).
     fn path(self) -> &'static str {
-        match self {
-            DocKind::Peers => "/api/peers",
-            DocKind::Jobs => "/api/jobs",
-            DocKind::MlPolicies => "/api/mlpolicies",
-            DocKind::FirewallPolicies => "/api/firewallpolicies",
-            DocKind::QosPolicies => "/api/qosPolicies",
-            DocKind::AppIdentifications => "/api/appidentifications",
-            DocKind::Vrrp => "/api/vrrp",
-            DocKind::AppStore => "/api/appstore",
-            DocKind::PurchasedApps => "/api/appstore/purchased",
-            DocKind::Invoices => "/api/invoices",
-        }
+        self.collection().path()
     }
 
     /// Whether entries can be deleted (`DELETE {path}/{id}`).
@@ -1369,24 +1384,51 @@ impl DocKind {
     }
 }
 
+/// One document open in the editor: its backend id (`None` while
+/// creating) and the document as fetched (the editor clones it into
+/// its draft, so unmodelled fields survive the edit).
+#[derive(Clone, PartialEq)]
+struct Editing {
+    id: Option<String>,
+    doc: Value,
+}
+
 /// Generic list screen for the [`DocKind`] collections: title, a
-/// detail toggle that shows the raw document, and deletion where the
-/// API supports it.
+/// per-field editor for the selected document (FE-02; read-only
+/// detail where the API has no write endpoint), the raw-JSON detail
+/// toggle, creation where the API supports it, purchase on the app
+/// store catalog, and deletion where the API supports it.
 #[component]
 fn DocListScreen(session: Signal<Option<Session>>, active: Session, kind: DocKind) -> Element {
     let mut message = use_signal(|| Option::<String>::None);
     let mut selected = use_signal(|| Option::<Value>::None);
+    let mut editing = use_signal(|| Option::<Editing>::None);
     let client = client_for(&active);
     let mut docs = use_resource(move || {
         let mut client = client.clone();
         async move { client.list_values(kind.path()).await }
     });
     expire_session_on_auth_error(session, docs);
+    let collection = kind.collection();
+    let creatable = collection.write_mode() == WriteMode::CreateUpdate;
 
     rsx! {
         h2 { "{kind.title()}" }
         if let Some(text) = message.read().clone() {
             p { class: "error", "{text}" }
+        }
+        if creatable {
+            div { class: "bar",
+                button {
+                    onclick: move |_| {
+                        editing.set(Some(Editing {
+                            id: None,
+                            doc: Value::Object(Default::default()),
+                        }));
+                    },
+                    "Create"
+                }
+            }
         }
         match &*docs.read() {
             None => rsx! { p { "Loading..." } },
@@ -1413,16 +1455,55 @@ fn DocListScreen(session: Signal<Option<Session>>, active: Session, kind: DocKin
                                     button {
                                         onclick: {
                                             let doc = doc.clone();
+                                            move |_| {
+                                                editing.set(Some(Editing {
+                                                    id: doc_id(&doc),
+                                                    doc: doc.clone(),
+                                                }));
+                                            }
+                                        },
+                                        if collection.write_mode() == WriteMode::ReadOnly { "View" } else { "Edit" }
+                                    }
+                                    button {
+                                        onclick: {
+                                            let doc = doc.clone();
                                             move |_| selected.set(Some(doc.clone()))
                                         },
                                         "JSON"
+                                    }
+                                    if kind == DocKind::AppStore {
+                                        if let Some(id) = doc_id(doc) {
+                                            button {
+                                                onclick: {
+                                                    let active = active.clone();
+                                                    let id = id.clone();
+                                                    move |_| {
+                                                        let mut client = client_for(&active);
+                                                        let id = id.clone();
+                                                        message.set(None);
+                                                        spawn(async move {
+                                                            match client.purchase_application(&id).await {
+                                                                Ok(_) => message.set(Some(
+                                                                    "Purchased; see Installed applications."
+                                                                        .to_string(),
+                                                                )),
+                                                                Err(problem) => {
+                                                                    message.set(Some(problem.to_string()))
+                                                                }
+                                                            }
+                                                        });
+                                                    }
+                                                },
+                                                "Purchase"
+                                            }
+                                        }
                                     }
                                     if kind.deletable() {
                                         if let Some(id) = doc_id(doc) {
                                             button { class: "danger",
                                                 onclick: {
                                                     let active = active.clone();
-                                                    let id = id.to_string();
+                                                    let id = id.clone();
                                                     move |_| {
                                                         let mut client = client_for(&active);
                                                         let path = format!("{}/{}", kind.path(), id);
@@ -1446,10 +1527,378 @@ fn DocListScreen(session: Signal<Option<Session>>, active: Session, kind: DocKin
                         }
                     }
                 }
-                if let Some(doc) = selected.read().clone() {
-                    JsonView { value: doc }
-                }
             },
+        }
+        if let Some(open) = editing.read().clone() {
+            DocEditor {
+                active: active.clone(),
+                kind,
+                editing: open,
+                on_close: move |_| editing.set(None),
+                on_saved: move |_| {
+                    editing.set(None);
+                    docs.restart();
+                },
+            }
+        }
+        if let Some(doc) = selected.read().clone() {
+            JsonView { value: doc }
+        }
+    }
+}
+
+/// Per-field editor for one loosely-typed document (FE-02).
+///
+/// The draft is a clone of the fetched document; controls mutate
+/// only the paths they model, so unmodelled fields are preserved
+/// verbatim on save. The raw-JSON view stays available as an
+/// advanced fallback (applying it replaces the draft). Saving goes
+/// through the api-client's untyped write helpers with the target
+/// computed by [`editor::write_target`]; backend errors are shown
+/// as-is.
+#[component]
+fn DocEditor(
+    active: Session,
+    kind: DocKind,
+    editing: Editing,
+    on_close: EventHandler<()>,
+    on_saved: EventHandler<()>,
+) -> Element {
+    let collection = kind.collection();
+    let draft = use_signal(|| editing.doc.clone());
+    let mut raw_mode = use_signal(|| false);
+    let mut raw_text = use_signal(String::new);
+    let mut message = use_signal(|| Option::<String>::None);
+    let read_only = collection.write_mode() == WriteMode::ReadOnly;
+    let heading = match &editing.id {
+        Some(_) if read_only => format!("{} detail", kind.title()),
+        Some(_) => format!("Edit {}", doc_title(&editing.doc)),
+        None => format!("Create {}", kind.title()),
+    };
+
+    let save = {
+        let active = active.clone();
+        let id = editing.id.clone();
+        move |event: FormEvent| {
+            event.prevent_default();
+            let Some(target) = editor::write_target(collection, &draft.read(), id.as_deref())
+            else {
+                return;
+            };
+            let mut client = client_for(&active);
+            message.set(None);
+            spawn(async move {
+                let result = if target.create {
+                    client.create_value(&target.path, &target.body).await
+                } else {
+                    client.update_value(&target.path, &target.body).await
+                };
+                match result {
+                    Ok(_) => on_saved.call(()),
+                    Err(problem) => message.set(Some(problem.to_string())),
+                }
+            });
+        }
+    };
+
+    rsx! {
+        form { class: "card editor", onsubmit: save,
+            h3 { "{heading}" }
+            if let Some(text) = message.read().clone() {
+                p { class: "error", "{text}" }
+            }
+            div { class: "bar",
+                button {
+                    r#type: "button",
+                    onclick: move |_| {
+                        if *raw_mode.read() {
+                            raw_mode.set(false);
+                        } else {
+                            raw_text.set(
+                                serde_json::to_string_pretty(&*draft.read())
+                                    .unwrap_or_default(),
+                            );
+                            raw_mode.set(true);
+                        }
+                    },
+                    if *raw_mode.read() { "Field editor" } else { "Raw JSON" }
+                }
+                button {
+                    r#type: "button",
+                    onclick: move |_| on_close.call(()),
+                    "Close"
+                }
+            }
+            if *raw_mode.read() {
+                label { "Document (JSON)"
+                    textarea {
+                        class: "json-editor",
+                        rows: "24",
+                        value: "{raw_text}",
+                        readonly: read_only,
+                        oninput: move |event| raw_text.set(event.value()),
+                    }
+                }
+                if !read_only {
+                    button {
+                        r#type: "button",
+                        onclick: {
+                            let mut draft = draft;
+                            move |_| {
+                                match serde_json::from_str::<Value>(&raw_text.read()) {
+                                    Ok(value) if value.is_object() => {
+                                        draft.set(value);
+                                        message.set(None);
+                                        raw_mode.set(false);
+                                    }
+                                    Ok(_) => message.set(Some(
+                                        "The document must be a JSON object.".to_string(),
+                                    )),
+                                    Err(problem) => {
+                                        message.set(Some(format!("Invalid JSON: {problem}")))
+                                    }
+                                }
+                            }
+                        },
+                        "Apply JSON to the form"
+                    }
+                }
+            } else {
+                for spec in collection.fields() {
+                    FieldEditor {
+                        spec: *spec,
+                        draft,
+                        path: vec![PathSeg::key(spec.key)],
+                        read_only: read_only
+                            || !collection.field_editable(&editing.doc, spec.key),
+                    }
+                }
+            }
+            if !read_only {
+                button { r#type: "submit", "Save" }
+            }
+        }
+    }
+}
+
+/// One modelled field's control, bound to `path` in the draft.
+/// Object and object-list fields recurse; scalar controls commit on
+/// change (text on input), and unparseable input leaves the draft
+/// untouched (the control simply keeps showing the draft's value).
+#[component]
+fn FieldEditor(
+    spec: FieldSpec,
+    draft: Signal<Value>,
+    path: Vec<PathSeg>,
+    read_only: bool,
+) -> Element {
+    let mut draft = draft;
+    let label = if spec.required {
+        format!("{} *", spec.label)
+    } else {
+        spec.label.to_string()
+    };
+    let value = editor::get_path(&draft.read(), &path).cloned();
+    match spec.kind {
+        FieldKind::Object(fields) => rsx! {
+            fieldset { class: "editor-group",
+                legend { "{label}" }
+                for field in fields {
+                    FieldEditor {
+                        spec: *field,
+                        draft,
+                        path: {
+                            let mut nested = path.clone();
+                            nested.push(PathSeg::key(field.key));
+                            nested
+                        },
+                        read_only,
+                    }
+                }
+            }
+        },
+        FieldKind::ObjectList(fields) => {
+            let rows = value
+                .as_ref()
+                .and_then(Value::as_array)
+                .map(Vec::len)
+                .unwrap_or(0);
+            rsx! {
+                fieldset { class: "editor-group",
+                    legend { "{label}" }
+                    for index in 0..rows {
+                        fieldset { class: "editor-row",
+                            legend { "{spec.label} {index + 1}" }
+                            for field in fields {
+                                FieldEditor {
+                                    spec: *field,
+                                    draft,
+                                    path: {
+                                        let mut nested = path.clone();
+                                        nested.push(PathSeg::Index(index));
+                                        nested.push(PathSeg::key(field.key));
+                                        nested
+                                    },
+                                    read_only,
+                                }
+                            }
+                            if !read_only {
+                                button {
+                                    r#type: "button",
+                                    class: "danger",
+                                    onclick: {
+                                        let path = path.clone();
+                                        move |_| {
+                                            editor::remove_row(&mut draft.write(), &path, index);
+                                        }
+                                    },
+                                    "Remove"
+                                }
+                            }
+                        }
+                    }
+                    if !read_only {
+                        button {
+                            r#type: "button",
+                            onclick: {
+                                let path = path.clone();
+                                move |_| editor::add_row(&mut draft.write(), &path)
+                            },
+                            "Add {spec.label}"
+                        }
+                    }
+                }
+            }
+        }
+        FieldKind::Bool => {
+            let current = editor::field_text(value.as_ref(), spec.kind);
+            rsx! {
+                label { "{label}"
+                    select {
+                        value: "{current}",
+                        disabled: read_only,
+                        onchange: {
+                            let path = path.clone();
+                            move |event: FormEvent| {
+                                let _ = editor::set_field(
+                                    &mut draft.write(),
+                                    &path,
+                                    spec.kind,
+                                    &event.value(),
+                                );
+                            }
+                        },
+                        option { value: "", "(unset)" }
+                        option { value: "true", "true" }
+                        option { value: "false", "false" }
+                    }
+                }
+            }
+        }
+        FieldKind::Enum(values) => {
+            let current = editor::field_text(value.as_ref(), spec.kind);
+            // A current value outside the spec enum stays selectable
+            // so opening the editor never silently rewrites it.
+            let extra = (!current.is_empty() && !values.contains(&current.as_str()))
+                .then(|| current.clone());
+            rsx! {
+                label { "{label}"
+                    select {
+                        value: "{current}",
+                        disabled: read_only,
+                        onchange: {
+                            let path = path.clone();
+                            move |event: FormEvent| {
+                                let _ = editor::set_field(
+                                    &mut draft.write(),
+                                    &path,
+                                    spec.kind,
+                                    &event.value(),
+                                );
+                            }
+                        },
+                        option { value: "", "(unset)" }
+                        for option_value in values {
+                            option { value: "{option_value}", "{option_value}" }
+                        }
+                        if let Some(extra) = extra {
+                            option { value: "{extra}", "{extra} (current)" }
+                        }
+                    }
+                }
+            }
+        }
+        FieldKind::StringList if editor::string_list_editable(value.as_ref()) => {
+            let current = editor::field_text(value.as_ref(), spec.kind);
+            rsx! {
+                label { "{label}"
+                    textarea {
+                        rows: "3",
+                        value: "{current}",
+                        readonly: read_only,
+                        onchange: {
+                            let path = path.clone();
+                            move |event: FormEvent| {
+                                let _ = editor::set_field(
+                                    &mut draft.write(),
+                                    &path,
+                                    spec.kind,
+                                    &event.value(),
+                                );
+                            }
+                        },
+                    }
+                }
+            }
+        }
+        FieldKind::Json | FieldKind::StringList => {
+            // Free-form subtree (or a string list whose stored shape
+            // is not an array of strings): JSON text, committed on
+            // change; invalid JSON leaves the draft untouched.
+            let current = editor::field_text(value.as_ref(), FieldKind::Json);
+            rsx! {
+                label { "{label}"
+                    textarea {
+                        class: "json-editor",
+                        rows: "6",
+                        value: "{current}",
+                        readonly: read_only,
+                        onchange: {
+                            let path = path.clone();
+                            move |event: FormEvent| {
+                                let _ = editor::set_field(
+                                    &mut draft.write(),
+                                    &path,
+                                    FieldKind::Json,
+                                    &event.value(),
+                                );
+                            }
+                        },
+                    }
+                }
+            }
+        }
+        FieldKind::Text | FieldKind::Number => {
+            let current = editor::field_text(value.as_ref(), spec.kind);
+            rsx! {
+                label { "{label}"
+                    input {
+                        value: "{current}",
+                        readonly: read_only,
+                        onchange: {
+                            let path = path.clone();
+                            move |event: FormEvent| {
+                                let _ = editor::set_field(
+                                    &mut draft.write(),
+                                    &path,
+                                    spec.kind,
+                                    &event.value(),
+                                );
+                            }
+                        },
+                    }
+                }
+            }
         }
     }
 }
@@ -1652,7 +2101,7 @@ fn AccessTokenScreen(session: Signal<Option<Session>>, active: Session) -> Eleme
                                         button { class: "danger",
                                             onclick: {
                                                 let active = active.clone();
-                                                let id = id.to_string();
+                                                let id = id.clone();
                                                 move |_| {
                                                     let mut client = client_for(&active);
                                                     let path = format!("/api/accesstokens/{id}");
@@ -1764,7 +2213,7 @@ fn NotificationList(session: Signal<Option<Session>>, active: Session) -> Elemen
                                         button {
                                             onclick: {
                                                 let active = active.clone();
-                                                let id = id.to_string();
+                                                let id = id.clone();
                                                 move |_| {
                                                     let mut client = client_for(&active);
                                                     let id = id.clone();
@@ -1905,7 +2354,7 @@ fn PathLabelScreen(session: Signal<Option<Session>>, active: Session) -> Element
                                         button { class: "danger",
                                             onclick: {
                                                 let active = active.clone();
-                                                let id = id.to_string();
+                                                let id = id.clone();
                                                 move |_| {
                                                     let mut client = client_for(&active);
                                                     let path = format!("/api/pathlabels/{id}");

@@ -243,7 +243,8 @@ a {
 }
 
 .card input,
-.card select {
+.card select,
+.card textarea {
     padding: 0.5rem 0.6rem;
     border: 1px solid var(--border);
     border-radius: 0.375rem;
@@ -254,7 +255,8 @@ a {
 }
 
 .card input:focus,
-.card select:focus {
+.card select:focus,
+.card textarea:focus {
     border-color: var(--accent);
     outline: 2px solid rgba(11, 107, 203, 0.35);
     outline-offset: 0;
@@ -441,4 +443,36 @@ pre.json {
     tbody th {
         width: auto;
     }
+}
+
+/* ---------- per-field editors (FE-02) ---------- */
+
+.card.editor {
+    max-width: 44rem;
+}
+
+.card textarea {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 0.85rem;
+    font-weight: 400;
+    resize: vertical;
+}
+
+fieldset.editor-group,
+fieldset.editor-row {
+    display: flex;
+    flex-direction: column;
+    gap: 0.8rem;
+    margin: 0;
+    padding: 0.8rem 1rem 1rem;
+    border: 1px solid var(--border-soft);
+    border-radius: 0.5rem;
+}
+
+fieldset.editor-group > legend,
+fieldset.editor-row > legend {
+    padding: 0 0.3rem;
+    font-size: 0.9rem;
+    font-weight: 600;
+    color: var(--muted);
 }

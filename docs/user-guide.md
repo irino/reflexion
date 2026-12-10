@@ -459,9 +459,15 @@ screens the code implements:
 - **Path selection (multilink) policies, QoS policies,
   firewall policies, IPsec peers, application identifications,
   VRRP groups, device jobs, the app store and invoices** are
-  presented as named collections with a raw-JSON detail view —
-  the frontend is deliberately loosely typed for these; the
-  authoritative shapes are the golden master's.
+  presented as named collections with a per-field editor
+  (create / edit / delete where the API supports it; read-only
+  detail for jobs, the app store catalog — which also offers
+  purchase — and invoices). The modelled fields come from the
+  golden master, which remains the authoritative shape; fields
+  the editor does not model are preserved verbatim when you
+  save, free-form subtrees (for example a QoS policy's
+  outbound/inbound objects) are edited as JSON inside the form,
+  and the raw-JSON document view remains available.
 
 ### 4.1 Path selection and quality-based routing
 
@@ -608,6 +614,8 @@ rollback` restores the previous configuration snapshot.
   the plan instead of applied. (The kernel data plane steers
   them at route level — section 4.1 — and QoS is rendered
   as tc HTB trees — section 4.2.)
-- The frontend presents several policy collections (path
-  selection, QoS, firewall, ...) as named lists with raw-JSON
-  detail; rich per-field editors for those are not implemented.
+- The frontend's per-field editors model the golden master's
+  declared fields; subtrees the spec itself leaves free-form
+  (QoS outbound/inbound, policy classification, a purchased
+  application's configuration) are edited as JSON inside the
+  form rather than as individual controls.

@@ -17,8 +17,12 @@
 //!   in-memory elsewhere).
 //! - [`app`] — the Dioxus components: login, devices, organizations,
 //!   tokens and members.
+//! - [`editor`] — the per-field editors for the loosely-typed
+//!   collections (field specs from the golden master, draft editing
+//!   that preserves unmodelled fields).
 
 pub mod app;
+pub mod editor;
 pub mod session;
 
 pub use app::App;

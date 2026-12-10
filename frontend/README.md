@@ -34,11 +34,14 @@ OpenAPI (91 paths):
 - Notifications (list and resolve) and per-organization notification
   settings
 - Path labels (list, create, delete)
-- Loosely-typed collections shown by name with a raw-JSON detail
-  view: IPsec peers, device jobs, path selection (multi-link)
-  policies, firewall policies, QoS policies, application
-  identifications, VRRP groups, the app store catalog, installed
-  applications and invoices
+- Loosely-typed collections shown by name with a per-field editor
+  (fields from the golden master; unmodelled fields are preserved
+  verbatim on save, free-form subtrees are JSON inside the form,
+  and the raw-JSON view remains as a fallback): IPsec peers,
+  device jobs, path selection (multi-link) policies, firewall
+  policies, QoS policies, application identifications, VRRP
+  groups, the app store catalog, installed applications and
+  invoices
 
 Navigation is in-memory state, not a router.
 

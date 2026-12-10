@@ -252,6 +252,32 @@ impl Client {
         }
     }
 
+    /// Creates a loosely-typed document (`POST`, full `/api/...`
+    /// path) and returns the stored document; see
+    /// [`Client::get_value`]. The reference frontend's per-field
+    /// editors send the whole edited draft through here so fields
+    /// the editor does not model survive the round-trip verbatim.
+    pub async fn create_value(
+        &mut self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, ApiError> {
+        self.request_json(reqwest::Method::POST, path, Some(body))
+            .await
+    }
+
+    /// Updates a loosely-typed document (`PUT`, full `/api/...`
+    /// path) and returns the stored document; see
+    /// [`Client::create_value`].
+    pub async fn update_value(
+        &mut self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, ApiError> {
+        self.request_json(reqwest::Method::PUT, path, Some(body))
+            .await
+    }
+
     /// Sends a DELETE request (full `/api/...` path) and discards
     /// the JSON body, if any; see [`Client::get_value`].
     pub async fn delete_value(&mut self, path: &str) -> Result<(), ApiError> {
