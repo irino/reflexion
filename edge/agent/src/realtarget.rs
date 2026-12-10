@@ -394,6 +394,21 @@ pub trait VppApiOps: Send {
         traffic_map: &[(String, String, String)],
         policies: &[QosPolicyIface],
     ) -> Result<(), String>;
+    /// Converges the dataplane's application
+    /// identification (ED-11, design 12.6) to the
+    /// plan's `appid` section: marker and threshold
+    /// policers, classify tables and sessions, and
+    /// the policer-classify attach per interface. An
+    /// empty section converges everything away.
+    /// `policies` supplies the per-interface
+    /// thresholds for the police scopes (the same
+    /// records `qos_converge` consumes).
+    fn appid_converge(
+        &mut self,
+        apps: &[AppIdApp],
+        attaches: &[String],
+        policies: &[QosPolicyIface],
+    ) -> Result<(), String>;
     /// The dataplane's interfaces as
     /// `(sw_if_index, name)` pairs.
     fn sw_interface_dump(&mut self) -> Result<Vec<(u32, String)>, String>;
@@ -444,6 +459,14 @@ pub struct QosPolicyIface {
     /// The queues' DSCP rewrites as `(queue, DSCP
     /// tag)` pairs, in plan order.
     pub queue_dscp: Vec<(String, String)>,
+    /// Whether the plan's `appid` section attaches
+    /// classification on this interface (ED-11): the
+    /// per-(service class, importance) threshold
+    /// policers then supersede the shared
+    /// classification policer, which is not created.
+    /// Set by the section grouping in `exec_vpp_api`,
+    /// never by a plan line.
+    pub classification_attached: bool,
 }
 
 /// `VNET_API_ERROR_ENTRY_ALREADY_EXISTS` (the pinned
@@ -469,6 +492,26 @@ pub struct ProdVppApiOps {
     ikev2_cert_dir: PathBuf,
     qos_applied: HashMap<String, QosApplied>,
     qos_next_map_id: u32,
+    appid_applied: Option<AppIdApplied>,
+}
+
+/// The applied application-identification state
+/// (ED-11), recorded for convergence in the same
+/// in-memory discipline as the QoS records: an agent
+/// restart re-derives it from the next apply (the
+/// policer creation replaces same-named leftovers to
+/// learn their indexes; tables of a previous process
+/// stay behind unattached once the feature is
+/// re-pointed — memory only).
+struct AppIdApplied {
+    /// The desired state as applied.
+    desired: AppIdDesired,
+    /// The classify table indexes, parallel to
+    /// `desired.tables`.
+    table_indexes: Vec<u32>,
+    /// The attached interfaces, with the chain-head
+    /// table index each was attached with.
+    attached: HashMap<String, u32>,
 }
 
 /// One interface's applied QoS state, recorded for
@@ -520,6 +563,7 @@ impl ProdVppApiOps {
             ikev2_cert_dir: PathBuf::from(crate::edge::IKEV2_CERT_DIR),
             qos_applied: HashMap::new(),
             qos_next_map_id: 1,
+            appid_applied: None,
         }
     }
 
@@ -703,6 +747,62 @@ impl ProdVppApiOps {
         }
     }
 
+    /// One binary-API call whose reply carries a u32
+    /// payload after the standard retval (a created
+    /// object's index: `policer_add_del`'s
+    /// `policer_index`, `classify_add_del_table`'s
+    /// `new_table_index`). Returns the raw retval and
+    /// the payload; the caller decides which retvals
+    /// are success.
+    fn call_for_index(&mut self, name: &str, body: &[u8]) -> Result<(i32, u32), String> {
+        let reply = self
+            .client
+            .call(name, body)
+            .map_err(|err| err.to_string())?;
+        let retval = match crate::vppapi::check_retval(&reply, 6) {
+            Ok(()) => 0,
+            Err(VppApiError::Retval(code)) => code,
+            Err(err) => return Err(err.to_string()),
+        };
+        let index = reply
+            .get(10..14)
+            .map(|bytes| u32::from_be_bytes(bytes.try_into().unwrap()))
+            .ok_or_else(|| format!("{name}: reply too short to carry an index"))?;
+        Ok((retval, index))
+    }
+
+    /// Creates one application-identification policer
+    /// and learns its index from the reply. A
+    /// same-named policer left by an earlier agent
+    /// process is deleted and recreated (its index is
+    /// otherwise unlearnable — the API has no
+    /// name-to-index query in this client slice).
+    fn appid_create_policer(
+        &mut self,
+        name: &str,
+        config: &vppgen::PolicerConfig,
+    ) -> Result<u32, String> {
+        let body = vppgen::policer_add_del_body(true, name, config);
+        let (retval, index) = self.call_for_index("policer_add_del", &body)?;
+        match retval {
+            0 => Ok(index),
+            RETVAL_ENTRY_ALREADY_EXISTS => {
+                self.qos_delete_policer(name)?;
+                let (retval, index) = self.call_for_index("policer_add_del", &body)?;
+                if retval == 0 {
+                    Ok(index)
+                } else {
+                    Err(format!(
+                        "policer_add_del: VPP error {retval} recreating policer {name}"
+                    ))
+                }
+            }
+            other => Err(format!(
+                "policer_add_del: VPP error {other} creating policer {name}"
+            )),
+        }
+    }
+
     /// Deletes one policer by name, tolerating its
     /// absence (convergent teardown).
     fn qos_delete_policer(&mut self, name: &str) -> Result<(), String> {
@@ -716,9 +816,15 @@ impl ProdVppApiOps {
     /// DSCP rewrites, marking on the interface, and
     /// the inbound policers at the original's rates.
     /// The classification policer is created with the
-    /// original's parameters; its attach belongs to
-    /// the fork's classifier-ACL chain and is the part
-    /// the converter's note counts as not applied.
+    /// original's parameters — unless the plan's
+    /// `appid` section attaches classification on this
+    /// interface (ED-11), in which case the
+    /// per-(service class, importance) threshold
+    /// policers of the appid convergence supersede it
+    /// and it is not created (a recorded one from an
+    /// earlier apply is removed by the replace path
+    /// below, which treats the flag as part of the
+    /// policy record).
     fn qos_apply_one(
         &mut self,
         traffic_map: &[(String, String, String)],
@@ -739,12 +845,18 @@ impl ProdVppApiOps {
         };
         // The policers are replaced when the inbound
         // parameters moved (or vanished) since the
-        // recorded apply; otherwise the adds below are
-        // convergent re-asserts.
+        // recorded apply, or when the ED-11
+        // classification attach superseded / released
+        // the shared classification policer; otherwise
+        // the adds below are convergent re-asserts.
         let previous_inbound = previous
             .as_ref()
             .and_then(|applied| applied.policy.inbound.clone());
-        if previous_inbound != policy.inbound && previous_inbound.is_some() {
+        let supersede_moved = previous
+            .as_ref()
+            .map(|applied| applied.policy.classification_attached)
+            != Some(policy.classification_attached);
+        if previous_inbound.is_some() && (previous_inbound != policy.inbound || supersede_moved) {
             let applied = previous
                 .as_ref()
                 .expect("an inbound record implies a record");
@@ -764,13 +876,15 @@ impl ProdVppApiOps {
             self.call_checked("policer_add_del", &body, &[RETVAL_ENTRY_ALREADY_EXISTS])?;
             let body = vppgen::policer_input_body(&interface_policer, sw_if_index, true);
             self.call_checked("policer_input", &body, &[])?;
-            let config = vppgen::qos_classification_policer_config(
-                inbound.rx_kbps,
-                inbound.low,
-                inbound.medium,
-            );
-            let body = vppgen::policer_add_del_body(true, &classification_policer, &config);
-            self.call_checked("policer_add_del", &body, &[RETVAL_ENTRY_ALREADY_EXISTS])?;
+            if !policy.classification_attached {
+                let config = vppgen::qos_classification_policer_config(
+                    inbound.rx_kbps,
+                    inbound.low,
+                    inbound.medium,
+                );
+                let body = vppgen::policer_add_del_body(true, &classification_policer, &config);
+                self.call_checked("policer_add_del", &body, &[RETVAL_ENTRY_ALREADY_EXISTS])?;
+            }
         }
         self.qos_applied.insert(
             interface.to_string(),
@@ -1047,6 +1161,113 @@ impl VppApiOps for ProdVppApiOps {
         for (_, policy) in desired {
             self.qos_apply_one(traffic_map, policy)?;
         }
+        Ok(())
+    }
+
+    fn appid_converge(
+        &mut self,
+        apps: &[AppIdApp],
+        attaches: &[String],
+        policies: &[QosPolicyIface],
+    ) -> Result<(), String> {
+        let desired = appid_desired(apps, attaches, policies)?;
+        if self.appid_applied.as_ref().map(|applied| &applied.desired) == Some(&desired) {
+            return Ok(());
+        }
+        // A changed desired state is rebuilt wholesale
+        // (ED-11, design 12.6): a classify table's
+        // chain wiring is fixed at its creation, so
+        // there is no incremental rewire; the state is
+        // small and application changes are
+        // configuration events, so the rebuild is
+        // detach, delete the recorded tables and
+        // policers, and recreate from the desired
+        // state. The record is replaced only on
+        // success, so a failed rebuild is retried by
+        // the next apply (its deletes tolerate absence;
+        // tables a failed attempt created before the
+        // failure stay behind unattached and empty —
+        // memory only, no session points at them and
+        // no interface does).
+        if let Some(applied) = self.appid_applied.take() {
+            for (interface, head) in &applied.attached {
+                if let Ok(sw_if_index) = self.if_index(interface) {
+                    let body =
+                        vppgen::policer_classify_set_interface_body(sw_if_index, *head, false);
+                    self.call_checked("policer_classify_set_interface", &body, &[])?;
+                }
+            }
+            for table_index in applied.table_indexes.iter().rev() {
+                let body =
+                    vppgen::classify_add_del_table_body(false, *table_index, u32::MAX, &[0u8; 32]);
+                self.call_checked("classify_add_del_table", &body, &[RETVAL_NO_SUCH_ENTRY])?;
+            }
+            for (name, _) in &applied.desired.policers {
+                self.qos_delete_policer(name)?;
+            }
+        }
+        if desired.policers.is_empty() && desired.tables.is_empty() {
+            return Ok(());
+        }
+        let mut policer_indexes: HashMap<String, u32> = HashMap::new();
+        for (name, config) in &desired.policers {
+            let index = self.appid_create_policer(name, config)?;
+            policer_indexes.insert(name.clone(), index);
+        }
+        // Tables are created in reverse chain order
+        // per scope: each new table's next-table is
+        // the one created just before it.
+        let mut table_indexes: Vec<u32> = vec![0; desired.tables.len()];
+        let mut scopes: Vec<&str> = Vec::new();
+        for table in &desired.tables {
+            if !scopes.contains(&table.scope.as_str()) {
+                scopes.push(table.scope.as_str());
+            }
+        }
+        for scope in scopes {
+            let mut next = u32::MAX;
+            for (position, table) in desired
+                .tables
+                .iter()
+                .enumerate()
+                .filter(|(_, table)| table.scope == scope)
+                .rev()
+            {
+                let body = vppgen::classify_add_del_table_body(true, u32::MAX, next, &table.mask);
+                let (retval, index) = self.call_for_index("classify_add_del_table", &body)?;
+                if retval != 0 {
+                    return Err(format!(
+                        "classify_add_del_table: VPP error {retval} creating a table for scope {scope}"
+                    ));
+                }
+                table_indexes[position] = index;
+                next = index;
+                for (matched, policer_name) in &table.sessions {
+                    let policer_index = policer_indexes[policer_name];
+                    let body =
+                        vppgen::classify_add_del_session_body(true, index, policer_index, matched);
+                    self.call_checked("classify_add_del_session", &body, &[])?;
+                }
+            }
+        }
+        let mut attached: HashMap<String, u32> = HashMap::new();
+        for (interface, scope) in &desired.attaches {
+            let head_position = desired
+                .tables
+                .iter()
+                .position(|table| &table.scope == scope)
+                .ok_or_else(|| format!("appid: scope {scope} has no tables"))?;
+            let head = table_indexes[head_position];
+            let sw_if_index = self.if_index(interface)?;
+            let body = vppgen::policer_classify_set_interface_body(sw_if_index, head, true);
+            self.call_checked("policer_classify_set_interface", &body, &[])?;
+            attached.insert(interface.clone(), head);
+        }
+        self.appid_applied = Some(AppIdApplied {
+            desired,
+            table_indexes,
+            attached,
+        });
         Ok(())
     }
 
@@ -1379,6 +1600,26 @@ impl VppApiOps for FakeVppApiOps {
             traffic_map.len(),
             policies.len(),
             ifaces.join(",")
+        ))
+    }
+
+    fn appid_converge(
+        &mut self,
+        apps: &[AppIdApp],
+        attaches: &[String],
+        policies: &[QosPolicyIface],
+    ) -> Result<(), String> {
+        let classified: Vec<&str> = policies
+            .iter()
+            .filter(|policy| policy.classification_attached)
+            .map(|policy| policy.interface.as_str())
+            .collect();
+        self.record(format!(
+            "appid_converge apps={} attaches={} policies={} classified={}",
+            apps.len(),
+            attaches.len(),
+            policies.len(),
+            classified.join(",")
         ))
     }
 
@@ -1781,6 +2022,7 @@ fn parse_qos_line(line: &str) -> Result<Option<QosLine>, String> {
                     rx_kbps: number(rx_kbps)?,
                 }),
                 queue_dscp: Vec::new(),
+                classification_attached: false,
             }))))
         }
         ["qos", "policy", name, "interface", interface, "outbound-queue", queue, "limit-percent", _limit, "dscp-rewrite", dscp] => {
@@ -1855,6 +2097,7 @@ fn qos_group(records: &mut Vec<QosPolicyIface>, parsed: QosLine) {
                         interface,
                         inbound: None,
                         queue_dscp: Vec::new(),
+                        classification_attached: false,
                     });
                     records.last_mut().expect("just pushed")
                 }
@@ -1862,6 +2105,294 @@ fn qos_group(records: &mut Vec<QosPolicyIface>, parsed: QosLine) {
             record.queue_dscp.push((queue, dscp));
         }
     }
+}
+
+/// One application of the plan's `appid` section
+/// (ED-11, design 12.6), grouped from its `appid app`
+/// and `appid rule` lines: the (service class,
+/// importance) pair, the DSCP the converter derived
+/// for it through the QoS tables, and its rules in
+/// both match forms.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppIdApp {
+    /// The application id (the wire key).
+    pub id: String,
+    /// The service class name.
+    pub class: String,
+    /// The importance name.
+    pub importance: String,
+    /// The derived DSCP codepoint the application's
+    /// traffic is marked with.
+    pub dscp: u8,
+    /// The application's rules, both forms.
+    pub rules: Vec<AppIdRule>,
+}
+
+/// One `appid rule` line: a prefix matched as
+/// destination (outbound form) or source (the
+/// mirrored return form), with an optional protocol
+/// and port range.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppIdRule {
+    /// True for the destination form, false for the
+    /// source form.
+    pub dst_form: bool,
+    /// The IPv4 prefix (`a.b.c.d/nn`).
+    pub prefix: String,
+    /// The IP protocol number (`None` = any).
+    pub proto: Option<u8>,
+    /// The inclusive port range (`None` = any).
+    pub ports: Option<(u16, u16)>,
+}
+
+/// Parses one `appid` line into the section's
+/// grouping; `Ok(None)` for lines of other families.
+/// A malformed `appid` line is an error, never a
+/// skip. Rule lines append to their application's
+/// record (the `appid app` line precedes them in the
+/// converter's rendering; a rule naming an unknown
+/// application is an error).
+fn parse_appid_line(
+    line: &str,
+    apps: &mut Vec<AppIdApp>,
+    attaches: &mut Vec<String>,
+) -> Result<bool, String> {
+    let toks: Vec<&str> = line.split_whitespace().collect();
+    let err = || format!("vpp api: unparseable plan line `{line}`");
+    match toks.as_slice() {
+        ["appid", "app", id, "class", class, "importance", importance, "dscp", dscp] => {
+            if apps.iter().any(|app| app.id == *id) {
+                return Err(err());
+            }
+            apps.push(AppIdApp {
+                id: id.to_string(),
+                class: class.to_string(),
+                importance: importance.to_string(),
+                dscp: dscp.parse().map_err(|_| err())?,
+                rules: Vec::new(),
+            });
+            Ok(true)
+        }
+        ["appid", "rule", id, form, prefix, "proto", proto, "ports", ports] => {
+            let app = apps.iter_mut().find(|app| app.id == *id).ok_or_else(err)?;
+            let proto = match *proto {
+                "any" => None,
+                other => Some(other.parse().map_err(|_| err())?),
+            };
+            let ports = match *ports {
+                "any" => None,
+                other => {
+                    let (first, last) = other.split_once('-').ok_or_else(err)?;
+                    Some((
+                        first.parse().map_err(|_| err())?,
+                        last.parse().map_err(|_| err())?,
+                    ))
+                }
+            };
+            app.rules.push(AppIdRule {
+                dst_form: *form == "dst",
+                prefix: prefix.to_string(),
+                proto,
+                ports,
+            });
+            Ok(true)
+        }
+        ["appid", "attach", interface] => {
+            attaches.push(interface.to_string());
+            Ok(true)
+        }
+        ["appid", ..] => Err(err()),
+        _ => Ok(false),
+    }
+}
+
+/// Whether a plan line belongs to the `appid` family
+/// (dispatched at section level, not per line).
+fn is_appid_line(line: &str) -> bool {
+    line.split_whitespace().next() == Some("appid")
+}
+
+/// The name of the marker policer for one (service
+/// class, importance) pair (ED-11): deterministic, so
+/// convergence finds its own objects again.
+fn appid_marker_policer_name(class_id: u8, importance_id: u8) -> String {
+    format!("reflexion-appid-mark-{class_id}-{importance_id}")
+}
+
+/// The name of the threshold policer for one pair on
+/// one policy interface (ED-11).
+fn appid_threshold_policer_name(interface: &str, class_id: u8, importance_id: u8) -> String {
+    let folded: String = interface
+        .chars()
+        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
+        .collect();
+    format!("reflexion-appid-{folded}-{class_id}-{importance_id}")
+}
+
+/// One classify table of the desired state: all its
+/// sessions share the table's mask (a classify table
+/// has exactly one), and the tables of one scope
+/// chain in vector order (destination-form tables
+/// first, then source-form).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppIdTable {
+    /// The scope: `mark` (interfaces without a QoS
+    /// policy) or `police:<interface>`.
+    pub scope: String,
+    /// True for destination-form sessions.
+    pub dst_form: bool,
+    /// The table's shared match mask (32 bytes).
+    pub mask: [u8; 32],
+    /// The sessions: (match bytes, policer name).
+    pub sessions: Vec<([u8; 32], String)>,
+}
+
+/// The desired application-identification state
+/// (ED-11), computed purely from the plan's `appid`
+/// section and the QoS policy records — the
+/// production convergence executes exactly this, so
+/// the planning is unit-testable without a dataplane.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AppIdDesired {
+    /// The policers to exist, by name, sorted.
+    pub policers: Vec<(String, vppgen::PolicerConfig)>,
+    /// The classify tables, grouped by scope (vector
+    /// order is chain order within a scope).
+    pub tables: Vec<AppIdTable>,
+    /// The interfaces to attach, with the scope whose
+    /// chain head they take.
+    pub attaches: Vec<(String, String)>,
+}
+
+/// Computes the desired classification state. An
+/// interface named by an `appid attach` line that
+/// also carries a QoS policy record with an inbound
+/// section gets the police scope (its sessions point
+/// at per-interface threshold policers at the
+/// policy's percents); every other attached interface
+/// gets the mark scope (marker policers only — the
+/// marking is the whole outcome where no policy set
+/// thresholds).
+pub fn appid_desired(
+    apps: &[AppIdApp],
+    attaches: &[String],
+    policies: &[QosPolicyIface],
+) -> Result<AppIdDesired, String> {
+    let mut desired = AppIdDesired::default();
+    if apps.is_empty() {
+        return Ok(desired);
+    }
+    // The pairs in play, with their policer names per
+    // scope kind.
+    let mut pairs: Vec<(u8, u8, u8)> = Vec::new(); // (class id, importance id, dscp)
+    for app in apps {
+        let class_id = vppgen::qos_service_class_id(&app.class)
+            .map_err(|err| format!("appid app {}: {err}", app.id))?;
+        let importance_id = vppgen::qos_importance_id(&app.importance)
+            .map_err(|err| format!("appid app {}: {err}", app.id))?;
+        if !pairs.contains(&(class_id, importance_id, app.dscp)) {
+            pairs.push((class_id, importance_id, app.dscp));
+        }
+    }
+    let mut policers: Vec<(String, vppgen::PolicerConfig)> = Vec::new();
+    for (class_id, importance_id, dscp) in &pairs {
+        policers.push((
+            appid_marker_policer_name(*class_id, *importance_id),
+            vppgen::appid_marker_policer_config(*dscp),
+        ));
+    }
+    // The scopes: one mark scope when any attached
+    // interface has no inbound policy, one police
+    // scope per policy interface.
+    let mut scopes: Vec<String> = Vec::new();
+    for interface in attaches {
+        let policy = policies
+            .iter()
+            .find(|policy| &policy.interface == interface)
+            .and_then(|policy| policy.inbound.as_ref());
+        let scope = match policy {
+            Some(inbound) => {
+                for (class_id, importance_id, dscp) in &pairs {
+                    let (percent, never_drop) = match *importance_id {
+                        0 => (inbound.low, false),
+                        1 => (inbound.medium, false),
+                        _ => (inbound.high, true),
+                    };
+                    policers.push((
+                        appid_threshold_policer_name(interface, *class_id, *importance_id),
+                        vppgen::appid_threshold_policer_config(
+                            inbound.rx_kbps,
+                            percent,
+                            *dscp,
+                            never_drop,
+                        ),
+                    ));
+                }
+                format!("police:{interface}")
+            }
+            None => "mark".to_string(),
+        };
+        if !scopes.contains(&scope) {
+            scopes.push(scope.clone());
+        }
+        desired.attaches.push((interface.clone(), scope));
+    }
+    policers.sort_by(|a, b| a.0.cmp(&b.0));
+    policers.dedup_by(|a, b| a.0 == b.0);
+    desired.policers = policers;
+    // Sessions, grouped into tables by (scope, form,
+    // mask).
+    for scope in &scopes {
+        for dst_form in [true, false] {
+            // Sessions grouped by their shared table
+            // mask (a classify table has exactly one),
+            // in mask order.
+            let mut by_mask: BTreeMap<[u8; 32], Vec<([u8; 32], String)>> = BTreeMap::new();
+            for app in apps {
+                let class_id = vppgen::qos_service_class_id(&app.class)
+                    .map_err(|err| format!("appid app {}: {err}", app.id))?;
+                let importance_id = vppgen::qos_importance_id(&app.importance)
+                    .map_err(|err| format!("appid app {}: {err}", app.id))?;
+                let policer = if scope == "mark" {
+                    appid_marker_policer_name(class_id, importance_id)
+                } else {
+                    let interface = scope
+                        .strip_prefix("police:")
+                        .expect("police scope names carry the interface");
+                    appid_threshold_policer_name(interface, class_id, importance_id)
+                };
+                for rule in &app.rules {
+                    if rule.dst_form != dst_form {
+                        continue;
+                    }
+                    for (mask, matched) in vppgen::appid_session_matches(
+                        &rule.prefix,
+                        rule.proto,
+                        rule.ports,
+                        dst_form,
+                    )
+                    .map_err(|err| format!("appid app {}: {err}", app.id))?
+                    {
+                        by_mask
+                            .entry(mask)
+                            .or_default()
+                            .push((matched, policer.clone()));
+                    }
+                }
+            }
+            for (mask, mut sessions) in by_mask {
+                sessions.sort();
+                sessions.dedup();
+                desired.tables.push(AppIdTable {
+                    scope: scope.clone(),
+                    dst_form,
+                    mask,
+                    sessions,
+                });
+            }
+        }
+    }
+    Ok(desired)
 }
 
 /// The LAN NAT loopback's name in a plan: the interface
@@ -2418,6 +2949,10 @@ impl RealTarget {
         // QosPolicyIface).
         let mut qos_map: Vec<(String, String, String)> = Vec::new();
         let mut qos_policies: Vec<QosPolicyIface> = Vec::new();
+        // Application-identification lines (ED-11) are
+        // grouped the same way again (see AppIdApp).
+        let mut appid_apps: Vec<AppIdApp> = Vec::new();
+        let mut appid_attaches: Vec<String> = Vec::new();
         for line in lines {
             match parse_lan_nat_line(line)? {
                 Some(LanNatLine::Src(rule)) => lan_rules.push(rule),
@@ -2445,13 +2980,29 @@ impl RealTarget {
                 Some(other) => qos_group(&mut qos_policies, other),
                 None => {}
             }
+            parse_appid_line(line, &mut appid_apps, &mut appid_attaches)?;
+        }
+        // A policy interface the appid section attaches
+        // classification on has its shared
+        // classification policer superseded by the
+        // per-importance threshold policers (ED-11).
+        if !appid_apps.is_empty() {
+            for policy in &mut qos_policies {
+                if appid_attaches.contains(&policy.interface) {
+                    policy.classification_attached = true;
+                }
+            }
         }
         // ACL definition lines are grouped per tag and
         // replaced once, at the tag's first line; the
         // multilink-owned lines are not dispatched here.
         let mut groups: Vec<(String, Vec<AclRule>)> = Vec::new();
         for line in lines {
-            if is_multilink_owned(line) || is_lan_nat_line(line) || is_qos_line(line) {
+            if is_multilink_owned(line)
+                || is_lan_nat_line(line)
+                || is_qos_line(line)
+                || is_appid_line(line)
+            {
                 continue;
             }
             if let Some((tag, rule)) = AclRule::parse_plan_line(line) {
@@ -2463,7 +3014,11 @@ impl RealTarget {
         }
         let mut replaced: Vec<String> = Vec::new();
         for line in lines {
-            if is_multilink_owned(line) || is_lan_nat_line(line) || is_qos_line(line) {
+            if is_multilink_owned(line)
+                || is_lan_nat_line(line)
+                || is_qos_line(line)
+                || is_appid_line(line)
+            {
                 continue;
             }
             if let Some((tag, _)) = AclRule::parse_plan_line(line) {
@@ -2498,6 +3053,13 @@ impl RealTarget {
             // discipline: a plan with no qos lines
             // converges the recorded QoS state away.
             self.vpp.qos_converge(&qos_map, &qos_policies)?;
+            // The application-identification
+            // convergence follows the QoS one (its
+            // police scopes read the same policy
+            // records; an empty section converges the
+            // recorded classification away).
+            self.vpp
+                .appid_converge(&appid_apps, &appid_attaches, &qos_policies)?;
         }
         Ok(())
     }
@@ -3271,6 +3833,17 @@ mod tests {
             self.sync_log(before);
             out
         }
+        fn appid_converge(
+            &mut self,
+            apps: &[AppIdApp],
+            attaches: &[String],
+            policies: &[QosPolicyIface],
+        ) -> Result<(), String> {
+            let before = self.inner.calls.len();
+            let out = self.inner.appid_converge(apps, attaches, policies);
+            self.sync_log(before);
+            out
+        }
         fn sw_interface_dump(&mut self) -> Result<Vec<(u32, String)>, String> {
             let before = self.inner.calls.len();
             let out = self.inner.sw_interface_dump();
@@ -3568,6 +4141,14 @@ mod tests {
             policies: &[QosPolicyIface],
         ) -> Result<(), String> {
             self.inner.qos_converge(traffic_map, policies)
+        }
+        fn appid_converge(
+            &mut self,
+            apps: &[AppIdApp],
+            attaches: &[String],
+            policies: &[QosPolicyIface],
+        ) -> Result<(), String> {
+            self.inner.appid_converge(apps, attaches, policies)
         }
         fn sw_interface_dump(&mut self) -> Result<Vec<(u32, String)>, String> {
             self.inner.sw_interface_dump()
@@ -4259,6 +4840,17 @@ mod tests {
             ) -> Result<(), String> {
                 self.0.lock().unwrap().qos_converge(traffic_map, policies)
             }
+            fn appid_converge(
+                &mut self,
+                apps: &[AppIdApp],
+                attaches: &[String],
+                policies: &[QosPolicyIface],
+            ) -> Result<(), String> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .appid_converge(apps, attaches, policies)
+            }
             fn sw_interface_dump(&mut self) -> Result<Vec<(u32, String)>, String> {
                 self.0.lock().unwrap().sw_interface_dump()
             }
@@ -4407,6 +4999,17 @@ mod tests {
             ) -> Result<(), String> {
                 self.0.lock().unwrap().qos_converge(traffic_map, policies)
             }
+            fn appid_converge(
+                &mut self,
+                apps: &[AppIdApp],
+                attaches: &[String],
+                policies: &[QosPolicyIface],
+            ) -> Result<(), String> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .appid_converge(apps, attaches, policies)
+            }
             fn sw_interface_dump(&mut self) -> Result<Vec<(u32, String)>, String> {
                 self.0.lock().unwrap().sw_interface_dump()
             }
@@ -4459,6 +5062,357 @@ mod tests {
         };
         let err = target.apply_full(&plan).unwrap_err();
         assert!(err.contains("unparseable"), "{err}");
+    }
+
+    #[test]
+    fn appid_lines_dispatch_to_the_section_convergence() {
+        struct SharedOps(Arc<Mutex<FakeVppApiOps>>);
+        impl VppApiOps for SharedOps {
+            fn acl_replace(&mut self, tag: &str, rules: &[AclRule]) -> Result<u32, String> {
+                self.0.lock().unwrap().acl_replace(tag, rules)
+            }
+            fn acl_apply(&mut self, interface: &str, tag: &str) -> Result<(), String> {
+                self.0.lock().unwrap().acl_apply(interface, tag)
+            }
+            fn nat44_interface_feature(&mut self, feature: &Nat44Feature) -> Result<(), String> {
+                self.0.lock().unwrap().nat44_interface_feature(feature)
+            }
+            fn nat44_static_mapping(&mut self, mapping: &Nat44Mapping) -> Result<(), String> {
+                self.0.lock().unwrap().nat44_static_mapping(mapping)
+            }
+            fn ikev2(&mut self, op: &Ikev2Op) -> Result<(), String> {
+                self.0.lock().unwrap().ikev2(op)
+            }
+            fn vrrp_vr(&mut self, vr: &VrrpVr) -> Result<(), String> {
+                self.0.lock().unwrap().vrrp_vr(vr)
+            }
+            fn lan_nat_converge(
+                &mut self,
+                rules: &[LanNatRule],
+                loopback: Option<&str>,
+            ) -> Result<(), String> {
+                self.0.lock().unwrap().lan_nat_converge(rules, loopback)
+            }
+            fn qos_converge(
+                &mut self,
+                traffic_map: &[(String, String, String)],
+                policies: &[QosPolicyIface],
+            ) -> Result<(), String> {
+                self.0.lock().unwrap().qos_converge(traffic_map, policies)
+            }
+            fn appid_converge(
+                &mut self,
+                apps: &[AppIdApp],
+                attaches: &[String],
+                policies: &[QosPolicyIface],
+            ) -> Result<(), String> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .appid_converge(apps, attaches, policies)
+            }
+            fn sw_interface_dump(&mut self) -> Result<Vec<(u32, String)>, String> {
+                self.0.lock().unwrap().sw_interface_dump()
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let ops = Arc::new(Mutex::new(FakeVppApiOps::default()));
+        let mut target = make_target(
+            dir.path(),
+            boxed(FakeRunner::new()),
+            Box::new(SharedOps(ops.clone())),
+            DataPlane::VppDpdk,
+        );
+        // A QoS policy for the WAN interface plus the
+        // appid section attaching classification on it:
+        // the convergence receives both, and the policy
+        // record carries the classification flag (its
+        // shared classification policer is superseded).
+        let plan = EdgePlan {
+            vpp_api: vec![
+                "qos policy gold interface GigabitEthernet0/8/0 inbound-policer high 90 medium 70 low 50 rx-kbps 200000"
+                    .to_string(),
+                "appid app dns class low-latency importance high dscp 34".to_string(),
+                "appid rule dns dst 8.8.8.8/32 proto 6 ports 53-53".to_string(),
+                "appid rule dns src 8.8.8.8/32 proto 6 ports 53-53".to_string(),
+                "appid attach GigabitEthernet0/8/0".to_string(),
+            ],
+            ..Default::default()
+        };
+        target.apply_full(&plan).unwrap();
+        let calls = ops.lock().unwrap().calls.clone();
+        assert!(
+            calls.contains(
+                &"appid_converge apps=1 attaches=1 policies=1 classified=GigabitEthernet0/8/0"
+                    .to_string()
+            ),
+            "{calls:?}"
+        );
+        // An empty plan still converges (the delete
+        // path), with no classification flag anywhere.
+        target.apply_full(&EdgePlan::default()).unwrap();
+        let calls = ops.lock().unwrap().calls.clone();
+        assert!(
+            calls.contains(&"appid_converge apps=0 attaches=0 policies=0 classified=".to_string()),
+            "{calls:?}"
+        );
+        // A malformed appid line is an error, never a
+        // silent skip.
+        let plan = EdgePlan {
+            vpp_api: vec!["appid rule dns dst".to_string()],
+            ..Default::default()
+        };
+        let err = target.apply_full(&plan).unwrap_err();
+        assert!(err.contains("unparseable"), "{err}");
+    }
+
+    #[test]
+    fn appid_grouping_parses_apps_rules_and_attaches() {
+        let mut apps: Vec<AppIdApp> = Vec::new();
+        let mut attaches: Vec<String> = Vec::new();
+        // A rule before its app line is an error.
+        assert!(parse_appid_line(
+            "appid rule dns dst 8.8.8.8/32 proto 6 ports 53-53",
+            &mut apps,
+            &mut attaches
+        )
+        .is_err());
+        parse_appid_line(
+            "appid app dns class low-latency importance high dscp 34",
+            &mut apps,
+            &mut attaches,
+        )
+        .unwrap();
+        parse_appid_line(
+            "appid rule dns dst 8.8.8.8/32 proto 6 ports 53-53",
+            &mut apps,
+            &mut attaches,
+        )
+        .unwrap();
+        parse_appid_line(
+            "appid rule dns src 8.8.8.8/32 proto any ports any",
+            &mut apps,
+            &mut attaches,
+        )
+        .unwrap();
+        parse_appid_line(
+            "appid attach GigabitEthernet0/8/0",
+            &mut apps,
+            &mut attaches,
+        )
+        .unwrap();
+        // Other families are not this parser's business.
+        assert!(!parse_appid_line(
+            "qos traffic-map default low bestEffortQueue",
+            &mut apps,
+            &mut attaches
+        )
+        .unwrap());
+        assert_eq!(
+            apps,
+            vec![AppIdApp {
+                id: "dns".to_string(),
+                class: "low-latency".to_string(),
+                importance: "high".to_string(),
+                dscp: 34,
+                rules: vec![
+                    AppIdRule {
+                        dst_form: true,
+                        prefix: "8.8.8.8/32".to_string(),
+                        proto: Some(6),
+                        ports: Some((53, 53)),
+                    },
+                    AppIdRule {
+                        dst_form: false,
+                        prefix: "8.8.8.8/32".to_string(),
+                        proto: None,
+                        ports: None,
+                    },
+                ],
+            }]
+        );
+        assert_eq!(attaches, vec!["GigabitEthernet0/8/0".to_string()]);
+    }
+
+    #[test]
+    fn appid_desired_builds_mark_and_police_scopes() {
+        let apps = vec![
+            AppIdApp {
+                id: "dns".to_string(),
+                class: "low-latency".to_string(),
+                importance: "high".to_string(),
+                dscp: 34,
+                rules: vec![
+                    AppIdRule {
+                        dst_form: true,
+                        prefix: "8.8.8.8/32".to_string(),
+                        proto: Some(6),
+                        ports: Some((53, 53)),
+                    },
+                    AppIdRule {
+                        dst_form: false,
+                        prefix: "8.8.8.8/32".to_string(),
+                        proto: Some(6),
+                        ports: Some((53, 53)),
+                    },
+                ],
+            },
+            AppIdApp {
+                id: "voice".to_string(),
+                class: "telephony".to_string(),
+                importance: "low".to_string(),
+                dscp: 46,
+                rules: vec![
+                    AppIdRule {
+                        dst_form: true,
+                        prefix: "10.0.0.0/24".to_string(),
+                        proto: None,
+                        ports: None,
+                    },
+                    AppIdRule {
+                        dst_form: false,
+                        prefix: "10.0.0.0/24".to_string(),
+                        proto: None,
+                        ports: None,
+                    },
+                ],
+            },
+        ];
+        let attaches = vec![
+            "GigabitEthernet0/8/0".to_string(),
+            "GigabitEthernet0/9/0".to_string(),
+        ];
+        let policies = vec![QosPolicyIface {
+            policy: "gold".to_string(),
+            interface: "GigabitEthernet0/8/0".to_string(),
+            inbound: Some(QosInbound {
+                high: 90,
+                medium: 70,
+                low: 50,
+                rx_kbps: 200_000,
+            }),
+            queue_dscp: Vec::new(),
+            classification_attached: true,
+        }];
+        let desired = appid_desired(&apps, &attaches, &policies).unwrap();
+        // Policers: two markers + two thresholds on
+        // the policy interface.
+        let names: Vec<&str> = desired
+            .policers
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "reflexion-appid-GigabitEthernet0-8-0-0-0",
+                "reflexion-appid-GigabitEthernet0-8-0-5-2",
+                "reflexion-appid-mark-0-0",
+                "reflexion-appid-mark-5-2",
+            ]
+        );
+        let config = |name: &str| &desired.policers.iter().find(|(n, _)| n == name).unwrap().1;
+        // Voice (low) on the WAN: 50% of 200 Mbps,
+        // over-rate drops. DNS (high): never drops.
+        assert_eq!(
+            config("reflexion-appid-GigabitEthernet0-8-0-0-0").cir_kbps,
+            100_000
+        );
+        assert_eq!(
+            config("reflexion-appid-GigabitEthernet0-8-0-0-0").exceed,
+            vppgen::POLICER_ACTION_DROP
+        );
+        assert_eq!(
+            config("reflexion-appid-GigabitEthernet0-8-0-5-2").exceed,
+            vppgen::POLICER_ACTION_MARK_AND_TRANSMIT
+        );
+        assert_eq!(config("reflexion-appid-mark-5-2").conform_dscp, 34);
+        // Attaches: the WAN takes the police scope, the
+        // LAN the mark scope.
+        assert_eq!(
+            desired.attaches,
+            vec![
+                (
+                    "GigabitEthernet0/8/0".to_string(),
+                    "police:GigabitEthernet0/8/0".to_string()
+                ),
+                ("GigabitEthernet0/9/0".to_string(), "mark".to_string()),
+            ]
+        );
+        // Tables: per scope and form, grouped by mask.
+        // The DNS rule's mask (proto + /32 + port)
+        // differs from the voice rule's (address only),
+        // so each scope/form has two tables.
+        for scope in ["mark", "police:GigabitEthernet0/8/0"] {
+            for dst_form in [true, false] {
+                let tables: Vec<&AppIdTable> = desired
+                    .tables
+                    .iter()
+                    .filter(|table| table.scope == scope && table.dst_form == dst_form)
+                    .collect();
+                assert_eq!(tables.len(), 2, "{scope} dst={dst_form}");
+            }
+        }
+        // The mark scope's DNS session points at the
+        // marker policer; the police scope's at the
+        // threshold policer; the match bytes are the
+        // classify layout of the rule.
+        let (mask, matched) =
+            vppgen::appid_session_matches("8.8.8.8/32", Some(6), Some((53, 53)), true).unwrap()[0];
+        let mark_table = desired
+            .tables
+            .iter()
+            .find(|table| table.scope == "mark" && table.dst_form && table.mask == mask)
+            .unwrap();
+        assert_eq!(
+            mark_table.sessions,
+            vec![(matched, "reflexion-appid-mark-5-2".to_string())]
+        );
+        let police_table = desired
+            .tables
+            .iter()
+            .find(|table| {
+                table.scope == "police:GigabitEthernet0/8/0" && table.dst_form && table.mask == mask
+            })
+            .unwrap();
+        assert_eq!(
+            police_table.sessions,
+            vec![(
+                matched,
+                "reflexion-appid-GigabitEthernet0-8-0-5-2".to_string()
+            )]
+        );
+        // No applications: no desired state at all.
+        assert_eq!(
+            appid_desired(&[], &attaches, &policies).unwrap(),
+            AppIdDesired::default()
+        );
+    }
+
+    #[test]
+    fn prod_appid_converge_tolerates_empty_and_fails_at_the_socket() {
+        let mut ops = ProdVppApiOps::new("/nonexistent/api.sock");
+        // Nothing desired, nothing recorded: a no-op.
+        ops.appid_converge(&[], &[], &[]).unwrap();
+        // A desired application fails at interface
+        // resolution against the dead socket — never
+        // with a placeholder.
+        let apps = vec![AppIdApp {
+            id: "dns".to_string(),
+            class: "low-latency".to_string(),
+            importance: "high".to_string(),
+            dscp: 34,
+            rules: vec![AppIdRule {
+                dst_form: true,
+                prefix: "8.8.8.8/32".to_string(),
+                proto: Some(6),
+                ports: Some((53, 53)),
+            }],
+        }];
+        let err = ops
+            .appid_converge(&apps, &["GigabitEthernet0/8/0".to_string()], &[])
+            .unwrap_err();
+        assert!(!err.contains("pending"), "{err}");
     }
 
     #[test]
@@ -4522,6 +5476,7 @@ mod tests {
                 rx_kbps: 100_000,
             }),
             queue_dscp: Vec::new(),
+            classification_attached: false,
         };
         let err = ops.qos_converge(&[], &[policy]).unwrap_err();
         assert!(!err.contains("fork-only"), "{err}");
@@ -4563,6 +5518,17 @@ mod tests {
                 policies: &[QosPolicyIface],
             ) -> Result<(), String> {
                 self.0.lock().unwrap().qos_converge(traffic_map, policies)
+            }
+            fn appid_converge(
+                &mut self,
+                apps: &[AppIdApp],
+                attaches: &[String],
+                policies: &[QosPolicyIface],
+            ) -> Result<(), String> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .appid_converge(apps, attaches, policies)
             }
             fn sw_interface_dump(&mut self) -> Result<Vec<(u32, String)>, String> {
                 self.0.lock().unwrap().sw_interface_dump()

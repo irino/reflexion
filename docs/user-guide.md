@@ -537,12 +537,18 @@ realtime queue capped at its limit percent, the data queues
 sharing the rate by their weights), classification filters
 that select a queue by the packet's DSCP and mark that DSCP
 on egress, and an ingress policer capping the interface at
-its RX rate. Two pieces have no kernel equivalent and are
-counted in the plan's notes instead of applied: the traffic
-map itself (service class + importance are
-traffic-identification metadata) and the per-importance
-inbound thresholds. The full mapping is design 12.3 in
-`docs/edge/phase5/phase5-design.md`.
+its RX rate. When the configuration also carries application
+identifications, the agent classifies traffic by their rules
+and marks each application's DSCP — derived from its service
+class and importance through the traffic map and the queues'
+DSCP rewrites — so the trees above consume the marks; the
+per-importance inbound thresholds then apply to the
+classified traffic (an nftables ladder on the kernel planes,
+per-importance policers on the VPP planes). Without
+application identifications, the traffic map and the
+thresholds have nothing to act on and are counted in the
+plan's notes instead of applied. The full mapping is designs
+12.3 and 12.6 in `docs/edge/phase5/phase5-design.md`.
 
 ## 5. Operational notes
 

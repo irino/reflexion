@@ -7,7 +7,7 @@
 - 目標: Phase 4 の Rust agent が受け取る sync-device の設定一式を、実機の VPP／FRR／Linux に適用できるようにする。現行 flexiEdge（Python agent＋改造 VPP＋FRR）と管理面の互換を保ちつつ、agent を Rust 単一バイナリに置き換える。
 - 対象外（今回の Phase 5 スコープ外）:
   - SRv6（2026-12-01 本人決定で先送り。zebra-rs の seg6／nexthop オブジェクト経路と linux-cp の変換範囲の検証は将来課題）
-  - アプリケーション識別（データプレーンの外、agent 側の分類＋マーキングとして別途設計）
+  - アプリケーション識別（当初は対象外。データプレーンの外＝agent 側の分類＋マーキングとして、§12.6 で設計・実装した（ED-11、パッチ64））
   - データプレーン選択式の他プレーン（kernel／cradle／VPP+AF_XDP）の実装。ただし変換層はプレーン差し替え可能な境界で切る（§4）
 
 ## 2. 稼働構成（Ubuntu 26.04）
@@ -459,11 +459,11 @@ phase5-dataplane-comparison.md（読み取り要点1・2）と zebra-rs の
 | add-route／add-ospf／add-ospf-interface／add-routing-bgp／add-routing-filter／add-routing-general | **ネイティブ（制御プレーン）**: zebra-rs の経路そのものが gRPC tee で cradle に届く | 形は制御プレーン側の既存描画（zebra YAML）。zebra-rs に無い葉は従来どおり理由付きで落とす |
 | add-firewall-policy | ハイブリッド: ホスト nftables ＋ 開示注記（ルール数つき） | cradle の policy ステージは k8s 寄りで flexiWAN 等価は未検証（比較ドキュメント） |
 | add-lan-nat-policy | ハイブリッド: ホスト nftables ＋ 開示注記（ルール数つき） | cradle の NAT はルータ用途では未成熟（比較ドキュメント要点2） |
-| add-qos-policy／add-qos-traffic-map | ハイブリッド: tc HTB（§12.3） | トラフィックマップは数えて注記（ED-11） |
+| add-qos-policy／add-qos-traffic-map | ハイブリッド: tc HTB（§12.3） | トラフィックマップは §12.6 の識別導出が消費する。識別の無い集合では数えて注記（パッチ64 で更新） |
 | add-multilink-policy | **注記のみ（ED-08 の残件）** | 操舵には zebra-rs の RIB／設定文書への agent 専有の書き込み経路が要るが、文書は sync エンジンが所有し（二重の書き手になる）、zebra-rs の設定モデルに品質駆動のネクストホップ選択の面は無い。解除条件: zebra-rs／cradle に操舵の面（tee 経由の SR ポリシー等）が生まれるか、sync エンジン所有の注入経路が設計されること |
 | add-dhcp-config | プレーン非依存: ホストサービスの設定 | 従来どおり |
 | add-vrrp-group | 数えて未生成（全カーネル系プレーン共通） | cradle では仮想 MAC と XDP attach の干渉が未検証（比較ドキュメント） |
-| アプリ識別（add-application 等） | どのプレーンでも未設計 | ED-11 |
+| add-application／remove-application | ハイブリッド: ホスト nftables 分類（§12.6） | cradle の eBPF 転送は netfilter forward フックを通らない可能性があり、その場合はホスト転送分にのみ効く（firewall と同じ留保）。パッチ64 で ED-11 解決 |
 
 SRv6 の扱い（ED-09 の縮小）: zebra-rs のネイティブモデルは
 SRv6 を含む（ロケータ、EVPN over SRv6 の encapsulation）が、
@@ -612,3 +612,164 @@ terminate の規律、証明書が profile 適用前に書かれる
 ことの順序）まで。実 strongSwan での交渉や実 charon への
 ロードはこの環境では不可で、実機確認は ED-02／Phase 6
 に残る（交渉したとは主張しない）。
+
+### 12.6 アプリケーション識別（2026-12-10、パッチ64 / ED-11）
+
+原典の裏取り（flexiagent-src と fork backend）:
+
+- agent 側の実体は `fw_traffic_identification.py` の
+  識別 DB（traffic_id／category／serviceClass／importance の
+  sqlite dict 群）と `fwtranslate_add_application.py`。
+  アプリ毎に ACL を2本（宛先形 `fw_app_rule_<id>` と
+  逆向き形 `..._reverse`）作り、serviceClass／importance を
+  ACL の user 属性に載せ、fork 専用 API
+  `classifier_acls_set_acls`（acl_list_id 0）で分類器に
+  並べる。分類ポリサの attach も fork 専用
+  （`classifier_acls_set_interface_policer`）で、§11.8 の
+  とおり上流に同名義の受け口は無い。
+- ルール形状は backend モデル（`appIdentifications.js`）の
+  `{ip, ports, protocol}` で、検証は IPv4＋マスク／ポート
+  範囲文字列／protocol は tcp・udp・空のみ。FQDN ルールは
+  agent のリゾルバスレッドが解決し、解決済み IP を
+  `update_traffic_identification_ips` で DB に差し戻す
+  （＝動的 IP ルール更新パスは agent 内部の経路）。
+- backend がデバイスに送るのは組織の全リスト
+  （`{applications: [...]}`、appIdentification.js の
+  `apply()`）。remove 側は実質送られない（opDevices は
+  常に空）。更新は「新しい全リストの add-application」で、
+  agent のルータ API が保存済み集合の模擬 remove を前に
+  挿入する置換意味論である。ポリシー導入時は
+  add-application が各ポリシー verb の前に前置される。
+
+reflexion の設計（記録済みの立場の実装）: fork の属性
+プラミング（ACL user 属性→分類器→QoS バッファメタデータ）
+は複製しない。分類＋マーキングのループを reflexion 自前の
+機械の中で閉じる:
+
+1. 分類: アプリの IP ルール（宛先形＋送信元形の両形、
+   原典の2本の ACL に対応）でトラフィックを同定する。
+2. マーキング: マークする DSCP は (serviceClass,
+   importance) から既存 QoS テーブル経由で導出する —
+   traffic map でキューを引き、キューの dscp-rewrite を
+   引く（egress map のスロット導出と同一。マップに無い
+   組は bestEffortQueue、rewrite が無いキューは CS0）。
+3. 消費: VPP では egress map／qos_mark（パッチ47で適用
+   済み）が、カーネルでは DSCP キーの HTB 分類
+   （パッチ60）が、付けられたマークをそのまま消費する。
+
+変換層: `add-application` は最新の verb が集合全体を
+置換し（上記の更新パスそのもの。sync エンジンの
+incremental 経路でも singleton として upsert される）、
+`remove-application` は集合を空にする。描画は `finish()`
+に遅延する（導出が読む QoS 状態は verb 順に依らないため）。
+FQDN ルールは数えて注記する（reflexion にリゾルバ
+サブシステムは無く、`fqdn_resolver.*` は daemonconf が
+起動失敗にする既存方針と一致）。未知の serviceClass／
+importance は DSCP を導出できないため、そのアプリの
+ルールを数えて注記する（backend スキーマが serviceClass
+を自由文字列とする以上、エラーにはしない）。不正な
+ip／ports／protocol は変換エラー（backend も同じ
+フィールドを検証しており、契約外は推測しない）。
+
+VPP プレーン（上流 classify プラグインのみ）:
+
+- attach は `policer_classify_set_interface`、分類は
+  IPv4 classify テーブル＋セッション。セッションの
+  hit-next index がポリサ index を運ぶ（CLI 文法
+  `classify session ... policer-hit-next <policer_name>` と
+  `vnet_classify.h` の `unformat_policer_next_index`
+  登録で裏取り。classify／policer のメッセージ CRC は
+  ピン版数ツリー 26.06／27.02 で同一:
+  classify_add_del_table 0x6849e39e、
+  classify_add_del_session 0xf20879f0、
+  policer_classify_set_interface 0xde7ad708、
+  policer_add_del 0x2b31dd38）。
+- classify テーブルは mask を1つしか持てないため、
+  テーブルは mask 形状毎に作り、宛先形→送信元形の順に
+  miss チェーンでつなぐ。ポート範囲は classify に範囲の
+  符号化が無いため、16ビットポートフィールド上の
+  dyadic ブロック（value/mask）へ厳密に分解する
+  （1範囲＝最大で十数セッション、近似はしない）。
+- ポリサは2系統。(a) マーカーポリサ: (class, importance)
+  組毎に1つ、全アクション mark-and-transmit（導出 DSCP）。
+  レートは結果に無関係（全アクションが同じマーク）なため
+  10 Gbps 固定。(b) 閾値ポリサ: QoS ポリシーのある
+  インタフェース×組毎に1つ、1R2C でレート＝RX×その
+  重要度の閾値％、conform は mark-and-transmit、超過は
+  low／medium が drop、high は落とさない（原典の規則
+  そのまま）。ポリシーの無いインタフェースはマーカ
+  系統のみ（マークが成果の全て）。
+- 消費者の配線: QoS ポリシー record に
+  classification_attached が立つインタフェースでは、
+  共有分類ポリサ（パッチ47が「作成のみ・attach は計数」
+  とした 2R3C）は作らない（閾値ポリサ群が置き換える）。
+  パッチ47の attach 計数は、識別が描画された集合では
+  「per-importance 形で適用」に変わり、描画されない
+  集合では従来どおり数えて開示する。会計の差異は残る:
+  原典は分類トラフィック全体を1つの 2R3C で色付けするが、
+  reflexion は組毎の 1R2C で数える（集約の色判定は
+  再現しない。注記で開示）。
+- attach 先は LAN／WAN インタフェース。原典はトンネル
+  インタフェースにも attach する（復号後の内側が
+  見える）が、reflexion はトンネル数を数えて注記し、
+  描画しない（外向きの内側はカプセル化前に LAN/WAN で
+  分類される）。
+- 収束（`VppApiOps::appid_converge`）: desired 状態は
+  純粋計算（`appid_desired`）し、記録と異なれば全体を
+  再構築する（テーブルのチェーン配線は作成時にしか
+  決められないため、増分再配線はしない。識別の変更は
+  設定イベントであり、状態は小さい）。agent 再起動時は
+  同名ポリサを付け替えて index を学ぶ（名前→index の
+  照会は client 切片に無い）。再構築の途中失敗で残った
+  テーブルは attach されずセッションも無く、メモリのみ
+  を占める（次回 apply の再構築が新しいチェーンに
+  feature を向け直す）。
+
+カーネル系プレーン（Kernel／Cradle）:
+
+- 管理テーブル `ip reflexion` に専用チェーン
+  `classify`（forward フック、priority -10＝フィルタ
+  チェーンより前）を置く。ルール毎に宛先形／送信元形で
+  `ip dscp set <導出値>` と `meta mark set
+  <0x100|importance id>` を発行する（mark はこの
+  トラバーサル内でのみ有効な分類フラグ＋重要度）。
+  マーキングがフィルタの判定より前にあるため、egress の
+  tc HTB（DSCP キー）がマークを消費できる。
+- 色ラダー（分類ポリサのカーネル形）: QoS ポリシーの
+  インタフェース毎に、分類済みトラフィック全体を数える
+  共有 limit カウンタ2本（low／medium のレート＝RX×閾値％、
+  バーストは原典のポリサ規則）が mark に色ビットを立て、
+  重要度キーで drop する（low は low 超過で、medium は
+  medium 超過で、high は落とさない）。カウンタが共有で
+  ある点は原典の集約色付けと一致する（VPP 形との差）。
+- パッチ60の計数2件の扱い: トラフィックマップは導出が
+  消費するため、集合に識別があれば計数は消える（無い
+  集合では理由を更新して計数のまま）。分類ポリサの
+  閾値も、識別が描画された集合ではラダーとして適用され
+  計数は消える（無い集合では「作用する分類済み
+  トラフィックが無い」旨の理由で計数のまま）。
+- ポート付きで TCP/UDP 以外のルールは nft でポート
+  マッチできないため数えて注記する（ポート無しに
+  広げて描くことはしない）。
+- Cradle は同じホスト形（§12.4 のハイブリッド配線に
+  追加）。cradle の eBPF 転送が netfilter forward フックを
+  通らない可能性があり、その場合はホスト転送分にのみ
+  効く（firewall のハイブリッドと同じ留保）。
+
+閉じなかったもの: firewall／multilink ポリシーの
+trafficId／trafficTags 参照ルールの展開。原典は識別 DB を
+引いて ACL／ABF ルールへ展開するが、本節の機械は
+分類＋マーキング＋QoS 消費のためにあり、参照展開は
+しない（該当する変換注記の文言を実態に合わせて更新した）。
+FQDN ルール（リゾルバが無い）と VPP のトンネル
+インタフェース attach（上記）も開いたまま数えて開示する。
+
+検証境界: 変換フィクスチャ（全プレーン: 分類ルール、
+マーキング、更新パス＝置換と remove、消費者配線の注記、
+縮退／エラーパス）、vppgen の符号化フィクスチャ
+（classify 3メッセージ＋ポリサ config＋マッチ構築）、
+applier の planner／パース／ディスパッチテストまで。
+実トラフィックの分類はこの環境では不可（nft の構文
+チェック `nft -c` も netlink がサンドボックスで遮断され
+実行できない）で、実機確認は ED-02／Phase 6 に残る
+（分類できたとは主張しない）。

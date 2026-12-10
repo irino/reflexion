@@ -11,8 +11,8 @@ LICENSING / Phase 5 設計・multilink 設計 / golden-master-decisions）、
 第一者ソースのマーカー grep、および flexiWAN 6.5.1 ドキュメントの
 全ページ走査（ドキュメントサイト側の COVERAGE.md）です。
 
-件数: Backend 2、Frontend 3、Agent 2、Edge・データプレーン 11、
-Multilink 5、運用・デプロイ 8、プロジェクト・ライセンス 2、合計33件
+件数: Backend 2、Frontend 3、Agent 2、Edge・データプレーン 10、
+Multilink 5、運用・デプロイ 8、プロジェクト・ライセンス 2、合計32件
 （2026-12-06 に PP-01／PP-03／PP-06 を解決済みへ移動し、PP-05／PP-08 を
 クローズ、PP-09 を追加。同日 BE-02、BE-04、BE-07、BE-06、AG-02、ED-06、
 ML-05、AG-01、ED-01、ED-12、ML-07、OP-02、FE-04 も解決済みへ移動。
@@ -59,7 +59,12 @@ AG-08 を本人のカーネル委任の決定と、それに伴う挙動の整�
 multilink 残件は ED-08 に畳んだ。同日パッチ63で ED-10
 （カーネル系 IKEv2 の strongSwan 化と、VPP 系 IKEv2 の
 証明書配置）を解決（Edge・データプレーン 12→11件、
-合計33件）。
+合計33件）。2026-12-10 にパッチ64で ED-11（アプリ
+ケーション識別: 分類＋マーキングのループを reflexion
+自前の機械の中で閉じる実装 — VPP 系は上流 classify
+ポリサ、カーネル系は nftables の分類チェーンと色
+ラダー）を解決（Edge・データプレーン 11→10件、
+合計32件）。
 Edge 側の大部分を塞いでいた **ED-01**（汎用実 PlanTarget の不在）は
 パッチ39で解決し、残るのは実 VM での実地実行（ED-02）です。
 
@@ -97,7 +102,6 @@ Edge 側の大部分を塞いでいた **ED-01**（汎用実 PlanTarget の不�
 | ED-05 | zebra-rs apt の通し未確認 | サンドボックスではプロキシ都合で apt 取得できず .deb 直取得で検証。playbook の keyring＋deb822＋pin の通しは実 VM 未実施 | VM で `edge_control_plane=zebrars` の Ansible 実行 |
 | ED-08 | cradle の verb 配線は完了（パッチ62）。残るは multilink 操舵 | パッチ62（2026-12-09）で verb ごとの形を設計 §12.4 に確定：`add-switch` は cradle ネイティブ（zebra 文書のブリッジドメイン＝`bridge:` 一覧＋ポートの `bridge:` リーフの段階的バインド、転送は eBPF。ブリッジデバイスとアドレスはホストコマンド — 同一コミットで作成されるデバイスへの interface アドレスは zebra-rs が落とすことが YANG に明記され、bridge 作成（CREATE｜REPLACE）がホスト作成分を引き継ぐ）。経路 verb は構造上ネイティブ（zebra-rs の経路が tee で cradle に届く）。トンネル（none/psk）・ファイアウォール・LAN-NAT は §12.1 のカーネルハイブリッドのままで、cradle 固有の開示注記（数つき）を追加（cradle に ESP と経路トンネルの形はなく、policy ステージは k8s 寄りで等価未検証、NAT はルータ用途で未成熟 — 比較ドキュメント要点1・2）。ブリッジドメインの EVPN 拡張は描画しない（VNI や対向を運ぶ verb が無い）。残件は multilink 操舵のみ：zebra-rs の RIB／設定文書への agent 専有の書き込み経路が要るが、文書は sync エンジンが所有し（二重の書き手）、設定モデルに品質駆動のネクストホップ選択の面が無い | zebra-rs／cradle に操舵の面（tee 経由の SR ポリシー等）が生まれるか、sync エンジン所有の注入経路が設計されること |
 | ED-09 | SRv6：cradle プレーンは先送り解除（パッチ62）。残るは VPP 変換範囲と verb レベルの要件 | パッチ62で縮小：cradle の制御プレーン（zebra-rs）は SRv6 ネイティブ（ロケータ、EVPN over SRv6）で、§12.4 の配線も同じモデルの上にあるため、「SRv6 は使わない」という全体の先送りは cradle プレーンには適用しない。ただし verb から SRv6 構成を描画する箇所は全プレーンで無い（verb 集合にロケータ／SID／VNI のフィールドが無い）。残り：(1) zebra-rs の seg6 encap 経路が linux-cp の変換を通るか未検証（cradle tee と linux-cp の同時有効化は禁止のまま）、(2) verb レベルで SRv6 を要求する将来の要件への設計 | VPP プレーンで SRv6 を使う要件、または verb レベルの SRv6 要件 |
-| ED-11 | アプリ識別が未設計 | アプリ分類ルールは全プレーンで注記落ち。分類はデータプレーン外（agent 側＋マーキング）という位置づけだが、その設計・実装がない | agent 側分類＋マーキングの別途設計 |
 | ED-14 | FRR ライブ検証の不足 | サンドボックスでは権限不足で FRR デーモンを起動できず、生成設定のライブ投入＋読み戻しは未記録（`vtysh -C` の構文受理まで） | VM の FRR へ生成済み OSPF＋静的設定を投入し読み戻す |
 | ED-15 | リンクモニタの Edge 実装なし | Backend はリンクモニタ文書を持つが、変換 verb がなく、agent に WAN リンク監視（プローブと状態報告）がない | 監視設計（対象・間隔・報告先）＋変換と実行時（ML-07 と関連） |
 | ED-16 | Edge Loopback 機能がない | 原典の「拠点ごとの到達可能な loopback を Interfaces のアクションから追加」は未実装。loopback はトンネル／NAT の内部機構としてのみ存在 | デバイス単位の loopback verb＋Frontend アクション |
@@ -1084,3 +1088,98 @@ diff／描画テストまでで、エージェントのゲート通過、
 365 lib＋4 bin テスト。実 strongSwan の交渉や実 charon への
 ロードはこの環境では不可（描画＋実行器テストが境界）で、
 実機の IKE 挙動は ED-02／Phase 6 に残る。
+2026-12-10 に ED-11 を解決: 設計は phase5-design §12.6。
+ループは fork VPP の属性プラミング（ACL user 属性→
+分類器→QoS バッファメタデータ。fork 専用 API
+`classifier_acls_set_acls`／`classifier_acls_set_interface_policer`
+で設定）を複製せず、reflexion 自前の機械の中で閉じる:
+アプリの IP ルール（宛先形＋送信元形。原典の2本の ACL に
+対応）で分類し、マークする DSCP を (serviceClass,
+importance) から既存 QoS テーブル経由で導出し
+（traffic map→キュー→その DSCP rewrite。egress map の
+導出と同一。無い組は best-effort キュー、rewrite の無い
+キューは CS0）、既存の QoS に消費させる（VPP の egress
+map／qos_mark、カーネルの DSCP キー HTB 分類）。更新
+パスはワイヤ自体のもの: backend は組織の全リストを送り、
+`add-application` はレジストリを丸ごと置換する（原典
+ルータ API の模擬 remove→add と同じ意味論。sync
+エンジンの増分経路でも singleton として upsert される）、
+`remove-application` は空にし、描画は `finish()` へ
+遅延して導出が集合全体を見る。VPP 系は上流 classify
+プラグインのみ（classify 3メッセージと policer_add_del
+の CRC はピン版数 26.06／27.02 で同一:
+classify_add_del_table 0x6849e39e、
+classify_add_del_session 0xf20879f0、
+policer_classify_set_interface 0xde7ad708、
+policer_add_del 0x2b31dd38。セッションの hit-next
+index がポリサ index を運ぶことは `vnet_classify.h` の
+`unformat_policer_next_index` 登録で裏取り）。classify
+テーブルは mask 形状毎に作り宛先形→送信元形に
+チェーンし、ポート範囲は16ビットポートフィールド上の
+dyadic ブロック（value/mask）へ厳密に分解する
+（classify に範囲符号化はなく、近似はしない）。ポリサは
+2系統: マーカーポリサは組毎に1つで全アクション
+mark-and-transmit（導出 DSCP。レート無関係のため
+10 Gbps 固定）、閾値ポリサは QoS ポリシーの
+インタフェース×組毎に1つで 1R2C（RX×その重要度の
+閾値％、conform はマーキング、low／medium の超過は
+drop、high は決して落とさない＝原典の規則）。
+消費者の配線: ポリシーインタフェースでは分類が
+attach され（classification_attached）、閾値ポリサ群が
+パッチ47の共有分類ポリサ（作成のみ・attach は計数）を
+置き換え、パッチ47の attach 計数は識別が描画される
+集合では per-(class, importance) 形で閉じる。会計の
+差異は開示する: 原典は分類トラフィック全体を1つの
+2R3C で色付けするが、reflexion は組毎の 1R2C で数え、
+集約の色判定は再現しない。識別が描画されない集合では
+attach は理由を更新して計数のまま。applier は分類を
+節として収束させる（`VppApiOps::appid_converge`）:
+desired は純粋計算（`appid_desired`）し、差異があれば
+全体を再構築する（テーブルのチェーン配線は作成時に
+しか決められないため。識別の変更は設定イベントで
+状態は小さい）。agent 再起動時は同名ポリサを付け替えて
+index を学ぶ（クライアント切片に名前照会は無い）。
+再構築の途中失敗で残るテーブルは attach されず
+セッションも無い。カーネル系は、管理テーブル
+`ip reflexion` の専用チェーン `classify`（forward
+フック、priority -10、フィルタチェーンより前）が
+ルール毎に導出 DSCP と traversal 局所の meta mark
+（分類済みビット｜重要度 id）を付け、分類ポリサは
+色ラダーになる: ポリシーインタフェース毎に分類済み
+トラフィック全体を数える共有 limit カウンタ2本
+（low／medium レート＝RX×閾値％、バーストは原典の
+ポリサ規則）が mark に色ビットを立て、重要度キーで
+drop する（low は low 超過、medium は medium 超過、
+high は落とさない）。カウンタが共有である点は原典の
+集約色付けと一致する（VPP 形との差）。パッチ60の
+計数2件は、集合に識別があれば閉じ（traffic map は
+導出が消費し、閾値はラダーとして作用する）、無ければ
+理由を更新して計数のまま。数えて残すもの（理由は
+新しい事実で更新）: firewall／multilink の
+trafficId／trafficTags 参照ルールの展開はしない
+（機械は QoS 向けの分類＋マーキングであり、展開は
+別の未実装機能。4箇所の変換注記の文言を実態に
+合わせた）、FQDN ルール（リゾルバサブシステムが
+無く、`fqdn_resolver.*` は daemonconf の起動失敗の
+まま）、未知の serviceClass／importance のアプリ
+（アプリ単位で計数。backend スキーマが serviceClass を
+自由文字列とするためエラーにはしない）、VPP の
+トンネルインタフェースへの attach（トンネル数を
+数えて注記。外向き内側はカプセル化前に LAN/WAN で
+分類される）、カーネルで TCP/UDP 以外にポート付きの
+ルール（nft でポートマッチできず、ポート無しに
+広げない）。不正な ip／ports／protocol は変換エラー
+（backend も同じフィールドを検証）。検証はプレーン
+毎の変換フィクスチャ（分類ルールと導出マーキング
+— signalling/high の DNS アプリで DSCP 34 —、置換／
+remove の更新意味論、FQDN と未知語彙の計数、カーネルの
+ラダーのレート、cradle の nftables 形、不正形状の
+エラー）、vppgen の符号化フィクスチャ（classify
+3メッセージ、マーカ／閾値ポリサ設定、ポート範囲
+分解、セッションマッチ構築）、applier の planner／
+パース／ディスパッチテスト、sync エンジンの singleton
+置換テストまでで、エージェントのゲート通過、
+382 lib＋4 bin テスト。実トラフィックの分類はこの
+環境では不可（`nft -c` の構文チェックも netlink が
+サンドボックスで遮断され実行できない）で、描画＋
+フィクスチャが境界。実機確認は ED-02／Phase 6。

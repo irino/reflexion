@@ -305,6 +305,42 @@ struct QueueCfg {
     weight: Option<u64>,
 }
 
+/// One application identification (ED-11, design
+/// 12.6), normalised from an `add-application` entry:
+/// the backend model's `id` / `serviceClass` /
+/// `importance` and its IP rules. (The model's
+/// `name` / `category` are display data the
+/// classification does not read.) FQDN rules are not
+/// kept (reflexion has no resolver subsystem; the
+/// verb counts them in the plan notes).
+struct AppIdent {
+    /// The application's id (the wire key the
+    /// original's identification DB and ACL names use).
+    id: String,
+    /// The service class name (`serviceClass`).
+    service_class: String,
+    /// The importance name (`importance`).
+    importance: String,
+    /// The normalised IP rules.
+    rules: Vec<AppRule>,
+}
+
+/// One normalised application rule: an IPv4 prefix
+/// with an optional port range and protocol set, in
+/// the shape the original's `convert_match_to_acl_param`
+/// produces (an absent IP is the any-prefix, ports
+/// without protocols expand to TCP+UDP, and no
+/// protocol at all matches any).
+struct AppRule {
+    /// The IPv4 prefix (`a.b.c.d/nn`).
+    ip: String,
+    /// The inclusive port range, when the rule
+    /// carries ports.
+    ports: Option<(u16, u16)>,
+    /// The IP protocol numbers; empty matches any.
+    protos: Vec<u8>,
+}
+
 /// One LAN switch bridge built by `add-switch`, keyed by
 /// its BVI address. Member interfaces are the ones whose
 /// address equals the bridge address, as in the backend's
@@ -549,6 +585,59 @@ struct Translator {
     /// interface owns its tree; later policies for the
     /// same interface are counted in the notes.
     qos_tc_owner: HashMap<String, String>,
+    /// Application identification (ED-11, design
+    /// 12.6): the set's applications, from the latest
+    /// `add-application` (the verb replaces the whole
+    /// identification set — the wire update path, as in
+    /// the original's router API, which simulates a
+    /// remove of the stored set in front of every add).
+    /// Rendered in `finish`, once the QoS state the
+    /// DSCP derivation reads is complete.
+    applications: Vec<AppIdent>,
+    /// The QoS traffic map as (service class,
+    /// importance) → queue, collected from
+    /// `add-qos-traffic-map` on every data plane (the
+    /// VPP form also emits its plan lines; the kernel
+    /// form's only consumer is the application
+    /// identification derivation, ED-11).
+    qos_traffic_map: HashMap<(String, String), String>,
+    /// The QoS queues' DSCP rewrites (queue → tag),
+    /// collected from `add-qos-policy` on every data
+    /// plane; the application identification derivation
+    /// reads them exactly as the egress map does.
+    qos_queue_dscp: HashMap<String, String>,
+    /// VPP QoS (patch 47): the outbound scheduling
+    /// parameters counted as not applied; the plan note
+    /// is deferred to `finish`, where ED-11 decides the
+    /// classification-policer half of the same note.
+    qos_vpp_scheduling_dropped: usize,
+    /// VPP QoS (patch 47): the (policy, interface)
+    /// classification-policer attachments; their fate
+    /// (attached in per-importance form by ED-11, or
+    /// counted as not applied) is decided in `finish`.
+    qos_vpp_attach_pending: usize,
+    /// Kernel-family QoS (ED-07): the traffic-map
+    /// entries counted at the verb; the note is
+    /// deferred to `finish`, where ED-11 decides
+    /// whether the set's application identification
+    /// consumed the map.
+    qos_map_kernel_entries: usize,
+    /// Kernel-family QoS (patch 60): the
+    /// classification policers counted at the verb;
+    /// the note is deferred to `finish`, where ED-11
+    /// decides whether the classification ladder
+    /// applied them.
+    qos_kernel_classification_dropped: usize,
+    /// Kernel-family QoS policy interfaces that carry
+    /// an inbound policer section, as (interface, RX
+    /// kbps, high %, medium %, low %): the ED-11
+    /// classification ladder's rates basis on kernel
+    /// planes (the VPP form's applier reads the same
+    /// figures from the plan's `qos` lines instead).
+    qos_kernel_policies: Vec<(String, u64, u64, u64, u64)>,
+    /// The nftables classification chain has been
+    /// created in the plan (ED-11).
+    nft_classify_done: bool,
     /// Locally configured interfaces (AG-05), by dev_id.
     local_ifaces: Vec<(String, LocalIface)>,
     /// Kernel-family device-creation lines of local
@@ -609,6 +698,15 @@ impl Default for Translator {
             iface_rx_mbps: HashMap::new(),
             iface_tx_mbps: HashMap::new(),
             qos_tc_owner: HashMap::new(),
+            applications: Vec::new(),
+            qos_traffic_map: HashMap::new(),
+            qos_queue_dscp: HashMap::new(),
+            qos_vpp_scheduling_dropped: 0,
+            qos_vpp_attach_pending: 0,
+            qos_map_kernel_entries: 0,
+            qos_kernel_classification_dropped: 0,
+            qos_kernel_policies: Vec::new(),
+            nft_classify_done: false,
             local_ifaces: Vec::new(),
             local_creates: Vec::new(),
             local_announce: Vec::new(),
@@ -2960,7 +3058,7 @@ impl Translator {
                 let classification = rule.get("classification").cloned().unwrap_or(Value::Null);
                 if has_app_classification(&classification) {
                     self.notes.push(format!(
-                        "add-firewall-policy rule {id}: application-classified rules are applied by the application-identification machinery, not the ACL plan"
+                        "add-firewall-policy rule {id}: application-classified rules are not expanded into the ACL plan — the identification machinery classifies and marks this traffic for QoS (ED-11, design 12.6), but expanding trafficId/trafficTags references into rules is not implemented"
                     ));
                     continue;
                 }
@@ -3046,9 +3144,11 @@ impl Translator {
     /// match on the LAN interfaces, inbound rules on the
     /// WAN interfaces, and each WAN interface ends with a
     /// drop for otherwise-unmatched inbound traffic.
-    /// Application-classified rules stay with the
-    /// application-identification machinery (noted, as on
-    /// the VPP path).
+    /// Application-classified rules are not expanded
+    /// here (the identification machinery classifies
+    /// and marks the traffic for QoS — ED-11 — but does
+    /// not expand rule references; noted, as on the VPP
+    /// path).
     fn add_firewall_policy_kernel(
         &mut self,
         params: &Value,
@@ -3087,7 +3187,7 @@ impl Translator {
                 let classification = rule.get("classification").cloned().unwrap_or(Value::Null);
                 if has_app_classification(&classification) {
                     self.notes.push(format!(
-                        "add-firewall-policy rule {id}: application-classified rules are applied by the application-identification machinery, not the ACL plan"
+                        "add-firewall-policy rule {id}: application-classified rules are not expanded into the ACL plan — the identification machinery classifies and marks this traffic for QoS (ED-11, design 12.6), but expanding trafficId/trafficTags references into rules is not implemented"
                     ));
                     continue;
                 }
@@ -3606,6 +3706,299 @@ impl Translator {
         Ok(())
     }
 
+    /// `add-application`: the set's application
+    /// identifications (ED-11, design 12.6). The verb
+    /// replaces the stored set wholesale — that is the
+    /// wire update path: the backend re-sends the
+    /// organisation's full list on every change, and
+    /// the original's router API simulates a remove of
+    /// the stored set in front of every add (an
+    /// identification's rules change without any
+    /// re-creation verb). The identifications are only
+    /// collected here; the classification rendering is
+    /// deferred to `finish`, where the QoS state the
+    /// DSCP derivation reads (traffic map, queue
+    /// rewrites) is complete regardless of verb order.
+    fn add_application(&mut self, params: &Value) -> Result<(), EdgeError> {
+        let apps = params
+            .get("applications")
+            .and_then(Value::as_array)
+            .ok_or_else(|| EdgeError::Invalid("add-application without applications".into()))?;
+        let mut parsed = Vec::new();
+        let mut fqdn_rules = 0usize;
+        for app in apps {
+            let id = str_field(app, "id")?;
+            let service_class = app
+                .get("serviceClass")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let importance = app
+                .get("importance")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let mut rules = Vec::new();
+            for rule in app
+                .get("rules")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+            {
+                match parse_app_rule(&rule)? {
+                    Some(rule) => rules.push(rule),
+                    None => fqdn_rules += 1,
+                }
+            }
+            parsed.push(AppIdent {
+                id: id.to_string(),
+                service_class,
+                importance,
+                rules,
+            });
+        }
+        if fqdn_rules > 0 {
+            self.notes.push(format!(
+                "add-application: {fqdn_rules} FQDN rule(s) are not rendered — reflexion has no FQDN resolver subsystem (the original resolves them agent-side and feeds the resolved addresses back as IP rules); IP rules are unaffected"
+            ));
+        }
+        self.applications = parsed;
+        Ok(())
+    }
+
+    /// The DSCP an application's traffic is marked
+    /// with (ED-11): derived through the QoS tables
+    /// exactly as the egress map derives its slots —
+    /// (service class, importance) → the traffic map's
+    /// queue (the default queue when the map has no
+    /// entry) → that queue's DSCP rewrite (CS0 when the
+    /// queue carries none). `None` when the class or
+    /// importance name is outside the known vocabulary:
+    /// the backend's schema leaves `serviceClass` a
+    /// free string, and an unknown name is a counted
+    /// degradation at the render site, never a guess.
+    fn app_dscp(&self, app: &AppIdent) -> Option<u8> {
+        crate::vppgen::qos_service_class_id(&app.service_class).ok()?;
+        crate::vppgen::qos_importance_id(&app.importance).ok()?;
+        let queue = self
+            .qos_traffic_map
+            .get(&(app.service_class.clone(), app.importance.clone()))
+            .map(String::as_str)
+            .unwrap_or("bestEffortQueue");
+        match self.qos_queue_dscp.get(queue) {
+            Some(tag) => Some(crate::vppgen::qos_dscp_value(tag).unwrap_or(0)),
+            None => Some(0),
+        }
+    }
+
+    /// Renders the set's application identification
+    /// (ED-11, design 12.6) and settles the deferred
+    /// QoS degradation notes (patches 47/60) whose
+    /// counted pieces this classification feeds.
+    /// Called at the top of `finish`, with the whole
+    /// request set known.
+    fn render_application_identification(&mut self) {
+        if self.dataplane.uses_vpp() {
+            self.render_appid_vpp();
+        } else {
+            self.render_appid_kernel();
+        }
+    }
+
+    /// The VPP form (design 12.6): `appid` plan lines
+    /// for the real target's section-level convergence
+    /// — the applications with their derived DSCP, one
+    /// rule line per (rule, protocol) in destination
+    /// and source form, and an attach line per LAN/WAN
+    /// interface.
+    fn render_appid_vpp(&mut self) {
+        // Collected first (the derivation reads the
+        // translator state), applied after.
+        let mut lines: Vec<String> = Vec::new();
+        let mut unmarkable = 0usize;
+        for app in &self.applications {
+            let Some(dscp) = self.app_dscp(app) else {
+                unmarkable += app.rules.len();
+                continue;
+            };
+            if app.rules.is_empty() {
+                continue;
+            }
+            lines.push(format!(
+                "appid app {} class {} importance {} dscp {}",
+                app.id, app.service_class, app.importance, dscp
+            ));
+            for rule in &app.rules {
+                for form in ["dst", "src"] {
+                    lines.extend(appid_rule_lines(&app.id, rule, form));
+                }
+            }
+        }
+        let rendered = !lines.is_empty();
+        if rendered {
+            for iface in &self.ifaces {
+                if iface.kernel_owned {
+                    continue;
+                }
+                if iface.iface_type == "LAN" || iface.iface_type == "WAN" {
+                    lines.push(format!("appid attach {}", iface.resolved_name));
+                }
+            }
+            // The original attaches classification on
+            // every interface, tunnel interfaces
+            // included (where decapsulated inner
+            // traffic is visible); reflexion attaches
+            // on the LAN/WAN interfaces only, so inner
+            // traffic arriving encapsulated on a WAN is
+            // not classified. Counted, not silent.
+            if !self.tunnels.is_empty() {
+                self.notes.push(format!(
+                    "add-application: classification is not attached on {} tunnel interface(s) — it attaches on the LAN/WAN interfaces, where outbound inner traffic is visible before encapsulation; inbound tunnelled traffic is classified only after decapsulation on the original, which reflexion does not render (ED-11, design 12.6)",
+                    self.tunnels.len()
+                ));
+            }
+        }
+        self.vpp_api.extend(lines);
+        if unmarkable > 0 {
+            self.notes.push(format!(
+                "add-application: {unmarkable} rule(s) are not rendered — their application's serviceClass/importance is outside the known vocabulary, so no DSCP can be derived for them (the backend's schema leaves serviceClass a free string)"
+            ));
+        }
+        // The deferred patch-47 QoS note: the outbound
+        // scheduling parameters stay unapplied (no
+        // upstream egress scheduler); the classification
+        // policer's attach is settled by whether this
+        // set rendered classification for it to feed on.
+        if self.qos_vpp_scheduling_dropped > 0 || self.qos_vpp_attach_pending > 0 {
+            let attach_clause = if rendered {
+                format!(
+                    "the {} classification-policer attachment(s) are applied in per-(service class, importance) form through the upstream classify plugin (ED-11, design 12.6) — per-importance threshold policers at the policy's percents replace the fork's single shared 2R3C classification policer, whose colour accounting across importances is not reproduced",
+                    self.qos_vpp_attach_pending
+                )
+            } else {
+                format!(
+                    "{} classification-policer attachment(s) are not applied — the attach belongs to the fork's classifier-ACL chain, which has no upstream namesake, and this set renders no application classification for it (ED-11, design 12.6)",
+                    self.qos_vpp_attach_pending
+                )
+            };
+            self.notes.push(format!(
+                "add-qos-policy: QoS is applied in degraded form on the VPP data plane (design 11.8): classification, DSCP marking and inbound policing are programmed, but {} outbound scheduling parameter(s) (limit-percent/weight) are not applied — upstream VPP has no egress scheduler, policers enforce caps only — and {attach_clause}",
+                self.qos_vpp_scheduling_dropped
+            ));
+        }
+    }
+
+    /// The kernel-family form (design 12.6): nftables
+    /// rules in a dedicated `classify` chain of the
+    /// managed table (forward hook, priority -10 —
+    /// ahead of the filter chain, so marking lands
+    /// before the firewall's verdicts and before the
+    /// egress tc tree that keys on DSCP), plus the
+    /// per-importance colour ladder on each QoS policy
+    /// interface. Cradle renders the same host form
+    /// (its verb wiring is hybrid, design 12.4).
+    fn render_appid_kernel(&mut self) {
+        // Collected first (the derivation reads the
+        // translator state), applied after.
+        let mut rule_lines: Vec<String> = Vec::new();
+        let mut unmarkable = 0usize;
+        let mut port_skipped = 0usize;
+        for app in &self.applications {
+            let Some(dscp) = self.app_dscp(app) else {
+                unmarkable += app.rules.len();
+                continue;
+            };
+            let importance_id = crate::vppgen::qos_importance_id(&app.importance)
+                .expect("derivable DSCP implies a known importance");
+            for rule in &app.rules {
+                let (lines, skipped) = appid_nft_lines(rule, dscp, importance_id);
+                port_skipped += skipped;
+                rule_lines.extend(lines);
+            }
+        }
+        let rendered = !rule_lines.is_empty();
+        if rendered {
+            self.ensure_nft_classify();
+            self.host_commands.extend(rule_lines);
+        }
+        let mut ladder: Vec<String> = Vec::new();
+        if port_skipped > 0 {
+            self.notes.push(format!(
+                "add-application: {port_skipped} rule rendering(s) are not generated on the {} data plane — their ports ride a protocol other than TCP/UDP, which nftables cannot port-match; the rules are not widened to match without the ports",
+                self.dataplane.as_str()
+            ));
+        }
+        if rendered {
+            // The colour ladder (design 12.6): one
+            // shared pair of rate counters per policy
+            // interface over its classified traffic,
+            // then the importance-keyed drops — the
+            // kernel form of the original's
+            // classification policer, now with its
+            // consumer (this classification).
+            for (ifname, rx_kbps, _high, medium, low) in &self.qos_kernel_policies {
+                let low_rate = rx_kbps * 125 * low / 100;
+                let medium_rate = rx_kbps * 125 * medium / 100;
+                ladder.push(format!(
+                    "nft add rule ip reflexion classify iifname \"{ifname}\" meta mark & 0x100 == 0x100 limit rate over {low_rate} bytes/second burst {} bytes meta mark set meta mark | 0x200",
+                    crate::vppgen::policer_burst_size(low_rate)
+                ));
+                ladder.push(format!(
+                    "nft add rule ip reflexion classify iifname \"{ifname}\" meta mark & 0x100 == 0x100 limit rate over {medium_rate} bytes/second burst {} bytes meta mark set meta mark | 0x400",
+                    crate::vppgen::policer_burst_size(medium_rate)
+                ));
+                ladder.push(format!(
+                    "nft add rule ip reflexion classify iifname \"{ifname}\" meta mark & 0x303 == 0x300 drop"
+                ));
+                ladder.push(format!(
+                    "nft add rule ip reflexion classify iifname \"{ifname}\" meta mark & 0x503 == 0x501 drop"
+                ));
+            }
+            self.host_commands.extend(ladder);
+        }
+        if unmarkable > 0 {
+            self.notes.push(format!(
+                "add-application: {unmarkable} rule(s) are not rendered — their application's serviceClass/importance is outside the known vocabulary, so no DSCP can be derived for them (the backend's schema leaves serviceClass a free string)"
+            ));
+        }
+        // The deferred patch-60 notes. The traffic map
+        // is consumed by the derivation whenever the
+        // set carries applications; with none, its
+        // entries still have no consumer.
+        if self.qos_map_kernel_entries > 0 && self.applications.is_empty() {
+            self.notes.push(format!(
+                "add-qos-traffic-map: {} traffic-map entries are not generated on the {} data plane — the (service class, importance) keys are traffic-identification metadata whose only consumer is application classification (ED-11, design 12.6), and this set carries no application identification; classification on this data plane keys on the packet's DSCP (design 12.3)",
+                self.qos_map_kernel_entries,
+                self.dataplane.as_str()
+            ));
+        }
+        if self.qos_kernel_classification_dropped > 0 && !rendered {
+            self.notes.push(format!(
+                "add-qos-policy: QoS is applied on the {} data plane as tc HTB trees, DSCP classification/marking and ingress policing (design 12.3), but {} classification policer(s) (the per-importance high/medium/low thresholds) are not applied — the thresholds act on classified traffic and this set renders no application classification for them (ED-11, design 12.6); the applied ingress policing is the interface cap at the full RX rate",
+                self.dataplane.as_str(),
+                self.qos_kernel_classification_dropped
+            ));
+        }
+    }
+
+    /// Ensures the nftables classification chain
+    /// exists (once): a filter chain on the forward
+    /// hook at priority -10, ahead of the filter
+    /// chains (priority 0), holding only
+    /// classification, marking and ladder rules — no
+    /// policy verdicts, so unclassified traffic falls
+    /// through to the filter chain unchanged.
+    fn ensure_nft_classify(&mut self) {
+        self.ensure_nft_table();
+        if !self.nft_classify_done {
+            self.nft_classify_done = true;
+            self.host_commands.push(
+                "nft add chain ip reflexion classify { type filter hook forward priority -10 ; }"
+                    .to_string(),
+            );
+        }
+    }
+
     /// `add-qos-traffic-map`: the (service class,
     /// importance) → queue table the classifier consults.
     /// Pure data; emitted in a fixed order.
@@ -3622,6 +4015,8 @@ impl Translator {
                     .and_then(Value::as_str)
                     .filter(|value| !value.is_empty())
                 {
+                    self.qos_traffic_map
+                        .insert((class.clone(), importance.to_string()), queue.to_string());
                     self.vpp_api
                         .push(format!("qos traffic-map {class} {importance} {queue}"));
                 }
@@ -3643,8 +4038,10 @@ impl Translator {
     /// no upstream counterpart (design 11.8): the
     /// lines still carry it, the applier applies the
     /// queues' DSCP rewrites and drops the scheduling
-    /// parameters, and the drop is counted in the
-    /// notes below — never silent.
+    /// parameters; the drop is counted here and noted
+    /// in `finish` (where ED-11 settles the
+    /// classification-policer attach counted alongside
+    /// it) — never silent.
     fn add_qos_policy(
         &mut self,
         params: &Value,
@@ -3654,8 +4051,6 @@ impl Translator {
             .get("policies")
             .and_then(Value::as_array)
             .ok_or_else(|| EdgeError::Invalid("add-qos-policy without policies".into()))?;
-        let mut scheduling_dropped = 0usize;
-        let mut policer_attach_dropped = 0usize;
         for policy in policies {
             let name = str_field(policy, "name")?;
             let interfaces = policy
@@ -3696,12 +4091,12 @@ impl Translator {
                     percent("low", 65)
                 ));
                 // The classification policer's attach
-                // belongs to the fork's classifier-ACL
-                // chain, which has no upstream namesake
-                // (design 11.8); the policer itself is
-                // programmed, its attach is counted as
-                // not applied.
-                policer_attach_dropped += 1;
+                // is settled in `finish` (ED-11 decides
+                // whether this set's application
+                // identification gives it the upstream
+                // classify-plugin form); counted here,
+                // noted there.
+                self.qos_vpp_attach_pending += 1;
                 for queue in [
                     "realtimeQueue",
                     "controlSignalingQueue",
@@ -3716,6 +4111,8 @@ impl Translator {
                         .get("dscpRewrite")
                         .and_then(Value::as_str)
                         .unwrap_or("CS0");
+                    self.qos_queue_dscp
+                        .insert(queue.to_string(), dscp.to_string());
                     if queue == "realtimeQueue" {
                         let limit = settings
                             .get("bandwidthLimitPercent")
@@ -3730,48 +4127,40 @@ impl Translator {
                             "qos policy {name} interface {vpp_name} outbound-queue {queue} weight {weight} dscp-rewrite {dscp}"
                         ));
                     }
-                    scheduling_dropped += 1;
+                    self.qos_vpp_scheduling_dropped += 1;
                 }
             }
-        }
-        if scheduling_dropped > 0 || policer_attach_dropped > 0 {
-            self.notes.push(format!(
-                "add-qos-policy: QoS is applied in degraded form on the VPP data plane (design 11.8): classification, DSCP marking and inbound policing are programmed, but {scheduling_dropped} outbound scheduling parameter(s) (limit-percent/weight) are not applied — upstream VPP has no egress scheduler, policers enforce caps only — and {policer_attach_dropped} classification-policer attachment(s) are not applied — the attach belongs to the fork's classifier-ACL chain, which has no upstream namesake"
-            ));
         }
         Ok(())
     }
 
     /// `add-qos-traffic-map` on a kernel-family data
-    /// plane: the map's (service class, importance)
-    /// keys are traffic-identification metadata, which
-    /// no kernel consumer reads (the classification
-    /// machinery is ED-11); kernel classification keys
-    /// on the packet's DSCP instead (design 12.3). The
-    /// entries are counted in the notes, never dropped
-    /// silently — the same discipline the VPP form
-    /// applies to its unapplied pieces (patch 47).
+    /// plane: the map is collected into the translator
+    /// state (its consumer is the application
+    /// identification derivation, ED-11 — the DSCP an
+    /// application's traffic is marked with comes from
+    /// its (service class, importance) entry), and the
+    /// entries are counted for the deferred note
+    /// `finish` emits when the set carries no
+    /// application identification to consume them.
+    /// Kernel classification of forwarded traffic keys
+    /// on the packet's DSCP (design 12.3).
     fn add_qos_traffic_map_kernel(&mut self, params: &Value) {
         let Some(map) = params.as_object() else {
             return;
         };
-        let mut entries = 0usize;
-        for class in map.values() {
+        for (class, by_importance) in map {
             for importance in ["low", "medium", "high"] {
-                if class
+                if let Some(queue) = by_importance
                     .get(importance)
                     .and_then(Value::as_str)
-                    .is_some_and(|value| !value.is_empty())
+                    .filter(|value| !value.is_empty())
                 {
-                    entries += 1;
+                    self.qos_traffic_map
+                        .insert((class.clone(), importance.to_string()), queue.to_string());
+                    self.qos_map_kernel_entries += 1;
                 }
             }
-        }
-        if entries > 0 {
-            self.notes.push(format!(
-                "add-qos-traffic-map: {entries} traffic-map entries are not generated on the {} data plane — the (service class, importance) keys are traffic-identification metadata with no kernel consumer (ED-11); classification on this data plane keys on the packet's DSCP (design 12.3)",
-                self.dataplane.as_str()
-            ));
         }
     }
 
@@ -3782,16 +4171,16 @@ impl Translator {
     /// original's HQoS hierarchy for the non-VPP+DPDK
     /// planes), DSCP classification filters with pedit
     /// marking, and an ingress policer capping the
-    /// interface at its RX bandwidth. The pieces with
-    /// no kernel equivalent are counted in the notes,
-    /// exactly as the VPP form counts its own
-    /// (patch 47): the traffic map (above) and the
+    /// interface at its RX bandwidth. The
     /// classification policer's per-importance
-    /// thresholds — importance is classifier metadata,
-    /// not a packet field. Unknown DSCP tags are a
-    /// translation error (the VPP form raises them at
-    /// the applier instead; the tag table is the
-    /// original's, `vppgen::qos_dscp_value`).
+    /// thresholds are recorded for the ED-11 colour
+    /// ladder (design 12.6) and counted for the
+    /// deferred note `finish` emits when the set
+    /// renders no application classification for them.
+    /// Unknown DSCP tags are a translation error (the
+    /// VPP form raises them at the applier instead; the
+    /// tag table is the original's,
+    /// `vppgen::qos_dscp_value`).
     fn add_qos_policy_kernel(
         &mut self,
         params: &Value,
@@ -3801,7 +4190,6 @@ impl Translator {
             .get("policies")
             .and_then(Value::as_array)
             .ok_or_else(|| EdgeError::Invalid("add-qos-policy without policies".into()))?;
-        let mut classification_dropped = 0usize;
         for policy in policies {
             let name = str_field(policy, "name")?;
             let interfaces = policy
@@ -3871,6 +4259,8 @@ impl Translator {
                     let dscp = crate::vppgen::qos_dscp_value(dscp_tag).map_err(|err| {
                         EdgeError::Invalid(format!("add-qos-policy policy {name}: {err}"))
                     })?;
+                    self.qos_queue_dscp
+                        .insert(queue.to_string(), dscp_tag.to_string());
                     let (limit, weight) = if *queue == "realtimeQueue" {
                         (
                             Some(
@@ -3914,21 +4304,35 @@ impl Translator {
                 ));
                 // The classification policer (the
                 // per-importance high/medium/low
-                // thresholds) has no kernel form: it
-                // colours traffic by rate band for a
-                // drop decision keyed on importance,
-                // which is classifier metadata, not a
-                // packet field (ED-11). Counted, as the
-                // VPP form counts its attach (patch 47).
-                classification_dropped += 1;
+                // thresholds): its kernel form is the
+                // ED-11 colour ladder in the nftables
+                // classification chain (design 12.6),
+                // rendered in `finish` when the set's
+                // application identification gives it
+                // classified traffic. The thresholds and
+                // the interface's RX basis are recorded
+                // here; the policer is also counted, for
+                // the deferred note `finish` emits when
+                // no classification renders.
+                let policer = policy
+                    .get("inbound")
+                    .and_then(|inbound| inbound.get("policerBandwidthLimitPercent"));
+                let percent = |key: &str, default: u64| {
+                    policer
+                        .and_then(|values| values.get(key))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(default)
+                };
+                self.qos_kernel_policies.push((
+                    ifname.clone(),
+                    rx_kbps,
+                    percent("high", 100),
+                    percent("medium", 80),
+                    percent("low", 65),
+                ));
+                self.qos_kernel_classification_dropped += 1;
                 self.qos_tc_owner.insert(ifname, name.to_string());
             }
-        }
-        if classification_dropped > 0 {
-            self.notes.push(format!(
-                "add-qos-policy: QoS is applied on the {} data plane as tc HTB trees, DSCP classification/marking and ingress policing (design 12.3), but {classification_dropped} classification policer(s) (the per-importance high/medium/low thresholds) are not applied — importance is traffic-identification metadata, not a packet field, so the colour-based drop has no kernel consumer (ED-11); the applied ingress policing is the interface cap at the full RX rate",
-                self.dataplane.as_str()
-            ));
         }
         Ok(())
     }
@@ -4053,9 +4457,11 @@ impl Translator {
     /// original programs its VPP fork's fwabf plugin;
     /// the lines here carry the same content for the
     /// applier.) Prefix-classified rules translate
-    /// directly; application-classified rules belong to
-    /// the traffic-identification machinery and are
-    /// noted.
+    /// directly; application-classified rules are not
+    /// expanded (the identification machinery
+    /// classifies and marks the traffic for QoS —
+    /// ED-11 — but does not expand rule references) and
+    /// are noted.
     ///
     /// The policy line carries the rule's group
     /// structure (design section 5.2, syntax fixed by
@@ -4078,7 +4484,7 @@ impl Translator {
             let classification = rule.get("classification").cloned().unwrap_or(Value::Null);
             let Some(prefix) = classification.get("prefix") else {
                 self.notes.push(format!(
-                    "add-multilink-policy rule {id}: application-classified rules are applied by the traffic-identification machinery, not the ABF plan"
+                    "add-multilink-policy rule {id}: application-classified rules are not expanded into the ABF plan — the identification machinery classifies and marks this traffic for QoS (ED-11, design 12.6), but expanding trafficId/trafficTags references into rules is not implemented"
                 ));
                 continue;
             };
@@ -4189,7 +4595,7 @@ impl Translator {
             let classification = rule.get("classification").cloned().unwrap_or(Value::Null);
             if classification.get("prefix").is_none() {
                 self.notes.push(format!(
-                    "remove-multilink-policy rule {id}: application-classified rules are removed by the traffic-identification machinery, not the ABF plan"
+                    "remove-multilink-policy rule {id}: application-classified rules are not expanded into the ABF plan — the identification machinery classifies and marks this traffic for QoS (ED-11, design 12.6), but expanding trafficId/trafficTags references into rules is not implemented"
                 ));
                 continue;
             }
@@ -4619,6 +5025,13 @@ impl Translator {
     }
 
     fn finish(mut self) -> EdgePlan {
+        // Application identification (ED-11) renders
+        // here, with the set's QoS state complete (the
+        // DSCP derivation reads the traffic map and the
+        // queues' rewrites regardless of verb order);
+        // the same step settles the deferred QoS
+        // degradation notes of patches 47/60.
+        self.render_application_identification();
         // Local interfaces' routing announcements (AG-05)
         // are decided now, with the set's routing state
         // complete: OSPF announces into area 0.0.0.0, as the
@@ -5251,6 +5664,165 @@ fn format_ipv4_cidr(value: u32, prefix: u8) -> String {
     format!("{}/{prefix}", format_ipv4(value))
 }
 
+/// Normalises one application rule (ED-11) the way
+/// the original's `convert_match_to_acl_param` does:
+/// an absent IP is the any-prefix, `ports` parses as
+/// a range, the protocol set comes from `protocols`
+/// (a name list) or the singular `protocol`, ports
+/// without protocols expand to TCP+UDP, and no
+/// protocol at all matches any. Returns `None` for an
+/// FQDN rule (the caller counts it: reflexion has no
+/// resolver to turn the name into the IP rules the
+/// original's resolver thread would have fed back).
+/// Malformed shapes are translation errors — the
+/// backend validates the same fields (IPv4 with mask,
+/// port range, protocol enum), so anything else is
+/// out of contract, never guessed at.
+fn parse_app_rule(rule: &Value) -> Result<Option<AppRule>, EdgeError> {
+    if rule
+        .get("fqdn")
+        .and_then(Value::as_str)
+        .is_some_and(|fqdn| !fqdn.is_empty())
+    {
+        return Ok(None);
+    }
+    let ip = rule
+        .get("ip")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("0.0.0.0/0")
+        .to_string();
+    // Validate the prefix shape now (both renderers
+    // rely on it): an IPv4 address and a length ≤ 32.
+    let (addr, plen) = ip.split_once('/').ok_or_else(|| {
+        EdgeError::Invalid(format!("application rule ip `{ip}` has no prefix length"))
+    })?;
+    let plen_ok = plen.parse::<u32>().is_ok_and(|plen| plen <= 32);
+    if addr.parse::<std::net::Ipv4Addr>().is_err() || !plen_ok {
+        return Err(EdgeError::Invalid(format!(
+            "application rule ip `{ip}` is not an IPv4 prefix"
+        )));
+    }
+    let ports = match rule.get("ports").and_then(Value::as_str) {
+        Some(text) if !text.trim().is_empty() => Some(port_range(text).ok_or_else(|| {
+            EdgeError::Invalid(format!(
+                "application rule ports `{text}` is not a port range"
+            ))
+        })?),
+        _ => None,
+    };
+    let mut protos: Vec<u8> = Vec::new();
+    if let Some(list) = rule.get("protocols").and_then(Value::as_array) {
+        for proto in list {
+            let number = match proto {
+                Value::String(name) => proto_number(name),
+                Value::Number(number) => number.as_u64().and_then(|n| u16::try_from(n).ok()),
+                _ => None,
+            }
+            .ok_or_else(|| {
+                EdgeError::Invalid(format!("application rule protocol `{proto}` is not known"))
+            })?;
+            protos.push(number as u8);
+        }
+    } else if let Some(name) = rule
+        .get("protocol")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+    {
+        let number = proto_number(name).ok_or_else(|| {
+            EdgeError::Invalid(format!("application rule protocol `{name}` is not known"))
+        })?;
+        protos.push(number as u8);
+    }
+    if protos.is_empty() && ports.is_some() {
+        protos = vec![6, 17];
+    }
+    Ok(Some(AppRule { ip, ports, protos }))
+}
+
+/// The `appid rule` plan lines of one application
+/// rule in one form (`dst` / `src`): one line per
+/// protocol in the rule's set (a protocol-less rule
+/// yields a single `proto any` line).
+fn appid_rule_lines(id: &str, rule: &AppRule, form: &str) -> Vec<String> {
+    let ports = match rule.ports {
+        Some((first, last)) => format!("{first}-{last}"),
+        None => "any".to_string(),
+    };
+    if rule.protos.is_empty() {
+        return vec![format!(
+            "appid rule {id} {form} {} proto any ports {ports}",
+            rule.ip
+        )];
+    }
+    rule.protos
+        .iter()
+        .map(|proto| {
+            format!(
+                "appid rule {id} {form} {} proto {proto} ports {ports}",
+                rule.ip
+            )
+        })
+        .collect()
+}
+
+/// The nftables classification lines of one
+/// application rule (ED-11, kernel-family planes):
+/// the destination form (the application's addresses
+/// as destination, its ports as destination ports)
+/// and the mirrored source form, each setting the
+/// derived DSCP and the packet mark the colour
+/// ladder reads (`0x100` = classified, low bits =
+/// the importance id). Returns the lines and the
+/// number of (protocol, form) renderings skipped
+/// because the rule's ports ride a protocol nft
+/// cannot port-match (anything but TCP/UDP — the
+/// match would have to widen to render, so it is
+/// counted instead, never widened).
+fn appid_nft_lines(rule: &AppRule, dscp: u8, importance_id: u8) -> (Vec<String>, usize) {
+    let mark = 0x100 | importance_id as u32;
+    let mut lines = Vec::new();
+    let mut skipped = 0usize;
+    let protos: Vec<Option<u8>> = if rule.protos.is_empty() {
+        vec![None]
+    } else {
+        rule.protos.iter().map(|proto| Some(*proto)).collect()
+    };
+    for proto in protos {
+        for dst_form in [true, false] {
+            let addr_field = if dst_form { "daddr" } else { "saddr" };
+            let port_field = if dst_form { "dport" } else { "sport" };
+            let mut matches = format!("ip {addr_field} {}", rule.ip);
+            match proto {
+                Some(6) => matches.push_str(" tcp"),
+                Some(17) => matches.push_str(" udp"),
+                Some(1) => matches.push_str(" ip protocol icmp"),
+                Some(other) => matches.push_str(&format!(" ip protocol {other}")),
+                None => {}
+            }
+            if let Some((first, last)) = rule.ports {
+                match proto {
+                    Some(6) | Some(17) => {
+                        if first == last {
+                            matches.push_str(&format!(" {port_field} {first}"));
+                        } else {
+                            matches.push_str(&format!(" {port_field} {first}-{last}"));
+                        }
+                    }
+                    _ => {
+                        skipped += 1;
+                        continue;
+                    }
+                }
+            }
+            lines.push(format!(
+                "nft add rule ip reflexion classify {matches} ip dscp set {dscp} meta mark set {mark}"
+            ));
+        }
+    }
+    (lines, skipped)
+}
+
 /// Parses a port range string (`80`, `8000-8010`) into
 /// an inclusive (first, last) pair.
 fn port_range(ports: &str) -> Option<(u16, u16)> {
@@ -5798,6 +6370,14 @@ pub fn translate_with_options(
                     translator.add_qos_policy_kernel(&params, names)?
                 }
             }
+            "add-application" => translator.add_application(&params)?,
+            "remove-application" => {
+                translator.applications.clear();
+                translator.notes.push(
+                    "remove-application: teardown is derived from the previous plan by the applier"
+                        .into(),
+                )
+            }
             "add-multilink-policy" => translator.add_multilink_policy(&params)?,
             "remove-qos-policy" | "remove-qos-traffic-map" => translator.notes.push(format!(
                 "{verb}: teardown is derived from the previous plan by the applier"
@@ -5915,9 +6495,9 @@ mod tests {
 
     #[test]
     fn unknown_verbs_fail_the_translation() {
-        let requests = vec![json!({"entity": "agent", "message": "add-application", "params": {}})];
+        let requests = vec![json!({"entity": "agent", "message": "add-telepathy", "params": {}})];
         let err = translate(&requests, &names()).unwrap_err();
-        assert_eq!(err, EdgeError::Unsupported("add-application".to_string()));
+        assert_eq!(err, EdgeError::Unsupported("add-telepathy".to_string()));
     }
 
     fn psk_tunnel() -> Value {
@@ -7722,7 +8302,7 @@ mod tests {
         assert_eq!(
             plan.notes,
             vec![
-                "remove-multilink-policy rule mlr3: application-classified rules are removed by the traffic-identification machinery, not the ABF plan"
+                "remove-multilink-policy rule mlr3: application-classified rules are not expanded into the ABF plan — the identification machinery classifies and marks this traffic for QoS (ED-11, design 12.6), but expanding trafficId/trafficTags references into rules is not implemented"
             ]
         );
     }
@@ -8476,5 +9056,281 @@ mod tests {
         let yaml = plan.routing_yaml.join("\n");
         assert!(yaml.contains("10.72.25.25/24"), "{yaml}");
         assert!(yaml.contains("vpp-vpn1"), "{yaml}");
+    }
+
+    // -- application identification (ED-11) --------------------
+
+    fn app_request(applications: serde_json::Value) -> Value {
+        json!({"entity": "agent", "message": "add-application", "params": {
+            "applications": applications
+        }})
+    }
+
+    #[test]
+    fn application_identification_renders_on_vpp_with_derived_dscp() {
+        // The full loop on a VPP plane: the app's
+        // (low-latency, high) pair derives its DSCP
+        // through the traffic map (primeSelectQueue)
+        // and the queue's rewrite (AF41 = 34); the
+        // classification renders as appid lines with
+        // both rule forms and an attach per LAN/WAN
+        // interface; the patch-47 QoS note reports the
+        // classification-policer attach as applied in
+        // per-importance form.
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": "pci:0000:00:08.0", "deviceType": "dpdk", "type": "WAN",
+                "dhcp": "no", "addr": "203.0.113.2/30", "addr6": ""
+            }}),
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": "pci:0000:00:09.0", "deviceType": "dpdk", "type": "LAN",
+                "dhcp": "no", "addr": "192.168.1.1/24", "addr6": ""
+            }}),
+            json!({"entity": "agent", "message": "add-qos-traffic-map", "params": {
+                "low-latency": {"high": "primeSelectQueue"},
+                "default": {"low": "bestEffortQueue"}
+            }}),
+            json!({"entity": "agent", "message": "add-qos-policy", "params": {
+                "policies": [{
+                    "name": "gold", "interfaces": ["pci:0000:00:08.0"],
+                    "inbound": {"policerBandwidthLimitPercent": {"high": 90, "medium": 70, "low": 50}},
+                    "outbound": {"scheduling": {
+                        "primeSelectQueue": {"weight": 20, "dscpRewrite": "AF41"},
+                        "bestEffortQueue": {"weight": 10, "dscpRewrite": "CS0"}
+                    }}
+                }]
+            }}),
+            app_request(json!([{
+                "id": "dns", "name": "DNS", "category": "network",
+                "serviceClass": "low-latency", "importance": "high",
+                "rules": [{"ip": "8.8.8.8/32", "ports": "53", "protocol": ""}]
+            }])),
+        ];
+        let plan = translate(&requests, &names()).unwrap();
+        let appid: Vec<&String> = plan
+            .vpp_api
+            .iter()
+            .filter(|line| line.starts_with("appid"))
+            .collect();
+        assert_eq!(
+            appid,
+            vec![
+                "appid app dns class low-latency importance high dscp 34",
+                "appid rule dns dst 8.8.8.8/32 proto 6 ports 53-53",
+                "appid rule dns dst 8.8.8.8/32 proto 17 ports 53-53",
+                "appid rule dns src 8.8.8.8/32 proto 6 ports 53-53",
+                "appid rule dns src 8.8.8.8/32 proto 17 ports 53-53",
+                "appid attach GigabitEthernet0/8/0",
+                "appid attach GigabitEthernet0/9/0",
+            ]
+        );
+        assert!(
+            plan.notes.iter().any(|note| note
+                .contains("classification-policer attachment(s) are applied in per-(service class, importance) form")),
+            "{:?}",
+            plan.notes
+        );
+    }
+
+    #[test]
+    fn application_identification_replaces_and_removes() {
+        // The update path: a second add-application in
+        // the same set replaces the first wholesale
+        // (the original's simulated remove-then-add),
+        // and a remove leaves nothing to render.
+        let first = app_request(json!([{
+            "id": "old", "serviceClass": "default", "importance": "low",
+            "rules": [{"ip": "1.1.1.1/32", "ports": "", "protocol": ""}]
+        }]));
+        let second = app_request(json!([{
+            "id": "new", "serviceClass": "default", "importance": "low",
+            "rules": [{"ip": "2.2.2.2/32", "ports": "", "protocol": ""}]
+        }]));
+        let plan = translate(&[first, second], &names()).unwrap();
+        assert!(plan
+            .vpp_api
+            .iter()
+            .any(|line| line == "appid app new class default importance low dscp 0"));
+        assert!(!plan
+            .vpp_api
+            .iter()
+            .any(|line| line.contains("appid app old")));
+        let remove = json!({"entity": "agent", "message": "remove-application", "params": {}});
+        let plan = translate(
+            &[
+                app_request(json!([{
+                    "id": "new", "serviceClass": "default", "importance": "low",
+                    "rules": [{"ip": "2.2.2.2/32", "ports": "", "protocol": ""}]
+                }])),
+                remove,
+            ],
+            &names(),
+        )
+        .unwrap();
+        assert!(!plan.vpp_api.iter().any(|line| line.starts_with("appid")));
+    }
+
+    #[test]
+    fn application_identification_counts_fqdn_and_unknown_classes() {
+        let plan = translate(
+            &[app_request(json!([
+                {
+                    "id": "web", "serviceClass": "high-throughput", "importance": "medium",
+                    "rules": [
+                        {"ip": "93.184.216.0/24", "ports": "443", "protocol": "tcp"},
+                        {"fqdn": "example.com", "ports": "443", "protocol": "tcp"}
+                    ]
+                },
+                {
+                    "id": "mystery", "serviceClass": "carrier-pigeon", "importance": "low",
+                    "rules": [{"ip": "10.0.0.0/8", "ports": "", "protocol": ""}]
+                }
+            ]))],
+            &names(),
+        )
+        .unwrap();
+        // The known app renders (default DSCP: no
+        // traffic map in the set); the FQDN rule and
+        // the unknown-class app are counted, not
+        // guessed.
+        assert!(plan
+            .vpp_api
+            .iter()
+            .any(|line| line == "appid app web class high-throughput importance medium dscp 0"));
+        assert!(plan
+            .vpp_api
+            .iter()
+            .any(|line| line == "appid rule web dst 93.184.216.0/24 proto 6 ports 443-443"));
+        assert!(
+            plan.notes
+                .iter()
+                .any(|note| note.contains("1 FQDN rule(s) are not rendered")),
+            "{:?}",
+            plan.notes
+        );
+        assert!(
+            plan.notes
+                .iter()
+                .any(|note| note.contains("1 rule(s) are not rendered")),
+            "{:?}",
+            plan.notes
+        );
+    }
+
+    #[test]
+    fn application_identification_renders_on_kernel_with_ladder() {
+        // The kernel loop: nftables classification
+        // rules mark with the derived DSCP (telephony/
+        // low -> bestEffortQueue -> CS1 = 8) and the
+        // importance mark; the QoS policy's thresholds
+        // render as the colour ladder over the WAN
+        // interface; neither patch-60 counted note
+        // survives (the traffic map and the thresholds
+        // both have their consumer).
+        let names = HashMap::from([
+            ("pci:0000:00:08.0".to_string(), "eth1".to_string()),
+            ("pci:0000:00:09.0".to_string(), "eth2".to_string()),
+        ]);
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": "pci:0000:00:08.0", "deviceType": "dpdk", "type": "WAN",
+                "dhcp": "no", "addr": "203.0.113.2/30", "addr6": "",
+                "bandwidthMbps": {"tx": 300, "rx": 200}
+            }}),
+            json!({"entity": "agent", "message": "add-qos-traffic-map", "params": {
+                "telephony": {"low": "bestEffortQueue"}
+            }}),
+            json!({"entity": "agent", "message": "add-qos-policy", "params": {
+                "policies": [{
+                    "name": "gold", "interfaces": ["pci:0000:00:08.0"],
+                    "inbound": {"policerBandwidthLimitPercent": {"high": 90, "medium": 70, "low": 50}},
+                    "outbound": {"scheduling": {
+                        "bestEffortQueue": {"weight": 10, "dscpRewrite": "CS1"}
+                    }}
+                }]
+            }}),
+            app_request(json!([{
+                "id": "voice", "serviceClass": "telephony", "importance": "low",
+                "rules": [{"ip": "10.9.0.0/16", "ports": "", "protocol": ""}]
+            }])),
+        ];
+        let plan = translate_with_options(&requests, &names, ControlPlane::Frr, DataPlane::Kernel)
+            .unwrap();
+        let nft: Vec<&String> = plan
+            .host_commands
+            .iter()
+            .filter(|line| line.contains("classify"))
+            .collect();
+        assert_eq!(
+            nft,
+            vec![
+                "nft add chain ip reflexion classify { type filter hook forward priority -10 ; }",
+                "nft add rule ip reflexion classify ip daddr 10.9.0.0/16 ip dscp set 8 meta mark set 256",
+                "nft add rule ip reflexion classify ip saddr 10.9.0.0/16 ip dscp set 8 meta mark set 256",
+                "nft add rule ip reflexion classify iifname \"eth1\" meta mark & 0x100 == 0x100 limit rate over 12500000 bytes/second burst 1250000 bytes meta mark set meta mark | 0x200",
+                "nft add rule ip reflexion classify iifname \"eth1\" meta mark & 0x100 == 0x100 limit rate over 17500000 bytes/second burst 1750000 bytes meta mark set meta mark | 0x400",
+                "nft add rule ip reflexion classify iifname \"eth1\" meta mark & 0x303 == 0x300 drop",
+                "nft add rule ip reflexion classify iifname \"eth1\" meta mark & 0x503 == 0x501 drop",
+            ]
+        );
+        assert!(
+            !plan
+                .notes
+                .iter()
+                .any(|note| note.contains("traffic-map entries are not generated")),
+            "{:?}",
+            plan.notes
+        );
+        assert!(
+            !plan
+                .notes
+                .iter()
+                .any(|note| note.contains("classification policer(s)")),
+            "{:?}",
+            plan.notes
+        );
+    }
+
+    #[test]
+    fn application_identification_renders_on_cradle_as_nft() {
+        // Cradle takes the same host form (design
+        // 12.4's hybrid wiring): the classification
+        // chain and rules are host commands, and no
+        // VPP-shaped line survives.
+        let plan = translate_with_options(
+            &[app_request(json!([{
+                "id": "dns", "serviceClass": "low-latency", "importance": "high",
+                "rules": [{"ip": "8.8.8.8/32", "ports": "53", "protocol": "udp"}]
+            }]))],
+            &names(),
+            ControlPlane::ZebraRs,
+            DataPlane::Cradle,
+        )
+        .unwrap();
+        assert!(plan.host_commands.iter().any(|line| line
+            == "nft add rule ip reflexion classify ip daddr 8.8.8.8/32 udp dport 53 ip dscp set 0 meta mark set 258"));
+        assert!(plan.host_commands.iter().any(|line| line
+            == "nft add rule ip reflexion classify ip saddr 8.8.8.8/32 udp sport 53 ip dscp set 0 meta mark set 258"));
+        assert!(plan.vpp_api.is_empty());
+    }
+
+    #[test]
+    fn application_rules_reject_bad_shapes() {
+        for rule in [
+            json!({"ip": "not-an-ip/24"}),
+            json!({"ip": "10.0.0.0/33"}),
+            json!({"ip": "10.0.0.0/24", "ports": "http"}),
+            json!({"ip": "10.0.0.0/24", "protocol": "sctp"}),
+        ] {
+            let err = translate(
+                &[app_request(json!([{
+                    "id": "bad", "serviceClass": "default", "importance": "low",
+                    "rules": [rule]
+                }]))],
+                &names(),
+            )
+            .unwrap_err();
+            assert!(matches!(err, EdgeError::Invalid(_)), "{err:?}");
+        }
     }
 }

@@ -48,6 +48,9 @@
 //! | `qos_egress_map_update` | `core/qos.api.json` | `0x6d1c065f` |
 //! | `qos_egress_map_delete` | `core/qos.api.json` | `0x3a91bde5` |
 //! | `qos_mark_enable_disable` | `core/qos.api.json` | `0x1a010f74` |
+//! | `classify_add_del_table` | `core/classify.api.json` | `0x6849e39e` |
+//! | `classify_add_del_session` | `core/classify.api.json` | `0xf20879f0` |
+//! | `policer_classify_set_interface` | `core/classify.api.json` | `0xde7ad708` |
 //!
 //! Field conventions measured from the same tree's vapi
 //! headers: a `string` field is a `u32` length plus the
@@ -959,6 +962,11 @@ pub const POLICER_TYPE_1R2C: u8 = 0;
 /// original's classification-policer type.
 pub const POLICER_TYPE_2R3C_RFC2698: u8 = 2;
 /// `SSE2_QOS_ACTION_API_DROP`.
+/// `SSE2_QOS_ACTION_API_MARK_AND_TRANSMIT` — the
+/// policer writes the action's DSCP into the packet
+/// and transmits it (the application-identification
+/// family's marking mechanism, ED-11).
+pub const POLICER_ACTION_MARK_AND_TRANSMIT: u8 = 2;
 pub const POLICER_ACTION_DROP: u8 = 0;
 /// `SSE2_QOS_ACTION_API_TRANSMIT`.
 pub const POLICER_ACTION_TRANSMIT: u8 = 1;
@@ -1116,6 +1124,14 @@ pub struct PolicerConfig {
     pub exceed: u8,
     /// Violate action.
     pub violate: u8,
+    /// The DSCP the conform action marks with
+    /// (mark-and-transmit only; 0 for the QoS family,
+    /// whose actions never mark).
+    pub conform_dscp: u8,
+    /// The DSCP the exceed action marks with.
+    pub exceed_dscp: u8,
+    /// The DSCP the violate action marks with.
+    pub violate_dscp: u8,
 }
 
 /// The original's policer burst rule
@@ -1183,6 +1199,7 @@ pub fn qos_classification_policer_config(
         conform: POLICER_ACTION_TRANSMIT,
         exceed: POLICER_ACTION_TRANSMIT,
         violate: POLICER_ACTION_TRANSMIT,
+        ..Default::default()
     }
 }
 
@@ -1206,9 +1223,13 @@ pub fn policer_add_del_body(is_add: bool, name: &str, config: &PolicerConfig) ->
     body.u8(0); // round_type: to closest
     body.u8(config.policer_type);
     body.u8(0); // color_aware: the original leaves it unset
-    for action in [config.conform, config.exceed, config.violate] {
+    for (action, dscp) in [
+        (config.conform, config.conform_dscp),
+        (config.exceed, config.exceed_dscp),
+        (config.violate, config.violate_dscp),
+    ] {
         body.u8(action);
-        body.u8(0); // action dscp (mark-and-transmit only)
+        body.u8(dscp);
     }
     body.0
 }
@@ -1258,6 +1279,287 @@ pub fn qos_mark_enable_disable_body(
     body.u32(map_id);
     body.u8(output_source);
     body.0
+}
+
+// ----------------------------------------------------------------
+// Application identification (ED-11, design 12.6): the
+// upstream classify plugin's policer-classify feature
+// is the attach point — sessions in an IPv4 classify
+// table whose hit-next index is a policer index (the
+// CLI's `policer-hit-next <policer_name>` form; the
+// pinned tree's `vnet_classify.h` registers
+// `unformat_policer_next_index` for exactly this), and
+// the policer performs the marking / dropping. The
+// fork's classifier-ACL chain (a classification ACL
+// list whose entries carry service-class / importance
+// user attributes, attached through fork-only
+// `classifier_acls_*` messages) is not replicated.
+// ----------------------------------------------------------------
+
+/// The classify tables' memory size: the sessions are
+/// few (one per application rule and port block), so
+/// the API default (2 MiB per table) is wasteful
+/// across the per-mask-shape tables the applier
+/// builds; 256 KiB holds thousands of sessions.
+pub const CLASSIFY_TABLE_MEMORY_SIZE: u32 = 262_144;
+
+/// The marker policers' rate (kbps): immaterial to
+/// behaviour — all three actions mark-and-transmit
+/// the same DSCP, so the token bucket never changes
+/// the outcome — and set to 10 Gbps, the widest
+/// interface bandwidth the original's model carries,
+/// so conform is the ordinary path.
+pub const APPID_MARKER_CIR_KBPS: u32 = 10_000_000;
+
+/// A marker policer for one (service class,
+/// importance) pair (ED-11): a 1R2C policer whose
+/// every action marks the pair's derived DSCP and
+/// transmits. It never drops: on interfaces without a
+/// QoS policy it is the whole of the classification
+/// outcome (the packet leaves with the application's
+/// DSCP), and the importance-aware drop lives in the
+/// threshold policers below.
+pub fn appid_marker_policer_config(dscp: u8) -> PolicerConfig {
+    PolicerConfig {
+        cir_kbps: APPID_MARKER_CIR_KBPS,
+        cb: policer_burst_size(kbps_to_bps(APPID_MARKER_CIR_KBPS as u64)),
+        eb: policer_burst_size(kbps_to_bps(APPID_MARKER_CIR_KBPS as u64)),
+        policer_type: POLICER_TYPE_1R2C,
+        conform: POLICER_ACTION_MARK_AND_TRANSMIT,
+        exceed: POLICER_ACTION_MARK_AND_TRANSMIT,
+        violate: POLICER_ACTION_MARK_AND_TRANSMIT,
+        conform_dscp: dscp,
+        exceed_dscp: dscp,
+        violate_dscp: dscp,
+        ..Default::default()
+    }
+}
+
+/// A threshold policer for one (service class,
+/// importance) pair on one QoS policy interface
+/// (ED-11): the per-importance form of the original's
+/// classification policer. The rate is the interface
+/// RX bandwidth × the policy's threshold percent for
+/// the pair's importance (`low` for low-importance
+/// applications, `medium` for medium); conforming
+/// traffic is marked with the pair's DSCP and
+/// transmitted, traffic over the rate drops — except
+/// for high importance, which the original never
+/// drops, so its over-rate actions mark-and-transmit
+/// instead. The accounting difference from the
+/// original (one shared 2R3C policer coloured by the
+/// aggregate classified rate, versus one 1R2C policer
+/// per pair) is recorded in design 12.6.
+pub fn appid_threshold_policer_config(
+    rx_kbps: u64,
+    percent: u64,
+    dscp: u8,
+    never_drop: bool,
+) -> PolicerConfig {
+    let cir_kbps = (rx_kbps * percent / 100).max(1);
+    let over = if never_drop {
+        POLICER_ACTION_MARK_AND_TRANSMIT
+    } else {
+        POLICER_ACTION_DROP
+    };
+    PolicerConfig {
+        cir_kbps: cir_kbps as u32,
+        cb: policer_burst_size(kbps_to_bps(cir_kbps)),
+        eb: policer_burst_size(kbps_to_bps(cir_kbps)),
+        policer_type: POLICER_TYPE_1R2C,
+        conform: POLICER_ACTION_MARK_AND_TRANSMIT,
+        exceed: over,
+        violate: over,
+        conform_dscp: dscp,
+        exceed_dscp: dscp,
+        violate_dscp: dscp,
+        ..Default::default()
+    }
+}
+
+/// The body of `classify_add_del_table`: `{bool
+/// is_add, bool del_chain, u32 table_index, u32
+/// nbuckets, u32 memory_size, u32 skip_n_vectors, u32
+/// match_n_vectors, u32 next_table_index, u32
+/// miss_next_index, u8 current_data_flag, i16
+/// current_data_offset, u32 mask_len, u8 mask[]}`.
+/// The application-identification tables match on two
+/// vectors (32 bytes from the IPv4 header start: the
+/// protocol byte, one address, and the first four
+/// bytes of the L4 header), skip nothing, and chain
+/// to `next_table_index` on a miss (`~0` ends the
+/// chain). The reply carries the created table's
+/// index (`new_table_index`, at the standard reply
+/// offset after `retval`).
+pub fn classify_add_del_table_body(
+    is_add: bool,
+    table_index: u32,
+    next_table_index: u32,
+    mask: &[u8; 32],
+) -> Vec<u8> {
+    let mut body = BeWriter::default();
+    body.u8(is_add as u8);
+    body.u8(0); // del_chain: tables are deleted one by one
+    body.u32(table_index);
+    body.u32(2); // nbuckets (the API default)
+    body.u32(CLASSIFY_TABLE_MEMORY_SIZE);
+    body.u32(0); // skip_n_vectors
+    body.u32(2); // match_n_vectors
+    body.u32(next_table_index);
+    body.u32(u32::MAX); // miss_next_index: drop the lookup (no match)
+    body.u8(0); // current_data_flag: match from the header start
+    body.u16(0); // current_data_offset (i16, zero)
+    body.u32(32); // mask_len
+    body.bytes(mask);
+    body.0
+}
+
+/// The body of `classify_add_del_session`: `{bool
+/// is_add, u32 table_index, u32 hit_next_index, u32
+/// opaque_index, i32 advance, classify_action action,
+/// u32 metadata, u32 match_len, u8 match[]}`. For the
+/// policer-classify feature the hit-next index is the
+/// policer index (see the section header); the action
+/// is NONE and opaque/metadata are unused.
+pub fn classify_add_del_session_body(
+    is_add: bool,
+    table_index: u32,
+    hit_next_index: u32,
+    match_bytes: &[u8; 32],
+) -> Vec<u8> {
+    let mut body = BeWriter::default();
+    body.u8(is_add as u8);
+    body.u32(table_index);
+    body.u32(hit_next_index);
+    body.u32(u32::MAX); // opaque_index (the API default)
+    body.u32(0); // advance (i32, zero)
+    body.u8(0); // action: NONE
+    body.u32(0); // metadata
+    body.u32(32); // match_len
+    body.bytes(match_bytes);
+    body.0
+}
+
+/// The body of `policer_classify_set_interface`:
+/// `{u32 sw_if_index, u32 ip4_table_index, u32
+/// ip6_table_index, u32 l2_table_index, bool is_add}`.
+/// Only the IPv4 table is set (`~0` skips the others,
+/// per the message's own contract).
+pub fn policer_classify_set_interface_body(
+    sw_if_index: u32,
+    ip4_table_index: u32,
+    is_add: bool,
+) -> Vec<u8> {
+    let mut body = BeWriter::default();
+    body.u32(sw_if_index);
+    body.u32(ip4_table_index);
+    body.u32(u32::MAX);
+    body.u32(u32::MAX);
+    body.u8(is_add as u8);
+    body.0
+}
+
+/// Decomposes an inclusive port range into dyadic
+/// (value, mask) blocks over the 16-bit port field —
+/// the exact classify-table encoding of a range (a
+/// block matches `port & mask == value & mask`). A
+/// full-range input yields the single block `(0, 0)`,
+/// which constrains nothing.
+pub fn port_mask_blocks(first: u16, last: u16) -> Vec<(u16, u16)> {
+    let mut blocks = Vec::new();
+    let mut start = first as u32;
+    let end = last as u32;
+    while start <= end {
+        // The largest block aligned at `start` that
+        // still fits inside the range.
+        let mut size: u32 = 1;
+        while size < 65_536 && start.is_multiple_of(size * 2) && start + size * 2 - 1 <= end {
+            size *= 2;
+        }
+        while start + size - 1 > end {
+            size /= 2;
+        }
+        let mask = if size >= 65_536 {
+            0
+        } else {
+            !(size - 1) as u16
+        };
+        blocks.push((start as u16 & mask, mask));
+        start += size;
+    }
+    blocks
+}
+
+/// One classify session's (mask, match) byte pair
+/// in the application-identification tables' layout.
+pub type AppIdSessionBytes = ([u8; 32], [u8; 32]);
+
+/// The (mask, match) byte pairs of one
+/// application-identification rule, in the classify
+/// tables' 32-byte layout (from the IPv4 header
+/// start): the protocol byte (offset 9), the matched
+/// address (offset 12 destination form / offset 8
+/// source form) under its prefix mask, and the port
+/// field (offset 22 destination / offset 20 source —
+/// the first four bytes of the L4 header) expanded
+/// into one session per dyadic block of the rule's
+/// port range. `proto` is the IP protocol number
+/// (`None` matches any); `ports` is the inclusive
+/// range (`None` matches any).
+pub fn appid_session_matches(
+    prefix: &str,
+    proto: Option<u8>,
+    ports: Option<(u16, u16)>,
+    dst_form: bool,
+) -> Result<Vec<AppIdSessionBytes>, String> {
+    let (addr, plen) = prefix
+        .split_once('/')
+        .ok_or_else(|| format!("application rule prefix `{prefix}` has no prefix length"))?;
+    let addr: std::net::Ipv4Addr = addr
+        .parse()
+        .map_err(|_| format!("application rule prefix `{prefix}` is not an IPv4 prefix"))?;
+    let plen: u32 = plen
+        .parse()
+        .map_err(|_| format!("application rule prefix `{prefix}` has a bad prefix length"))?;
+    if plen > 32 {
+        return Err(format!(
+            "application rule prefix `{prefix}` has a prefix length over 32"
+        ));
+    }
+    let addr = u32::from(addr);
+    let addr_mask: u32 = if plen == 0 {
+        0
+    } else {
+        u32::MAX << (32 - plen)
+    };
+    let mut base_mask = [0u8; 32];
+    let mut base_match = [0u8; 32];
+    if let Some(proto) = proto {
+        base_mask[9] = 0xff;
+        base_match[9] = proto;
+    }
+    let addr_off = if dst_form { 12 } else { 8 };
+    base_mask[addr_off..addr_off + 4].copy_from_slice(&addr_mask.to_be_bytes());
+    base_match[addr_off..addr_off + 4].copy_from_slice(&(addr & addr_mask).to_be_bytes());
+    let blocks = match ports {
+        Some((first, last)) => port_mask_blocks(first, last),
+        None => vec![(0, 0)],
+    };
+    let port_off = if dst_form { 22 } else { 20 };
+    Ok(blocks
+        .into_iter()
+        .map(|(value, mask)| {
+            let mut session_mask = base_mask;
+            let mut session_match = base_match;
+            if mask != 0 {
+                session_mask[port_off] = (mask >> 8) as u8;
+                session_mask[port_off + 1] = (mask & 0xff) as u8;
+                session_match[port_off] = (value >> 8) as u8;
+                session_match[port_off + 1] = (value & 0xff) as u8;
+            }
+            (session_mask, session_match)
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -1822,6 +2124,144 @@ mod tests {
         )
         .is_err());
         assert!(qos_egress_map_rows(&[], &[("realtimeQueue".into(), "XX".into())]).is_err());
+    }
+
+    // -- application identification (ED-11) --------------------
+
+    #[test]
+    fn classify_table_body_matches_the_api_definition() {
+        let mut mask = [0u8; 32];
+        mask[9] = 0xff;
+        mask[12..16].copy_from_slice(&[0xff, 0xff, 0xff, 0xff]);
+        let body = classify_add_del_table_body(true, u32::MAX, 7, &mask);
+        let mut expected = vec![
+            1, 0, // is_add, del_chain
+            0xff, 0xff, 0xff, 0xff, // table_index (~0: create)
+            0, 0, 0, 2, // nbuckets
+            0, 4, 0, 0, // memory_size 262144
+            0, 0, 0, 0, // skip_n_vectors
+            0, 0, 0, 2, // match_n_vectors
+            0, 0, 0, 7, // next_table_index
+            0xff, 0xff, 0xff, 0xff, // miss_next_index
+            0,    // current_data_flag
+            0, 0, // current_data_offset
+            0, 0, 0, 32, // mask_len
+        ];
+        expected.extend_from_slice(&mask);
+        assert_eq!(body, expected);
+    }
+
+    #[test]
+    fn classify_session_body_matches_the_api_definition() {
+        let mut match_bytes = [0u8; 32];
+        match_bytes[9] = 6;
+        match_bytes[12..16].copy_from_slice(&[8, 8, 8, 8]);
+        let body = classify_add_del_session_body(true, 3, 5, &match_bytes);
+        let mut expected = vec![
+            1, // is_add
+            0, 0, 0, 3, // table_index
+            0, 0, 0, 5, // hit_next_index (the policer index)
+            0xff, 0xff, 0xff, 0xff, // opaque_index
+            0, 0, 0, 0, // advance
+            0, // action NONE
+            0, 0, 0, 0, // metadata
+            0, 0, 0, 32, // match_len
+        ];
+        expected.extend_from_slice(&match_bytes);
+        assert_eq!(body, expected);
+    }
+
+    #[test]
+    fn policer_classify_set_interface_body_matches_the_api_definition() {
+        assert_eq!(
+            policer_classify_set_interface_body(9, 4, true),
+            vec![
+                0, 0, 0, 9, // sw_if_index
+                0, 0, 0, 4, // ip4_table_index
+                0xff, 0xff, 0xff, 0xff, // ip6 (skip)
+                0xff, 0xff, 0xff, 0xff, // l2 (skip)
+                1,    // is_add
+            ]
+        );
+    }
+
+    #[test]
+    fn appid_policer_configs_mark_and_drop_by_importance() {
+        let marker = appid_marker_policer_config(46);
+        assert_eq!(marker.policer_type, POLICER_TYPE_1R2C);
+        assert_eq!(marker.conform, POLICER_ACTION_MARK_AND_TRANSMIT);
+        assert_eq!(marker.exceed, POLICER_ACTION_MARK_AND_TRANSMIT);
+        assert_eq!(marker.violate, POLICER_ACTION_MARK_AND_TRANSMIT);
+        assert_eq!(marker.conform_dscp, 46);
+        // The marker body carries the DSCP in every
+        // action slot.
+        let body = policer_add_del_body(true, "reflexion-appid-mark-0-2", &marker);
+        let tail = &body[body.len() - 6..];
+        assert_eq!(tail, &[2, 46, 2, 46, 2, 46]);
+        // Low importance at 65% of 200 Mbps: over-rate
+        // drops; high importance never drops.
+        let low = appid_threshold_policer_config(200_000, 65, 10, false);
+        assert_eq!(low.cir_kbps, 130_000);
+        assert_eq!(low.exceed, POLICER_ACTION_DROP);
+        let high = appid_threshold_policer_config(200_000, 100, 10, true);
+        assert_eq!(high.exceed, POLICER_ACTION_MARK_AND_TRANSMIT);
+    }
+
+    #[test]
+    fn port_ranges_decompose_into_dyadic_blocks() {
+        assert_eq!(port_mask_blocks(53, 53), vec![(53, 0xffff)]);
+        assert_eq!(port_mask_blocks(0, 65_535), vec![(0, 0)]);
+        assert_eq!(
+            port_mask_blocks(8000, 8010),
+            vec![(8000, 0xfff8), (8008, 0xfffe), (8010, 0xffff)]
+        );
+        // Every port in a random range is covered by
+        // exactly one block.
+        for port in 1024..=2047 {
+            let blocks = port_mask_blocks(1024, 2047);
+            assert_eq!(
+                blocks
+                    .iter()
+                    .filter(|(value, mask)| port & mask == *value)
+                    .count(),
+                1,
+                "port {port}"
+            );
+        }
+    }
+
+    #[test]
+    fn appid_session_matches_lay_out_the_header_fields() {
+        // Destination form: TCP, 8.8.8.8/32, port 53.
+        let sessions = appid_session_matches("8.8.8.8/32", Some(6), Some((53, 53)), true).unwrap();
+        assert_eq!(sessions.len(), 1);
+        let (mask, matched) = sessions[0];
+        assert_eq!(mask[9], 0xff);
+        assert_eq!(matched[9], 6);
+        assert_eq!(&mask[12..16], &[0xff, 0xff, 0xff, 0xff]);
+        assert_eq!(&matched[12..16], &[8, 8, 8, 8]);
+        assert_eq!(&mask[22..24], &[0xff, 0xff]);
+        assert_eq!(&matched[22..24], &[0, 53]);
+        // Source form: the address moves to offset 8
+        // and the ports to the source-port field; a
+        // /24 prefix masks the last byte away.
+        let sessions =
+            appid_session_matches("10.0.0.0/24", Some(17), Some((8000, 8007)), false).unwrap();
+        assert_eq!(sessions.len(), 1);
+        let (mask, matched) = sessions[0];
+        assert_eq!(&mask[8..12], &[0xff, 0xff, 0xff, 0]);
+        assert_eq!(&matched[8..12], &[10, 0, 0, 0]);
+        assert_eq!(&mask[20..22], &[0xff, 0xf8]);
+        assert_eq!(&matched[20..22], &[0x1f, 0x40]);
+        // No protocol / ports: only the address is
+        // constrained.
+        let sessions = appid_session_matches("0.0.0.0/0", None, None, true).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert!(sessions[0].0.iter().all(|byte| *byte == 0));
+        // Bad shapes are errors, never guesses.
+        assert!(appid_session_matches("10.0.0.0/33", None, None, true).is_err());
+        assert!(appid_session_matches("example.com/24", None, None, true).is_err());
+        assert!(appid_session_matches("10.0.0.0", None, None, true).is_err());
     }
 
     // -- helpers ------------------------------------------------

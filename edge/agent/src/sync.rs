@@ -928,6 +928,27 @@ mod tests {
         assert!(merge_incremental(&applied, &remove).is_empty());
     }
 
+    #[test]
+    fn merge_incremental_replaces_the_application_set() {
+        // ED-11's update path at the sync layer: an
+        // incremental add-application job upserts the
+        // stored one (the verb is a singleton whose
+        // params carry the whole identification set),
+        // and remove-application drops it.
+        let app = |id: &str| {
+            json!({
+                "entity": "agent", "message": "add-application",
+                "params": { "applications": [{ "id": id }] },
+            })
+        };
+        let applied = vec![app("old")];
+        let merged = merge_incremental(&applied, &app("new"));
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0]["params"]["applications"][0]["id"], "new");
+        let remove = json!({ "message": "remove-application", "params": {} });
+        assert!(merge_incremental(&applied, &remove).is_empty());
+    }
+
     /// A target with scripted outcomes: `full_script` holds
     /// the results of successive `apply_full` calls (an empty
     /// script means success), `delta_result` the result of
