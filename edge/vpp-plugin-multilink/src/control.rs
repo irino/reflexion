@@ -8,7 +8,7 @@
 
 use std::net::IpAddr;
 
-use ml_core::{Fallback, Family, Link, Policy, Requirement};
+use ml_core::{Fallback, Family, Link, Policy, Requirement, RequirementOverride};
 use vpp_plugin::vlib::BarrierHeldMainRef;
 use vpp_plugin::vnet::types::SwIfIndex;
 
@@ -261,6 +261,50 @@ pub fn set_requirement(class: &str, requirement: Requirement) -> ControlResult {
     Ok(())
 }
 
+/// Sets or clears (`None`, or an empty override) one
+/// policy's quality-requirement override (ML-03, a
+/// reflexion extension). The override merges over the
+/// policy's class profile in both families; clearing
+/// returns the policy to the class profile exactly.
+pub fn set_policy_requirement(
+    policy_id: u32,
+    over: Option<RequirementOverride>,
+) -> ControlResult {
+    let applied = with_state(|s| s.engine.set_policy_requirement_override(policy_id, over));
+    match applied {
+        Ok(true) => Ok(()),
+        Ok(false) => err("no such policy"),
+        Err(why) => err(why),
+    }
+}
+
+/// Renders an override for the show commands: only the
+/// overridden fields, `none` for a non-binding ceiling.
+pub fn describe_override(over: &RequirementOverride) -> String {
+    fn ceiling(name: &str, value: Option<Option<f64>>, parts: &mut Vec<String>) {
+        match value {
+            None => {}
+            Some(None) => parts.push(format!("{name}=none")),
+            Some(Some(v)) => parts.push(format!("{name}={v}")),
+        }
+    }
+    let mut parts = Vec::new();
+    ceiling("rtt", over.max_delay_ms, &mut parts);
+    ceiling("loss", over.max_loss_pct, &mut parts);
+    ceiling("jitter", over.max_jitter_ms, &mut parts);
+    if let Some(metric) = over.metric {
+        parts.push(format!(
+            "metric={}",
+            match metric {
+                ml_core::Metric::Loss => "loss",
+                ml_core::Metric::Delay => "delay",
+                ml_core::Metric::Jitter => "jitter",
+            }
+        ));
+    }
+    parts.join(",")
+}
+
 /// Renders a policy the way `show fwabf policy` does in the
 /// original (its test harness greps for the `fwabf:` prefix).
 pub fn describe_policy(policy: &Policy) -> String {
@@ -292,9 +336,13 @@ pub fn describe_policy(policy: &Policy) -> String {
         let labels: Vec<String> = g.labels.iter().map(u8::to_string).collect();
         groups += &format!(" group {}{} labels {}", i + 1, order, labels.join(","));
     }
+    let requirements = match &policy.requirement_override {
+        Some(over) => format!(" requirements {}", describe_override(over)),
+        None => String::new(),
+    };
     format!(
-        "fwabf: policy id {}{}{}{}{} class {}{}",
-        policy.id, acl, override_dr, fallback, order, policy.class, groups
+        "fwabf: policy id {}{}{}{}{} class {}{}{}",
+        policy.id, acl, override_dr, fallback, order, policy.class, requirements, groups
     )
 }
 

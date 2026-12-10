@@ -890,6 +890,7 @@ mod tests {
             order: "priority".to_string(),
             override_route: false,
             class: "default".to_string(),
+            requirements: None,
             groups: groups
                 .into_iter()
                 .map(|(order, labels)| {

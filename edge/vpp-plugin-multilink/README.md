@@ -47,6 +47,31 @@ binary-API round-trip of all six new messages plus a v4
 regression pass. Design section 10 has the full record.
 Live IPv6 traffic remains D4 / Phase 6, like the rest.
 
+ML-03 (patch 69, 2026-12-10): per-policy
+quality-requirement overrides, also a reflexion
+extension — neither the fork's multilink policy model
+nor the original agent carries per-policy numeric
+thresholds. A policy may carry a partial profile merged
+field by field over its class profile (each ceiling
+inherits, is replaced, or is made non-binding; the
+ranking metric likewise), applied to that policy's
+eligibility in both families. Surfaces:
+`fwabf quality-requirements policy <id> [rtt|loss|jitter
+<value>|none] [metric ...]` / `... clear` beside the
+existing `class` form, `show fwabf quality-requirements`
+listing each override with its effective merged profile,
+and two purely additive binary messages
+(`fwabf_policy_quality_requirements_set` plus a
+dump/details pair). Verified 2026-12-10 on both pinned
+trees: build, CLI smoke (set / effective profile /
+non-binding / clear / error cases) and a binary-API
+set/dump/clear round-trip. The dump also exposed that
+VPP does not byte-swap `f64` API fields; the agent's
+writer was fixed to host order in the same patch (it had
+been feeding byte-swapped quality values and ceilings).
+Design section 11 has the full record. Live traffic
+remains ML-01 / Phase 6.
+
 ## Building
 
 The `vpp-plugin` crate binds against the VPP headers on the

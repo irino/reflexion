@@ -14,7 +14,9 @@
 use std::ffi::CString;
 use std::net::IpAddr;
 
-use ml_core::{Fallback, Family, Group, GroupOrder, Metric, Policy, Requirement};
+use ml_core::{
+    Fallback, Family, Group, GroupOrder, Metric, Policy, Requirement, RequirementOverride,
+};
 use vpp_plugin::vlib::BarrierHeldMainRef;
 use vpp_plugin::vlib_cli_command;
 use vpp_plugin::vnet::types::SwIfIndex;
@@ -327,6 +329,14 @@ fn quality_command(vm: &mut BarrierHeldMainRef, input: &str) -> Result<(), Error
 // fwabf quality-requirements class <name>
 //   [rtt <ms>|none] [loss <pct>|none] [jitter <ms>|none]
 //   [metric loss|delay|jitter]
+// fwabf quality-requirements policy <id>
+//   [rtt <ms>|none] [loss <pct>|none] [jitter <ms>|none]
+//   [metric loss|delay|jitter]
+// fwabf quality-requirements policy <id> clear
+//   (the policy forms are the ML-03 extension: a partial
+//   override merged over the policy's class profile;
+//   only the stated fields are overridden, `none` makes
+//   a metric non-binding for that policy)
 // ----------------------------------------------------------------
 
 fn ceiling(t: &mut Tokens) -> Result<Option<f64>, ErrorStack> {
@@ -341,33 +351,68 @@ fn ceiling(t: &mut Tokens) -> Result<Option<f64>, ErrorStack> {
 
 #[vlib_cli_command(
     path = "fwabf quality-requirements",
-    short_help = "fwabf quality-requirements class <name> [rtt <ms>|none] [loss <pct>|none] [jitter <ms>|none] [metric loss|delay|jitter]"
+    short_help = "fwabf quality-requirements class <name>|policy <id> [clear] [rtt <ms>|none] [loss <pct>|none] [jitter <ms>|none] [metric loss|delay|jitter]"
 )]
 fn quality_requirements_command(
     _vm: &mut BarrierHeldMainRef,
     input: &str,
 ) -> Result<(), ErrorStack> {
     let mut t = Tokens::new(input);
-    t.expect("class")?;
-    let class = t.next()?.to_string();
-    let mut req: Requirement = with_state(|s| s.engine.requirements().get(&class));
-    while t.peek().is_some() {
-        match t.next()? {
-            "rtt" => req.max_delay_ms = ceiling(&mut t)?,
-            "loss" => req.max_loss_pct = ceiling(&mut t)?,
-            "jitter" => req.max_jitter_ms = ceiling(&mut t)?,
-            "metric" => {
-                req.metric = match t.next()? {
-                    "loss" => Metric::Loss,
-                    "delay" => Metric::Delay,
-                    "jitter" => Metric::Jitter,
-                    other => return Err(bad(format!("invalid metric '{other}'"))),
-                };
+    match t.next()? {
+        "class" => {
+            let class = t.next()?.to_string();
+            let mut req: Requirement = with_state(|s| s.engine.requirements().get(&class));
+            while t.peek().is_some() {
+                match t.next()? {
+                    "rtt" => req.max_delay_ms = ceiling(&mut t)?,
+                    "loss" => req.max_loss_pct = ceiling(&mut t)?,
+                    "jitter" => req.max_jitter_ms = ceiling(&mut t)?,
+                    "metric" => {
+                        req.metric = match t.next()? {
+                            "loss" => Metric::Loss,
+                            "delay" => Metric::Delay,
+                            "jitter" => Metric::Jitter,
+                            other => return Err(bad(format!("invalid metric '{other}'"))),
+                        };
+                    }
+                    other => return Err(bad(format!("unrecognised option '{other}'"))),
+                }
             }
-            other => return Err(bad(format!("unrecognised option '{other}'"))),
+            control::set_requirement(&class, req).map_err(bad)
         }
+        "policy" => {
+            let policy_id = t.u32()?;
+            if t.peek() == Some("clear") {
+                t.next()?;
+                t.done()?;
+                return control::set_policy_requirement(policy_id, None).map_err(bad);
+            }
+            let mut over = RequirementOverride::default();
+            while t.peek().is_some() {
+                match t.next()? {
+                    "rtt" => over.max_delay_ms = Some(ceiling(&mut t)?),
+                    "loss" => over.max_loss_pct = Some(ceiling(&mut t)?),
+                    "jitter" => over.max_jitter_ms = Some(ceiling(&mut t)?),
+                    "metric" => {
+                        over.metric = Some(match t.next()? {
+                            "loss" => Metric::Loss,
+                            "delay" => Metric::Delay,
+                            "jitter" => Metric::Jitter,
+                            other => return Err(bad(format!("invalid metric '{other}'"))),
+                        });
+                    }
+                    other => return Err(bad(format!("unrecognised option '{other}'"))),
+                }
+            }
+            if over.is_empty() {
+                return Err(bad(
+                    "no override fields given (state rtt/loss/jitter/metric, or clear)",
+                ));
+            }
+            control::set_policy_requirement(policy_id, Some(over)).map_err(bad)
+        }
+        other => Err(bad(format!("expected class|policy, got '{other}'"))),
     }
-    control::set_requirement(&class, req).map_err(bad)
 }
 
 // ----------------------------------------------------------------
@@ -448,10 +493,29 @@ fn show_label6_command(vm: &mut BarrierHeldMainRef, _input: &str) -> Result<(), 
 fn show_requirements_command(vm: &mut BarrierHeldMainRef, _input: &str) -> Result<(), ErrorStack> {
     let lines: Vec<String> = with_state(|s| {
         let reqs = s.engine.requirements();
-        reqs.classes()
+        let mut lines: Vec<String> = reqs
+            .classes()
             .iter()
             .map(|c| control::describe_requirement(c, &reqs.get(c)))
-            .collect()
+            .collect();
+        // Per-policy overrides (ML-03), with the
+        // effective merged profile beside each.
+        for &id in &s.policy_ids {
+            if let Some(policy) = s.engine.policy(id) {
+                if let Some(over) = &policy.requirement_override {
+                    lines.push(format!(
+                        "policy {} override {} effective {}",
+                        id,
+                        control::describe_override(over),
+                        control::describe_requirement(
+                            &policy.class,
+                            &s.engine.effective_requirement(policy),
+                        )
+                    ));
+                }
+            }
+        }
+        lines
     });
     for line in lines {
         out(vm, &line);

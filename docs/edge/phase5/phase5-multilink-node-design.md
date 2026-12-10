@@ -274,8 +274,13 @@ The requirement table is plugin configuration, replaceable at
 runtime through the binary API and CLI
 (`fwabf quality-requirements ...`, section 9.4); the shipped
 defaults are the G.1010-derived values of section 9.3.
-Per-policy overrides are a possible later extension and are
-not in the .api surface yet.
+A policy may also carry a per-policy override of its class
+profile (ML-03, patch 69, section 11): a partial profile
+merged field by field over the class profile, applied to
+that policy's eligibility decisions in both families. It is
+a reflexion extension — neither the fork's multilink policy
+model nor the original agent carries per-policy numeric
+thresholds.
 
 ## 4. Plugin architecture
 
@@ -771,6 +776,11 @@ direction in general). A dash means non-binding.
   (hysteresis against flapping, one of the documented QBR
   goals); the monitor's window averaging already smooths the
   inputs.
+- A policy may override its class profile field by field
+  (ML-03, section 11): the effective profile the eligibility
+  test uses is the class profile with the policy's override
+  merged over it. The table itself, and every policy without
+  an override, behave exactly as above.
 
 ## 10. D6 implementation notes: IPv6 (ML-02, patch 68)
 
@@ -900,3 +910,127 @@ remains unimplemented for both families (ED-08).
 - Link monitors (ED-15) keep their IPv4 target lists;
   their definitions come from the management side, whose
   own shape is IPv4.
+
+## 11. Per-policy quality-requirement overrides (ML-03, patch 69)
+
+This section records a **reflexion extension beyond the
+original**, like section 10. Ground truth, checked before
+implementing: neither the fork's multilink policy model
+(backend `mlpolicies` — name, priority, enabled,
+classification with appId/category/serviceClass/importance,
+action) nor the `add-multilink-policy` job it sends the
+device, nor the original agent's translation of that job,
+carries per-policy numeric quality thresholds. There was
+nothing to wire up; the configuration field, the plan
+token, the plugin messages and the CLI form below are all
+reflexion's own surface, and the management side remains
+threshold-free exactly as flexiWAN documents it (the
+extension field is accepted in the device job shape, but
+no management UI produces it).
+
+### 11.1 Semantics
+
+An override is a **partial profile merged field by field**
+over the policy's class profile (section 9.3), not a
+replacement profile. Each ceiling is tri-state: absent
+inherits the class ceiling, a number replaces it, and an
+explicit non-binding marker removes that metric from the
+policy's eligibility test. The best-effort ranking metric
+likewise inherits unless overridden. The merged result is
+the policy's *effective profile*; eligibility, ranking and
+the no-eligible-link best-effort fallback all read it, in
+both address families (the override belongs to the policy
+definition, which the families share — section 10.2).
+With no override the effective profile is the class
+profile itself, so existing behaviour is unchanged.
+
+Ceilings must be finite and non-negative, and a loss
+ceiling at most 100 (a larger value is an error, not a
+silent way to unbind — the non-binding form exists for
+that). An empty override is normalised to no override.
+Setting or clearing an override drops that policy's
+eligibility hysteresis state, so the new ceilings take
+effect from the next evaluation instead of after three
+evaluations under the old ones. Clearing returns the
+policy to the class profile exactly.
+
+### 11.2 Surfaces
+
+- **Configuration**: an optional `qualityRequirements`
+  object on a multilink rule —
+  `{"rttMs": 120, "lossPct": null, "jitterMs": 5,
+  "metric": "delay"}` — where a number replaces the
+  ceiling, JSON `null` makes the metric non-binding, an
+  absent field inherits, and an absent/`null`/empty
+  object is no override. Unknown keys, wrong types and
+  out-of-range values are conversion errors, including on
+  rules that later degrade with a note (a malformed
+  override is never silently dropped).
+- **Plan**: the policy line gains a trailing
+  `requirements <token>` pair (`-` for none, otherwise
+  `rtt=120,loss=none,metric=delay` in fixed field order).
+  The pre-extension 20-token line still parses as no
+  override, so persisted plans converge unchanged.
+- **Plugin binary API**: purely additive, as in section
+  10.2 — `fwabf_policy_quality_requirements_set`
+  (`is_add` 0 clears; per-ceiling override/has flag pairs
+  carry the tri-state) and a dump pair
+  (`fwabf_policy_quality_requirements_dump`/`details`)
+  reporting each policy's override beside its effective
+  merged profile. No existing message changed.
+- **Plugin CLI**: `fwabf quality-requirements policy <id>
+  [rtt <ms>|none] [loss <pct>|none] [jitter <ms>|none]
+  [metric loss|delay|jitter]` and `... policy <id> clear`,
+  beside the existing `class` form. The forms differ in
+  meaning and the help says so: the class form edits the
+  stored class profile field by field, the policy form
+  stores the partial override itself. `show fwabf
+  quality-requirements` lists each override with its
+  effective profile, and `show fwabf policy` names it.
+- **Agent**: the multilink target programs the override
+  after policy creation and records it in the applied
+  state (serde-defaulted, so older state loads as no
+  override); an override-only change is applied in place
+  — same policy ID, ACL and attachments, like a
+  rules-only change — and removing it clears in place.
+  Both transports carry it (binary API primary, CLI
+  fallback; ML-06's CLI limits do not cover this form).
+- **Kernel multilink**: the same override rides the rule
+  record (defaulted for older persisted state) into the
+  shared ml-core eligibility logic, so kernel steering
+  selects under the effective profile exactly as the VPP
+  form does. An override change rebuilds the steering
+  engine through the existing desired-set fingerprint,
+  which resets hysteresis — the same effect as the
+  plugin-side hysteresis drop on set/clear. Cradle
+  steering remains unimplemented (ED-08), override
+  included.
+
+### 11.3 Incidental fix: `f64` wire order
+
+Verifying the new dump exposed a pre-existing wire bug:
+VPP's binary API does not byte-swap `f64` fields (the
+generated endian conversion is a no-op for them), so they
+travel in host byte order over the local socket. The
+agent encoded them big-endian like the integer fields, so
+every quality value and class ceiling it fed the plugin
+arrived byte-swapped. The agent's `f64` writer now emits
+host (little-endian) order, matching the generated
+conversion on both pinned trees; this fixes
+`fwabf_quality_set` and `fwabf_quality_requirements_set`
+alongside the new message.
+
+### 11.4 Verification
+
+2026-12-10, both pinned trees (26.06 and the 27.02
+daily): plugin build, CLI load smoke (set, effective
+profile in `show fwabf quality-requirements`, non-binding
+ceiling, clear, unknown-policy and out-of-range errors),
+and a binary-API probe (set/dump/clear round-trip with
+the effective profile asserted at each step, invalid
+ceiling and unknown policy rejected). The eligibility
+outcome change itself is asserted where the decision
+logic lives: ml-core tests (an override flips the winner,
+clearing restores it, both families) and a kernelml
+steering test. No live traffic was forwarded; that
+remains ML-01 / Phase 6.

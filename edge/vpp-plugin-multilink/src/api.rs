@@ -7,7 +7,9 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use ml_core::{Fallback, Family, Group, GroupOrder, Metric, Policy, Requirement};
+use ml_core::{
+    Fallback, Family, Group, GroupOrder, Metric, Policy, Requirement, RequirementOverride,
+};
 use vpp_plugin::vlib::BarrierHeldMainRef;
 use vpp_plugin::vlibapi;
 use vpp_plugin::vnet::error::VNET_ERR_INVALID_ARGUMENT;
@@ -39,6 +41,14 @@ fn metric_of(m: FwabfMetric) -> Result<Metric, i32> {
         FWABF_METRIC_DELAY => Ok(Metric::Delay),
         FWABF_METRIC_JITTER => Ok(Metric::Jitter),
         _ => invalid(),
+    }
+}
+
+fn metric_wire(m: Metric) -> FwabfMetric {
+    match m {
+        Metric::Loss => FWABF_METRIC_LOSS,
+        Metric::Delay => FWABF_METRIC_DELAY,
+        Metric::Jitter => FWABF_METRIC_JITTER,
     }
 }
 
@@ -125,6 +135,7 @@ impl Handlers for ApiHandler {
             } else {
                 class
             },
+            requirement_override: None,
             groups,
         };
         to_api(control::add_policy(policy), Default::default())
@@ -335,6 +346,86 @@ impl Handlers for ApiHandler {
     ) -> Result<vlibapi::Message<FwabfLabel6ResetStatsReply>, i32> {
         with_state(|s| s.engine.reset_label_stats6(mp.label_id));
         Ok(Default::default())
+    }
+    fn fwabf_policy_quality_requirements_set(
+        _vm: &BarrierHeldMainRef,
+        mp: &FwabfPolicyQualityRequirementsSet,
+    ) -> Result<vlibapi::Message<FwabfPolicyQualityRequirementsSetReply>, i32> {
+        fn ceiling(overridden: bool, has: bool, value: f64) -> Option<Option<f64>> {
+            if overridden {
+                Some(if has { Some(value) } else { None })
+            } else {
+                None
+            }
+        }
+        let over = if mp.is_add {
+            Some(RequirementOverride {
+                max_delay_ms: ceiling(mp.override_rtt, mp.has_rtt, mp.rtt),
+                max_loss_pct: ceiling(mp.override_loss, mp.has_loss, mp.loss),
+                max_jitter_ms: ceiling(mp.override_jitter, mp.has_jitter, mp.jitter),
+                metric: if mp.override_metric {
+                    Some(metric_of(mp.metric)?)
+                } else {
+                    None
+                },
+            })
+        } else {
+            None
+        };
+        to_api(
+            control::set_policy_requirement(mp.policy_id, over),
+            Default::default(),
+        )
+    }
+
+    fn fwabf_policy_quality_requirements_dump(
+        _vm: &BarrierHeldMainRef,
+        mp: &FwabfPolicyQualityRequirementsDump,
+        mut stream: vlibapi::Stream<FwabfPolicyQualityRequirementsDetails>,
+    ) {
+        let rows: Vec<FwabfPolicyQualityRequirementsDetails> = with_state(|s| {
+            s.policy_ids
+                .iter()
+                .filter_map(|&id| s.engine.policy(id))
+                .map(|policy| {
+                    let over = policy.requirement_override;
+                    let effective = s.engine.effective_requirement(policy);
+                    let empty = RequirementOverride::default();
+                    let over = over.as_ref().unwrap_or(&empty);
+                    FwabfPolicyQualityRequirementsDetails {
+                        context: mp.context,
+                        policy_id: policy.id,
+                        has_override: policy.requirement_override.is_some(),
+                        override_rtt: over.max_delay_ms.is_some(),
+                        has_rtt: over.max_delay_ms.flatten().is_some(),
+                        rtt: over.max_delay_ms.flatten().unwrap_or(0.0),
+                        override_loss: over.max_loss_pct.is_some(),
+                        has_loss: over.max_loss_pct.flatten().is_some(),
+                        loss: over.max_loss_pct.flatten().unwrap_or(0.0),
+                        override_jitter: over.max_jitter_ms.is_some(),
+                        has_jitter: over.max_jitter_ms.flatten().is_some(),
+                        jitter: over.max_jitter_ms.flatten().unwrap_or(0.0),
+                        override_metric: over.metric.is_some(),
+                        metric: metric_wire(over.metric.unwrap_or(Metric::Loss)),
+                        effective_has_rtt: effective.max_delay_ms.is_some(),
+                        effective_rtt: effective.max_delay_ms.unwrap_or(0.0),
+                        effective_has_loss: effective.max_loss_pct.is_some(),
+                        effective_loss: effective.max_loss_pct.unwrap_or(0.0),
+                        effective_has_jitter: effective.max_jitter_ms.is_some(),
+                        effective_jitter: effective.max_jitter_ms.unwrap_or(0.0),
+                        effective_metric: metric_wire(effective.metric),
+                        ..Default::default()
+                    }
+                })
+                .collect()
+        });
+        for row in rows {
+            // SAFETY: stream is the dump's reply channel;
+            // each details message is fully initialised.
+            unsafe {
+                stream.send_message(row.into());
+            }
+        }
     }
 }
 

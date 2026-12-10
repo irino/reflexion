@@ -275,7 +275,9 @@ multilink（flexiWAN の Path Selection）は分類したトラフィック
   評価の後だけです（ヒステリシス）。既定プロファイルは
   ITU-T G.1010 から導出され、プラグインの
   `fwabf quality-requirements` 表面から実行時に差し替え
-  可能です。管理側は閾値なしのままです。
+  可能で、ポリシー単位の上書き（クラスプロファイルへ
+  フィールド単位でマージする reflexion 拡張、ML-03）も
+  持てます。管理側は閾値なしのままです。
 - **プラグインは VPP feature ノード**（`reflexion-fwabf`）で、
   `ip4-unicast` arc 上の `ip4-lookup` の前に座り、IPv6 拡張
   では `ip6-unicast` arc 上の `ip6-lookup` の前にも座ります。CLI と

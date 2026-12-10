@@ -138,6 +138,141 @@ pub struct Requirement {
     pub metric: Metric,
 }
 
+/// A per-policy quality-requirement override (ML-03,
+/// patch 69 — a reflexion extension; the fork's
+/// multilink policy model carries no per-policy numeric
+/// thresholds). A *partial* profile merged field by
+/// field over the policy's class profile: each ceiling
+/// is tri-state — `None` inherits the class ceiling,
+/// `Some(Some(v))` replaces it, `Some(None)` makes the
+/// metric non-binding for this policy. Mirrors
+/// ml-core's `RequirementOverride`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct RequirementOverride {
+    /// RTT ceiling override, milliseconds.
+    pub max_delay_ms: Option<Option<f64>>,
+    /// Loss ceiling override, percent.
+    pub max_loss_pct: Option<Option<f64>>,
+    /// Jitter ceiling override, milliseconds.
+    pub max_jitter_ms: Option<Option<f64>>,
+    /// Best-effort ranking metric override.
+    pub metric: Option<Metric>,
+}
+
+impl RequirementOverride {
+    /// True when no field is overridden (equivalent to
+    /// no override).
+    pub fn is_empty(&self) -> bool {
+        self.max_delay_ms.is_none()
+            && self.max_loss_pct.is_none()
+            && self.max_jitter_ms.is_none()
+            && self.metric.is_none()
+    }
+
+    /// Validates the ceilings (finite, non-negative,
+    /// loss at most 100 percent), as ml-core does.
+    pub fn validate(&self) -> Result<(), String> {
+        fn ceiling(name: &str, value: Option<Option<f64>>, max: f64) -> Result<(), String> {
+            match value {
+                Some(Some(v)) if !v.is_finite() || v < 0.0 || v > max => Err(format!(
+                    "quality requirement override: {name} ceiling {v} is outside 0..={max}"
+                )),
+                _ => Ok(()),
+            }
+        }
+        ceiling("rtt", self.max_delay_ms, f64::MAX)?;
+        ceiling("loss", self.max_loss_pct, 100.0)?;
+        ceiling("jitter", self.max_jitter_ms, f64::MAX)
+    }
+
+    /// The plan-line token: `-` for no override, else a
+    /// comma list in fixed field order, e.g.
+    /// `rtt=120,loss=none,metric=delay` (only overridden
+    /// fields appear; `none` is the non-binding form).
+    pub fn to_token(&self) -> String {
+        fn ceiling(name: &str, value: Option<Option<f64>>, parts: &mut Vec<String>) {
+            match value {
+                None => {}
+                Some(None) => parts.push(format!("{name}=none")),
+                Some(Some(v)) => parts.push(format!("{name}={v}")),
+            }
+        }
+        let mut parts = Vec::new();
+        ceiling("rtt", self.max_delay_ms, &mut parts);
+        ceiling("loss", self.max_loss_pct, &mut parts);
+        ceiling("jitter", self.max_jitter_ms, &mut parts);
+        if let Some(metric) = self.metric {
+            parts.push(format!("metric={}", metric.cli_token()));
+        }
+        if parts.is_empty() {
+            "-".to_string()
+        } else {
+            parts.join(",")
+        }
+    }
+
+    /// Parses a plan-line token (`-` = no override).
+    /// Unknown fields, duplicates and invalid values are
+    /// errors, never silently dropped.
+    pub fn from_token(token: &str) -> Result<Option<RequirementOverride>, String> {
+        if token == "-" {
+            return Ok(None);
+        }
+        let mut over = RequirementOverride::default();
+        for part in token.split(',') {
+            let (name, value) = part
+                .split_once('=')
+                .ok_or_else(|| format!("quality requirement override: malformed field '{part}'"))?;
+            fn ceiling(
+                slot: &mut Option<Option<f64>>,
+                name: &str,
+                value: &str,
+            ) -> Result<(), String> {
+                if slot.is_some() {
+                    return Err(format!(
+                        "quality requirement override: duplicate field '{name}'"
+                    ));
+                }
+                *slot = Some(if value == "none" {
+                    None
+                } else {
+                    Some(value.parse::<f64>().map_err(|_| {
+                        format!("quality requirement override: invalid {name} value '{value}'")
+                    })?)
+                });
+                Ok(())
+            }
+            match name {
+                "rtt" => ceiling(&mut over.max_delay_ms, name, value)?,
+                "loss" => ceiling(&mut over.max_loss_pct, name, value)?,
+                "jitter" => ceiling(&mut over.max_jitter_ms, name, value)?,
+                "metric" => {
+                    if over.metric.is_some() {
+                        return Err("quality requirement override: duplicate field 'metric'".into());
+                    }
+                    over.metric = Some(match value {
+                        "loss" => Metric::Loss,
+                        "delay" => Metric::Delay,
+                        "jitter" => Metric::Jitter,
+                        other => {
+                            return Err(format!(
+                                "quality requirement override: invalid metric '{other}'"
+                            ));
+                        }
+                    });
+                }
+                other => {
+                    return Err(format!(
+                        "quality requirement override: unknown field '{other}'"
+                    ));
+                }
+            }
+        }
+        over.validate()?;
+        Ok(if over.is_empty() { None } else { Some(over) })
+    }
+}
+
 /// One link to program: a label set reachable via a
 /// next hop on one interface. The next hop's family is
 /// the link's family (the ML-02 IPv6 extension programs
@@ -447,6 +582,13 @@ pub trait FwabfTransport: Send {
         class: &str,
         req: &Requirement,
     ) -> Result<(), FwabfError>;
+    /// Sets or clears (`None`) one policy's
+    /// quality-requirement override (ML-03).
+    fn set_policy_quality_requirements(
+        &mut self,
+        policy_id: u32,
+        over: Option<&RequirementOverride>,
+    ) -> Result<(), FwabfError>;
     /// Dumps per-policy counters, by policy ID.
     fn dump_policies(&mut self) -> Result<Vec<(u32, PolicyCounters)>, FwabfError>;
     /// Dumps per-label counters and attachments.
@@ -663,6 +805,34 @@ impl FwabfTransport for ApiTransport {
         let reply = self
             .client
             .call("fwabf_quality_requirements_set", &body.0)?;
+        plugin_retval(&reply)
+    }
+
+    fn set_policy_quality_requirements(
+        &mut self,
+        policy_id: u32,
+        over: Option<&RequirementOverride>,
+    ) -> Result<(), FwabfError> {
+        // fwabf_policy_quality_requirements_set body:
+        // {is_add, policy_id, override_rtt, has_rtt, rtt,
+        // override_loss, has_loss, loss,
+        // override_jitter, has_jitter, jitter,
+        // override_metric, metric}. is_add=0 clears.
+        let empty = RequirementOverride::default();
+        let over = over.unwrap_or(&empty);
+        let mut body = BeWriter::default();
+        body.u8(over.is_empty() as u8 ^ 1);
+        body.u32(policy_id);
+        for ceiling in [over.max_delay_ms, over.max_loss_pct, over.max_jitter_ms] {
+            body.u8(ceiling.is_some() as u8);
+            body.u8(ceiling.flatten().is_some() as u8);
+            body.f64(ceiling.flatten().unwrap_or(0.0));
+        }
+        body.u8(over.metric.is_some() as u8);
+        body.u32(over.metric.map_or(0, |m| m.wire()));
+        let reply = self
+            .client
+            .call("fwabf_policy_quality_requirements_set", &body.0)?;
         plugin_retval(&reply)
     }
 
@@ -1043,6 +1213,36 @@ impl FwabfTransport for CliTransport {
         Ok(())
     }
 
+    fn set_policy_quality_requirements(
+        &mut self,
+        policy_id: u32,
+        over: Option<&RequirementOverride>,
+    ) -> Result<(), FwabfError> {
+        match over.filter(|over| !over.is_empty()) {
+            None => {
+                self.run(&format!(
+                    "fwabf quality-requirements policy {policy_id} clear"
+                ))?;
+            }
+            Some(over) => {
+                let mut cmd = format!("fwabf quality-requirements policy {policy_id}");
+                let mut ceiling = |name: &str, value: Option<Option<f64>>| match value {
+                    None => {}
+                    Some(None) => cmd += &format!(" {name} none"),
+                    Some(Some(v)) => cmd += &format!(" {name} {v}"),
+                };
+                ceiling("rtt", over.max_delay_ms);
+                ceiling("loss", over.max_loss_pct);
+                ceiling("jitter", over.max_jitter_ms);
+                if let Some(metric) = over.metric {
+                    cmd += &format!(" metric {}", metric.cli_token());
+                }
+                self.run(&cmd)?;
+            }
+        }
+        Ok(())
+    }
+
     fn dump_policies(&mut self) -> Result<Vec<(u32, PolicyCounters)>, FwabfError> {
         self.dump_policies_command("show fwabf policy")
     }
@@ -1334,6 +1534,39 @@ mod tests {
             &"2001:db8::1".parse::<Ipv6Addr>().unwrap().octets()
         );
         assert_eq!(w.0[19 + 17], 128);
+    }
+
+    #[test]
+    fn requirement_override_token_round_trips_and_validates() {
+        // ML-03 plan token: canonical field order,
+        // `none` for a non-binding ceiling, `-` for no
+        // override.
+        let over = RequirementOverride {
+            max_delay_ms: Some(Some(120.0)),
+            max_loss_pct: Some(None),
+            max_jitter_ms: None,
+            metric: Some(Metric::Delay),
+        };
+        assert_eq!(over.to_token(), "rtt=120,loss=none,metric=delay");
+        assert_eq!(
+            RequirementOverride::from_token("metric=delay,loss=none,rtt=120").unwrap(),
+            Some(over)
+        );
+        assert_eq!(RequirementOverride::from_token("-").unwrap(), None);
+        for bad in [
+            "rtt=120,rtt=90",
+            "bandwidth=100",
+            "metric=score",
+            "loss=101",
+            "rtt=-1",
+            "rtt=soon",
+            "",
+        ] {
+            assert!(
+                RequirementOverride::from_token(bad).is_err(),
+                "{bad} must be rejected"
+            );
+        }
     }
 
     #[test]

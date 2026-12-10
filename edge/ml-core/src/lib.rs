@@ -20,7 +20,12 @@
 //! default to the ITU-T G.1010-derived table of design
 //! section 9.3 and are replaceable at runtime through
 //! [`Engine::set_requirement`] /
-//! [`Engine::replace_requirements`].
+//! [`Engine::replace_requirements`]. A policy may also
+//! carry a per-policy [`RequirementOverride`] (ML-03,
+//! patch 69 — a reflexion extension; neither the fork's
+//! multilink policy model nor the original agent carries
+//! per-policy numeric thresholds), merged field by field
+//! over its class profile.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -110,6 +115,11 @@ pub struct Policy {
     /// random` in the CLI).
     pub select_group_random: bool,
     pub class: String,
+    /// Per-policy quality-requirement override (ML-03),
+    /// merged over the `class` profile at evaluation
+    /// time; `None` is the pre-extension behaviour,
+    /// bit-identical.
+    pub requirement_override: Option<RequirementOverride>,
     pub groups: Vec<Group>,
 }
 
@@ -125,6 +135,7 @@ impl Policy {
             fallback: Fallback::ByDestination,
             select_group_random: false,
             class: "default".to_string(),
+            requirement_override: None,
             groups,
         }
     }
@@ -181,6 +192,75 @@ impl Requirement {
         under(q.delay_ms, self.max_delay_ms)
             && under(q.loss_pct, self.max_loss_pct)
             && under(q.jitter_ms, self.max_jitter_ms)
+    }
+}
+
+/// A per-policy quality-requirement override (ML-03,
+/// patch 69): a *partial* profile merged field by field
+/// over the policy's class profile from the global
+/// table. Each ceiling field is tri-state:
+///
+/// - `None` — inherit the class profile's ceiling;
+/// - `Some(Some(v))` — replace it with ceiling `v`;
+/// - `Some(None)` — replace it with *non-binding*
+///   (the metric no longer gates eligibility for this
+///   policy, whatever the class profile says).
+///
+/// `metric: None` inherits the class profile's
+/// best-effort ranking metric; `Some(m)` replaces it.
+/// An override with every field `None` is empty and
+/// equivalent to no override (the setters normalise it
+/// away). Clearing an override returns the policy to
+/// its class profile exactly.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RequirementOverride {
+    /// RTT ceiling override, milliseconds.
+    pub max_delay_ms: Option<Option<f64>>,
+    /// Loss ceiling override, percent.
+    pub max_loss_pct: Option<Option<f64>>,
+    /// Jitter ceiling override, milliseconds.
+    pub max_jitter_ms: Option<Option<f64>>,
+    /// Best-effort ranking metric override.
+    pub metric: Option<Metric>,
+}
+
+impl RequirementOverride {
+    /// True when no field is overridden (equivalent to
+    /// no override at all).
+    pub fn is_empty(&self) -> bool {
+        self.max_delay_ms.is_none()
+            && self.max_loss_pct.is_none()
+            && self.max_jitter_ms.is_none()
+            && self.metric.is_none()
+    }
+
+    /// Validates the ceilings: each stated ceiling must
+    /// be finite and non-negative, and a loss ceiling
+    /// must not exceed 100 percent (a larger value is
+    /// the non-binding form's job — `Some(None)`).
+    pub fn validate(&self) -> Result<(), String> {
+        fn ceiling(name: &str, value: Option<Option<f64>>, max: f64) -> Result<(), String> {
+            match value {
+                Some(Some(v)) if !v.is_finite() || v < 0.0 || v > max => Err(format!(
+                    "quality requirement override: {name} ceiling {v} is outside 0..={max}"
+                )),
+                _ => Ok(()),
+            }
+        }
+        ceiling("rtt", self.max_delay_ms, f64::MAX)?;
+        ceiling("loss", self.max_loss_pct, 100.0)?;
+        ceiling("jitter", self.max_jitter_ms, f64::MAX)
+    }
+
+    /// The effective profile: this override merged over
+    /// `base` (the policy's class profile).
+    pub fn merge(&self, base: Requirement) -> Requirement {
+        Requirement {
+            max_delay_ms: self.max_delay_ms.unwrap_or(base.max_delay_ms),
+            max_loss_pct: self.max_loss_pct.unwrap_or(base.max_loss_pct),
+            max_jitter_ms: self.max_jitter_ms.unwrap_or(base.max_jitter_ms),
+            metric: self.metric.unwrap_or(base.metric),
+        }
     }
 }
 
@@ -586,6 +666,50 @@ impl Engine {
         self.eligibility.clear();
     }
 
+    /// The effective requirement profile of a policy:
+    /// its per-policy override (ML-03) merged over its
+    /// class profile, or the class profile alone when
+    /// the policy carries no override.
+    pub fn effective_requirement(&self, policy: &Policy) -> Requirement {
+        let base = self.requirements.get(&policy.class);
+        match &policy.requirement_override {
+            Some(over) => over.merge(base),
+            None => base,
+        }
+    }
+
+    /// Sets or clears (`None`, or an empty override) one
+    /// policy's quality-requirement override (ML-03).
+    /// Returns false when no such policy exists; an
+    /// invalid override is rejected with the reason and
+    /// changes nothing. The policy's eligibility
+    /// hysteresis is cleared, so the new ceilings take
+    /// effect from the next evaluation rather than
+    /// after a hysteresis streak under the old ones.
+    /// The override applies to the policy in both
+    /// address families (the policy definition is
+    /// shared; only attachment and counters are
+    /// per-family).
+    pub fn set_policy_requirement_override(
+        &mut self,
+        policy_id: u32,
+        over: Option<RequirementOverride>,
+    ) -> Result<bool, String> {
+        let over = match over {
+            Some(over) if !over.is_empty() => {
+                over.validate()?;
+                Some(over)
+            }
+            _ => None,
+        };
+        let Some(policy) = self.policies.get_mut(&policy_id) else {
+            return Ok(false);
+        };
+        policy.requirement_override = over;
+        self.eligibility.retain(|&(pid, _), _| pid != policy_id);
+        Ok(true)
+    }
+
     // ---- statistics ------------------------------------------
 
     /// A policy's IPv4 counters (the `fwabf_policy_dump`
@@ -866,7 +990,7 @@ impl Engine {
         enforced: bool,
         family: Family,
     ) -> Option<(LabelId, usize)> {
-        let profile = self.requirements.get(&policy.class);
+        let profile = self.effective_requirement(policy);
         // Candidate link per label: its best usable link
         // (eligible first, then by metric, then by
         // programming order).
@@ -1600,6 +1724,241 @@ mod tests {
         assert_eq!(dump6.len(), 1);
         assert_eq!(dump6[0].0, 1);
         assert_eq!(dump6[0].1, vec![11]);
+    }
+
+    #[test]
+    fn override_merges_field_by_field_over_the_class_profile() {
+        let base = Requirements::g1010_defaults().get("telephony");
+        // Inherit everything: the empty override is the
+        // identity, and is_empty.
+        let empty = RequirementOverride::default();
+        assert!(empty.is_empty());
+        assert_eq!(empty.merge(base), base);
+        // Replace one ceiling, make another non-binding,
+        // inherit the third and the metric.
+        let over = RequirementOverride {
+            max_delay_ms: Some(Some(120.0)),
+            max_loss_pct: Some(None),
+            max_jitter_ms: None,
+            metric: None,
+        };
+        assert!(!over.is_empty());
+        let merged = over.merge(base);
+        assert_eq!(merged.max_delay_ms, Some(120.0));
+        assert_eq!(merged.max_loss_pct, None);
+        assert_eq!(merged.max_jitter_ms, base.max_jitter_ms);
+        assert_eq!(merged.metric, base.metric);
+        // A metric override replaces only the metric.
+        let over = RequirementOverride {
+            metric: Some(Metric::Delay),
+            ..Default::default()
+        };
+        assert_eq!(over.merge(base).metric, Metric::Delay);
+        assert_eq!(over.merge(base).max_loss_pct, base.max_loss_pct);
+    }
+
+    #[test]
+    fn override_changes_the_eligibility_outcome_and_clearing_restores_it() {
+        let mut e = three_links();
+        // telephony loss ceiling 3%: if 10 (loss 10, delay
+        // 50) is ineligible, if 11 (loss 0, delay 80) wins.
+        e.set_quality(
+            10,
+            Quality {
+                loss_pct: 10.0,
+                delay_ms: 50.0,
+                jitter_ms: 1.0,
+            },
+        );
+        e.set_quality(
+            11,
+            Quality {
+                loss_pct: 0.0,
+                delay_ms: 80.0,
+                jitter_ms: 1.0,
+            },
+        );
+        let mut policy = Policy::new(1, vec![group(GroupOrder::LinkQuality, &[1, 2])]);
+        policy.class = "telephony".to_string();
+        e.add_policy(policy);
+        let mut rng = Rng::new(1);
+        assert_eq!(
+            e.decide(1, fib(), &mut rng),
+            Decision::Forward { label: 2, link: 1 }
+        );
+        // Loosen this policy's loss ceiling to 20% and rank
+        // by delay: both links become eligible and the
+        // faster if 10 wins — immediately, because setting
+        // the override clears the policy's hysteresis.
+        let over = RequirementOverride {
+            max_loss_pct: Some(Some(20.0)),
+            metric: Some(Metric::Delay),
+            ..Default::default()
+        };
+        assert_eq!(e.set_policy_requirement_override(1, Some(over)), Ok(true));
+        assert_eq!(
+            e.decide(1, fib(), &mut rng),
+            Decision::Forward { label: 1, link: 0 }
+        );
+        // A second policy on the same links and class,
+        // without an override, still sees the class
+        // profile: the override is per-policy.
+        let mut other = Policy::new(2, vec![group(GroupOrder::LinkQuality, &[1, 2])]);
+        other.class = "telephony".to_string();
+        e.add_policy(other);
+        assert_eq!(
+            e.decide(2, fib(), &mut rng),
+            Decision::Forward { label: 2, link: 1 }
+        );
+        // Clearing restores the class profile exactly.
+        assert_eq!(e.set_policy_requirement_override(1, None), Ok(true));
+        assert_eq!(e.policy(1).unwrap().requirement_override, None);
+        assert_eq!(
+            e.decide(1, fib(), &mut rng),
+            Decision::Forward { label: 2, link: 1 }
+        );
+        // An empty override normalises to cleared.
+        assert_eq!(
+            e.set_policy_requirement_override(1, Some(RequirementOverride::default())),
+            Ok(true)
+        );
+        assert_eq!(e.policy(1).unwrap().requirement_override, None);
+    }
+
+    #[test]
+    fn override_non_binding_ceiling_unbinds_the_metric() {
+        let mut e = three_links();
+        // default class: loss ceiling 1%, delay
+        // non-binding, metric loss. if 10 loses 50% but is
+        // fast; if 11 loses 0% but is slow.
+        e.set_quality(
+            10,
+            Quality {
+                loss_pct: 50.0,
+                delay_ms: 10.0,
+                jitter_ms: 0.0,
+            },
+        );
+        e.set_quality(
+            11,
+            Quality {
+                loss_pct: 0.0,
+                delay_ms: 900.0,
+                jitter_ms: 0.0,
+            },
+        );
+        e.add_policy(Policy::new(
+            1,
+            vec![group(GroupOrder::LinkQuality, &[1, 2])],
+        ));
+        let mut rng = Rng::new(1);
+        assert_eq!(
+            e.decide(1, fib(), &mut rng),
+            Decision::Forward { label: 2, link: 1 }
+        );
+        // Unbind loss and rank by delay for this policy:
+        // both eligible, the fast link wins.
+        let over = RequirementOverride {
+            max_loss_pct: Some(None),
+            metric: Some(Metric::Delay),
+            ..Default::default()
+        };
+        assert_eq!(e.set_policy_requirement_override(1, Some(over)), Ok(true));
+        assert_eq!(
+            e.decide(1, fib(), &mut rng),
+            Decision::Forward { label: 1, link: 0 }
+        );
+    }
+
+    #[test]
+    fn override_validation_and_unknown_policy() {
+        let mut e = three_links();
+        e.add_policy(Policy::new(1, vec![group(GroupOrder::LinkQuality, &[1])]));
+        // Unknown policy: false, not an error.
+        assert_eq!(
+            e.set_policy_requirement_override(
+                99,
+                Some(RequirementOverride {
+                    max_loss_pct: Some(Some(5.0)),
+                    ..Default::default()
+                })
+            ),
+            Ok(false)
+        );
+        // Invalid ceilings are rejected and change
+        // nothing.
+        for bad in [
+            RequirementOverride {
+                max_delay_ms: Some(Some(-1.0)),
+                ..Default::default()
+            },
+            RequirementOverride {
+                max_loss_pct: Some(Some(100.1)),
+                ..Default::default()
+            },
+            RequirementOverride {
+                max_jitter_ms: Some(Some(f64::NAN)),
+                ..Default::default()
+            },
+            RequirementOverride {
+                max_delay_ms: Some(Some(f64::INFINITY)),
+                ..Default::default()
+            },
+        ] {
+            assert!(e.set_policy_requirement_override(1, Some(bad)).is_err());
+            assert_eq!(e.policy(1).unwrap().requirement_override, None);
+        }
+        // Boundary values are accepted.
+        let edge = RequirementOverride {
+            max_delay_ms: Some(Some(0.0)),
+            max_loss_pct: Some(Some(100.0)),
+            ..Default::default()
+        };
+        assert_eq!(e.set_policy_requirement_override(1, Some(edge)), Ok(true));
+    }
+
+    #[test]
+    fn override_applies_in_both_families() {
+        let mut e = Engine::new();
+        for if_index in [10, 11] {
+            e.set_interface_state(if_index, true, true);
+        }
+        e.add_link(link6(&[1], 10));
+        e.add_link(link6(&[2], 11));
+        e.set_quality(
+            10,
+            Quality {
+                loss_pct: 10.0,
+                delay_ms: 50.0,
+                jitter_ms: 1.0,
+            },
+        );
+        e.set_quality(
+            11,
+            Quality {
+                loss_pct: 0.0,
+                delay_ms: 80.0,
+                jitter_ms: 1.0,
+            },
+        );
+        let mut policy = Policy::new(1, vec![group(GroupOrder::LinkQuality, &[1, 2])]);
+        policy.class = "telephony".to_string();
+        e.add_policy(policy);
+        let mut rng = Rng::new(1);
+        assert_eq!(
+            e.decide(1, fib6(), &mut rng),
+            Decision::Forward { label: 2, link: 1 }
+        );
+        let over = RequirementOverride {
+            max_loss_pct: Some(Some(20.0)),
+            metric: Some(Metric::Delay),
+            ..Default::default()
+        };
+        assert_eq!(e.set_policy_requirement_override(1, Some(over)), Ok(true));
+        assert_eq!(
+            e.decide(1, fib6(), &mut rng),
+            Decision::Forward { label: 1, link: 0 }
+        );
     }
 
     #[test]

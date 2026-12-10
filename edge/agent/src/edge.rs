@@ -57,6 +57,7 @@
 //! ([`EdgeError::Unsupported`]): silently applying half a
 //! configuration is worse than applying none of it.
 
+use crate::fwabf::{Metric, RequirementOverride};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fmt;
@@ -4879,11 +4880,13 @@ impl Translator {
     /// `multilink policy rule <id> priority <p> acl
     /// <tag> fallback <f> order <o> attach <a>
     /// override-default-route <b> class <class> groups
-    /// <gorder>:<label,label>;<gorder>:<...>` with `-`
-    /// for a rule with no groups. Prefix-classified
+    /// <gorder>:<label,label>;<gorder>:<...> requirements
+    /// <token>` with `-` for a rule with no groups and
+    /// `-` for no quality-requirement override (ML-03;
+    /// see [`ml_requirement_override`]). Prefix-classified
     /// rules always take the `default` class profile
     /// (the original assigns them traffic class
-    /// `default` too).
+    /// `default` too); the override merges over it.
     fn add_multilink_policy(&mut self, params: &Value) -> Result<(), EdgeError> {
         let rules = params
             .get("rules")
@@ -4891,6 +4894,10 @@ impl Translator {
             .ok_or_else(|| EdgeError::Invalid("add-multilink-policy without rules".into()))?;
         for rule in rules {
             let id = rule.get("id").and_then(Value::as_str).unwrap_or("?");
+            // Validated for every rule, even one that is
+            // then noted away: a malformed override is a
+            // conversion error, never silently ignored.
+            let requirement_override = ml_requirement_override(rule, id)?;
             let classification = rule.get("classification").cloned().unwrap_or(Value::Null);
             let Some(prefix) = classification.get("prefix") else {
                 self.notes.push(format!(
@@ -4981,8 +4988,11 @@ impl Translator {
                 .get("override-default-route")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let requirements = requirement_override
+                .map(|over| over.to_token())
+                .unwrap_or_else(|| "-".to_string());
             self.vpp_api.push(format!(
-                "multilink policy rule {id} priority {priority} acl {tag} fallback {fallback} order {order} attach {attach} override-default-route {override_route} class default groups {groups_rendered}"
+                "multilink policy rule {id} priority {priority} acl {tag} fallback {fallback} order {order} attach {attach} override-default-route {override_route} class default groups {groups_rendered} requirements {requirements}"
             ));
         }
         Ok(())
@@ -6644,6 +6654,82 @@ fn is_multilink_plan_line(line: &str) -> bool {
 /// and `load-balancing`; the plan always uses
 /// `load-balancing`. Unknown values fall back to
 /// `priority`, the original's default.
+/// A multilink rule's per-policy quality-requirement
+/// override (ML-03, patch 69): the reflexion extension
+/// field `qualityRequirements` on the rule — the fork's
+/// multilink policy model carries no per-policy numeric
+/// thresholds (its rule schema has classification and
+/// action only, and the device job the fork backend
+/// builds carries exactly those), so this surface is
+/// reflexion's own, not wiring of an ignored original
+/// field. The object is a partial profile merged over
+/// the rule's class profile: `rttMs` / `lossPct` /
+/// `jitterMs` each replace that ceiling when present
+/// (a JSON `null` makes the metric non-binding for
+/// this rule), absent fields inherit, and `metric`
+/// (`loss` / `delay` / `jitter`) replaces the
+/// best-effort ranking metric. An absent, `null` or
+/// empty `qualityRequirements` is no override.
+/// Unknown keys, wrong types and out-of-range ceilings
+/// are conversion errors — never silently ignored.
+fn ml_requirement_override(
+    rule: &Value,
+    id: &str,
+) -> Result<Option<RequirementOverride>, EdgeError> {
+    let Some(raw) = rule.get("qualityRequirements") else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let invalid = |why: String| {
+        EdgeError::Invalid(format!(
+            "add-multilink-policy rule {id}: qualityRequirements {why}"
+        ))
+    };
+    let object = raw
+        .as_object()
+        .ok_or_else(|| invalid("must be an object".into()))?;
+    let mut over = RequirementOverride::default();
+    for (key, value) in object {
+        fn ceiling(slot: &mut Option<Option<f64>>, key: &str, value: &Value) -> Result<(), String> {
+            if value.is_null() {
+                *slot = Some(None);
+                return Ok(());
+            }
+            let number = value
+                .as_f64()
+                .ok_or_else(|| format!("{key} must be a number or null"))?;
+            *slot = Some(Some(number));
+            Ok(())
+        }
+        let result = match key.as_str() {
+            "rttMs" => ceiling(&mut over.max_delay_ms, key, value),
+            "lossPct" => ceiling(&mut over.max_loss_pct, key, value),
+            "jitterMs" => ceiling(&mut over.max_jitter_ms, key, value),
+            "metric" => match value.as_str() {
+                Some("loss") => {
+                    over.metric = Some(Metric::Loss);
+                    Ok(())
+                }
+                Some("delay") => {
+                    over.metric = Some(Metric::Delay);
+                    Ok(())
+                }
+                Some("jitter") => {
+                    over.metric = Some(Metric::Jitter);
+                    Ok(())
+                }
+                _ => Err("metric must be \"loss\", \"delay\" or \"jitter\"".into()),
+            },
+            other => Err(format!("has unknown key '{other}'")),
+        };
+        result.map_err(invalid)?;
+    }
+    over.validate().map_err(invalid)?;
+    Ok(if over.is_empty() { None } else { Some(over) })
+}
+
 fn ml_order_token(raw: Option<&str>) -> &'static str {
     match raw {
         Some("load-balance") | Some("load-balancing") => "load-balancing",
@@ -8581,7 +8667,7 @@ mod tests {
             plan.vpp_api,
             vec![
                 "acl ml-mlr1 permit src any sport any dst 10.50.0.0/16 proto any dport any",
-                "multilink policy rule mlr1 priority 10 acl ml-mlr1 fallback by-destination order priority attach lan-rx override-default-route true class default groups priority:label-a,label-b",
+                "multilink policy rule mlr1 priority 10 acl ml-mlr1 fallback by-destination order priority attach lan-rx override-default-route true class default groups priority:label-a,label-b requirements -",
             ]
         );
         assert!(tc_lines(&plan).is_empty(), "{:?}", plan.host_commands);
@@ -8620,7 +8706,7 @@ mod tests {
                 plan.vpp_api,
                 vec![
                     "acl ml-mlr6 permit src any sport any dst 2001:db8:1::/48 proto any dport any",
-                    "multilink policy rule mlr6 priority 10 acl ml-mlr6 fallback drop order priority attach lan-rx override-default-route true class default groups priority:label-a",
+                    "multilink policy rule mlr6 priority 10 acl ml-mlr6 fallback drop order priority attach lan-rx override-default-route true class default groups priority:label-a requirements -",
                 ],
                 "{plane:?}"
             );
@@ -8640,6 +8726,74 @@ mod tests {
             Some("2001:db8::11")
         );
         assert_eq!(tunnel_peer("192.0.2.4/32").as_deref(), Some("192.0.2.5"));
+    }
+
+    #[test]
+    fn multilink_quality_requirements_override_renders_and_validates() {
+        // ML-03 (patch 69): the reflexion extension field
+        // `qualityRequirements` renders into the policy
+        // line's requirements token on both plane kinds;
+        // absent/null/empty is `-` (no override).
+        let rule = |extra: serde_json::Value| {
+            let mut rule = json!({
+                "id": "mlr1", "priority": 10,
+                "classification": {"prefix": {"ip": "10.50.0.0/16", "ports": "", "protocols": []}},
+                "apply-on-wan-rx": false, "override-default-route": true,
+                "action": {"links": [{"pathlabels": ["label-a", "label-b"], "order": "link-quality"}],
+                           "fallback": "by-destination", "order": "priority"}
+            });
+            if extra != json!("absent") {
+                rule["qualityRequirements"] = extra;
+            }
+            vec![
+                json!({"entity": "agent", "message": "add-multilink-policy", "params": {
+                    "id": "mlp1", "rules": [rule]
+                }}),
+            ]
+        };
+        for plane in [DataPlane::VppDpdk, DataPlane::Kernel] {
+            let plan = translate_with_options(
+                &rule(json!({"rttMs": 120, "lossPct": null, "metric": "delay"})),
+                &names(),
+                ControlPlane::Frr,
+                plane,
+            )
+            .unwrap();
+            assert!(
+                plan.vpp_api.iter().any(|line| line.ends_with(
+                    "groups link-quality:label-a,label-b requirements rtt=120,loss=none,metric=delay"
+                )),
+                "{plane:?}: {:?}",
+                plan.vpp_api
+            );
+            for absent in [json!("absent"), json!(null), json!({})] {
+                let plan =
+                    translate_with_options(&rule(absent), &names(), ControlPlane::Frr, plane)
+                        .unwrap();
+                assert!(
+                    plan.vpp_api
+                        .iter()
+                        .any(|line| line.ends_with("requirements -")),
+                    "{plane:?}: {:?}",
+                    plan.vpp_api
+                );
+            }
+        }
+        // Malformed overrides are conversion errors,
+        // never silently ignored.
+        for bad in [
+            json!({"lossPct": 101}),
+            json!({"rttMs": -5}),
+            json!({"metric": "score"}),
+            json!({"bandwidthMbps": 100}),
+            json!("strict"),
+        ] {
+            let err = translate(&rule(bad.clone()), &names()).unwrap_err();
+            assert!(
+                format!("{err}").contains("qualityRequirements"),
+                "{bad}: {err}"
+            );
+        }
     }
 
     #[test]
@@ -9126,7 +9280,7 @@ mod tests {
             plan.vpp_api,
             vec![
                 "acl ml-mlr1 permit src any sport any dst 10.50.0.0/16 proto any dport any",
-                "multilink policy rule mlr1 priority 10 acl ml-mlr1 fallback by-destination order priority attach lan-rx override-default-route true class default groups priority:label-a,label-b",
+                "multilink policy rule mlr1 priority 10 acl ml-mlr1 fallback by-destination order priority attach lan-rx override-default-route true class default groups priority:label-a,label-b requirements -",
             ]
         );
     }
@@ -9153,7 +9307,7 @@ mod tests {
             plan.vpp_api,
             vec![
                 "acl ml-mlr2 permit src any sport any dst 10.60.0.0/16 proto any dport any",
-                "multilink policy rule mlr2 priority 5 acl ml-mlr2 fallback drop order load-balancing attach wan-rx override-default-route false class default groups load-balancing:green,blue;priority:blue;link-quality:backup",
+                "multilink policy rule mlr2 priority 5 acl ml-mlr2 fallback drop order load-balancing attach wan-rx override-default-route false class default groups load-balancing:green,blue;priority:blue;link-quality:backup requirements -",
             ]
         );
     }

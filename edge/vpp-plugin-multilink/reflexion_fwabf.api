@@ -320,3 +320,94 @@ autoendian autoreply define fwabf_label6_reset_stats
   u32 context;
   u8 label_id;
 };
+
+/*
+ * Per-policy quality-requirement overrides (ML-03,
+ * patch 69): a reflexion extension - neither the
+ * fork's multilink policy model nor the original agent
+ * carries per-policy numeric thresholds. The messages
+ * below are additions only; every message above keeps
+ * its layout. An override is a partial profile merged
+ * field by field over the policy's class profile: each
+ * ceiling is tri-state (override_* clear = inherit the
+ * class ceiling; override_* set with has_* clear = the
+ * metric is non-binding for this policy; both set =
+ * the stated ceiling), and override_metric likewise
+ * gates the metric field. The override applies to the
+ * policy in both address families.
+ */
+
+/** @brief Set or clear one policy's quality-requirement
+    override (ML-03).
+    @param is_add - 1 to set, 0 to clear (the remaining
+           fields are then ignored)
+    @param policy_id - the policy
+    @param override_rtt - whether the RTT ceiling is
+           overridden
+    @param has_rtt - whether an RTT ceiling applies
+           (clear = non-binding)
+    @param rtt - RTT ceiling, milliseconds
+    @param override_loss - whether the loss ceiling is
+           overridden
+    @param has_loss - whether a loss ceiling applies
+    @param loss - loss ceiling, percent
+    @param override_jitter - whether the jitter ceiling
+           is overridden
+    @param has_jitter - whether a jitter ceiling
+           applies
+    @param jitter - jitter ceiling, milliseconds
+    @param override_metric - whether the best-effort
+           ranking metric is overridden
+    @param metric - the ranking metric
+*/
+autoendian autoreply define fwabf_policy_quality_requirements_set
+{
+  u32 client_index;
+  u32 context;
+  bool is_add;
+  u32 policy_id;
+  bool override_rtt;
+  bool has_rtt;
+  f64 rtt;
+  bool override_loss;
+  bool has_loss;
+  f64 loss;
+  bool override_jitter;
+  bool has_jitter;
+  f64 jitter;
+  bool override_metric;
+  vl_api_fwabf_metric_t metric;
+};
+
+/** @brief Dump every policy's quality-requirement
+    override and its effective (merged) profile. */
+autoendian define fwabf_policy_quality_requirements_dump
+{
+  u32 client_index;
+  u32 context;
+};
+
+autoendian define fwabf_policy_quality_requirements_details
+{
+  u32 context;
+  u32 policy_id;
+  bool has_override;
+  bool override_rtt;
+  bool has_rtt;
+  f64 rtt;
+  bool override_loss;
+  bool has_loss;
+  f64 loss;
+  bool override_jitter;
+  bool has_jitter;
+  f64 jitter;
+  bool override_metric;
+  vl_api_fwabf_metric_t metric;
+  bool effective_has_rtt;
+  f64 effective_rtt;
+  bool effective_has_loss;
+  f64 effective_loss;
+  bool effective_has_jitter;
+  f64 effective_jitter;
+  vl_api_fwabf_metric_t effective_metric;
+};

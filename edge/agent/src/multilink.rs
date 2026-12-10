@@ -37,7 +37,7 @@
 use crate::edge::EdgePlan;
 use crate::fwabf::{
     AclRule, FwabfTransport, GroupOrder, GroupSpec, LabelCounters, LinkSpec, PolicyCounters,
-    PolicySpec,
+    PolicySpec, RequirementOverride,
 };
 use crate::sync::{FileTarget, PlanTarget};
 use serde::{Deserialize, Serialize};
@@ -217,6 +217,12 @@ pub struct AppliedPolicy {
     pub override_route: bool,
     /// The quality profile name.
     pub class: String,
+    /// The per-policy quality-requirement override
+    /// (ML-03) as its canonical plan token, `None` when
+    /// the policy carries none. Defaulted so state
+    /// persisted before the extension still loads.
+    #[serde(default)]
+    pub requirements: Option<String>,
     /// The groups as (order token, label names), in
     /// plan order. Each occurrence of a label name in
     /// these groups holds one registry reference.
@@ -336,6 +342,9 @@ pub(crate) struct PolicyLine {
     pub(crate) attach_wan: bool,
     pub(crate) override_route: bool,
     pub(crate) class: String,
+    /// The quality-requirement override (ML-03) as its
+    /// canonical token; `None` = no override.
+    pub(crate) requirements: Option<String>,
     pub(crate) groups: Vec<(String, Vec<String>)>,
 }
 
@@ -408,7 +417,12 @@ pub(crate) fn parse_desired(plan: &EdgePlan) -> Desired {
 
 /// Parses `multilink policy rule <id> priority <p> acl
 /// <tag> fallback <f> order <o> attach <a>
-/// override-default-route <b> class <c> groups <g>`.
+/// override-default-route <b> class <c> groups <g>
+/// requirements <token>`. The trailing requirements
+/// pair is the ML-03 extension; the pre-extension
+/// 20-token form (no pair) still parses, as no
+/// override, so plans persisted before the extension
+/// converge unchanged.
 fn parse_policy_line(toks: &[&str]) -> Option<PolicyLine> {
     // Fixed-position fields, per the translator's
     // rendering (edge.rs add_multilink_policy):
@@ -416,8 +430,9 @@ fn parse_policy_line(toks: &[&str]) -> Option<PolicyLine> {
     // priority(4) <p>(5) acl(6) <tag>(7) fallback(8)
     // <f>(9) order(10) <o>(11) attach(12) <a>(13)
     // override-default-route(14) <b>(15) class(16)
-    // <c>(17) groups(18) <g>(19).
-    if toks.len() != 20 {
+    // <c>(17) groups(18) <g>(19) [requirements(20)
+    // <token>(21)].
+    if toks.len() != 20 && toks.len() != 22 {
         return None;
     }
     let expect = |index: usize, want: &str| -> Option<()> {
@@ -435,6 +450,16 @@ fn parse_policy_line(toks: &[&str]) -> Option<PolicyLine> {
     expect(14, "override-default-route")?;
     expect(16, "class")?;
     expect(18, "groups")?;
+    let requirements = if toks.len() == 22 {
+        expect(20, "requirements")?;
+        // Validate and canonicalise; a malformed token
+        // is not a policy line.
+        RequirementOverride::from_token(toks[21])
+            .ok()?
+            .map(|over| over.to_token())
+    } else {
+        None
+    };
     let groups = if toks[19] == "-" {
         Vec::new()
     } else {
@@ -463,6 +488,7 @@ fn parse_policy_line(toks: &[&str]) -> Option<PolicyLine> {
         attach_wan: toks[13] == "wan-rx",
         override_route: toks[15] == "true",
         class: toks[17].to_string(),
+        requirements,
         groups,
     })
 }
@@ -903,6 +929,25 @@ impl MultilinkTarget {
                         record.acl_index = new_index;
                         record.rules = rules;
                     }
+                    // An override-only change is applied
+                    // in place, like a rules-only change:
+                    // the policy keeps its ID, ACL and
+                    // attachments.
+                    if applied.requirements != line.requirements {
+                        let over = line
+                            .requirements
+                            .as_deref()
+                            .map(RequirementOverride::from_token)
+                            .transpose()?
+                            .flatten();
+                        self.transport
+                            .set_policy_quality_requirements(applied.policy_id, over.as_ref())?;
+                        self.state
+                            .policies
+                            .get_mut(&line.rule_id)
+                            .expect("recorded")
+                            .requirements = line.requirements.clone();
+                    }
                     self.reconcile_attach(line, &indexes)?;
                 }
                 None => {
@@ -982,6 +1027,11 @@ impl MultilinkTarget {
             class: line.class.clone(),
             groups,
         })?;
+        if let Some(token) = &line.requirements {
+            let over = RequirementOverride::from_token(token)?;
+            self.transport
+                .set_policy_quality_requirements(policy_id, over.as_ref())?;
+        }
         if let Some(acl_index) = acl_index {
             self.state
                 .rule_by_acl
@@ -1002,6 +1052,7 @@ impl MultilinkTarget {
                 order: line.order.clone(),
                 override_route: line.override_route,
                 class: line.class.clone(),
+                requirements: line.requirements.clone(),
                 groups: line.groups.clone(),
                 attached: Vec::new(),
                 attached6: Vec::new(),
@@ -1458,6 +1509,18 @@ mod tests {
         ) -> Result<(), crate::fwabf::FwabfError> {
             Ok(())
         }
+        fn set_policy_quality_requirements(
+            &mut self,
+            policy_id: u32,
+            over: Option<&RequirementOverride>,
+        ) -> Result<(), crate::fwabf::FwabfError> {
+            let token = over
+                .map(|over| over.to_token())
+                .unwrap_or_else(|| "-".into());
+            self.calls
+                .push(format!("set_policy_requirements {policy_id} {token}"));
+            self.check("set_policy_requirements")
+        }
         fn dump_policies(
             &mut self,
         ) -> Result<Vec<(u32, PolicyCounters)>, crate::fwabf::FwabfError> {
@@ -1590,6 +1653,13 @@ mod tests {
         ) -> Result<(), crate::fwabf::FwabfError> {
             delegate!(self, set_quality_requirements, class, req)
         }
+        fn set_policy_quality_requirements(
+            &mut self,
+            policy_id: u32,
+            over: Option<&RequirementOverride>,
+        ) -> Result<(), crate::fwabf::FwabfError> {
+            delegate!(self, set_policy_quality_requirements, policy_id, over)
+        }
         fn dump_policies(
             &mut self,
         ) -> Result<Vec<(u32, PolicyCounters)>, crate::fwabf::FwabfError> {
@@ -1676,6 +1746,60 @@ mod tests {
                 .all(|call| !call.contains("add") && !call.contains("del")),
             "unexpected calls: {new_calls:?}"
         );
+    }
+
+    #[test]
+    fn converge_programs_updates_and_clears_the_requirement_override_in_place() {
+        // ML-03: the override is programmed after policy
+        // creation, an override-only change updates it in
+        // place (same policy ID, no delete/recreate), and
+        // removing it clears it.
+        let transport = SharedTransport::default();
+        transport.0.lock().unwrap().interfaces = vec![(1, "loop0".into()), (2, "loop1".into())];
+        let shared = transport.clone();
+        let (_dir, mut target) = target(transport);
+        let line = |requirements: &str| format!("{POLICY_LINE} requirements {requirements}");
+        let plan = |requirements: &str| {
+            plan_with(
+                vec![LINK_LINE, ACL_LINE, &line(requirements)],
+                vec!["lcp create loop1 host-if lan"],
+            )
+        };
+        target.apply_full(&plan("loss=20,metric=delay")).unwrap();
+        assert_eq!(
+            target.state().policies["r1"].requirements.as_deref(),
+            Some("loss=20,metric=delay")
+        );
+        assert!(
+            shared
+                .calls()
+                .contains(&"set_policy_requirements 1 loss=20,metric=delay".to_string()),
+            "{:?}",
+            shared.calls()
+        );
+        // Override-only change: in place, no policy
+        // delete/recreate.
+        let before = shared.calls().len();
+        target.apply_full(&plan("rtt=120")).unwrap();
+        let calls = &shared.calls()[before..];
+        assert_eq!(calls, ["set_policy_requirements 1 rtt=120"], "{calls:?}");
+        assert_eq!(target.state().policies["r1"].policy_id, 1);
+        // Clearing: the `-` token clears in place.
+        let before = shared.calls().len();
+        target.apply_full(&plan("-")).unwrap();
+        let calls = &shared.calls()[before..];
+        assert_eq!(calls, ["set_policy_requirements 1 -"], "{calls:?}");
+        assert_eq!(target.state().policies["r1"].requirements, None);
+        // The pre-extension line form (no requirements
+        // pair) converges as no override, with no calls.
+        let before = shared.calls().len();
+        target
+            .apply_full(&plan_with(
+                vec![LINK_LINE, ACL_LINE, POLICY_LINE],
+                vec!["lcp create loop1 host-if lan"],
+            ))
+            .unwrap();
+        assert_eq!(shared.calls().len(), before, "{:?}", shared.calls());
     }
 
     const POLICY_LINE6: &str = "multilink policy rule r6 priority 10 acl ml-r6 fallback by-destination order priority attach lan-rx override-default-route false class default groups priority:gold,hq";

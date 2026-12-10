@@ -113,7 +113,10 @@ use crate::edge::{DataPlane, EdgePlan};
 use crate::monitor::{IcmpProbe, ProbeTransport, QualityFeed, QualityMonitor};
 use crate::multilink::{parse_desired, AppliedLink, AppliedPolicy, MultilinkState};
 use crate::realtarget::{CmdOutput, CommandRunner, SystemRunner};
-use ml_core::{Decision, Engine, Fallback, FibInfo, Group, GroupOrder, Link, Policy, Quality, Rng};
+use ml_core::{
+    Decision, Engine, Fallback, FibInfo, Group, GroupOrder, Link, Metric, Policy, Quality,
+    RequirementOverride, Rng,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
@@ -207,8 +210,39 @@ pub struct KernelRule {
     pub override_route: bool,
     /// The quality profile name.
     pub class: String,
+    /// The per-policy quality-requirement override
+    /// (ML-03) as its canonical plan token; `None` =
+    /// the class profile alone. Defaulted so persisted
+    /// state from before the extension loads as no
+    /// override.
+    #[serde(default)]
+    pub requirements: Option<String>,
     /// The groups as (order token, label names).
     pub groups: Vec<(String, Vec<String>)>,
+}
+
+impl KernelRule {
+    /// The rule's override as an ml-core value (the
+    /// shared eligibility logic applies it exactly as
+    /// the VPP form does). The token is
+    /// translator-rendered and was validated when the
+    /// plan line was parsed; a token that somehow does
+    /// not parse reads as no override rather than
+    /// steering on a guess.
+    fn requirement_override(&self) -> Option<RequirementOverride> {
+        let token = self.requirements.as_deref()?;
+        let over = crate::fwabf::RequirementOverride::from_token(token).ok()??;
+        Some(RequirementOverride {
+            max_delay_ms: over.max_delay_ms,
+            max_loss_pct: over.max_loss_pct,
+            max_jitter_ms: over.max_jitter_ms,
+            metric: over.metric.map(|metric| match metric {
+                crate::fwabf::Metric::Loss => Metric::Loss,
+                crate::fwabf::Metric::Delay => Metric::Delay,
+                crate::fwabf::Metric::Jitter => Metric::Jitter,
+            }),
+        })
+    }
 }
 
 /// The kernel multilink content of one plan.
@@ -259,6 +293,7 @@ pub fn desired_from_plan(plan: &EdgePlan) -> Result<KernelDesired, String> {
             order: policy.order.clone(),
             override_route: policy.override_route,
             class: policy.class.clone(),
+            requirements: policy.requirements.clone(),
             groups: policy.groups.clone(),
         });
     }
@@ -673,6 +708,7 @@ impl SteeringEngine {
                 },
                 select_group_random: false,
                 class: rule.class.clone(),
+                requirement_override: rule.requirement_override(),
                 groups: vec![Group {
                     order: GroupOrder::LinkQuality,
                     labels: labels
@@ -1155,6 +1191,7 @@ fn monitor_view(desired: &KernelDesired) -> MultilinkState {
                 order: rule.order.clone(),
                 override_route: rule.override_route,
                 class: rule.class.clone(),
+                requirements: rule.requirements.clone(),
                 groups: rule.groups.clone(),
                 attached: Vec::new(),
                 attached6: Vec::new(),
@@ -1695,6 +1732,41 @@ mod tests {
             SteeringSelection::Forward(hops) => assert_eq!(hops[0].dev, "eth2"),
             other => panic!("expected Forward, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn requirement_override_changes_the_kernel_steering_selection() {
+        // ML-03 on the kernel plane: the same override
+        // the VPP form applies. Telephony's loss ceiling
+        // is 3%, so gold at 10% loss is ineligible and
+        // the clean, slower backup wins; a per-policy
+        // override raising the loss ceiling to 20% and
+        // ranking by delay makes the fast link win.
+        let plan = |requirements: &str| {
+            plan_with(vec![
+                "multilink link add pci:1 labels gold via 203.0.113.1 if eth1",
+                "multilink link add pci:2 labels backup via ? if eth2",
+                "acl ml-r1 permit src any sport any dst 10.50.0.0/16 proto any dport any",
+                &format!(
+                    "multilink policy rule r1 priority 10 acl ml-r1 fallback by-destination order link-quality attach lan-rx override-default-route false class telephony groups link-quality:gold,backup requirements {requirements}"
+                ),
+            ])
+        };
+        let mut quality: HashMap<String, (f64, f64, f64)> = HashMap::new();
+        quality.insert("eth1".into(), (10.0, 10.0, 1.0));
+        quality.insert("eth2".into(), (0.0, 100.0, 1.0));
+        let pick = |requirements: &str| -> String {
+            let desired = desired_from_plan(&plan(requirements)).unwrap();
+            let usable = usable_all(&desired);
+            let mut engine = SteeringEngine::default();
+            match &compute_selections(&mut engine, &desired, &quality, &usable, (None, None))["r1"]
+            {
+                SteeringSelection::Forward(hops) => hops[0].dev.clone(),
+                other => panic!("expected Forward, got {other:?}"),
+            }
+        };
+        assert_eq!(pick("-"), "eth2");
+        assert_eq!(pick("loss=20,metric=delay"), "eth1");
     }
 
     #[test]

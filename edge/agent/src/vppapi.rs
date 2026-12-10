@@ -109,8 +109,16 @@ impl BeWriter {
         self.0.extend_from_slice(&value.to_be_bytes());
     }
 
+    /// VPP's binary API does not byte-swap `f64` fields
+    /// (the generated endian conversion is a no-op for
+    /// them, "according to VPP API"), so they travel in
+    /// host byte order over the local socket - little
+    /// endian on the x86_64 edge. Encoding them
+    /// big-endian like the integer fields (the pre-ML-03
+    /// behaviour) fed the plugin byte-swapped quality
+    /// values and ceilings.
     pub fn f64(&mut self, value: f64) {
-        self.0.extend_from_slice(&value.to_be_bytes());
+        self.0.extend_from_slice(&value.to_le_bytes());
     }
 
     pub fn bytes(&mut self, value: &[u8]) {
@@ -512,7 +520,7 @@ mod tests {
         assert_eq!(r.u16().unwrap(), 0x1234);
         assert_eq!(r.u32().unwrap(), 0xDEAD_BEEF);
         assert_eq!(r.u64().unwrap(), 42);
-        assert_eq!(r.bytes(8).unwrap(), 1.5f64.to_be_bytes());
+        assert_eq!(r.bytes(8).unwrap(), 1.5f64.to_le_bytes());
         assert_eq!(r.u32().unwrap(), 2);
         assert_eq!(r.bytes(2).unwrap(), b"ab");
         assert_eq!(r.fixed_string(5).unwrap(), "xy");

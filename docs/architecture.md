@@ -274,8 +274,10 @@ traffic across labelled paths. The architecture:
   Eligibility flips only after 3 consecutive evaluations
   (hysteresis). The default profiles are derived from ITU-T
   G.1010 and are replaceable at runtime through the plugin's
-  `fwabf quality-requirements` surface; the management side
-  stays threshold-free.
+  `fwabf quality-requirements` surface, and a policy may
+  carry a per-policy override merged field by field over
+  its class profile (a reflexion extension, ML-03); the
+  management side stays threshold-free.
 - **The plugin is a VPP feature node** (`reflexion-fwabf`) on
   the `ip4-unicast` arc before `ip4-lookup`, and — for the
   IPv6 extension — on the `ip6-unicast` arc before
