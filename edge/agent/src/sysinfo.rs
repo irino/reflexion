@@ -50,6 +50,52 @@ pub struct Check {
     pub name: String,
     pub level: Level,
     pub detail: String,
+    /// The auto-fix [`evaluate`] offers for this line, if any.
+    /// Fixes are decided here, from the same facts as the
+    /// verdict, so the UI never invents one: the set is the
+    /// safe scope recorded for AG-03 (reversible, idempotent,
+    /// non-disruptive — no package operations, no network or
+    /// NIC changes, nothing reboot-bound).
+    pub fix: Option<Fix>,
+    /// Why a non-passing line offers no fix even though one
+    /// exists in principle (e.g. the hugepages fix is withheld
+    /// while the `vpp` service runs). `None` when the line
+    /// simply has no fix.
+    pub fix_note: Option<String>,
+}
+
+/// A checker auto-fix: the whole catalogue, deliberately
+/// small. Each variant is reversible and idempotent, and
+/// applying it needs root (the UI withholds fixes when it
+/// does not run as root).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Fix {
+    /// Raise `vm.nr_hugepages` to `target` at runtime (the
+    /// persistent value is the edge playbook's business; this
+    /// is the runtime half of the original checker's fix).
+    Hugepages { target: u64 },
+    /// Start a systemd unit that [`gather_facts`] probes and
+    /// that exists but is not active.
+    StartService { unit: String },
+}
+
+impl Fix {
+    /// The confirmation page's one-line summary of what
+    /// applying this fix does.
+    pub fn describe(&self) -> String {
+        match self {
+            Fix::Hugepages { target } => format!(
+                "This writes {target} to /proc/sys/vm/nr_hugepages, raising the \
+                 number of 2 MiB hugepages at runtime. Nothing is installed and \
+                 no service is restarted; the value returns to the configured \
+                 one on reboot."
+            ),
+            Fix::StartService { unit } => format!(
+                "This runs `systemctl start {unit}`. The unit is not started \
+                 at boot by this fix and nothing else is changed."
+            ),
+        }
+    }
 }
 
 /// Raw host facts, gathered by the probing functions and consumed
@@ -79,7 +125,22 @@ pub struct Facts {
     /// Backend probe outcome: None when no probe ran, otherwise
     /// (target, reachable).
     pub backend: Option<(String, bool)>,
+    /// Whether the probing process runs as root. Auto-fixes
+    /// are only offered when it does (they write to /proc and
+    /// drive systemctl).
+    pub root: bool,
 }
+
+/// The systemd units [`gather_facts`] probes for the checker,
+/// and the only units a checker fix may ever start.
+pub const CHECKED_SERVICES: [&str; 4] = ["vpp", "frr", "zebra-rs", "reflexion-agent"];
+
+/// The hugepage count the edge playbook configures for VPP,
+/// and the checker's pass threshold / fix target.
+pub const HUGEPAGES_TARGET: u64 = 1024;
+
+/// The runtime sysctl the hugepages fix writes.
+pub const NR_HUGEPAGES_PATH: &str = "/proc/sys/vm/nr_hugepages";
 
 /// Parses /etc/os-release content into (ID, VERSION_ID, PRETTY_NAME).
 pub fn parse_os_release(text: &str) -> (String, String, String) {
@@ -241,12 +302,32 @@ pub fn server_host_port(server: &str) -> Option<(String, u16)> {
 /// 1024 x 2 MiB hugepages the edge playbook configures for VPP.
 pub fn evaluate(facts: &Facts) -> Vec<Check> {
     let mut checks = Vec::new();
-    let push = |checks: &mut Vec<Check>, name: &str, level: Level, detail: String| {
+    let push = |checks: &mut Vec<Check>,
+                name: &str,
+                level: Level,
+                detail: String,
+                fix: Option<Fix>,
+                fix_note: Option<String>| {
         checks.push(Check {
             name: name.to_string(),
             level,
             detail,
+            fix,
+            fix_note,
         });
+    };
+    // Lines with no fix in the safe scope at all.
+    let plain = |checks: &mut Vec<Check>, name: &str, level: Level, detail: String| {
+        push(checks, name, level, detail, None, None);
+    };
+    // Why fixes are withheld wholesale: every fix drives the
+    // host (a /proc write or systemctl), which needs root.
+    let root_note = |facts: &Facts| -> Option<String> {
+        if facts.root {
+            None
+        } else {
+            Some("auto-fix is unavailable: the UI is not running as root".to_string())
+        }
     };
 
     // Operating system: the edge playbook targets Ubuntu LTS.
@@ -265,7 +346,9 @@ pub fn evaluate(facts: &Facts) -> Vec<Check> {
     } else {
         Level::Warn
     };
-    push(
+    // Operating system: no fix in the safe scope (an OS
+    // upgrade is none of reversible / non-disruptive).
+    plain(
         &mut checks,
         "Operating system",
         os_level,
@@ -276,21 +359,21 @@ pub fn evaluate(facts: &Facts) -> Vec<Check> {
         },
     );
 
-    // CPU cores.
+    // CPU cores: hardware; advice only.
     let (level, want) = match facts.cpu_cores {
         0 => (Level::Fail, "could not be determined"),
         1 => (Level::Fail, "flexiWAN requires at least 2 cores"),
         2 => (Level::Warn, "2 cores; 3 are required when QoS is used"),
         _ => (Level::Pass, ""),
     };
-    push(
+    plain(
         &mut checks,
         "CPU cores",
         level,
         format!("{} core(s) detected. {}", facts.cpu_cores, want),
     );
 
-    // Memory.
+    // Memory: hardware; advice only.
     let gib = facts.mem_total_kb as f64 / (1024.0 * 1024.0);
     let level = if facts.mem_total_kb == 0 {
         Level::Fail
@@ -301,14 +384,15 @@ pub fn evaluate(facts: &Facts) -> Vec<Check> {
     } else {
         Level::Fail
     };
-    push(
+    plain(
         &mut checks,
         "Memory",
         level,
         format!("{gib:.1} GiB total (minimum 4 GiB, recommended 8 GiB)"),
     );
 
-    // Disk (root filesystem).
+    // Disk (root filesystem): freeing space means deleting
+    // data, which the safe scope forbids; advice only.
     let total_gib = facts.disk_total_bytes as f64 / 1e9;
     let free_gib = facts.disk_free_bytes as f64 / 1e9;
     let level = if facts.disk_total_bytes == 0 {
@@ -320,7 +404,7 @@ pub fn evaluate(facts: &Facts) -> Vec<Check> {
     } else {
         Level::Fail
     };
-    push(
+    plain(
         &mut checks,
         "Disk",
         level,
@@ -329,44 +413,96 @@ pub fn evaluate(facts: &Facts) -> Vec<Check> {
 
     // Hugepages: the playbook configures 1024 for the VPP data
     // planes; kernel/cradle planes do not need them, so a shortfall
-    // is a warning, not a failure.
-    let level = if facts.nr_hugepages >= 1024 {
+    // is a warning, not a failure. The runtime half of the
+    // original's fix (raise vm.nr_hugepages now) is in the safe
+    // scope, with one gate: while the vpp service is running the
+    // fix is withheld — a running VPP only takes pages at start,
+    // and allocating 2 GiB under it can pressure memory for no
+    // benefit until it restarts anyway.
+    let level = if facts.nr_hugepages >= HUGEPAGES_TARGET {
         Level::Pass
     } else {
         Level::Warn
+    };
+    let (fix, fix_note) = if level == Level::Pass {
+        (None, None)
+    } else if let Some(note) = root_note(facts) {
+        (None, Some(note))
+    } else if facts
+        .services
+        .iter()
+        .any(|(unit, state)| unit == "vpp" && state == "active")
+    {
+        (
+            None,
+            Some(
+                "auto-fix is withheld while the vpp service is running: it only \
+                 takes hugepages at start, so stop vpp first (or set \
+                 vm.nr_hugepages and reboot)"
+                    .to_string(),
+            ),
+        )
+    } else {
+        (
+            Some(Fix::Hugepages {
+                target: HUGEPAGES_TARGET,
+            }),
+            None,
+        )
     };
     push(
         &mut checks,
         "Hugepages",
         level,
         format!(
-            "vm.nr_hugepages = {} (the edge playbook sets 1024 for the VPP data planes)",
-            facts.nr_hugepages
+            "vm.nr_hugepages = {} (the edge playbook sets {} for the VPP data planes)",
+            facts.nr_hugepages, HUGEPAGES_TARGET
         ),
+        fix,
+        fix_note,
     );
 
-    // Services.
+    // Services: starting a unit the deployment itself owns is
+    // in the safe scope, for the states a start can change
+    // (inactive / failed). Transitional states get a note, not
+    // a button.
     for (unit, state) in &facts.services {
         let level = if state == "active" {
             Level::Pass
         } else {
             Level::Warn
         };
+        let (fix, fix_note) = if level == Level::Pass {
+            (None, None)
+        } else if let Some(note) = root_note(facts) {
+            (None, Some(note))
+        } else if state == "inactive" || state == "failed" {
+            (Some(Fix::StartService { unit: unit.clone() }), None)
+        } else {
+            (
+                None,
+                Some(format!(
+                    "no start is offered while the unit is {state}; let it settle first"
+                )),
+            )
+        };
         push(
             &mut checks,
             &format!("Service {unit}"),
             level,
             format!("systemctl reports {state}"),
+            fix,
+            fix_note,
         );
     }
 
-    // Network interfaces: flexiWAN operation needs a WAN and a LAN.
+    // Network interfaces: hardware; advice only.
     let level = if facts.nic_count >= 2 {
         Level::Pass
     } else {
         Level::Fail
     };
-    push(
+    plain(
         &mut checks,
         "Network interfaces",
         level,
@@ -376,7 +512,9 @@ pub fn evaluate(facts: &Facts) -> Vec<Check> {
         ),
     );
 
-    // Backend reachability (only when a probe ran).
+    // Backend reachability (only when a probe ran): the fix
+    // would be network configuration or a server-side change,
+    // both outside the safe scope; advice only.
     if let Some((target, reachable)) = &facts.backend {
         let (level, detail) = if *reachable {
             (Level::Pass, format!("{target} accepts TCP connections"))
@@ -386,7 +524,7 @@ pub fn evaluate(facts: &Facts) -> Vec<Check> {
                 format!("{target} did not answer a TCP connection"),
             )
         };
-        push(&mut checks, "Management backend", level, detail);
+        plain(&mut checks, "Management backend", level, detail);
     }
 
     checks
@@ -421,16 +559,75 @@ pub fn gather_facts(interfaces: &[InterfaceInfo]) -> Facts {
             facts.disk_free_bytes = free;
         }
     }
-    if let Ok(text) = std::fs::read_to_string("/proc/sys/vm/nr_hugepages") {
-        facts.nr_hugepages = text.trim().parse().unwrap_or(0);
-    }
-    for unit in ["vpp", "frr", "zebra-rs", "reflexion-agent"] {
+    facts.nr_hugepages = read_nr_hugepages(Path::new(NR_HUGEPAGES_PATH)).unwrap_or(0);
+    for unit in CHECKED_SERVICES {
         if service_exists(unit) {
             facts.services.push((unit.to_string(), service_state(unit)));
         }
     }
     facts.nic_count = interfaces.iter().filter(|iface| iface.name != "lo").count();
+    facts.root = is_root();
     facts
+}
+
+/// Reads a `nr_hugepages`-style proc file. The path is a
+/// parameter so tests can point it at a temp file.
+pub fn read_nr_hugepages(path: &Path) -> Option<u64> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+}
+
+/// Writes `target` to a `nr_hugepages`-style proc file (the
+/// filesystem half of the hugepages fix; a temp file in tests,
+/// [`NR_HUGEPAGES_PATH`] in production).
+pub fn write_nr_hugepages(path: &Path, target: u64) -> Result<(), String> {
+    std::fs::write(path, format!("{target}\n"))
+        .map_err(|err| format!("cannot write {} to {}: {err}", target, path.display()))
+}
+
+/// Starts a systemd unit with systemctl. Only units the
+/// checker itself probes may be started — the name reaches a
+/// subprocess argument, so anything else is refused before
+/// systemctl runs.
+pub fn start_service(unit: &str) -> Result<String, String> {
+    if !CHECKED_SERVICES.contains(&unit) {
+        return Err(format!("{unit} is not a unit the checker probes"));
+    }
+    match Command::new("systemctl").args(["start", unit]).output() {
+        Ok(output) if output.status.success() => Ok(format!("{unit} started")),
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            if stderr.is_empty() {
+                Err(format!("systemctl start {unit} failed ({})", output.status))
+            } else {
+                Err(format!("systemctl start {unit} failed: {stderr}"))
+            }
+        }
+        Err(err) => Err(format!("cannot run systemctl: {err}")),
+    }
+}
+
+/// Applies one fix [`evaluate`] offered. Returns a summary of
+/// what actually happened — for hugepages that is the value
+/// the kernel granted, read back after the write (it may be
+/// less than requested when memory is fragmented).
+pub fn apply_fix(fix: &Fix) -> Result<String, String> {
+    match fix {
+        Fix::Hugepages { target } => {
+            let path = Path::new(NR_HUGEPAGES_PATH);
+            write_nr_hugepages(path, *target)?;
+            match read_nr_hugepages(path) {
+                Some(actual) if actual >= *target => Ok(format!("vm.nr_hugepages is now {actual}")),
+                Some(actual) => Ok(format!(
+                    "vm.nr_hugepages raised to {actual} of the requested {target} \
+                     (the kernel grants only what it can allocate)"
+                )),
+                None => Ok(format!("vm.nr_hugepages set to {target}")),
+            }
+        }
+        Fix::StartService { unit } => start_service(unit),
+    }
 }
 
 // ----------------------------------------------------------------
@@ -1188,7 +1385,138 @@ mod tests {
             services: vec![("vpp".to_string(), "active".to_string())],
             nic_count: 3,
             backend: Some(("manage:3443".to_string(), true)),
+            root: true,
         }
+    }
+
+    fn find_check<'a>(checks: &'a [Check], name: &str) -> &'a Check {
+        checks.iter().find(|check| check.name == name).unwrap()
+    }
+
+    #[test]
+    fn evaluate_offers_the_safe_fixes() {
+        let mut facts = healthy_facts();
+        facts.nr_hugepages = 0;
+        facts.services = vec![
+            ("frr".to_string(), "inactive".to_string()),
+            ("zebra-rs".to_string(), "failed".to_string()),
+        ];
+        let checks = evaluate(&facts);
+        // Hugepages: vpp is not running (not even probed), so
+        // the runtime raise is offered.
+        let hugepages = find_check(&checks, "Hugepages");
+        assert_eq!(
+            hugepages.fix,
+            Some(Fix::Hugepages {
+                target: HUGEPAGES_TARGET
+            })
+        );
+        assert_eq!(hugepages.fix_note, None);
+        // Stopped and failed units are offered a start.
+        for name in ["Service frr", "Service zebra-rs"] {
+            let check = find_check(&checks, name);
+            assert!(
+                matches!(check.fix, Some(Fix::StartService { .. })),
+                "{name}: {:?}",
+                check.fix
+            );
+            assert_eq!(check.fix_note, None);
+        }
+        // Hardware / external lines never offer a fix.
+        for name in [
+            "Operating system",
+            "CPU cores",
+            "Memory",
+            "Disk",
+            "Network interfaces",
+            "Management backend",
+        ] {
+            let check = find_check(&checks, name);
+            assert_eq!(check.fix, None, "{name}");
+            assert_eq!(check.fix_note, None, "{name}");
+        }
+    }
+
+    #[test]
+    fn evaluate_hugepages_fix_withheld_while_vpp_runs() {
+        let mut facts = healthy_facts();
+        facts.nr_hugepages = 0;
+        // healthy_facts has vpp active.
+        let checks = evaluate(&facts);
+        let hugepages = find_check(&checks, "Hugepages");
+        assert_eq!(hugepages.fix, None);
+        let note = hugepages.fix_note.as_deref().unwrap();
+        assert!(note.contains("vpp"), "{note}");
+        // With vpp stopped the same shortfall is fixable.
+        facts.services = vec![("vpp".to_string(), "inactive".to_string())];
+        let checks = evaluate(&facts);
+        assert_eq!(
+            find_check(&checks, "Hugepages").fix,
+            Some(Fix::Hugepages {
+                target: HUGEPAGES_TARGET
+            })
+        );
+    }
+
+    #[test]
+    fn evaluate_fixes_withheld_without_root() {
+        let mut facts = healthy_facts();
+        facts.root = false;
+        facts.nr_hugepages = 0;
+        facts.services = vec![("frr".to_string(), "inactive".to_string())];
+        let checks = evaluate(&facts);
+        for name in ["Hugepages", "Service frr"] {
+            let check = find_check(&checks, name);
+            assert_eq!(check.fix, None, "{name}");
+            assert!(
+                check.fix_note.as_deref().unwrap().contains("root"),
+                "{name}: {:?}",
+                check.fix_note
+            );
+        }
+    }
+
+    #[test]
+    fn evaluate_service_fix_only_for_startable_states() {
+        let mut facts = healthy_facts();
+        facts.services = vec![("frr".to_string(), "activating".to_string())];
+        let checks = evaluate(&facts);
+        let check = find_check(&checks, "Service frr");
+        assert_eq!(check.fix, None);
+        assert!(check.fix_note.as_deref().unwrap().contains("activating"));
+        // A passing line carries neither fix nor note.
+        facts.services = vec![("frr".to_string(), "active".to_string())];
+        let checks = evaluate(&facts);
+        let check = find_check(&checks, "Service frr");
+        assert_eq!(check.fix, None);
+        assert_eq!(check.fix_note, None);
+    }
+
+    #[test]
+    fn nr_hugepages_write_roundtrip_and_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nr_hugepages");
+        std::fs::write(&path, "0\n").unwrap();
+        write_nr_hugepages(&path, HUGEPAGES_TARGET).unwrap();
+        assert_eq!(read_nr_hugepages(&path), Some(HUGEPAGES_TARGET));
+        // A path in a missing directory reports, not panics.
+        let err = write_nr_hugepages(&dir.path().join("nope/nr_hugepages"), 1).unwrap_err();
+        assert!(err.contains("cannot write"), "{err}");
+    }
+
+    #[test]
+    fn apply_fix_refuses_units_the_checker_does_not_probe() {
+        // Refused before systemctl runs, so the test is hermetic.
+        let err = apply_fix(&Fix::StartService {
+            unit: "sshd".to_string(),
+        })
+        .unwrap_err();
+        assert!(err.contains("not a unit the checker probes"), "{err}");
+        let err = apply_fix(&Fix::StartService {
+            unit: "vpp; reboot".to_string(),
+        })
+        .unwrap_err();
+        assert!(err.contains("not a unit the checker probes"), "{err}");
     }
 
     #[test]

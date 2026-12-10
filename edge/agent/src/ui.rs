@@ -17,10 +17,12 @@
 //! Pages (sidebar order):
 //! - `/` — Home: device information (versions, device ID,
 //!   registration state, service states).
-//! - `/checker` — System Checker: read-only requirement checks
-//!   (evaluation lives in [`crate::sysinfo`]). Unlike the
-//!   original, there is no auto-fix; failed checks say what to
-//!   do.
+//! - `/checker` — System Checker: requirement checks
+//!   (evaluation lives in [`crate::sysinfo`]), with a
+//!   safe-scope auto-fix: lines whose fix is reversible and
+//!   non-disruptive (raise `vm.nr_hugepages` at runtime, start
+//!   a stopped service) offer a Fix button behind a POST
+//!   confirmation page; every other line stays advice-only.
 //! - `/interfaces` — the real host interface inventory, plus
 //!   static IPv4 editing through a UI-owned netplan file.
 //! - `/settings` — registration state and the registration
@@ -548,6 +550,10 @@ pub fn render_home(view: &HomeView, query: &HashMap<String, String>, user: Optio
 }
 
 /// Renders the System Checker page from evaluated checks.
+/// A non-passing line with a fix gets a Fix button (leading
+/// to the confirmation page); a line whose fix is withheld
+/// shows the reason instead; every other line shows a dash —
+/// those stay advice-only by design (see [`sysinfo::Fix`]).
 pub fn render_checks(
     checks: &[sysinfo::Check],
     query: &HashMap<String, String>,
@@ -555,11 +561,24 @@ pub fn render_checks(
 ) -> String {
     let mut rows = String::new();
     for check in checks {
+        let action = if check.level == sysinfo::Level::Pass {
+            "—".to_string()
+        } else if check.fix.is_some() {
+            format!(
+                "<a class=\"btn small\" href=\"/checker/fix?check={}\">Fix</a>",
+                url_encode(&check.name)
+            )
+        } else if let Some(note) = &check.fix_note {
+            escape_html(note)
+        } else {
+            "—".to_string()
+        };
         rows.push_str(&format!(
-            "<tr><td>{}</td><td>{}</td><td>{}</td></tr>",
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
             escape_html(&check.name),
             level_pill(check.level),
             escape_html(&check.detail),
+            action,
         ));
     }
     let banner = if checks
@@ -580,11 +599,36 @@ pub fn render_checks(
         "<section class=\"card\"><div class=\"card-head\"><h2>System Checker</h2>\
          <a class=\"btn\" href=\"/checker\">Run System Checker</a></div>\
          <p>Requirement checks for this host, evaluated when this page was \
-         loaded. Unlike the original flexiEdge checker there is no auto-fix: \
-         a Warning or Failed line says what to change.</p>{banner}\
-         <table class=\"data\"><tr><th>Check</th><th>Result</th><th>Detail</th></tr>{rows}</table></section>"
+         loaded. Lines with a safe fix — raising <code>vm.nr_hugepages</code> \
+         at runtime, or starting a stopped service — offer a Fix button; \
+         the fix runs only after a confirmation step. All other lines say \
+         what to change and stay advice-only: the checker never installs \
+         packages, changes network configuration or binds interfaces.</p>{banner}\
+         <table class=\"data\"><tr><th>Check</th><th>Result</th><th>Detail</th><th>Action</th></tr>{rows}</table></section>"
     );
     layout("System Checker", "/checker", user, &flash(query), &body)
+}
+
+/// Renders the confirmation page for one checker fix: what
+/// will happen, a POST form carrying the check name, and a
+/// cancel link back to the checker. Same shape as the
+/// Advanced danger-zone confirmations.
+pub fn render_fix_confirm(check: &sysinfo::Check, user: Option<&str>) -> String {
+    let fix = check.fix.as_ref().expect("confirm page needs a fix");
+    let body = format!(
+        "<section class=\"card\"><h2>Fix: {}</h2>\
+         <p>Current result: {} — {}</p><p>{}</p>\
+         <form method=\"post\" action=\"/checker/fix\">\
+         <input type=\"hidden\" name=\"check\" value=\"{}\">\
+         <button type=\"submit\">Apply fix</button> \
+         <a class=\"btn grey\" href=\"/checker\">Cancel</a></form></section>",
+        escape_html(&check.name),
+        check.level.label(),
+        escape_html(&check.detail),
+        escape_html(&fix.describe()),
+        escape_html(&check.name),
+    );
+    layout("Fix check", "/checker", user, "", &body)
 }
 
 /// Renders the Interfaces page: the inventory plus one edit form
@@ -1147,6 +1191,65 @@ impl Ui {
         response_html(&render_checks(&checks, query, self.user_label()))
     }
 
+    /// The fix confirmation page. The check is re-evaluated
+    /// here and must still offer the fix — the name in the
+    /// query only selects which line is meant, never what
+    /// runs.
+    async fn fix_confirm_page(&self, query: &HashMap<String, String>) -> Vec<u8> {
+        let name = query.get("check").cloned().unwrap_or_default();
+        let checks = self.evaluate_checks().await;
+        match checks
+            .iter()
+            .find(|check| check.name == name && check.fix.is_some())
+        {
+            Some(check) => response_html(&render_fix_confirm(check, self.user_label())),
+            None => redirect_flash("/checker", "err", "that check does not offer a fix"),
+        }
+    }
+
+    /// Applies one checker fix. The posted name is resolved
+    /// against a fresh evaluation, so the fix that runs is
+    /// always one [`sysinfo::evaluate`] currently offers for
+    /// this host — nothing client-supplied reaches a command.
+    /// Afterwards the checks are re-evaluated and the flash
+    /// reports the line's fresh verdict alongside the fix's
+    /// own summary; a failed fix reports its error as-is.
+    async fn post_fix(&self, body: &str) -> Vec<u8> {
+        if !sysinfo::is_root() {
+            return redirect_flash(
+                "/checker",
+                "err",
+                "the UI is not running as root; auto-fix is disabled",
+            );
+        }
+        let fields = parse_form(body);
+        let name = fields.get("check").cloned().unwrap_or_default();
+        let checks = self.evaluate_checks().await;
+        let Some(fix) = checks
+            .iter()
+            .find(|check| check.name == name)
+            .and_then(|check| check.fix.clone())
+        else {
+            return redirect_flash(
+                "/checker",
+                "err",
+                "that check no longer offers a fix (it may already pass)",
+            );
+        };
+        match sysinfo::apply_fix(&fix) {
+            Ok(summary) => {
+                let fresh = self.evaluate_checks().await;
+                let verdict = fresh
+                    .iter()
+                    .find(|check| check.name == name)
+                    .map(|check| format!("; {name} now reports {}", check.level.label()))
+                    .unwrap_or_default();
+                redirect_flash("/checker", "msg", &format!("{summary}{verdict}"))
+            }
+            Err(err) => redirect_flash("/checker", "err", &format!("fix failed: {err}")),
+        }
+    }
+
     fn home_page(&self, query: &HashMap<String, String>) -> Vec<u8> {
         let interfaces = self.interfaces();
         let facts = sysinfo::gather_facts(&interfaces);
@@ -1504,6 +1607,8 @@ impl Ui {
         match (request.method.as_str(), request.path.as_str()) {
             ("GET", "/") => self.home_page(&request.query),
             ("GET", "/checker") => self.checks_page(&request.query).await,
+            ("GET", "/checker/fix") => self.fix_confirm_page(&request.query).await,
+            ("POST", "/checker/fix") => self.post_fix(&request.body).await,
             ("GET", "/checks") => redirect("/checker"),
             ("GET", "/interfaces") => self.interfaces_page(&request.query),
             ("POST", "/interfaces") => self.post_interfaces(&request.body),
@@ -1846,22 +1951,17 @@ mod tests {
 
     #[test]
     fn checks_page_renders_pills_and_banner() {
+        let bare = |name: &str, level: sysinfo::Level, detail: &str| sysinfo::Check {
+            name: name.to_string(),
+            level,
+            detail: detail.to_string(),
+            fix: None,
+            fix_note: None,
+        };
         let checks = vec![
-            sysinfo::Check {
-                name: "CPU cores".to_string(),
-                level: sysinfo::Level::Pass,
-                detail: "4 core(s)".to_string(),
-            },
-            sysinfo::Check {
-                name: "Hugepages".to_string(),
-                level: sysinfo::Level::Warn,
-                detail: "0 pages".to_string(),
-            },
-            sysinfo::Check {
-                name: "Disk".to_string(),
-                level: sysinfo::Level::Fail,
-                detail: "8 GB".to_string(),
-            },
+            bare("CPU cores", sysinfo::Level::Pass, "4 core(s)"),
+            bare("Hugepages", sysinfo::Level::Warn, "0 pages"),
+            bare("Disk", sysinfo::Level::Fail, "8 GB"),
         ];
         let page = render_checks(&checks, &HashMap::new(), None);
         assert!(page.contains(">Passed</span>"));
@@ -1869,6 +1969,70 @@ mod tests {
         assert!(page.contains(">Failed</span>"));
         assert!(page.contains("failed system checks"));
         assert!(page.contains("Run System Checker"));
+        // No line here offers a fix, so no Fix button appears.
+        assert!(!page.contains("/checker/fix"));
+    }
+
+    #[test]
+    fn checks_page_renders_fix_button_and_withheld_note() {
+        let checks = vec![
+            sysinfo::Check {
+                name: "Hugepages".to_string(),
+                level: sysinfo::Level::Warn,
+                detail: "vm.nr_hugepages = 0".to_string(),
+                fix: Some(sysinfo::Fix::Hugepages { target: 1024 }),
+                fix_note: None,
+            },
+            sysinfo::Check {
+                name: "Service frr".to_string(),
+                level: sysinfo::Level::Warn,
+                detail: "systemctl reports activating".to_string(),
+                fix: None,
+                fix_note: Some("no start is offered while the unit is activating".to_string()),
+            },
+        ];
+        let page = render_checks(&checks, &HashMap::new(), None);
+        assert!(page.contains("href=\"/checker/fix?check=Hugepages\">Fix</a>"));
+        assert!(page.contains("no start is offered while the unit is activating"));
+    }
+
+    #[test]
+    fn fix_confirm_page_describes_the_fix() {
+        let check = sysinfo::Check {
+            name: "Service frr".to_string(),
+            level: sysinfo::Level::Warn,
+            detail: "systemctl reports inactive".to_string(),
+            fix: Some(sysinfo::Fix::StartService {
+                unit: "frr".to_string(),
+            }),
+            fix_note: None,
+        };
+        let page = render_fix_confirm(&check, None);
+        assert!(page.contains("Fix: Service frr"));
+        assert!(page.contains("systemctl start frr"));
+        assert!(page.contains("action=\"/checker/fix\""));
+        assert!(page.contains("name=\"check\" value=\"Service frr\""));
+        assert!(page.contains("Apply fix"));
+    }
+
+    #[tokio::test]
+    async fn fix_routes_reject_unknown_and_unfixable_checks() {
+        let (_dir, ui) = test_ui(None);
+        // The confirmation page for a nonexistent check bounces
+        // back to the checker with an error.
+        let page = text(
+            &ui.handle(&request("GET", "/checker/fix?check=Bogus", &[], ""))
+                .await,
+        );
+        assert!(page.contains("Location: /checker?err="), "{page}");
+        // A check that never offers a fix (CPU cores is
+        // hardware) is refused the same way, before anything
+        // runs — root or not, the outcome is an error flash.
+        let page = text(
+            &ui.handle(&request("POST", "/checker/fix", &[], "check=CPU+cores"))
+                .await,
+        );
+        assert!(page.contains("Location: /checker?err="), "{page}");
     }
 
     #[test]

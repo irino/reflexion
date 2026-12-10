@@ -11,8 +11,8 @@ LICENSING / Phase 5 設計・multilink 設計 / golden-master-decisions）、
 第一者ソースのマーカー grep、および flexiWAN 6.5.1 ドキュメントの
 全ページ走査（ドキュメントサイト側の COVERAGE.md）です。
 
-件数: Backend 2、Frontend 3、Agent 7、Edge・データプレーン 13、
-Multilink 5、運用・デプロイ 8、プロジェクト・ライセンス 2、合計40件
+件数: Backend 2、Frontend 3、Agent 6、Edge・データプレーン 13、
+Multilink 5、運用・デプロイ 8、プロジェクト・ライセンス 2、合計39件
 （2026-12-06 に PP-01／PP-03／PP-06 を解決済みへ移動し、PP-05／PP-08 を
 クローズ、PP-09 を追加。同日 BE-02、BE-04、BE-07、BE-06、AG-02、ED-06、
 ML-05、AG-01、ED-01、ED-12、ML-07、OP-02、FE-04 も解決済みへ移動。
@@ -31,6 +31,8 @@ ED-03 は解決済みへ移動した（合計43→42件、Edge・データプレ
 同日パッチ51で PP-02 を本人の回答により解決（プロジェクト・
 ライセンス 4→3件、合計41件）。同日パッチ52で PP-04（golden master
 の整形）を解決（プロジェクト・ライセンス 3→2件、合計40件）。
+同日パッチ53で AG-03（Checker の安全範囲 auto-fix）を解決
+（Agent 7→6件、合計39件）。
 Edge 側の大部分を塞いでいた **ED-01**（汎用実 PlanTarget の不在）は
 パッチ39で解決し、残るのは実 VM での実地実行（ED-02）です。
 
@@ -56,7 +58,6 @@ Edge 側の大部分を塞いでいた **ED-01**（汎用実 PlanTarget の不�
 
 | ID | 項目 | 現状と理由 | 解除条件 |
 |---|---|---|---|
-| AG-03 | Checker の自動修復なし | System Checker は PASS/WARN/FAIL の読み取り専用。原典には auto-fix がある。パッチ17/18 で対象外にした | 安全に直せる項目を定めた UI 後続スライス |
 | AG-04 | UI の TLS なし | ローカル UI は平文 HTTP。前提はパスワードなし＝loopback 限定、あり＝ログイン、管理セグメント内利用 | 信頼できない区間へ出す要件が出たら |
 | AG-05 | `configure` ツリー未実装（intentional-deviation） | router interfaces/span、pppoe、jobs update は理由を表示して非対応。宣言的 sync の所有面への第二の書き手を作らない設計判断 | 設計判断の reversal 以外になし |
 | AG-06 | 欠けているサブシステム（intentional-deviation） | applications（コンテナ add-on）、LTE/WiFi の所有、接続回復 netplan ウォッチドッグがない。関連オプションは「適用不可」と報告する | add-on／モデム／ウォッチドッグの製品要件 |
@@ -599,3 +600,28 @@ api-client のテストは全通過し、deviations 記録の付け替えは不�
 行っていない。同じパッチで、パッチ50由来の既存不具合
 （`backend/src/resources.rs` の doc コメント2箇所が doc ゲートを
 落としていた private リンク）もプレーン表記化して同梱した。
+2026-12-08 に AG-03（System Checker の自動修復なし）を解決:
+パッチ53 で、「安全な範囲に限って実装する」という本人の決定に
+基づき、可逆・冪等・非破壊な修復だけを行単位で提供するように
+した。修復可能は2種: **Hugepages** — `/proc/sys/vm/nr_hugepages`
+へ 1024 を実行時に書き込む（原典の修復の実行時半分。実際に
+付与された値は読み戻して報告する）。ただし `vpp` サービス
+実行中は保留する（実行中の VPP はページを起動時にしか取らず、
+その下で 2 GiB を確保しても再起動まで利益がないため）。
+**Service \<unit\>** — プローブ対象ユニット（`vpp`／`frr`／
+`zebra-rs`／`reflexion-agent`）が inactive／failed の場合の
+`systemctl start`（遷移中の状態にはボタンではなく説明文を出す）。
+修復はすべて収集した事実から `sysinfo::evaluate` が決め
+（`Check.fix`／`fix_note`）、root が必要で（UI が root でない
+場合は注記付きで保留）、Checker の Fix ボタンから POST 確認
+ページ（`GET`／`POST /checker/fix`、Advanced の危険ゾーンと
+同じ型）を経た明示操作でのみ実行される。POST はチェック名を
+再評価結果に対して解決するため、クライアント由来の値が
+コマンドに届くことはなく、ユニット名もプローブ対象以外は
+拒否する。実行後はその行を再評価し、新しい判定を修復の
+要約とともに表示する。失敗時はコマンドのエラーをそのまま
+報告する。それ以外は確定した範囲ルールにより助言のみ:
+OS（アップグレードは可逆でない）、CPU コア／メモリ／NIC
+（ハードウェア）、ディスク（空けることはデータ削除）、
+管理バックエンド（ネットワーク設定かサーバ側の変更）。
+internal-design §4 と user-guide §3（日英）を更新した。

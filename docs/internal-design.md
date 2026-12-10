@@ -259,8 +259,20 @@ protocol / translation / application seams:
   pill status badges) from one embedded stylesheet; the
   branding is reflexion's own. Pages: Home (device
   information: versions, device ID, registration state,
-  service states), System Checker at `/checker` (read-only;
-  no auto-fix, unlike the original), Interfaces (real
+  service states), System Checker at `/checker`
+  (requirement checks evaluated by `sysinfo::evaluate`;
+  since patch 53, the safely-fixable lines offer a per-check
+  auto-fix behind a POST confirmation page — raise
+  `vm.nr_hugepages` to 1024 at runtime (withheld while the
+  `vpp` service runs, since a running VPP only takes pages
+  at start), and start a probed unit — `vpp` / `frr` /
+  `zebra-rs` / `reflexion-agent` — that is inactive or
+  failed. Fixes are decided by `evaluate` from the gathered
+  facts, need root, and run only on the operator's explicit
+  confirmed action, after which the line is re-evaluated and
+  its fresh verdict reported. Everything else stays
+  advice-only: no package operations, no network or NIC
+  changes, nothing reboot-bound), Interfaces (real
   inventory from `sysinfo`, static IPv4 editing when running
   as root), Settings (registration state plus a form that
   registers through `client::register`, the CLI's own code

@@ -346,8 +346,15 @@ status badges. It has six pages:
   disk, hugepages, the state of the vpp / routing-daemon /
   agent services, NIC count, backend reachability), each line
   shown as a Passed, Warning or Failed pill, with a warning
-  banner when anything failed. Unlike the original checker
-  there is no auto-fix: a failing line says what to change.
+  banner when anything failed. Lines with a safe fix offer a
+  **Fix** button — raising `vm.nr_hugepages` to 1024 at
+  runtime (not offered while the VPP service is running), or
+  starting a stopped vpp / routing / agent service — behind
+  a confirmation page; after the fix the line is re-checked
+  and its new result reported. All other lines say what to
+  change and cannot be fixed from here: the checker never
+  installs packages, changes network configuration or binds
+  interfaces. Fixes need the UI to run as root.
 - **Interfaces** (`/interfaces`) — the host's real interface
   inventory (MAC, MTU, link/carrier, driver, addresses). When
   the UI runs as root, an admin can also set a static IPv4
