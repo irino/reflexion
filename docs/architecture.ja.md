@@ -262,7 +262,10 @@ multilink（flexiWAN の Path Selection）は分類したトラフィック
   load-balancing / link-quality）を持ち — ポリシー全体の
   fallback（by-destination か drop）とデフォルト経路の
   override ゲートを伴います。ポリシーはインタフェースに
-  attach します（IPv4 のみ）。
+  attach します。attach はアドレスファミリ毎で、IPv4
+  プレフィックスのルールは IPv4 arc に、IPv6 プレフィックスの
+  ルールは IPv6 arc に付きます（後者は原典が IPv4 のみのところを
+  広げた reflexion 拡張です。ML-02）。
 - **品質選択は閾値適格** です（score モードはありません）。
   ポリシーはサービスクラスのプロファイルを運び、リンクは
   平滑化した損失 / RTT / ジッタがプロファイルの上限以下に
@@ -274,7 +277,8 @@ multilink（flexiWAN の Path Selection）は分類したトラフィック
   `fwabf quality-requirements` 表面から実行時に差し替え
   可能です。管理側は閾値なしのままです。
 - **プラグインは VPP feature ノード**（`reflexion-fwabf`）で、
-  `ip4-unicast` arc 上の `ip4-lookup` の前に座ります。CLI と
+  `ip4-unicast` arc 上の `ip4-lookup` の前に座り、IPv6 拡張
+  では `ip6-unicast` arc 上の `ip6-lookup` の前にも座ります。CLI と
   バイナリ API は fwabf 互換で、原典エージェントの CLI
   フィクスチャが golden テストになり、統計は原典の形状
   （ポリシー matched/applied/dropped/fallback、ラベル
@@ -294,6 +298,8 @@ multilink（flexiWAN の Path Selection）は分類したトラフィック
   パケット毎分散とは違います。この差はポリシーが
   記述される場所で文書化します。wan-rx attach は経路
   レベルでは表現できず、数えて注記する縮退になります。
+  IPv6 ルールは `ip -6` の rule／テーブル空間で同じように
+  操舵し、帯域スロットはファミリ別に割り当てます。
   cradle には multilink の形がありません（その eBPF
   転送はカーネルのポリシー経路を参照しません）。
 

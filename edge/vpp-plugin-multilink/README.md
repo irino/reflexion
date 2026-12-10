@@ -30,6 +30,23 @@ one disables it. The plugin state sits behind one mutex
 taken once per frame on the data path (design section 4,
 D3 notes).
 
+D6 (ML-02, patch 68, 2026-12-10): IPv6, a reflexion
+extension beyond the IPv4-only original. The node is also
+registered on the `ip6-unicast` arc (before `ip6-lookup`)
+and dispatches on the packet's version nibble; links may
+carry IPv6 next hops (`fwabf link … via <v6-address>`,
+programmed over the new `fwabf_link6_add_del` binary
+message), policies attach per family (`fwabf attach ip6
+…`), and the v6 counters have parallel dump/reset
+messages and `show fwabf policy6` / `label6` CLI forms.
+The `.api` additions are purely additive — every existing
+message is unchanged. Verified 2026-12-10 on both pinned
+trees (26.06 and the 27.02 daily): build, CLI load smoke
+(both arcs, family-split label dumps, detach), and a
+binary-API round-trip of all six new messages plus a v4
+regression pass. Design section 10 has the full record.
+Live IPv6 traffic remains D4 / Phase 6, like the rest.
+
 ## Building
 
 The `vpp-plugin` crate binds against the VPP headers on the

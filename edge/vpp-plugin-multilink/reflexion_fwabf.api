@@ -31,6 +31,11 @@ typedef fwabf_ip4_address
   u8 address[4];
 };
 
+typedef fwabf_ip6_address
+{
+  u8 address[16];
+};
+
 /*
  * One policy group: an order plus up to 32 label IDs. A policy
  * carries up to 8 groups (fixed arrays keep the message
@@ -204,6 +209,112 @@ autoendian autoreply define fwabf_policy_reset_stats
 
 /** @brief Reset one label's counters (design 2.5). */
 autoendian autoreply define fwabf_label_reset_stats
+{
+  u32 client_index;
+  u32 context;
+  u8 label_id;
+};
+
+/*
+ * IPv6 surface (ML-02, patch 68): a reflexion extension -
+ * the original fwabf is IPv4-only. The messages below are
+ * additions only; every message above keeps its layout, so
+ * existing consumers of the IPv4 surface are unaffected.
+ * Policies, links and quality are shared between the
+ * families (a link's family is its next hop's); attachment
+ * and counters are per family.
+ */
+
+/** @brief Program or remove an IPv6 link: the
+    fwabf_link_add_del shape with a 16-byte next hop.
+    @param is_add - 1 to add, 0 to delete
+    @param sw_if_index - the link's interface
+    @param next_hop - the link's next hop (:: = direct)
+    @param label_count - number of label IDs that follow
+    @param labels - the label IDs naming this link
+*/
+autoendian autoreply define fwabf_link6_add_del
+{
+  u32 client_index;
+  u32 context;
+  bool is_add;
+  u32 sw_if_index;
+  vl_api_fwabf_ip6_address_t next_hop;
+  u8 label_count;
+  u8 labels[label_count];
+};
+
+/** @brief Attach or detach a policy on an interface for
+    IPv6 (the ip6-unicast arc): the fwabf_attach_add_del
+    shape. Attaching the first IPv6 policy to an interface
+    enables the reflexion-fwabf feature on it for ip6;
+    detaching the last one disables it.
+    @param is_add - 1 to attach, 0 to detach
+    @param policy_id - the policy
+    @param priority - attach priority (lower wins)
+    @param sw_if_index - the interface
+*/
+autoendian autoreply define fwabf_attach6_add_del
+{
+  u32 client_index;
+  u32 context;
+  bool is_add;
+  u32 policy_id;
+  u32 priority;
+  u32 sw_if_index;
+};
+
+/** @brief Dump per-policy IPv6 counters (the IPv6
+    extension of design section 2.5). */
+autoendian define fwabf_policy6_dump
+{
+  u32 client_index;
+  u32 context;
+};
+
+autoendian define fwabf_policy6_details
+{
+  u32 context;
+  u32 policy_id;
+  u64 matched;
+  u64 applied;
+  u64 dropped;
+  u64 fallback;
+};
+
+/** @brief Dump per-label IPv6 counters and interfaces.
+    sw_if_indexes is capped at 16 entries;
+    sw_if_index_count reports how many are valid; the
+    interfaces are those of the label's IPv6 links.
+*/
+autoendian define fwabf_label6_dump
+{
+  u32 client_index;
+  u32 context;
+};
+
+autoendian define fwabf_label6_details
+{
+  u32 context;
+  u8 label_id;
+  u8 sw_if_index_count;
+  u32 sw_if_indexes[16];
+  u64 hits;
+  u64 misses;
+  u64 enforced_hits;
+  u64 enforced_misses;
+};
+
+/** @brief Reset one policy's IPv6 counters. */
+autoendian autoreply define fwabf_policy6_reset_stats
+{
+  u32 client_index;
+  u32 context;
+  u32 policy_id;
+};
+
+/** @brief Reset one label's IPv6 counters. */
+autoendian autoreply define fwabf_label6_reset_stats
 {
   u32 client_index;
   u32 context;

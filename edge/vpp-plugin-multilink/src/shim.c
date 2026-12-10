@@ -29,6 +29,7 @@
 #include <vnet/fib/fib_entry.h>
 #include <vnet/fib/fib_path_list.h>
 #include <vnet/fib/ip4_fib.h>
+#include <vnet/fib/ip6_fib.h>
 #include <vnet/dpo/dpo.h>
 #include <vnet/dpo/load_balance.h>
 #include <vnet/adj/adj.h>
@@ -117,13 +118,18 @@ fwabf_acl_set_vec (u32 lc_index, u32 acl_index)
 
 /*
  * Match one packet against a context's ACLs. The buffer's
- * current data must point at the IPv4 header (true on the
- * ip4-unicast feature arc). Returns the match_5tuple result
- * (1 = a rule matched, with *action set to the rule action:
- * 0 deny, 1 permit, 2 reflect), 0 = no match.
+ * current data must point at the IP header of the packet's
+ * family (true on the ip4-unicast and ip6-unicast feature
+ * arcs); is_ip6 selects the family's 5-tuple extraction, so
+ * one lookup context classifies both families - the ACL
+ * itself holds rules of both families and the match only
+ * ever compares same-family fields. Returns the
+ * match_5tuple result (1 = a rule matched, with *action
+ * set to the rule action: 0 deny, 1 permit, 2 reflect),
+ * 0 = no match.
  */
 int
-fwabf_acl_match (u32 lc_index, vlib_buffer_t *b, u32 *action)
+fwabf_acl_match (u32 lc_index, vlib_buffer_t *b, int is_ip6, u32 *action)
 {
   fa_5tuple_opaque_t tuple;
   u32 acl_pos = 0, acl_match = 0, rule_match = 0, trace_bitmap = 0;
@@ -133,9 +139,9 @@ fwabf_acl_match (u32 lc_index, vlib_buffer_t *b, u32 *action)
   if (!acl_ready)
     return 0;
   memset (&tuple, 0, sizeof (tuple));
-  acl_methods.fill_5tuple (lc_index, b, 0 /* is_ip6 */ ,
-			   1 /* is_input */ , 0 /* is_l2_path */ , &tuple);
-  rv = acl_methods.match_5tuple (lc_index, &tuple, 0 /* is_ip6 */ ,
+  acl_methods.fill_5tuple (lc_index, b, is_ip6, 1 /* is_input */ ,
+			   0 /* is_l2_path */ , &tuple);
+  rv = acl_methods.match_5tuple (lc_index, &tuple, is_ip6,
 				 &act, &acl_pos, &acl_match, &rule_match,
 				 &trace_bitmap);
   *action = act;
@@ -147,13 +153,48 @@ fwabf_acl_match (u32 lc_index, vlib_buffer_t *b, u32 *action)
 /* ------------------------------------------------------------------ */
 
 /*
+ * Walk a forwarding chain to the first adjacency and report
+ * its egress interface in *egress (left ~0 when the chain
+ * does not end in an adjacency - receive/drop/lookup DPOs).
+ */
+static void
+fwabf_walk_to_adjacency (dpo_id_t dpo, u32 *egress)
+{
+  int depth;
+
+  for (depth = 0; depth < 8; depth++)
+    {
+      switch (dpo.dpoi_type)
+	{
+	case DPO_ADJACENCY:
+	case DPO_ADJACENCY_GLEAN:
+	case DPO_ADJACENCY_MIDCHAIN:
+	case DPO_ADJACENCY_INCOMPLETE:
+	  *egress = adj_get_sw_if_index (dpo.dpoi_index);
+	  return;
+	case DPO_LOAD_BALANCE:
+	  {
+	    const dpo_id_t *bucket =
+	      load_balance_get_bucket (dpo.dpoi_index, 0);
+	    if (bucket == NULL)
+	      return;
+	    dpo = *bucket;
+	    break;
+	  }
+	default:
+	  return;
+	}
+    }
+}
+
+/*
  * Look up dst (4 bytes, network order) in the IPv4 FIB of
  * rx_sw_if_index's table. On success returns 0 and sets
  * *is_default (the best-match entry is the default route)
  * and *egress (the sw_if_index of the first adjacency the
  * entry's forwarding chain resolves to, or ~0 when the chain
- * does not end in an adjacency - receive/drop/lookup DPOs).
- * Returns -1 when the table has no entry at all.
+ * does not end in an adjacency). Returns -1 when the table
+ * has no entry at all.
  */
 int
 fwabf_fib_lookup (u32 rx_sw_if_index, const u8 *dst, int *is_default,
@@ -164,7 +205,6 @@ fwabf_fib_lookup (u32 rx_sw_if_index, const u8 *dst, int *is_default,
   const fib_prefix_t *epfx;
   dpo_id_t dpo = DPO_INVALID;
   u32 fib_index;
-  int depth;
 
   *is_default = 0;
   *egress = ~0;
@@ -185,29 +225,45 @@ fwabf_fib_lookup (u32 rx_sw_if_index, const u8 *dst, int *is_default,
 
   fib_entry_contribute_forwarding (fei, FIB_FORW_CHAIN_TYPE_UNICAST_IP4,
 				   &dpo);
-  for (depth = 0; depth < 8; depth++)
-    {
-      switch (dpo.dpoi_type)
-	{
-	case DPO_ADJACENCY:
-	case DPO_ADJACENCY_GLEAN:
-	case DPO_ADJACENCY_MIDCHAIN:
-	case DPO_ADJACENCY_INCOMPLETE:
-	  *egress = adj_get_sw_if_index (dpo.dpoi_index);
-	  return 0;
-	case DPO_LOAD_BALANCE:
-	  {
-	    const dpo_id_t *bucket =
-	      load_balance_get_bucket (dpo.dpoi_index, 0);
-	    if (bucket == NULL)
-	      return 0;
-	    dpo = *bucket;
-	    break;
-	  }
-	default:
-	  return 0;
-	}
-    }
+  fwabf_walk_to_adjacency (dpo, egress);
+  return 0;
+}
+
+/*
+ * The IPv6 twin of fwabf_fib_lookup: dst is 16 bytes in
+ * network order, looked up in the IPv6 FIB of
+ * rx_sw_if_index's table.
+ */
+int
+fwabf_fib6_lookup (u32 rx_sw_if_index, const u8 *dst, int *is_default,
+		   u32 *egress)
+{
+  fib_prefix_t pfx;
+  fib_node_index_t fei;
+  const fib_prefix_t *epfx;
+  dpo_id_t dpo = DPO_INVALID;
+  u32 fib_index;
+
+  *is_default = 0;
+  *egress = ~0;
+
+  fib_index = ip6_fib_table_get_index_for_sw_if_index (rx_sw_if_index);
+
+  memset (&pfx, 0, sizeof (pfx));
+  pfx.fp_proto = FIB_PROTOCOL_IP6;
+  pfx.fp_len = 128;
+  clib_memcpy (&pfx.fp_addr.ip6, dst, sizeof (pfx.fp_addr.ip6));
+
+  fei = fib_table_lookup (fib_index, &pfx);
+  if (fei == FIB_NODE_INDEX_INVALID)
+    return -1;
+
+  epfx = fib_entry_get_prefix (fei);
+  *is_default = (epfx->fp_len == 0);
+
+  fib_entry_contribute_forwarding (fei, FIB_FORW_CHAIN_TYPE_UNICAST_IP6,
+				   &dpo);
+  fwabf_walk_to_adjacency (dpo, egress);
   return 0;
 }
 
@@ -253,13 +309,17 @@ typedef struct
 static fwabf_link_dpo_t *link_dpos;	/* vec */
 
 /*
- * Build the forwarding DPO for one link. On success returns
+ * Build the forwarding DPO for one link. The next hop is
+ * 4 bytes (IPv4) or 16 bytes (IPv6, is_ip6 set) in network
+ * order; the path's protocol and the forwarding chain type
+ * follow the family, so an IPv6 link's DPO is an ip6
+ * load-balance over the ip6 adjacency. On success returns
  * 0, a handle for fwabf_link_dpo_del, and the DPO index /
  * next-node slot (relative to the reflexion-fwabf node) the
  * data path imposes. -1 on failure.
  */
 int
-fwabf_link_dpo_add (const u8 *nh, u32 sw_if_index, u32 *handle,
+fwabf_link_dpo_add (const u8 *nh, int is_ip6, u32 sw_if_index, u32 *handle,
 		    u32 *dpo_index, u16 *next_node)
 {
   vlib_main_t *vm = vlib_get_main ();
@@ -277,8 +337,16 @@ fwabf_link_dpo_add (const u8 *nh, u32 sw_if_index, u32 *handle,
     return -1;
 
   memset (&path, 0, sizeof (path));
-  path.frp_proto = DPO_PROTO_IP4;
-  clib_memcpy (&path.frp_addr.ip4, nh, sizeof (path.frp_addr.ip4));
+  if (is_ip6)
+    {
+      path.frp_proto = DPO_PROTO_IP6;
+      clib_memcpy (&path.frp_addr.ip6, nh, sizeof (path.frp_addr.ip6));
+    }
+  else
+    {
+      path.frp_proto = DPO_PROTO_IP4;
+      clib_memcpy (&path.frp_addr.ip4, nh, sizeof (path.frp_addr.ip4));
+    }
   path.frp_sw_if_index = sw_if_index;
   path.frp_weight = 1;
   vec_add1 (paths, path);
@@ -290,7 +358,9 @@ fwabf_link_dpo_add (const u8 *nh, u32 sw_if_index, u32 *handle,
 
   {
     dpo_id_t contributed = DPO_INVALID;
-    fib_path_list_contribute_forwarding (pl, FIB_FORW_CHAIN_TYPE_UNICAST_IP4,
+    fib_path_list_contribute_forwarding (pl,
+					 is_ip6 ? FIB_FORW_CHAIN_TYPE_UNICAST_IP6
+						: FIB_FORW_CHAIN_TYPE_UNICAST_IP4,
 					 FIB_PATH_LIST_FWD_FLAG_NONE,
 					 &contributed);
     /* D4-prep (VPP 27.02): dpo_lock() is no longer exported by

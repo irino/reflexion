@@ -6,13 +6,13 @@
 //! implementation here is what keeps the two surfaces from
 //! drifting apart.
 
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 
-use ml_core::{Fallback, Link, Policy, Requirement};
+use ml_core::{Fallback, Family, Link, Policy, Requirement};
 use vpp_plugin::vlib::BarrierHeldMainRef;
 use vpp_plugin::vnet::types::SwIfIndex;
 
-use crate::FWABF_FEAT;
+use crate::{FWABF_FEAT, FWABF_FEAT6};
 use crate::shim;
 use crate::state::with_state;
 
@@ -46,7 +46,7 @@ fn err<T>(msg: impl Into<String>) -> Result<T, String> {
 /// whole add, as a failed `fwabf link add` would in the
 /// original - a link the node cannot forward through must
 /// not exist in the tables.
-pub fn add_link(labels: Vec<u8>, next_hop: Ipv4Addr, sw_if_index: u32) -> ControlResult {
+pub fn add_link(labels: Vec<u8>, next_hop: IpAddr, sw_if_index: u32) -> ControlResult {
     let key = (labels.clone(), next_hop, sw_if_index);
     with_state(|s| {
         if let std::collections::hash_map::Entry::Vacant(slot) = s.link_dpos.entry(key) {
@@ -63,7 +63,7 @@ pub fn add_link(labels: Vec<u8>, next_hop: Ipv4Addr, sw_if_index: u32) -> Contro
     })
 }
 
-pub fn del_link(labels: Vec<u8>, next_hop: Ipv4Addr, sw_if_index: u32) -> ControlResult {
+pub fn del_link(labels: Vec<u8>, next_hop: IpAddr, sw_if_index: u32) -> ControlResult {
     let link = Link {
         labels: labels.clone(),
         next_hop,
@@ -111,9 +111,39 @@ pub fn add_policy(policy: Policy) -> ControlResult {
     Ok(())
 }
 
+/// Enables or disables the `reflexion-fwabf` feature on
+/// one interface on one family's arc.
+fn feature_set(
+    vm: &BarrierHeldMainRef,
+    family: Family,
+    sw_if_index: u32,
+    enable: bool,
+) -> ControlResult {
+    let idx = SwIfIndex::new(sw_if_index);
+    let r = match (family, enable) {
+        (Family::V4, true) => FWABF_FEAT.enable(vm, idx, ()),
+        (Family::V4, false) => FWABF_FEAT.disable(vm, idx),
+        (Family::V6, true) => FWABF_FEAT6.enable(vm, idx, ()),
+        (Family::V6, false) => FWABF_FEAT6.disable(vm, idx),
+    };
+    let what = if enable { "enable" } else { "disable" };
+    r.map_err(|e| format!("failed to {what} feature: {e:?}"))
+}
+
+/// The per-family set of interfaces with at least one
+/// attached policy (the feature is enabled exactly on
+/// these, per arc).
+fn attach_ifs(s: &mut crate::state::PluginState, family: Family) -> &mut std::collections::BTreeSet<u32> {
+    match family {
+        Family::V4 => &mut s.attach_ifs,
+        Family::V6 => &mut s.attach6_ifs,
+    }
+}
+
 /// Deletes a policy and disables the feature on any
-/// interface it was the last attached policy on
-/// (`Engine::del_policy` drops the attach entries itself).
+/// interface it was the last attached policy on, on either
+/// arc (`Engine::del_policy` drops the attach entries
+/// itself).
 pub fn del_policy(vm: &BarrierHeldMainRef, policy_id: u32) -> ControlResult {
     let (existed, orphaned) = with_state(|s| {
         if !s.policy_ids.remove(&policy_id) {
@@ -123,62 +153,67 @@ pub fn del_policy(vm: &BarrierHeldMainRef, policy_id: u32) -> ControlResult {
             shim::acl_put_context(lc);
         }
         s.engine.del_policy(policy_id);
-        let orphaned: Vec<u32> = s
-            .attach_ifs
-            .iter()
-            .copied()
-            .filter(|&i| s.engine.attached_policies(i).is_empty())
-            .collect();
-        for i in &orphaned {
-            s.attach_ifs.remove(i);
+        let mut orphaned: Vec<(u32, Family)> = Vec::new();
+        for family in [Family::V4, Family::V6] {
+            let ifs: Vec<u32> = attach_ifs(s, family).iter().copied().collect();
+            for i in ifs {
+                if s.engine.attached_policies(i, family).is_empty() {
+                    attach_ifs(s, family).remove(&i);
+                    orphaned.push((i, family));
+                }
+            }
         }
         (true, orphaned)
     });
     if !existed {
         return err("no such policy");
     }
-    for if_index in orphaned {
-        FWABF_FEAT
-            .disable(vm, SwIfIndex::new(if_index))
-            .map_err(|e| format!("failed to disable feature: {e:?}"))?;
+    for (if_index, family) in orphaned {
+        feature_set(vm, family, if_index, false)?;
     }
     Ok(())
 }
 
-/// Attaches a policy to an interface, enabling the feature
-/// when this is the interface's first attached policy.
+/// Attaches a policy to an interface in one family,
+/// enabling the feature on that family's arc when this is
+/// the interface's first attached policy there.
 pub fn attach(
     vm: &BarrierHeldMainRef,
     sw_if_index: u32,
     policy_id: u32,
     priority: u32,
+    family: Family,
 ) -> ControlResult {
     let first = with_state(|s| {
         if !s.policy_ids.contains(&policy_id) {
             return None;
         }
-        let first = !s.attach_ifs.contains(&sw_if_index);
-        s.engine.attach(sw_if_index, policy_id, priority);
-        s.attach_ifs.insert(sw_if_index);
+        let first = !attach_ifs(s, family).contains(&sw_if_index);
+        s.engine.attach(sw_if_index, policy_id, priority, family);
+        attach_ifs(s, family).insert(sw_if_index);
         Some(first)
     });
     match first {
         None => err("no such policy"),
         Some(false) => Ok(()),
-        Some(true) => FWABF_FEAT
-            .enable(vm, SwIfIndex::new(sw_if_index), ())
-            .map_err(|e| format!("failed to enable feature: {e:?}")),
+        Some(true) => feature_set(vm, family, sw_if_index, true),
     }
 }
 
-/// Detaches a policy from an interface, disabling the
-/// feature when it was the interface's last attached policy.
-pub fn detach(vm: &BarrierHeldMainRef, sw_if_index: u32, policy_id: u32) -> ControlResult {
+/// Detaches a policy from an interface in one family,
+/// disabling the feature on that arc when it was the
+/// interface's last attached policy there.
+pub fn detach(
+    vm: &BarrierHeldMainRef,
+    sw_if_index: u32,
+    policy_id: u32,
+    family: Family,
+) -> ControlResult {
     let (was_attached, now_empty) = with_state(|s| {
-        let was = s.engine.detach(sw_if_index, policy_id);
-        let empty = s.engine.attached_policies(sw_if_index).is_empty();
+        let was = s.engine.detach(sw_if_index, policy_id, family);
+        let empty = s.engine.attached_policies(sw_if_index, family).is_empty();
         if empty {
-            s.attach_ifs.remove(&sw_if_index);
+            attach_ifs(s, family).remove(&sw_if_index);
         }
         (was, empty)
     });
@@ -186,9 +221,7 @@ pub fn detach(vm: &BarrierHeldMainRef, sw_if_index: u32, policy_id: u32) -> Cont
         return err("policy not attached to that interface");
     }
     if now_empty {
-        FWABF_FEAT
-            .disable(vm, SwIfIndex::new(sw_if_index))
-            .map_err(|e| format!("failed to disable feature: {e:?}"))?;
+        feature_set(vm, family, sw_if_index, false)?;
     }
     Ok(())
 }

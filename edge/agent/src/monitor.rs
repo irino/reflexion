@@ -79,7 +79,7 @@
 //! with ML-01 / Phase 6 on the user's VM.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -122,10 +122,12 @@ pub const HYSTERESIS_DELAY_MS: f64 = 30.0;
 /// One ICMP echo probe. `Some(rtt)` when a reply arrived
 /// within `timeout`, `None` on no reply, timeout, or any
 /// probe error (a broken probe path reads as loss, exactly
-/// as a failed `fping` did in the original).
+/// as a failed `fping` did in the original). The target's
+/// family selects ICMP or ICMPv6 (the ML-02 extension:
+/// IPv6 tunnel peers are probed with ICMPv6 echo).
 pub trait ProbeTransport: Send {
     /// Probes `target` once.
-    fn probe(&mut self, target: Ipv4Addr, timeout: Duration) -> Option<Duration>;
+    fn probe(&mut self, target: IpAddr, timeout: Duration) -> Option<Duration>;
 }
 
 /// The production probe: hand-rolled ICMP echo over a raw
@@ -157,13 +159,31 @@ impl Default for IcmpProbe {
 }
 
 impl ProbeTransport for IcmpProbe {
-    fn probe(&mut self, target: Ipv4Addr, timeout: Duration) -> Option<Duration> {
+    fn probe(&mut self, target: IpAddr, timeout: Duration) -> Option<Duration> {
         use socket2::{Domain, Protocol, SockAddr, Socket, Type};
-        let socket = Socket::new(Domain::IPV4, Type::RAW, Some(Protocol::ICMPV4)).ok()?;
         self.sequence = self.sequence.wrapping_add(1);
         let sequence = self.sequence;
-        let packet = build_echo_request(self.identifier, sequence, &[0u8; 24]);
-        let dest: SockAddr = std::net::SocketAddrV4::new(target, 0).into();
+        // The two families differ in the socket, the
+        // request's type/checksum handling and the reply
+        // framing: a raw ICMPv4 socket delivers the whole
+        // IPv4 packet (and the request's checksum is ours
+        // to compute), while a raw ICMPv6 socket delivers
+        // the ICMPv6 message only and the kernel computes
+        // its checksum (the pseudo-header needs the
+        // addresses, which the kernel owns) — the request
+        // leaves the checksum field zero.
+        let (socket, packet, dest): (Socket, Vec<u8>, SockAddr) = match target {
+            IpAddr::V4(target) => (
+                Socket::new(Domain::IPV4, Type::RAW, Some(Protocol::ICMPV4)).ok()?,
+                build_echo_request(self.identifier, sequence, &[0u8; 24]),
+                std::net::SocketAddrV4::new(target, 0).into(),
+            ),
+            IpAddr::V6(target) => (
+                Socket::new(Domain::IPV6, Type::RAW, Some(Protocol::ICMPV6)).ok()?,
+                build_echo_request6(self.identifier, sequence, &[0u8; 24]),
+                std::net::SocketAddrV6::new(target, 0, 0, 0).into(),
+            ),
+        };
         socket.send_to(&packet, &dest).ok()?;
         let started = Instant::now();
         let deadline = started + timeout;
@@ -177,7 +197,11 @@ impl ProbeTransport for IcmpProbe {
                     // written by the kernel into `raw`.
                     let bytes: &[u8] =
                         unsafe { std::slice::from_raw_parts(raw.as_ptr().cast::<u8>(), n) };
-                    if is_echo_reply(bytes, self.identifier, sequence) {
+                    let matched = match target {
+                        IpAddr::V4(_) => is_echo_reply(bytes, self.identifier, sequence),
+                        IpAddr::V6(_) => is_echo_reply6(bytes, self.identifier, sequence),
+                    };
+                    if matched {
                         return Some(started.elapsed());
                     }
                     // Some other ICMP packet (or another
@@ -240,6 +264,33 @@ fn is_echo_reply(packet: &[u8], identifier: u16, sequence: u16) -> bool {
         && icmp[1] == 0 // code
         && u16::from_be_bytes([icmp[4], icmp[5]]) == identifier
         && u16::from_be_bytes([icmp[6], icmp[7]]) == sequence
+}
+
+/// Builds an ICMPv6 echo-request packet (type 128). The
+/// checksum field stays zero: on a raw ICMPv6 socket the
+/// kernel computes it (it covers the IPv6 pseudo-header).
+fn build_echo_request6(identifier: u16, sequence: u16, payload: &[u8]) -> Vec<u8> {
+    let mut packet = Vec::with_capacity(8 + payload.len());
+    packet.push(128); // type: echo request
+    packet.push(0); // code
+    packet.extend_from_slice(&[0, 0]); // checksum: the kernel's
+    packet.extend_from_slice(&identifier.to_be_bytes());
+    packet.extend_from_slice(&sequence.to_be_bytes());
+    packet.extend_from_slice(payload);
+    packet
+}
+
+/// Whether `packet` (an ICMPv6 message, as a raw ICMPv6
+/// socket delivers it — no IPv6 header) is the echo reply
+/// matching `identifier`/`sequence`.
+fn is_echo_reply6(packet: &[u8], identifier: u16, sequence: u16) -> bool {
+    if packet.len() < 8 {
+        return false;
+    }
+    packet[0] == 129 // type: echo reply
+        && packet[1] == 0 // code
+        && u16::from_be_bytes([packet[4], packet[5]]) == identifier
+        && u16::from_be_bytes([packet[6], packet[7]]) == sequence
 }
 
 // ----------------------------------------------------------------
@@ -335,8 +386,9 @@ pub struct ProbeTarget {
     /// (what the feed addresses, via the interface dump).
     pub if_name: String,
     /// The address to probe: the tunnel peer's loopback,
-    /// or the WAN gateway.
-    pub address: Ipv4Addr,
+    /// or the WAN gateway (either family; an IPv6 peer is
+    /// probed with ICMPv6).
+    pub address: IpAddr,
     /// Tunnel or WAN (window size).
     pub kind: LinkKind,
 }
@@ -356,15 +408,18 @@ pub fn quality_gate_open(state: &MultilinkState) -> bool {
 
 /// The probe targets implied by the persisted multilink
 /// state, sorted by plan key for determinism. Links whose
-/// next hop is `0.0.0.0` (a direct link) or unparseable
-/// have no probe target and are skipped.
+/// next hop is the unspecified address of either family
+/// (a direct link) or unparseable have no probe target
+/// and are skipped.
 pub fn probe_targets(state: &MultilinkState) -> Vec<ProbeTarget> {
     let mut targets: Vec<ProbeTarget> = state
         .links
         .iter()
         .filter_map(|(key, link)| {
-            let address: Ipv4Addr = link.next_hop.parse().ok()?;
-            if address == Ipv4Addr::UNSPECIFIED {
+            let address: IpAddr = link.next_hop.parse().ok()?;
+            if address == IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+                || address == IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+            {
                 return None;
             }
             Some(ProbeTarget {
@@ -758,8 +813,8 @@ mod tests {
     /// replies.
     #[derive(Default)]
     struct FakeProbe {
-        script: HashMap<Ipv4Addr, VecDeque<Option<Duration>>>,
-        calls: Vec<Ipv4Addr>,
+        script: HashMap<IpAddr, VecDeque<Option<Duration>>>,
+        calls: Vec<IpAddr>,
     }
 
     impl FakeProbe {
@@ -776,7 +831,7 @@ mod tests {
     }
 
     impl ProbeTransport for FakeProbe {
-        fn probe(&mut self, target: Ipv4Addr, _timeout: Duration) -> Option<Duration> {
+        fn probe(&mut self, target: IpAddr, _timeout: Duration) -> Option<Duration> {
             self.calls.push(target);
             self.script
                 .get_mut(&target)
@@ -845,6 +900,7 @@ mod tests {
                 })
                 .collect(),
             attached: vec![],
+            attached6: vec![],
         }
     }
 
@@ -1000,16 +1056,10 @@ mod tests {
         assert_eq!(targets.len(), 2);
         assert_eq!(targets[0].key, "dev-1");
         assert_eq!(targets[0].kind, LinkKind::Wan);
-        assert_eq!(
-            targets[0].address,
-            "192.168.1.1".parse::<Ipv4Addr>().unwrap()
-        );
+        assert_eq!(targets[0].address, "192.168.1.1".parse::<IpAddr>().unwrap());
         assert_eq!(targets[1].key, "tunnel-1");
         assert_eq!(targets[1].kind, LinkKind::Tunnel);
-        assert_eq!(
-            targets[1].address,
-            "10.100.0.2".parse::<Ipv4Addr>().unwrap()
-        );
+        assert_eq!(targets[1].address, "10.100.0.2".parse::<IpAddr>().unwrap());
         assert_eq!(LinkKind::Tunnel.window(), 30);
         assert_eq!(LinkKind::Wan.window(), 20);
     }
@@ -1024,6 +1074,35 @@ mod tests {
             .links
             .insert("dev-8".to_string(), link("wan8", "not-an-ip"));
         assert!(probe_targets(&state).is_empty());
+    }
+
+    #[test]
+    fn ipv6_links_probe_their_peer_with_icmpv6() {
+        let mut state = MultilinkState::default();
+        state
+            .links
+            .insert("tunnel-6".to_string(), link("tun6", "2001:db8::1"));
+        state.links.insert("dev-6".to_string(), link("wan6", "::"));
+        let targets = probe_targets(&state);
+        // The v6 tunnel peer is a target; the direct (::)
+        // link is skipped, like 0.0.0.0 on the v4 side.
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].key, "tunnel-6");
+        assert_eq!(targets[0].kind, LinkKind::Tunnel);
+        assert_eq!(targets[0].address, "2001:db8::1".parse::<IpAddr>().unwrap());
+    }
+
+    #[test]
+    fn icmpv6_echo_packets_round_trip() {
+        let request = build_echo_request6(0x1234, 7, &[0u8; 4]);
+        assert_eq!(request[0], 128);
+        assert_eq!(&request[2..4], &[0, 0]); // kernel fills the checksum
+        let mut reply = request.clone();
+        reply[0] = 129;
+        assert!(is_echo_reply6(&reply, 0x1234, 7));
+        assert!(!is_echo_reply6(&reply, 0x1234, 8));
+        assert!(!is_echo_reply6(&request, 0x1234, 7));
+        assert!(!is_echo_reply6(&reply[..4], 0x1234, 7));
     }
 
     #[test]

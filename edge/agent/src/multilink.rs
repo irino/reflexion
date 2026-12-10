@@ -35,11 +35,14 @@
 //! replace-shaped, so re-convergence is idempotent.
 
 use crate::edge::EdgePlan;
-use crate::fwabf::{AclRule, FwabfTransport, GroupOrder, GroupSpec, LinkSpec, PolicySpec};
+use crate::fwabf::{
+    AclRule, FwabfTransport, GroupOrder, GroupSpec, LabelCounters, LinkSpec, PolicyCounters,
+    PolicySpec,
+};
 use crate::sync::{FileTarget, PlanTarget};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 
 // ----------------------------------------------------------------
@@ -219,8 +222,15 @@ pub struct AppliedPolicy {
     /// these groups holds one registry reference.
     pub groups: Vec<(String, Vec<String>)>,
     /// The VPP interface names the policy is currently
-    /// attached to.
+    /// attached to (IPv4 attachments).
     pub attached: Vec<String>,
+    /// The VPP interface names the policy is attached
+    /// to for IPv6 (the ML-02 extension). A policy
+    /// attaches per family, derived from its rules'
+    /// families. Defaulted so state persisted before
+    /// the extension still loads.
+    #[serde(default)]
+    pub attached6: Vec<String>,
 }
 
 /// Everything the multilink target must remember across
@@ -648,6 +658,7 @@ impl MultilinkTarget {
             let policy_ids: Vec<u32> = self.state.policies.values().map(|p| p.policy_id).collect();
             for policy_id in policy_ids {
                 self.transport.reset_policy_stats(policy_id)?;
+                self.transport.reset_policy_stats6(policy_id)?;
             }
             let label_ids: Vec<u8> = self
                 .state
@@ -658,10 +669,30 @@ impl MultilinkTarget {
                 .collect();
             for label_id in label_ids {
                 self.transport.reset_label_stats(label_id)?;
+                self.transport.reset_label_stats6(label_id)?;
             }
         }
         let mut stats = MultilinkStats::default();
-        for (policy_id, counters) in self.transport.dump_policies()? {
+        // The management stats shape has no family
+        // dimension (design 2.5 predates the extension),
+        // so the two families' counters merge into the
+        // one per-rule / per-label totals: a rule is
+        // single-family in practice, and a label's total
+        // is the sum over its links of both families.
+        let mut policy_counters: HashMap<u32, PolicyCounters> = HashMap::new();
+        for (policy_id, counters) in self
+            .transport
+            .dump_policies()?
+            .into_iter()
+            .chain(self.transport.dump_policies6()?)
+        {
+            let total = policy_counters.entry(policy_id).or_default();
+            total.matched += counters.matched;
+            total.applied += counters.applied;
+            total.dropped += counters.dropped;
+            total.fallback += counters.fallback;
+        }
+        for (policy_id, counters) in policy_counters {
             let Some(rule_id) = self.state.rule_by_policy.get(&policy_id) else {
                 continue; // not programmed by this target
             };
@@ -675,7 +706,26 @@ impl MultilinkTarget {
                 },
             );
         }
-        for counters in self.transport.dump_labels()? {
+        let mut label_counters: HashMap<u8, LabelCounters> = HashMap::new();
+        for counters in self
+            .transport
+            .dump_labels()?
+            .into_iter()
+            .chain(self.transport.dump_labels6()?)
+        {
+            let total = label_counters.entry(counters.label_id).or_default();
+            total.label_id = counters.label_id;
+            for index in counters.sw_if_indexes {
+                if !total.sw_if_indexes.contains(&index) {
+                    total.sw_if_indexes.push(index);
+                }
+            }
+            total.hits += counters.hits;
+            total.misses += counters.misses;
+            total.enforced_hits += counters.enforced_hits;
+            total.enforced_misses += counters.enforced_misses;
+        }
+        for counters in label_counters.into_values() {
             if counters.sw_if_indexes.is_empty() {
                 continue; // not in use (the original skips these too)
             }
@@ -762,7 +812,7 @@ impl MultilinkTarget {
             if let Some(index) = indexes.get(&applied.if_name) {
                 let spec = LinkSpec {
                     sw_if_index: *index,
-                    next_hop: parse_ipv4(&applied.next_hop),
+                    next_hop: parse_ip(&applied.next_hop),
                     label_ids: applied
                         .labels
                         .iter()
@@ -798,7 +848,7 @@ impl MultilinkTarget {
             }
             self.transport.link_add(&LinkSpec {
                 sw_if_index: index,
-                next_hop: parse_ipv4(&link.next_hop),
+                next_hop: parse_ip(&link.next_hop),
                 label_ids,
             })?;
             self.state.links.insert(
@@ -877,6 +927,11 @@ impl MultilinkTarget {
                 self.transport.attach_del(*index, applied.policy_id)?;
             }
         }
+        for if_name in &applied.attached6 {
+            if let Some(index) = indexes.get(if_name) {
+                self.transport.attach6_del(*index, applied.policy_id)?;
+            }
+        }
         self.transport.policy_del(applied.policy_id)?;
         if let Some(acl_index) = applied.acl_index {
             self.transport.delete_acl(acl_index)?;
@@ -949,58 +1004,108 @@ impl MultilinkTarget {
                 class: line.class.clone(),
                 groups: line.groups.clone(),
                 attached: Vec::new(),
+                attached6: Vec::new(),
             },
         );
         self.reconcile_attach(line, indexes)
     }
 
     /// Brings one recorded policy's attachments to the
-    /// current attach set: detaches extras, attaches
-    /// the missing. An attach target that is not in
-    /// the dataplane is skipped (the original ignores
-    /// attach failures the same way); a detach of a
-    /// vanished interface is likewise skipped.
+    /// current attach set, per family: the policy
+    /// attaches on the arcs its rules' families select
+    /// (see [`policy_families`]). Detaches extras,
+    /// attaches the missing. An attach target that is
+    /// not in the dataplane is skipped (the original
+    /// ignores attach failures the same way); a detach
+    /// of a vanished interface is likewise skipped.
     fn reconcile_attach(
         &mut self,
         line: &PolicyLine,
         indexes: &HashMap<String, u32>,
     ) -> Result<(), String> {
-        let want = attach_set(&self.state.interfaces, line.attach_wan);
         let applied = self
             .state
             .policies
             .get(&line.rule_id)
             .ok_or_else(|| format!("multilink policy {} not recorded", line.rule_id))?
             .clone();
-        for if_name in &applied.attached {
+        let (want_v4, want_v6) = policy_families(&applied.rules);
+        self.reconcile_attach_family(line, indexes, false, want_v4)?;
+        self.reconcile_attach_family(line, indexes, true, want_v6)?;
+        Ok(())
+    }
+
+    /// One family's half of [`MultilinkTarget::reconcile_attach`]:
+    /// converges the family's recorded attach set to the
+    /// current attach set when the family is wanted, and
+    /// to empty when it is not (a rules change that flips
+    /// a policy's family detaches the old arc).
+    fn reconcile_attach_family(
+        &mut self,
+        line: &PolicyLine,
+        indexes: &HashMap<String, u32>,
+        v6: bool,
+        wanted: bool,
+    ) -> Result<(), String> {
+        let want: Vec<String> = if wanted {
+            attach_set(&self.state.interfaces, line.attach_wan)
+        } else {
+            Vec::new()
+        };
+        let applied = self
+            .state
+            .policies
+            .get(&line.rule_id)
+            .ok_or_else(|| format!("multilink policy {} not recorded", line.rule_id))?
+            .clone();
+        let current = if v6 {
+            &applied.attached6
+        } else {
+            &applied.attached
+        };
+        for if_name in current {
             if !want.contains(if_name) {
                 if let Some(index) = indexes.get(if_name) {
-                    self.transport.attach_del(*index, applied.policy_id)?;
+                    if v6 {
+                        self.transport.attach6_del(*index, applied.policy_id)?;
+                    } else {
+                        self.transport.attach_del(*index, applied.policy_id)?;
+                    }
                 }
             }
         }
         let mut attached: Vec<String> = want
             .iter()
-            .filter(|name| applied.attached.contains(name))
+            .filter(|name| current.contains(name))
             .cloned()
             .collect();
         for if_name in &want {
-            if applied.attached.contains(if_name) {
+            if current.contains(if_name) {
                 continue;
             }
             let Some(index) = indexes.get(if_name) else {
                 continue; // not in the dataplane: skipped, as the original does
             };
-            self.transport
-                .attach_add(*index, applied.policy_id, line.priority)?;
+            if v6 {
+                self.transport
+                    .attach6_add(*index, applied.policy_id, line.priority)?;
+            } else {
+                self.transport
+                    .attach_add(*index, applied.policy_id, line.priority)?;
+            }
             attached.push(if_name.clone());
         }
         attached.sort();
-        self.state
+        let record = self
+            .state
             .policies
             .get_mut(&line.rule_id)
-            .expect("recorded")
-            .attached = attached;
+            .expect("recorded");
+        if v6 {
+            record.attached6 = attached;
+        } else {
+            record.attached = attached;
+        }
         Ok(())
     }
 }
@@ -1019,12 +1124,30 @@ fn policy_shape_matches(line: &PolicyLine, applied: &AppliedPolicy) -> bool {
         && applied.groups == line.groups
 }
 
-/// Parses an IPv4 address rendered in a plan line;
+/// Parses an IP address rendered in a plan line;
 /// unparseable values become `0.0.0.0` (the plan's
 /// rendering is translator-generated, so this is a
 /// belt-and-braces default, not an expected path).
-fn parse_ipv4(text: &str) -> Ipv4Addr {
-    text.parse().unwrap_or(Ipv4Addr::UNSPECIFIED)
+fn parse_ip(text: &str) -> IpAddr {
+    text.parse().unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+}
+
+/// The attach families of a policy, from its
+/// classification rules: `(ipv4, ipv6)`. A policy with
+/// no rules matches every packet in the original's
+/// model, but its attach stays IPv4-only — the
+/// pre-ML-02 behaviour — until it carries a rule; a
+/// rule set spanning both families attaches on both
+/// arcs (the plug-in's ACL holds both, and each arc's
+/// match only ever sees its own family's rules).
+fn policy_families(rules: &[AclRule]) -> (bool, bool) {
+    if rules.is_empty() {
+        return (true, false);
+    }
+    (
+        rules.iter().any(|r| !r.is_ipv6()),
+        rules.iter().any(|r| r.is_ipv6()),
+    )
 }
 
 impl PlanTarget for MultilinkTarget {
@@ -1224,6 +1347,8 @@ mod tests {
         interfaces: Vec<(u32, String)>,
         policies: Vec<(u32, PolicyCounters)>,
         labels: Vec<LabelCounters>,
+        policies6: Vec<(u32, PolicyCounters)>,
+        labels6: Vec<LabelCounters>,
         next_acl: u32,
         fail_on: Option<String>,
     }
@@ -1272,6 +1397,25 @@ mod tests {
             self.calls
                 .push(format!("attach_del {sw_if_index} {policy_id}"));
             self.check("attach_del")
+        }
+        fn attach6_add(
+            &mut self,
+            sw_if_index: u32,
+            policy_id: u32,
+            _priority: u32,
+        ) -> Result<(), crate::fwabf::FwabfError> {
+            self.calls
+                .push(format!("attach6_add {sw_if_index} {policy_id}"));
+            self.check("attach6_add")
+        }
+        fn attach6_del(
+            &mut self,
+            sw_if_index: u32,
+            policy_id: u32,
+        ) -> Result<(), crate::fwabf::FwabfError> {
+            self.calls
+                .push(format!("attach6_del {sw_if_index} {policy_id}"));
+            self.check("attach6_del")
         }
         fn create_acl(
             &mut self,
@@ -1330,6 +1474,22 @@ mod tests {
             self.calls.push(format!("reset_label {label_id}"));
             Ok(())
         }
+        fn dump_policies6(
+            &mut self,
+        ) -> Result<Vec<(u32, PolicyCounters)>, crate::fwabf::FwabfError> {
+            Ok(self.policies6.clone())
+        }
+        fn dump_labels6(&mut self) -> Result<Vec<LabelCounters>, crate::fwabf::FwabfError> {
+            Ok(self.labels6.clone())
+        }
+        fn reset_policy_stats6(&mut self, policy_id: u32) -> Result<(), crate::fwabf::FwabfError> {
+            self.calls.push(format!("reset_policy6 {policy_id}"));
+            Ok(())
+        }
+        fn reset_label_stats6(&mut self, label_id: u8) -> Result<(), crate::fwabf::FwabfError> {
+            self.calls.push(format!("reset_label6 {label_id}"));
+            Ok(())
+        }
         fn interfaces(&mut self) -> Result<Vec<(u32, String)>, crate::fwabf::FwabfError> {
             Ok(self.interfaces.clone())
         }
@@ -1381,6 +1541,21 @@ mod tests {
         ) -> Result<(), crate::fwabf::FwabfError> {
             delegate!(self, attach_del, sw_if_index, policy_id)
         }
+        fn attach6_add(
+            &mut self,
+            sw_if_index: u32,
+            policy_id: u32,
+            priority: u32,
+        ) -> Result<(), crate::fwabf::FwabfError> {
+            delegate!(self, attach6_add, sw_if_index, policy_id, priority)
+        }
+        fn attach6_del(
+            &mut self,
+            sw_if_index: u32,
+            policy_id: u32,
+        ) -> Result<(), crate::fwabf::FwabfError> {
+            delegate!(self, attach6_del, sw_if_index, policy_id)
+        }
         fn create_acl(
             &mut self,
             tag: &str,
@@ -1428,6 +1603,20 @@ mod tests {
         }
         fn reset_label_stats(&mut self, label_id: u8) -> Result<(), crate::fwabf::FwabfError> {
             delegate!(self, reset_label_stats, label_id)
+        }
+        fn dump_policies6(
+            &mut self,
+        ) -> Result<Vec<(u32, PolicyCounters)>, crate::fwabf::FwabfError> {
+            delegate!(self, dump_policies6,)
+        }
+        fn dump_labels6(&mut self) -> Result<Vec<LabelCounters>, crate::fwabf::FwabfError> {
+            delegate!(self, dump_labels6,)
+        }
+        fn reset_policy_stats6(&mut self, policy_id: u32) -> Result<(), crate::fwabf::FwabfError> {
+            delegate!(self, reset_policy_stats6, policy_id)
+        }
+        fn reset_label_stats6(&mut self, label_id: u8) -> Result<(), crate::fwabf::FwabfError> {
+            delegate!(self, reset_label_stats6, label_id)
         }
         fn interfaces(&mut self) -> Result<Vec<(u32, String)>, crate::fwabf::FwabfError> {
             delegate!(self, interfaces,)
@@ -1489,6 +1678,87 @@ mod tests {
         );
     }
 
+    const POLICY_LINE6: &str = "multilink policy rule r6 priority 10 acl ml-r6 fallback by-destination order priority attach lan-rx override-default-route false class default groups priority:gold,hq";
+    const ACL_LINE6: &str =
+        "acl ml-r6 permit src any sport any dst 2001:db8::/32 proto any dport any";
+    const LINK_LINE6: &str = "multilink link add pci:1 labels gold via 2001:db8::1 if loop1";
+
+    #[test]
+    fn converge_attaches_ipv6_policies_on_the_ip6_arc_only() {
+        let transport = SharedTransport::default();
+        transport.0.lock().unwrap().interfaces = vec![(1, "loop0".into()), (2, "loop1".into())];
+        let shared = transport.clone();
+        let (_dir, mut target) = target(transport);
+        let plan = plan_with(
+            vec![LINK_LINE6, ACL_LINE6, POLICY_LINE6],
+            vec!["lcp create loop1 host-if lan"],
+        );
+        target.apply_full(&plan).unwrap();
+        let state = target.state();
+        let policy = &state.policies["r6"];
+        assert!(policy.attached.is_empty());
+        assert_eq!(policy.attached6, vec!["loop1".to_string()]);
+        let calls = shared.calls();
+        assert!(
+            calls.iter().any(|c| c == "attach6_add 2 1"),
+            "calls: {calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|c| c.starts_with("attach_add")),
+            "calls: {calls:?}"
+        );
+        // Deleting the plan detaches the ip6 arc too.
+        target.apply_full(&EdgePlan::default()).unwrap();
+        let calls = shared.calls();
+        assert!(
+            calls.iter().any(|c| c == "attach6_del 2 1"),
+            "calls: {calls:?}"
+        );
+        assert!(target.state().policies.is_empty());
+    }
+
+    #[test]
+    fn converge_moves_the_attach_when_the_rules_change_family() {
+        let transport = SharedTransport::default();
+        transport.0.lock().unwrap().interfaces = vec![(1, "loop0".into()), (2, "loop1".into())];
+        let shared = transport.clone();
+        let (_dir, mut target) = target(transport);
+        let cli = vec!["lcp create loop1 host-if lan"];
+        target
+            .apply_full(&plan_with(
+                vec![LINK_LINE, ACL_LINE, POLICY_LINE],
+                cli.clone(),
+            ))
+            .unwrap();
+        assert_eq!(
+            target.state().policies["r1"].attached,
+            vec!["loop1".to_string()]
+        );
+        // The same rule, now classifying an IPv6 prefix:
+        // the ACL is replaced in place and the attach
+        // moves to the ip6 arc.
+        let acl6 = "acl ml-r1 permit src any sport any dst 2001:db8::/32 proto any dport any";
+        target
+            .apply_full(&plan_with(vec![LINK_LINE, acl6, POLICY_LINE], cli))
+            .unwrap();
+        let policy = &target.state().policies["r1"];
+        assert!(policy.attached.is_empty());
+        assert_eq!(policy.attached6, vec!["loop1".to_string()]);
+        let calls = shared.calls();
+        assert!(
+            calls.iter().any(|c| c.starts_with("replace_acl")),
+            "calls: {calls:?}"
+        );
+        assert!(
+            calls.iter().any(|c| c == "attach_del 2 1"),
+            "calls: {calls:?}"
+        );
+        assert!(
+            calls.iter().any(|c| c == "attach6_add 2 1"),
+            "calls: {calls:?}"
+        );
+    }
+
     #[test]
     fn converge_deletes_what_vanished_and_releases_labels() {
         let transport = SharedTransport::default();
@@ -1525,7 +1795,7 @@ mod tests {
         assert_eq!(state.policies["r1"].acl_index, Some(0));
         assert_eq!(
             state.policies["r1"].rules[0].dst,
-            (Ipv4Addr::new(9, 9, 9, 9), 32)
+            (std::net::IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9)), 32)
         );
         assert!(
             shared

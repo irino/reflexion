@@ -89,7 +89,7 @@
 //! real WAN joins ED-02 / Phase 6.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -277,7 +277,7 @@ impl LinkTracker {
         let index = self.next % self.targets.len();
         self.next = self.next.wrapping_add(1);
         let (address, tracker) = &mut self.targets[index];
-        let outcome = probe.probe(*address, self.config.timeout);
+        let outcome = probe.probe(IpAddr::V4(*address), self.config.timeout);
         tracker.record(
             outcome.is_some(),
             self.config.attempts,
@@ -462,8 +462,8 @@ mod tests {
     /// replies.
     #[derive(Default)]
     struct FakeProbe {
-        script: HashMap<Ipv4Addr, VecDeque<Option<Duration>>>,
-        calls: Vec<Ipv4Addr>,
+        script: HashMap<IpAddr, VecDeque<Option<Duration>>>,
+        calls: Vec<IpAddr>,
     }
 
     impl FakeProbe {
@@ -480,7 +480,7 @@ mod tests {
     }
 
     impl ProbeTransport for FakeProbe {
-        fn probe(&mut self, target: Ipv4Addr, _timeout: Duration) -> Option<Duration> {
+        fn probe(&mut self, target: IpAddr, _timeout: Duration) -> Option<Duration> {
             self.calls.push(target);
             self.script
                 .get_mut(&target)
@@ -579,7 +579,7 @@ mod tests {
         // The built-in defaults probe 1.1.1.1 first.
         assert_eq!(
             monitor.probe.calls,
-            vec!["1.1.1.1".parse::<Ipv4Addr>().unwrap()]
+            vec!["1.1.1.1".parse::<IpAddr>().unwrap()]
         );
     }
 
@@ -590,7 +590,7 @@ mod tests {
         monitor.cycle(&plan);
         assert_eq!(
             monitor.probe.calls,
-            vec!["1.1.1.1".parse::<Ipv4Addr>().unwrap()]
+            vec!["1.1.1.1".parse::<IpAddr>().unwrap()]
         );
     }
 

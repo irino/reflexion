@@ -9,7 +9,12 @@
 //! - [`ApiTransport`] — the design's main path: the
 //!   plug-in's binary API over the API socket, via
 //!   [`crate::vppapi`]. Verified live against VPP 27.02
-//!   (D5): every message below round-trips.
+//!   (D5): every message below round-trips. The ML-02
+//!   IPv6 extension messages (`fwabf_link6_add_del`,
+//!   `fwabf_attach6_add_del`, the policy6/label6 dumps
+//!   and resets) round-trip on both pinned trees (D6,
+//!   patch 68); links and attaches dispatch on the
+//!   next hop's family.
 //! - [`CliTransport`] — the bring-up path: the plug-in's
 //!   `fwabf` CLI through `vppctl`. The ACL operations are
 //!   the exception: this VPP build's acl plug-in has no
@@ -31,7 +36,7 @@
 
 use crate::vppapi::{BeReader, BeWriter, VppApiClient, VppApiError};
 use serde::{Deserialize, Serialize};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -134,13 +139,16 @@ pub struct Requirement {
 }
 
 /// One link to program: a label set reachable via a
-/// next hop on one interface.
+/// next hop on one interface. The next hop's family is
+/// the link's family (the ML-02 IPv6 extension programs
+/// IPv6 links through `fwabf_link6_add_del`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkSpec {
     /// The link's interface.
     pub sw_if_index: u32,
-    /// The next hop (`0.0.0.0` = directly connected).
-    pub next_hop: Ipv4Addr,
+    /// The next hop (`0.0.0.0` / `::` = directly
+    /// connected).
+    pub next_hop: IpAddr,
     /// The label IDs naming this link.
     pub label_ids: Vec<u8>,
 }
@@ -207,17 +215,22 @@ pub struct LabelCounters {
     pub enforced_misses: u64,
 }
 
-/// One IPv4 ACL rule (the acl plug-in's `acl_rule`
-/// layout, restricted to IPv4 prefixes — the plan's
-/// classification lines are IPv4).
+/// One ACL rule (the acl plug-in's `acl_rule` layout).
+/// Both prefixes are of one family: the wire form's
+/// address union is family-tagged per prefix, and a
+/// rule's prefixes are same-family in every plan the
+/// translator renders. IPv6 rules are the ML-02
+/// extension (the original's classification lines are
+/// IPv4; reflexion's translator renders IPv6 prefixes
+/// verbatim, and this type carries them).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AclRule {
     /// 0 = deny, 1 = permit, 2 = permit+reflect.
     pub action: u8,
     /// Source prefix (address, length).
-    pub src: (Ipv4Addr, u8),
+    pub src: (IpAddr, u8),
     /// Destination prefix (address, length).
-    pub dst: (Ipv4Addr, u8),
+    pub dst: (IpAddr, u8),
     /// IP protocol number, 0 = any.
     pub proto: u8,
     /// Source port range (first, last).
@@ -253,13 +266,16 @@ impl AclRule {
         {
             return None;
         }
-        let prefix = |tok: &str| -> Option<(Ipv4Addr, u8)> {
+        let prefix = |tok: &str| -> Option<(IpAddr, u8)> {
             if tok == "any" {
-                return Some((Ipv4Addr::UNSPECIFIED, 0));
+                return Some((IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
             }
             match tok.split_once('/') {
                 Some((addr, len)) => Some((addr.parse().ok()?, len.parse().ok()?)),
-                None => Some((tok.parse().ok()?, 32)),
+                None => {
+                    let addr: IpAddr = tok.parse().ok()?;
+                    Some((addr, if addr.is_ipv6() { 128 } else { 32 }))
+                }
             }
         };
         let ports = |tok: &str| -> Option<(u16, u16)> {
@@ -274,12 +290,27 @@ impl AclRule {
         } else {
             toks[10].parse::<u16>().ok()?.try_into().ok()?
         };
+        let mut src = prefix(toks[4])?;
+        let mut dst = prefix(toks[8])?;
+        // One rule, one family: an `any` prefix takes the
+        // other prefix's family (0.0.0.0/0 next to a v6
+        // prefix means ::/0); two concrete prefixes of
+        // different families are not a rule.
+        let any4 = (IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+        if src == any4 && dst.0.is_ipv6() {
+            src = (IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0);
+        } else if dst == any4 && src.0.is_ipv6() {
+            dst = (IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0);
+        }
+        if src.0.is_ipv6() != dst.0.is_ipv6() {
+            return None;
+        }
         Some((
             toks[1].to_string(),
             AclRule {
                 action,
-                src: prefix(toks[4])?,
-                dst: prefix(toks[8])?,
+                src,
+                dst,
                 proto,
                 src_ports: ports(toks[6])?,
                 dst_ports: ports(toks[12])?,
@@ -288,12 +319,28 @@ impl AclRule {
         ))
     }
 
-    /// The 48-byte wire form (`vl_api_acl_rule_t`).
+    /// Whether this rule classifies IPv6 traffic (both
+    /// prefixes are IPv6 by construction).
+    pub fn is_ipv6(&self) -> bool {
+        self.dst.0.is_ipv6()
+    }
+
+    /// The 48-byte wire form (`vl_api_acl_rule_t`): the
+    /// address union is 16 bytes either way, tagged with
+    /// the family (0 = IPv4, 1 = IPv6).
     fn encode(&self, w: &mut BeWriter) {
-        fn prefix(w: &mut BeWriter, (addr, len): (Ipv4Addr, u8)) {
-            w.u8(0); // address family: IP4
-            w.bytes(&addr.octets());
-            w.bytes(&[0u8; 12]);
+        fn prefix(w: &mut BeWriter, (addr, len): (IpAddr, u8)) {
+            match addr {
+                IpAddr::V4(addr) => {
+                    w.u8(0); // address family: IP4
+                    w.bytes(&addr.octets());
+                    w.bytes(&[0u8; 12]);
+                }
+                IpAddr::V6(addr) => {
+                    w.u8(1); // address family: IP6
+                    w.bytes(&addr.octets());
+                }
+            }
             w.u8(len);
         }
         w.u8(self.action);
@@ -362,6 +409,16 @@ pub trait FwabfTransport: Send {
     ) -> Result<(), FwabfError>;
     /// Detaches a policy from an interface.
     fn attach_del(&mut self, sw_if_index: u32, policy_id: u32) -> Result<(), FwabfError>;
+    /// Attaches a policy to an interface for IPv6 (the
+    /// ML-02 extension's `fwabf attach ip6` surface).
+    fn attach6_add(
+        &mut self,
+        sw_if_index: u32,
+        policy_id: u32,
+        priority: u32,
+    ) -> Result<(), FwabfError>;
+    /// Detaches a policy from an interface for IPv6.
+    fn attach6_del(&mut self, sw_if_index: u32, policy_id: u32) -> Result<(), FwabfError>;
     /// Creates an ACL from `rules` under `tag`; returns
     /// the new ACL index.
     fn create_acl(&mut self, tag: &str, rules: &[AclRule]) -> Result<u32, FwabfError>;
@@ -398,6 +455,14 @@ pub trait FwabfTransport: Send {
     fn reset_policy_stats(&mut self, policy_id: u32) -> Result<(), FwabfError>;
     /// Resets one label's counters.
     fn reset_label_stats(&mut self, label_id: u8) -> Result<(), FwabfError>;
+    /// Dumps per-policy IPv6 counters, by policy ID.
+    fn dump_policies6(&mut self) -> Result<Vec<(u32, PolicyCounters)>, FwabfError>;
+    /// Dumps per-label IPv6 counters and attachments.
+    fn dump_labels6(&mut self) -> Result<Vec<LabelCounters>, FwabfError>;
+    /// Resets one policy's IPv6 counters.
+    fn reset_policy_stats6(&mut self, policy_id: u32) -> Result<(), FwabfError>;
+    /// Resets one label's IPv6 counters.
+    fn reset_label_stats6(&mut self, label_id: u8) -> Result<(), FwabfError>;
     /// The dataplane's interfaces as
     /// `(sw_if_index, name)` pairs.
     fn interfaces(&mut self) -> Result<Vec<(u32, String)>, FwabfError>;
@@ -525,11 +590,24 @@ impl FwabfTransport for ApiTransport {
         policy_id: u32,
         priority: u32,
     ) -> Result<(), FwabfError> {
-        self.attach_add_del(sw_if_index, policy_id, priority, true)
+        self.attach_add_del(sw_if_index, policy_id, priority, true, false)
     }
 
     fn attach_del(&mut self, sw_if_index: u32, policy_id: u32) -> Result<(), FwabfError> {
-        self.attach_add_del(sw_if_index, policy_id, 0, false)
+        self.attach_add_del(sw_if_index, policy_id, 0, false, false)
+    }
+
+    fn attach6_add(
+        &mut self,
+        sw_if_index: u32,
+        policy_id: u32,
+        priority: u32,
+    ) -> Result<(), FwabfError> {
+        self.attach_add_del(sw_if_index, policy_id, priority, true, true)
+    }
+
+    fn attach6_del(&mut self, sw_if_index: u32, policy_id: u32) -> Result<(), FwabfError> {
+        self.attach_add_del(sw_if_index, policy_id, 0, false, true)
     }
 
     fn create_acl(&mut self, tag: &str, rules: &[AclRule]) -> Result<u32, FwabfError> {
@@ -589,71 +667,40 @@ impl FwabfTransport for ApiTransport {
     }
 
     fn dump_policies(&mut self) -> Result<Vec<(u32, PolicyCounters)>, FwabfError> {
-        let frames = self
-            .client
-            .dump("fwabf_policy_dump", "fwabf_policy_details", &[])?;
-        let mut out = Vec::new();
-        for frame in &frames {
-            // {id, context, policy_id, matched, applied,
-            // dropped, fallback}
-            let mut r = BeReader::new(frame);
-            let _id = r.u16()?;
-            let _context = r.u32()?;
-            let policy_id = r.u32()?;
-            let counters = PolicyCounters {
-                matched: r.u64()?,
-                applied: r.u64()?,
-                dropped: r.u64()?,
-                fallback: r.u64()?,
-            };
-            out.push((policy_id, counters));
-        }
-        Ok(out)
+        self.dump_policies_named("fwabf_policy_dump", "fwabf_policy_details")
     }
 
     fn dump_labels(&mut self) -> Result<Vec<LabelCounters>, FwabfError> {
-        let frames = self
-            .client
-            .dump("fwabf_label_dump", "fwabf_label_details", &[])?;
-        let mut out = Vec::new();
-        for frame in &frames {
-            // {id, context, label_id, count,
-            // sw_if_indexes[16], hits, misses,
-            // enforced_hits, enforced_misses}
-            let mut r = BeReader::new(frame);
-            let _id = r.u16()?;
-            let _context = r.u32()?;
-            let label_id = r.u8()?;
-            let count = r.u8()? as usize;
-            let mut indexes = Vec::new();
-            for _ in 0..16 {
-                indexes.push(r.u32()?);
-            }
-            indexes.truncate(count);
-            let counters = LabelCounters {
-                label_id,
-                sw_if_indexes: indexes,
-                hits: r.u64()?,
-                misses: r.u64()?,
-                enforced_hits: r.u64()?,
-                enforced_misses: r.u64()?,
-            };
-            out.push(counters);
-        }
-        Ok(out)
+        self.dump_labels_named("fwabf_label_dump", "fwabf_label_details")
     }
 
     fn reset_policy_stats(&mut self, policy_id: u32) -> Result<(), FwabfError> {
-        let mut body = BeWriter::default();
-        body.u32(policy_id);
-        let reply = self.client.call("fwabf_policy_reset_stats", &body.0)?;
-        plugin_retval(&reply)
+        self.reset_stats_named("fwabf_policy_reset_stats", policy_id)
     }
 
     fn reset_label_stats(&mut self, label_id: u8) -> Result<(), FwabfError> {
         let mut body = BeWriter::default();
         body.u8(label_id);
         let reply = self.client.call("fwabf_label_reset_stats", &body.0)?;
+        plugin_retval(&reply)
+    }
+
+    fn dump_policies6(&mut self) -> Result<Vec<(u32, PolicyCounters)>, FwabfError> {
+        self.dump_policies_named("fwabf_policy6_dump", "fwabf_policy6_details")
+    }
+
+    fn dump_labels6(&mut self) -> Result<Vec<LabelCounters>, FwabfError> {
+        self.dump_labels_named("fwabf_label6_dump", "fwabf_label6_details")
+    }
+
+    fn reset_policy_stats6(&mut self, policy_id: u32) -> Result<(), FwabfError> {
+        self.reset_stats_named("fwabf_policy6_reset_stats", policy_id)
+    }
+
+    fn reset_label_stats6(&mut self, label_id: u8) -> Result<(), FwabfError> {
+        let mut body = BeWriter::default();
+        body.u8(label_id);
+        let reply = self.client.call("fwabf_label6_reset_stats", &body.0)?;
         plugin_retval(&reply)
     }
 
@@ -687,13 +734,25 @@ impl FwabfTransport for ApiTransport {
 
 impl ApiTransport {
     fn link_add_del(&mut self, link: &LinkSpec, is_add: bool) -> Result<(), FwabfError> {
+        // The link message is per family: the IPv4 form
+        // carries a 4-byte next hop, the ML-02 IPv6 form
+        // a 16-byte one; the rest of the body is the same.
         let mut body = BeWriter::default();
         body.u8(is_add as u8);
         body.u32(link.sw_if_index);
-        body.bytes(&link.next_hop.octets());
+        let message = match link.next_hop {
+            IpAddr::V4(addr) => {
+                body.bytes(&addr.octets());
+                "fwabf_link_add_del"
+            }
+            IpAddr::V6(addr) => {
+                body.bytes(&addr.octets());
+                "fwabf_link6_add_del"
+            }
+        };
         body.u8(link.label_ids.len() as u8);
         body.bytes(&link.label_ids);
-        let reply = self.client.call("fwabf_link_add_del", &body.0)?;
+        let reply = self.client.call(message, &body.0)?;
         plugin_retval(&reply)
     }
 
@@ -703,13 +762,85 @@ impl ApiTransport {
         policy_id: u32,
         priority: u32,
         is_add: bool,
+        is_ip6: bool,
     ) -> Result<(), FwabfError> {
         let mut body = BeWriter::default();
         body.u8(is_add as u8);
         body.u32(policy_id);
         body.u32(priority);
         body.u32(sw_if_index);
-        let reply = self.client.call("fwabf_attach_add_del", &body.0)?;
+        let message = if is_ip6 {
+            "fwabf_attach6_add_del"
+        } else {
+            "fwabf_attach_add_del"
+        };
+        let reply = self.client.call(message, &body.0)?;
+        plugin_retval(&reply)
+    }
+
+    fn dump_policies_named(
+        &mut self,
+        dump: &str,
+        details: &str,
+    ) -> Result<Vec<(u32, PolicyCounters)>, FwabfError> {
+        let frames = self.client.dump(dump, details, &[])?;
+        let mut out = Vec::new();
+        for frame in &frames {
+            // {id, context, policy_id, matched, applied,
+            // dropped, fallback}
+            let mut r = BeReader::new(frame);
+            let _id = r.u16()?;
+            let _context = r.u32()?;
+            let policy_id = r.u32()?;
+            let counters = PolicyCounters {
+                matched: r.u64()?,
+                applied: r.u64()?,
+                dropped: r.u64()?,
+                fallback: r.u64()?,
+            };
+            out.push((policy_id, counters));
+        }
+        Ok(out)
+    }
+
+    fn dump_labels_named(
+        &mut self,
+        dump: &str,
+        details: &str,
+    ) -> Result<Vec<LabelCounters>, FwabfError> {
+        let frames = self.client.dump(dump, details, &[])?;
+        let mut out = Vec::new();
+        for frame in &frames {
+            // {id, context, label_id, count,
+            // sw_if_indexes[16], hits, misses,
+            // enforced_hits, enforced_misses}
+            let mut r = BeReader::new(frame);
+            let _id = r.u16()?;
+            let _context = r.u32()?;
+            let label_id = r.u8()?;
+            let count = r.u8()? as usize;
+            let mut indexes = Vec::new();
+            for _ in 0..16 {
+                indexes.push(r.u32()?);
+            }
+            indexes.truncate(count);
+            let counters = LabelCounters {
+                label_id,
+                sw_if_indexes: indexes,
+                hits: r.u64()?,
+                misses: r.u64()?,
+                enforced_hits: r.u64()?,
+                enforced_misses: r.u64()?,
+            };
+            out.push(counters);
+        }
+        Ok(out)
+    }
+
+    fn reset_stats_named(&mut self, message: &str, policy_id: u32) -> Result<(), FwabfError> {
+        let mut body = BeWriter::default();
+        body.u32(policy_id);
+        let reply = self.client.call(message, &body.0)?;
         plugin_retval(&reply)
     }
 }
@@ -830,19 +961,24 @@ impl FwabfTransport for CliTransport {
         policy_id: u32,
         priority: u32,
     ) -> Result<(), FwabfError> {
-        let name = self.if_name(sw_if_index)?;
-        self.run(&format!(
-            "fwabf attach ip4 add policy {policy_id} priority {priority} {name}"
-        ))?;
-        Ok(())
+        self.attach_add_del(sw_if_index, policy_id, priority, true, "ip4")
     }
 
     fn attach_del(&mut self, sw_if_index: u32, policy_id: u32) -> Result<(), FwabfError> {
-        let name = self.if_name(sw_if_index)?;
-        self.run(&format!(
-            "fwabf attach ip4 del policy {policy_id} priority 0 {name}"
-        ))?;
-        Ok(())
+        self.attach_add_del(sw_if_index, policy_id, 0, false, "ip4")
+    }
+
+    fn attach6_add(
+        &mut self,
+        sw_if_index: u32,
+        policy_id: u32,
+        priority: u32,
+    ) -> Result<(), FwabfError> {
+        self.attach_add_del(sw_if_index, policy_id, priority, true, "ip6")
+    }
+
+    fn attach6_del(&mut self, sw_if_index: u32, policy_id: u32) -> Result<(), FwabfError> {
+        self.attach_add_del(sw_if_index, policy_id, 0, false, "ip6")
     }
 
     fn create_acl(&mut self, _tag: &str, _rules: &[AclRule]) -> Result<u32, FwabfError> {
@@ -908,79 +1044,36 @@ impl FwabfTransport for CliTransport {
     }
 
     fn dump_policies(&mut self) -> Result<Vec<(u32, PolicyCounters)>, FwabfError> {
-        let text = self.run("show fwabf policy")?;
-        let mut out = Vec::new();
-        for line in text.lines() {
-            let Some(rest) = line.strip_prefix("fwabf: policy id ") else {
-                continue;
-            };
-            let mut parts = rest.splitn(2, ' ');
-            let id: u32 = parts
-                .next()
-                .and_then(|tok| tok.parse().ok())
-                .ok_or_else(|| FwabfError::Cli(format!("unparsable policy line: {line}")))?;
-            let counters = parse_counters(line)?;
-            out.push((id, counters));
-        }
-        Ok(out)
+        self.dump_policies_command("show fwabf policy")
+    }
+
+    fn dump_policies6(&mut self) -> Result<Vec<(u32, PolicyCounters)>, FwabfError> {
+        self.dump_policies_command("show fwabf policy6")
     }
 
     fn dump_labels(&mut self) -> Result<Vec<LabelCounters>, FwabfError> {
-        let text = self.run("show fwabf label")?;
-        let names = self.interfaces()?;
-        let mut out = Vec::new();
-        for line in text.lines() {
-            let Some(rest) = line.strip_prefix("fwabf: label ") else {
-                continue;
-            };
-            // label <id> interfaces <csv> hits H misses M
-            // enforced_hits EH enforced_misses EM
-            let toks: Vec<&str> = rest.split_whitespace().collect();
-            if toks.len() < 3 || toks[1] != "interfaces" {
-                return Err(FwabfError::Cli(format!("unparsable label line: {line}")));
-            }
-            let label_id: u8 = toks[0]
-                .parse()
-                .map_err(|_| FwabfError::Cli(format!("unparsable label line: {line}")))?;
-            // The interface list is empty for a label
-            // with no link: the line then goes straight
-            // to `hits`. Anchor on the `hits` token
-            // instead of a fixed position.
-            let hits_at = toks
-                .iter()
-                .position(|tok| *tok == "hits")
-                .ok_or_else(|| FwabfError::Cli(format!("unparsable label line: {line}")))?;
-            let mut sw_if_indexes = Vec::new();
-            if hits_at > 2 {
-                for name in toks[2].split(',') {
-                    let index = names
-                        .iter()
-                        .find(|(_, n)| n == name)
-                        .map(|(i, _)| *i)
-                        .ok_or_else(|| {
-                            FwabfError::Cli(format!("label line names unknown interface {name}"))
-                        })?;
-                    sw_if_indexes.push(index);
-                }
-            }
-            let field = |key: &str| -> Result<u64, FwabfError> {
-                toks.windows(2)
-                    .find(|pair| pair[0] == key)
-                    .and_then(|pair| pair[1].parse().ok())
-                    .ok_or_else(|| FwabfError::Cli(format!("label line lacks {key}: {line}")))
-            };
-            out.push(LabelCounters {
-                label_id,
-                sw_if_indexes,
-                hits: field("hits")?,
-                misses: field("misses")?,
-                enforced_hits: field("enforced_hits")?,
-                enforced_misses: field("enforced_misses")?,
-            });
-        }
-        Ok(out)
+        self.dump_labels_command("show fwabf label")
     }
 
+    fn dump_labels6(&mut self) -> Result<Vec<LabelCounters>, FwabfError> {
+        self.dump_labels_command("show fwabf label6")
+    }
+
+    fn reset_policy_stats6(&mut self, _policy_id: u32) -> Result<(), FwabfError> {
+        Err(FwabfError::Cli(
+            "stats reset is not available over the CLI transport: the fwabf CLI \
+             has no reset commands; use the binary-API transport"
+                .into(),
+        ))
+    }
+
+    fn reset_label_stats6(&mut self, _label_id: u8) -> Result<(), FwabfError> {
+        Err(FwabfError::Cli(
+            "stats reset is not available over the CLI transport; use the \
+             binary-API transport"
+                .into(),
+        ))
+    }
     fn reset_policy_stats(&mut self, _policy_id: u32) -> Result<(), FwabfError> {
         Err(FwabfError::Cli(
             "stats reset is not available over the CLI transport: the fwabf CLI \
@@ -1027,6 +1120,99 @@ impl CliTransport {
         ))?;
         Ok(())
     }
+
+    fn attach_add_del(
+        &mut self,
+        sw_if_index: u32,
+        policy_id: u32,
+        priority: u32,
+        is_add: bool,
+        family: &str,
+    ) -> Result<(), FwabfError> {
+        let name = self.if_name(sw_if_index)?;
+        let verb = if is_add { "add" } else { "del" };
+        self.run(&format!(
+            "fwabf attach {family} {verb} policy {policy_id} priority {priority} {name}"
+        ))?;
+        Ok(())
+    }
+
+    fn dump_policies_command(
+        &mut self,
+        command: &str,
+    ) -> Result<Vec<(u32, PolicyCounters)>, FwabfError> {
+        let text = self.run(command)?;
+        let mut out = Vec::new();
+        for line in text.lines() {
+            let Some(rest) = line.strip_prefix("fwabf: policy id ") else {
+                continue;
+            };
+            let mut parts = rest.splitn(2, ' ');
+            let id: u32 = parts
+                .next()
+                .and_then(|tok| tok.parse().ok())
+                .ok_or_else(|| FwabfError::Cli(format!("unparsable policy line: {line}")))?;
+            let counters = parse_counters(line)?;
+            out.push((id, counters));
+        }
+        Ok(out)
+    }
+
+    fn dump_labels_command(&mut self, command: &str) -> Result<Vec<LabelCounters>, FwabfError> {
+        let text = self.run(command)?;
+        let names = self.interfaces()?;
+        let mut out = Vec::new();
+        for line in text.lines() {
+            let Some(rest) = line.strip_prefix("fwabf: label ") else {
+                continue;
+            };
+            // label <id> interfaces <csv> hits H misses M
+            // enforced_hits EH enforced_misses EM
+            let toks: Vec<&str> = rest.split_whitespace().collect();
+            if toks.len() < 3 || toks[1] != "interfaces" {
+                return Err(FwabfError::Cli(format!("unparsable label line: {line}")));
+            }
+            let label_id: u8 = toks[0]
+                .parse()
+                .map_err(|_| FwabfError::Cli(format!("unparsable label line: {line}")))?;
+            // The interface list is empty for a label
+            // with no link of this family: the line then
+            // goes straight to `hits`. Anchor on the
+            // `hits` token instead of a fixed position.
+            let hits_at = toks
+                .iter()
+                .position(|tok| *tok == "hits")
+                .ok_or_else(|| FwabfError::Cli(format!("unparsable label line: {line}")))?;
+            let mut sw_if_indexes = Vec::new();
+            if hits_at > 2 {
+                for name in toks[2].split(',') {
+                    let index = names
+                        .iter()
+                        .find(|(_, n)| n == name)
+                        .map(|(i, _)| *i)
+                        .ok_or_else(|| {
+                            FwabfError::Cli(format!("label line names unknown interface {name}"))
+                        })?;
+                    sw_if_indexes.push(index);
+                }
+            }
+            let field = |key: &str| -> Result<u64, FwabfError> {
+                toks.windows(2)
+                    .find(|pair| pair[0] == key)
+                    .and_then(|pair| pair[1].parse().ok())
+                    .ok_or_else(|| FwabfError::Cli(format!("label line lacks {key}: {line}")))
+            };
+            out.push(LabelCounters {
+                label_id,
+                sw_if_indexes,
+                hits: field("hits")?,
+                misses: field("misses")?,
+                enforced_hits: field("enforced_hits")?,
+                enforced_misses: field("enforced_misses")?,
+            });
+        }
+        Ok(out)
+    }
 }
 
 /// Parses the trailing `matched N applied N dropped N
@@ -1059,8 +1245,8 @@ mod tests {
         .unwrap();
         assert_eq!(tag, "ml-r1");
         assert_eq!(rule.action, 1);
-        assert_eq!(rule.src, (Ipv4Addr::UNSPECIFIED, 0));
-        assert_eq!(rule.dst, (Ipv4Addr::new(8, 8, 8, 8), 32));
+        assert_eq!(rule.src, (IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
+        assert_eq!(rule.dst, (IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 32));
         assert_eq!(rule.proto, 0);
         assert_eq!(rule.src_ports, (0, 65535));
         assert_eq!(rule.dst_ports, (0, 65535));
@@ -1071,7 +1257,7 @@ mod tests {
         .unwrap();
         assert_eq!(tag, "fw-r1");
         assert_eq!(rule.action, 0);
-        assert_eq!(rule.src, (Ipv4Addr::new(192, 168, 1, 0), 24));
+        assert_eq!(rule.src, (IpAddr::V4(Ipv4Addr::new(192, 168, 1, 0)), 24));
         assert_eq!(rule.proto, 6);
         assert_eq!(rule.dst_ports, (80, 80));
     }
@@ -1103,6 +1289,51 @@ mod tests {
         assert_eq!(w.0[19], 0);
         assert_eq!(&w.0[20..24], &[8, 8, 8, 8]);
         assert_eq!(w.0[19 + 17], 32);
+    }
+
+    #[test]
+    fn parses_ipv6_acl_plan_lines() {
+        let (tag, rule) = AclRule::parse_plan_line(
+            "acl ml-r6 permit src any sport any dst 2001:db8::/32 proto any dport any",
+        )
+        .unwrap();
+        assert_eq!(tag, "ml-r6");
+        assert!(rule.is_ipv6());
+        // `any` was promoted to the v6 wildcard.
+        assert_eq!(rule.src, (IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0));
+        assert_eq!(rule.dst, ("2001:db8::".parse::<IpAddr>().unwrap(), 32));
+
+        // A bare IPv6 address is a /128 host prefix.
+        let (_, rule) = AclRule::parse_plan_line(
+            "acl ml-r6 permit src 2001:db8::1 sport any dst any proto any dport any",
+        )
+        .unwrap();
+        assert_eq!(rule.src, ("2001:db8::1".parse::<IpAddr>().unwrap(), 128));
+        assert_eq!(rule.dst, (IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0));
+
+        // Mixed concrete families are not a rule.
+        assert!(AclRule::parse_plan_line(
+            "acl ml-r6 permit src 10.0.0.0/8 sport any dst 2001:db8::/32 proto any dport any"
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn acl_rule_wire_form_is_48_bytes_for_ipv6_too() {
+        let (_, rule) = AclRule::parse_plan_line(
+            "acl ml-r6 permit src any sport any dst 2001:db8::1/128 proto any dport any",
+        )
+        .unwrap();
+        let mut w = BeWriter::default();
+        rule.encode(&mut w);
+        assert_eq!(w.0.len(), 48);
+        assert_eq!(w.0[1], 1); // src prefix family: IP6
+        assert_eq!(w.0[19], 1); // dst prefix family: IP6
+        assert_eq!(
+            &w.0[20..36],
+            &"2001:db8::1".parse::<Ipv6Addr>().unwrap().octets()
+        );
+        assert_eq!(w.0[19 + 17], 128);
     }
 
     #[test]

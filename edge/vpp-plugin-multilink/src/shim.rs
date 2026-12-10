@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Safe wrappers over the C shim (`src/shim.c`), which
 //! bridges the VPP pieces the `vpp-plugin` crate's bindings
-//! do not cover: the ACL plugin's exported methods, the IPv4
-//! FIB lookup for the default-route gate, interface state,
-//! and the per-link forwarding DPOs (design sections 3
-//! and 4).
+//! do not cover: the ACL plugin's exported methods, the
+//! per-family FIB lookups for the default-route gate,
+//! interface state, and the per-link forwarding DPOs
+//! (design sections 3 and 4).
 
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::raw::c_int;
 
 use vpp_plugin::bindings::vlib_buffer_t;
@@ -32,8 +32,19 @@ unsafe extern "C" {
     fn fwabf_acl_get_context(policy_id: u32, lc_index: *mut u32) -> c_int;
     fn fwabf_acl_put_context(lc_index: u32);
     fn fwabf_acl_set_vec(lc_index: u32, acl_index: u32) -> c_int;
-    fn fwabf_acl_match(lc_index: u32, b: *mut vlib_buffer_t, action: *mut u32) -> c_int;
+    fn fwabf_acl_match(
+        lc_index: u32,
+        b: *mut vlib_buffer_t,
+        is_ip6: c_int,
+        action: *mut u32,
+    ) -> c_int;
     fn fwabf_fib_lookup(
+        rx_sw_if_index: u32,
+        dst: *const u8,
+        is_default: *mut c_int,
+        egress: *mut u32,
+    ) -> c_int;
+    fn fwabf_fib6_lookup(
         rx_sw_if_index: u32,
         dst: *const u8,
         is_default: *mut c_int,
@@ -42,6 +53,7 @@ unsafe extern "C" {
     fn fwabf_if_state(sw_if_index: u32, admin_up: *mut c_int, link_up: *mut c_int);
     fn fwabf_link_dpo_add(
         nh: *const u8,
+        is_ip6: c_int,
         sw_if_index: u32,
         handle: *mut u32,
         dpo_index: *mut u32,
@@ -83,17 +95,20 @@ pub fn acl_set_vec(lc_index: u32, acl_index: u32) -> bool {
 
 /// Matches one packet against a context's ACLs, returning
 /// the matched rule's action (0 deny, 1 permit, 2 reflect),
-/// or `None` when no rule matched.
+/// or `None` when no rule matched. `is_ip6` selects the
+/// family's 5-tuple extraction; the ACL's rules of the
+/// other family simply never match.
 ///
 /// # Safety
 ///
 /// `b` must be a valid buffer whose current data points at
-/// the IPv4 header (true on the ip4-unicast feature arc).
-pub unsafe fn acl_match(lc_index: u32, b: *mut vlib_buffer_t) -> Option<u32> {
+/// the IP header of the family `is_ip6` names (true on the
+/// ip4-unicast and ip6-unicast feature arcs).
+pub unsafe fn acl_match(lc_index: u32, b: *mut vlib_buffer_t, is_ip6: bool) -> Option<u32> {
     let mut action = 0u32;
     // SAFETY: the caller guarantees the buffer precondition;
     // action is a valid out-pointer.
-    let rv = unsafe { fwabf_acl_match(lc_index, b, &mut action) };
+    let rv = unsafe { fwabf_acl_match(lc_index, b, c_int::from(is_ip6), &mut action) };
     if rv == 1 { Some(action) } else { None }
 }
 
@@ -128,6 +143,33 @@ pub fn fib_lookup(rx_sw_if_index: u32, dst: Ipv4Addr) -> Option<(bool, Option<u3
     ))
 }
 
+/// The IPv6 twin of [`fib_lookup`], over the IPv6 FIB.
+pub fn fib_lookup6(rx_sw_if_index: u32, dst: Ipv6Addr) -> Option<(bool, Option<u32>)> {
+    let mut is_default: c_int = 0;
+    let mut egress: u32 = u32::MAX;
+    // SAFETY: both out-pointers are valid; dst points at the
+    // address bytes in network order, as the shim expects.
+    let rv = unsafe {
+        fwabf_fib6_lookup(
+            rx_sw_if_index,
+            dst.octets().as_ptr(),
+            &mut is_default,
+            &mut egress,
+        )
+    };
+    if rv != 0 {
+        return None;
+    }
+    Some((
+        is_default != 0,
+        if egress == u32::MAX {
+            None
+        } else {
+            Some(egress)
+        },
+    ))
+}
+
 /// An interface's (admin_up, link_up) state, the live values
 /// behind ml-core's usable check.
 pub fn if_state(sw_if_index: u32) -> (bool, bool) {
@@ -141,16 +183,32 @@ pub fn if_state(sw_if_index: u32) -> (bool, bool) {
 /// Builds the forwarding DPO for one link (a shared path
 /// list over the next-hop/interface adjacency, its
 /// load-balance DPO stacked from the `reflexion-fwabf`
-/// node). Control plane only (CLI/API handlers).
-pub fn link_dpo_add(next_hop: Ipv4Addr, sw_if_index: u32) -> Option<LinkDpo> {
+/// node). The next hop's family selects the path protocol
+/// and forwarding chain, so an IPv6 link's DPO is an ip6
+/// load-balance. Control plane only (CLI/API handlers).
+pub fn link_dpo_add(next_hop: IpAddr, sw_if_index: u32) -> Option<LinkDpo> {
     let mut handle = 0u32;
     let mut dpo_index = 0u32;
     let mut next_node = 0u16;
+    let bytes4;
+    let bytes6;
+    let octets: &[u8] = match &next_hop {
+        IpAddr::V4(a) => {
+            bytes4 = a.octets();
+            &bytes4
+        }
+        IpAddr::V6(a) => {
+            bytes6 = a.octets();
+            &bytes6
+        }
+    };
     // SAFETY: all out-pointers are valid; the address bytes
-    // are in network order, as the shim expects.
+    // are in network order, as the shim expects, and the
+    // shim reads 4 or 16 of them per the family flag.
     let rv = unsafe {
         fwabf_link_dpo_add(
-            next_hop.octets().as_ptr(),
+            octets.as_ptr(),
+            c_int::from(next_hop.is_ipv6()),
             sw_if_index,
             &mut handle,
             &mut dpo_index,

@@ -81,6 +81,20 @@
 //!   configuration disappears or stops carrying
 //!   multilink rules.
 //!
+//! IPv6 (ML-02, patch 68 — a reflexion extension; the
+//! original has no multilink IPv6 on any plane): a rule
+//! whose classification prefix is IPv6 steers in the
+//! `ip -6` rule/table space with the same discipline —
+//! the same priority/table band, but slots allocated
+//! per family (the two families' rule spaces are
+//! independent in the kernel, so a v4 rule and a v6
+//! rule each take their family's slot 0), the same
+//! eligibility and fail-safe semantics, and selections
+//! that only ever name links of the rule's own family.
+//! The persisted state's `v6` flag defaults to false,
+//! so state written before the extension loads as the
+//! IPv4 set it was.
+//!
 //! Cradle planes do not take this steering (recorded in
 //! ED-08): cradle's forwarding is its own eBPF pipeline
 //! fed by zebra-rs over the gRPC tee and does not
@@ -172,6 +186,13 @@ pub struct KernelLink {
 pub struct KernelRule {
     /// The management rule ID.
     pub rule_id: String,
+    /// Whether the rule classifies IPv6 traffic (its
+    /// prefix is an IPv6 prefix): it steers in the
+    /// `ip -6` rule/table space, in its family's own
+    /// band slots. Defaulted so persisted state from
+    /// before the ML-02 extension loads as IPv4.
+    #[serde(default)]
+    pub v6: bool,
     /// The classification destination prefix (the
     /// rule's `ip rule ... to` key).
     pub prefix: String,
@@ -231,6 +252,7 @@ pub fn desired_from_plan(plan: &EdgePlan) -> Result<KernelDesired, String> {
             })?;
         rules.push(KernelRule {
             rule_id: policy.rule_id.clone(),
+            v6: acl.dst.0.is_ipv6(),
             prefix: format!("{}/{}", acl.dst.0, acl.dst.1),
             priority: policy.priority,
             fallback_drop: policy.fallback_drop,
@@ -241,11 +263,17 @@ pub fn desired_from_plan(plan: &EdgePlan) -> Result<KernelDesired, String> {
         });
     }
     rules.sort_by(|a, b| (a.priority, &a.rule_id).cmp(&(b.priority, &b.rule_id)));
-    if rules.len() > MAX_STEERED_RULES {
-        return Err(format!(
-            "kernel multilink: {} steered rules exceed the allocated band capacity ({MAX_STEERED_RULES} rules, priorities {RULE_PRIORITY_BASE}.., tables {TABLE_BASE}..)",
-            rules.len()
-        ));
+    // The band capacity is per family: the two families'
+    // rule spaces are independent, so each family may
+    // hold a full band of steered rules.
+    for v6 in [false, true] {
+        let count = rules.iter().filter(|rule| rule.v6 == v6).count();
+        if count > MAX_STEERED_RULES {
+            return Err(format!(
+                "kernel multilink: {count} steered IPv{} rules exceed the allocated band capacity ({MAX_STEERED_RULES} rules, priorities {RULE_PRIORITY_BASE}.., tables {TABLE_BASE}..)",
+                if v6 { 6 } else { 4 }
+            ));
+        }
     }
     Ok(KernelDesired { links, rules })
 }
@@ -432,18 +460,36 @@ fn label_ids(desired: &KernelDesired) -> HashMap<String, u8> {
 fn nexthop_of(link: &KernelLink) -> Nexthop {
     Nexthop {
         dev: link.if_name.clone(),
-        via: if link.next_hop == "0.0.0.0" {
-            None
-        } else {
-            Some(link.next_hop.clone())
+        via: match link.next_hop.parse::<std::net::IpAddr>() {
+            // The unspecified address of either family
+            // is a direct link: no `via`.
+            Ok(addr) if addr.is_unspecified() => None,
+            _ => Some(link.next_hop.clone()),
         },
     }
 }
 
+/// A link's family, from its next hop as rendered in
+/// the plan line; unparseable values read as IPv4 (the
+/// pre-extension default, as in the multilink target's
+/// `parse_ip`).
+fn link_is_v6(link: &KernelLink) -> bool {
+    link.next_hop
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|addr| addr.is_ipv6())
+}
+
+/// Whether `prefix` is the default prefix of its
+/// family (`0.0.0.0/0` or `::/0`).
+fn is_default_prefix(prefix: &str) -> bool {
+    prefix == "0.0.0.0/0" || prefix == "::/0"
+}
+
 /// Computes every rule's selection for one steering
 /// evaluation. `quality` is keyed by interface name,
-/// `usable` likewise; `default_via_label` is the label
-/// whose link the main table's default route currently
+/// `usable` likewise; `default_via_labels` is, per
+/// family `(ipv4, ipv6)`, the label whose link the main
+/// table's default route of that family currently
 /// egresses through, when known (the ml-core
 /// override-default-route gate's input).
 pub fn compute_selections(
@@ -451,7 +497,7 @@ pub fn compute_selections(
     desired: &KernelDesired,
     quality: &HashMap<String, (f64, f64, f64)>,
     usable: &HashMap<String, bool>,
-    default_via_label: Option<&str>,
+    default_via_labels: (Option<&str>, Option<&str>),
 ) -> HashMap<String, SteeringSelection> {
     let print = fingerprint(desired);
     if engine.fingerprint != print {
@@ -460,11 +506,14 @@ pub fn compute_selections(
     }
     let ids = label_ids(desired);
     let link_usable = |link: &KernelLink| usable.get(&link.if_name).copied().unwrap_or(false);
-    // First usable link per label, in plan order.
-    let first_usable: HashMap<&str, &KernelLink> = {
+    // First usable link per label, in plan order, per
+    // family: a rule only ever steers over links of its
+    // own family (a label naming both a v4 and a v6
+    // link resolves to the family's link here).
+    let first_usable = |v6: bool| -> HashMap<&str, &KernelLink> {
         let mut map: HashMap<&str, &KernelLink> = HashMap::new();
         for link in &desired.links {
-            if !link_usable(link) {
+            if link_is_v6(link) != v6 || !link_usable(link) {
                 continue;
             }
             for label in &link.labels {
@@ -473,14 +522,26 @@ pub fn compute_selections(
         }
         map
     };
+    let first_usable4 = first_usable(false);
+    let first_usable6 = first_usable(true);
 
     let mut out = HashMap::new();
     for rule in &desired.rules {
+        let first_usable = if rule.v6 {
+            &first_usable6
+        } else {
+            &first_usable4
+        };
+        let default_via_label = if rule.v6 {
+            default_via_labels.1
+        } else {
+            default_via_labels.0
+        };
         // The override-default-route gate (ml-core step
         // 2): a rule classifying the default prefix does
         // not steer a default route that egresses
         // outside the policy, unless it overrides.
-        if rule.prefix == "0.0.0.0/0" {
+        if is_default_prefix(&rule.prefix) {
             let via_in_groups = default_via_label.is_some_and(|label| {
                 rule.groups
                     .iter()
@@ -596,8 +657,8 @@ impl SteeringEngine {
                         .collect(),
                     next_hop: link
                         .next_hop
-                        .parse()
-                        .unwrap_or(std::net::Ipv4Addr::UNSPECIFIED),
+                        .parse::<std::net::IpAddr>()
+                        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)),
                     if_index,
                 });
             }
@@ -646,7 +707,12 @@ impl SteeringEngine {
             );
         }
         let fib = FibInfo {
-            is_default_route: rule.prefix == "0.0.0.0/0",
+            family: if rule.v6 {
+                ml_core::Family::V6
+            } else {
+                ml_core::Family::V4
+            },
+            is_default_route: is_default_prefix(&rule.prefix),
             via_label: default_via_label.and_then(|label| ids.get(label).copied()),
         };
         match core.decide(1, fib, &mut self.rng) {
@@ -708,7 +774,7 @@ fn parse_rules(text: &str) -> Vec<LiveRule> {
     out
 }
 
-fn parse_table_route(text: &str) -> Option<TableRoute> {
+fn parse_table_route(text: &str, v6: bool) -> Option<TableRoute> {
     let mut prefix: Option<String> = None;
     let mut hops: Vec<Nexthop> = Vec::new();
     let mut pending_via: Option<String> = None;
@@ -722,7 +788,11 @@ fn parse_table_route(text: &str) -> Option<TableRoute> {
         }
         if prefix.is_none() {
             prefix = Some(if toks[0] == "default" {
-                "0.0.0.0/0".to_string()
+                if v6 {
+                    "::/0".to_string()
+                } else {
+                    "0.0.0.0/0".to_string()
+                }
             } else {
                 toks[0].to_string()
             });
@@ -763,8 +833,12 @@ fn run_checked(
     Err(format!("{what} failed: {detail}"))
 }
 
-fn route_argv(prefix: &str, route: &TableRoute, table: u32) -> Vec<String> {
-    let mut argv: Vec<String> = vec!["ip".into(), "route".into(), "replace".into()];
+fn route_argv(prefix: &str, route: &TableRoute, table: u32, v6: bool) -> Vec<String> {
+    let mut argv: Vec<String> = vec!["ip".into()];
+    if v6 {
+        argv.push("-6".into());
+    }
+    argv.extend(["route".into(), "replace".into()]);
     match route {
         TableRoute::Blackhole(prefix) => {
             argv.push("blackhole".into());
@@ -797,31 +871,58 @@ fn route_argv(prefix: &str, route: &TableRoute, table: u32) -> Vec<String> {
     argv
 }
 
+/// The `ip` command prefix for one family: `ip` or
+/// `ip -6`.
+fn ip_prefix(v6: bool) -> Vec<&'static str> {
+    if v6 {
+        vec!["ip", "-6"]
+    } else {
+        vec!["ip"]
+    }
+}
+
 /// Converges the live `ip rule` / table state to
 /// `selections` over `desired`, touching only the
 /// agent's band. Idempotent: when the live state
-/// already matches, no mutating command runs.
+/// already matches, no mutating command runs. Each
+/// family is converged in its own rule space (the
+/// `ip -6` forms for IPv6 rules), with band slots
+/// allocated per family.
 pub fn reconcile(
     runner: &mut dyn CommandRunner,
     desired: &KernelDesired,
     selections: &HashMap<String, SteeringSelection>,
 ) -> Result<(), String> {
+    reconcile_family(runner, desired, selections, false)?;
+    reconcile_family(runner, desired, selections, true)
+}
+
+/// One family's half of [`reconcile`].
+fn reconcile_family(
+    runner: &mut dyn CommandRunner,
+    desired: &KernelDesired,
+    selections: &HashMap<String, SteeringSelection>,
+    v6: bool,
+) -> Result<(), String> {
+    let prefix_cmd = ip_prefix(v6);
     let in_band = |priority: u32, table: u32| {
         (RULE_PRIORITY_BASE..RULE_PRIORITY_BASE + MAX_STEERED_RULES as u32).contains(&priority)
             && (TABLE_BASE..TABLE_BASE + MAX_STEERED_RULES as u32).contains(&table)
     };
-    // The rules that should be installed, by band slot.
+    // The rules that should be installed, by band slot
+    // (the slot is the rule's index within its family).
     let mut wanted: Vec<(u32, u32, &KernelRule, &SteeringSelection)> = Vec::new();
-    for (idx, rule) in desired.rules.iter().enumerate() {
+    for (slot, rule) in desired
+        .rules
+        .iter()
+        .filter(|rule| rule.v6 == v6)
+        .enumerate()
+    {
+        let idx = slot as u32;
         if let Some(sel @ (SteeringSelection::Forward(_) | SteeringSelection::Drop)) =
             selections.get(&rule.rule_id)
         {
-            wanted.push((
-                RULE_PRIORITY_BASE + idx as u32,
-                TABLE_BASE + idx as u32,
-                rule,
-                sel,
-            ));
+            wanted.push((RULE_PRIORITY_BASE + idx, TABLE_BASE + idx, rule, sel));
         }
     }
     let wanted_keys: HashSet<(u32, u32, String)> = wanted
@@ -830,7 +931,9 @@ pub fn reconcile(
         .collect();
     let wanted_tables: HashSet<u32> = wanted.iter().map(|(_, table, _, _)| *table).collect();
 
-    let output = run_checked(runner, &["ip", "rule", "show"], "ip rule show")?;
+    let mut show: Vec<&str> = prefix_cmd.clone();
+    show.extend(["rule", "show"]);
+    let output = run_checked(runner, &show, "ip rule show")?;
     let live = parse_rules(&output.stdout);
     // Retract agent rules that no longer match a wanted
     // (priority, table, prefix) triple, and flush
@@ -848,19 +951,15 @@ pub fn reconcile(
         }
         let prio = rule.priority.to_string();
         let table = rule.table.to_string();
-        run_checked(
-            runner,
-            &[
-                "ip", "rule", "del", "to", prefix, "priority", &prio, "table", &table,
-            ],
-            "ip rule del",
-        )?;
+        let mut del: Vec<&str> = prefix_cmd.clone();
+        del.extend([
+            "rule", "del", "to", prefix, "priority", &prio, "table", &table,
+        ]);
+        run_checked(runner, &del, "ip rule del")?;
         if !wanted_tables.contains(&rule.table) && flushed.insert(rule.table) {
-            run_checked(
-                runner,
-                &["ip", "route", "flush", "table", &table],
-                "ip route flush",
-            )?;
+            let mut flush: Vec<&str> = prefix_cmd.clone();
+            flush.extend(["route", "flush", "table", &table]);
+            run_checked(runner, &flush, "ip route flush")?;
         }
     }
     // Install missing rules and converge table content.
@@ -873,21 +972,18 @@ pub fn reconcile(
                 && live.prefix.as_deref() == Some(rule.prefix.as_str())
         });
         if !present {
-            run_checked(
-                runner,
-                &[
-                    "ip",
-                    "rule",
-                    "add",
-                    "to",
-                    &rule.prefix,
-                    "priority",
-                    &prio_s,
-                    "table",
-                    &table_s,
-                ],
-                "ip rule add",
-            )?;
+            let mut add: Vec<&str> = prefix_cmd.clone();
+            add.extend([
+                "rule",
+                "add",
+                "to",
+                &rule.prefix,
+                "priority",
+                &prio_s,
+                "table",
+                &table_s,
+            ]);
+            run_checked(runner, &add, "ip rule add")?;
         }
         let want = match sel {
             SteeringSelection::Drop => TableRoute::Blackhole(rule.prefix.clone()),
@@ -896,13 +992,11 @@ pub fn reconcile(
             }
             SteeringSelection::ByDestination => unreachable!("filtered above"),
         };
-        let output = run_checked(
-            runner,
-            &["ip", "route", "show", "table", &table_s],
-            "ip route show",
-        )?;
-        if parse_table_route(&output.stdout).as_ref() != Some(&want) {
-            let argv = route_argv(&rule.prefix, &want, *table);
+        let mut show_route: Vec<&str> = prefix_cmd.clone();
+        show_route.extend(["route", "show", "table", &table_s]);
+        let output = run_checked(runner, &show_route, "ip route show")?;
+        if parse_table_route(&output.stdout, v6).as_ref() != Some(&want) {
+            let argv = route_argv(&rule.prefix, &want, *table, v6);
             let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
             run_checked(runner, &refs, "ip route replace")?;
         }
@@ -911,11 +1005,18 @@ pub fn reconcile(
 }
 
 /// The label whose link the main table's default route
-/// egresses through, when it egresses through a link of
-/// the desired set at all (the override gate's input).
-/// Best-effort: any failure reads as "unknown" (None).
-fn default_via_label(runner: &mut dyn CommandRunner, desired: &KernelDesired) -> Option<String> {
-    let output = runner.run(&["ip", "route", "show", "default"], None).ok()?;
+/// of one family egresses through, when it egresses
+/// through a link of that family in the desired set at
+/// all (the override gate's input). Best-effort: any
+/// failure reads as "unknown" (None).
+fn default_via_label(
+    runner: &mut dyn CommandRunner,
+    desired: &KernelDesired,
+    v6: bool,
+) -> Option<String> {
+    let mut cmd = ip_prefix(v6);
+    cmd.extend(["route", "show", "default"]);
+    let output = runner.run(&cmd, None).ok()?;
     if !output.success {
         return None;
     }
@@ -931,7 +1032,7 @@ fn default_via_label(runner: &mut dyn CommandRunner, desired: &KernelDesired) ->
     desired
         .links
         .iter()
-        .find(|link| link.if_name == dev)
+        .find(|link| link.if_name == dev && link_is_v6(link) == v6)
         .and_then(|link| link.labels.first().cloned())
 }
 
@@ -1001,14 +1102,15 @@ impl KernelMultilinkTarget {
             let desired = desired_from_plan(plan)?;
             let quality = fresh_quality_view(&self.state, now_unix());
             let usable = usable_map(&desired, &mut *self.link_states);
-            let default_label = default_via_label(runner, &desired);
+            let default4 = default_via_label(runner, &desired, false);
+            let default6 = default_via_label(runner, &desired, true);
             let mut engine = SteeringEngine::default();
             let selections = compute_selections(
                 &mut engine,
                 &desired,
                 &quality,
                 &usable,
-                default_label.as_deref(),
+                (default4.as_deref(), default6.as_deref()),
             );
             reconcile(runner, &desired, &selections)?;
             self.state.desired = desired;
@@ -1055,6 +1157,7 @@ fn monitor_view(desired: &KernelDesired) -> MultilinkState {
                 class: rule.class.clone(),
                 groups: rule.groups.clone(),
                 attached: Vec::new(),
+                attached6: Vec::new(),
             },
         );
     }
@@ -1173,13 +1276,14 @@ fn steering_cycle<P: ProbeTransport>(
     }
     let quality = fresh_quality_view(&stored, now);
     let usable = usable_map(&desired, link_states);
-    let default_label = default_via_label(runner, &desired);
+    let default4 = default_via_label(runner, &desired, false);
+    let default6 = default_via_label(runner, &desired, true);
     let selections = compute_selections(
         engine,
         &desired,
         &quality,
         &usable,
-        default_label.as_deref(),
+        (default4.as_deref(), default6.as_deref()),
     );
     reconcile(runner, &desired, &selections)?;
     stored.desired = desired;
@@ -1259,6 +1363,8 @@ mod tests {
     struct FakeKernel {
         rules: Vec<(u32, String, u32)>,
         routes: HashMap<u32, TableRoute>,
+        rules6: Vec<(u32, String, u32)>,
+        routes6: HashMap<u32, TableRoute>,
         calls: Vec<Vec<String>>,
         fail_on: Vec<String>,
     }
@@ -1289,10 +1395,27 @@ mod tests {
             if self.fail_on.iter().any(|n| joined.contains(n)) {
                 return Ok(CmdOutput::failed("fake failure"));
             }
-            let a: Vec<&str> = argv.to_vec();
+            let v6 = argv.get(1) == Some(&"-6");
+            let a: Vec<&str> = if v6 {
+                let mut a = vec![argv[0]];
+                a.extend_from_slice(&argv[2..]);
+                a
+            } else {
+                argv.to_vec()
+            };
+            let rules = if v6 {
+                &mut self.rules6
+            } else {
+                &mut self.rules
+            };
+            let routes = if v6 {
+                &mut self.routes6
+            } else {
+                &mut self.routes
+            };
             match a.as_slice() {
                 ["ip", "rule", "show"] => {
-                    let mut rules = self.rules.clone();
+                    let mut rules = rules.clone();
                     rules.sort();
                     let text = rules
                         .iter()
@@ -1309,10 +1432,10 @@ mod tests {
                         prefix.to_string(),
                         table.parse().unwrap(),
                     );
-                    if self.rules.contains(&entry) {
+                    if rules.contains(&entry) {
                         return Ok(CmdOutput::failed("RTNETLINK answers: File exists"));
                     }
-                    self.rules.push(entry);
+                    rules.push(entry);
                     Ok(CmdOutput::ok(""))
                 }
                 ["ip", "rule", "del", "to", prefix, "priority", prio, "table", table] => {
@@ -1321,8 +1444,8 @@ mod tests {
                         prefix.to_string(),
                         table.parse().unwrap(),
                     );
-                    if let Some(pos) = self.rules.iter().position(|r| *r == entry) {
-                        self.rules.remove(pos);
+                    if let Some(pos) = rules.iter().position(|r| *r == entry) {
+                        rules.remove(pos);
                         Ok(CmdOutput::ok(""))
                     } else {
                         Ok(CmdOutput::failed("RTNETLINK answers: No such file"))
@@ -1330,7 +1453,7 @@ mod tests {
                 }
                 ["ip", "route", "show", "table", table] => {
                     let table: u32 = table.parse().unwrap();
-                    let text = match self.routes.get(&table) {
+                    let text = match routes.get(&table) {
                         None => String::new(),
                         Some(TableRoute::Blackhole(prefix)) => {
                             format!("blackhole {prefix} proto static")
@@ -1387,11 +1510,11 @@ mod tests {
                         }
                         TableRoute::Route(prefix, hops)
                     };
-                    self.routes.insert(table, route);
+                    routes.insert(table, route);
                     Ok(CmdOutput::ok(""))
                 }
                 ["ip", "route", "flush", "table", table] => {
-                    self.routes.remove(&table.parse().unwrap());
+                    routes.remove(&table.parse().unwrap());
                     Ok(CmdOutput::ok(""))
                 }
                 ["ip", "route", "show", "default"] => Ok(CmdOutput::ok(
@@ -1418,11 +1541,11 @@ mod tests {
     /// A probe with scripted per-address outcomes.
     #[derive(Default)]
     struct FakeProbe {
-        script: HashMap<std::net::Ipv4Addr, VecDeque<Option<Duration>>>,
+        script: HashMap<std::net::IpAddr, VecDeque<Option<Duration>>>,
     }
 
     impl ProbeTransport for FakeProbe {
-        fn probe(&mut self, target: std::net::Ipv4Addr, _timeout: Duration) -> Option<Duration> {
+        fn probe(&mut self, target: std::net::IpAddr, _timeout: Duration) -> Option<Duration> {
             self.script
                 .get_mut(&target)
                 .and_then(|queue| queue.pop_front())
@@ -1494,7 +1617,7 @@ mod tests {
             &desired,
             &HashMap::new(),
             &usable_all(&desired),
-            None,
+            (None, None),
         );
         assert_eq!(
             selections["r1"],
@@ -1543,7 +1666,7 @@ mod tests {
         quality.insert("eth2".into(), (0.0, 300.0, 0.0));
         let pick =
             |engine: &mut SteeringEngine, quality: &HashMap<String, (f64, f64, f64)>| -> String {
-                match &compute_selections(engine, &desired, quality, &usable, None)["r1"] {
+                match &compute_selections(engine, &desired, quality, &usable, (None, None))["r1"] {
                     SteeringSelection::Forward(hops) => hops[0].dev.clone(),
                     other => panic!("expected Forward, got {other:?}"),
                 }
@@ -1567,7 +1690,7 @@ mod tests {
         let mut quality: HashMap<String, (f64, f64, f64)> = HashMap::new();
         quality.insert("eth1".into(), (20.0, 50.0, 0.0));
         quality.insert("eth2".into(), (8.0, 50.0, 0.0));
-        let selections = compute_selections(&mut engine, &desired, &quality, &usable, None);
+        let selections = compute_selections(&mut engine, &desired, &quality, &usable, (None, None));
         match &selections["r1"] {
             SteeringSelection::Forward(hops) => assert_eq!(hops[0].dev, "eth2"),
             other => panic!("expected Forward, got {other:?}"),
@@ -1585,7 +1708,7 @@ mod tests {
             &desired,
             &HashMap::new(),
             &usable_all(&desired),
-            None,
+            (None, None),
         );
         reconcile(&mut kernel, &desired, &selections).unwrap();
         assert_eq!(kernel.rules.len(), 1);
@@ -1595,7 +1718,8 @@ mod tests {
         let mut down: HashMap<String, bool> = HashMap::new();
         down.insert("eth1".into(), false);
         down.insert("eth2".into(), false);
-        let selections = compute_selections(&mut engine, &desired, &HashMap::new(), &down, None);
+        let selections =
+            compute_selections(&mut engine, &desired, &HashMap::new(), &down, (None, None));
         assert_eq!(selections["r1"], SteeringSelection::ByDestination);
         reconcile(&mut kernel, &desired, &selections).unwrap();
         assert!(kernel.rules.is_empty());
@@ -1604,7 +1728,8 @@ mod tests {
         // The drop fallback blackholes instead.
         let plan = two_link_plan("priority:gold,backup", "drop", "priority");
         let desired = desired_from_plan(&plan).unwrap();
-        let selections = compute_selections(&mut engine, &desired, &HashMap::new(), &down, None);
+        let selections =
+            compute_selections(&mut engine, &desired, &HashMap::new(), &down, (None, None));
         assert_eq!(selections["r1"], SteeringSelection::Drop);
         reconcile(&mut kernel, &desired, &selections).unwrap();
         assert_eq!(kernel.rules.len(), 1);
@@ -1629,7 +1754,7 @@ mod tests {
             &desired,
             &HashMap::new(),
             &usable_all(&desired),
-            None,
+            (None, None),
         );
         match &selections["r1"] {
             SteeringSelection::Forward(hops) => {
@@ -1660,7 +1785,13 @@ mod tests {
         // surviving nexthop.
         let mut usable = usable_all(&desired);
         usable.insert("eth2".into(), false);
-        let selections = compute_selections(&mut engine, &desired, &HashMap::new(), &usable, None);
+        let selections = compute_selections(
+            &mut engine,
+            &desired,
+            &HashMap::new(),
+            &usable,
+            (None, None),
+        );
         reconcile(&mut kernel, &desired, &selections).unwrap();
         match &kernel.routes[&200] {
             TableRoute::Route(_, hops) => assert_eq!(hops.len(), 1),
@@ -1768,5 +1899,97 @@ mod tests {
         .unwrap();
         assert!(kernel.rules.is_empty());
         assert!(kernel.routes.is_empty());
+    }
+
+    /// One dual-stack plan: the same label on a v4 link
+    /// (eth1) and a v6 link (eth2), one rule per family.
+    fn dual_stack_plan() -> EdgePlan {
+        plan_with(vec![
+            "multilink link add pci:1 labels gold via 203.0.113.1 if eth1",
+            "multilink link add pci:2 labels gold via 2001:db8::1 if eth2",
+            "acl ml-r1 permit src any sport any dst 10.50.0.0/16 proto any dport any",
+            "multilink policy rule r1 priority 10 acl ml-r1 fallback by-destination order priority attach lan-rx override-default-route false class default groups priority:gold",
+            "acl ml-r6 permit src any sport any dst 2001:db8:1::/48 proto any dport any",
+            "multilink policy rule r6 priority 10 acl ml-r6 fallback drop order priority attach lan-rx override-default-route false class default groups priority:gold",
+        ])
+    }
+
+    #[test]
+    fn ipv6_rules_steer_in_the_v6_space_with_family_local_slots() {
+        let desired = desired_from_plan(&dual_stack_plan()).unwrap();
+        let v6_rule = desired.rules.iter().find(|r| r.rule_id == "r6").unwrap();
+        assert!(v6_rule.v6);
+        assert_eq!(v6_rule.prefix, "2001:db8:1::/48");
+        let v4_rule = desired.rules.iter().find(|r| r.rule_id == "r1").unwrap();
+        assert!(!v4_rule.v6);
+
+        let mut engine = SteeringEngine::default();
+        let selections = compute_selections(
+            &mut engine,
+            &desired,
+            &HashMap::new(),
+            &usable_all(&desired),
+            (None, None),
+        );
+        // The v6 rule steers over the v6 link only, even
+        // though its label also names the v4 link.
+        assert_eq!(
+            selections["r6"],
+            SteeringSelection::Forward(vec![Nexthop {
+                dev: "eth2".into(),
+                via: Some("2001:db8::1".into()),
+            }])
+        );
+        assert_eq!(
+            selections["r1"],
+            SteeringSelection::Forward(vec![Nexthop {
+                dev: "eth1".into(),
+                via: Some("203.0.113.1".into()),
+            }])
+        );
+
+        let mut kernel = FakeKernel::default();
+        reconcile(&mut kernel, &desired, &selections).unwrap();
+        // Each family takes its own slot 0: the same
+        // priority and table numbers in separate rule
+        // spaces.
+        assert_eq!(kernel.rules, vec![(20000, "10.50.0.0/16".to_string(), 200)]);
+        assert_eq!(
+            kernel.rules6,
+            vec![(20000, "2001:db8:1::/48".to_string(), 200)]
+        );
+        assert_eq!(
+            kernel.routes6[&200],
+            TableRoute::Route(
+                "2001:db8:1::/48".into(),
+                vec![Nexthop {
+                    dev: "eth2".into(),
+                    via: Some("2001:db8::1".into()),
+                }],
+            )
+        );
+        assert!(kernel
+            .calls
+            .iter()
+            .any(|argv| argv.join(" ")
+                == "ip -6 rule add to 2001:db8:1::/48 priority 20000 table 200"));
+        // Idempotent in both families.
+        let mutations = kernel.mutating_calls();
+        reconcile(&mut kernel, &desired, &selections).unwrap();
+        assert_eq!(kernel.mutating_calls(), mutations);
+        // Retraction clears both families' bands.
+        reconcile(&mut kernel, &KernelDesired::default(), &HashMap::new()).unwrap();
+        assert!(kernel.rules.is_empty());
+        assert!(kernel.rules6.is_empty());
+        assert!(kernel.routes6.is_empty());
+    }
+
+    #[test]
+    fn ipv6_state_written_before_the_extension_loads_as_ipv4() {
+        // A persisted rule without the `v6` flag (the
+        // pre-extension shape) deserialises as IPv4.
+        let text = r#"{"links":[],"rules":[{"rule_id":"r1","prefix":"10.50.0.0/16","priority":10,"fallback_drop":false,"order":"priority","override_route":false,"class":"default","groups":[]}]}"#;
+        let desired: KernelDesired = serde_json::from_str(text).unwrap();
+        assert!(!desired.rules[0].v6);
     }
 }

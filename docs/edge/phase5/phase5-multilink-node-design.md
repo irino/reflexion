@@ -36,9 +36,11 @@ therefore the one place where reflexion needs its own data-plane
 code: a VPP node plugin written in Rust with the `vpp-plugin`
 crate (0.3.0), loaded into upstream VPP.
 
-Scope: IPv4 only, exactly like the original (`fwabf attach ip4`
-is the only attach form). IPv6 is out of scope until the original
-grows it or a separate requirement appears.
+Scope: IPv4 first, exactly like the original (`fwabf attach ip4`
+is the only attach form). IPv6 was added later as a deliberate
+reflexion extension beyond the original — see section 10 (D6,
+ML-02, patch 68, maintainer decision 2026-12-10). It is not
+parity: the original has no multilink IPv6 on any plane.
 
 ## 2. fwabf semantics (measured from the original code)
 
@@ -632,12 +634,22 @@ not in the .api surface yet.
   traffic-driven half, shared with D4's remainder: counter
   movement and quality-driven reselection under real
   traffic, on the user's VM.
+- **D6** IPv6 (ML-02, patch 68, 2026-12-10) — a reflexion
+  extension beyond the original, taken on the maintainer's
+  decision: the plugin gains an ip6 attach/forwarding path,
+  the agent programs the v6 surface and probes v6 tunnel
+  peers with ICMPv6, and kernel multilink steers IPv6 in
+  the `ip -6` rule/table space. Verified to the same level
+  as D5 on both pinned trees (build, load smoke, API
+  round-trip); live IPv6 traffic remains with D4's
+  remainder (ML-01 / Phase 6). See section 10.
 
 ## 8. Decisions fixed by this design / still open
 
 Fixed (recommendations adopted unless the user objects):
 fwabf-compatible CLI/API surface; label allocation stays
-agent-side; IPv4 only; first build against VPP 26.06. The
+agent-side; IPv4 only (superseded for IPv6 by the D6
+extension, section 10); first build against VPP 26.06. The
 quality selection is threshold eligibility only, with the
 requirement table replaceable at runtime (user decisions
 2026-12-03 and 2026-12-04), as in section 3.
@@ -759,3 +771,132 @@ direction in general). A dash means non-binding.
   (hysteresis against flapping, one of the documented QBR
   goals); the monitor's window averaging already smooths the
   inputs.
+
+## 10. D6 implementation notes: IPv6 (ML-02, patch 68)
+
+This section records a **reflexion extension beyond the
+original**. fwabf is IPv4-only — `fwabf attach ip4` is its
+only attach form, its links carry IPv4 next hops, and the
+original agent never renders an IPv6 multilink rule. The
+maintainer decided on 2026-12-10 to extend reflexion's
+multilink to IPv6 anyway (register item ML-02). Nothing in
+this section is parity, and the v6 surface is reflexion's
+own design; where a choice had no original to follow, the
+rule chosen is stated.
+
+### 10.1 ml-core
+
+Eligibility was already family-agnostic; the family lived
+only in the link's next hop. `Link.next_hop` is now
+`IpAddr`, a `Family` enum names the two families, the
+attach table and the statistics are keyed per family, and
+`decide()` only ever selects a link whose next hop's
+family matches the packet's (a v6 packet is never steered
+over a v4 link or vice versa). The pre-existing accessors
+keep their IPv4 meaning; parallel `*6` accessors and
+family-explicit `*_in` forms were added.
+
+### 10.2 Plugin
+
+- A second feature registration on the `ip6-unicast` arc
+  (`runs_before: ["ip6-lookup"]`), beside the unchanged
+  `ip4-unicast` one. The node dispatches on the packet's
+  version nibble: the destination field (offset/length),
+  the FIB (an `ip6_fib` lookup shim beside the v4 one),
+  and the ACL match's `is_ip6` flag follow the family.
+  One ACL lookup context serves both families — the ACL
+  plugin's own match takes the family as an argument.
+- Links are family-polymorphic: `fwabf_link_add_del`
+  still carries a 4-byte next hop; the new
+  `fwabf_link6_add_del` carries 16 bytes. A link's DPO is
+  built in its family's unicast rewrite chain.
+- The `.api` surface is **purely additive**: no existing
+  message changed, so the v4 binary surface (message IDs,
+  field layouts, CRCs) is byte-identical for existing
+  consumers. The additions are `fwabf_link6_add_del`,
+  `fwabf_attach6_add_del`, and parallel dump/reset pairs
+  (`fwabf_policy6_dump`/`details`,
+  `fwabf_label6_dump`/`details`,
+  `fwabf_policy6_reset_stats`,
+  `fwabf_label6_reset_stats`). Policy definitions are
+  shared between the families — a policy's rules may
+  carry prefixes of either family, and one ACL holds
+  both; what is per-family is the *attach* (which arc a
+  policy is evaluated on) and the *counters* (kept apart
+  so each family's dump reports its own traffic; the
+  agent's stats merge sums the two, because the
+  management stats shape has no family dimension).
+- CLI mirrors the API: `fwabf attach ip6 add|del ...`,
+  `show fwabf policy6`, `show fwabf label6`. The CLI
+  transport's known limits (ML-06) apply to the v6 forms
+  identically.
+- Verification (2026-12-10, both pinned trees — 26.06
+  and the 27.02 daily): build, CLI load smoke (attach on
+  both arcs visible in `show feature`, family-split label
+  dumps, detach returning both arcs to none), and a
+  binary-API probe exercising all six new messages plus
+  a v4 regression pass in the probe5 shape. No live IPv6
+  traffic was forwarded; that remains ML-01 / Phase 6.
+
+### 10.3 Agent
+
+- `AclRule` prefixes are `(IpAddr, len)`; the wire form
+  is unchanged (the af flag already encoded the family,
+  the record stays 48 bytes). A plan ACL line with an
+  IPv6 prefix now parses and programs instead of being
+  silently dropped by the VPP target.
+- The multilink target attaches a policy on the arc(s)
+  its rules need: a rule set's families are computed from
+  its prefixes (an empty rule set keeps the historical
+  IPv4-only attach), both arcs are reconciled
+  independently, and a rule-set edit that changes family
+  moves the attach. The applied state records the v6
+  attach set beside the v4 one (defaulted, so older state
+  files load).
+- The ML-07 quality monitor probes a link's peer with
+  ICMPv6 echo (type 128/129) when the peer address is
+  IPv6, over a raw ICMPv6 socket (the kernel computes
+  the checksum, as the protocol requires); the IPv4 path
+  is untouched. A tunnel's monitor peer is derived from
+  its routing loopback by the translator's pairing rule,
+  which the extension generalises to IPv6 (the low bit of
+  the 128-bit address flips — the peer of a /127 pair),
+  so every tunnel type that renders for IPv4 renders a
+  v6 peer the same way; no tunnel type needed a counted
+  degradation.
+- The translator already carried IPv6 prefixes verbatim
+  into the plan's ACL/policy lines; with the targets
+  fixed, an IPv6 multilink rule now renders and programs
+  end to end instead of being noted away downstream.
+
+### 10.4 Kernel multilink
+
+A rule whose classification prefix is IPv6 steers in the
+`ip -6` rule/table space with the same discipline as
+IPv4: the same priority/table band, but slots allocated
+**per family** (the kernel's two rule spaces are
+independent, so a v4 rule and a v6 rule each take their
+family's slot 0; the band capacity is likewise per
+family). Selections only name links of the rule's own
+family, the override-default-route gate reads the main
+table's default route of the rule's family, and the
+fail-safe is unchanged (stale quality is never used;
+sustained reconcile failure retracts both families'
+bands). The persisted rule record gains a defaulted `v6`
+flag, so state written before the extension loads as the
+IPv4 set it was. The two standing kernel disclosures are
+unchanged and apply per family: load-balancing is ECMP
+(flow hash, not per-packet), and wan-rx rules have no
+route-level expression (counted, ED-07). Cradle steering
+remains unimplemented for both families (ED-08).
+
+### 10.5 What did not extend
+
+- Application identification (ED-11) rules remain
+  IPv4-only: the translator rejects a non-IPv4 rule
+  prefix with an explicit conversion error, as before.
+  That is a different verb family from multilink
+  policies and was not part of ML-02's scope.
+- Link monitors (ED-15) keep their IPv4 target lists;
+  their definitions come from the management side, whose
+  own shape is IPv4.

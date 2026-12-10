@@ -19,6 +19,14 @@
 //! section 2.5 dumps. Attaching a policy to an interface
 //! enables the feature on it; detaching the last one
 //! disables it.
+//!
+//! D6 (ML-02, patch 68) adds the IPv6 extension - beyond
+//! the original, whose fwabf is IPv4-only: the same node
+//! is also registered on the `ip6-unicast` arc (before
+//! `ip6-lookup`), and the packet path dispatches on the
+//! header's version nibble, so attachments, ACL matching,
+//! FIB lookups and counters all run per family while
+//! policies, links and quality stay shared.
 
 use vpp_plugin::vlib::{self, BufferIndex};
 use vpp_plugin::vppinfra::error::ErrorStack;
@@ -80,8 +88,9 @@ impl vlib::node::Node for FwabfNode {
     ) -> u16 {
         // SAFETY: the datapath walker upholds the buffer
         // invariants; its own preconditions (feature-arc
-        // invocation, buffers pointing at the IPv4 header)
-        // are the ones this registration guarantees.
+        // invocation, buffers pointing at the IP header of
+        // the arc's family) are the ones this registration
+        // guarantees.
         unsafe { datapath::run(vm, node, frame) }
     }
 }
@@ -91,6 +100,15 @@ vnet_feature_init! {
     arc_name: "ip4-unicast",
     node: FwabfNode,
     runs_before: ["ip4-lookup"],
+}
+
+// The IPv6 extension's registration: the same node on the
+// ip6-unicast arc, in the same ABF position.
+vnet_feature_init! {
+    identifier: FWABF_FEAT6,
+    arc_name: "ip6-unicast",
+    node: FwabfNode,
+    runs_before: ["ip6-lookup"],
 }
 
 #[vlib_init_function]

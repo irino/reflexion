@@ -29,11 +29,19 @@
 //! machinery (fed by the `fwabf quality` handlers) see live
 //! values. The plugin state lock is taken once per frame -
 //! see state.rs for why that is the D3 locking model.
+//!
+//! The node serves both unicast arcs (the ML-02 IPv6
+//! extension): the packet's family is read from the IP
+//! version nibble of the header at the buffer's current
+//! data, and everything downstream - the attached-policy
+//! set, the ACL match's 5-tuple family, the FIB lookup,
+//! the via-label and the counters - is that family's.
 
 use std::mem::MaybeUninit;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use arrayvec::ArrayVec;
-use ml_core::{Decision, FibInfo, LabelId, Policy};
+use ml_core::{Decision, Family, FibInfo, LabelId, Policy};
 
 use vpp_plugin::vlib::node::{FRAME_SIZE, FrameRef, NextNodes, NodeRuntimeRef};
 use vpp_plugin::vlib::{BufferRef, MainRef};
@@ -59,9 +67,9 @@ enum Next {
 ///
 /// The generic walker's preconditions: the frame carries
 /// valid buffer indices, and the node is invoked from the
-/// ip4-unicast feature arc (so buffers carry feature config
-/// indices and their current data points at the IPv4
-/// header).
+/// ip4-unicast or ip6-unicast feature arc (so buffers carry
+/// feature config indices and their current data points at
+/// the IP header of the arc's family).
 pub unsafe fn run(
     vm: &mut MainRef,
     node: &mut NodeRuntimeRef<FwabfNode>,
@@ -103,22 +111,41 @@ fn process_buffer(
     b0: &mut BufferRef<()>,
 ) -> Next {
     let rx_if: u32 = b0.vnet_buffer().rx_sw_if_index().into();
-    let policies = s.engine.attached_policies(rx_if);
+    // The packet's family: the version nibble of the IP
+    // header at the buffer's current data. The node serves
+    // both unicast arcs, and each arc guarantees its own
+    // family's header here.
+    // SAFETY: the arc guarantees at least an IP header at
+    // the current data; one byte is read.
+    let family = if unsafe { *b0.current_ptr_mut() } >> 4 == 6 {
+        Family::V6
+    } else {
+        Family::V4
+    };
+    let policies = s.engine.attached_policies(rx_if, family);
     if policies.is_empty() {
         return Next::Feature;
     }
     refresh_if_states(s, &policies);
 
-    // The destination address: the IPv4 header starts at
-    // the buffer's current data on this arc; the destination
-    // is at offset 16.
-    let mut dst = [0u8; 4];
-    // SAFETY: the arc guarantees at least an IPv4 header at
-    // the current data; 20 bytes are read at most.
-    unsafe {
-        std::ptr::copy_nonoverlapping(b0.current_ptr_mut().add(16), dst.as_mut_ptr(), 4);
-    }
-    let dst = std::net::Ipv4Addr::from(dst);
+    // The destination address: at offset 16 (4 bytes) in an
+    // IPv4 header, offset 24 (16 bytes) in an IPv6 header.
+    // SAFETY: the arc guarantees the family's full header
+    // at the current data; at most 40 bytes are read.
+    let dst: IpAddr = unsafe {
+        match family {
+            Family::V4 => {
+                let mut dst = [0u8; 4];
+                std::ptr::copy_nonoverlapping(b0.current_ptr_mut().add(16), dst.as_mut_ptr(), 4);
+                IpAddr::V4(Ipv4Addr::from(dst))
+            }
+            Family::V6 => {
+                let mut dst = [0u8; 16];
+                std::ptr::copy_nonoverlapping(b0.current_ptr_mut().add(24), dst.as_mut_ptr(), 16);
+                IpAddr::V6(Ipv6Addr::from(dst))
+            }
+        }
+    };
 
     for policy_id in policies {
         let Some(acl_index) = s.engine.policy(policy_id).map(|p| p.acl_index) else {
@@ -126,15 +153,20 @@ fn process_buffer(
         };
         let matched = match acl_index {
             None => true,
-            Some(_) => acl_matches(s, policy_id, b0),
+            Some(_) => acl_matches(s, policy_id, b0, family),
         };
         if !matched {
             continue;
         }
 
-        let (is_default_route, egress) = shim::fib_lookup(rx_if, dst).unwrap_or((false, None));
-        let via_label = egress.and_then(|e| via_label(s, policy_id, e));
+        let fib_result = match dst {
+            IpAddr::V4(dst4) => shim::fib_lookup(rx_if, dst4),
+            IpAddr::V6(dst6) => shim::fib_lookup6(rx_if, dst6),
+        };
+        let (is_default_route, egress) = fib_result.unwrap_or((false, None));
+        let via_label = egress.and_then(|e| via_label(s, policy_id, e, family));
         let fib = FibInfo {
+            family,
             is_default_route,
             via_label,
         };
@@ -177,32 +209,33 @@ fn process_buffer(
 /// an explicit non-match, and a policy whose ACL does not
 /// exist never matches (the ACL plugin's own semantics for
 /// policy use).
-fn acl_matches(s: &PluginState, policy_id: u32, b0: &mut BufferRef<()>) -> bool {
+fn acl_matches(s: &PluginState, policy_id: u32, b0: &mut BufferRef<()>, family: Family) -> bool {
     if !s.acl_ready {
         return false;
     }
     let Some(&lc) = s.acl_contexts.get(&policy_id) else {
         return false;
     };
-    // SAFETY: b0 is a valid buffer on the ip4-unicast arc,
-    // so its current data points at the IPv4 header - the
-    // shim's precondition.
-    let action = unsafe { shim::acl_match(lc, b0.as_ptr()) };
+    // SAFETY: b0 is a valid buffer on the family's unicast
+    // arc, so its current data points at the family's IP
+    // header - the shim's precondition.
+    let action = unsafe { shim::acl_match(lc, b0.as_ptr(), family == Family::V6) };
     action == Some(shim::ACL_ACTION_PERMIT)
 }
 
 /// The label whose link the FIB result egresses through:
 /// the first label of the policy (in group order) carried
-/// by a link on the egress interface, when there is one.
-fn via_label(s: &PluginState, policy_id: u32, egress_if: u32) -> Option<LabelId> {
+/// by a link of the packet's family on the egress
+/// interface, when there is one.
+fn via_label(s: &PluginState, policy_id: u32, egress_if: u32, family: Family) -> Option<LabelId> {
     let policy: &Policy = s.engine.policy(policy_id)?;
     for group in &policy.groups {
         for &label in &group.labels {
-            let carried = s
-                .engine
-                .links()
-                .iter()
-                .any(|l| l.if_index == egress_if && l.labels.contains(&label));
+            let carried = s.engine.links().iter().any(|l| {
+                l.if_index == egress_if
+                    && Family::of(l.next_hop) == family
+                    && l.labels.contains(&label)
+            });
             if carried {
                 return Some(label);
             }

@@ -5,9 +5,9 @@
 //! control-plane operations as the CLI ([`crate::control`]),
 //! so the two surfaces cannot drift apart.
 
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use ml_core::{Fallback, Group, GroupOrder, Metric, Policy, Requirement};
+use ml_core::{Fallback, Family, Group, GroupOrder, Metric, Policy, Requirement};
 use vpp_plugin::vlib::BarrierHeldMainRef;
 use vpp_plugin::vlibapi;
 use vpp_plugin::vnet::error::VNET_ERR_INVALID_ARGUMENT;
@@ -61,7 +61,22 @@ impl Handlers for ApiHandler {
         // SAFETY: the message carries label_count label IDs;
         // the generated accessor bounds the slice by it.
         let labels: Vec<u8> = unsafe { mp.labels() }.to_vec();
-        let next_hop = Ipv4Addr::from(mp.next_hop.address);
+        let next_hop = IpAddr::V4(Ipv4Addr::from(mp.next_hop.address));
+        let r = if mp.is_add {
+            control::add_link(labels, next_hop, mp.sw_if_index)
+        } else {
+            control::del_link(labels, next_hop, mp.sw_if_index)
+        };
+        to_api(r, Default::default())
+    }
+
+    unsafe fn fwabf_link6_add_del(
+        _vm: &BarrierHeldMainRef,
+        mp: &FwabfLink6AddDel,
+    ) -> Result<vlibapi::Message<FwabfLink6AddDelReply>, i32> {
+        // SAFETY: as for fwabf_link_add_del.
+        let labels: Vec<u8> = unsafe { mp.labels() }.to_vec();
+        let next_hop = IpAddr::V6(Ipv6Addr::from(mp.next_hop.address));
         let r = if mp.is_add {
             control::add_link(labels, next_hop, mp.sw_if_index)
         } else {
@@ -120,9 +135,21 @@ impl Handlers for ApiHandler {
         mp: &FwabfAttachAddDel,
     ) -> Result<vlibapi::Message<FwabfAttachAddDelReply>, i32> {
         let r = if mp.is_add {
-            control::attach(vm, mp.sw_if_index, mp.policy_id, mp.priority)
+            control::attach(vm, mp.sw_if_index, mp.policy_id, mp.priority, Family::V4)
         } else {
-            control::detach(vm, mp.sw_if_index, mp.policy_id)
+            control::detach(vm, mp.sw_if_index, mp.policy_id, Family::V4)
+        };
+        to_api(r, Default::default())
+    }
+
+    fn fwabf_attach6_add_del(
+        vm: &BarrierHeldMainRef,
+        mp: &FwabfAttach6AddDel,
+    ) -> Result<vlibapi::Message<FwabfAttach6AddDelReply>, i32> {
+        let r = if mp.is_add {
+            control::attach(vm, mp.sw_if_index, mp.policy_id, mp.priority, Family::V6)
+        } else {
+            control::detach(vm, mp.sw_if_index, mp.policy_id, Family::V6)
         };
         to_api(r, Default::default())
     }
@@ -231,6 +258,82 @@ impl Handlers for ApiHandler {
         mp: &FwabfLabelResetStats,
     ) -> Result<vlibapi::Message<FwabfLabelResetStatsReply>, i32> {
         with_state(|s| s.engine.reset_label_stats(mp.label_id));
+        Ok(Default::default())
+    }
+
+    fn fwabf_policy6_dump(
+        _vm: &BarrierHeldMainRef,
+        mp: &FwabfPolicy6Dump,
+        mut stream: vlibapi::Stream<FwabfPolicy6Details>,
+    ) {
+        let rows: Vec<(u32, ml_core::PolicyStats)> = with_state(|s| {
+            s.policy_ids
+                .iter()
+                .map(|&id| (id, s.engine.policy_stats6(id)))
+                .collect()
+        });
+        for (policy_id, st) in rows {
+            // SAFETY: as for fwabf_policy_dump.
+            unsafe {
+                stream.send_message(
+                    FwabfPolicy6Details {
+                        context: mp.context,
+                        policy_id,
+                        matched: st.matched,
+                        applied: st.applied,
+                        dropped: st.dropped,
+                        fallback: st.fallback,
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
+        }
+    }
+
+    fn fwabf_label6_dump(
+        _vm: &BarrierHeldMainRef,
+        mp: &FwabfLabel6Dump,
+        mut stream: vlibapi::Stream<FwabfLabel6Details>,
+    ) {
+        let rows = with_state(|s| s.engine.label_dump6());
+        for (label_id, ifs, st) in rows {
+            let mut sw_if_indexes = [0u32; 16];
+            let n = ifs.len().min(sw_if_indexes.len());
+            sw_if_indexes[..n].copy_from_slice(&ifs[..n]);
+            // SAFETY: as for fwabf_label_dump.
+            unsafe {
+                stream.send_message(
+                    FwabfLabel6Details {
+                        context: mp.context,
+                        label_id,
+                        sw_if_index_count: n as u8,
+                        sw_if_indexes,
+                        hits: st.hits,
+                        misses: st.misses,
+                        enforced_hits: st.enforced_hits,
+                        enforced_misses: st.enforced_misses,
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
+        }
+    }
+
+    fn fwabf_policy6_reset_stats(
+        _vm: &BarrierHeldMainRef,
+        mp: &FwabfPolicy6ResetStats,
+    ) -> Result<vlibapi::Message<FwabfPolicy6ResetStatsReply>, i32> {
+        with_state(|s| s.engine.reset_policy_stats6(mp.policy_id));
+        Ok(Default::default())
+    }
+
+    fn fwabf_label6_reset_stats(
+        _vm: &BarrierHeldMainRef,
+        mp: &FwabfLabel6ResetStats,
+    ) -> Result<vlibapi::Message<FwabfLabel6ResetStatsReply>, i32> {
+        with_state(|s| s.engine.reset_label_stats6(mp.label_id));
         Ok(Default::default())
     }
 }

@@ -19,7 +19,7 @@
 //! many-core workers ever becomes a concern.
 
 use std::collections::{BTreeSet, HashMap};
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 use std::sync::{LazyLock, Mutex};
 
 use ml_core::{Engine, Quality, Rng};
@@ -30,7 +30,9 @@ use crate::shim::LinkDpo;
 /// link triple, so a decision's link index resolves to its
 /// DPO without a parallel ordering to keep in sync (link
 /// indexes shift when a link is deleted; triples do not).
-pub type LinkKey = (Vec<u8>, Ipv4Addr, u32);
+/// The next hop is an `IpAddr`: a link's family is its
+/// next hop's family.
+pub type LinkKey = (Vec<u8>, IpAddr, u32);
 
 pub struct PluginState {
     pub engine: Engine,
@@ -41,9 +43,14 @@ pub struct PluginState {
     /// policies in a map without an enumeration accessor, so
     /// the plugin tracks the ID set itself for dumps.
     pub policy_ids: BTreeSet<u32>,
-    /// Interfaces with at least one attached policy (the
-    /// feature is enabled exactly on these).
+    /// Interfaces with at least one policy attached on the
+    /// ip4 arc (the feature is enabled exactly on these).
     pub attach_ifs: BTreeSet<u32>,
+    /// Interfaces with at least one policy attached on the
+    /// ip6 arc (the IPv6 extension's counterpart of
+    /// `attach_ifs`; the feature is enabled per arc, so the
+    /// two sets are independent).
+    pub attach6_ifs: BTreeSet<u32>,
     /// Last quality values fed per interface, so the CLI's
     /// partial `fwabf quality` updates can merge with what
     /// the monitors reported before.
@@ -74,6 +81,7 @@ impl PluginState {
             rng: Rng::new(seed),
             policy_ids: BTreeSet::new(),
             attach_ifs: BTreeSet::new(),
+            attach6_ifs: BTreeSet::new(),
             quality: HashMap::new(),
             link_dpos: HashMap::new(),
             acl_contexts: HashMap::new(),

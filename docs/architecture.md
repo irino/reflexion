@@ -260,7 +260,11 @@ traffic across labelled paths. The architecture:
   each group has its own selection order (priority /
   load-balancing / link-quality) — with a policy-level
   fallback (by-destination or drop) and a default-route
-  override gate. Policies attach to interfaces (IPv4 only).
+  override gate. Policies attach to interfaces per
+  address family: on the IPv4 arc for rules with IPv4
+  prefixes, and — as a reflexion extension beyond the
+  original, which is IPv4-only (ML-02) — on the IPv6 arc
+  for rules with IPv6 prefixes.
 - **Quality selection is threshold eligibility** (there is no
   score mode): a policy carries a service-class profile; a
   link is eligible while its smoothed loss / RTT / jitter are
@@ -273,7 +277,9 @@ traffic across labelled paths. The architecture:
   `fwabf quality-requirements` surface; the management side
   stays threshold-free.
 - **The plugin is a VPP feature node** (`reflexion-fwabf`) on
-  the `ip4-unicast` arc before `ip4-lookup`; its CLI and
+  the `ip4-unicast` arc before `ip4-lookup`, and — for the
+  IPv6 extension — on the `ip6-unicast` arc before
+  `ip6-lookup`; its CLI and
   binary API are fwabf-compatible, so the original agent's CLI
   fixtures serve as golden tests, and its statistics keep the
   original shapes (policy matched/applied/dropped/fallback;
@@ -292,8 +298,10 @@ traffic across labelled paths. The architecture:
   packets as the plugin does; the difference is documented
   wherever the policy is described. wan-rx attach is not
   expressible at route level and degrades to a counted note.
-  Cradle has no multilink form: its eBPF forwarding never
-  consults kernel policy routes.
+  IPv6 rules steer the same way in the `ip -6` rule/table
+  space, with band slots allocated per family. Cradle has
+  no multilink form: its eBPF forwarding never consults
+  kernel policy routes.
 
 The full specification is
 `docs/edge/phase5/phase5-multilink-node-design.md`.

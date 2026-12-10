@@ -23,21 +23,47 @@
 //! [`Engine::replace_requirements`].
 
 use std::collections::HashMap;
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 
 /// A path-label ID. The agent allocates names to IDs; the
 /// data plane only ever sees IDs (design section 2.1).
 pub type LabelId = u8;
 
+/// An address family. The original fwabf is IPv4-only;
+/// IPv6 support is a reflexion extension (ML-02, patch
+/// 68), so the family is carried explicitly wherever the
+/// two families' state must not mix: attachments are
+/// per-family (a policy attaches on the ip4 arc, the ip6
+/// arc, or both), counters are kept per family, and a
+/// packet is only ever steered over a link whose next
+/// hop is of the packet's own family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Family {
+    V4,
+    V6,
+}
+
+impl Family {
+    /// The family of an address.
+    pub fn of(addr: IpAddr) -> Self {
+        if addr.is_ipv6() {
+            Family::V6
+        } else {
+            Family::V4
+        }
+    }
+}
+
 /// One link: the triple *(label ID set, next hop, VPP
 /// interface)* of design section 2.1. Links are identified
 /// by their position in programming order; [`Engine::links`]
 /// exposes the table and [`Decision::Forward`] refers to a
-/// link by that index.
+/// link by that index. The next hop's family is the link's
+/// family: a link carries traffic of its own family only.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Link {
     pub labels: Vec<LabelId>,
-    pub next_hop: Ipv4Addr,
+    pub next_hop: IpAddr,
     pub if_index: u32,
 }
 
@@ -280,10 +306,15 @@ pub struct LabelStats {
 }
 
 /// The FIB disposition of a packet's destination, as
-/// computed by the plugin's own IPv4 FIB lookup (design
-/// section 3 step 2).
+/// computed by the plugin's own FIB lookup in the
+/// packet's family (design section 3 step 2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FibInfo {
+    /// The packet's address family. Only links whose
+    /// next hop is of this family are steering
+    /// candidates, and the decision's counters are
+    /// recorded in this family's buckets.
+    pub family: Family,
     /// The FIB result is a default route.
     pub is_default_route: bool,
     /// The label whose link the default route egresses
@@ -367,10 +398,10 @@ pub struct Engine {
     ifs: HashMap<u32, IfState>,
     links: Vec<Link>,
     policies: HashMap<u32, Policy>,
-    policy_stats: HashMap<u32, PolicyStats>,
-    label_stats: HashMap<LabelId, LabelStats>,
-    /// (interface, policy, priority) attachments.
-    attach: Vec<(u32, u32, u32)>,
+    policy_stats: HashMap<(u32, Family), PolicyStats>,
+    label_stats: HashMap<(LabelId, Family), LabelStats>,
+    /// (interface, policy, priority, family) attachments.
+    attach: Vec<(u32, u32, u32, Family)>,
     requirements: Requirements,
     /// Eligibility hysteresis, keyed by (policy, link).
     eligibility: HashMap<(u32, usize), Eligibility>,
@@ -457,11 +488,14 @@ impl Engine {
             .collect()
     }
 
-    /// The first usable link carrying `label`, if any.
-    fn first_usable_link(&self, label: LabelId) -> Option<usize> {
-        self.links_of(label)
-            .into_iter()
-            .find(|&idx| self.if_usable(self.links[idx].if_index))
+    /// The first usable link carrying `label` whose next
+    /// hop is of `family`, if any. A link only ever
+    /// carries traffic of its own family.
+    fn first_usable_link(&self, label: LabelId, family: Family) -> Option<usize> {
+        self.links_of(label).into_iter().find(|&idx| {
+            Family::of(self.links[idx].next_hop) == family
+                && self.if_usable(self.links[idx].if_index)
+        })
     }
 
     // ---- policies and attach --------------------------------
@@ -470,10 +504,12 @@ impl Engine {
     /// Counters survive a re-add, as the original's do
     /// (they are reset only by the reset-stats call).
     pub fn add_policy(&mut self, policy: Policy) {
-        self.policy_stats.entry(policy.id).or_default();
-        for group in &policy.groups {
-            for label in &group.labels {
-                self.label_stats.entry(*label).or_default();
+        for family in [Family::V4, Family::V6] {
+            self.policy_stats.entry((policy.id, family)).or_default();
+            for group in &policy.groups {
+                for label in &group.labels {
+                    self.label_stats.entry((*label, family)).or_default();
+                }
             }
         }
         self.policies.insert(policy.id, policy);
@@ -482,7 +518,7 @@ impl Engine {
     /// Removes a policy (`fwabf policy del`) and its
     /// attachments. Counters are kept for a final dump.
     pub fn del_policy(&mut self, id: u32) -> bool {
-        self.attach.retain(|&(_, pid, _)| pid != id);
+        self.attach.retain(|&(_, pid, _, _)| pid != id);
         self.eligibility.retain(|&(pid, _), _| pid != id);
         self.policies.remove(&id).is_some()
     }
@@ -492,32 +528,38 @@ impl Engine {
     }
 
     /// Attaches a policy to an interface with a priority
-    /// (`fwabf attach ip4 add`); re-attaching the same
-    /// (interface, policy) pair replaces its priority.
-    pub fn attach(&mut self, if_index: u32, policy_id: u32, priority: u32) {
-        self.detach(if_index, policy_id);
-        self.attach.push((if_index, policy_id, priority));
+    /// in one address family (`fwabf attach ip4 add` /
+    /// `fwabf attach ip6 add`); re-attaching the same
+    /// (interface, policy, family) triple replaces its
+    /// priority. The two families attach independently:
+    /// a policy may sit on the ip4 arc, the ip6 arc, or
+    /// both.
+    pub fn attach(&mut self, if_index: u32, policy_id: u32, priority: u32, family: Family) {
+        self.detach(if_index, policy_id, family);
+        self.attach.push((if_index, policy_id, priority, family));
     }
 
-    /// Detaches a policy from an interface (`fwabf attach
-    /// ip4 del`); false when it was not attached.
-    pub fn detach(&mut self, if_index: u32, policy_id: u32) -> bool {
+    /// Detaches a policy from an interface in one family
+    /// (`fwabf attach ip4 del` / `fwabf attach ip6 del`);
+    /// false when it was not attached in that family.
+    pub fn detach(&mut self, if_index: u32, policy_id: u32, family: Family) -> bool {
         let before = self.attach.len();
         self.attach
-            .retain(|&(i, pid, _)| !(i == if_index && pid == policy_id));
+            .retain(|&(i, pid, _, f)| !(i == if_index && pid == policy_id && f == family));
         self.attach.len() != before
     }
 
-    /// The policies attached to an interface, in evaluation
-    /// order (ascending priority; ties keep attach order).
-    /// The plugin tries each policy's ACL in this order;
-    /// the first match is decided by [`Engine::decide`].
-    pub fn attached_policies(&self, if_index: u32) -> Vec<u32> {
+    /// The policies attached to an interface in one
+    /// family, in evaluation order (ascending priority;
+    /// ties keep attach order). The plugin tries each
+    /// policy's ACL in this order; the first match is
+    /// decided by [`Engine::decide`].
+    pub fn attached_policies(&self, if_index: u32, family: Family) -> Vec<u32> {
         let mut attached: Vec<(u32, u32)> = self
             .attach
             .iter()
-            .filter(|&&(i, _, _)| i == if_index)
-            .map(|&(_, pid, prio)| (prio, pid))
+            .filter(|&&(i, _, _, f)| i == if_index && f == family)
+            .map(|&(_, pid, prio, _)| (prio, pid))
             .collect();
         attached.sort_by_key(|&(prio, _)| prio);
         attached.into_iter().map(|(_, pid)| pid).collect()
@@ -546,20 +588,73 @@ impl Engine {
 
     // ---- statistics ------------------------------------------
 
+    /// A policy's IPv4 counters (the `fwabf_policy_dump`
+    /// shape of design 2.5).
     pub fn policy_stats(&self, id: u32) -> PolicyStats {
-        self.policy_stats.get(&id).copied().unwrap_or_default()
+        self.policy_stats_in(id, Family::V4)
     }
 
+    /// A policy's IPv6 counters (the `fwabf_policy6_dump`
+    /// shape; the IPv6 extension of design 2.5).
+    pub fn policy_stats6(&self, id: u32) -> PolicyStats {
+        self.policy_stats_in(id, Family::V6)
+    }
+
+    /// A policy's counters in one family.
+    pub fn policy_stats_in(&self, id: u32, family: Family) -> PolicyStats {
+        self.policy_stats
+            .get(&(id, family))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// A label's IPv4 counters (the `fwabf_label_dump`
+    /// shape of design 2.5).
     pub fn label_stats(&self, label: LabelId) -> LabelStats {
-        self.label_stats.get(&label).copied().unwrap_or_default()
+        self.label_stats_in(label, Family::V4)
     }
 
-    /// The label dump of design 2.5: for every label with
-    /// counters or links, its `sw_if_index` list (from the
-    /// links carrying it) and its counters.
+    /// A label's IPv6 counters (the `fwabf_label6_dump`
+    /// shape; the IPv6 extension of design 2.5).
+    pub fn label_stats6(&self, label: LabelId) -> LabelStats {
+        self.label_stats_in(label, Family::V6)
+    }
+
+    /// A label's counters in one family.
+    pub fn label_stats_in(&self, label: LabelId, family: Family) -> LabelStats {
+        self.label_stats
+            .get(&(label, family))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// The IPv4 label dump of design 2.5: for every label
+    /// with IPv4 counters or IPv4 links, its `sw_if_index`
+    /// list (from the IPv4 links carrying it) and its
+    /// IPv4 counters.
     pub fn label_dump(&self) -> Vec<(LabelId, Vec<u32>, LabelStats)> {
-        let mut labels: Vec<LabelId> = self.label_stats.keys().copied().collect();
+        self.label_dump_in(Family::V4)
+    }
+
+    /// The IPv6 label dump: the same shape as
+    /// [`Engine::label_dump`], over the IPv6 counters and
+    /// links.
+    pub fn label_dump6(&self) -> Vec<(LabelId, Vec<u32>, LabelStats)> {
+        self.label_dump_in(Family::V6)
+    }
+
+    /// The label dump of one family.
+    pub fn label_dump_in(&self, family: Family) -> Vec<(LabelId, Vec<u32>, LabelStats)> {
+        let mut labels: Vec<LabelId> = self
+            .label_stats
+            .keys()
+            .filter(|&&(_, f)| f == family)
+            .map(|&(label, _)| label)
+            .collect();
         for link in &self.links {
+            if Family::of(link.next_hop) != family {
+                continue;
+            }
             for label in &link.labels {
                 if !labels.contains(label) {
                     labels.push(*label);
@@ -573,21 +668,44 @@ impl Engine {
                 let ifs = self
                     .links_of(label)
                     .into_iter()
+                    .filter(|&idx| Family::of(self.links[idx].next_hop) == family)
                     .map(|idx| self.links[idx].if_index)
                     .collect();
-                (label, ifs, self.label_stats(label))
+                (label, ifs, self.label_stats_in(label, family))
             })
             .collect()
     }
 
+    /// Resets a policy's IPv4 counters.
     pub fn reset_policy_stats(&mut self, id: u32) {
-        if let Some(stats) = self.policy_stats.get_mut(&id) {
+        self.reset_policy_stats_in(id, Family::V4);
+    }
+
+    /// Resets a policy's IPv6 counters.
+    pub fn reset_policy_stats6(&mut self, id: u32) {
+        self.reset_policy_stats_in(id, Family::V6);
+    }
+
+    /// Resets a policy's counters in one family.
+    pub fn reset_policy_stats_in(&mut self, id: u32, family: Family) {
+        if let Some(stats) = self.policy_stats.get_mut(&(id, family)) {
             *stats = PolicyStats::default();
         }
     }
 
+    /// Resets a label's IPv4 counters.
     pub fn reset_label_stats(&mut self, label: LabelId) {
-        if let Some(stats) = self.label_stats.get_mut(&label) {
+        self.reset_label_stats_in(label, Family::V4);
+    }
+
+    /// Resets a label's IPv6 counters.
+    pub fn reset_label_stats6(&mut self, label: LabelId) {
+        self.reset_label_stats_in(label, Family::V6);
+    }
+
+    /// Resets a label's counters in one family.
+    pub fn reset_label_stats_in(&mut self, label: LabelId, family: Family) {
+        if let Some(stats) = self.label_stats.get_mut(&(label, family)) {
             *stats = LabelStats::default();
         }
     }
@@ -624,7 +742,11 @@ impl Engine {
             Some(policy) => policy.clone(),
             None => return Decision::ByDestination,
         };
-        self.policy_stats.entry(policy_id).or_default().matched += 1;
+        let family = fib.family;
+        self.policy_stats
+            .entry((policy_id, family))
+            .or_default()
+            .matched += 1;
 
         // Step 2: the override-default-route gate.
         let mut enforced = false;
@@ -636,7 +758,10 @@ impl Engine {
                 if policy.override_default_route {
                     enforced = true;
                 } else {
-                    self.policy_stats.entry(policy_id).or_default().fallback += 1;
+                    self.policy_stats
+                        .entry((policy_id, family))
+                        .or_default()
+                        .fallback += 1;
                     return Decision::ByDestination;
                 }
             }
@@ -652,10 +777,11 @@ impl Engine {
 
         for &gi in &group_order {
             let group = &policy.groups[gi];
-            if let Some((label, link)) = self.select_in_group(&policy, group, rng, enforced) {
-                let stats = self.policy_stats.entry(policy_id).or_default();
+            if let Some((label, link)) = self.select_in_group(&policy, group, rng, enforced, family)
+            {
+                let stats = self.policy_stats.entry((policy_id, family)).or_default();
                 stats.applied += 1;
-                let lstats = self.label_stats.entry(label).or_default();
+                let lstats = self.label_stats.entry((label, family)).or_default();
                 lstats.hits += 1;
                 if enforced {
                     lstats.enforced_hits += 1;
@@ -667,11 +793,17 @@ impl Engine {
         // Step 5: the policy fallback.
         match policy.fallback {
             Fallback::ByDestination => {
-                self.policy_stats.entry(policy_id).or_default().fallback += 1;
+                self.policy_stats
+                    .entry((policy_id, family))
+                    .or_default()
+                    .fallback += 1;
                 Decision::ByDestination
             }
             Fallback::Drop => {
-                self.policy_stats.entry(policy_id).or_default().dropped += 1;
+                self.policy_stats
+                    .entry((policy_id, family))
+                    .or_default()
+                    .dropped += 1;
                 Decision::Drop
             }
         }
@@ -686,13 +818,14 @@ impl Engine {
         group: &Group,
         rng: &mut Rng,
         enforced: bool,
+        family: Family,
     ) -> Option<(LabelId, usize)> {
         match group.order {
             GroupOrder::Priority => {
                 for &label in &group.labels {
-                    match self.first_usable_link(label) {
+                    match self.first_usable_link(label, family) {
                         Some(link) => return Some((label, link)),
-                        None => self.count_miss(label, enforced),
+                        None => self.count_miss(label, enforced, family),
                     }
                 }
                 None
@@ -702,21 +835,21 @@ impl Engine {
                     .labels
                     .iter()
                     .copied()
-                    .filter(|&label| self.first_usable_link(label).is_some())
+                    .filter(|&label| self.first_usable_link(label, family).is_some())
                     .collect();
                 if usable.is_empty() {
                     // The group was tried and yielded
                     // nothing: every label missed.
                     for &label in &group.labels {
-                        self.count_miss(label, enforced);
+                        self.count_miss(label, enforced, family);
                     }
                     return None;
                 }
                 let label = usable[rng.below(usable.len())];
-                let link = self.first_usable_link(label).unwrap();
+                let link = self.first_usable_link(label, family).unwrap();
                 Some((label, link))
             }
-            GroupOrder::LinkQuality => self.select_by_quality(policy, group, enforced),
+            GroupOrder::LinkQuality => self.select_by_quality(policy, group, enforced, family),
         }
     }
 
@@ -731,6 +864,7 @@ impl Engine {
         policy: &Policy,
         group: &Group,
         enforced: bool,
+        family: Family,
     ) -> Option<(LabelId, usize)> {
         let profile = self.requirements.get(&policy.class);
         // Candidate link per label: its best usable link
@@ -741,10 +875,13 @@ impl Engine {
             let usable: Vec<usize> = self
                 .links_of(label)
                 .into_iter()
-                .filter(|&idx| self.if_usable(self.links[idx].if_index))
+                .filter(|&idx| {
+                    Family::of(self.links[idx].next_hop) == family
+                        && self.if_usable(self.links[idx].if_index)
+                })
                 .collect();
             if usable.is_empty() {
-                self.count_miss(label, enforced);
+                self.count_miss(label, enforced, family);
                 continue;
             }
             let mut best: Option<(usize, bool)> = None;
@@ -803,8 +940,8 @@ impl Engine {
         Some((label, idx))
     }
 
-    fn count_miss(&mut self, label: LabelId, enforced: bool) {
-        let stats = self.label_stats.entry(label).or_default();
+    fn count_miss(&mut self, label: LabelId, enforced: bool, family: Family) {
+        let stats = self.label_stats.entry((label, family)).or_default();
         stats.misses += 1;
         if enforced {
             stats.enforced_misses += 1;
@@ -816,7 +953,7 @@ impl Engine {
 mod tests {
     use super::*;
 
-    fn ip(s: &str) -> Ipv4Addr {
+    fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
     }
 
@@ -837,8 +974,16 @@ mod tests {
 
     fn fib() -> FibInfo {
         FibInfo {
+            family: Family::V4,
             is_default_route: false,
             via_label: None,
+        }
+    }
+
+    fn fib6() -> FibInfo {
+        FibInfo {
+            family: Family::V6,
+            ..fib()
         }
     }
 
@@ -920,6 +1065,7 @@ mod tests {
         let mut e = three_links();
         e.add_policy(Policy::new(1, vec![group(GroupOrder::Priority, &[1])]));
         let default_via_other = FibInfo {
+            family: Family::V4,
             is_default_route: true,
             via_label: Some(9),
         };
@@ -933,6 +1079,7 @@ mod tests {
         // A default route via one of the policy's own
         // labels is not gated.
         let default_via_own = FibInfo {
+            family: Family::V4,
             is_default_route: true,
             via_label: Some(1),
         };
@@ -950,6 +1097,7 @@ mod tests {
         policy.override_default_route = true;
         e.add_policy(policy);
         let default_via_other = FibInfo {
+            family: Family::V4,
             is_default_route: true,
             via_label: None,
         };
@@ -1307,8 +1455,8 @@ mod tests {
                 group(GroupOrder::Priority, &[3]),
             ],
         ));
-        e.attach(100, 7, 10);
-        assert_eq!(e.attached_policies(100), vec![7]);
+        e.attach(100, 7, 10, Family::V4);
+        assert_eq!(e.attached_policies(100, Family::V4), vec![7]);
         let mut rng = Rng::new(1);
         e.decide(7, fib(), &mut rng);
         e.decide(7, fib(), &mut rng);
@@ -1337,12 +1485,12 @@ mod tests {
         let mut e = three_links();
         e.add_policy(Policy::new(1, vec![group(GroupOrder::Priority, &[1])]));
         e.add_policy(Policy::new(2, vec![group(GroupOrder::Priority, &[2])]));
-        e.attach(100, 1, 20);
-        e.attach(100, 2, 5);
-        assert_eq!(e.attached_policies(100), vec![2, 1]);
-        assert!(e.detach(100, 2));
-        assert_eq!(e.attached_policies(100), vec![1]);
-        assert!(!e.detach(100, 2));
+        e.attach(100, 1, 20, Family::V4);
+        e.attach(100, 2, 5, Family::V4);
+        assert_eq!(e.attached_policies(100, Family::V4), vec![2, 1]);
+        assert!(e.detach(100, 2, Family::V4));
+        assert_eq!(e.attached_policies(100, Family::V4), vec![1]);
+        assert!(!e.detach(100, 2, Family::V4));
     }
 
     #[test]
@@ -1372,6 +1520,86 @@ mod tests {
         assert!(e.del_link(&link(&[1], 10)));
         assert!(!e.del_link(&link(&[1], 10)));
         assert!(e.links().is_empty());
+    }
+
+    fn link6(labels: &[u8], if_index: u32) -> Link {
+        Link {
+            labels: labels.to_vec(),
+            next_hop: ip("::"),
+            if_index,
+        }
+    }
+
+    #[test]
+    fn ipv6_packets_steer_only_over_ipv6_links() {
+        let mut e = Engine::new();
+        for if_index in [10, 11] {
+            e.set_interface_state(if_index, true, true);
+        }
+        // Label 1 rides an IPv4 link, label 2 an IPv6 one;
+        // the policy lists label 1 first.
+        e.add_link(link(&[1], 10));
+        e.add_link(link6(&[2], 11));
+        e.add_policy(Policy::new(1, vec![group(GroupOrder::Priority, &[1, 2])]));
+        let mut rng = Rng::new(1);
+        // An IPv6 packet skips the IPv4 link (a v6-bucket
+        // miss for label 1) and forwards over the v6 link.
+        assert_eq!(
+            e.decide(1, fib6(), &mut rng),
+            Decision::Forward { label: 2, link: 1 }
+        );
+        assert_eq!(e.label_stats6(1).misses, 1);
+        assert_eq!(e.label_stats6(2).hits, 1);
+        assert_eq!(e.policy_stats6(1).matched, 1);
+        assert_eq!(e.policy_stats6(1).applied, 1);
+        // The IPv4 counters are untouched by the v6 packet.
+        assert_eq!(e.policy_stats(1).matched, 0);
+        assert_eq!(e.label_stats(1).misses, 0);
+        // An IPv4 packet takes label 1 as before.
+        assert_eq!(
+            e.decide(1, fib(), &mut rng),
+            Decision::Forward { label: 1, link: 0 }
+        );
+        assert_eq!(e.label_stats(1).hits, 1);
+        assert_eq!(e.policy_stats(1).matched, 1);
+    }
+
+    #[test]
+    fn attach_is_per_family() {
+        let mut e = Engine::new();
+        e.attach(100, 7, 10, Family::V4);
+        e.attach(100, 7, 20, Family::V6);
+        assert_eq!(e.attached_policies(100, Family::V4), vec![7]);
+        assert_eq!(e.attached_policies(100, Family::V6), vec![7]);
+        // Re-attaching in one family replaces only that
+        // family's priority.
+        e.attach(100, 7, 5, Family::V6);
+        assert_eq!(e.attached_policies(100, Family::V4), vec![7]);
+        // Detaching in one family leaves the other alone.
+        assert!(e.detach(100, 7, Family::V4));
+        assert!(e.attached_policies(100, Family::V4).is_empty());
+        assert_eq!(e.attached_policies(100, Family::V6), vec![7]);
+        // Deleting the policy clears both families.
+        e.add_policy(Policy::new(7, vec![]));
+        e.attach(100, 7, 10, Family::V4);
+        assert!(e.del_policy(7));
+        assert!(e.attached_policies(100, Family::V4).is_empty());
+        assert!(e.attached_policies(100, Family::V6).is_empty());
+    }
+
+    #[test]
+    fn label_dumps_are_split_by_family() {
+        let mut e = Engine::new();
+        e.add_link(link(&[1], 10));
+        e.add_link(link6(&[1], 11));
+        let dump4 = e.label_dump();
+        assert_eq!(dump4.len(), 1);
+        assert_eq!(dump4[0].0, 1);
+        assert_eq!(dump4[0].1, vec![10]);
+        let dump6 = e.label_dump6();
+        assert_eq!(dump6.len(), 1);
+        assert_eq!(dump6[0].0, 1);
+        assert_eq!(dump6[0].1, vec![11]);
     }
 
     #[test]

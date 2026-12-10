@@ -6720,10 +6720,15 @@ fn ml_labels_of(obj: &Value) -> Vec<String> {
 
 /// The tunnel peer of a routing loopback address: the
 /// original computes it as the address XOR 0.0.0.1.
-/// `None` when the address is not an IPv4 CIDR.
+/// The ML-02 extension applies the same pairing to
+/// IPv6 loopbacks (the low bit of the 128-bit address
+/// flips — the peer of a /127 pair). `None` when the
+/// address is not an IP CIDR of either family.
 fn tunnel_peer(addr: &str) -> Option<String> {
-    let ip: std::net::Ipv4Addr = strip_prefix(addr).parse().ok()?;
-    Some(std::net::Ipv4Addr::from(u32::from(ip) ^ 1).to_string())
+    match strip_prefix(addr).parse::<std::net::IpAddr>().ok()? {
+        std::net::IpAddr::V4(ip) => Some(std::net::Ipv4Addr::from(u32::from(ip) ^ 1).to_string()),
+        std::net::IpAddr::V6(ip) => Some(std::net::Ipv6Addr::from(u128::from(ip) ^ 1).to_string()),
+    }
 }
 
 fn acl_protocols(dst: &Value) -> Vec<Option<u16>> {
@@ -8588,6 +8593,53 @@ mod tests {
             "{:?}",
             plan.notes
         );
+    }
+
+    #[test]
+    fn multilink_policy_with_an_ipv6_prefix_renders_on_both_planes() {
+        // ML-02 (patch 68): a rule classifying an IPv6
+        // prefix renders verbatim into the plan's API
+        // section on the VPP and kernel planes alike —
+        // it is not noted away and never rewritten as an
+        // IPv4 rule.
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-multilink-policy", "params": {
+                "id": "mlp6",
+                "rules": [{
+                    "id": "mlr6", "priority": 10,
+                    "classification": {"prefix": {"ip": "2001:db8:1::/48", "ports": "", "protocols": []}},
+                    "apply-on-wan-rx": false, "override-default-route": true,
+                    "action": {"links": ["label-a"], "fallback": "drop", "order": "priority"}
+                }]
+            }}),
+        ];
+        for plane in [DataPlane::VppDpdk, DataPlane::Kernel] {
+            let plan =
+                translate_with_options(&requests, &names(), ControlPlane::Frr, plane).unwrap();
+            assert_eq!(
+                plan.vpp_api,
+                vec![
+                    "acl ml-mlr6 permit src any sport any dst 2001:db8:1::/48 proto any dport any",
+                    "multilink policy rule mlr6 priority 10 acl ml-mlr6 fallback drop order priority attach lan-rx override-default-route true class default groups priority:label-a",
+                ],
+                "{plane:?}"
+            );
+            assert!(
+                !plan
+                    .notes
+                    .iter()
+                    .any(|note| note.contains("mlr6") && note.contains("not generated")),
+                "{plane:?}: {:?}",
+                plan.notes
+            );
+        }
+        // The pairing rule extends to IPv6 loopbacks:
+        // the peer of a /127 pair flips the low bit.
+        assert_eq!(
+            tunnel_peer("2001:db8::10/127").as_deref(),
+            Some("2001:db8::11")
+        );
+        assert_eq!(tunnel_peer("192.0.2.4/32").as_deref(), Some("192.0.2.5"));
     }
 
     #[test]

@@ -12,9 +12,9 @@
 //! drift apart.
 
 use std::ffi::CString;
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 
-use ml_core::{Fallback, Group, GroupOrder, Metric, Policy, Requirement};
+use ml_core::{Fallback, Family, Group, GroupOrder, Metric, Policy, Requirement};
 use vpp_plugin::vlib::BarrierHeldMainRef;
 use vpp_plugin::vlib_cli_command;
 use vpp_plugin::vnet::types::SwIfIndex;
@@ -119,9 +119,9 @@ fn parse_if(vm: &BarrierHeldMainRef, name: &str) -> Result<u32, ErrorStack> {
     Ok(u32::from(idx))
 }
 
-fn parse_ipv4(tok: &str) -> Result<Ipv4Addr, ErrorStack> {
+fn parse_ip(tok: &str) -> Result<IpAddr, ErrorStack> {
     tok.parse()
-        .map_err(|_| bad(format!("invalid IPv4 address '{tok}'")))
+        .map_err(|_| bad(format!("invalid IP address '{tok}'")))
 }
 
 // ----------------------------------------------------------------
@@ -142,7 +142,7 @@ fn link_command(vm: &mut BarrierHeldMainRef, input: &str) -> Result<(), ErrorSta
     t.expect("label")?;
     let labels = t.labels()?;
     t.expect("via")?;
-    let next_hop = parse_ipv4(t.next()?)?;
+    let next_hop = parse_ip(t.next()?)?;
     let if_index = parse_if(vm, t.next()?)?;
     t.done()?;
     let r = if is_add {
@@ -252,13 +252,16 @@ fn policy_command(vm: &mut BarrierHeldMainRef, input: &str) -> Result<(), ErrorS
 
 // ----------------------------------------------------------------
 // fwabf attach ip4 add|del policy <id> priority <prio> <interface>
+// fwabf attach ip6 add|del policy <id> priority <prio> <interface>
+//   (the ip6 form is the ML-02 extension; the original has
+//   ip4 only)
 // ----------------------------------------------------------------
 
-#[vlib_cli_command(
-    path = "fwabf attach ip4",
-    short_help = "fwabf attach ip4 add|del policy <id> priority <prio> <interface>"
-)]
-fn attach_command(vm: &mut BarrierHeldMainRef, input: &str) -> Result<(), ErrorStack> {
+fn attach_impl(
+    vm: &mut BarrierHeldMainRef,
+    input: &str,
+    family: Family,
+) -> Result<(), ErrorStack> {
     let mut t = Tokens::new(input);
     let is_add = match t.next()? {
         "add" => true,
@@ -272,11 +275,27 @@ fn attach_command(vm: &mut BarrierHeldMainRef, input: &str) -> Result<(), ErrorS
     let if_index = parse_if(vm, t.next()?)?;
     t.done()?;
     let r = if is_add {
-        control::attach(vm, if_index, policy_id, priority)
+        control::attach(vm, if_index, policy_id, priority, family)
     } else {
-        control::detach(vm, if_index, policy_id)
+        control::detach(vm, if_index, policy_id, family)
     };
     r.map_err(bad)
+}
+
+#[vlib_cli_command(
+    path = "fwabf attach ip4",
+    short_help = "fwabf attach ip4 add|del policy <id> priority <prio> <interface>"
+)]
+fn attach_command(vm: &mut BarrierHeldMainRef, input: &str) -> Result<(), ErrorStack> {
+    attach_impl(vm, input, Family::V4)
+}
+
+#[vlib_cli_command(
+    path = "fwabf attach ip6",
+    short_help = "fwabf attach ip6 add|del policy <id> priority <prio> <interface>"
+)]
+fn attach6_command(vm: &mut BarrierHeldMainRef, input: &str) -> Result<(), ErrorStack> {
+    attach_impl(vm, input, Family::V6)
 }
 
 // ----------------------------------------------------------------
@@ -355,14 +374,13 @@ fn quality_requirements_command(
 // show commands
 // ----------------------------------------------------------------
 
-#[vlib_cli_command(path = "show fwabf policy", short_help = "show fwabf policy")]
-fn show_policy_command(vm: &mut BarrierHeldMainRef, _input: &str) -> Result<(), ErrorStack> {
+fn show_policy_impl(vm: &mut BarrierHeldMainRef, family: Family) -> Result<(), ErrorStack> {
     let lines: Vec<String> = with_state(|s| {
         s.policy_ids
             .iter()
             .filter_map(|&id| s.engine.policy(id))
             .map(|p| {
-                let st = s.engine.policy_stats(p.id);
+                let st = s.engine.policy_stats_in(p.id, family);
                 format!(
                     "{} matched {} applied {} dropped {} fallback {}",
                     control::describe_policy(p),
@@ -380,9 +398,18 @@ fn show_policy_command(vm: &mut BarrierHeldMainRef, _input: &str) -> Result<(), 
     Ok(())
 }
 
-#[vlib_cli_command(path = "show fwabf label", short_help = "show fwabf label")]
-fn show_label_command(vm: &mut BarrierHeldMainRef, _input: &str) -> Result<(), ErrorStack> {
-    let dump = with_state(|s| s.engine.label_dump());
+#[vlib_cli_command(path = "show fwabf policy", short_help = "show fwabf policy")]
+fn show_policy_command(vm: &mut BarrierHeldMainRef, _input: &str) -> Result<(), ErrorStack> {
+    show_policy_impl(vm, Family::V4)
+}
+
+#[vlib_cli_command(path = "show fwabf policy6", short_help = "show fwabf policy6")]
+fn show_policy6_command(vm: &mut BarrierHeldMainRef, _input: &str) -> Result<(), ErrorStack> {
+    show_policy_impl(vm, Family::V6)
+}
+
+fn show_label_impl(vm: &mut BarrierHeldMainRef, family: Family) -> Result<(), ErrorStack> {
+    let dump = with_state(|s| s.engine.label_dump_in(family));
     for (label, ifs, st) in dump {
         let names: Vec<String> = ifs
             .iter()
@@ -402,6 +429,16 @@ fn show_label_command(vm: &mut BarrierHeldMainRef, _input: &str) -> Result<(), E
         );
     }
     Ok(())
+}
+
+#[vlib_cli_command(path = "show fwabf label", short_help = "show fwabf label")]
+fn show_label_command(vm: &mut BarrierHeldMainRef, _input: &str) -> Result<(), ErrorStack> {
+    show_label_impl(vm, Family::V4)
+}
+
+#[vlib_cli_command(path = "show fwabf label6", short_help = "show fwabf label6")]
+fn show_label6_command(vm: &mut BarrierHeldMainRef, _input: &str) -> Result<(), ErrorStack> {
+    show_label_impl(vm, Family::V6)
 }
 
 #[vlib_cli_command(
