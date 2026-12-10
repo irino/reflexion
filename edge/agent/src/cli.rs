@@ -65,6 +65,8 @@ pub const GLOBAL_VALUE_OPTS: &[&str] = &[
     "broker",
     "bind",
     "port",
+    "https-cert",
+    "https-cert-key",
     "plane",
     "dataplane",
     "target",

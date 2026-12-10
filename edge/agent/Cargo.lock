@@ -823,11 +823,13 @@ dependencies = [
  "flate2",
  "futures-util",
  "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "socket2",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
 ]
 

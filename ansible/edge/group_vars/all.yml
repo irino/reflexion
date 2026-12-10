@@ -55,6 +55,20 @@ edge_agent_ui: true
 edge_agent_ui_port: 8080
 edge_agent_ui_password: ""
 
+# Local web UI HTTPS (AG-04): the backend's certificate-pair
+# scheme on the UI's single port. Set both
+# edge_agent_ui_https_cert and edge_agent_ui_https_cert_key to
+# the PEM file paths (a fullchain certificate and its key, the
+# files themselves are the operator's to place) and the unit
+# passes them in the environment; the UI then serves HTTPS
+# instead of plain HTTP, and its session cookie gains the
+# Secure attribute. With both empty the UI serves plain HTTP
+# and says so in its log. A one-sided pair makes the UI fail
+# startup with the missing half named — a configured HTTPS
+# endpoint never silently degrades to plain HTTP.
+edge_agent_ui_https_cert: ""
+edge_agent_ui_https_cert_key: ""
+
 # Routing control plane: "frr" (default, the original flexiEdge
 # daemon set) or "zebrars". The dataplane (VPP + linux-cp) is the
 # same either way; only the routing daemon and the language the

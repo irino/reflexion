@@ -398,9 +398,27 @@ interface only and skips the login** — it is never served
 unauthenticated on a LAN address. `--bind` / `--port` (default
 8080) override the listen address; a non-loopback `--bind`
 without a password is refused back to loopback. The UI speaks
-plain HTTP: on a LAN, treat it as a setup tool on a trusted
-segment (the original's management network), not as an
-internet-facing service.
+plain HTTP by default: on a LAN, treat it as a setup tool on a
+trusted segment (the original's management network), not as
+an internet-facing service.
+
+HTTPS (optional): configure a certificate pair — the
+`--https-cert CERT --https-cert-key KEY` options of the `ui`
+command, or the `REFLEXION_UI_HTTPS_CERT` /
+`REFLEXION_UI_HTTPS_CERT_KEY` environment variables (the edge
+playbook's `edge_agent_ui_https_cert` /
+`edge_agent_ui_https_cert_key` variables feed the latter) —
+and the same port serves HTTPS instead, with the session
+cookie gaining the `Secure` attribute. The behaviour mirrors
+the backend's TLS scheme: both files set and loadable →
+HTTPS only (point the browser at `https://…`); only one of
+the pair set, or a file that cannot be read or paired with
+the other → the UI refuses to start and names the file;
+neither set → plain HTTP, with the startup log saying HTTPS
+is not configured. There is no HTTP→HTTPS redirect — the UI
+has a single port, unlike the backend's two listeners — so
+an `http://` bookmark stops working once a pair is
+configured.
 
 ## 4. The management workflow
 

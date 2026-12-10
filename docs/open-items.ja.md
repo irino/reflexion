@@ -11,8 +11,8 @@ LICENSING / Phase 5 設計・multilink 設計 / golden-master-decisions）、
 第一者ソースのマーカー grep、および flexiWAN 6.5.1 ドキュメントの
 全ページ走査（ドキュメントサイト側の COVERAGE.md）です。
 
-件数: Backend 2、Frontend 3、Agent 6、Edge・データプレーン 13、
-Multilink 5、運用・デプロイ 8、プロジェクト・ライセンス 2、合計39件
+件数: Backend 2、Frontend 3、Agent 5、Edge・データプレーン 13、
+Multilink 5、運用・デプロイ 8、プロジェクト・ライセンス 2、合計38件
 （2026-12-06 に PP-01／PP-03／PP-06 を解決済みへ移動し、PP-05／PP-08 を
 クローズ、PP-09 を追加。同日 BE-02、BE-04、BE-07、BE-06、AG-02、ED-06、
 ML-05、AG-01、ED-01、ED-12、ML-07、OP-02、FE-04 も解決済みへ移動。
@@ -32,7 +32,8 @@ ED-03 は解決済みへ移動した（合計43→42件、Edge・データプレ
 ライセンス 4→3件、合計41件）。同日パッチ52で PP-04（golden master
 の整形）を解決（プロジェクト・ライセンス 3→2件、合計40件）。
 同日パッチ53で AG-03（Checker の安全範囲 auto-fix）を解決
-（Agent 7→6件、合計39件）。
+（Agent 7→6件、合計39件）。2026-12-09 にパッチ54で AG-04
+（UI の TLS なし）を解決（Agent 6→5件、合計38件）。
 Edge 側の大部分を塞いでいた **ED-01**（汎用実 PlanTarget の不在）は
 パッチ39で解決し、残るのは実 VM での実地実行（ED-02）です。
 
@@ -58,7 +59,6 @@ Edge 側の大部分を塞いでいた **ED-01**（汎用実 PlanTarget の不�
 
 | ID | 項目 | 現状と理由 | 解除条件 |
 |---|---|---|---|
-| AG-04 | UI の TLS なし | ローカル UI は平文 HTTP。前提はパスワードなし＝loopback 限定、あり＝ログイン、管理セグメント内利用 | 信頼できない区間へ出す要件が出たら |
 | AG-05 | `configure` ツリー未実装（intentional-deviation） | router interfaces/span、pppoe、jobs update は理由を表示して非対応。宣言的 sync の所有面への第二の書き手を作らない設計判断 | 設計判断の reversal 以外になし |
 | AG-06 | 欠けているサブシステム（intentional-deviation） | applications（コンテナ add-on）、LTE/WiFi の所有、接続回復 netplan ウォッチドッグがない。関連オプションは「適用不可」と報告する | add-on／モデム／ウォッチドッグの製品要件 |
 | AG-07 | `cli` はオフラインのみ等 | `cli inject_requests` は変換・検証だけで実デーモンへ適用しない（Pyro RPC がない）。`daemon -c/-d` は受理のみ。`dump` は原典の約100プローブと保持3世代を再現していない | 実デーモン注入や完全 fwdump 互換の運用要件 |
@@ -625,3 +625,31 @@ OS（アップグレードは可逆でない）、CPU コア／メモリ／NIC
 （ハードウェア）、ディスク（空けることはデータ削除）、
 管理バックエンド（ネットワーク設定かサーバ側の変更）。
 internal-design §4 と user-guide §3（日英）を更新した。
+2026-12-09 に AG-04（Agent UI の TLS なし）を解決:
+パッチ54 で、「Backend と同じ証明書方式にする」という本人の
+決定に基づき、証明書ペアを設定すると UI の単一ポートが
+HTTPS になるようにした。設定面は `--https-cert`／
+`--https-cert-key` フラグ、または `REFLEXION_UI_HTTPS_CERT`／
+`REFLEXION_UI_HTTPS_CERT_KEY` 環境変数（フラグ優先という
+agent の通常順序。Edge プレイブックは
+`edge_agent_ui_https_cert`／`edge_agent_ui_https_cert_key`
+変数で環境変数側を供給）。三態は Backend の方式
+（`backend/src/tls.rs`、BE-06）と同じで、両方未設定なら
+平文 HTTP のみ（起動ログに明記）、両方設定され読み込めれば
+HTTPS、片方のみ・読み込み不能・ペア不一致ならファイル名を
+挙げて起動失敗。TLS は rustls で終端し（暗号プロバイダは
+Backend のパッチ31の教訓どおり最初から `ring` に固定）、
+内側の手書き HTTP/1.1 処理は不変。Backend との意図的な
+差異は形状から来るもので、Backend はリスナ2つで
+HTTP→HTTPS 307 リダイレクトだが、UI はポートが1つなので
+ペア設定中はそのポートは TLS のみ（平文の併用も
+リダイレクトもなく、`http://` のブックマークは使えなく
+なる）。TLS 有効時はセッションクッキーに `Secure` が付き、
+ログイン／セッションの挙動と bind 規則はそれ以外不変
+（パスワードなし＋ペアありでもループバック限定のまま
+HTTPS）。テストは三態とパス解決の単体テストに加え、
+フィクスチャ CA で検証する rustls ハンドシェイク、TLS
+越しのログインフローでの `Secure` クッキー確認、平文 HTTP
+の回帰実行まで通した（フィクスチャは Backend と同じ配置で
+`edge/agent/tests/fixtures/tls/`）。internal-design §4 と
+user-guide §3.1（日英）を更新した。

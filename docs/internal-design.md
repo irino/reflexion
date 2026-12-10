@@ -291,8 +291,25 @@ protocol / translation / application seams:
   redirect to `/login`, and the UI may bind any address. With
   no password the bind is forced to loopback and the login
   wall is skipped — the UI is never served unauthenticated on
-  a non-loopback address. Plain HTTP only; TLS is out of
-  scope for a setup tool on the management segment.
+  a non-loopback address. Transport (AG-04): plain HTTP by
+  default. With an HTTPS certificate pair — the `--https-cert`
+  / `--https-cert-key` flags, or the
+  `REFLEXION_UI_HTTPS_CERT` / `REFLEXION_UI_HTTPS_CERT_KEY`
+  environment variables — the same single port serves HTTPS
+  instead: TLS is terminated with rustls (provider pinned to
+  `ring`, as in the backend) in front of the unchanged
+  hand-rolled HTTP/1.1 handling. The tri-state mirrors the
+  backend's `httpsCert` / `httpsCertKey` scheme: neither set
+  → plain HTTP only, stated in the startup log; both set and
+  loadable → HTTPS; only one set, or a file that cannot be
+  read or paired → startup fails with the file named. The
+  backend's analogue has two listeners and an HTTP→HTTPS
+  redirect; the UI has one port, so while a pair is
+  configured the port speaks TLS only — no plain HTTP
+  alongside, no redirect. The session cookie gains the
+  `Secure` attribute while TLS is active. TLS is orthogonal
+  to the bind rules above: a password-less UI with a pair
+  still binds loopback only, now over HTTPS.
 - `protocol.rs` — the frame envelope and the original
   agent's response packaging: zlib+base64 with
   `compressed: 1` and 8192-character `chunk`/`lastChunk`

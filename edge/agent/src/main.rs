@@ -41,7 +41,8 @@
 //!   supplies the dev_id → VPP interface name resolutions the
 //!   translation needs (repeatable).
 //! - `ui` — serve the local web UI (see
-//!   [`reflexion_agent::ui`]).
+//!   [`reflexion_agent::ui`]); with an HTTPS certificate pair
+//!   configured it serves HTTPS on the same port instead.
 //! - `version` — component versions (this agent, the device
 //!   protocol, VPP/FRR when installed).
 //!
@@ -79,7 +80,7 @@ commands:
   status      registration state and applied configuration version
   rollback    restore the previous configuration
   plan        print the edge plan a request-set file implies
-  ui          serve the local web UI (--port, default 8080)
+  ui          serve the local web UI (--port, default 8080; --https-cert/--https-cert-key for HTTPS)
   version     component versions
 
 global options: --state-dir DIR, --machine-name NAME, --server URL
@@ -271,7 +272,19 @@ async fn main() -> ExitCode {
             };
             let password = reflexion_agent::ui::load_password(&config.state_dir);
             let settings = reflexion_agent::ui::resolve_settings(requested_bind, port, password);
-            match reflexion_agent::ui::serve(config, settings).await {
+            let (https_cert, https_cert_key) = reflexion_agent::ui::load_tls_paths(
+                args.value("https-cert"),
+                args.value("https-cert-key"),
+            );
+            let tls =
+                match reflexion_agent::ui::UiTlsSettings::resolve(&https_cert, &https_cert_key) {
+                    Ok(tls) => tls,
+                    Err(err) => {
+                        eprintln!("ui failed: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+            match reflexion_agent::ui::serve(config, settings, tls).await {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
                     eprintln!("ui failed: {err}");

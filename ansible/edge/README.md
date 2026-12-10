@@ -18,7 +18,11 @@ in a **VM**. Three pieces, in boot order:
    `edge_agent_ui` (default true), `edge_agent_ui_port` and
    `edge_agent_ui_password`; with no password set the UI binds
    the loopback interface only and needs no login, with one it
-   serves a form login (user `admin`, session cookie).
+   serves a form login (user `admin`, session cookie). With
+   `edge_agent_ui_https_cert` and `edge_agent_ui_https_cert_key`
+   both set to a PEM pair the UI serves HTTPS on the same port
+   instead of plain HTTP (AG-04; a one-sided pair fails
+   startup).
 
 ## VPP version: pinned daily
 

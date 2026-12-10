@@ -42,6 +42,23 @@
 //! the login page. With no password the UI binds the loopback
 //! interface only and skips the login wall — it is never served
 //! unauthenticated on a non-loopback address.
+//!
+//! HTTPS (AG-04): with a certificate pair configured — the
+//! `--https-cert` / `--https-cert-key` flags, or the
+//! `REFLEXION_UI_HTTPS_CERT` / `REFLEXION_UI_HTTPS_CERT_KEY`
+//! environment variables — the same single port serves HTTPS
+//! (rustls) instead of plain HTTP. The tri-state mirrors the
+//! backend's `httpsCert` / `httpsCertKey` scheme: neither set →
+//! plain HTTP only, stated in the startup log; both set and
+//! loadable → HTTPS; only one set, or a file that cannot be
+//! read or paired → startup fails with the file named. Unlike
+//! the backend there is no second listener and no HTTP→HTTPS
+//! redirect: the UI has one port, and while a pair is
+//! configured that port speaks TLS only. Session cookies gain
+//! the `Secure` attribute while TLS is active. TLS is
+//! orthogonal to the bind rules above: a password-less UI with
+//! a certificate pair still binds loopback only, now over
+//! HTTPS.
 
 use crate::applier::Applier;
 use crate::client;
@@ -50,10 +67,12 @@ use crate::control::{clear_applied_state, reset_device};
 use crate::dump::{archive_entries, build_tar, gzip, unix_now};
 use crate::sysinfo;
 use std::collections::HashMap;
+use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 /// The original flexiEdge UI's port; kept so existing habits and
@@ -121,6 +140,150 @@ pub fn load_password(state_dir: &Path) -> Option<String> {
         .ok()
         .map(|text| text.trim().to_string())
         .filter(|text| !text.is_empty())
+}
+
+/// Resolves the HTTPS certificate / key paths: a `--https-cert`
+/// / `--https-cert-key` flag wins, then the
+/// `REFLEXION_UI_HTTPS_CERT` / `REFLEXION_UI_HTTPS_CERT_KEY`
+/// environment variables (the same flag-then-environment order
+/// as `--state-dir` / `REFLEXION_AGENT_STATE`). An empty result
+/// means "not configured" for that half of the pair; what an
+/// empty half means overall is [`UiTlsSettings::resolve`]'s
+/// tri-state, not this function's.
+pub fn load_tls_paths(flag_cert: Option<&str>, flag_key: Option<&str>) -> (String, String) {
+    (
+        tls_path(flag_cert, "REFLEXION_UI_HTTPS_CERT"),
+        tls_path(flag_key, "REFLEXION_UI_HTTPS_CERT_KEY"),
+    )
+}
+
+fn tls_path(flag: Option<&str>, env_name: &str) -> String {
+    if let Some(value) = flag.map(str::trim).filter(|value| !value.is_empty()) {
+        return value.to_string();
+    }
+    std::env::var(env_name)
+        .map(|value| value.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// A loaded UI HTTPS configuration, ready to terminate TLS.
+/// The counterpart of the backend's `TlsSettings` (BE-06),
+/// adapted to this hand-rolled server: instead of an
+/// axum-server config it holds the rustls acceptor the accept
+/// loop terminates each connection with.
+pub struct UiTlsSettings {
+    acceptor: tokio_rustls::TlsAcceptor,
+}
+
+impl fmt::Debug for UiTlsSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The acceptor wraps the loaded key material, which
+        // must not reach logs.
+        f.debug_struct("UiTlsSettings").finish_non_exhaustive()
+    }
+}
+
+/// Why a configured UI HTTPS setup cannot start. The message
+/// is written for the operator: it names the settings and the
+/// files involved.
+#[derive(Debug)]
+pub struct UiTlsError(String);
+
+impl fmt::Display for UiTlsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UiTlsError {}
+
+impl UiTlsSettings {
+    /// Resolves the HTTPS setup from the certificate / key
+    /// paths, with the backend's tri-state semantics:
+    /// `Ok(None)` means TLS is not configured (both empty);
+    /// a one-sided pair, or a pair that cannot be read or
+    /// matched, is an error — a configured HTTPS endpoint
+    /// never silently degrades to plain HTTP.
+    pub fn resolve(cert: &str, key: &str) -> Result<Option<UiTlsSettings>, UiTlsError> {
+        match (cert.is_empty(), key.is_empty()) {
+            (true, true) => Ok(None),
+            (false, true) => Err(UiTlsError(
+                "https-cert is set but https-cert-key is not: configure both \
+                 --https-cert and --https-cert-key (or REFLEXION_UI_HTTPS_CERT \
+                 and REFLEXION_UI_HTTPS_CERT_KEY), or neither"
+                    .to_string(),
+            )),
+            (true, false) => Err(UiTlsError(
+                "https-cert-key is set but https-cert is not: configure both \
+                 --https-cert and --https-cert-key (or REFLEXION_UI_HTTPS_CERT \
+                 and REFLEXION_UI_HTTPS_CERT_KEY), or neither"
+                    .to_string(),
+            )),
+            (false, false) => {
+                let acceptor = load_acceptor(cert, key)?;
+                Ok(Some(UiTlsSettings { acceptor }))
+            }
+        }
+    }
+
+    /// The acceptor for one incoming connection (cheap: the
+    /// server configuration is shared behind an `Arc`).
+    fn acceptor(&self) -> tokio_rustls::TlsAcceptor {
+        self.acceptor.clone()
+    }
+}
+
+/// Loads the PEM pair and builds the rustls server
+/// configuration. The crypto provider is pinned explicitly
+/// (`ring`), as in the backend: the dependency graph compiles
+/// in more than one provider, and rustls refuses to pick a
+/// process default in that case, so a from-PEM shortcut would
+/// panic on the success path. Every failure names the file or
+/// the pairing at fault.
+fn load_acceptor(cert_path: &str, key_path: &str) -> Result<tokio_rustls::TlsAcceptor, UiTlsError> {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+    let cert_pem = std::fs::read(cert_path).map_err(|error| {
+        UiTlsError(format!(
+            "cannot read the UI HTTPS certificate file (https-cert={cert_path}): {error}"
+        ))
+    })?;
+    let key_pem = std::fs::read(key_path).map_err(|error| {
+        UiTlsError(format!(
+            "cannot read the UI HTTPS private key file (https-cert-key={key_path}): {error}"
+        ))
+    })?;
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_pem)
+        .collect::<Result<_, _>>()
+        .map_err(|error| {
+            UiTlsError(format!(
+                "cannot parse the UI HTTPS certificate file (https-cert={cert_path}): {error}"
+            ))
+        })?;
+    if certs.is_empty() {
+        return Err(UiTlsError(format!(
+            "no certificate found in the UI HTTPS certificate file (https-cert={cert_path})"
+        )));
+    }
+    let key = PrivateKeyDer::from_pem_slice(&key_pem).map_err(|error| {
+        UiTlsError(format!(
+            "cannot parse the UI HTTPS private key file (https-cert-key={key_path}): {error}"
+        ))
+    })?;
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let server_config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|error| UiTlsError(format!("cannot build the UI HTTPS configuration: {error}")))?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|error| {
+            UiTlsError(format!(
+                "the UI HTTPS certificate and key do not pair up \
+                 (https-cert={cert_path}, https-cert-key={key_path}): {error}"
+            ))
+        })?;
+    Ok(tokio_rustls::TlsAcceptor::from(Arc::new(server_config)))
 }
 
 /// Server-side store of login sessions: token → expiry. Tokens
@@ -205,17 +368,23 @@ fn random_token() -> String {
     buf.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The `Set-Cookie` value issuing a session.
-pub fn session_cookie_header(token: &str) -> String {
+/// The `Set-Cookie` value issuing a session. While the UI is
+/// served over HTTPS the cookie carries `Secure`, so the
+/// browser never sends it over a plain-HTTP connection.
+pub fn session_cookie_header(token: &str, secure: bool) -> String {
     format!(
-        "{SESSION_COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
-        SESSION_TTL.as_secs()
+        "{SESSION_COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}{}",
+        SESSION_TTL.as_secs(),
+        if secure { "; Secure" } else { "" }
     )
 }
 
 /// The `Set-Cookie` value clearing the session cookie.
-pub fn clear_cookie_header() -> String {
-    format!("{SESSION_COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0")
+pub fn clear_cookie_header(secure: bool) -> String {
+    format!(
+        "{SESSION_COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0{}",
+        if secure { "; Secure" } else { "" }
+    )
 }
 
 /// Parses a `Cookie` request header into name → value pairs.
@@ -1102,6 +1271,9 @@ struct Ui {
     settings: UiSettings,
     netplan_dir: PathBuf,
     sessions: SessionStore,
+    /// True while the listener terminates TLS: session cookies
+    /// are issued with the `Secure` attribute.
+    tls_active: bool,
 }
 
 impl Ui {
@@ -1148,7 +1320,7 @@ impl Ui {
         let candidate = fields.get("password").map(String::as_str).unwrap_or("");
         if username == "admin" && candidate == password {
             let token = self.sessions.create(Instant::now());
-            let cookie = session_cookie_header(&token);
+            let cookie = session_cookie_header(&token, self.tls_active);
             redirect_with("/", &[("Set-Cookie", &cookie)])
         } else {
             redirect_flash("/login", "err", "invalid username or password")
@@ -1160,7 +1332,7 @@ impl Ui {
             self.sessions.invalidate(&token);
         }
         if self.settings.password.is_some() {
-            let cookie = clear_cookie_header();
+            let cookie = clear_cookie_header(self.tls_active);
             redirect_with("/login", &[("Set-Cookie", &cookie)])
         } else {
             redirect("/")
@@ -1647,9 +1819,14 @@ impl Ui {
 
 /// Serves the UI until the listener fails or the task is killed.
 /// Long-running by design (it is a daemon mode of the binary).
+/// With `tls` present the single listener terminates TLS and
+/// serves HTTPS only — there is no plain-HTTP fallback on the
+/// port and no redirect (the UI has no second port to redirect
+/// from; see the module documentation).
 pub async fn serve(
     config: AgentConfig,
     settings: UiSettings,
+    tls: Option<UiTlsSettings>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let netplan_dir = std::env::var("REFLEXION_UI_NETPLAN_DIR")
         .map(PathBuf::from)
@@ -1659,6 +1836,7 @@ pub async fn serve(
         settings,
         netplan_dir,
         sessions: SessionStore::new(),
+        tls_active: tls.is_some(),
     };
     let addr = SocketAddr::new(ui.settings.bind, ui.settings.port);
     let listener = TcpListener::bind(addr).await?;
@@ -1669,31 +1847,60 @@ pub async fn serve(
             listener.local_addr()?
         );
     }
+    let scheme = if tls.is_some() { "HTTPS" } else { "plain HTTP" };
     if ui.settings.password.is_none() {
         eprintln!(
-            "reflexion-agent ui: no UI password configured; serving on {} without a login (loopback only)",
+            "reflexion-agent ui: no UI password configured; serving on {} over {scheme} \
+             without a login (loopback only)",
             listener.local_addr()?
         );
     } else {
         eprintln!(
-            "reflexion-agent ui: serving on {} (form login, user \"admin\")",
+            "reflexion-agent ui: serving on {} over {scheme} (form login, user \"admin\")",
             listener.local_addr()?
         );
     }
-    let ui = std::sync::Arc::new(ui);
+    if tls.is_none() {
+        eprintln!(
+            "reflexion-agent ui: HTTPS is not configured; set --https-cert and \
+             --https-cert-key (or REFLEXION_UI_HTTPS_CERT and REFLEXION_UI_HTTPS_CERT_KEY) \
+             to serve HTTPS instead"
+        );
+    }
+    let ui = Arc::new(ui);
+    let acceptor = tls.map(|settings| settings.acceptor());
     loop {
-        let (mut stream, _peer) = listener.accept().await?;
+        let (stream, _peer) = listener.accept().await?;
         let ui = ui.clone();
-        tokio::spawn(async move {
-            let _ = handle_connection(&ui, &mut stream).await;
-        });
+        match &acceptor {
+            Some(acceptor) => {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    // A failed handshake (a plain-HTTP probe, a
+                    // scanner) just drops the connection; there
+                    // is no request to answer yet.
+                    if let Ok(mut stream) = acceptor.accept(stream).await {
+                        let _ = handle_connection(&ui, &mut stream).await;
+                    }
+                });
+            }
+            None => {
+                tokio::spawn(async move {
+                    let mut stream = stream;
+                    let _ = handle_connection(&ui, &mut stream).await;
+                });
+            }
+        }
     }
 }
 
-async fn handle_connection(
+async fn handle_connection<S>(
     ui: &Ui,
-    stream: &mut tokio::net::TcpStream,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    stream: &mut S,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let mut raw: Vec<u8> = Vec::new();
     let mut buf = [0u8; 8192];
     let parsed = tokio::time::timeout(Duration::from_secs(30), async {
@@ -1785,16 +1992,229 @@ mod tests {
 
     #[test]
     fn cookie_headers_and_parsing() {
-        let header = session_cookie_header("abc123");
+        let header = session_cookie_header("abc123", false);
         assert!(header.starts_with("reflexion_session=abc123"));
         assert!(header.contains("HttpOnly"));
         assert!(header.contains("SameSite=Strict"));
         assert!(header.contains("Path=/"));
         assert!(header.contains("Max-Age=43200"));
-        assert!(clear_cookie_header().contains("Max-Age=0"));
+        // Plain HTTP: no Secure attribute (the browser would
+        // never send the cookie back over HTTP with one).
+        assert!(!header.contains("Secure"));
+        assert!(clear_cookie_header(false).contains("Max-Age=0"));
+        assert!(!clear_cookie_header(false).contains("Secure"));
+        // Over HTTPS the session cookie is Secure, on the way
+        // in and on the way out.
+        let secure = session_cookie_header("abc123", true);
+        assert!(secure.contains("; Secure"), "{secure}");
+        assert!(clear_cookie_header(true).contains("; Secure"));
+        assert!(clear_cookie_header(true).contains("Max-Age=0"));
         let cookies = parse_cookies("theme=dark; reflexion_session=abc123; other=1");
         assert_eq!(cookies.get("reflexion_session").unwrap(), "abc123");
         assert_eq!(cookies.get("theme").unwrap(), "dark");
+    }
+
+    // -- HTTPS (AG-04) -------------------------------------------
+
+    const TLS_CERT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tls/cert.pem");
+    const TLS_KEY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tls/key.pem");
+    const TLS_CA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tls/ca.pem");
+
+    #[test]
+    fn tls_unconfigured_is_plain_http() {
+        assert!(UiTlsSettings::resolve("", "").unwrap().is_none());
+    }
+
+    #[test]
+    fn tls_one_sided_configuration_is_an_error() {
+        let error = UiTlsSettings::resolve(TLS_CERT, "").unwrap_err();
+        assert!(error.to_string().contains("https-cert-key"), "{error}");
+
+        let error = UiTlsSettings::resolve("", TLS_KEY).unwrap_err();
+        assert!(
+            error.to_string().contains("https-cert-key is set"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn tls_unreadable_certificate_fails_with_the_file_named() {
+        let error = UiTlsSettings::resolve("/nonexistent/ui-certificate.pem", TLS_KEY).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("/nonexistent/ui-certificate.pem"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn tls_mismatched_key_fails_to_load() {
+        // The certificate as its own "key" parses as PEM but
+        // is not a private key: loading must fail, not serve.
+        assert!(UiTlsSettings::resolve(TLS_CERT, TLS_CERT).is_err());
+    }
+
+    #[test]
+    fn tls_fixture_pair_loads() {
+        assert!(UiTlsSettings::resolve(TLS_CERT, TLS_KEY).unwrap().is_some());
+    }
+
+    #[test]
+    fn tls_paths_prefer_flags_and_trim_them() {
+        let (cert, key) = load_tls_paths(Some(" /flag/cert.pem "), Some("/flag/key.pem"));
+        assert_eq!(cert, "/flag/cert.pem");
+        assert_eq!(key, "/flag/key.pem");
+    }
+
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    fn serve_test_config(dir: &Path) -> AgentConfig {
+        AgentConfig {
+            server: "https://localhost:3443".to_string(),
+            machine_name: "edge-test".to_string(),
+            state_dir: dir.to_path_buf(),
+        }
+    }
+
+    /// A rustls client configuration that verifies the server
+    /// against the fixture CA as its only root — the real
+    /// verification path, with a test root (the backend's TLS
+    /// tests build the same shape).
+    fn tls_client_config() -> Arc<rustls::ClientConfig> {
+        use rustls::pki_types::pem::PemObject;
+        use rustls::pki_types::CertificateDer;
+
+        let cert_pem = std::fs::read(TLS_CA).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in CertificateDer::pem_slice_iter(&cert_pem) {
+            roots.add(cert.unwrap()).unwrap();
+        }
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        Arc::new(config)
+    }
+
+    /// Sends one raw request over a fresh TLS connection and
+    /// reads the whole response (the server closes after
+    /// answering).
+    async fn tls_request(
+        connector: &tokio_rustls::TlsConnector,
+        port: u16,
+        request: &str,
+    ) -> String {
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let domain = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let mut stream = connector.connect(domain, tcp).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut raw))
+            .await
+            .expect("the UI answers in time")
+            .unwrap();
+        String::from_utf8_lossy(&raw).into_owned()
+    }
+
+    #[tokio::test]
+    async fn https_login_flow_uses_a_secure_session_cookie() {
+        let dir = tempfile::tempdir().unwrap();
+        let port = free_port();
+        let settings = resolve_settings(
+            Some(IpAddr::from([127, 0, 0, 1])),
+            port,
+            Some("ui-test-password".to_string()),
+        );
+        let tls = UiTlsSettings::resolve(TLS_CERT, TLS_KEY)
+            .unwrap()
+            .expect("the fixture pair configures TLS");
+        let config = serve_test_config(dir.path());
+        tokio::spawn(async move {
+            let _ = serve(config, settings, Some(tls)).await;
+        });
+        let connector = tokio_rustls::TlsConnector::from(tls_client_config());
+
+        // Wait until the listener is up, then log in over TLS:
+        // the handshake verifies against the fixture CA, and
+        // the issued session cookie must carry Secure.
+        let body = "username=admin&password=ui-test-password";
+        let login_request = format!(
+            "POST /login HTTP/1.1\r\nHost: localhost:{port}\r\n\
+             Content-Type: application/x-www-form-urlencoded\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let mut login = String::new();
+        for _ in 0..50 {
+            if tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_ok()
+            {
+                login = tls_request(&connector, port, &login_request).await;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(login.starts_with("HTTP/1.1 303"), "{login}");
+        assert!(login.contains("Set-Cookie: reflexion_session="), "{login}");
+        assert!(login.contains("; Secure"), "{login}");
+        let token = session_token_from(&login).expect("a session token is issued");
+
+        // The session works over TLS: the home page answers.
+        let home = tls_request(
+            &connector,
+            port,
+            &format!(
+                "GET / HTTP/1.1\r\nHost: localhost:{port}\r\n\
+                 Cookie: {SESSION_COOKIE}={token}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(home.starts_with("HTTP/1.1 200"), "{home}");
+    }
+
+    #[tokio::test]
+    async fn plain_http_still_serves_without_tls() {
+        let dir = tempfile::tempdir().unwrap();
+        let port = free_port();
+        let settings = resolve_settings(Some(IpAddr::from([127, 0, 0, 1])), port, None);
+        let config = serve_test_config(dir.path());
+        tokio::spawn(async move {
+            let _ = serve(config, settings, None).await;
+        });
+        let mut response = String::new();
+        for _ in 0..50 {
+            if let Ok(mut stream) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+                stream
+                    .write_all(
+                        format!("GET / HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n").as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                let mut raw = Vec::new();
+                tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut raw))
+                    .await
+                    .expect("the UI answers in time")
+                    .unwrap();
+                response = String::from_utf8_lossy(&raw).into_owned();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        // No password → no login wall and no session cookie.
+        assert!(!response.contains("Set-Cookie"), "{response}");
     }
 
     fn test_ui(password: Option<&str>) -> (tempfile::TempDir, Ui) {
@@ -1810,6 +2230,7 @@ mod tests {
             settings,
             netplan_dir: dir.path().join("netplan"),
             sessions: SessionStore::new(),
+            tls_active: false,
         };
         (dir, ui)
     }

@@ -16,8 +16,12 @@ RestartSec=5
 # agent's state directory (registration state, UI edit set).
 # With no UI password the binary binds the loopback interface
 # only; the password below is what allows serving on the LAN.
+# With an HTTPS certificate pair (edge_agent_ui_https_cert /
+# edge_agent_ui_https_cert_key) the paths below are passed in
+# the environment and the binary serves HTTPS on the same
+# port; a one-sided pair fails startup, by design (AG-04).
 StateDirectory=reflexion-agent
-Environment=REFLEXION_AGENT_STATE=%S/reflexion-agent{% if edge_agent_ui_password %}{{ "\n" }}Environment=REFLEXION_UI_PASSWORD={{ edge_agent_ui_password }}{% endif %}{{ "" }}
+Environment=REFLEXION_AGENT_STATE=%S/reflexion-agent{% if edge_agent_ui_password %}{{ "\n" }}Environment=REFLEXION_UI_PASSWORD={{ edge_agent_ui_password }}{% endif %}{% if edge_agent_ui_https_cert %}{{ "\n" }}Environment=REFLEXION_UI_HTTPS_CERT={{ edge_agent_ui_https_cert }}{% endif %}{% if edge_agent_ui_https_cert_key %}{{ "\n" }}Environment=REFLEXION_UI_HTTPS_CERT_KEY={{ edge_agent_ui_https_cert_key }}{% endif %}{{ "" }}
 
 [Install]
 WantedBy=multi-user.target
