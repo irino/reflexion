@@ -26,7 +26,7 @@
 //! - `host_config`: configuration text for host services
 //!   (the DHCP server), in the service's native syntax.
 //! - `notes`: decisions a human or the applier must know about
-//!   (deferred device types, DHCP direction, lifecycle verbs).
+//!   (kernel-owned device types, DHCP direction, lifecycle verbs).
 //!
 //! VPP interface names are not knowable at translation time —
 //! they depend on the machine's PCI topology — so the caller
@@ -213,6 +213,11 @@ struct Iface {
     /// (`multilink.labels` in the request), for the
     /// multilink link lines.
     ml_labels: Vec<String>,
+    /// Whether the device is owned by the kernel, not by
+    /// VPP (LTE/WiFi under the kernel-delegation policy,
+    /// AG-08): it is addressed through host `ip` commands
+    /// on every data plane and never enters VPP.
+    kernel_owned: bool,
 }
 
 /// One LAN switch bridge built by `add-switch`, keyed by
@@ -537,10 +542,13 @@ impl Translator {
             .and_then(Value::as_str)
             .unwrap_or("dpdk");
         if device_type != "dpdk" {
-            // LTE / WiFi interfaces stay Linux-owned and are
-            // bridged into VPP by a plain tap (a later slice);
-            // they are not DPDK interfaces and get no linux-cp
-            // pair here.
+            // LTE / WiFi devices are kernel-owned (AG-08):
+            // they get the kernel-owned treatment, not a
+            // linux-cp pair. The remaining non-DPDK types
+            // keep the standing note.
+            if device_type.eq_ignore_ascii_case("lte") || device_type.eq_ignore_ascii_case("wifi") {
+                return self.add_kernel_interface(params, names, device_type);
+            }
             self.notes.push(format!(
                 "add-interface {dev_id}: deviceType {device_type} is Linux-owned; deferred to a later slice"
             ));
@@ -634,6 +642,7 @@ impl Translator {
             addr_programmed,
             resolved_name: vpp_name.clone(),
             ml_labels,
+            kernel_owned: false,
         });
         if let Some(switch_idx) = member_of {
             let bridge = self.switches[switch_idx].bridge;
@@ -644,6 +653,90 @@ impl Translator {
         Ok(())
     }
 
+    /// `add-interface` for a kernel-owned device (LTE /
+    /// WiFi, AG-08): modem and WiFi control is delegated
+    /// to the kernel by design (maintainer decision
+    /// 2026-12-09) — the agent grows no modem tooling (no
+    /// ModemManager/QMI/AT commands, no SIM/APN/band
+    /// control, no WiFi mode/SSID management). What the
+    /// kernel presents as a network interface is
+    /// configured like any other kernel-owned interface:
+    /// its addresses and link state are programmed with
+    /// host `ip` commands on every data plane (the device
+    /// never enters VPP, so the VPP sections have nothing
+    /// to say about it), and it registers in the interface
+    /// table under its kernel name, so routes, OSPF and
+    /// policies can reference it.
+    fn add_kernel_interface(
+        &mut self,
+        params: &Value,
+        names: &HashMap<String, String>,
+        device_type: &str,
+    ) -> Result<(), EdgeError> {
+        let dev_id = str_field(params, "dev_id")?;
+        let name = names
+            .get(dev_id)
+            .ok_or_else(|| {
+                EdgeError::Invalid(format!("no interface name resolved for dev_id {dev_id}"))
+            })?
+            .clone();
+        self.notes.push(format!(
+            "add-interface {dev_id}: deviceType {device_type} is kernel-owned; configured as a plain host interface (modem/WiFi control is delegated to the kernel by design)"
+        ));
+        let ml_labels = ml_labels_of(params);
+        if !ml_labels.is_empty() {
+            self.notes.push(format!(
+                "add-interface {dev_id}: multilink labels {} are not generated for a kernel-owned interface (multilink is a VPP-plane feature)",
+                ml_labels.join(",")
+            ));
+        }
+        let dhcp = params.get("dhcp").and_then(Value::as_str) == Some("yes");
+        let iface_type = params
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let addr_cidr = params
+            .get("addr")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        let addr = addr_cidr
+            .as_deref()
+            .map(|value| strip_prefix(value).to_string());
+        if dhcp {
+            // The address is acquired on the device itself,
+            // by whatever the kernel runs on it; the agent
+            // only raises the link.
+            self.notes.push(format!(
+                "add-interface {dev_id}: DHCP interface; address is acquired on {name} itself (kernel-owned device)"
+            ));
+        } else {
+            for key in ["addr", "addr6"] {
+                if let Some(addr) = params.get(key).and_then(Value::as_str) {
+                    if !addr.is_empty() {
+                        self.host_commands
+                            .push(format!("ip address add {addr} dev {name}"));
+                    }
+                }
+            }
+        }
+        self.host_commands
+            .push(format!("ip link set dev {name} up"));
+        self.ifaces.push(Iface {
+            dev_id: dev_id.to_string(),
+            host_name: name.clone(),
+            iface_type,
+            addr,
+            addr_cidr,
+            addr_programmed: false,
+            resolved_name: name,
+            ml_labels: Vec::new(),
+            kernel_owned: true,
+        });
+        Ok(())
+    }
+
     fn remove_interface(
         &mut self,
         params: &Value,
@@ -651,14 +744,30 @@ impl Translator {
     ) -> Result<(), EdgeError> {
         let dev_id = str_field(params, "dev_id")?;
         let Some(pos) = self.ifaces.iter().position(|iface| iface.dev_id == dev_id) else {
-            // Removing an interface the set never added (or a
-            // Linux-owned one) is a no-op for the dataplane.
+            // Removing an interface the set never added is a
+            // no-op for the dataplane.
             self.notes.push(format!(
                 "remove-interface {dev_id}: not a DPDK interface in this set; ignored"
             ));
             return Ok(());
         };
         let iface = self.ifaces.remove(pos);
+        if iface.kernel_owned {
+            // Kernel-owned device (AG-08): the teardown is
+            // the host-command mirror of the add — the
+            // device never entered VPP.
+            for key in ["addr", "addr6"] {
+                if let Some(addr) = params.get(key).and_then(Value::as_str) {
+                    if !addr.is_empty() {
+                        self.host_commands
+                            .push(format!("ip address del {addr} dev {}", iface.resolved_name));
+                    }
+                }
+            }
+            self.host_commands
+                .push(format!("ip link set dev {} down", iface.resolved_name));
+            return Ok(());
+        }
         if !iface.ml_labels.is_empty() {
             self.vpp_api.push(format!("multilink link del {dev_id}"));
         }
@@ -1008,6 +1117,7 @@ impl Translator {
             addr_programmed: addr.is_some(),
             resolved_name,
             ml_labels: Vec::new(),
+            kernel_owned: false,
         });
         let local = LocalIface {
             tap_id,
@@ -3491,13 +3601,19 @@ impl Translator {
         Ok(())
     }
 
-    /// `add-lte`: LTE interfaces are Linux-owned (see
-    /// slice 1); the modem itself is configured on the
-    /// host, outside the plan.
+    /// `add-lte`: in the original the verb is modem
+    /// control end to end (validate the modem and the
+    /// SIM, apply the slot configuration, connect to the
+    /// provider). Modem control is delegated to the
+    /// kernel by design (AG-08, maintainer decision
+    /// 2026-12-09), so the answer recorded in the plan is
+    /// the policy itself: no modem configuration is
+    /// performed, and the device is configured as a plain
+    /// kernel interface by `add-interface`.
     fn add_lte(&mut self, params: &Value) -> Result<(), EdgeError> {
         let dev_id = str_field(params, "dev_id")?;
         self.notes.push(format!(
-            "add-lte {dev_id}: LTE interfaces are Linux-owned; the modem is configured on the host by the applier"
+            "add-lte {dev_id}: modem control is delegated to the kernel by design; no modem configuration is performed (the device is configured as a plain kernel interface by add-interface)"
         ));
         Ok(())
     }
@@ -5499,6 +5615,147 @@ mod tests {
                 "vrrp vr add interface GigabitEthernet0/8/0 vr-id 51 priority 110 interval 100 virtual-ip 203.0.113.1 preempt true accept false",
             ]
         );
+    }
+
+    #[test]
+    fn translates_an_lte_interface_as_kernel_owned() {
+        // AG-08: an LTE device is configured as a plain
+        // kernel interface — host `ip` commands on every
+        // data plane, nothing in the VPP sections.
+        let names = HashMap::from([("usb:1-2".to_string(), "wwan0".to_string())]);
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": "usb:1-2", "deviceType": "lte", "type": "WAN",
+                "dhcp": "no", "addr": "10.10.0.2/24", "addr6": "fd00::2/64"
+            }}),
+        ];
+        let plan = translate(&requests, &names).unwrap();
+        assert_eq!(
+            plan.host_commands,
+            vec![
+                "ip address add 10.10.0.2/24 dev wwan0",
+                "ip address add fd00::2/64 dev wwan0",
+                "ip link set dev wwan0 up",
+            ]
+        );
+        assert!(plan.vpp_cli.is_empty());
+        assert!(plan.vpp_api.is_empty());
+        assert!(plan
+            .notes
+            .iter()
+            .any(|note| note.contains("deviceType lte is kernel-owned")
+                && note.contains("delegated to the kernel by design")));
+        assert!(!plan.notes.iter().any(|note| note.contains("later slice")));
+    }
+
+    #[test]
+    fn translates_a_wifi_interface_on_the_kernel_plane_without_duplication() {
+        // On a kernel-family data plane the finish pass
+        // addresses registered interfaces from the table;
+        // a kernel-owned interface must not be addressed
+        // twice (its lines are emitted by the add itself).
+        let names = HashMap::from([("pci:0000:00:0a.0".to_string(), "wlan0".to_string())]);
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": "pci:0000:00:0a.0", "deviceType": "wifi", "type": "LAN",
+                "dhcp": "no", "addr": "192.168.9.1/24", "addr6": ""
+            }}),
+        ];
+        let plan = translate_with_options(&requests, &names, ControlPlane::Frr, DataPlane::Kernel)
+            .unwrap();
+        let lines: Vec<&String> = plan
+            .host_commands
+            .iter()
+            .filter(|line| line.contains("wlan0"))
+            .collect();
+        assert_eq!(
+            lines,
+            vec![
+                &"ip address add 192.168.9.1/24 dev wlan0".to_string(),
+                &"ip link set dev wlan0 up".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn translates_a_dhcp_lte_interface_as_link_up_only() {
+        let names = HashMap::from([("usb:1-2".to_string(), "wwan0".to_string())]);
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": "usb:1-2", "deviceType": "lte", "type": "WAN",
+                "dhcp": "yes", "addr": "", "addr6": ""
+            }}),
+        ];
+        let plan = translate(&requests, &names).unwrap();
+        assert_eq!(plan.host_commands, vec!["ip link set dev wwan0 up"]);
+        assert!(plan
+            .notes
+            .iter()
+            .any(|note| note.contains("DHCP interface; address is acquired on wwan0 itself")));
+    }
+
+    #[test]
+    fn removes_a_kernel_owned_interface_in_the_same_set() {
+        let names = HashMap::from([("usb:1-2".to_string(), "wwan0".to_string())]);
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": "usb:1-2", "deviceType": "lte", "type": "WAN",
+                "dhcp": "no", "addr": "10.10.0.2/24", "addr6": ""
+            }}),
+            json!({"entity": "agent", "message": "remove-interface", "params": {
+                "dev_id": "usb:1-2", "addr": "10.10.0.2/24", "addr6": ""
+            }}),
+        ];
+        let plan = translate(&requests, &names).unwrap();
+        assert_eq!(
+            plan.host_commands,
+            vec![
+                "ip address add 10.10.0.2/24 dev wwan0",
+                "ip link set dev wwan0 up",
+                "ip address del 10.10.0.2/24 dev wwan0",
+                "ip link set dev wwan0 down",
+            ]
+        );
+        assert!(plan.vpp_cli.is_empty());
+    }
+
+    #[test]
+    fn answers_add_lte_with_the_kernel_delegation_policy() {
+        // AG-08: the verb is answered with the policy
+        // itself — not a fake success, not a promise of
+        // modem configuration by the applier.
+        let requests = vec![json!({"entity": "agent", "message": "add-lte", "params": {
+            "dev_id": "usb:1-2", "primarySlot": 1, "metric": 10
+        }})];
+        let plan = translate(&requests, &names()).unwrap();
+        assert_eq!(
+            plan.notes,
+            vec![
+                "add-lte usb:1-2: modem control is delegated to the kernel by design; no modem configuration is performed (the device is configured as a plain kernel interface by add-interface)"
+            ]
+        );
+        assert!(plan.host_commands.is_empty());
+        assert!(plan.vpp_cli.is_empty());
+    }
+
+    #[test]
+    fn keeps_the_standing_note_for_other_linux_owned_types() {
+        // AG-08 covers LTE/WiFi only; the other non-DPDK
+        // types keep the standing note.
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": "vlan.100", "deviceType": "vlan", "type": "LAN",
+                "dhcp": "no", "addr": "192.168.100.1/24", "addr6": ""
+            }}),
+        ];
+        let plan = translate(&requests, &names()).unwrap();
+        assert!(
+            plan.notes
+                .iter()
+                .any(|note| note
+                    .contains("deviceType vlan is Linux-owned; deferred to a later slice"))
+        );
+        assert!(plan.host_commands.is_empty());
     }
 
     #[test]

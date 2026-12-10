@@ -795,10 +795,14 @@ fn handle_request_with_apps(
         }
         (Some("agent"), Some("get-bgp-status")) => request.ok(sysinfo::bgp_status(engine.plane())),
         // The LTE/WiFi empty shapes are byte-identical to
-        // the backend's own no-modem defaults and are the
-        // truthful answer on hosts without a modem or a
-        // WiFi radio; they stay until modem tooling exists
-        // (AG-08/AG-09).
+        // the backend's own no-modem defaults. Under the
+        // kernel-delegation policy (AG-08, decided
+        // 2026-12-09) they are the by-design answer, not a
+        // placeholder: the agent does not own modems or
+        // WiFi radios, and a modem's generic interface
+        // state is read through the ordinary interface
+        // reads. The modem-control verbs fail with the
+        // policy as the reason.
         (Some("agent"), Some("get-lte-info")) => request.ok(json!({
             "connectivity": false, "simStatus": "", "signals": {},
             "hardwareInfo": {}, "packetServiceState": {}, "phoneNumber": "",
@@ -809,8 +813,12 @@ fn handle_request_with_apps(
         (Some("agent"), Some("get-wifi-info")) => request.ok(json!({
             "clients": [], "accessPointStatus": false,
         })),
-        (Some("agent"), Some("reset-lte")) => request.err("no LTE modem on this device"),
-        (Some("agent"), Some("modify-lte-pin")) => request.err("no LTE modem on this device"),
+        (Some("agent"), Some("reset-lte")) => request.err(
+            "modem control is delegated to the kernel by design; this agent does not manage modems",
+        ),
+        (Some("agent"), Some("modify-lte-pin")) => request.err(
+            "modem control is delegated to the kernel by design; this agent does not manage modems",
+        ),
         // The applications subsystem's verbs (AG-06):
         // job-driven lifecycle beside the sync engine,
         // never folded into the applied configuration
@@ -1225,9 +1233,10 @@ mod handler_tests {
         assert_eq!(bgp.msg.ok, 1);
         assert_eq!(bgp.msg.message, json!({}));
 
-        // LTE/WiFi info keep their empty shapes: they are the
-        // backend's own no-modem defaults and truthful on
-        // modem-less hosts.
+        // LTE/WiFi info keep their empty shapes by design:
+        // they are the backend's own no-modem defaults, and
+        // modem ownership is delegated to the kernel
+        // (AG-08), not pending modem tooling.
         let wifi = handle_request(
             &request(json!({ "entity": "agent", "message": "get-wifi-info" })),
             &engine,
@@ -1246,8 +1255,8 @@ mod handler_tests {
         assert_eq!(lte.msg.ok, 1);
         assert_eq!(lte.msg.message["connectivity"], false);
 
-        // LTE actions no longer fake success: there is no
-        // modem to reset or re-PIN.
+        // LTE actions do not fake success: they fail with
+        // the kernel-delegation policy as the reason.
         for verb in ["reset-lte", "modify-lte-pin"] {
             let response = handle_request(
                 &request(json!({ "entity": "agent", "message": verb })),
@@ -1257,7 +1266,7 @@ mod handler_tests {
             assert_eq!(response.msg.ok, 0, "{verb}");
             assert_eq!(
                 response.msg.message,
-                json!("no LTE modem on this device"),
+                json!("modem control is delegated to the kernel by design; this agent does not manage modems"),
                 "{verb}"
             );
         }

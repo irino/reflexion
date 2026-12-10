@@ -41,7 +41,12 @@ AG-06 の applications 部分（ハイブリッド方式の applications
 ウォッチドッグ）を新項目 AG-10 に分離（Agent 4件、合計37件で不変）。
 同日パッチ57で AG-07（`cli` の実デーモン注入、YAML テンプレート、
 デーモン `-c`/`-d` の読み込み、fwdump プローブの全数再現と
-保持3世代）を解決（Agent 4→3件、合計36件）。
+保持3世代）を解決（Agent 4→3件、合計36件）。同日パッチ58で
+AG-08 を本人のカーネル委任の決定と、それに伴う挙動の整合により
+解決し（モデム対応を実装したのではない）、AG-11（カーネル所有
+インタフェース向けの NetworkManager チャネル。同じ決定で使用は
+許容され、具体的な bring-up の必要が生じた時点で着手する項目
+として登録）を追加（Agent 3件、合計36件で不変）。
 Edge 側の大部分を塞いでいた **ED-01**（汎用実 PlanTarget の不在）は
 パッチ39で解決し、残るのは実 VM での実地実行（ED-02）です。
 
@@ -67,9 +72,9 @@ Edge 側の大部分を塞いでいた **ED-01**（汎用実 PlanTarget の不�
 
 | ID | 項目 | 現状と理由 | 解除条件 |
 |---|---|---|---|
-| AG-10 | 欠けているサブシステム（intentional-deviation） | LTE/WiFi の所有と接続回復 netplan ウォッチドッグがない（`get-lte-info`／`get-wifi-info` はバックエンド自身のモデムなし形状、`configure agent connection recovery stop` は適用不可）。関連オプションは「適用不可」と報告する。パッチ56で AG-06 から分離（applications 部分は解決済み付録へ） | モデム／ウォッチドッグの製品要件 |
-| AG-08 | LTE／Linux 所有デバイスは注記のみ | `add-interface` の LTE/WiFi と `add-lte` は plan の注記止まりで、ホスト側モデム設定を行う適用層がない（実 PlanTarget はパッチ39で入ったがモデム設定はその節にない） | モデムツールの決定 |
-| AG-09 | 実読み取り verb の残り | パッチ38で実装済み：`get-device-os-routes`（`ip -json route`）、`get-device-logs`（ホワイトリスト済み filter の journal 読み、未対応 filter はエラー）、`get-bgp-status`（FRR 面は vtysh 通過）。`reset-lte`／`modify-lte-pin` は偽成功をやめエラー化。残り：VPP 面のパケットトレース（実 VPP 検証済み手順＋非同期収集設計が必要、現状は未実装エラー）、zebra-rs 面の BGP 状態（検証済み vtyctl surface が必要、Phase 6）、モデム搭載ホストでの LTE/WiFi verb（AG-08 のモデムツールと一体） | トレースは Phase 6 の実 VPP 検証、zebra-rs BGP は vtyctl surface の検証、LTE/WiFi は AG-08 |
+| AG-10 | 欠けているサブシステム（intentional-deviation） | 接続回復 netplan ウォッチドッグがない（`configure agent connection recovery stop` は適用不可）。関連オプションは「適用不可」と報告する。パッチ56で AG-06 から分離（applications 部分は解決済み付録へ）。当初含んでいた LTE/WiFi の所有は AG-08 のカーネル委任の決定（パッチ58）で閉じた | ウォッチドッグの製品要件 |
+| AG-09 | 実読み取り verb の残り | パッチ38で実装済み：`get-device-os-routes`（`ip -json route`）、`get-device-logs`（ホワイトリスト済み filter の journal 読み、未対応 filter はエラー）、`get-bgp-status`（FRR 面は vtysh 通過）。`reset-lte`／`modify-lte-pin` は偽成功をやめエラー化（パッチ58以降、理由はカーネル委任の方針を明示）。残り：VPP 面のパケットトレース（実 VPP 検証済み手順＋非同期収集設計が必要、現状は未実装エラー）、zebra-rs 面の BGP 状態（検証済み vtyctl surface が必要、Phase 6）。LTE/WiFi verb は AG-08 のカーネル委任により設計として確定（残件ではない） | トレースは Phase 6 の実 VPP 検証、zebra-rs BGP は vtyctl surface の検証。LTE/WiFi は確定済み |
+| AG-11 | カーネル所有インタフェース向け NetworkManager チャネル（将来候補） | 許容済み・未実装：AG-08 のカーネル委任の決定（2026-12-09）は、LTE/WiFi およびカーネル所有インタフェース全般について、カーネルへの指示チャネルとして NetworkManager（nmcli）の使用を許容する（特に `ip` 直叩きでは接続 bring-up の意味が足りない箇所）。現行の変換が emit する範囲（アドレス、リンク状態）は既存のホスト `ip` 経路で足りるため、nmcli 行は生成していない。境界は不変：ModemManager／QMI／AT コマンド等のモデム固有ツールは許容のどの読み方でも導入しない（agent の範囲は NM がカーネル netdev として扱える範囲） | NM 式 bring-up の具体的な配備上の必要（`ip` 経路では上げられないモデム／WiFi 接続）が生じた時点 |
 
 ## Edge・データプレーン
 
@@ -849,3 +854,44 @@ ignore-errors・ignored verb・ウォッチャーを偽デーモン
 偽ランナーで）、実バイナリのスモーク（standalone デーモンが
 キュー済みと新規の注入を処理、不正な conf は設定名つきで
 拒否、probe index つき dump）も実施。
+2026-12-09 に AG-08 を解決: パッチ58。本人の方針決定と、
+それに伴う挙動の整合による解決であり、**モデム対応を
+実装したのではない**。決定: 対象とするモデム機種は
+定まっていないため、LTE/WiFi はカーネルに委任する。
+agent はモデムツールを持たない（ModemManager／QMI／
+AT コマンドなし、SIM／APN／バンド制御なし、WiFi の
+モード／SSID 管理なし）。挙動の整合: deviceType が
+`lte`／`wifi` の `add-interface` は誤解を招く
+「deferred to a later slice」の注記をやめ（他の
+非 DPDK タイプは対象外で注記は不変）、デバイスは
+カーネル名で変換のインタフェース表に登録され、
+カーネル所有インタフェースとして設定される —
+静的アドレス（v4/v6）とリンクアップは全データ
+プレーンでホスト `ip` コマンド（デバイスは VPP に
+入らない）、DHCP はデバイス自体での取得として注記、
+multilink ラベルは VPP プレーン機能として注記で
+未生成、同集合内の `remove-interface` は鏡像の
+撤去行を描画する。`add-lte`（原典ではモデム検証・
+SIM 検証・スロット設定・事業者接続までモデム制御
+そのもの）は、plan の注記で方針そのものを答えとする
+（適用層がモデムを設定するという約束はしない）。
+LTE/WiFi の読み取り／操作 verb は設計として現形状を
+維持する（AG-09 の (3) も同形で閉じた）:
+`get-lte-info`／`get-wifi-info` はバックエンドの
+モデムなし形状を恒久的に返し、`reset-lte`／
+`modify-lte-pin` はハードウェア不在を示唆せず方針を
+理由として失敗する。AG-10 は接続回復ウォッチドッグ
+のみに縮小した。NetworkManager の留保も決定とともに
+記録する: カーネルへの指示チャネルとして
+NetworkManager（nmcli）を使うこと — 特に `ip` 直叩き
+では表現できない接続 bring-up について — は許容する。
+現行の変換が emit する範囲は既存のホスト経路で
+足りるため、NM 実装そのものは新規項目 AG-11 として
+登録し、具体的な必要が生じた時点で取り上げる。
+モデム固有ツールは、その許容のどの読み方でも対象外
+である（agent の範囲は NM がカーネル netdev として
+扱える範囲）。テスト: 変換層の LTE/WiFi 扱い
+（VPP／カーネル両プレーン、DHCP、同集合 remove、
+`add-lte` の回答、他タイプの注記不変）と、文言を
+変えたモデム回答のクライアントハンドラテスト。
+エージェントのゲート通過、307 lib＋4 bin テスト。

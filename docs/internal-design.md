@@ -459,11 +459,28 @@ Cross-cutting differences:
   without root. There is no explicit gate here; the state
   directory's permissions govern, which in the playbook
   install amounts to the same thing.
-- **Missing subsystems.** There is no LTE/WiFi
-  ownership and no connection-recovery netplan
-  watchdog (AG-10). Options and commands that target
-  them are accepted and reported as not applicable
-  rather than silently ignored.
+- **Missing subsystems.** There is no
+  connection-recovery netplan watchdog (AG-10).
+  Options and commands that target it are accepted
+  and reported as not applicable rather than
+  silently ignored. LTE/WiFi *ownership* is absent
+  by a different mechanism — by design (AG-08,
+  decided 2026-12-09): modem and WiFi control is
+  delegated to the kernel, the agent has no modem
+  tooling (no ModemManager/QMI/AT, no SIM/APN/band
+  control, no WiFi mode/SSID management), and a
+  modem or WiFi device the kernel presents as a
+  network interface is configured as a plain
+  kernel-owned interface through `add-interface`
+  (host `ip` addressing and link state on every data
+  plane); `add-lte` is answered with the policy, and
+  the LTE/WiFi read verbs keep the backend's
+  no-modem shapes by design. Using NetworkManager
+  as the channel for instructing the kernel is
+  permitted by the same decision; it is registered
+  as AG-11 for when a concrete bring-up need
+  appears, since the emitted range is covered by
+  the existing host path today.
 
 | Original | reflexion |
 | --- | --- |
