@@ -10,6 +10,7 @@ pub mod config;
 pub mod device_api;
 pub mod generic;
 pub mod mail;
+pub mod openapi;
 pub mod resources;
 pub mod store;
 pub mod tls;

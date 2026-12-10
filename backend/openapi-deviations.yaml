@@ -1,0 +1,150 @@
+# Recorded divergences between the generated OpenAPI
+# (backend/openapi.json) and the golden master
+# (reference/golden-master.yaml), consumed by
+# tests/openapi_diff.rs (BE-03).
+#
+# An entry excuses exactly one (operation, aspect)
+# divergence. The diff fails when a divergence has no
+# entry, and when an entry no longer matches any
+# divergence (stale entries must be removed). Aspects:
+# `request` (request body schema), `response` (primary
+# success response schema), `status` (success status
+# code).
+#
+# `status: deliberate` — the backend's behaviour is the
+# measured or designed contract; the golden master
+# declares it differently. `status: undecided` — the
+# divergence needs a maintainer decision; undecided
+# entries are printed by the test run and must also be
+# listed in docs/golden-master-decisions.md.
+#
+# Free-form (document) operations are not shape-compared
+# at all; their known divergences live in
+# docs/api-client-coverage.md ("Disagreements").
+
+- operation: POST /api/users/register
+  aspect: request
+  status: deliberate
+  reason: >-
+    Required-ness and the numberSites type are enforced in
+    code, not in the Rust types the schema is generated
+    from: validate_registration requires exactly the ten
+    fields the golden master marks required, and a custom
+    deserializer accepts numberSites as integer or string
+    and normalizes it to the model's digit string (the
+    golden master's anyOf[integer, string]). The generated
+    schema shows the stored types (all optional strings).
+
+- operation: POST /api/users/register
+  aspect: response
+  status: deliberate
+  reason: >-
+    The golden master declares a 200 response with no body
+    schema; the backend answers {"status": "registered"},
+    the measured behaviour of the Node backends, held by
+    tests/contract.rs.
+
+- operation: POST /api/users/verify-account
+  aspect: response
+  status: deliberate
+  reason: >-
+    The golden master declares a 200 response with no body
+    schema; the backend answers {"status": "account
+    verified"} (or "account already verified"), the
+    measured behaviour held by tests/contract.rs.
+
+- operation: POST /api/users/login
+  aspect: response
+  status: deliberate
+  reason: >-
+    Required-ness only: the backend always answers both
+    `name` and `status`, so the generated schema marks
+    them required; the golden master's LoginResponse
+    declares the same two properties without a required
+    list.
+
+- operation: GET /api/public/config
+  aspect: response
+  status: deliberate
+  reason: >-
+    Required-ness only: the backend always answers both
+    `captchaSiteKey` and `captchaEnforced`; the golden
+    master declares the same properties without a
+    required list.
+
+- operation: POST /api/accounts/select
+  aspect: request
+  status: deliberate
+  reason: >-
+    Required-ness only: the backend's SelectAccountBody
+    deserializes `account` as a required string (a request
+    without it is rejected by the extractor); the golden
+    master declares the property without marking it
+    required.
+
+- operation: POST /api/organizations/select
+  aspect: request
+  status: deliberate
+  reason: >-
+    Required-ness only: the backend's SelectOrgBody
+    deserializes `org` as a required string; the golden
+    master declares the property without marking it
+    required.
+
+- operation: POST /api/organizations
+  aspect: request
+  status: deliberate
+  reason: >-
+    Recorded in docs/api-client-coverage.md
+    ("OrganizationRequest.encryptionMethod required (spec)
+    vs not required / not stored (backend)"): the spec
+    requires encryptionMethod and declares description,
+    tunnelRange and vxlanPort; the backend's CreateOrgBody
+    reads only name and group (both required, as in the
+    spec) and stores only those two fields on creation
+    (PUT merges the request body generically, as in the
+    fork). The api-client implements the backend shape.
+
+- operation: POST /api/tokens
+  aspect: request
+  status: deliberate
+  reason: >-
+    Recorded in docs/api-client-coverage.md (tokensPOST):
+    the backend requires `name` and `org` in the body —
+    `org` is not in the spec's TokenRequest at all,
+    because the fork resolves the organization from the
+    caller's context — and does not read the spec's
+    optional description/server fields. The api-client
+    implements the backend shape.
+
+- operation: GET /api/organizations/summary
+  aspect: response
+  status: deliberate
+  reason: >-
+    The backend's summary handler computes the device
+    counters it owns and answers {devices, tunnels,
+    traffic: []}; it produces neither the golden master's
+    `_id` nor its traffic series (bytes/deviceCount/month
+    — this backend keeps no traffic accounting), and the
+    golden master leaves devices/tunnels as property-less
+    objects where the generated schema spells the counters
+    out. Recorded in docs/api-client-coverage.md
+    (organizationsSummaryGET and the Disagreements list).
+
+- operation: POST /api/members
+  aspect: request
+  status: undecided
+  reason: >-
+    UNDECIDED: the golden master declares the fork's
+    invite payload (email, userFirstName, userLastName,
+    userJobTitle, userId, userEntity, userPermissionTo,
+    userRole); the backend's CreateMemberBody reads only
+    the address (username, with email/user_email aliases —
+    the path the api-client uses) plus free-form role and
+    group values under those literal names. A spec-shaped
+    request's userRole / userPermissionTo are therefore
+    silently dropped and the membership is created with
+    the default role. Whether to adopt the fork's invite
+    field names (and map its role enum onto the backend's
+    roles) or to keep the backend's reduced contract is a
+    maintainer decision.

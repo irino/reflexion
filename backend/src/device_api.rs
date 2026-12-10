@@ -109,7 +109,7 @@ impl ChannelRegistry {
 }
 
 /// Device registration payload (`POST /api/connect/register`).
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct ConnectBody {
     /// Organization registration token (JWT).
     pub token: String,
@@ -172,6 +172,18 @@ fn verify_agent_version(config: &crate::config::Config, version: Option<&str>) -
 
 /// `POST /api/connect/register` — registers a device (unapproved) and
 /// issues its device token.
+#[utoipa::path(
+    post,
+    path = "/connect/register",
+    tag = "devices",
+    request_body = ConnectBody,
+    responses(
+        (status = 200, description = "Device registered; the answer carries its device token (free-form document)", body = serde_json::Value),
+        (status = 400, description = "Malformed or too-new agent version", body = crate::openapi::ErrorBody),
+        (status = 401, description = "Invalid registration token", body = crate::openapi::ErrorBody),
+        (status = 403, description = "Agent version too low", body = crate::openapi::ErrorBody),
+    ),
+)]
 pub async fn connect_device(
     State(state): State<Arc<AppState>>,
     Json(body): Json<ConnectBody>,
@@ -257,6 +269,22 @@ pub async fn connect_device(
 /// be present exactly once, a `User-Agent: <name>/<x.y.z>`
 /// header is required, and the `{machineId, deviceToken}` pair
 /// must belong to an approved device.
+/// `GET /{machine_id}` — the device WebSocket channel. Not part
+/// of the golden master (a deliberate extra, like
+/// `POST /api/connect/register`); the path is relative to the
+/// server root, not to `/api`.
+#[utoipa::path(
+    get,
+    path = "/{machine_id}",
+    tag = "devices",
+    params(
+        ("machine_id" = String, Path, description = "The device's machine id"),
+    ),
+    responses(
+        (status = 101, description = "WebSocket upgrade; the device channel protocol runs over the socket"),
+        (status = 400, description = "Device verification failed", body = crate::openapi::ErrorBody),
+    ),
+)]
 pub async fn device_channel(
     State(state): State<Arc<AppState>>,
     Path(machine_id): Path<String>,

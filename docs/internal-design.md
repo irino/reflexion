@@ -32,6 +32,9 @@ An axum service in a handful of modules:
   (connection registry, job dispatch with strict `ok === 1`
   comparison, statistics polling), and the compressed-frame
   decoding for agent responses.
+- `openapi.rs` — the backend's own OpenAPI document,
+  generated from the handlers with utoipa (BE-03; see the
+  closing paragraphs of this section).
 - `store.rs` — one `Store` enum over two typed sqlx pools
   (`PgPool` / `SqlitePool`; no `AnyPool`). Documents are
   stored as extracted key columns (ids, login name, account
@@ -64,6 +67,37 @@ measured against both Node backends first:
 implement is the golden master; `tests/contract.rs` and
 `tests/agent_e2e.rs` (an end-to-end run of the real agent
 against the real backend, in-process) hold it.
+
+The backend also generates its own OpenAPI document
+(utoipa, `src/openapi.rs`; committed artifact
+`backend/openapi.json`, regenerated with `cargo run --bin
+gen-openapi -- openapi.json`), and `tests/openapi_diff.rs`
+diffs it against the golden master in CI (BE-03, the
+PLAN §6 step-2 mechanism). The diff is structural: the
+operation set must match the golden master's (and the
+literal router in `app.rs`), and for the annotated
+surface the request/response schema shapes and success
+statuses must match. The annotated surface is where real
+Rust types exist — the auth handlers, the typed
+create/select bodies, device registration, and the
+fixed-shape responses modelled as DTOs in `openapi.rs`.
+Everything else is a document operation whose handlers
+exchange schemaless JSON payloads; the generated document
+lists those operations with deliberately empty (free-form)
+schemas and the diff compares only their paths and
+methods — no precision is claimed that the types do not
+prove. Every shape divergence on the annotated surface is
+recorded in `backend/openapi-deviations.yaml` with a
+reason: `deliberate` entries are the measured or designed
+backend contract (required-ness enforced in validation
+code rather than types, the recorded
+`docs/api-client-coverage.md` disagreements, response
+bodies the golden master leaves undeclared), and
+`undecided` entries — currently one, the member-invite
+request shape — are maintainer decisions, printed by the
+test run and listed in `docs/golden-master-decisions.md`.
+Unrecorded divergences and stale records both fail the
+diff.
 
 ## 2. api-client (`api-client/`, Apache-2.0)
 

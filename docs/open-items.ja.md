@@ -11,7 +11,7 @@ LICENSING / Phase 5 設計・multilink 設計 / golden-master-decisions）、
 第一者ソースのマーカー grep、および flexiWAN 6.5.1 ドキュメントの
 全ページ走査（ドキュメントサイト側の COVERAGE.md）です。
 
-件数: Backend 3、Frontend 3、Agent 7、Edge・データプレーン 12、
+件数: Backend 2、Frontend 3、Agent 7、Edge・データプレーン 13、
 Multilink 5、運用・デプロイ 8、プロジェクト・ライセンス 4、合計42件
 （2026-12-06 に PP-01／PP-03／PP-06 を解決済みへ移動し、PP-05／PP-08 を
 クローズ、PP-09 を追加。同日 BE-02、BE-04、BE-07、BE-06、AG-02、ED-06、
@@ -24,7 +24,10 @@ ML-05、AG-01、ED-01、ED-12、ML-07、OP-02、FE-04 も解決済みへ移動�
 （ED-03 自体は未決のままなので件数は43で不変）。同日に本人が §11.8 の両推奨を確認し、パッチ47で
 QoS 半分（縮退適用）、パッチ48で replay 窓の CLI 行を実装したため、
 ED-03 は解決済みへ移動した（合計43→42件、Edge・データプレーン
-13→12件）。
+13→12件）。同日パッチ49で BE-03 を解決し（生成 OpenAPI の CI diff が
+稼働。Backend 3→2件）、ED-18（カーネル tc ホップ経由の VPP プレーン
+送出スケジューリング案。提案のみ・未設計）を追加した
+（Edge・データプレーン 12→13件、合計42件で不変）。
 Edge 側の大部分を塞いでいた **ED-01**（汎用実 PlanTarget の不在）は
 パッチ39で解決し、残るのは実 VM での実地実行（ED-02）です。
 
@@ -36,7 +39,6 @@ Edge 側の大部分を塞いでいた **ED-01**（汎用実 PlanTarget の不�
 | ID | 項目 | 現状と理由 | 解除条件 |
 |---|---|---|---|
 | BE-01 | captcha の実地検証 | Turnstile の実装（fail-closed）はあるが、実キーを設定した Backend 相手のログイン／登録の通し確認は未実施。ローカルは `CAPTCHA_ENFORCED=false` で運用していた | 実キー対を設定した Backend で1回通す |
-| BE-03 | golden master との CI 差分 | PLAN §6 の utoipa 生成 OpenAPI と golden master の CI diff は未実装。互換は契約テスト＋E2E で保持している | diff を実装するか、§6 の方針を正式に取り下げる |
 | BE-05 | SQLite 単体形態の運用 | コードは実装済み（二重プール、同梱 libsqlite3、両 DB でテスト通過）。不足は配布・運用手順と、単一ライタ制約下での統計取り込みの規模検証 | 単体形態を実際に配備・運用する |
 
 ## Frontend
@@ -75,6 +77,7 @@ Edge 側の大部分を塞いでいた **ED-01**（汎用実 PlanTarget の不�
 | ED-15 | リンクモニタの Edge 実装なし | Backend はリンクモニタ文書を持つが、変換 verb がなく、agent に WAN リンク監視（プローブと状態報告）がない | 監視設計（対象・間隔・報告先）＋変換と実行時（ML-07 と関連） |
 | ED-16 | Edge Loopback 機能がない | 原典の「拠点ごとの到達可能な loopback を Interfaces のアクションから追加」は未実装。loopback はトンネル／NAT の内部機構としてのみ存在 | デバイス単位の loopback verb＋Frontend アクション |
 | ED-17 | AI ネットワークヒーリングなし | 原典のトンネル AI ヒーリングに相当するものは全コンポーネントにない | 監視系（ED-15/ML-07）の後に範囲を切った設計 |
+| ED-18 | カーネル tc ホップ経由の VPP+DPDK 送出スケジューリング（提案・未設計） | 本人提案（2026-12-08）: WAN ポートを DPDK に bind せずカーネル所有のままにし、VPP から tap で接続、物理 WAN netdev の tc HTB で送出スケジューリングする（分類は VPP 側が既に書く DSCP マーク、HTB クラスが subport/pipe の代わり）。VPP フォークは不要だが、そのポートは DPDK 高速経路を外れ上限はカーネル＋tap のレートになり、Ansible／ウォッチドッグの管理ホップが増え、トンネル粒度は DSCP キーイングの範囲に限られる。提案の記録のみで未設計。設計書 §11.8 に相互参照あり | VPP プレーンで送出スケジューリングが必須になる配置の具体化（§11.8 の再検討条件） |
 
 ## Multilink
 
@@ -514,3 +517,28 @@ fork の `classifier_acls_set_interface_policer` は上流に同名義の
 維持）。(3) PFS は ESP 変換集合に DH フィールドが無く主導・
 強制は不可だが相手主導では成立する（警告付き受理を維持）。
 実 VPP での実地実行は ED-02 に残る。
+2026-12-08 に BE-03（生成 OpenAPI の CI diff）を解決: パッチ49 で、
+Backend が utoipa で自らの OpenAPI を生成するようになった
+（`backend/src/openapi.rs`。コミット済み成果物 `backend/openapi.json`、
+再生成は `cargo run --bin gen-openapi -- openapi.json`）。
+`backend/tests/openapi_diff.rs` が CI（`.github/workflows/backend.yml`）
+で golden master と diff する: オペレーション集合は golden master
+（155操作、意図的なデバイス側 extra 2件は許可リスト）と `app.rs` の
+リテラルなルータ（157操作・102パス）の両方と一致しなければならず、
+注釈付き表面についてはスキーマ形状と成功ステータスも一致しなければ
+ならない。注釈は Rust 型がある場所では精密（認証ハンドラ、
+`resources.rs` の型付き作成／選択ボディ、デバイス登録、固定形状
+レスポンスの DTO）で、それ以外は正直に自由形式（ドキュメント・
+コレクションはスキーマレス JSON をやり取りするため生成スキーマは
+空で、パスとメソッドだけを比較する。汎用 CRUD 機構の精度は
+偽らない）。初回 diff の仕分けでは明確な Backend バグは出なかった
+（仕様に合わせて曲げたものはない）。乖離10件は
+`backend/openapi-deviations.yaml` に deliberate として記録
+（必須性を型でなくバリデーションコードで強制するもの — 登録、
+選択ボディ2件、ログイン／公開設定のレスポンス、golden master が
+ボディを宣言していないレスポンス — 登録、検証、既出の
+api-client-coverage の不一致 — 組織作成、トークン作成、組織サマリ）。
+1件は UNDECIDED として本人の判断待ち: POST /api/members のリクエスト
+形状（fork の招待フィールド userRole / userPermissionTo が Backend の
+縮小した CreateMemberBody では黙って落ちる。golden-master-decisions.md
+にも記載）。記録のない乖離と古くなった記録はどちらも diff で落ちる。

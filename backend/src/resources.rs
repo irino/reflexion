@@ -137,7 +137,7 @@ pub async fn list_organizations(
 
 /// Organization creation payload (golden master
 /// `OrganizationRequest`; `group` is required by the backend).
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct CreateOrgBody {
     /// Organization name.
     pub name: String,
@@ -147,6 +147,17 @@ pub struct CreateOrgBody {
 
 /// `POST /api/organizations` — creates an organization, makes the
 /// caller a member and the organization their default.
+#[utoipa::path(
+    post,
+    path = "/organizations",
+    tag = "organizations",
+    security(("bearerAuth" = [])),
+    request_body = CreateOrgBody,
+    responses(
+        (status = 201, description = "The created organization document (free-form document)", body = serde_json::Value),
+        (status = 401, description = "No or invalid auth token", body = crate::openapi::ErrorBody),
+    ),
+)]
 pub async fn create_organization(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -179,7 +190,7 @@ pub async fn create_organization(
 }
 
 /// Organization selection payload.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct SelectOrgBody {
     /// Organization id to make the default.
     pub org: String,
@@ -187,6 +198,18 @@ pub struct SelectOrgBody {
 
 /// `POST /api/organizations/select` — makes an existing
 /// organization the caller's default.
+#[utoipa::path(
+    post,
+    path = "/organizations/select",
+    tag = "organizations",
+    security(("bearerAuth" = [])),
+    request_body = SelectOrgBody,
+    responses(
+        (status = 201, description = "The selected organization document, with a rotated JWT in the Refresh-JWT header", body = serde_json::Value),
+        (status = 401, description = "No or invalid auth token", body = crate::openapi::ErrorBody),
+        (status = 404, description = "Organization not found", body = crate::openapi::ErrorBody),
+    ),
+)]
 pub async fn select_organization(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -206,6 +229,16 @@ pub async fn select_organization(
 
 /// `GET /api/organizations/summary` — dashboard counters for the
 /// default organization.
+#[utoipa::path(
+    get,
+    path = "/organizations/summary",
+    tag = "organizations",
+    security(("bearerAuth" = [])),
+    responses(
+        (status = 200, description = "Device/tunnel counters across the caller's organizations", body = crate::openapi::OrganizationSummaryResponse),
+        (status = 401, description = "No or invalid auth token", body = crate::openapi::ErrorBody),
+    ),
+)]
 pub async fn organization_summary(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -316,7 +349,7 @@ pub async fn update_organization(
 }
 
 /// Member creation (invite) payload.
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, serde::Deserialize, utoipa::ToSchema)]
 pub struct CreateMemberBody {
     /// Invited user's e-mail address.
     #[serde(default, alias = "email", alias = "user_email")]
@@ -333,6 +366,18 @@ pub struct CreateMemberBody {
 /// organization. An existing account user is linked; an
 /// unknown address creates an invited membership (the fork
 /// sends an invitation e-mail, which the log mailer records).
+#[utoipa::path(
+    post,
+    path = "/members",
+    tag = "members",
+    security(("bearerAuth" = [])),
+    request_body = CreateMemberBody,
+    responses(
+        (status = 201, description = "The created membership, in the backends' flattened join shape (free-form document)", body = serde_json::Value),
+        (status = 400, description = "User email is required", body = crate::openapi::ErrorBody),
+        (status = 401, description = "No or invalid auth token", body = crate::openapi::ErrorBody),
+    ),
+)]
 pub async fn create_member(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -542,7 +587,7 @@ pub async fn list_tokens(
 }
 
 /// Token creation payload; the token value is server-generated.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct CreateTokenBody {
     /// Token name.
     pub name: String,
@@ -551,6 +596,18 @@ pub struct CreateTokenBody {
 }
 
 /// `POST /api/tokens`.
+#[utoipa::path(
+    post,
+    path = "/tokens",
+    tag = "tokens",
+    security(("bearerAuth" = [])),
+    request_body = CreateTokenBody,
+    responses(
+        (status = 201, description = "The created registration token document (free-form document)", body = serde_json::Value),
+        (status = 401, description = "No or invalid auth token", body = crate::openapi::ErrorBody),
+        (status = 404, description = "Organization not found", body = crate::openapi::ErrorBody),
+    ),
+)]
 pub async fn create_token(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -844,7 +901,7 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 }
 
 /// Account selection payload.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct SelectAccountBody {
     /// Account id to make the active one.
     pub account: String,
@@ -853,6 +910,18 @@ pub struct SelectAccountBody {
 /// `POST /api/accounts/select` — makes an account the caller's
 /// active account; answers 201 with a rotated JWT, like
 /// organization selection.
+#[utoipa::path(
+    post,
+    path = "/accounts/select",
+    tag = "accounts",
+    security(("bearerAuth" = [])),
+    request_body = SelectAccountBody,
+    responses(
+        (status = 201, description = "The selected account document, with a rotated JWT in the Refresh-JWT header", body = serde_json::Value),
+        (status = 401, description = "No or invalid auth token", body = crate::openapi::ErrorBody),
+        (status = 404, description = "Account not found", body = crate::openapi::ErrorBody),
+    ),
+)]
 pub async fn select_account(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,

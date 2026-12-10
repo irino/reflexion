@@ -30,6 +30,8 @@ axum サービスで、モジュールは一握りです。
   （接続レジストリ、`ok === 1` の厳密比較によるジョブ
   ディスパッチ、統計ポーリング）、エージェント応答の圧縮
   フレームのデコード。
+- `openapi.rs` — utoipa でハンドラから生成する Backend 自身の
+  OpenAPI ドキュメント（BE-03。本節の末尾参照）。
 - `store.rs` — 2つの型付き sqlx プール（`PgPool` /
   `SqlitePool`。`AnyPool` は使わない）に対する単一の
   `Store` enum。ドキュメントは、抽出したキー列（id、ログイン
@@ -60,6 +62,31 @@ axum サービスで、モジュールは一握りです。
 `tests/contract.rs` と `tests/agent_e2e.rs`（実エージェントを
 実バックエンドに対してインプロセスで動かす end-to-end）が
 それを保持します。
+
+Backend は自身の OpenAPI ドキュメントも生成します
+（utoipa、`src/openapi.rs`。コミット済み成果物は
+`backend/openapi.json`、再生成は `cargo run --bin
+gen-openapi -- openapi.json`）し、`tests/openapi_diff.rs` が
+CI で golden master と diff します（BE-03、PLAN §6 step 2 の
+仕組み）。diff は構造的で、オペレーション集合は golden master
+（および `app.rs` のリテラルなルータ）と一致しなければならず、
+注釈付きの表面についてはリクエスト／レスポンスのスキーマ形状と
+成功ステータスが一致しなければなりません。注釈付きの表面とは、
+実在する Rust 型がある場所 — 認証ハンドラ、型付きの作成／選択
+ボディ、デバイス登録、`openapi.rs` で DTO としてモデル化した
+固定形状のレスポンス — です。それ以外は、ハンドラがスキーマレスな
+JSON ペイロードをやり取りするドキュメント・オペレーションであり、
+生成ドキュメントには意図的に空（自由形式）のスキーマで載せ、
+diff はパスとメソッドだけを比較します — 型が証明しない精度は
+主張しません。注釈付き表面の形状乖離はすべて
+`backend/openapi-deviations.yaml` に理由付きで記録されます。
+`deliberate` は実測または設計どおりの Backend 契約（必須性は型で
+なくバリデーションコードで強制される、記録済みの
+`docs/api-client-coverage.md` の不一致、golden master が宣言して
+いないレスポンスボディ等）で、`undecided`（現在はメンバー招待の
+リクエスト形状の1件）は本人の判断事項であり、テスト実行で表示され
+`docs/golden-master-decisions.md` にも載ります。記録のない乖離と、
+古くなった記録は、どちらも diff で落ちます。
 
 ## 2. api-client（`api-client/`、Apache-2.0）
 

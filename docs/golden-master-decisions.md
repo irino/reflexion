@@ -57,3 +57,23 @@ OpenAPI も `numberSites`（integer）と定義する。項目21で golden maste
 `numberSites` に改訂し、型は integer／数字文字列の両受理（モデル側で文字列化）とした。
 Rust Backend は後方互換のため旧名 `numSites` も alias で受け、内部保存名は
 モデルの `numSites` のまま。Frontend／api-client の送信名は `numberSites`。
+
+## BE-03: 生成 OpenAPI との差分記録（2026-12-08、パッチ49）
+
+Rust Backend の生成 OpenAPI（`backend/openapi.json`）と golden master の
+構造 diff（`backend/tests/openapi_diff.rs`）が稼働した。生成側に実スキーマが
+あるオペレーションについて、乖離はすべて
+`backend/openapi-deviations.yaml` に理由付きで記録されている（deliberate =
+実測・設計どおりの Backend 契約として確定、undecided = 本人の判断待ち）。
+記録のない乖離と、実在しなくなった記録（stale）は CI で落ちる。
+
+### 判断待ち（undecided）
+
+- **POST /api/members（request）**: golden master は fork の招待ペイロード
+  （email、userFirstName、userLastName、userJobTitle、userId、userEntity、
+  userPermissionTo、userRole）を宣言するが、Backend の `CreateMemberBody` は
+  アドレス（username、email / user_email の alias 付き。api-client の送信経路）
+  と、自由形式の role / group（その名前のまま）だけを読む。仕様形のリクエストの
+  userRole / userPermissionTo は黙って落ち、メンバーは既定ロールで作られる。
+  fork の招待フィールド名を採用して userRole 列挙を Backend のロールへ写像するか、
+  Backend の縮小契約を正式形とするかは本人の判断待ち。

@@ -34,11 +34,18 @@ lettre = { version = "0.11", default-features = false, features = ["smtp-transpo
 axum-server = { version = "0.8", features = ["tls-rustls"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
 rustls-pki-types = "1"
+# Compile-time OpenAPI generation (BE-03): the backend's own
+# spec is generated from the handlers with utoipa and diffed
+# against the golden master in tests/CI (see src/openapi.rs).
+utoipa = "5"
 
 [dev-dependencies]
 reflexion-api-client = { path = "../api-client" }
 reflexion-agent = { path = "../edge/agent" }
 tempfile = "3"
+# Parses the golden master in the OpenAPI diff test
+# (tests/openapi_diff.rs).
+serde_yaml = "0.9"
 # TLS test client: a WebSocket client that can trust the
 # checked-in self-signed fixture certificate (tests/tls.rs).
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }

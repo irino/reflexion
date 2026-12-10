@@ -564,11 +564,27 @@ pub(crate) fn internal_error<E: std::fmt::Display>(err: E) -> (StatusCode, Json<
     api_error(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
 }
 
-async fn version() -> Json<Value> {
+#[utoipa::path(
+    get,
+    path = "/version",
+    tag = "public",
+    responses(
+        (status = 200, description = "The backend's compatibility version string", body = crate::openapi::VersionResponse),
+    ),
+)]
+pub(crate) async fn version() -> Json<Value> {
     Json(json!({ "version": "6.5.1-reflexion.1" }))
 }
 
-async fn public_config(State(state): State<Arc<AppState>>) -> Json<Value> {
+#[utoipa::path(
+    get,
+    path = "/public/config",
+    tag = "public",
+    responses(
+        (status = 200, description = "Public client configuration (captcha policy)", body = crate::openapi::PublicConfigResponse),
+    ),
+)]
+pub(crate) async fn public_config(State(state): State<Arc<AppState>>) -> Json<Value> {
     Json(json!({
         "captchaSiteKey": state.config.captcha_site_key(),
         "captchaEnforced": state.config.captcha_enforced(),
@@ -599,7 +615,7 @@ where
 
 /// Registration payload (golden master `RegisterRequest`, with the
 /// fork's validation adopted in full).
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct RegisterBody {
     /// Login e-mail address.
     pub email: Option<String>,
@@ -699,7 +715,18 @@ fn validate_registration(body: &RegisterBody) -> Result<(), String> {
     Ok(())
 }
 
-async fn register(
+#[utoipa::path(
+    post,
+    path = "/users/register",
+    tag = "users",
+    request_body = RegisterBody,
+    responses(
+        (status = 200, description = "Registration accepted; a verification e-mail is sent", body = crate::openapi::RegisterResponse),
+        (status = 400, description = "Validation failed, or the user is already registered", body = crate::openapi::ErrorBody),
+        (status = 401, description = "Wrong captcha", body = crate::openapi::ErrorBody),
+    ),
+)]
+pub(crate) async fn register(
     State(state): State<Arc<AppState>>,
     Json(body): Json<RegisterBody>,
 ) -> ApiResult<Response> {
@@ -785,7 +812,7 @@ async fn register(
 
 /// Account-verification payload (golden master
 /// `VerifyAccountRequest`).
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct VerifyBody {
     /// User id from the verification link.
     pub id: String,
@@ -793,7 +820,17 @@ pub struct VerifyBody {
     pub token: String,
 }
 
-async fn verify_account(
+#[utoipa::path(
+    post,
+    path = "/users/verify-account",
+    tag = "users",
+    request_body = VerifyBody,
+    responses(
+        (status = 200, description = "Account verified (or already verified)", body = crate::openapi::VerifyAccountResponse),
+        (status = 400, description = "Invalid verification link", body = crate::openapi::ErrorBody),
+    ),
+)]
+pub(crate) async fn verify_account(
     State(state): State<Arc<AppState>>,
     Json(body): Json<VerifyBody>,
 ) -> ApiResult<Response> {
@@ -843,7 +880,7 @@ async fn verify_account(
 }
 
 /// Login payload (golden master `LoginRequest`).
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct LoginBody {
     /// Login name (e-mail address).
     pub username: String,
@@ -853,7 +890,17 @@ pub struct LoginBody {
     pub captcha: Option<String>,
 }
 
-async fn login(
+#[utoipa::path(
+    post,
+    path = "/users/login",
+    tag = "users",
+    request_body = LoginBody,
+    responses(
+        (status = 200, description = "Logged in; the JWT is returned in the Refresh-JWT response header", body = crate::openapi::LoginResponse),
+        (status = 401, description = "Wrong captcha, bad credentials, or unverified account", body = crate::openapi::ErrorBody),
+    ),
+)]
+pub(crate) async fn login(
     State(state): State<Arc<AppState>>,
     Json(body): Json<LoginBody>,
 ) -> ApiResult<Response> {
@@ -943,7 +990,17 @@ pub(crate) fn authenticate(state: &AppState, headers: &HeaderMap) -> ApiResult<C
         .map_err(|_| api_error(StatusCode::UNAUTHORIZED, "Invalid token"))
 }
 
-async fn list_accounts(
+#[utoipa::path(
+    get,
+    path = "/accounts",
+    tag = "accounts",
+    security(("bearerAuth" = [])),
+    responses(
+        (status = 200, description = "The caller's accounts (free-form account documents)", body = serde_json::Value),
+        (status = 401, description = "No or invalid auth token", body = crate::openapi::ErrorBody),
+    ),
+)]
+pub(crate) async fn list_accounts(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
