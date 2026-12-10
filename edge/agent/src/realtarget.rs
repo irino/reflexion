@@ -449,9 +449,16 @@ impl ProdVppApiOps {
     /// `ikev2_set_ike_lifetime`, `ikev2_set_pfs` do not
     /// exist in the pinned upstream `ikev2.api.json`);
     /// they are accepted with a loud journal note rather
-    /// than failing every IKEv2 tunnel over a knob the
-    /// upstream dataplane does not expose (ED-03
-    /// finding, recorded in the design doc).
+    /// than failing every IKEv2 tunnel over them. What
+    /// upstream does instead differs per setting and was
+    /// verified against the pinned VPP source (ED-03
+    /// investigation, design §11.8): anti-replay is
+    /// always on for IKE child SAs (default window 64;
+    /// only the window size is CLI-only upstream), the
+    /// IKE SA lifetime does not exist upstream at all
+    /// (rekey timing is the peer's), and PFS cannot be
+    /// initiated from the profile's ESP transforms but
+    /// is honoured when the peer initiates it.
     fn ikev2_setting(&mut self, name: &str, setting: &Ikev2Setting) -> Result<(), String> {
         match setting {
             Ikev2Setting::TunnelInterface(interface) => {
@@ -497,10 +504,12 @@ impl ProdVppApiOps {
             }
             Ikev2Setting::ReplayCheck(enabled) => {
                 eprintln!(
-                    "reflexion-agent: ikev2 profile {name}: replay-check {} has no \
-                     upstream binary-API counterpart (fork-only \
-                     ikev2_profile_replay_check_update); the profile is applied \
-                     without it (ED-03 finding)",
+                    "reflexion-agent: ikev2 profile {name}: replay-check {} noted: \
+                     upstream IKE child SAs always run anti-replay (window 64 \
+                     unless set through the upstream CLI); the original's window \
+                     size has no binary-API counterpart (fork-only \
+                     ikev2_profile_replay_check_update), so the upstream window \
+                     applies (ED-03 finding, design 11.8)",
                     if *enabled { "on" } else { "off" }
                 );
                 Ok(())
@@ -543,15 +552,18 @@ impl ProdVppApiOps {
                 if let Some(seconds) = ike {
                     eprintln!(
                         "reflexion-agent: ikev2 profile {name}: IKE SA lifetime \
-                         {seconds}s has no upstream binary-API counterpart \
-                         (fork-only ikev2_set_ike_lifetime); skipped (ED-03 finding)"
+                         {seconds}s has no upstream counterpart at all \
+                         (fork-only ikev2_set_ike_lifetime); the IKE SA's rekey \
+                         timing is left to the peer (ED-03 finding, design 11.8)"
                     );
                 }
                 if let Some(enabled) = pfs {
                     eprintln!(
                         "reflexion-agent: ikev2 profile {name}: pfs {} has no \
                          upstream binary-API counterpart (fork-only \
-                         ikev2_set_pfs); skipped (ED-03 finding)",
+                         ikev2_set_pfs) and cannot be initiated from the \
+                         profile's ESP transforms; peer-initiated PFS is still \
+                         honoured (ED-03 finding, design 11.8)",
                         if *enabled { "on" } else { "off" }
                     );
                 }

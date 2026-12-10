@@ -132,6 +132,59 @@ reflexion の適用層もこれに合わせる。
 
 FRR 前提だった変換層に ControlPlane（Frr／ZebraRs）を入れ、選択式にした。zebra-rs 向けは routing_yaml セクションに YAML（vtyctl apply 形式）を出す。形式は zebra-rs 本家の BDD フィクスチャで裏取りし、確認できないノブは注記に落とす。プランは plane を保持し、sync エンジンは plane 変更を検知して full sync を強制する。agent は --plane、Edge Ansible は edge_control_plane 変数で選ぶ。実機照合は Phase 6。
 
+### 11.8 ED-03 残件の調査と対処方針（2026-12-08、パッチ46）
+
+ED-03 に残った2件（IKEv2 の fork 専用3設定、QoS／HQoS）について、推測ではなく実物で裏を取った結果と、対処の推奨を記録する。本節では挙動は変更しない（推奨は本人の確認待ち）。ただし調査で事実誤認が判明した agent の警告文言だけは本パッチで直した（下記）。
+
+#### IKEv2: 上流ソースでの裏取り
+
+裏取り対象はピン版数そのもの（`27.02-rc0~975-g84d995637` ＝ FDio/vpp commit `84d995637c1db026c7095730933af8dbe27263f2`、2026-12-01）の `src/plugins/ikev2/` と `src/vnet/ipsec/ipsec_sa.c`。結論は3件でバラバラであり、「3件とも上流の既定動作に落ちる」という従来のまとめ方は正確ではなかった。
+
+**(1) replay-check: 無効になるのではなく常時有効。** 原典は全プロファイルに `enable=True`＋窓長 448 を送る（`fwtranslate_add_tunnel.py:33, 1165` の `ikev2_profile_replay_check_update`）。上流は IKE で作る子 SA のインストール時に `IPSEC_SA_FLAG_USE_ANTI_REPLAY` を無条件で立てる（`ikev2_create_tunnel_interface`、ikev2.c:2665）。窓サイズはプロファイルの `anti_replay_window_size`（プロファイル生成時に 0 初期化、ikev2.c:5040）から来て、`ipsec_sa_add_and_lock` が「フラグあり＆窓＞64 なら 2 の冪へ正規化、それ以外は 64」に丸める（ipsec_sa.c:900-904）。つまり上流の既定は「リプレイ対策 ON・窓 64」であり、原典との差は窓の大きさだけになる。しかも 448 は 2 の冪ではないため上流では厳密には表現できず、最も近いのは 256／512。窓の設定手段は上流にもあるが、バイナリ API ではなく CLI のみ（`set ikev2 profile … anti-replay-window`、ikev2.c:5400／ikev2_cli.c:581, 648。ピン版数の `ikev2.api.json` に該当メッセージは無い）。reflexion の実ターゲットは vpp_cli 実行器を持つため、変換層が CLI 行を出せば窓は設定可能である（未実装。下記の推奨を参照）。
+→ 従来の agent 警告「the profile is applied without it」は誤りだったため、本パッチで文言を修正した（受理＋注記の挙動自体は不変）。
+
+**(2) IKE SA 寿命（ike_lifetime）: 上流に概念自体が無い。** プロファイルの寿命フィールドは子 SA 用のみ（lifetime／jitter／handover／maxdata、`ikev2_set_profile_sa_lifetime`、ikev2.c:5378）で、IKE SA 用の設定は API・CLI（`set ikev2 profile` のキーワード一式、ikev2_cli.c:600-655）・startup config のいずれにも無い。自発的な再鍵も子 SA だけが対象で（期限切れ走査 ikev2.c:6080、開始点は sa_init／delete／rekey_child のみ、ikev2.c:5474, 5752, 5785, 5863）、IKE SA の rekey は相手主導に応答するだけである。原典はトンネル毎の `ike_lifetime`（管理設定由来。変換層のフィクスチャでは 86400）を fork の `ikev2_set_ike_lifetime` で送る。乖離の影響: IKE SA の寿命は相手側のスケジュールに委ねられる。子 SA は自前の寿命で回り続けるため鍵の露出は子側で区切られるが、IKE SA の鍵そのものは無期限に年を取る（相互接続の問題ではなく、鍵管理ポリシーの差）。
+
+**(3) pfs: initiator としては構造的に表現不可、responder としては相手主導で成立する。** 原典の ESP 変換集合にも DH は含まれず（`esp_tr` は crypto／integ／esn のみ、fwtranslate:1349）、PFS は独立した真偽値 `ikev2_set_pfs`（同:1407）である。上流のプロファイルの ESP 変換集合（`ikev2_transforms_set esp_ts`）にも DH フィールドは無く、`ikev2_set_profile_esp_transforms` は crypto／integ／鍵長のみ（ikev2.c:5282）。initiator の提案構築 `ikev2_set_initiator_proposals` は DH 変換を `is_ike` のときだけ付ける（ikev2.c:4674）ため、esp_ts から作る子 SA 提案（ikev2.c:5558）は KE ペイロードを決して運ばない。したがって「変換集合に DH を載せて PFS を表す」という代替は存在しない。一方で ESP 提案の検証では DH は任意変換として受理され（`ikev2_select_proposal`、ikev2.c:260-264）、responder の rekey 処理は相手提案に DH があれば KE を実行する（`ikev2_process_create_child_sa_rekey`、ikev2.c:1605, 1621, 1645）。つまり相手（原典 flexiWAN や PFS を要求するゲートウェイ）が主導すれば PFS は成立し、失われるのは自ら主導・強制する能力だけである。
+→ agent の pfs 警告も「PFS が起きない」と読める文言だったため、相手主導では成立する旨に修正した。
+
+**構造的な代替（実装ではなく位置づけの記録）:**
+
+- **WireGuard**: ピン版数ツリーに上流 WireGuard プラグインが同梱されている（`wireguard_plugin.so`）。WireGuard では前方秘匿性もリプレイ対策もプロトコル内在で、設定項目自体が無いため、3件の乖離は概念ごと消える。ただし使えるのは reflexion 同士（または WireGuard 対応先）のトンネルだけで、外部 IPsec ゲートウェイとの相互接続には IPsec が残る。
+- **Kernel プレーン＋strongSwan（ED-10）**: カーネル XFRM＋strongSwan なら3件とも設定可能である（IKE 寿命＝rekey 系の設定、リプレイ窓＝replay_window、PFS＝ESP 提案への DH グループ含有）。厳密な IKE 制御が要る配置では VPP プレーンの IKEv2 ではなくこちらを選ぶ、という配置判断の材料にする。
+
+**推奨対処（IKEv2、本人の確認待ち）:** 現行の「警告して受理」を基本として維持する。根拠: (1) replay-check は実質的に既定 ON で、乖離は窓サイズだけ。(2) IKE 寿命と PFS は失っても相互接続は壊れず、影響は鍵管理ポリシーの範囲に留まる。(3) 3件とも相手主導または別プレーンで回復する経路がある。確認が得られれば、小さい追随として replay 窓だけは変換層から vpp_cli 行（`anti-replay-window 512`、448 を直近の 2 の冪へ）を出す実装を別パッチで入れる。IKE 寿命と PFS の警告文言は「上流の挙動を名指しする」形に本パッチで寄せた（寿命＝相手主導に委ねられる、PFS＝主導不可・応答可）。
+
+#### QoS／HQoS: 上流プリミティブで再現できる範囲
+
+プランが運ぶ QoS の表面（変換層の `qos traffic-map`／`qos policy` 行）は4要素＋実行時導出に分解できる。
+
+| 要素 | 原典の実装 | 上流での再現 |
+|---|---|---|
+| 分類（traffic-map: class×importance→queue） | traffic identification＋分類器がメタデータへ | 可: classify テーブル＋`qos_record`／`qos_store`（`qos.api` はピン版数に実在）で同等のメタデータを付けられる。原典自身も `qos_egress_map_update` 等の上流メッセージを使う |
+| DSCP 書き換え（queue 毎の dscp-rewrite） | qos-mark＋egress map | 可: `qos_mark_enable_disable`＋`qos_egress_map_update`（上流） |
+| inbound ポリシング（high／medium／low の帯域％閾値、重要度で落とす） | `policer_add_del`（上流）＋fork 補助（`classifier_acls_*`／`ip4_policer_*`。ピン版数ツリーに無いことを確認） | 機能として可: `policer_add_del`（2R3C・color-aware）＋`policer_classify_set_interface`／`policer_input`（上流 classify.api／policer.api）。閾値はインタフェース帯域×％で、帯域自体は原典でも実行時導出 |
+| outbound スケジューリング（realtime の limit-percent、他キューの weight、トンネル＝pipe／サブ IF＝subport の階層） | HQoS（DPDK rte_sched、専用コア） | 不可: 上流 VPP に egress スケジューラ自体が無い。代替は下記 |
+| 実行時導出（HQoS コア割当、subport／pipe 数の確保、帯域→スケジューラ定数、不足時の VPP 再起動） | fwqos／startup.conf | HQoS 前提の部分は消滅する。ポリサ代替に要るのはインタフェース帯域だけ（管理設定の `bandwidthMbps`、原典 fwqos の導出と同じ入力） |
+
+**outbound の代替と限界:**
+
+- **ポリサで上限化**（`policer_output`、または分類で分けたクラス別ポリサ）: limit-percent は「上限」として落下型で強制できる。ただしポリシングはスケジューリングではない。キューイングが無く、空き帯域の融通（weight の意味）も最低帯域の保証も無く、輻輳時に realtime を優先するのではなく上限超過分を落とすだけである。
+- **DSCP を正しく付けて下流に委ねる**: 分類と書き換えが再現できる以上、スケジューリング可能な下流（キャリア側 PE、カーネルプレーンの tc 等）があればクラスは伝わる。
+- **Kernel プレーンの tc HTB**: 階層・レート・重みの完全な等価物はカーネル側にある。ただし tc 写像は ED-07 の独立した設計項目であり、ここでは設計しない（相互参照のみ）。
+
+**HQoS 再移植（検討済み・見送りとして記録）:** 出自は上流 VPP 20.01 までの公開コード（DPDK プラグイン内、rte_sched ベース）で、Meta Terragraph が新しい VPP に HQoS スケジューラを戻すパッチ系列を公開している前例もある。ただしスケジューラは DPDK デバイスの送信経路を握る必要があるためプラグイン化できず、DPDK プラグインへの手術＋自前ビルドの保守になる。上流が削除した理由自体が rte_sched の版数追随負担であり（vpp-dev でのメンテナ回答でも復活予定なし）、ピン版数バイナリを使う調達方針（§8）とも衝突する。VPP プレーンでスケジューリングが必須になる配置が具体化するまで再検討しない。
+
+**推奨対処（QoS、本人の確認待ち）:** 「プラン全体を失敗させる現行の明示エラー」から、「分類＋マーキング＋ポリシングへ縮退して適用し、落ちた行を数えて注記する（カーネルプレーンの notes-only と同じ規律で、黙って落とさない）」へ移すことを推奨する。根拠: (1) 現行では QoS ポリシーを持つデバイスは実ターゲットで設定が一切適用されず、部分的な QoS より厳密に悪い。(2) 再現できる側（分類・DSCP・inbound 制御）は実配置で使われる中心部分であり、失うのは持続的な輻輳時の egress スケジューリングに限られる。(3) 縮退は行単位で数えて開示すれば、黙った乖離にはならない。確認までは現行の明示エラーを維持する（本パッチでは挙動を変えない）。
+
+#### 判断を変える条件
+
+- WireGuard トンネルの採用（IKEv2 の3件はそのトンネルについて消滅する）
+- ED-10（Kernel プレーンの IKE デーモン統合）の実装（厳密な IKE 制御の受け皿ができる）
+- ED-07（tc 写像）の設計・実装（Kernel プレーンで QoS の完全な等価が得られる）
+- VPP プレーンでの egress スケジューリングを必須とする配置の具体化（HQoS 再移植の再検討条件）
+- 上流 VPP の変化（anti-replay 窓の API 化、ESP 変換集合への DH 追加など。窓の CLI 設定が比較的最近の上流作業であることからも、この領域は動いている）
+
 ## 12. データプレーンの選択（2026-12-03、本人決定・実装）
 
 制御プレーンに zebra-rs を選んだ場合のデータプレーンは4種とする

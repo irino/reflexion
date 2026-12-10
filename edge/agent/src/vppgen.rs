@@ -55,16 +55,22 @@
 //! (`aes-cbc-128`, `modp2048`). Anything else is an
 //! explicit error, never a guess.
 //!
-//! Three plan settings have **no upstream counterpart**
-//! and are handled in
+//! Three plan settings have **no upstream binary-API
+//! counterpart** and are handled in
 //! [`crate::realtarget::ProdVppApiOps`], not here: the
 //! fork-only messages `ikev2_profile_replay_check_update`,
 //! `ikev2_set_ike_lifetime` and `ikev2_set_pfs` do not
-//! exist in the pinned tree's `ikev2.api.json`. The same
-//! is true of the whole `qos` line family (fork HQoS
-//! machinery with no upstream API at all); those stay
-//! explicit errors at the line parser — see the ED-03
-//! entry in `docs/open-items.md`.
+//! exist in the pinned tree's `ikev2.api.json`. What
+//! upstream does instead differs per setting (anti-replay
+//! is always on for IKE child SAs with a default window
+//! of 64 and a CLI-only window setter; the IKE SA
+//! lifetime does not exist upstream; PFS cannot be
+//! initiated but is honoured when the peer initiates
+//! it) — see phase5-design §11.8. The same is true of
+//! the whole `qos` line family (fork HQoS machinery with
+//! no upstream API at all); those stay explicit errors
+//! at the line parser — see the ED-03 entry in
+//! `docs/open-items.md`.
 //!
 //! The `lan-nat` family is served by reflexion's own VPP
 //! plugin instead (`edge/vpp-plugin-lannat`, the ED-03

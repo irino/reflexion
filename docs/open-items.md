@@ -38,7 +38,10 @@ operations 8, Project/process and licensing 4 — 43 open entries,
 plus a resolved appendix. Patch 45 (2026-12-07) narrowed ED-03 to
 the QoS decision only (its LAN-NAT half is resolved — see the
 appendix); the entry count is unchanged because ED-03 stays open
-for QoS. The item that gates almost everything else on the
+for QoS. Patch 46 (2026-12-08) then recorded the ED-03
+investigation and a recommended coping strategy in phase5-design
+§11.8; ED-03 now waits only on the maintainer's confirmation of
+that strategy (count unchanged). The item that gates almost everything else on the
 edge side was **ED-01** (no generic real PlanTarget), resolved by
 patch 39 — what remains on the edge side is its live execution on
 the VM, **ED-02**.
@@ -195,7 +198,7 @@ the VM, **ED-02**.
 - Unblocks: A LAN peer (second VM/host on the internal network), `vm-nic` PCI passthrough config, and Phase 6 run time.
 - Confidence: high for a–g; ED-02h = needs coordinator check (how much of the 2026-12-05 run closes it).
 
-### ED-03 — QoS on upstream VPP: no mapping exists; a strategy decision is open (nat44/ikev2/vrrp built; LAN-NAT resolved by reflexion's own plugin, patch 45)
+### ED-03 — Remaining gaps investigated, coping strategy documented (design §11.8, patch 46); only the maintainer's confirmation remains (nat44/ikev2/vrrp built; LAN-NAT resolved by reflexion's own plugin, patch 45)
 - Resolved majority (patch 43, 2026-12-07): the generated-client slice for the `nat44`,
   `ikev2` and `vrrp` families is built in `edge/agent/src/vppgen.rs` — typed body builders
   transcribed from the pinned VPP's `.api.json` (message CRCs recorded in the module doc),
@@ -211,9 +214,11 @@ the VM, **ED-02**.
   jitter/handover constants, initiate), and VRRP (`vrrp_vr_add_del` then
   `vrrp_vr_start_stop`, the original's sequence). Plans using those verbs no longer fail
   with "pending ED-03". Three IKEv2 plan settings are fork-only messages with no upstream
-  counterpart (`ikev2_profile_replay_check_update`, `ikev2_set_ike_lifetime`,
+  binary-API counterpart (`ikev2_profile_replay_check_update`, `ikev2_set_ike_lifetime`,
   `ikev2_set_pfs`): they are accepted with a loud journal note rather than failing every
-  IKEv2 tunnel over knobs the upstream dataplane does not expose. Unit-verified only
+  IKEv2 tunnel over them; what upstream does instead differs per setting and was pinned
+  down in the patch-46 investigation (design §11.8, summarised under Missing below).
+  Unit-verified only
   (byte fixtures + grammar/table tests); live execution on a real VPP remains ED-02.
 - LAN-NAT half resolved (patch 45, 2026-12-07): the maintainer chose the plugin route —
   neither an approximation on upstream nat44 nor a VPP patch. LAN NAT 1:1 is implemented
@@ -234,24 +239,77 @@ the VM, **ED-02**.
   API answers, configure → dump readback byte-equal, detach + clear-all converging to
   empty, feature-arc order measured on 27.02). Packet-level traffic verification remains
   Phase 6 (ED-02). See the appendix row.
-- Missing (the remaining decision): the `qos` line family has **no upstream binary-API
-  mapping to generate**. QoS in the original is an HQoS subsystem (`fwqos.py`: scheduler
-  hierarchies, egress maps, classifier policers, runtime-derived per-interface bandwidth —
-  the plan lines deliberately omit the derived parameters), and the pinned upstream VPP
-  ships no HQoS API at all (no `hqos.api.json` in the tree; the HQoS code itself was
-  removed from upstream VPP after 20.01 and survives only inside the flexiWAN fork). The
-  family fails with an explicit fork-divergence error naming this, instead of the
-  misleading "pending ED-03".
+- Missing (what remains): the maintainer's confirmation of the coping strategy recorded
+  in phase5-design §11.8 (patch 46, 2026-12-08), investigated against the pinned upstream
+  source (FDio/vpp `84d995637c1db026c7095730933af8dbe27263f2`, the pin's own commit)
+  rather than assumed. Findings, per gap:
+  - **IKEv2 replay-check is not actually lost.** Upstream IKE child SAs always carry
+    anti-replay (`ikev2.c:2665` sets `IPSEC_SA_FLAG_USE_ANTI_REPLAY` unconditionally;
+    `ipsec_sa.c:900-904` gives a window of 64 unless the profile's window is larger).
+    The original's window 448 is not expressible (upstream windows are powers of two)
+    and its setter is CLI-only (`set ikev2 profile … anti-replay-window`, `ikev2.c:5400`,
+    `ikev2_cli.c:581` — no binary-API message). Coping: keep warn-and-accept; on
+    confirmation, have the converter emit the window (512) as a `vpp_cli` line, a route
+    the real target already has.
+  - **IKEv2 IKE SA lifetime is genuinely absent upstream** — no profile field, no
+    API/CLI/startup-config setter (the profile's only lifetime is the child SA's,
+    `ikev2.c:5378`), and upstream never initiates IKE SA rekey (its expiry scan covers
+    child SAs only, `ikev2.c:6080`). Coping: warn-and-accept with the upstream behaviour
+    named (IKE rekey timing is the peer's).
+  - **IKEv2 PFS cannot be initiated, but is honoured when the peer initiates it.** The
+    profile's ESP transform set has no DH field (`ikev2_set_profile_esp_transforms`,
+    `ikev2.c:5282`; the initiator proposal builder adds a DH transform only for IKE,
+    `ikev2.c:4674`, and child proposals are built from that transform set, `ikev2.c:5558`),
+    so there is **no transform-set equivalent** for the original's `ikev2_set_pfs` — the
+    earlier hope that PFS might be expressible through the transforms the agent already
+    sends does not hold. As responder, upstream accepts an optional DH transform in ESP
+    proposals (`ikev2.c:260-264`) and performs the KE exchange on rekey
+    (`ikev2_process_create_child_sa_rekey`, `ikev2.c:1605, 1621, 1645`). Coping:
+    warn-and-accept with the narrowed wording. Patch 46 also corrected the agent's
+    replay-check and PFS journal notes, which previously implied the protections were
+    simply absent.
+  - **QoS: roughly two thirds of the surface is reproducible; the scheduler is not.**
+    Classification (traffic-map), DSCP rewrite and inbound importance policing map onto
+    upstream primitives present in the pinned tree (classify + `qos_record`/`qos_store`/
+    `qos_egress_map_update`/`qos_mark_enable_disable`; `policer_add_del` +
+    `policer_classify_set_interface`/`policer_input`). The outbound HQoS hierarchy
+    (subport = sub-interface, pipe = tunnel, realtime limit-percent as a reservation,
+    queue weights) has no upstream counterpart — upstream VPP has no egress scheduler at
+    all; substitutes are drop-based policer caps (a ceiling, not scheduling: no queueing,
+    no borrowing, no minimum guarantee) and DSCP preservation for a downstream
+    scheduler. The full-equivalent route is tc HTB on the kernel plane, which is ED-07's
+    design space (cross-referenced in §11.8, not designed there). The HQoS re-port
+    (20.01-era DPDK-plugin code; Meta Terragraph's patch series as precedent) is recorded
+    in §11.8 as considered-and-deferred: DPDK-plugin surgery plus rte_sched maintenance,
+    against the pinned-binary procurement policy (design §8). Recommended coping (§11.8):
+    degrade QoS plans to classification+marking+policing with the unapplied lines
+    counted in the plan notes, instead of failing the whole plan. Until the maintainer
+    confirms, QoS plans keep failing with the explicit fork-divergence error
+    (`fork_only_family`, QoS only).
+  - Structural alternatives recorded in §11.8: WireGuard (the upstream plugin ships in
+    the pinned tree; forward secrecy and anti-replay are protocol-inherent, so the three
+    IKEv2 knobs have nothing to configure) for reflexion-to-reflexion tunnels, with
+    IPsec kept for external interop; and the Kernel-plane + strongSwan route under
+    ED-10 for deployments needing strict IKE control (kernel XFRM exposes all three
+    knobs) — a documented deployment alternative, not an implementation.
 - Evidence: phase5-design §11 item 2 + §11.6 (incl. the 2026-12-07 patch-43 and patch-45
-  updates); PLAN §5.48 (decision B); the pinned tree's `usr/share/vpp/api` (absence of
-  `hqos.api.json`, checked 2026-12-07); the original's `fwqos.py`; patch 43 (`vppgen.rs`,
-  `realtarget.rs` `ProdVppApiOps` / `fork_only_family` — now naming QoS only).
-- Why deferred: The decidable majority needed no decision and is done; the remainder is a
-  genuine product/engineering choice (approximate the fork's QoS semantics on upstream
-  primitives, with the approximation's limits stated, declare the family unsupported on
-  upstream VPP and keep the explicit error, or take on maintaining the HQoS code as a
-  plugin/fork component).
-- Unblocks: A maintainer decision on the QoS strategy above.
+  updates) + §11.8 (the patch-46 investigation, with per-finding source citations at the
+  pinned commit); PLAN §5.48 (decision B); the pinned tree's `usr/share/vpp/api`
+  (absence of `hqos.api.json`, checked 2026-12-07; presence of `qos.api.json`,
+  `policer.api.json`, `classify.api.json`); the original's `fwqos.py` and
+  `fwtranslate_add_tunnel.py` (replay-check at :1165 with window 448 from :33,
+  `ikev2_set_ike_lifetime` at :1392, `ikev2_set_pfs` at :1407, an ESP transform set
+  without a DH group at :1349); patch 43 (`vppgen.rs`, `realtarget.rs` `ProdVppApiOps` /
+  `fork_only_family` — now naming QoS only); patch 46 (the corrected journal-note texts
+  in `realtarget.rs`/`vppgen.rs`).
+- Why deferred: The investigation is complete and the recommendation is recorded; what
+  remains is a product decision, and acting on the recommendation changes runtime
+  behaviour (QoS plans would start applying in degraded form; a `vpp_cli` line would
+  appear in IKEv2 plans), so it waits for the maintainer's explicit confirmation rather
+  than being folded into a documentation patch.
+- Unblocks: Maintainer confirmation of the §11.8 strategy. The follow-up slices are then
+  mechanical: the QoS degrade-to-marking+policing executor (with per-line note
+  accounting) and the converter's anti-replay-window CLI line.
 - Confidence: high.
 
 ### ED-04 — zebra-rs targets: only a static route ever verified live (the one-document apply + readback is implemented)
