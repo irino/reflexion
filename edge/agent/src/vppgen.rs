@@ -69,8 +69,10 @@
 //! `ikev2_set_ike_lifetime` and `ikev2_set_pfs` do not
 //! exist in the pinned tree's `ikev2.api.json`. What
 //! upstream does instead differs per setting (anti-replay
-//! is always on for IKE child SAs with a default window
-//! of 64 and a CLI-only window setter; the IKE SA
+//! is always on for IKE child SAs and its window setter
+//! is CLI-only, so the converter emits the window as a
+//! `vpp_cli` line the applier defers until after the
+//! profile's creation — patch 48; the IKE SA
 //! lifetime does not exist upstream; PFS cannot be
 //! initiated but is honoured when the peer initiates
 //! it) — see phase5-design §11.8. The `qos` line

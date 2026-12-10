@@ -11,7 +11,17 @@
 //!   by them), one argv per line, shell-less;
 //! - `vpp_cli` through `vppctl`, one invocation per line
 //!   (`vppctl` exits 0 for rejected commands, so the output
-//!   is scanned for the CLI's error markers);
+//!   is scanned for the CLI's error markers). One family
+//!   is deferred until after the `vpp_api` section: the
+//!   IKEv2 anti-replay-window lines (`set ikev2 profile
+//!   … anti-replay-window …`), which name a profile the
+//!   binary API creates in the same plan — the window has
+//!   no binary-API setter upstream, so the converter
+//!   carries it as a CLI line tied to the profile's
+//!   lifecycle (a profile the plan deletes, or one that
+//!   has left the plan, gets no window run — the delete
+//!   path never sets a window on a gone profile; ED-03,
+//!   design 11.8);
 //! - `vpp_api` through the typed [`VppApiOps`] seam — the
 //!   ACL family is implemented over the fwabf transport's
 //!   binary-API encodings, and the `nat44` / `ikev2` /
@@ -540,8 +550,9 @@ impl ProdVppApiOps {
     /// upstream does instead differs per setting and was
     /// verified against the pinned VPP source (ED-03
     /// investigation, design §11.8): anti-replay is
-    /// always on for IKE child SAs (default window 64;
-    /// only the window size is CLI-only upstream), the
+    /// always on for IKE child SAs (the window size is
+    /// CLI-only upstream, so the converter carries it as
+    /// a deferred `vpp_cli` line — patch 48), the
     /// IKE SA lifetime does not exist upstream at all
     /// (rekey timing is the peer's), and PFS cannot be
     /// initiated from the profile's ESP transforms but
@@ -592,11 +603,13 @@ impl ProdVppApiOps {
             Ikev2Setting::ReplayCheck(enabled) => {
                 eprintln!(
                     "reflexion-agent: ikev2 profile {name}: replay-check {} noted: \
-                     upstream IKE child SAs always run anti-replay (window 64 \
-                     unless set through the upstream CLI); the original's window \
+                     upstream IKE child SAs always run anti-replay; the window \
                      size has no binary-API counterpart (fork-only \
-                     ikev2_profile_replay_check_update), so the upstream window \
-                     applies (ED-03 finding, design 11.8)",
+                     ikev2_profile_replay_check_update), so the converter \
+                     carries it as a vpp_cli line (anti-replay-window 512, the \
+                     power of two nearest the original's 448) which runs after \
+                     the profile's binary-API creation (ED-03 finding, \
+                     design 11.8)",
                     if *enabled { "on" } else { "off" }
                 );
                 Ok(())
@@ -1664,6 +1677,20 @@ fn is_qos_line(line: &str) -> bool {
     line.split_whitespace().next() == Some("qos")
 }
 
+/// Whether a `vpp_cli` line sets an IKEv2 profile's
+/// anti-replay window (`set ikev2 profile <name>
+/// anti-replay-window <n>`). These lines are deferred
+/// until after the `vpp_api` section in
+/// [`RealTarget::apply_inner`]: the profile they name is
+/// created by that section, and the window has no
+/// binary-API setter upstream (CLI only, ED-03 /
+/// design 11.8). The match is shape-based (any profile
+/// name, any window value) so it stays correct if the
+/// converter's chosen window changes.
+fn is_anti_replay_window_line(line: &str) -> bool {
+    line.starts_with("set ikev2 profile ") && line.contains(" anti-replay-window ")
+}
+
 /// Groups one parsed QoS policy line into the
 /// section's policy-interface records (one record per
 /// (policy, interface), in first-seen order).
@@ -2418,8 +2445,43 @@ impl RealTarget {
                 self.exec_host_delta(apply, retract, plan)?;
             }
         }
-        self.exec_vpp_cli(&plan.vpp_cli)?;
+        // The anti-replay-window CLI lines are split out
+        // and run after the vpp_api section: they name an
+        // IKEv2 profile that section creates, and the CLI
+        // rejects a window for a profile that does not
+        // exist yet. Every other CLI line keeps the
+        // established order (before the API section). The
+        // line is tied to the profile's lifecycle: a
+        // profile the same plan deletes (`ikev2 profile
+        // del` in the API section) gets no window line at
+        // all, and a profile that has left the plan
+        // carries none either, so the delete path never
+        // runs one against a gone profile.
+        let deleted_profiles: Vec<&str> = plan
+            .vpp_api
+            .iter()
+            .filter_map(|line| line.strip_prefix("ikev2 profile del "))
+            .collect();
+        let mut deferred_cli: Vec<String> = Vec::new();
+        let mut immediate_cli: Vec<String> = Vec::new();
+        for line in &plan.vpp_cli {
+            if is_anti_replay_window_line(line) {
+                let profile = line
+                    .split_whitespace()
+                    .nth(3)
+                    .expect("the shape check guarantees a profile field");
+                if !deleted_profiles.contains(&profile) {
+                    deferred_cli.push(line.clone());
+                }
+            } else {
+                immediate_cli.push(line.clone());
+            }
+        }
+        self.exec_vpp_cli(&immediate_cli)?;
         self.exec_vpp_api(plan)?;
+        if !deferred_cli.is_empty() {
+            self.exec_vpp_cli(&deferred_cli)?;
+        }
         if let Some(multilink) = &mut self.multilink {
             multilink.converge_plan(plan)?;
         }
@@ -2627,6 +2689,224 @@ mod tests {
         assert!(err.contains("bogus command"), "{err}");
         // The file record must not move on failure.
         assert!(!dir.path().join("plan-current.txt").exists());
+    }
+
+    // -- ikev2 anti-replay window ----------------------
+
+    #[test]
+    fn anti_replay_window_line_shape() {
+        assert!(is_anti_replay_window_line(
+            "set ikev2 profile tunnel-3 anti-replay-window 512"
+        ));
+        assert!(is_anti_replay_window_line(
+            "set ikev2 profile gw anti-replay-window 64"
+        ));
+        assert!(!is_anti_replay_window_line(
+            "ikev2 profile set tunnel-3 replay-check on"
+        ));
+        assert!(!is_anti_replay_window_line("set interface state loop0 up"));
+        assert!(!is_anti_replay_window_line(
+            "set ikev2 profile tunnel-3 anti-replay-window"
+        ));
+    }
+
+    /// A runner and an ops pair sharing one ordered
+    /// event log, so a test can assert ordering across
+    /// the CLI/API seam.
+    #[derive(Clone, Default)]
+    struct EventLog(Arc<Mutex<Vec<String>>>);
+
+    impl EventLog {
+        fn events(&self) -> Vec<String> {
+            self.0.lock().expect("log lock").clone()
+        }
+        fn clear(&self) {
+            self.0.lock().expect("log lock").clear();
+        }
+    }
+
+    struct EventRunner(EventLog);
+
+    impl CommandRunner for EventRunner {
+        fn run(&mut self, argv: &[&str], _stdin: Option<&str>) -> Result<CmdOutput, String> {
+            self.0
+                 .0
+                .lock()
+                .expect("log lock")
+                .push(format!("cmd {}", argv.join(" ")));
+            Ok(CmdOutput::ok(""))
+        }
+    }
+
+    struct EventOps {
+        log: EventLog,
+        inner: FakeVppApiOps,
+    }
+
+    impl EventOps {
+        fn sync_log(&mut self, before: usize) {
+            for call in &self.inner.calls[before..] {
+                self.log
+                    .0
+                    .lock()
+                    .expect("log lock")
+                    .push(format!("api {call}"));
+            }
+        }
+    }
+
+    impl VppApiOps for EventOps {
+        fn acl_replace(&mut self, tag: &str, rules: &[AclRule]) -> Result<u32, String> {
+            let before = self.inner.calls.len();
+            let out = self.inner.acl_replace(tag, rules);
+            self.sync_log(before);
+            out
+        }
+        fn acl_apply(&mut self, interface: &str, tag: &str) -> Result<(), String> {
+            let before = self.inner.calls.len();
+            let out = self.inner.acl_apply(interface, tag);
+            self.sync_log(before);
+            out
+        }
+        fn nat44_interface_feature(&mut self, feature: &Nat44Feature) -> Result<(), String> {
+            let before = self.inner.calls.len();
+            let out = self.inner.nat44_interface_feature(feature);
+            self.sync_log(before);
+            out
+        }
+        fn nat44_static_mapping(&mut self, mapping: &Nat44Mapping) -> Result<(), String> {
+            let before = self.inner.calls.len();
+            let out = self.inner.nat44_static_mapping(mapping);
+            self.sync_log(before);
+            out
+        }
+        fn ikev2(&mut self, op: &Ikev2Op) -> Result<(), String> {
+            let before = self.inner.calls.len();
+            let out = self.inner.ikev2(op);
+            self.sync_log(before);
+            out
+        }
+        fn vrrp_vr(&mut self, vr: &VrrpVr) -> Result<(), String> {
+            let before = self.inner.calls.len();
+            let out = self.inner.vrrp_vr(vr);
+            self.sync_log(before);
+            out
+        }
+        fn lan_nat_converge(
+            &mut self,
+            rules: &[LanNatRule],
+            loopback: Option<&str>,
+        ) -> Result<(), String> {
+            let before = self.inner.calls.len();
+            let out = self.inner.lan_nat_converge(rules, loopback);
+            self.sync_log(before);
+            out
+        }
+        fn qos_converge(
+            &mut self,
+            traffic_map: &[(String, String, String)],
+            policies: &[QosPolicyIface],
+        ) -> Result<(), String> {
+            let before = self.inner.calls.len();
+            let out = self.inner.qos_converge(traffic_map, policies);
+            self.sync_log(before);
+            out
+        }
+        fn sw_interface_dump(&mut self) -> Result<Vec<(u32, String)>, String> {
+            let before = self.inner.calls.len();
+            let out = self.inner.sw_interface_dump();
+            self.sync_log(before);
+            out
+        }
+    }
+
+    fn event_target(dir: &Path, log: &EventLog) -> RealTarget {
+        make_target(
+            dir,
+            Box::new(EventRunner(log.clone())),
+            Box::new(EventOps {
+                log: log.clone(),
+                inner: FakeVppApiOps::default(),
+            }),
+            DataPlane::VppDpdk,
+        )
+    }
+
+    #[test]
+    fn anti_replay_window_runs_after_profile_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = EventLog::default();
+        let mut target = event_target(dir.path(), &log);
+        // The converter emits the window line in the
+        // vpp_cli section, ahead of nothing in
+        // particular; the applier must still run it
+        // only after the binary API created the profile,
+        // while ordinary CLI lines keep their
+        // before-the-API order.
+        let plan = EdgePlan {
+            vpp_cli: vec![
+                "create loopback interface instance 0".to_string(),
+                "set ikev2 profile tunnel-3 anti-replay-window 512".to_string(),
+            ],
+            vpp_api: vec!["ikev2 profile add tunnel-3".to_string()],
+            ..Default::default()
+        };
+        target.apply_full(&plan).unwrap();
+        let events = log.events();
+        let pos = |needle: &str| {
+            events
+                .iter()
+                .position(|event| event.contains(needle))
+                .unwrap_or_else(|| panic!("{needle} missing in {events:?}"))
+        };
+        assert!(
+            pos("create loopback interface instance 0") < pos("api ikev2"),
+            "{events:?}"
+        );
+        assert!(pos("api ikev2") < pos("anti-replay-window"), "{events:?}");
+    }
+
+    #[test]
+    fn anti_replay_window_delete_paths_never_run_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = EventLog::default();
+        let mut target = event_target(dir.path(), &log);
+        // Same-plan delete: the plan deletes the profile
+        // it would set the window on, so the window line
+        // is suppressed entirely.
+        let plan = EdgePlan {
+            vpp_cli: vec!["set ikev2 profile tunnel-3 anti-replay-window 512".to_string()],
+            vpp_api: vec!["ikev2 profile del tunnel-3".to_string()],
+            ..Default::default()
+        };
+        target.apply_full(&plan).unwrap();
+        assert!(
+            !log.events()
+                .iter()
+                .any(|event| event.contains("anti-replay-window")),
+            "{:?}",
+            log.events()
+        );
+        // Resulting-plan delete: after the profile plan
+        // applied, a delta whose resulting plan no longer
+        // carries the tunnel applies cleanly and runs no
+        // window line against the gone profile.
+        let with_profile = EdgePlan {
+            vpp_cli: vec!["set ikev2 profile tunnel-3 anti-replay-window 512".to_string()],
+            vpp_api: vec!["ikev2 profile add tunnel-3".to_string()],
+            ..Default::default()
+        };
+        target.apply_full(&with_profile).unwrap();
+        log.clear();
+        let empty = EdgePlan::default();
+        target.apply_delta(&empty, &empty, &empty).unwrap();
+        assert!(
+            !log.events()
+                .iter()
+                .any(|event| event.contains("anti-replay-window")),
+            "{:?}",
+            log.events()
+        );
     }
 
     // -- frr ----------------------------------------------

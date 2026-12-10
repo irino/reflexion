@@ -11,8 +11,8 @@ LICENSING / Phase 5 設計・multilink 設計 / golden-master-decisions）、
 第一者ソースのマーカー grep、および flexiWAN 6.5.1 ドキュメントの
 全ページ走査（ドキュメントサイト側の COVERAGE.md）です。
 
-件数: Backend 3、Frontend 3、Agent 7、Edge・データプレーン 13、
-Multilink 5、運用・デプロイ 8、プロジェクト・ライセンス 4、合計43件
+件数: Backend 3、Frontend 3、Agent 7、Edge・データプレーン 12、
+Multilink 5、運用・デプロイ 8、プロジェクト・ライセンス 4、合計42件
 （2026-12-06 に PP-01／PP-03／PP-06 を解決済みへ移動し、PP-05／PP-08 を
 クローズ、PP-09 を追加。同日 BE-02、BE-04、BE-07、BE-06、AG-02、ED-06、
 ML-05、AG-01、ED-01、ED-12、ML-07、OP-02、FE-04 も解決済みへ移動。
@@ -21,10 +21,10 @@ ML-05、AG-01、ED-01、ED-12、ML-07、OP-02、FE-04 も解決済みへ移動�
 パッチ45で LAN-NAT 半分を自前プラグインで解決し、ED-03 は QoS の判断
 のみに縮小。2026-12-08 にパッチ46で ED-03 残件の調査と対処方針を
 設計書 §11.8 に記録し、ED-03 は方針への本人の確認待ちのみとなった
-（ED-03 自体は未決のままなので件数は43で不変）。同日に本人が §11.8
-の両推奨を確認し、パッチ47で QoS 半分（縮退適用）を実装したため、
-ED-03 の残件は replay 窓の CLI 行（パッチ48）のみとなった（件数は
-43で不変）。
+（ED-03 自体は未決のままなので件数は43で不変）。同日に本人が §11.8 の両推奨を確認し、パッチ47で
+QoS 半分（縮退適用）、パッチ48で replay 窓の CLI 行を実装したため、
+ED-03 は解決済みへ移動した（合計43→42件、Edge・データプレーン
+13→12件）。
 Edge 側の大部分を塞いでいた **ED-01**（汎用実 PlanTarget の不在）は
 パッチ39で解決し、残るのは実 VM での実地実行（ED-02）です。
 
@@ -64,10 +64,9 @@ Edge 側の大部分を塞いでいた **ED-01**（汎用実 PlanTarget の不�
 | ID | 項目 | 現状と理由 | 解除条件 |
 |---|---|---|---|
 | ED-02 | 実トラフィック／実 VM 検証（Phase 6） | 傘項目。(a) 転送・NAT・トンネルの通し、(b) multilink のカウンタ増減・品質再選択・キャリアダウン切替、(c) DPDK PMD バインド（vm-nic）、(d) FRR のライブ投入＋読み戻し、(e) `FRR_NAME_PREFIX` の実機照合、(f) zebra-rs の静的経路以外の読み戻し、(g) zebra-rs apt の通し、(h) Edge Ansible の通し（2026-12-05 に初回実行済みで 15/16 のバグを修正。残りはデータプレーン系）。サンドボックスでは tap 作成とパケット注入が塞がれていた | LAN 対向（第2 VM／ホスト）、PCI パススルー設定、Phase 6 の実行時間 |
-| ED-03 | QoS の上流 VPP 写像（LAN-NAT は自前プラグインで解決済み、QoS はパッチ47で縮退適用を実装） | パッチ43（2026-12-07）で nat44／ikev2／vrrp の生成クライアントを `vppgen.rs` に実装し `ProdVppApiOps` が実行するようになった（.api.json から起こした型付き符号化、バイトフィクスチャで検証。ikev2 の replay-check／IKE寿命／pfs は fork 専用メッセージでバイナリ API に対応がなく、警告ログ付きで受理。上流の実際の挙動はパッチ46でピン版数ソースにより裏取り済み＝設計書 §11.8: リプレイ対策は常時 ON・既定窓 64 で喪失しておらず、IKE 寿命は概念自体が無く、PFS は主導不可だが相手主導では成立する）。LAN-NAT 1:1 はパッチ45（2026-12-07）で本人の決定により自前 VPP プラグイン `edge/vpp-plugin-lannat/` で解決: 上流 nat44 への近似でも VPP 本体へのパッチでもなく multilink と同じプラグイン方式。ノードは ip4-unicast アーク上で acl-plugin-in-ip4-fa の後・ip4-lookup の前（原典の順序）。上流 `acl_rule` に `user_value` が無いため fork の符号化は再現せず、（src, dst）プレフィックス対→アクションの対応とマッチ判定はプラグイン内部に保持し、fork の意味論（ルール毎2アクション、return の長さの癖を含む）はそのまま再現。agent は `vppgen` 符号化＋ `realtarget` の `lan_nat_converge` でプラグインの dump を真実として収束（ポリシー削除は空への収束）。両ツリー（26.06／27.02）で警告なしビルド＋ライブ smoke 検証済み、実トラフィック検証は ED-02。QoS 半分はパッチ47（2026-12-08）で解決: 本人が §11.8 の推奨を確認し、QoS プランは全体失敗から縮退適用へ移行した。変換層が add-interface の `bandwidthMbps.rx` から inbound 帯域（kbps、無ければ原典既定の 100 Mbps）を導出し、実ターゲットが `VppApiOps` の seam で適用可能な系統（ポリサ作成・差し替え・削除＋入力 attach、egress 分類マップ、インタフェース毎の QoS マーキング）を記録ベースで収束させ、適用できない行（outbound スケジューリングパラメータと分類ポリサ attach）は理由付きで数えて変換注記に開示する。符号化はバイトフィクスチャで検証、削除パスの対称性もテスト済み。残件は replay 窓の CLI 行（パッチ48）のみ | パッチ48（replay 窓の CLI 行）の実装。完了時に ED-03 は残存制限（outbound 階層スケジューリング不可、IKE 寿命の概念なし、PFS の主導不可）を記録して解決済みへ移動 |
 | ED-04 | zebra-rs のライブ検証は静的経路のみ | 一文書適用＋読み戻しはパッチ39で実装済み（`system_config`＋`routing_yaml` を1文書に組み fsync+rename で stage、`vtyctl apply --filename`、`show running-config` 読み戻しでトップレベル行の存在を検証。フェイクによる単体検証済み）。残るのはライブ半分のみ: OSPF/BGP/prefix/policy と注記落ちするノブは実 zebra-rs で未読み戻し | ED-02f（VM で `--plane zebrars` の通し） |
 | ED-05 | zebra-rs apt の通し未確認 | サンドボックスではプロキシ都合で apt 取得できず .deb 直取得で検証。playbook の keyring＋deb822＋pin の通しは実 VM 未実施 | VM で `edge_control_plane=zebrars` の Ansible 実行 |
-| ED-07 | カーネル系の QoS／multilink | kernel／cradle では QoS と multilink は生成されず、行数が plan の注記に入るだけ。tc への写像は未設計 | tc 写像の設計＋実装スライス |
+| ED-07 | カーネル系の QoS／multilink | kernel／cradle では QoS と multilink は生成されず、行数が plan の注記に入るだけ。tc への写像は未設計。QoS 側の範囲には、tc HTB による QoS 階層スケジューリング（Kernel／Cradle プレーン向け＝非 VPP+DPDK プレーンにおける原典 HQoS の指定等価物、2026-12-08 本人決定。今後の実装候補であり won't-do ではない）を明示的に含む。VPP+AF-XDP プレーンは対象外で、VPP 側のパッチ47の縮退を共有する | tc 写像の設計＋実装スライス（QoS 階層は HTB） |
 | ED-08 | cradle は有効化のみ | plan は eBPF 有効化（`system_config`）だけ。SRv6/EVPN 等の cradle ネイティブな verb 配線はなく、IPsec トンネルの cradle 形もない | 方式決定（SRv6/VXLAN 中心か XFRM 併用か）＋変換スライス |
 | ED-09 | SRv6 の先送り | 2026-12-01 本人決定で対象外。zebra-rs の seg6 経路が linux-cp を通るかも未検証。cradle tee と linux-cp の同時有効化は禁止のまま | SRv6 を使う要件が出たら |
 | ED-10 | カーネル系 IKEv2 は注記のみ | VPP 系の IKEv2 変換は実装済みだが、カーネル系は IKE デーモン連携がなく注記のみ。VPP 系でも証明書ファイルの配置は適用層（ED-01）待ち | IKE デーモン選定＋ホスト設定の描画 |
@@ -487,3 +486,31 @@ replay 窓だけ CLI 行で追随、QoS＝プラン全体を失敗させる現�
 3件とも設定概念ごと消える。ただし reflexion 同士のトンネルのみ）
 と Kernel プレーン＋strongSwan（ED-10、3件とも設定可能）も
 §11.8 に位置づけを記録した。ED-03 の残件は方針確認のみ。
+2026-12-08 に ED-03 を解決: 本人が §11.8 の両推奨を確認し、
+パッチ47 で QoS の縮退適用を、パッチ48 で replay 窓の CLI 行を
+実装した。パッチ47: QoS プランは全体失敗から縮退適用へ移行。
+変換層が add-interface の `bandwidthMbps.rx` から inbound 帯域
+（rx-kbps、無ければ原典既定の 100 Mbps を注記付きで使用）を
+導出し、実ターゲットが `VppApiOps::qos_converge` の seam で
+分類（egress map）・DSCP マーキング・inbound ポリシングを
+記録ベースで収束させる（削除は空への収束）。適用できない行
+（outbound スケジューリングパラメータと分類ポリサ attach＝
+fork の `classifier_acls_set_interface_policer` は上流に同名義の
+受け口が無く、上流の `policer_classify_set_interface` は分類
+テーブル index の設定）は理由付きで数えて変換注記に開示する。
+パッチ48: 変換層が vpp_cli 行
+`set ikev2 profile <name> anti-replay-window 512`（512 は原典の
+448 の直近の 2 の冪、プラン注記でも開示）を出し、実ターゲットが
+その行だけをバイナリ API によるプロファイル作成の後に回して
+実行する。同じプランで削除されるプロファイルには実行せず、
+プランから消えたプロファイルには行自体が無いため、削除経路が
+消えたプロファイルへ窓を設定することはない。残存制限（受理済み、
+再発見防止のため記録）: (1) VPP プレーンでは outbound 階層
+スケジューリング不可（上流 VPP に egress スケジューラ自体が
+無い。HQoS は上流 20.01 以降に削除済み。ポリサは上限化のみで
+スケジューリングではない）。非 VPP+DPDK プレーン向けの指定
+等価物は ED-07 の tc HTB（2026-12-08 本人決定）。(2) IKE SA
+寿命は上流に概念が無く再鍵タイミングは相手主導（警告付き受理を
+維持）。(3) PFS は ESP 変換集合に DH フィールドが無く主導・
+強制は不可だが相手主導では成立する（警告付き受理を維持）。
+実 VPP での実地実行は ED-02 に残る。

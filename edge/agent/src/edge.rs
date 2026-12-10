@@ -1128,6 +1128,20 @@ impl Translator {
                 }
                 self.vpp_api
                     .push(format!("ikev2 profile set {profile} replay-check on"));
+                // The anti-replay window has no binary-API
+                // setter upstream (CLI only), so it rides
+                // as a vpp_cli line; the applier defers this
+                // line until after the profile's binary-API
+                // creation (see realtarget). 512 is the
+                // power of two nearest the original's 448 —
+                // upstream windows must be powers of two
+                // (ED-03 finding, design 11.8).
+                self.vpp_cli.push(format!(
+                    "set ikev2 profile {profile} anti-replay-window 512"
+                ));
+                self.notes.push(format!(
+                    "add-tunnel {tunnel_id}: ikev2 anti-replay window set to 512 via the VPP CLI after the profile is created (the original's 448 is not a power of two; upstream windows must be)"
+                ));
                 if let Some(local_id) = ikev2
                     .get("local-device-id")
                     .and_then(Value::as_str)
@@ -4353,6 +4367,16 @@ mod tests {
                 "ikev2 initiate tunnel-3",
             ]
         );
+        // The anti-replay window rides as a vpp_cli line
+        // (no binary-API setter upstream); the applier
+        // defers it until after the profile above exists.
+        assert!(plan
+            .vpp_cli
+            .contains(&"set ikev2 profile tunnel-3 anti-replay-window 512".to_string()));
+        assert!(plan
+            .notes
+            .iter()
+            .any(|note| note.contains("anti-replay window set to 512")));
     }
 
     #[test]
