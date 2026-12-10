@@ -19,11 +19,14 @@
 //!   [`vppgen`] (ED-03). The `lan-nat` lines are paired
 //!   into rules at section level and converged against
 //!   reflexion's own VPP plugin (`edge/vpp-plugin-lannat`)
-//!   through the same slice. The `qos` line family fails
-//!   loudly with a fork-divergence error: the original
-//!   implements it through flexiWAN-fork-only HQoS
-//!   machinery with no upstream binary-API counterpart
-//!   (the remaining ED-03 finding).
+//!   through the same slice. The `qos` lines are
+//!   collected at section level and converged in the
+//!   degraded form design 11.8 prescribes (patch 47):
+//!   classification, DSCP marking and inbound policing
+//!   are programmed over upstream primitives, and the
+//!   outbound HQoS scheduling — the one part with no
+//!   upstream counterpart — is dropped with the
+//!   counted note the converter puts in the plan.
 //!   `multilink ...` lines and `acl ml-*` lines are *not*
 //!   dispatched here: the composed [`MultilinkTarget`]
 //!   owns them and converges them from the whole plan;
@@ -345,26 +348,69 @@ pub trait VppApiOps: Send {
         rules: &[LanNatRule],
         loopback: Option<&str>,
     ) -> Result<(), String>;
+    /// Converges the dataplane's QoS state to the
+    /// plan's (traffic map, per-interface policies) in
+    /// the degraded form of design 11.8: DSCP marking
+    /// (egress map + mark) and inbound policing are
+    /// programmed for each policy interface, and state
+    /// recorded for interfaces the plan no longer names
+    /// is torn down (an empty policy set converges
+    /// everything away — the delete path).
+    fn qos_converge(
+        &mut self,
+        traffic_map: &[(String, String, String)],
+        policies: &[QosPolicyIface],
+    ) -> Result<(), String>;
     /// The dataplane's interfaces as
     /// `(sw_if_index, name)` pairs.
     fn sw_interface_dump(&mut self) -> Result<Vec<(u32, String)>, String>;
 }
 
-/// The `qos` remainder, stated at the seam (the
-/// remaining ED-03 finding): the original implements it
-/// through flexiWAN-fork-only HQoS machinery with no API
-/// in the pinned upstream VPP at all, so there is no
-/// upstream binary-API encoding to generate. The error
-/// stays loud and names the divergence instead of
-/// silently skipping the lines. (The `lan-nat` family,
-/// the other half of the original finding, is served by
-/// reflexion's own plugin — see [`LanNatRule`].)
-fn fork_only_family(verb: &str) -> String {
-    format!(
-        "{verb}: not executable on the pinned upstream VPP — the original implements \
-         this family through flexiWAN-fork-only mechanisms with no upstream \
-         binary-API counterpart (ED-03 finding in docs/open-items.md)"
-    )
+/// One QoS policy's inbound-policer parameters, from
+/// the plan's `inbound-policer` line: the importance
+/// thresholds (percent of the interface RX bandwidth)
+/// and the bandwidth itself, in kbps (the converter
+/// derives it from the management config's
+/// `bandwidthMbps`, with the original's 100 Mbps
+/// default — see [`crate::edge`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QosInbound {
+    /// The `high` threshold percent (carried for the
+    /// record; the original's policers key off `low`
+    /// and `medium` — `high` traffic is never dropped).
+    pub high: u64,
+    /// The `medium` threshold percent (the
+    /// classification policer's EIR).
+    pub medium: u64,
+    /// The `low` threshold percent (the classification
+    /// policer's CIR).
+    pub low: u64,
+    /// The interface RX bandwidth in kbps.
+    pub rx_kbps: u64,
+}
+
+/// One QoS policy's application to one interface,
+/// grouped at section level from the plan's `qos
+/// policy` lines (the degraded form of design 11.8):
+/// the DSCP marking (the egress map built from the
+/// plan's traffic map and the queues' `dscp-rewrite`
+/// values) and the inbound policing are programmed;
+/// the queues' scheduling parameters
+/// (`limit-percent` / `weight`) have no upstream
+/// counterpart and are not carried here — the
+/// converter counts them in the plan's notes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QosPolicyIface {
+    /// The policy name.
+    pub policy: String,
+    /// The VPP interface name.
+    pub interface: String,
+    /// The inbound policer parameters, when the policy
+    /// carries an inbound section.
+    pub inbound: Option<QosInbound>,
+    /// The queues' DSCP rewrites as `(queue, DSCP
+    /// tag)` pairs, in plan order.
+    pub queue_dscp: Vec<(String, String)>,
 }
 
 /// `VNET_API_ERROR_ENTRY_ALREADY_EXISTS` (the pinned
@@ -388,6 +434,45 @@ pub struct ProdVppApiOps {
     client: VppApiClient,
     tags: HashMap<String, u32>,
     ikev2_cert_dir: PathBuf,
+    qos_applied: HashMap<String, QosApplied>,
+    qos_next_map_id: u32,
+}
+
+/// One interface's applied QoS state, recorded for
+/// convergence (the discipline of the ACL `tags` map
+/// above: in-memory, so an agent restart re-derives it
+/// from the next apply, tolerating already-existing
+/// objects). The egress map id is allocated per
+/// interface and kept across re-applies.
+#[derive(Clone)]
+struct QosApplied {
+    /// The egress map id this interface's marking
+    /// references.
+    map_id: u32,
+    /// The interface policer's name.
+    interface_policer: String,
+    /// The classification policer's name.
+    classification_policer: String,
+    /// The policy record as applied; the policers are
+    /// replaced when the inbound parameters move.
+    policy: QosPolicyIface,
+}
+
+/// The policer names for one interface (deterministic,
+/// so convergence finds its own objects again): the
+/// interface name with non-alphanumerics folded to
+/// `_`, under the `reflexion-qos-` prefix (the
+/// classification policer takes the original's `clfr-`
+/// infix).
+fn qos_policer_names(interface: &str) -> (String, String) {
+    let folded: String = interface
+        .chars()
+        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
+        .collect();
+    (
+        format!("reflexion-qos-{folded}"),
+        format!("reflexion-qos-clfr-{folded}"),
+    )
 }
 
 impl ProdVppApiOps {
@@ -400,6 +485,8 @@ impl ProdVppApiOps {
             client: VppApiClient::new(socket, "reflexion-agent"),
             tags: HashMap::new(),
             ikev2_cert_dir: PathBuf::from("/var/lib/reflexion-agent/ikev2"),
+            qos_applied: HashMap::new(),
+            qos_next_map_id: 1,
         }
     }
 
@@ -576,6 +663,126 @@ impl ProdVppApiOps {
                 }
             }
         }
+    }
+
+    /// Deletes one policer by name, tolerating its
+    /// absence (convergent teardown).
+    fn qos_delete_policer(&mut self, name: &str) -> Result<(), String> {
+        let body = vppgen::policer_add_del_body(false, name, &vppgen::PolicerConfig::default());
+        self.call_checked("policer_add_del", &body, &[RETVAL_NO_SUCH_ENTRY])
+    }
+
+    /// Programs one policy interface's QoS (design
+    /// 11.8's degraded form): the egress map built
+    /// from the plan's traffic map and the policy's
+    /// DSCP rewrites, marking on the interface, and
+    /// the inbound policers at the original's rates.
+    /// The classification policer is created with the
+    /// original's parameters; its attach belongs to
+    /// the fork's classifier-ACL chain and is the part
+    /// the converter's note counts as not applied.
+    fn qos_apply_one(
+        &mut self,
+        traffic_map: &[(String, String, String)],
+        policy: &QosPolicyIface,
+    ) -> Result<(), String> {
+        let interface = policy.interface.as_str();
+        let sw_if_index = self.if_index(interface)?;
+        let rows = vppgen::qos_egress_map_rows(traffic_map, &policy.queue_dscp)?;
+        let (interface_policer, classification_policer) = qos_policer_names(interface);
+        let previous = self.qos_applied.get(interface).cloned();
+        let map_id = match &previous {
+            Some(applied) => applied.map_id,
+            None => {
+                let id = self.qos_next_map_id;
+                self.qos_next_map_id += 1;
+                id
+            }
+        };
+        // The policers are replaced when the inbound
+        // parameters moved (or vanished) since the
+        // recorded apply; otherwise the adds below are
+        // convergent re-asserts.
+        let previous_inbound = previous
+            .as_ref()
+            .and_then(|applied| applied.policy.inbound.clone());
+        if previous_inbound != policy.inbound && previous_inbound.is_some() {
+            let applied = previous
+                .as_ref()
+                .expect("an inbound record implies a record");
+            let body = vppgen::policer_input_body(&applied.interface_policer, sw_if_index, false);
+            self.call_checked("policer_input", &body, &[])?;
+            self.qos_delete_policer(&applied.interface_policer)?;
+            self.qos_delete_policer(&applied.classification_policer)?;
+        }
+        let body = vppgen::qos_egress_map_update_body(map_id, &rows);
+        self.call_checked("qos_egress_map_update", &body, &[])?;
+        let body =
+            vppgen::qos_mark_enable_disable_body(true, sw_if_index, map_id, vppgen::QOS_SOURCE_IP);
+        self.call_checked("qos_mark_enable_disable", &body, &[])?;
+        if let Some(inbound) = &policy.inbound {
+            let config = vppgen::qos_interface_policer_config(inbound.rx_kbps);
+            let body = vppgen::policer_add_del_body(true, &interface_policer, &config);
+            self.call_checked("policer_add_del", &body, &[RETVAL_ENTRY_ALREADY_EXISTS])?;
+            let body = vppgen::policer_input_body(&interface_policer, sw_if_index, true);
+            self.call_checked("policer_input", &body, &[])?;
+            let config = vppgen::qos_classification_policer_config(
+                inbound.rx_kbps,
+                inbound.low,
+                inbound.medium,
+            );
+            let body = vppgen::policer_add_del_body(true, &classification_policer, &config);
+            self.call_checked("policer_add_del", &body, &[RETVAL_ENTRY_ALREADY_EXISTS])?;
+        }
+        self.qos_applied.insert(
+            interface.to_string(),
+            QosApplied {
+                map_id,
+                interface_policer,
+                classification_policer,
+                policy: policy.clone(),
+            },
+        );
+        Ok(())
+    }
+
+    /// Tears down one interface's recorded QoS state:
+    /// marking off, the interface policer detached and
+    /// both policers deleted, the egress map deleted.
+    /// The record is dropped only on success, so a
+    /// failed teardown is retried by the next apply.
+    fn qos_teardown_one(&mut self, interface: &str) -> Result<(), String> {
+        let Some(applied) = self.qos_applied.get(interface).cloned() else {
+            return Ok(());
+        };
+        // The interface may already be gone from the
+        // dump (it was removed first); its marking and
+        // input-policer state die with it, so an
+        // unresolvable index only skips those two
+        // calls — the policers and the map are deleted
+        // by name/id regardless.
+        if let Ok(sw_if_index) = self.if_index(interface) {
+            let body = vppgen::qos_mark_enable_disable_body(
+                false,
+                sw_if_index,
+                applied.map_id,
+                vppgen::QOS_SOURCE_IP,
+            );
+            self.call_checked("qos_mark_enable_disable", &body, &[])?;
+            if applied.policy.inbound.is_some() {
+                let body =
+                    vppgen::policer_input_body(&applied.interface_policer, sw_if_index, false);
+                self.call_checked("policer_input", &body, &[])?;
+            }
+        }
+        if applied.policy.inbound.is_some() {
+            self.qos_delete_policer(&applied.interface_policer)?;
+            self.qos_delete_policer(&applied.classification_policer)?;
+        }
+        let body = vppgen::qos_egress_map_delete_body(applied.map_id);
+        self.call_checked("qos_egress_map_delete", &body, &[])?;
+        self.qos_applied.remove(interface);
+        Ok(())
     }
 }
 
@@ -774,6 +981,33 @@ impl VppApiOps for ProdVppApiOps {
                     self.call_checked("reflexion_lannat_attach_detach_match_acls", &body, &[])?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn qos_converge(
+        &mut self,
+        traffic_map: &[(String, String, String)],
+        policies: &[QosPolicyIface],
+    ) -> Result<(), String> {
+        // Desired state keyed by interface; when two
+        // policies name one interface the later wins —
+        // the original's per-interface marking and
+        // policers are singular the same way.
+        let mut desired: BTreeMap<&str, &QosPolicyIface> = BTreeMap::new();
+        for policy in policies {
+            desired.insert(policy.interface.as_str(), policy);
+        }
+        // Removals first, so a policy that moved
+        // interfaces leaves nothing behind.
+        let recorded: Vec<String> = self.qos_applied.keys().cloned().collect();
+        for interface in recorded {
+            if !desired.contains_key(interface.as_str()) {
+                self.qos_teardown_one(&interface)?;
+            }
+        }
+        for (_, policy) in desired {
+            self.qos_apply_one(traffic_map, policy)?;
         }
         Ok(())
     }
@@ -1093,6 +1327,23 @@ impl VppApiOps for FakeVppApiOps {
         ))
     }
 
+    fn qos_converge(
+        &mut self,
+        traffic_map: &[(String, String, String)],
+        policies: &[QosPolicyIface],
+    ) -> Result<(), String> {
+        let ifaces: Vec<&str> = policies
+            .iter()
+            .map(|policy| policy.interface.as_str())
+            .collect();
+        self.record(format!(
+            "qos_converge traffic-map={} policies={} ifaces={}",
+            traffic_map.len(),
+            policies.len(),
+            ifaces.join(",")
+        ))
+    }
+
     fn sw_interface_dump(&mut self) -> Result<Vec<(u32, String)>, String> {
         self.calls.push("sw_interface_dump".to_string());
         self.dump_result.clone()
@@ -1275,7 +1526,6 @@ fn parse_api_line(line: &str) -> Result<ApiOp, String> {
                 accept: accept.to_string(),
             }))
         }
-        ["qos", ..] => Err(fork_only_family("qos policy")),
         _ => Err(err()),
     }
 }
@@ -1325,6 +1575,133 @@ fn parse_lan_nat_line(line: &str) -> Result<Option<LanNatLine>, String> {
 /// (dispatched at section level, not per line).
 fn is_lan_nat_line(line: &str) -> bool {
     line.split_whitespace().next() == Some("lan-nat")
+}
+
+/// One parsed `qos` plan line. The lines are
+/// section-level (see [`QosPolicyIface`]): the traffic
+/// map is global data, and a policy's lines for one
+/// interface group into one record.
+enum QosLine {
+    /// `qos traffic-map <class> <importance> <queue>`.
+    TrafficMap {
+        /// The service class name.
+        class: String,
+        /// The importance name.
+        importance: String,
+        /// The queue name.
+        queue: String,
+    },
+    /// A `qos policy ... inbound-policer ...` line,
+    /// grouped into its policy-interface record.
+    Inbound(Box<QosPolicyIface>),
+    /// A `qos policy ... outbound-queue ...` line: the
+    /// queue's DSCP rewrite joins its record; the
+    /// scheduling parameter is deliberately not
+    /// carried (design 11.8 — the converter counts it
+    /// in the plan's notes).
+    QueueDscp {
+        /// The policy name.
+        policy: String,
+        /// The VPP interface name.
+        interface: String,
+        /// The queue name.
+        queue: String,
+        /// The DSCP tag to rewrite to.
+        dscp: String,
+    },
+}
+
+/// Parses one `qos` line; `Ok(None)` for lines of
+/// other families. A malformed `qos` line is an
+/// error, never a skip.
+fn parse_qos_line(line: &str) -> Result<Option<QosLine>, String> {
+    let toks: Vec<&str> = line.split_whitespace().collect();
+    let err = || format!("vpp api: unparseable plan line `{line}`");
+    let number = |tok: &str| tok.parse::<u64>().map_err(|_| err());
+    match toks.as_slice() {
+        ["qos", "traffic-map", class, importance, queue] => Ok(Some(QosLine::TrafficMap {
+            class: class.to_string(),
+            importance: importance.to_string(),
+            queue: queue.to_string(),
+        })),
+        ["qos", "policy", name, "interface", interface, "inbound-policer", "high", high, "medium", medium, "low", low, "rx-kbps", rx_kbps] => {
+            Ok(Some(QosLine::Inbound(Box::new(QosPolicyIface {
+                policy: name.to_string(),
+                interface: interface.to_string(),
+                inbound: Some(QosInbound {
+                    high: number(high)?,
+                    medium: number(medium)?,
+                    low: number(low)?,
+                    rx_kbps: number(rx_kbps)?,
+                }),
+                queue_dscp: Vec::new(),
+            }))))
+        }
+        ["qos", "policy", name, "interface", interface, "outbound-queue", queue, "limit-percent", _limit, "dscp-rewrite", dscp] => {
+            Ok(Some(QosLine::QueueDscp {
+                policy: name.to_string(),
+                interface: interface.to_string(),
+                queue: queue.to_string(),
+                dscp: dscp.to_string(),
+            }))
+        }
+        ["qos", "policy", name, "interface", interface, "outbound-queue", queue, "weight", _weight, "dscp-rewrite", dscp] => {
+            Ok(Some(QosLine::QueueDscp {
+                policy: name.to_string(),
+                interface: interface.to_string(),
+                queue: queue.to_string(),
+                dscp: dscp.to_string(),
+            }))
+        }
+        ["qos", ..] => Err(err()),
+        _ => Ok(None),
+    }
+}
+
+/// Whether a plan line belongs to the QoS family
+/// (dispatched at section level, not per line).
+fn is_qos_line(line: &str) -> bool {
+    line.split_whitespace().next() == Some("qos")
+}
+
+/// Groups one parsed QoS policy line into the
+/// section's policy-interface records (one record per
+/// (policy, interface), in first-seen order).
+fn qos_group(records: &mut Vec<QosPolicyIface>, parsed: QosLine) {
+    match parsed {
+        QosLine::TrafficMap { .. } => {}
+        QosLine::Inbound(record) => {
+            match records.iter_mut().find(|existing| {
+                existing.policy == record.policy && existing.interface == record.interface
+            }) {
+                Some(existing) => existing.inbound = record.inbound,
+                None => records.push(*record),
+            }
+        }
+        QosLine::QueueDscp {
+            policy,
+            interface,
+            queue,
+            dscp,
+        } => {
+            let record = match records
+                .iter_mut()
+                .find(|existing| existing.policy == policy && existing.interface == interface)
+            {
+                Some(existing) => existing,
+                None => {
+                    records.push(QosPolicyIface {
+                        policy,
+                        interface,
+                        inbound: None,
+                        queue_dscp: Vec::new(),
+                    });
+                    records.last_mut().expect("just pushed")
+                }
+            };
+            record.queue_dscp.push((queue, dscp));
+        }
+    }
 }
 
 /// The LAN NAT loopback's name in a plan: the interface
@@ -1694,6 +2071,12 @@ impl RealTarget {
         // is the translator's rule structure; see
         // LanNatRule).
         let mut lan_rules: Vec<LanNatRule> = Vec::new();
+        // QoS lines are grouped the same way: the
+        // traffic map is section-global, and a policy's
+        // lines for one interface form one record (see
+        // QosPolicyIface).
+        let mut qos_map: Vec<(String, String, String)> = Vec::new();
+        let mut qos_policies: Vec<QosPolicyIface> = Vec::new();
         for line in lines {
             match parse_lan_nat_line(line)? {
                 Some(LanNatLine::Src(rule)) => lan_rules.push(rule),
@@ -1712,13 +2095,22 @@ impl RealTarget {
                 }
                 None => {}
             }
+            match parse_qos_line(line)? {
+                Some(QosLine::TrafficMap {
+                    class,
+                    importance,
+                    queue,
+                }) => qos_map.push((class, importance, queue)),
+                Some(other) => qos_group(&mut qos_policies, other),
+                None => {}
+            }
         }
         // ACL definition lines are grouped per tag and
         // replaced once, at the tag's first line; the
         // multilink-owned lines are not dispatched here.
         let mut groups: Vec<(String, Vec<AclRule>)> = Vec::new();
         for line in lines {
-            if is_multilink_owned(line) || is_lan_nat_line(line) {
+            if is_multilink_owned(line) || is_lan_nat_line(line) || is_qos_line(line) {
                 continue;
             }
             if let Some((tag, rule)) = AclRule::parse_plan_line(line) {
@@ -1730,7 +2122,7 @@ impl RealTarget {
         }
         let mut replaced: Vec<String> = Vec::new();
         for line in lines {
-            if is_multilink_owned(line) || is_lan_nat_line(line) {
+            if is_multilink_owned(line) || is_lan_nat_line(line) || is_qos_line(line) {
                 continue;
             }
             if let Some((tag, _)) = AclRule::parse_plan_line(line) {
@@ -1761,6 +2153,10 @@ impl RealTarget {
         if self.dataplane.uses_vpp() {
             let loopback = lan_nat_loopback_name(&plan.vpp_cli);
             self.vpp.lan_nat_converge(&lan_rules, loopback.as_deref())?;
+            // The QoS convergence follows the same
+            // discipline: a plan with no qos lines
+            // converges the recorded QoS state away.
+            self.vpp.qos_converge(&qos_map, &qos_policies)?;
         }
         Ok(())
     }
@@ -2688,6 +3084,13 @@ mod tests {
             ) -> Result<(), String> {
                 self.0.lock().unwrap().lan_nat_converge(rules, loopback)
             }
+            fn qos_converge(
+                &mut self,
+                traffic_map: &[(String, String, String)],
+                policies: &[QosPolicyIface],
+            ) -> Result<(), String> {
+                self.0.lock().unwrap().qos_converge(traffic_map, policies)
+            }
             fn sw_interface_dump(&mut self) -> Result<Vec<(u32, String)>, String> {
                 self.0.lock().unwrap().sw_interface_dump()
             }
@@ -2801,23 +3204,159 @@ mod tests {
     }
 
     #[test]
-    fn qos_lines_name_the_fork_divergence() {
+    fn qos_lines_converge_through_the_seam() {
+        struct SharedOps(Arc<Mutex<FakeVppApiOps>>);
+        impl VppApiOps for SharedOps {
+            fn acl_replace(&mut self, tag: &str, rules: &[AclRule]) -> Result<u32, String> {
+                self.0.lock().unwrap().acl_replace(tag, rules)
+            }
+            fn acl_apply(&mut self, interface: &str, tag: &str) -> Result<(), String> {
+                self.0.lock().unwrap().acl_apply(interface, tag)
+            }
+            fn nat44_interface_feature(&mut self, feature: &Nat44Feature) -> Result<(), String> {
+                self.0.lock().unwrap().nat44_interface_feature(feature)
+            }
+            fn nat44_static_mapping(&mut self, mapping: &Nat44Mapping) -> Result<(), String> {
+                self.0.lock().unwrap().nat44_static_mapping(mapping)
+            }
+            fn ikev2(&mut self, op: &Ikev2Op) -> Result<(), String> {
+                self.0.lock().unwrap().ikev2(op)
+            }
+            fn vrrp_vr(&mut self, vr: &VrrpVr) -> Result<(), String> {
+                self.0.lock().unwrap().vrrp_vr(vr)
+            }
+            fn lan_nat_converge(
+                &mut self,
+                rules: &[LanNatRule],
+                loopback: Option<&str>,
+            ) -> Result<(), String> {
+                self.0.lock().unwrap().lan_nat_converge(rules, loopback)
+            }
+            fn qos_converge(
+                &mut self,
+                traffic_map: &[(String, String, String)],
+                policies: &[QosPolicyIface],
+            ) -> Result<(), String> {
+                self.0.lock().unwrap().qos_converge(traffic_map, policies)
+            }
+            fn sw_interface_dump(&mut self) -> Result<Vec<(u32, String)>, String> {
+                self.0.lock().unwrap().sw_interface_dump()
+            }
+        }
         let dir = tempfile::tempdir().unwrap();
+        let ops = Arc::new(Mutex::new(FakeVppApiOps::default()));
         let mut target = make_target(
             dir.path(),
             boxed(FakeRunner::new()),
-            Box::new(FakeVppApiOps::default()),
+            Box::new(SharedOps(ops.clone())),
             DataPlane::VppDpdk,
         );
+        // The translator's example QoS set (edge.rs
+        // `translates_qos_policy_and_traffic_map`).
         let plan = EdgePlan {
             vpp_api: vec![
-                "qos policy gold interface GigabitEthernet0/8/0 inbound-policer high 90 medium 70 low 50"
+                "qos traffic-map default low bestEffortQueue".to_string(),
+                "qos traffic-map telephony high realtimeQueue".to_string(),
+                "qos policy gold interface GigabitEthernet0/8/0 inbound-policer high 90 medium 70 low 50 rx-kbps 100000"
+                    .to_string(),
+                "qos policy gold interface GigabitEthernet0/8/0 outbound-queue realtimeQueue limit-percent 30 dscp-rewrite CS0"
                     .to_string(),
             ],
             ..Default::default()
         };
+        target.apply_full(&plan).unwrap();
+        let calls = ops.lock().unwrap().calls.clone();
+        assert!(
+            calls.contains(
+                &"qos_converge traffic-map=2 policies=1 ifaces=GigabitEthernet0/8/0".to_string()
+            ),
+            "{calls:?}"
+        );
+
+        // A removed policy converges to empty: an apply
+        // with no qos lines still converges, with zero
+        // policies (the delete path).
+        target.apply_full(&EdgePlan::default()).unwrap();
+        let calls = ops.lock().unwrap().calls.clone();
+        assert!(
+            calls.contains(&"qos_converge traffic-map=0 policies=0 ifaces=".to_string()),
+            "{calls:?}"
+        );
+
+        // A malformed qos line is an error, never a
+        // silent skip.
+        let plan = EdgePlan {
+            vpp_api: vec!["qos policy gold interface".to_string()],
+            ..Default::default()
+        };
         let err = target.apply_full(&plan).unwrap_err();
-        assert!(err.contains("fork-only"), "{err}");
+        assert!(err.contains("unparseable"), "{err}");
+    }
+
+    #[test]
+    fn qos_grouping_pairs_inbound_and_queue_lines() {
+        let mut records: Vec<QosPolicyIface> = Vec::new();
+        qos_group(
+            &mut records,
+            parse_qos_line(
+                "qos policy gold interface GigabitEthernet0/8/0 outbound-queue realtimeQueue limit-percent 30 dscp-rewrite EF",
+            )
+            .unwrap()
+            .unwrap(),
+        );
+        qos_group(
+            &mut records,
+            parse_qos_line(
+                "qos policy gold interface GigabitEthernet0/8/0 inbound-policer high 90 medium 70 low 50 rx-kbps 200000",
+            )
+            .unwrap()
+            .unwrap(),
+        );
+        assert_eq!(records.len(), 1);
+        let record = &records[0];
+        assert_eq!(record.policy, "gold");
+        assert_eq!(
+            record.inbound,
+            Some(QosInbound {
+                high: 90,
+                medium: 70,
+                low: 50,
+                rx_kbps: 200_000,
+            })
+        );
+        assert_eq!(
+            record.queue_dscp,
+            vec![("realtimeQueue".to_string(), "EF".to_string())]
+        );
+        // The pre-patch-47 line form (no rx-kbps) no
+        // longer parses: the converter always emits it.
+        assert!(parse_qos_line(
+            "qos policy gold interface GigabitEthernet0/8/0 inbound-policer high 90 medium 70 low 50"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn prod_qos_converge_tolerates_empty_and_fails_at_the_socket() {
+        let mut ops = ProdVppApiOps::new("/nonexistent/api.sock");
+        // Nothing desired, nothing recorded: a no-op.
+        ops.qos_converge(&[], &[]).unwrap();
+        // A desired policy fails at interface
+        // resolution against the dead socket — never
+        // with a fork-divergence placeholder.
+        let policy = QosPolicyIface {
+            policy: "gold".to_string(),
+            interface: "GigabitEthernet0/8/0".to_string(),
+            inbound: Some(QosInbound {
+                high: 90,
+                medium: 70,
+                low: 50,
+                rx_kbps: 100_000,
+            }),
+            queue_dscp: Vec::new(),
+        };
+        let err = ops.qos_converge(&[], &[policy]).unwrap_err();
+        assert!(!err.contains("fork-only"), "{err}");
         assert!(!err.contains("pending ED-03"), "{err}");
     }
 
@@ -2849,6 +3388,13 @@ mod tests {
                 loopback: Option<&str>,
             ) -> Result<(), String> {
                 self.0.lock().unwrap().lan_nat_converge(rules, loopback)
+            }
+            fn qos_converge(
+                &mut self,
+                traffic_map: &[(String, String, String)],
+                policies: &[QosPolicyIface],
+            ) -> Result<(), String> {
+                self.0.lock().unwrap().qos_converge(traffic_map, policies)
             }
             fn sw_interface_dump(&mut self) -> Result<Vec<(u32, String)>, String> {
                 self.0.lock().unwrap().sw_interface_dump()

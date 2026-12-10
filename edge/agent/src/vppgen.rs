@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The generated-client slice for the generic real
 //! target (ED-03): typed binary-API encoders for the
-//! `nat44`, `ikev2` and `vrrp` verb families, completing
-//! the [`VppApiOps`](crate::realtarget::VppApiOps) seam
+//! `nat44`, `ikev2` and `vrrp` verb families, plus the
+//! degraded-form `qos` family (design 11.8, patch 47),
+//! completing the
+//! [`VppApiOps`](crate::realtarget::VppApiOps) seam
 //! whose ACL family landed with patch 39.
 //!
 //! Route (decision B, PLAN 5.48, design 11 item 2): the
@@ -41,6 +43,11 @@
 //! | `ikev2_set_esp_transforms` | `plugins/ikev2.api.json` | `0xa63dc205` |
 //! | `ikev2_set_sa_lifetime` | `plugins/ikev2.api.json` | `0x7039feaa` |
 //! | `ikev2_initiate_sa_init` | `plugins/ikev2.api.json` | `0xebf79a66` |
+//! | `policer_add_del` | `plugins/policer.api.json` | `0x2b31dd38` |
+//! | `policer_input` | `plugins/policer.api.json` | `0x233f0ef5` |
+//! | `qos_egress_map_update` | `core/qos.api.json` | `0x6d1c065f` |
+//! | `qos_egress_map_delete` | `core/qos.api.json` | `0x3a91bde5` |
+//! | `qos_mark_enable_disable` | `core/qos.api.json` | `0x1a010f74` |
 //!
 //! Field conventions measured from the same tree's vapi
 //! headers: a `string` field is a `u32` length plus the
@@ -66,11 +73,16 @@
 //! of 64 and a CLI-only window setter; the IKE SA
 //! lifetime does not exist upstream; PFS cannot be
 //! initiated but is honoured when the peer initiates
-//! it) — see phase5-design §11.8. The same is true of
-//! the whole `qos` line family (fork HQoS machinery with
-//! no upstream API at all); those stay explicit errors
-//! at the line parser — see the ED-03 entry in
-//! `docs/open-items.md`.
+//! it) — see phase5-design §11.8. The `qos` line
+//! family is served in the degraded form §11.8
+//! prescribes (patch 47): classification, DSCP marking
+//! and inbound policing over the upstream primitives
+//! in the QoS section below (the original's own
+//! `qos_egress_map_update` / `qos_mark_enable_disable`
+//! / `policer_add_del` calls and their parameter
+//! rules); only the outbound HQoS scheduling has no
+//! upstream counterpart, and it is dropped with a
+//! counted note in the plan, never silently.
 //!
 //! The `lan-nat` family is served by reflexion's own VPP
 //! plugin instead (`edge/vpp-plugin-lannat`, the ED-03
@@ -928,6 +940,324 @@ pub fn lannat_attach_details_parse(reply: &[u8]) -> Result<(u32, bool, LanNatMat
     Ok((sw_if_index, is_input, entry))
 }
 
+// ----------------------------------------------------------------
+// QoS (qos.api + policer.api): the degraded form of the
+// original's QoS, per design 11.8 (patch 47).
+// ----------------------------------------------------------------
+
+/// `QOS_API_SOURCE_IP` (`qos_source`): the output layer
+/// the original marks (its egress map fills only row 3).
+pub const QOS_SOURCE_IP: u8 = 3;
+
+/// `SSE2_QOS_POLICER_TYPE_API_1R2C` — the value the
+/// original's interface-policer call leaves in place
+/// (its argument dict sets no `type`).
+pub const POLICER_TYPE_1R2C: u8 = 0;
+/// `SSE2_QOS_POLICER_TYPE_API_2R3C_RFC_2698` — the
+/// original's classification-policer type.
+pub const POLICER_TYPE_2R3C_RFC2698: u8 = 2;
+/// `SSE2_QOS_ACTION_API_DROP`.
+pub const POLICER_ACTION_DROP: u8 = 0;
+/// `SSE2_QOS_ACTION_API_TRANSMIT`.
+pub const POLICER_ACTION_TRANSMIT: u8 = 1;
+
+/// The original's service-class table
+/// (`fw_traffic_identification.TRAFFIC_SERVICE_CLASS_VALUES`).
+/// `default` shares id 10 with the custom class, as in
+/// the original.
+pub fn qos_service_class_id(name: &str) -> Result<u8, String> {
+    Ok(match name {
+        "telephony" => 0,
+        "broadcast-video" => 1,
+        "real-time" => 2,
+        "signaling" => 3,
+        "network-control" => 4,
+        "low-latency" => 5,
+        "oam" => 6,
+        "high-throughput" => 7,
+        "multimedia-conferencing" => 8,
+        "multimedia-streaming" => 9,
+        "custom:new service class" | "default" => 10,
+        other => return Err(format!("qos traffic-map: unknown service class `{other}`")),
+    })
+}
+
+/// The original's importance table
+/// (`fw_traffic_identification.TRAFFIC_IMPORTANCE_VALUES`).
+pub fn qos_importance_id(name: &str) -> Result<u8, String> {
+    Ok(match name {
+        "low" => 0,
+        "medium" => 1,
+        "high" => 2,
+        other => return Err(format!("qos traffic-map: unknown importance `{other}`")),
+    })
+}
+
+/// Whether `name` is one of the original's five queue
+/// names (`fwqos.QOS_QUEUES`).
+pub fn qos_queue_known(name: &str) -> bool {
+    matches!(
+        name,
+        "realtimeQueue"
+            | "controlSignalingQueue"
+            | "primeSelectQueue"
+            | "standardSelectQueue"
+            | "bestEffortQueue"
+    )
+}
+
+/// The original's DSCP table (`fwqos.DSCP_MAP`).
+pub fn qos_dscp_value(name: &str) -> Result<u8, String> {
+    Ok(match name {
+        "CS0" => 0,
+        "CS1" => 8,
+        "CS2" => 16,
+        "CS3" => 24,
+        "CS4" => 32,
+        "CS5" => 40,
+        "CS6" => 48,
+        "CS7" => 56,
+        "AF11" => 10,
+        "AF12" => 12,
+        "AF13" => 14,
+        "AF21" => 18,
+        "AF22" => 20,
+        "AF23" => 22,
+        "AF31" => 26,
+        "AF32" => 28,
+        "AF33" => 30,
+        "AF41" => 34,
+        "AF42" => 36,
+        "AF43" => 38,
+        "EF" => 46,
+        "VA" => 44,
+        other => return Err(format!("qos policy: unknown DSCP tag `{other}`")),
+    })
+}
+
+/// Builds the `qos_egress_map` rows (4 rows of 256
+/// outputs) the way the original's `build_egress_map`
+/// does: only row 3 (the IP output source) is filled,
+/// with the DSCP each (service class, importance) slot
+/// rewrites to — the queue from `traffic_map`
+/// ((class, importance, queue) name triples, the
+/// original's default `bestEffortQueue` everywhere
+/// else), the DSCP from `queue_dscp` ((queue, DSCP tag)
+/// pairs, the original's default `CS0`). Slot layout is
+/// the original's: slot `(class << 2) | importance`
+/// over 16 classes × 4 importances; class ids above
+/// the highest in use (10) fall back to `default`, and
+/// importance slot 3 falls back to `low`, exactly as
+/// `build_egress_map` clamps them. The map's scheduler
+/// projection (the HQoS TC table the same slots feed in
+/// the original) has no upstream counterpart and is
+/// not built here — see design 11.8.
+pub fn qos_egress_map_rows(
+    traffic_map: &[(String, String, String)],
+    queue_dscp: &[(String, String)],
+) -> Result<[u8; 1024], String> {
+    let mut slot_queue: std::collections::HashMap<(u8, u8), &str> =
+        std::collections::HashMap::new();
+    for (class, importance, queue) in traffic_map {
+        if !qos_queue_known(queue) {
+            return Err(format!("qos traffic-map: unknown queue `{queue}`"));
+        }
+        slot_queue.insert(
+            (qos_service_class_id(class)?, qos_importance_id(importance)?),
+            queue,
+        );
+    }
+    let mut dscp_by_queue: std::collections::HashMap<&str, u8> = std::collections::HashMap::new();
+    for (queue, dscp) in queue_dscp {
+        if !qos_queue_known(queue) {
+            return Err(format!("qos policy: unknown queue `{queue}`"));
+        }
+        dscp_by_queue.insert(queue, qos_dscp_value(dscp)?);
+    }
+    let mut rows = [0u8; 1024];
+    for slot in 0..64usize {
+        let mut class_id = ((slot >> 2) & 0xF) as u8;
+        if class_id > 10 {
+            class_id = 10;
+        }
+        let mut importance_id = (slot & 0x3) as u8;
+        if importance_id >= 3 {
+            importance_id = 0;
+        }
+        let queue = slot_queue
+            .get(&(class_id, importance_id))
+            .copied()
+            .unwrap_or("bestEffortQueue");
+        rows[3 * 256 + slot] = dscp_by_queue.get(queue).copied().unwrap_or(0);
+    }
+    Ok(rows)
+}
+
+/// One policer's wire parameters (the `policer_config`
+/// half of `policer_add_del`), in kbps as the API
+/// carries them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PolicerConfig {
+    /// Committed rate (kbps).
+    pub cir_kbps: u32,
+    /// Excess rate (kbps).
+    pub eir_kbps: u32,
+    /// Committed burst (bytes).
+    pub cb: u64,
+    /// Excess burst (bytes).
+    pub eb: u64,
+    /// `sse2_qos_policer_type` value.
+    pub policer_type: u8,
+    /// Conform action (`sse2_qos_action_type`).
+    pub conform: u8,
+    /// Exceed action.
+    pub exceed: u8,
+    /// Violate action.
+    pub violate: u8,
+}
+
+/// The original's policer burst rule
+/// (`__get_policer_burst_size`): ~100 ms of the rate,
+/// floored at `128 * 2048` bytes.
+pub fn policer_burst_size(rate_bps: u64) -> u64 {
+    let burst = rate_bps / 10;
+    if burst > 128 * 2048 {
+        burst
+    } else {
+        128 * 2048
+    }
+}
+
+/// Bytes/second for a kbps rate (the original's
+/// `__BYTES_TO_KBPS_MULTIPLIER` is 0.008, so
+/// B/s = kbps / 0.008 = kbps × 125).
+fn kbps_to_bps(kbps: u64) -> u64 {
+    kbps * 125
+}
+
+/// The original's per-interface inbound policer
+/// (`get_create_interface_policer_command`): a single
+/// rate at the interface's full RX bandwidth, conform
+/// transmits, exceed/violate keep the API defaults
+/// (drop). `rx_kbps` is the interface's configured RX
+/// bandwidth (the converter derives it from the
+/// management config's `bandwidthMbps`, with the
+/// original's 100 Mbps default).
+pub fn qos_interface_policer_config(rx_kbps: u64) -> PolicerConfig {
+    PolicerConfig {
+        cir_kbps: rx_kbps as u32,
+        cb: policer_burst_size(kbps_to_bps(rx_kbps)),
+        policer_type: POLICER_TYPE_1R2C,
+        conform: POLICER_ACTION_TRANSMIT,
+        exceed: POLICER_ACTION_DROP,
+        violate: POLICER_ACTION_DROP,
+        ..Default::default()
+    }
+}
+
+/// The original's classification policer
+/// (`get_create_classification_policer_command`): a
+/// 2R3C RFC 2698 marker whose CIR is the RX bandwidth
+/// × the policy's `low` percent and whose EIR is the
+/// RX bandwidth × its `medium` percent; all three
+/// actions transmit (it marks, the colour-based drop
+/// decision is the classifier chain's — see design
+/// 11.8 for why its attach has no upstream namesake).
+/// `color_aware` follows the original's argument dict,
+/// which leaves it unset.
+pub fn qos_classification_policer_config(
+    rx_kbps: u64,
+    low_percent: u64,
+    medium_percent: u64,
+) -> PolicerConfig {
+    let cir_kbps = rx_kbps * low_percent / 100;
+    let eir_kbps = rx_kbps * medium_percent / 100;
+    PolicerConfig {
+        cir_kbps: cir_kbps as u32,
+        eir_kbps: eir_kbps as u32,
+        cb: policer_burst_size(kbps_to_bps(cir_kbps)),
+        eb: policer_burst_size(kbps_to_bps(eir_kbps)),
+        policer_type: POLICER_TYPE_2R3C_RFC2698,
+        conform: POLICER_ACTION_TRANSMIT,
+        exceed: POLICER_ACTION_TRANSMIT,
+        violate: POLICER_ACTION_TRANSMIT,
+    }
+}
+
+/// The body of `policer_add_del`: `{bool is_add,
+/// string name, u32 cir, u32 eir, u64 cb, u64 eb,
+/// rate_type, round_type, type, bool color_aware,
+/// conform_action, exceed_action, violate_action}`
+/// (each action is `{u8 type, u8 dscp}`). Rates are
+/// kbps (`SSE2_QOS_RATE_API_KBPS`) rounded to closest,
+/// the API defaults the original's dict leaves in
+/// place; the delete form uses only the name.
+pub fn policer_add_del_body(is_add: bool, name: &str, config: &PolicerConfig) -> Vec<u8> {
+    let mut body = BeWriter::default();
+    body.u8(is_add as u8);
+    body.string(name);
+    body.u32(config.cir_kbps);
+    body.u32(config.eir_kbps);
+    body.u64(config.cb);
+    body.u64(config.eb);
+    body.u8(0); // rate_type: KBPS
+    body.u8(0); // round_type: to closest
+    body.u8(config.policer_type);
+    body.u8(0); // color_aware: the original leaves it unset
+    for action in [config.conform, config.exceed, config.violate] {
+        body.u8(action);
+        body.u8(0); // action dscp (mark-and-transmit only)
+    }
+    body.0
+}
+
+/// The body of `policer_input`: `{string name,
+/// sw_if_index, bool apply}` — the upstream input
+/// feature attach, the counterpart of the fork's
+/// `ip4_policer_add_del` attach.
+pub fn policer_input_body(name: &str, sw_if_index: u32, apply: bool) -> Vec<u8> {
+    let mut body = BeWriter::default();
+    body.string(name);
+    body.u32(sw_if_index);
+    body.u8(apply as u8);
+    body.0
+}
+
+/// The body of `qos_egress_map_update`:
+/// `{vl_api_qos_egress_map_t map}` — `{u32 id,
+/// rows[4] of u8 outputs[256]}`.
+pub fn qos_egress_map_update_body(id: u32, rows: &[u8; 1024]) -> Vec<u8> {
+    let mut body = BeWriter::default();
+    body.u32(id);
+    body.bytes(rows);
+    body.0
+}
+
+/// The body of `qos_egress_map_delete`: `{u32 id}`.
+pub fn qos_egress_map_delete_body(id: u32) -> Vec<u8> {
+    let mut body = BeWriter::default();
+    body.u32(id);
+    body.0
+}
+
+/// The body of `qos_mark_enable_disable`:
+/// `{bool enable, vl_api_qos_mark_t mark}` —
+/// `{u32 sw_if_index, u32 map_id, qos_source
+/// output_source}`.
+pub fn qos_mark_enable_disable_body(
+    enable: bool,
+    sw_if_index: u32,
+    map_id: u32,
+    output_source: u8,
+) -> Vec<u8> {
+    let mut body = BeWriter::default();
+    body.u8(enable as u8);
+    body.u32(sw_if_index);
+    body.u32(map_id);
+    body.u8(output_source);
+    body.0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1338,6 +1668,158 @@ mod tests {
         // Truncated replies are errors, not panics.
         assert!(lannat_action_details_parse(&reply[..8]).is_err());
         assert!(lannat_attach_details_parse(&[]).is_err());
+    }
+
+    // -- qos --------------------------------------------------
+
+    #[test]
+    fn policer_bodies_match_the_api_definition() {
+        // The translator's example policy on a 100 Mbps
+        // interface (the default rate): interface
+        // policer cir 100_000 kbps, burst = 100 ms of
+        // 12_500_000 B/s = 1_250_000.
+        let config = qos_interface_policer_config(100_000);
+        assert_eq!(config.cir_kbps, 100_000);
+        assert_eq!(config.cb, 1_250_000);
+        assert_eq!(config.policer_type, POLICER_TYPE_1R2C);
+        let body = policer_add_del_body(true, "reflexion-qos-ge0", &config);
+        let mut expected = vec![1u8];
+        expected.extend(17u32.to_be_bytes()); // name length
+        expected.extend(b"reflexion-qos-ge0");
+        expected.extend(100_000u32.to_be_bytes()); // cir
+        expected.extend(0u32.to_be_bytes()); // eir
+        expected.extend(1_250_000u64.to_be_bytes()); // cb
+        expected.extend(0u64.to_be_bytes()); // eb
+        expected.extend([0, 0, POLICER_TYPE_1R2C, 0]); // kbps, closest, type, color-blind
+        expected.extend([POLICER_ACTION_TRANSMIT, 0]); // conform
+        expected.extend([POLICER_ACTION_DROP, 0]); // exceed
+        expected.extend([POLICER_ACTION_DROP, 0]); // violate
+        assert_eq!(body, expected);
+
+        // Classification policer: cir = 50% and eir =
+        // 70% of 100_000 kbps, bursts at 100 ms of each
+        // byte rate, all actions transmit.
+        let config = qos_classification_policer_config(100_000, 50, 70);
+        assert_eq!(config.cir_kbps, 50_000);
+        assert_eq!(config.eir_kbps, 70_000);
+        assert_eq!(config.cb, 625_000);
+        assert_eq!(config.eb, 875_000);
+        assert_eq!(config.policer_type, POLICER_TYPE_2R3C_RFC2698);
+        let body = policer_add_del_body(true, "reflexion-qos-clfr-ge0", &config);
+        let mut expected = vec![1u8];
+        expected.extend(22u32.to_be_bytes());
+        expected.extend(b"reflexion-qos-clfr-ge0");
+        expected.extend(50_000u32.to_be_bytes());
+        expected.extend(70_000u32.to_be_bytes());
+        expected.extend(625_000u64.to_be_bytes());
+        expected.extend(875_000u64.to_be_bytes());
+        expected.extend([0, 0, POLICER_TYPE_2R3C_RFC2698, 0]);
+        expected.extend([POLICER_ACTION_TRANSMIT, 0]);
+        expected.extend([POLICER_ACTION_TRANSMIT, 0]);
+        expected.extend([POLICER_ACTION_TRANSMIT, 0]);
+        assert_eq!(body, expected);
+
+        // The burst floor: a 1 Mbps classification rate
+        // bursts at the 128*2048 floor, not 100 ms.
+        assert_eq!(policer_burst_size(125_000), 262_144);
+        assert_eq!(policer_burst_size(12_500_000), 1_250_000);
+
+        // policer_input: name, index, apply.
+        let body = policer_input_body("reflexion-qos-ge0", 7, true);
+        let mut expected = Vec::new();
+        expected.extend(17u32.to_be_bytes());
+        expected.extend(b"reflexion-qos-ge0");
+        expected.extend(7u32.to_be_bytes());
+        expected.push(1);
+        assert_eq!(body, expected);
+    }
+
+    #[test]
+    fn qos_map_and_mark_bodies_match_the_api_definition() {
+        let mut rows = [0u8; 1024];
+        rows[3 * 256 + 8] = 46; // slot 8 -> EF
+        let body = qos_egress_map_update_body(3, &rows);
+        assert_eq!(body.len(), 4 + 1024);
+        assert_eq!(&body[..4], &3u32.to_be_bytes());
+        assert_eq!(body[4 + 3 * 256 + 8], 46);
+        assert_eq!(qos_egress_map_delete_body(3), 3u32.to_be_bytes().to_vec());
+        // mark: enable, sw_if_index 7, map 3, output IP.
+        assert_eq!(
+            qos_mark_enable_disable_body(true, 7, 3, QOS_SOURCE_IP),
+            vec![1, 0, 0, 0, 7, 0, 0, 0, 3, QOS_SOURCE_IP]
+        );
+    }
+
+    #[test]
+    fn qos_egress_map_rows_follow_the_original_construction() {
+        // The translator's example traffic map, with
+        // the realtime queue rewriting to EF and the
+        // best-effort queue to CS1.
+        let traffic_map = vec![
+            (
+                "default".to_string(),
+                "low".to_string(),
+                "bestEffortQueue".to_string(),
+            ),
+            (
+                "default".to_string(),
+                "medium".to_string(),
+                "standardSelectQueue".to_string(),
+            ),
+            (
+                "default".to_string(),
+                "high".to_string(),
+                "primeSelectQueue".to_string(),
+            ),
+            (
+                "telephony".to_string(),
+                "low".to_string(),
+                "bestEffortQueue".to_string(),
+            ),
+            (
+                "telephony".to_string(),
+                "medium".to_string(),
+                "standardSelectQueue".to_string(),
+            ),
+            (
+                "telephony".to_string(),
+                "high".to_string(),
+                "realtimeQueue".to_string(),
+            ),
+        ];
+        let queue_dscp = vec![
+            ("realtimeQueue".to_string(), "EF".to_string()),
+            ("bestEffortQueue".to_string(), "CS1".to_string()),
+        ];
+        let rows = qos_egress_map_rows(&traffic_map, &queue_dscp).unwrap();
+        // Rows 0..2 stay zero; row 3 carries the map.
+        assert!(rows[..3 * 256].iter().all(|byte| *byte == 0));
+        let row = &rows[3 * 256..];
+        // telephony (0): low -> bestEffort CS1=8,
+        // medium -> standardSelect (no rewrite -> CS0),
+        // high -> realtime EF=46, slot 3 -> low.
+        assert_eq!(row[0], 8);
+        assert_eq!(row[1], 0);
+        assert_eq!(row[2], 46);
+        assert_eq!(row[3], 8);
+        // default (10): slots 40..43.
+        assert_eq!(row[42], 0); // high -> primeSelect, no rewrite
+        assert_eq!(row[40], 8); // low -> bestEffort
+                                // Classes above the highest in use (11..15)
+                                // fall back to default (10): slot for class 12,
+                                // low = 48 -> bestEffort CS1.
+        assert_eq!(row[48], 8);
+        // No traffic map at all: every slot is the
+        // default queue's DSCP (CS0 here).
+        let rows = qos_egress_map_rows(&[], &[]).unwrap();
+        assert!(rows.iter().all(|byte| *byte == 0));
+        // Unknown vocabulary is an error, never a guess.
+        assert!(qos_egress_map_rows(
+            &[("bogus".into(), "low".into(), "bestEffortQueue".into())],
+            &[]
+        )
+        .is_err());
+        assert!(qos_egress_map_rows(&[], &[("realtimeQueue".into(), "XX".into())]).is_err());
     }
 
     // -- helpers ------------------------------------------------

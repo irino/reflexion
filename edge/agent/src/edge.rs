@@ -397,6 +397,14 @@ struct Translator {
     vxlan_port: Option<u64>,
     /// Switch bridges built so far.
     switches: Vec<Switch>,
+    /// Configured RX bandwidth (Mbps) per `dev_id`,
+    /// from the `add-interface` params'
+    /// `bandwidthMbps` (the management config); the QoS
+    /// policy slice derives its policer rates from it,
+    /// as the original does from its stored interface
+    /// params. Collected in a pre-pass so the request
+    /// order in the set does not matter.
+    iface_rx_mbps: HashMap<String, u64>,
 }
 
 impl Default for Translator {
@@ -441,6 +449,7 @@ impl Default for Translator {
             nft_filter_done: false,
             vxlan_port: None,
             switches: Vec::new(),
+            iface_rx_mbps: HashMap::new(),
         }
     }
 }
@@ -2755,10 +2764,20 @@ impl Translator {
 
     /// `add-qos-policy`: per policy and WAN interface,
     /// the inbound policer thresholds and the outbound
-    /// scheduling queues. The HQoS machinery itself
-    /// (core assignment, per-interface bandwidth) is
-    /// runtime state the applier derives, as on the
-    /// original edge.
+    /// scheduling queues. The plan carries the policer
+    /// rates' basis with it: `rx-kbps` is the
+    /// interface's configured RX bandwidth (the
+    /// management config's `bandwidthMbps`, converted
+    /// to kbps; the original's 100 Mbps default when
+    /// the interface carries none), from which the
+    /// applier derives the policer rates exactly as
+    /// the original derives them from its stored
+    /// interface params. The outbound scheduling has
+    /// no upstream counterpart (design 11.8): the
+    /// lines still carry it, the applier applies the
+    /// queues' DSCP rewrites and drops the scheduling
+    /// parameters, and the drop is counted in the
+    /// notes below — never silent.
     fn add_qos_policy(
         &mut self,
         params: &Value,
@@ -2768,6 +2787,8 @@ impl Translator {
             .get("policies")
             .and_then(Value::as_array)
             .ok_or_else(|| EdgeError::Invalid("add-qos-policy without policies".into()))?;
+        let mut scheduling_dropped = 0usize;
+        let mut policer_attach_dropped = 0usize;
         for policy in policies {
             let name = str_field(policy, "name")?;
             let interfaces = policy
@@ -2789,12 +2810,31 @@ impl Translator {
                 .and_then(|outbound| outbound.get("scheduling"));
             for dev_id in interfaces.iter().filter_map(Value::as_str) {
                 let vpp_name = self.vpp_name_for(names, dev_id, "add-qos-policy")?;
+                // The original's default when the
+                // interface config carries no bandwidth:
+                // 100 Mbps (12_500_000 B/s).
+                let rx_kbps = match self.iface_rx_mbps.get(dev_id) {
+                    Some(mbps) => mbps * 1000,
+                    None => {
+                        self.notes.push(format!(
+                            "add-qos-policy: interface {vpp_name} carries no bandwidthMbps; the original's 100 Mbps default rates its inbound policers"
+                        ));
+                        100_000
+                    }
+                };
                 self.vpp_api.push(format!(
-                    "qos policy {name} interface {vpp_name} inbound-policer high {} medium {} low {}",
+                    "qos policy {name} interface {vpp_name} inbound-policer high {} medium {} low {} rx-kbps {rx_kbps}",
                     percent("high", 100),
                     percent("medium", 80),
                     percent("low", 65)
                 ));
+                // The classification policer's attach
+                // belongs to the fork's classifier-ACL
+                // chain, which has no upstream namesake
+                // (design 11.8); the policer itself is
+                // programmed, its attach is counted as
+                // not applied.
+                policer_attach_dropped += 1;
                 for queue in [
                     "realtimeQueue",
                     "controlSignalingQueue",
@@ -2823,13 +2863,15 @@ impl Translator {
                             "qos policy {name} interface {vpp_name} outbound-queue {queue} weight {weight} dscp-rewrite {dscp}"
                         ));
                     }
+                    scheduling_dropped += 1;
                 }
             }
         }
-        self.notes.push(
-            "add-qos-policy: HQoS core assignment and per-interface bandwidth are derived by the applier at runtime"
-                .to_string(),
-        );
+        if scheduling_dropped > 0 || policer_attach_dropped > 0 {
+            self.notes.push(format!(
+                "add-qos-policy: QoS is applied in degraded form on the VPP data plane (design 11.8): classification, DSCP marking and inbound policing are programmed, but {scheduling_dropped} outbound scheduling parameter(s) (limit-percent/weight) are not applied — upstream VPP has no egress scheduler, policers enforce caps only — and {policer_attach_dropped} classification-policer attachment(s) are not applied — the attach belongs to the fork's classifier-ACL chain, which has no upstream namesake"
+            ));
+        }
         Ok(())
     }
 
@@ -3990,6 +4032,27 @@ pub fn translate_with_options(
     dataplane: DataPlane,
 ) -> Result<EdgePlan, EdgeError> {
     let mut translator = Translator::with_options(plane, dataplane);
+    // Pre-pass: the configured per-interface RX
+    // bandwidth (`bandwidthMbps` in the add-interface
+    // params, part of the management config) feeds the
+    // QoS policer rates; collect it before the main
+    // pass so the verb order in the set does not
+    // matter (the original reads it from its stored
+    // device config, which is order-free the same way).
+    for request in requests {
+        if request.get("message").and_then(Value::as_str) == Some("add-interface") {
+            let params = request.get("params").cloned().unwrap_or(Value::Null);
+            if let (Ok(dev_id), Some(rx)) = (
+                str_field(&params, "dev_id"),
+                params
+                    .get("bandwidthMbps")
+                    .and_then(|bandwidth| bandwidth.get("rx"))
+                    .and_then(Value::as_u64),
+            ) {
+                translator.iface_rx_mbps.insert(dev_id.to_string(), rx);
+            }
+        }
+    }
     for request in requests {
         let verb = request
             .get("message")
@@ -4804,10 +4867,71 @@ mod tests {
                 "qos traffic-map telephony low bestEffortQueue",
                 "qos traffic-map telephony medium standardSelectQueue",
                 "qos traffic-map telephony high realtimeQueue",
-                "qos policy gold interface GigabitEthernet0/8/0 inbound-policer high 90 medium 70 low 50",
+                "qos policy gold interface GigabitEthernet0/8/0 inbound-policer high 90 medium 70 low 50 rx-kbps 100000",
                 "qos policy gold interface GigabitEthernet0/8/0 outbound-queue realtimeQueue limit-percent 30 dscp-rewrite CS0",
                 "qos policy gold interface GigabitEthernet0/8/0 outbound-queue bestEffortQueue weight 10 dscp-rewrite CS0",
             ]
+        );
+        // The degradation is disclosed, with counts:
+        // 2 scheduling parameters dropped, 1
+        // classification-policer attachment dropped,
+        // and the un-configured bandwidth defaulted.
+        assert!(
+            plan.notes
+                .iter()
+                .any(|note| note.contains("2 outbound scheduling parameter(s)")
+                    && note.contains("1 classification-policer attachment(s)")),
+            "{:?}",
+            plan.notes
+        );
+        assert!(
+            plan.notes
+                .iter()
+                .any(|note| note.contains("carries no bandwidthMbps")),
+            "{:?}",
+            plan.notes
+        );
+    }
+
+    #[test]
+    fn translates_qos_policy_with_configured_bandwidth() {
+        // With `bandwidthMbps` in the interface params,
+        // the policer rates' basis is the configured
+        // RX bandwidth (200 Mbps -> 200_000 kbps), and
+        // no defaulting note is emitted. The interface
+        // request deliberately comes after the policy
+        // request: the bandwidth pre-pass is
+        // order-free.
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-qos-policy", "params": {
+                "policies": [{
+                    "name": "gold", "interfaces": ["pci:0000:00:08.0"],
+                    "inbound": {"policerBandwidthLimitPercent": {"high": 90, "medium": 70, "low": 50}},
+                    "outbound": {"scheduling": {}}
+                }]
+            }}),
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": "pci:0000:00:08.0", "deviceType": "dpdk", "type": "WAN",
+                "dhcp": "no", "addr": "203.0.113.2/30", "addr6": "",
+                "bandwidthMbps": {"tx": 300, "rx": 200}
+            }}),
+        ];
+        let plan = translate(&requests, &names()).unwrap();
+        assert!(
+            plan.vpp_api.contains(
+                &"qos policy gold interface GigabitEthernet0/8/0 inbound-policer high 90 medium 70 low 50 rx-kbps 200000"
+                    .to_string()
+            ),
+            "{:?}",
+            plan.vpp_api
+        );
+        assert!(
+            !plan
+                .notes
+                .iter()
+                .any(|note| note.contains("carries no bandwidthMbps")),
+            "{:?}",
+            plan.notes
         );
     }
 

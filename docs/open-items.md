@@ -41,7 +41,10 @@ appendix); the entry count is unchanged because ED-03 stays open
 for QoS. Patch 46 (2026-12-08) then recorded the ED-03
 investigation and a recommended coping strategy in phase5-design
 §11.8; ED-03 now waits only on the maintainer's confirmation of
-that strategy (count unchanged). The item that gates almost everything else on the
+that strategy (count unchanged). Patch 47 (2026-12-08) lands the
+QoS half of that strategy — the maintainer confirmed both §11.8
+recommendations — so ED-03 now waits only on the anti-replay
+window line (patch 48); the count is still unchanged. The item that gates almost everything else on the
 edge side was **ED-01** (no generic real PlanTarget), resolved by
 patch 39 — what remains on the edge side is its live execution on
 the VM, **ED-02**.
@@ -198,7 +201,7 @@ the VM, **ED-02**.
 - Unblocks: A LAN peer (second VM/host on the internal network), `vm-nic` PCI passthrough config, and Phase 6 run time.
 - Confidence: high for a–g; ED-02h = needs coordinator check (how much of the 2026-12-05 run closes it).
 
-### ED-03 — Remaining gaps investigated, coping strategy documented (design §11.8, patch 46); only the maintainer's confirmation remains (nat44/ikev2/vrrp built; LAN-NAT resolved by reflexion's own plugin, patch 45)
+### ED-03 — QoS resolved in degraded form (patch 47); only the IKEv2 anti-replay window CLI line remains (nat44/ikev2/vrrp built; LAN-NAT resolved by reflexion's own plugin, patch 45)
 - Resolved majority (patch 43, 2026-12-07): the generated-client slice for the `nat44`,
   `ikev2` and `vrrp` families is built in `edge/agent/src/vppgen.rs` — typed body builders
   transcribed from the pinned VPP's `.api.json` (message CRCs recorded in the module doc),
@@ -239,18 +242,22 @@ the VM, **ED-02**.
   API answers, configure → dump readback byte-equal, detach + clear-all converging to
   empty, feature-arc order measured on 27.02). Packet-level traffic verification remains
   Phase 6 (ED-02). See the appendix row.
-- Missing (what remains): the maintainer's confirmation of the coping strategy recorded
-  in phase5-design §11.8 (patch 46, 2026-12-08), investigated against the pinned upstream
-  source (FDio/vpp `84d995637c1db026c7095730933af8dbe27263f2`, the pin's own commit)
-  rather than assumed. Findings, per gap:
+- Missing (what remains): the anti-replay window CLI line (patch 48). The
+  maintainer confirmed both coping strategies recorded in phase5-design
+  §11.8 (patch 46, 2026-12-08) on 2026-12-08, and patch 47 (2026-12-08)
+  implemented the QoS half; what remains is the converter emitting
+  `set ikev2 profile <name> anti-replay-window 512` after the profile's
+  binary-API creation. The §11.8 investigation itself, against the pinned
+  upstream source (FDio/vpp `84d995637c1db026c7095730933af8dbe27263f2`,
+  the pin's own commit), stands as recorded; findings, per gap:
   - **IKEv2 replay-check is not actually lost.** Upstream IKE child SAs always carry
     anti-replay (`ikev2.c:2665` sets `IPSEC_SA_FLAG_USE_ANTI_REPLAY` unconditionally;
     `ipsec_sa.c:900-904` gives a window of 64 unless the profile's window is larger).
     The original's window 448 is not expressible (upstream windows are powers of two)
     and its setter is CLI-only (`set ikev2 profile … anti-replay-window`, `ikev2.c:5400`,
-    `ikev2_cli.c:581` — no binary-API message). Coping: keep warn-and-accept; on
-    confirmation, have the converter emit the window (512) as a `vpp_cli` line, a route
-    the real target already has.
+    `ikev2_cli.c:581` — no binary-API message). Coping: keep warn-and-accept; the
+    converter emits the window (512) as a `vpp_cli` line ordered after the profile's
+    binary-API creation (patch 48).
   - **IKEv2 IKE SA lifetime is genuinely absent upstream** — no profile field, no
     API/CLI/startup-config setter (the profile's only lifetime is the child SA's,
     `ikev2.c:5378`), and upstream never initiates IKE SA rekey (its expiry scan covers
@@ -270,9 +277,16 @@ the VM, **ED-02**.
     simply absent.
   - **QoS: roughly two thirds of the surface is reproducible; the scheduler is not.**
     Classification (traffic-map), DSCP rewrite and inbound importance policing map onto
-    upstream primitives present in the pinned tree (classify + `qos_record`/`qos_store`/
-    `qos_egress_map_update`/`qos_mark_enable_disable`; `policer_add_del` +
-    `policer_classify_set_interface`/`policer_input`). The outbound HQoS hierarchy
+    upstream primitives present in the pinned tree. As implemented (patch 47): the
+    egress classification map (`qos_egress_map_update`) + per-interface marking
+    (`qos_mark_enable_disable`) carry class×importance → DSCP, and the inbound
+    policers are `policer_add_del` wired with `policer_input`; `qos_record` is
+    deliberately not enabled (it would feed recorded DSCP values into the map as
+    (class, importance) indices — the original does not enable it either). One
+    precision fix from patch 47: `policer_classify_set_interface` sets a classify
+    *table index*, not the fork's by-name `classifier_acls_set_interface_policer`
+    attach, so the classification policers are created but their attach is counted
+    in the degradation note rather than wired. The outbound HQoS hierarchy
     (subport = sub-interface, pipe = tunnel, realtime limit-percent as a reservation,
     queue weights) has no upstream counterpart — upstream VPP has no egress scheduler at
     all; substitutes are drop-based policer caps (a ceiling, not scheduling: no queueing,
@@ -281,11 +295,11 @@ the VM, **ED-02**.
     design space (cross-referenced in §11.8, not designed there). The HQoS re-port
     (20.01-era DPDK-plugin code; Meta Terragraph's patch series as precedent) is recorded
     in §11.8 as considered-and-deferred: DPDK-plugin surgery plus rte_sched maintenance,
-    against the pinned-binary procurement policy (design §8). Recommended coping (§11.8):
-    degrade QoS plans to classification+marking+policing with the unapplied lines
-    counted in the plan notes, instead of failing the whole plan. Until the maintainer
-    confirms, QoS plans keep failing with the explicit fork-divergence error
-    (`fork_only_family`, QoS only).
+    against the pinned-binary procurement policy (design §8). Coping (§11.8,
+    maintainer-confirmed 2026-12-08, implemented in patch 47): QoS plans degrade to
+    classification+marking+policing with the unapplied lines counted in a conversion
+    note, instead of failing the whole plan; the hard fork-only error
+    (`fork_only_family`) is gone.
   - Structural alternatives recorded in §11.8: WireGuard (the upstream plugin ships in
     the pinned tree; forward secrecy and anti-replay are protocol-inherent, so the three
     IKEv2 knobs have nothing to configure) for reflexion-to-reflexion tunnels, with
@@ -299,17 +313,16 @@ the VM, **ED-02**.
   `policer.api.json`, `classify.api.json`); the original's `fwqos.py` and
   `fwtranslate_add_tunnel.py` (replay-check at :1165 with window 448 from :33,
   `ikev2_set_ike_lifetime` at :1392, `ikev2_set_pfs` at :1407, an ESP transform set
-  without a DH group at :1349); patch 43 (`vppgen.rs`, `realtarget.rs` `ProdVppApiOps` /
-  `fork_only_family` — now naming QoS only); patch 46 (the corrected journal-note texts
-  in `realtarget.rs`/`vppgen.rs`).
-- Why deferred: The investigation is complete and the recommendation is recorded; what
-  remains is a product decision, and acting on the recommendation changes runtime
-  behaviour (QoS plans would start applying in degraded form; a `vpp_cli` line would
-  appear in IKEv2 plans), so it waits for the maintainer's explicit confirmation rather
-  than being folded into a documentation patch.
-- Unblocks: Maintainer confirmation of the §11.8 strategy. The follow-up slices are then
-  mechanical: the QoS degrade-to-marking+policing executor (with per-line note
-  accounting) and the converter's anti-replay-window CLI line.
+  without a DH group at :1349); patch 43 (`vppgen.rs`, `realtarget.rs` `ProdVppApiOps`);
+  patch 46 (the corrected journal-note texts in `realtarget.rs`/`vppgen.rs`); patch 47
+  (the QoS encoders and `qos_converge` in `vppgen.rs`/`realtarget.rs`, the converter's
+  `rx-kbps` derivation in `edge.rs`, `fork_only_family` removed).
+- Why deferred: Both §11.8 recommendations were confirmed by the maintainer on
+  2026-12-08 and the QoS half landed in patch 47 the same day; the entry stays open
+  only until patch 48 (the anti-replay window line) lands, at which point it closes
+  into the resolved appendix with the residual limitations recorded (no outbound
+  hierarchical scheduling, no IKE SA lifetime concept, PFS not initiator-enforceable).
+- Unblocks: Patch 48.
 - Confidence: high.
 
 ### ED-04 — zebra-rs targets: only a static route ever verified live (the one-document apply + readback is implemented)
