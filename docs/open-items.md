@@ -357,6 +357,9 @@ the VM, **ED-02**.
 - Why deferred: VPP build limitation; binary API is the primary transport by design (§5.3).
 - Unblocks: Nothing on reflexion's side unless the VPP build gains those CLIs.
 - Confidence: high.
+- Decision (2026-12-11): offered closure as a recorded limitation, the maintainer chose
+  to keep ML-06 open as a visible limitation. It remains open by choice until the VPP
+  build gains ACL-creation / stats-reset CLIs or the maintainer revisits the decision.
 
 ## Deployment and operations
 
