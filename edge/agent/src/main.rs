@@ -535,6 +535,21 @@ async fn run_channel(config: &AgentConfig, args: &ParsedArgs) -> ExitCode {
     } else {
         None
     };
+    // ED-15: the link-monitor thread probes the applied
+    // configuration's monitored WAN links and publishes
+    // their state for the stats / device-info replies.
+    // It observes and reports only — it never actuates
+    // the dataplane — so unlike the VPP-gated threads
+    // above it runs with the real target on every data
+    // plane; the file target and `simulate` never start
+    // it (their state describes no real links).
+    let _link_monitor = if real_target {
+        Some(reflexion_agent::linkmonitor::spawn_link_monitor(
+            config.state_dir.clone(),
+        ))
+    } else {
+        None
+    };
     // AG-07: the injection inbox watcher — `cli
     // inject_requests` drops request sets into the state
     // dir and this thread processes them through the same

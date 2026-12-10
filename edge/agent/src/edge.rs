@@ -29,6 +29,14 @@
 //!   the host (IKEv2 certificate files, the strongSwan
 //!   configuration for kernel-family IKEv2 tunnels),
 //!   each with its path and permission bits (ED-10).
+//! - `link_monitors` / `monitored_links`: the link-monitor
+//!   definitions (`add-link-monitor`, ED-15) and the WAN
+//!   interfaces attached to them through their
+//!   `monitorInternet` setting. Like the original's
+//!   translator, the verb generates no dataplane lines —
+//!   the definition is configuration for the agent's
+//!   link-monitor runtime ([`crate::linkmonitor`]), which
+//!   reads it back from the persisted applied plan.
 //! - `notes`: decisions a human or the applier must know about
 //!   (kernel-owned device types, DHCP direction, lifecycle verbs).
 //!
@@ -173,6 +181,88 @@ pub struct HostFile {
     pub content: String,
 }
 
+/// The probe protocol of a link monitor (ED-15): the
+/// management model's `type` and the `add-link-monitor`
+/// job's branch key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum LinkMonitorKind {
+    /// ICMP echo probes to the definition's `servers`.
+    Icmp,
+    /// HTTP probes to the definition's `urls`. Carried
+    /// as configuration only: the original's device-side
+    /// WAN monitor reads just the `icmp` branch of a
+    /// stored monitor (see design 12.7), so no probe
+    /// path exists for this kind here either.
+    Http,
+}
+
+/// One link-monitor definition, normalised from an
+/// `add-link-monitor` request (ED-15). The wire shape is
+/// the original agent's: `{id, icmp: {servers, timeout,
+/// attempts, threshold}}` or the `http` branch with
+/// `urls`. On this side of the boundary `threshold` is a
+/// *count* of probes in the `attempts` window (the
+/// original example carries 12 of 20); the management
+/// model stores a success-rate percentage instead, and
+/// the percentage-to-count conversion belongs to the
+/// device-logic bridge that would emit the job (the
+/// fork backend never built it — design 12.7).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct LinkMonitorDef {
+    /// The monitor's id (the management document's id,
+    /// the value an interface's `monitorInternet` names).
+    pub id: String,
+    /// ICMP or HTTP probing.
+    pub kind: LinkMonitorKind,
+    /// Probe targets: server addresses for
+    /// [`LinkMonitorKind::Icmp`], URLs for
+    /// [`LinkMonitorKind::Http`].
+    pub targets: Vec<String>,
+    /// Per-probe timeout, milliseconds.
+    pub timeout_ms: u64,
+    /// Sliding-window size, in probes per target.
+    pub attempts: u64,
+    /// Hysteresis count: failures in the window flip a
+    /// target down, successes flip it back up.
+    pub threshold: u64,
+}
+
+/// The built-in monitoring parameters, used when an
+/// interface's `monitorInternet` names no stored
+/// monitor (or a monitor the set does not carry): the
+/// original WAN monitor's fallbacks — `fwagent_conf`'s
+/// `monitor_wan.servers` / `probe_timeout` and the
+/// `WAN_MONITORING_WINDOW_SIZE` /
+/// `WAN_MONITORING_THRESHOLD` globals (20 probes, 12 to
+/// flip).
+pub const LINK_MONITOR_DEFAULT_TARGETS: [&str; 2] = ["1.1.1.1", "8.8.8.8"];
+/// The built-in per-probe timeout, milliseconds.
+pub const LINK_MONITOR_DEFAULT_TIMEOUT_MS: u64 = 1000;
+/// The built-in sliding-window size, in probes.
+pub const LINK_MONITOR_DEFAULT_ATTEMPTS: u64 = 20;
+/// The built-in hysteresis count.
+pub const LINK_MONITOR_DEFAULT_THRESHOLD: u64 = 12;
+
+/// One interface under link monitoring (ED-15): a WAN
+/// interface whose `monitorInternet` setting did not
+/// disable monitoring, resolved at translation time so
+/// the monitor runtime can work from the plan alone.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct MonitoredLink {
+    /// The interface's backend device id (the key the
+    /// state is reported under, as in the original's
+    /// `wan_monitoring` stats object).
+    pub dev_id: String,
+    /// The interface name the applier resolved for this
+    /// device (the stats report's `ifname`).
+    pub ifname: String,
+    /// The link-monitor definition this link probes
+    /// with, when `monitorInternet` named one; `None`
+    /// selects the built-in defaults
+    /// ([`LINK_MONITOR_DEFAULT_TARGETS`] and friends).
+    pub monitor_id: Option<String>,
+}
+
 /// A translated edge configuration.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EdgePlan {
@@ -211,6 +301,18 @@ pub struct EdgePlan {
     /// them run (ED-10).
     #[serde(default)]
     pub host_files: Vec<HostFile>,
+    /// Link-monitor definitions carried by the set
+    /// (ED-15): runtime configuration for the agent's
+    /// link-monitor thread, converged with the plan
+    /// like every other section — they program nothing
+    /// on the host or the dataplane.
+    #[serde(default)]
+    pub link_monitors: Vec<LinkMonitorDef>,
+    /// The WAN interfaces under link monitoring
+    /// (ED-15), with the definition each one resolves
+    /// to.
+    #[serde(default)]
+    pub monitored_links: Vec<MonitoredLink>,
     /// Notes for the operator / applier.
     pub notes: Vec<String>,
 }
@@ -648,6 +750,16 @@ struct Translator {
     /// Deferred OSPF/BGP announcements of local
     /// interfaces (AG-05), resolved in `finish`.
     local_announce: Vec<LocalAnnounce>,
+    /// Link-monitor definitions (ED-15), upserted by
+    /// id as the `add-link-monitor` verbs arrive (the
+    /// original stores the requests in its system
+    /// configuration under the same key).
+    link_monitors: Vec<LinkMonitorDef>,
+    /// Interfaces under link monitoring (ED-15), one
+    /// per device id, collected from the
+    /// `monitorInternet` setting of WAN interfaces and
+    /// of static default routes.
+    monitored_links: Vec<MonitoredLink>,
 }
 
 impl Default for Translator {
@@ -710,6 +822,8 @@ impl Default for Translator {
             local_ifaces: Vec::new(),
             local_creates: Vec::new(),
             local_announce: Vec::new(),
+            link_monitors: Vec::new(),
+            monitored_links: Vec::new(),
         }
     }
 }
@@ -849,7 +963,7 @@ impl Translator {
         self.ifaces.push(Iface {
             dev_id: dev_id.to_string(),
             host_name,
-            iface_type,
+            iface_type: iface_type.clone(),
             addr,
             addr_cidr,
             addr_programmed,
@@ -857,6 +971,13 @@ impl Translator {
             ml_labels,
             kernel_owned: false,
         });
+        // Link monitoring (ED-15) attaches through the
+        // WAN interface's `monitorInternet` setting —
+        // the only attachment the management feature
+        // defines.
+        if iface_type == "WAN" {
+            self.note_monitor_attachment(params, dev_id, vpp_name);
+        }
         if let Some(switch_idx) = member_of {
             let bridge = self.switches[switch_idx].bridge;
             self.vpp_cli
@@ -939,14 +1060,20 @@ impl Translator {
         self.ifaces.push(Iface {
             dev_id: dev_id.to_string(),
             host_name: name.clone(),
-            iface_type,
+            iface_type: iface_type.clone(),
             addr,
             addr_cidr,
             addr_programmed: false,
-            resolved_name: name,
+            resolved_name: name.clone(),
             ml_labels: Vec::new(),
             kernel_owned: true,
         });
+        // A kernel-owned WAN device (an LTE modem is
+        // the original's monitored case) attaches to
+        // link monitoring the same way (ED-15).
+        if iface_type == "WAN" {
+            self.note_monitor_attachment(params, dev_id, &name);
+        }
         Ok(())
     }
 
@@ -965,6 +1092,9 @@ impl Translator {
             return Ok(());
         };
         let iface = self.ifaces.remove(pos);
+        // A removed interface leaves link monitoring
+        // with it (ED-15).
+        self.monitored_links.retain(|link| link.dev_id != dev_id);
         if iface.kernel_owned {
             // Kernel-owned device (AG-08): the teardown is
             // the host-command mirror of the add — the
@@ -1136,6 +1266,7 @@ impl Translator {
             self.notes.push(format!(
                 "add-route {addr}: interface-only static routes have no zebra-rs YAML form yet; skipped"
             ));
+            self.note_route_monitor(params, addr, remove);
             return Ok(());
         }
         if params
@@ -1147,6 +1278,7 @@ impl Translator {
         }
         self.zebra_static
             .push((addr.to_string(), via.to_string(), host));
+        self.note_route_monitor(params, addr, remove);
         Ok(())
     }
 
@@ -1180,6 +1312,7 @@ impl Translator {
             self.redistribute_static = true;
         }
         self.frr_routes.push(line);
+        self.note_route_monitor(params, addr, remove);
         Ok(())
     }
 
@@ -4868,6 +5001,211 @@ impl Translator {
         Ok(())
     }
 
+    /// `add-link-monitor` (ED-15): a link-monitor
+    /// definition, stored as plan configuration for the
+    /// agent's link-monitor runtime. Faithful to the
+    /// original's translator, the verb generates no
+    /// commands — there it returns an empty command
+    /// list ("just to have in DB"), the definition
+    /// being input to the WAN monitor thread; here the
+    /// plan section is that store, persisted with the
+    /// applied state by the sync engine and read back
+    /// by [`crate::linkmonitor`]. A repeated add for
+    /// the same id replaces the stored definition (the
+    /// original keys the request `add-link-monitor-<id>`
+    /// in its system configuration; `modify-link-monitor`
+    /// folds into the same upsert).
+    fn add_link_monitor(&mut self, params: &Value) -> Result<(), EdgeError> {
+        let id = str_field(params, "id")?.to_string();
+        let icmp = params.get("icmp");
+        let http = params.get("http");
+        let (kind, branch, targets_key) = match (icmp, http) {
+            (Some(branch), None) => (LinkMonitorKind::Icmp, branch, "servers"),
+            (None, Some(branch)) => (LinkMonitorKind::Http, branch, "urls"),
+            _ => {
+                return Err(EdgeError::Invalid(format!(
+                    "add-link-monitor {id}: exactly one of the icmp / http branches is required"
+                )))
+            }
+        };
+        if !branch.is_object() {
+            return Err(EdgeError::Invalid(format!(
+                "add-link-monitor {id}: the {} branch is not an object",
+                if kind == LinkMonitorKind::Icmp {
+                    "icmp"
+                } else {
+                    "http"
+                }
+            )));
+        }
+        let mut targets = Vec::new();
+        if let Some(list) = branch.get(targets_key) {
+            let Some(items) = list.as_array() else {
+                return Err(EdgeError::Invalid(format!(
+                    "add-link-monitor {id}: {targets_key} is not an array"
+                )));
+            };
+            for item in items {
+                let Some(target) = item.as_str().filter(|target| !target.is_empty()) else {
+                    return Err(EdgeError::Invalid(format!(
+                        "add-link-monitor {id}: {targets_key} entries must be non-empty strings"
+                    )));
+                };
+                targets.push(target.to_string());
+            }
+        }
+        // The numeric fields ride the original agent's
+        // own fallbacks when absent (the WAN monitor's
+        // defaults), so a sparse definition still means
+        // what it meant there.
+        let number = |key: &str, default: u64| -> Result<u64, EdgeError> {
+            match branch.get(key) {
+                None => Ok(default),
+                Some(value) => value
+                    .as_u64()
+                    .or_else(|| {
+                        value
+                            .as_f64()
+                            .filter(|f| f.fract() == 0.0 && *f >= 0.0)
+                            .map(|f| f as u64)
+                    })
+                    .ok_or_else(|| {
+                        EdgeError::Invalid(format!(
+                            "add-link-monitor {id}: {key} is not a non-negative integer"
+                        ))
+                    }),
+            }
+        };
+        let timeout_ms = number("timeout", LINK_MONITOR_DEFAULT_TIMEOUT_MS)?;
+        let attempts = number("attempts", LINK_MONITOR_DEFAULT_ATTEMPTS)?;
+        let threshold = number("threshold", LINK_MONITOR_DEFAULT_THRESHOLD)?;
+        if attempts == 0 || threshold == 0 {
+            return Err(EdgeError::Invalid(format!(
+                "add-link-monitor {id}: attempts and threshold must be at least 1"
+            )));
+        }
+        if targets.is_empty() {
+            self.notes.push(format!(
+                "add-link-monitor {id}: the definition carries no probe targets; links attached to it are not probed"
+            ));
+        }
+        let definition = LinkMonitorDef {
+            id: id.clone(),
+            kind,
+            targets,
+            timeout_ms,
+            attempts,
+            threshold,
+        };
+        match self
+            .link_monitors
+            .iter_mut()
+            .find(|existing| existing.id == id)
+        {
+            Some(existing) => *existing = definition,
+            None => self.link_monitors.push(definition),
+        }
+        Ok(())
+    }
+
+    /// `remove-link-monitor` (ED-15): drops the
+    /// definition from the set (the runtime retracts
+    /// its probing with the plan change). A remove for
+    /// an id the set does not carry is noted, not an
+    /// error — in a full set the add verbs alone define
+    /// what exists.
+    fn remove_link_monitor(&mut self, params: &Value) -> Result<(), EdgeError> {
+        let id = str_field(params, "id")?;
+        let before = self.link_monitors.len();
+        self.link_monitors.retain(|existing| existing.id != id);
+        if self.link_monitors.len() == before {
+            self.notes.push(format!(
+                "remove-link-monitor {id}: no such link monitor in this set"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Records a link-monitoring attachment (ED-15)
+    /// from a `monitorInternet` setting, for the
+    /// interface (or default route) identified by
+    /// `dev_id`, reported under `ifname`. The semantics
+    /// are the original WAN monitor's: only an absent
+    /// or null setting disables monitoring; a string
+    /// names the link-monitor definition to probe with;
+    /// any other value (the management model's boolean
+    /// `true` included) enables monitoring with the
+    /// built-in defaults — the original looks the value
+    /// up as a monitor id, finds nothing for a boolean,
+    /// and falls back to its defaults the same way.
+    fn note_monitor_attachment(&mut self, params: &Value, dev_id: &str, ifname: &str) {
+        let Some(setting) = params.get("monitorInternet") else {
+            return;
+        };
+        if setting.is_null() {
+            return;
+        }
+        let monitor_id = match setting.as_str() {
+            Some(id) if !id.is_empty() => Some(id.to_string()),
+            _ => None,
+        };
+        let link = MonitoredLink {
+            dev_id: dev_id.to_string(),
+            ifname: ifname.to_string(),
+            monitor_id,
+        };
+        match self
+            .monitored_links
+            .iter_mut()
+            .find(|existing| existing.dev_id == dev_id)
+        {
+            Some(existing) => *existing = link,
+            None => self.monitored_links.push(link),
+        }
+    }
+
+    /// The static-default-route form of the link
+    /// monitoring attachment (ED-15): the original's
+    /// WAN monitor also watches static default routes
+    /// (the tunnel egress case), resolving the route's
+    /// own `monitorInternet`. A route that names a
+    /// device attaches under that device (its setting
+    /// is the more specific one and replaces the
+    /// interface's own attachment); a route without a
+    /// device is keyed by its tunnel in the original,
+    /// and no reporting key exists for it here, so it
+    /// is noted instead.
+    fn note_route_monitor(&mut self, params: &Value, addr: &str, remove: bool) {
+        if remove || addr != "0.0.0.0/0" {
+            return;
+        }
+        match params.get("monitorInternet") {
+            None | Some(Value::Null) => return,
+            _ => {}
+        }
+        let dev_id = params
+            .get("dev_id")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty());
+        match dev_id {
+            Some(dev_id) => {
+                let ifname = self
+                    .ifaces
+                    .iter()
+                    .find(|iface| iface.dev_id == dev_id)
+                    .map(|iface| iface.resolved_name.clone())
+                    .unwrap_or_else(|| dev_id.to_string());
+                self.note_monitor_attachment(params, dev_id, &ifname);
+            }
+            None => {
+                self.notes.push(
+                    "add-route 0.0.0.0/0: monitorInternet names a link monitor, but the route names no device to report state under; not monitored"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
     /// `add-lte`: in the original the verb is modem
     /// control end to end (validate the modem and the
     /// SIM, apply the slot configuration, connect to the
@@ -5079,6 +5417,24 @@ impl Translator {
         let host_config = std::mem::take(&mut self.host_config);
         let mut host_commands = std::mem::take(&mut self.host_commands);
         let mut notes = std::mem::take(&mut self.notes);
+        // Link monitors (ED-15): an attachment naming a
+        // definition the set does not carry falls back
+        // to the built-in defaults at runtime — the
+        // original's WAN monitor behaves the same way
+        // (it logs the miss and uses its defaults) — and
+        // the fallback is disclosed here.
+        let link_monitors = std::mem::take(&mut self.link_monitors);
+        let monitored_links = std::mem::take(&mut self.monitored_links);
+        for link in &monitored_links {
+            if let Some(id) = &link.monitor_id {
+                if !link_monitors.iter().any(|def| &def.id == id) {
+                    notes.push(format!(
+                        "add-interface {}: monitorInternet names link monitor {id}, which this set does not carry; the built-in monitoring defaults apply",
+                        link.dev_id
+                    ));
+                }
+            }
+        }
         // The strongSwan configuration file (ED-10) is
         // assembled here, once the set's IKEv2 tunnels
         // are all known: one include file holding every
@@ -5240,6 +5596,8 @@ impl Translator {
                 host_config,
                 host_commands,
                 host_files,
+                link_monitors,
+                monitored_links,
                 notes,
             };
         }
@@ -5287,6 +5645,8 @@ impl Translator {
             host_config,
             host_commands,
             host_files,
+            link_monitors,
+            monitored_links,
             notes,
         }
     }
@@ -6388,6 +6748,8 @@ pub fn translate_with_options(
             "add-vrrp-group" => translator.add_vrrp_group(&params, names)?,
             "add-dhcp-config" => translator.add_dhcp_config(&params)?,
             "add-lte" => translator.add_lte(&params)?,
+            "add-link-monitor" | "modify-link-monitor" => translator.add_link_monitor(&params)?,
+            "remove-link-monitor" => translator.remove_link_monitor(&params)?,
             "remove-switch" | "remove-vrrp-group" | "remove-dhcp-config" | "remove-lte" => {
                 translator.notes.push(format!(
                     "{verb}: teardown is derived from the previous plan by the applier"
@@ -9332,5 +9694,199 @@ mod tests {
             .unwrap_err();
             assert!(matches!(err, EdgeError::Invalid(_)), "{err:?}");
         }
+    }
+
+    // -- link monitors (ED-15) --------------------------------
+
+    fn link_monitor_request(params: Value) -> Value {
+        json!({"entity": "agent", "message": "add-link-monitor", "params": params})
+    }
+
+    fn monitored_wan_interface(monitor: Option<Value>) -> Value {
+        let mut params = json!({
+            "dev_id": "pci:0000:00:08.0", "deviceType": "dpdk", "type": "WAN",
+            "dhcp": "no", "addr": "203.0.113.2/30", "addr6": "",
+            "gateway": "203.0.113.1", "metric": 100
+        });
+        if let Some(value) = monitor {
+            params["monitorInternet"] = value;
+        }
+        json!({"entity": "agent", "message": "add-interface", "params": params})
+    }
+
+    #[test]
+    fn link_monitor_definitions_are_carried_in_the_plan() {
+        let plan = translate(
+            &[
+                link_monitor_request(json!({
+                    "id": "mon-1",
+                    "icmp": {"servers": ["8.8.8.8", "1.1.1.1"], "timeout": 1000,
+                             "attempts": 20, "threshold": 12}
+                })),
+                link_monitor_request(json!({
+                    "id": "web-1",
+                    "http": {"urls": ["https://example.com/health"]}
+                })),
+            ],
+            &names(),
+        )
+        .unwrap();
+        assert_eq!(plan.link_monitors.len(), 2);
+        let icmp = &plan.link_monitors[0];
+        assert_eq!(icmp.kind, LinkMonitorKind::Icmp);
+        assert_eq!(icmp.targets, vec!["8.8.8.8", "1.1.1.1"]);
+        assert_eq!(icmp.timeout_ms, 1000);
+        assert_eq!(icmp.attempts, 20);
+        assert_eq!(icmp.threshold, 12);
+        // The http branch rides the agent-side fallbacks
+        // for its absent numeric fields.
+        let http = &plan.link_monitors[1];
+        assert_eq!(http.kind, LinkMonitorKind::Http);
+        assert_eq!(http.targets, vec!["https://example.com/health"]);
+        assert_eq!(http.timeout_ms, LINK_MONITOR_DEFAULT_TIMEOUT_MS);
+        assert_eq!(http.attempts, LINK_MONITOR_DEFAULT_ATTEMPTS);
+        assert_eq!(http.threshold, LINK_MONITOR_DEFAULT_THRESHOLD);
+        // Definitions program nothing by themselves.
+        assert!(plan.vpp_cli.is_empty() && plan.host_commands.is_empty());
+    }
+
+    #[test]
+    fn link_monitor_rejects_bad_shapes() {
+        for params in [
+            json!({"icmp": {"servers": ["8.8.8.8"]}}),  // no id
+            json!({"id": "x"}),                         // no branch
+            json!({"id": "x", "icmp": {}, "http": {}}), // both branches
+            json!({"id": "x", "icmp": {"servers": "8.8.8.8"}}),
+            json!({"id": "x", "icmp": {"servers": [42]}}),
+            json!({"id": "x", "icmp": {"attempts": 0}}),
+            json!({"id": "x", "icmp": {"threshold": 0}}),
+            json!({"id": "x", "icmp": {"timeout": -5}}),
+        ] {
+            let err = translate(&[link_monitor_request(params)], &names()).unwrap_err();
+            assert!(matches!(err, EdgeError::Invalid(_)), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn link_monitor_add_replaces_and_remove_drops() {
+        let plan = translate(
+            &[
+                link_monitor_request(json!({
+                    "id": "mon-1", "icmp": {"servers": ["8.8.8.8"], "attempts": 20}
+                })),
+                link_monitor_request(json!({
+                    "id": "mon-1", "icmp": {"servers": ["9.9.9.9"], "attempts": 5}
+                })),
+            ],
+            &names(),
+        )
+        .unwrap();
+        assert_eq!(plan.link_monitors.len(), 1);
+        assert_eq!(plan.link_monitors[0].targets, vec!["9.9.9.9"]);
+        assert_eq!(plan.link_monitors[0].attempts, 5);
+
+        let plan = translate(
+            &[
+                link_monitor_request(json!({
+                    "id": "mon-1", "icmp": {"servers": ["8.8.8.8"]}
+                })),
+                json!({"entity": "agent", "message": "remove-link-monitor",
+                       "params": {"id": "mon-1"}}),
+            ],
+            &names(),
+        )
+        .unwrap();
+        assert!(plan.link_monitors.is_empty());
+    }
+
+    #[test]
+    fn wan_interfaces_attach_to_link_monitors() {
+        // A string names the definition.
+        let plan = translate(
+            &[
+                link_monitor_request(json!({
+                    "id": "mon-1", "icmp": {"servers": ["8.8.8.8"]}
+                })),
+                monitored_wan_interface(Some(json!("mon-1"))),
+            ],
+            &names(),
+        )
+        .unwrap();
+        assert_eq!(plan.monitored_links.len(), 1);
+        assert_eq!(plan.monitored_links[0].dev_id, "pci:0000:00:08.0");
+        assert_eq!(plan.monitored_links[0].ifname, "GigabitEthernet0/8/0");
+        assert_eq!(plan.monitored_links[0].monitor_id.as_deref(), Some("mon-1"));
+
+        // The management boolean enables the defaults.
+        let plan = translate(&[monitored_wan_interface(Some(json!(true)))], &names()).unwrap();
+        assert_eq!(plan.monitored_links.len(), 1);
+        assert_eq!(plan.monitored_links[0].monitor_id, None);
+
+        // Absent or null disables monitoring.
+        let plan = translate(&[monitored_wan_interface(None)], &names()).unwrap();
+        assert!(plan.monitored_links.is_empty());
+        let plan = translate(&[monitored_wan_interface(Some(Value::Null))], &names()).unwrap();
+        assert!(plan.monitored_links.is_empty());
+
+        // A LAN interface never attaches.
+        let mut lan = monitored_wan_interface(Some(json!(true)));
+        lan["params"]["type"] = json!("LAN");
+        let plan = translate(&[lan], &names()).unwrap();
+        assert!(plan.monitored_links.is_empty());
+
+        // An unknown id is disclosed in the notes (the
+        // runtime falls back to the defaults).
+        let plan = translate(&[monitored_wan_interface(Some(json!("ghost")))], &names()).unwrap();
+        assert_eq!(plan.monitored_links.len(), 1);
+        assert!(plan
+            .notes
+            .iter()
+            .any(|note| note.contains("ghost") && note.contains("built-in monitoring defaults")));
+    }
+
+    #[test]
+    fn static_default_routes_attach_to_link_monitors() {
+        let plan = translate(
+            &[
+                monitored_wan_interface(None),
+                json!({"entity": "agent", "message": "add-route", "params": {
+                    "addr": "0.0.0.0/0", "via": "203.0.113.1",
+                    "dev_id": "pci:0000:00:08.0", "monitorInternet": "mon-1"
+                }}),
+            ],
+            &names(),
+        )
+        .unwrap();
+        assert_eq!(plan.monitored_links.len(), 1);
+        assert_eq!(plan.monitored_links[0].monitor_id.as_deref(), Some("mon-1"));
+
+        // A default route without a device is noted,
+        // not attached.
+        let plan = translate(
+            &[
+                json!({"entity": "agent", "message": "add-route", "params": {
+                    "addr": "0.0.0.0/0", "via": "203.0.113.1", "monitorInternet": true
+                }}),
+            ],
+            &names(),
+        )
+        .unwrap();
+        assert!(plan.monitored_links.is_empty());
+        assert!(plan
+            .notes
+            .iter()
+            .any(|note| note.contains("names no device to report state under")));
+
+        // Non-default routes never attach.
+        let plan = translate(
+            &[
+                json!({"entity": "agent", "message": "add-route", "params": {
+                    "addr": "10.0.0.0/8", "via": "203.0.113.1", "monitorInternet": true
+                }}),
+            ],
+            &names(),
+        )
+        .unwrap();
+        assert!(plan.monitored_links.is_empty());
     }
 }

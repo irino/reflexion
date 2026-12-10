@@ -11,8 +11,8 @@ LICENSING / Phase 5 設計・multilink 設計 / golden-master-decisions）、
 第一者ソースのマーカー grep、および flexiWAN 6.5.1 ドキュメントの
 全ページ走査（ドキュメントサイト側の COVERAGE.md）です。
 
-件数: Backend 2、Frontend 3、Agent 2、Edge・データプレーン 10、
-Multilink 5、運用・デプロイ 8、プロジェクト・ライセンス 2、合計32件
+件数: Backend 2、Frontend 3、Agent 2、Edge・データプレーン 9、
+Multilink 5、運用・デプロイ 8、プロジェクト・ライセンス 2、合計31件
 （2026-12-06 に PP-01／PP-03／PP-06 を解決済みへ移動し、PP-05／PP-08 を
 クローズ、PP-09 を追加。同日 BE-02、BE-04、BE-07、BE-06、AG-02、ED-06、
 ML-05、AG-01、ED-01、ED-12、ML-07、OP-02、FE-04 も解決済みへ移動。
@@ -64,7 +64,11 @@ multilink 残件は ED-08 に畳んだ。同日パッチ63で ED-10
 自前の機械の中で閉じる実装 — VPP 系は上流 classify
 ポリサ、カーネル系は nftables の分類チェーンと色
 ラダー）を解決（Edge・データプレーン 11→10件、
-合計32件）。
+合計32件）。同日パッチ65で ED-15（リンクモニタ:
+fork の半構築機能を reflexion 側で補完 — 変換 verb、
+プランに載る定義／アタッチモデル、プローブ実行時、
+fork 自身の報告形状）を解決（Edge・データプレーン
+10→9件、合計31件）。
 Edge 側の大部分を塞いでいた **ED-01**（汎用実 PlanTarget の不在）は
 パッチ39で解決し、残るのは実 VM での実地実行（ED-02）です。
 
@@ -103,9 +107,8 @@ Edge 側の大部分を塞いでいた **ED-01**（汎用実 PlanTarget の不�
 | ED-08 | cradle の verb 配線は完了（パッチ62）。残るは multilink 操舵 | パッチ62（2026-12-09）で verb ごとの形を設計 §12.4 に確定：`add-switch` は cradle ネイティブ（zebra 文書のブリッジドメイン＝`bridge:` 一覧＋ポートの `bridge:` リーフの段階的バインド、転送は eBPF。ブリッジデバイスとアドレスはホストコマンド — 同一コミットで作成されるデバイスへの interface アドレスは zebra-rs が落とすことが YANG に明記され、bridge 作成（CREATE｜REPLACE）がホスト作成分を引き継ぐ）。経路 verb は構造上ネイティブ（zebra-rs の経路が tee で cradle に届く）。トンネル（none/psk）・ファイアウォール・LAN-NAT は §12.1 のカーネルハイブリッドのままで、cradle 固有の開示注記（数つき）を追加（cradle に ESP と経路トンネルの形はなく、policy ステージは k8s 寄りで等価未検証、NAT はルータ用途で未成熟 — 比較ドキュメント要点1・2）。ブリッジドメインの EVPN 拡張は描画しない（VNI や対向を運ぶ verb が無い）。残件は multilink 操舵のみ：zebra-rs の RIB／設定文書への agent 専有の書き込み経路が要るが、文書は sync エンジンが所有し（二重の書き手）、設定モデルに品質駆動のネクストホップ選択の面が無い | zebra-rs／cradle に操舵の面（tee 経由の SR ポリシー等）が生まれるか、sync エンジン所有の注入経路が設計されること |
 | ED-09 | SRv6：cradle プレーンは先送り解除（パッチ62）。残るは VPP 変換範囲と verb レベルの要件 | パッチ62で縮小：cradle の制御プレーン（zebra-rs）は SRv6 ネイティブ（ロケータ、EVPN over SRv6）で、§12.4 の配線も同じモデルの上にあるため、「SRv6 は使わない」という全体の先送りは cradle プレーンには適用しない。ただし verb から SRv6 構成を描画する箇所は全プレーンで無い（verb 集合にロケータ／SID／VNI のフィールドが無い）。残り：(1) zebra-rs の seg6 encap 経路が linux-cp の変換を通るか未検証（cradle tee と linux-cp の同時有効化は禁止のまま）、(2) verb レベルで SRv6 を要求する将来の要件への設計 | VPP プレーンで SRv6 を使う要件、または verb レベルの SRv6 要件 |
 | ED-14 | FRR ライブ検証の不足 | サンドボックスでは権限不足で FRR デーモンを起動できず、生成設定のライブ投入＋読み戻しは未記録（`vtysh -C` の構文受理まで） | VM の FRR へ生成済み OSPF＋静的設定を投入し読み戻す |
-| ED-15 | リンクモニタの Edge 実装なし | Backend はリンクモニタ文書を持つが、変換 verb がなく、agent に WAN リンク監視（プローブと状態報告）がない | 監視設計（対象・間隔・報告先）＋変換と実行時（ML-07 と関連） |
 | ED-16 | Edge Loopback 機能がない | 原典の「拠点ごとの到達可能な loopback を Interfaces のアクションから追加」は未実装。loopback はトンネル／NAT の内部機構としてのみ存在 | デバイス単位の loopback verb＋Frontend アクション |
-| ED-17 | AI ネットワークヒーリングなし | 原典のトンネル AI ヒーリングに相当するものは全コンポーネントにない | 監視系（ED-15/ML-07）の後に範囲を切った設計 |
+| ED-17 | AI ネットワークヒーリングなし | 原典のトンネル AI ヒーリングに相当するものは全コンポーネントにない | 監視入力は両方とも揃った（ML-07 はパッチ40、ED-15 はパッチ65）。範囲を切った設計 |
 | ED-18 | カーネル tc ホップ経由の VPP+DPDK 送出スケジューリング（提案・未設計） | 本人提案（2026-12-08）: WAN ポートを DPDK に bind せずカーネル所有のままにし、VPP から tap で接続、物理 WAN netdev の tc HTB で送出スケジューリングする（分類は VPP 側が既に書く DSCP マーク、HTB クラスが subport/pipe の代わり）。VPP フォークは不要だが、そのポートは DPDK 高速経路を外れ上限はカーネル＋tap のレートになり、Ansible／ウォッチドッグの管理ホップが増え、トンネル粒度は DSCP キーイングの範囲に限られる。提案の記録のみで未設計。設計書 §11.8 に相互参照あり。変種の確認（2026-12-08）: AF-XDP の送信はカーネル qdisc を迂回するため、WAN=AF-XDP だけでは tc は VPP の送出に効かない。LAN=DPDK のまま使える変種は (a) WAN を af-packet にし送信を dev_queue_xmit 経由にする（af-packet 級の速度、WAN 回線速度が天井なら十分）、(b) AF-XDP を受信専用に保ち送出を tap→カーネルブリッジ→WAN netdev に逃がす（高速受信を保てるがトポロジが大幅に複雑化）。いずれも提案への注記で未設計。本人は変種 (a) を現時点の本命候補と指定（2026-12-08）、(b) はフォールバックとして残す。ステータスは提案・未設計のまま | VPP プレーンで送出スケジューリングが必須になる配置の具体化（§11.8 の再検討条件） |
 
 ## Multilink
@@ -1183,3 +1186,95 @@ remove の更新意味論、FQDN と未知語彙の計数、カーネルの
 環境では不可（`nft -c` の構文チェックも netlink が
 サンドボックスで遮断され実行できない）で、描画＋
 フィクスチャが境界。実機確認は ED-02／Phase 6。
+2026-12-10 に ED-15 を解決: 設計は phase5-design §12.7。
+fork の半構築機能を reflexion 側で補完する形の解決
+である。原典の裏取り（fork ソースで確認）: 管理側は
+完成している — 組織レベルの再利用オブジェクト
+`linkMonitors`（`{name, type: icmp|http, servers[]/
+urls[], timeout ms（既定2000）、threshold は成功率％
+（既定60）、attempts（既定3）}`、CRUD は
+`/api/linkmonitors`、golden master に収載され reflexion
+の backend 汎用 CRUD と api-client には実装済み）で、
+アタッチは WAN インタフェースの `monitorInternet`
+設定が担う。デバイス側は半構築: 原典 agent のワイヤは
+存在し（`add-link-monitor` ジョブ `{id, icmp|http:
+{servers/urls, timeout, attempts, threshold}}` を
+system config に保存。translator は意図的な no-op で、
+定義は WAN モニタスレッドへの設定入力）、原典の
+`FwWanMonitor` がそれを消費する（デフォルトルート
+毎に monitorInternet→定義を解決し、無ければ組込み
+既定値 — servers 1.1.1.1/8.8.8.8、timeout 1000 ms、
+window 20、threshold 12/20。1秒 tick 毎に1ターゲットを
+ラウンドロビン、成功で事前充填したスライディング
+ウィンドウ、threshold 回数での down/up ヒステリシス、
+いずれかのターゲットが up なら connected。効果は
+フェイルオーバーの metric ウォーターマーク、QBR 品質
+フィード、報告の3つ）。ギャップを名指しする:
+aikonlee backend のどこにも LinkMonitor 文書＋
+インタフェース参照をデバイスジョブ化するコードは
+無い（deviceLogic ブリッジは未構築。fork 自身の
+フロントエンド注記が「管理側は完成しているが実
+デバイスには効果が無い」と認めている）、管理側の
+％閾値（60）から agent 側の回数（12/20＝60％）への
+変換も未構築ブリッジの責務のまま残っている。報告は
+fork 内に2経路: `get-device-stats` 応答の
+`wan_monitoring`（`{<dev_id>: {ifname, rtt,
+drop_rate, connected}}`、fork backend の Joi スキーマが
+形状を定義し、それ以外の消費者は fork 内に無い）と、
+agent のインタフェース報告に載る boolean の
+`internetAccess`（backend が device record 上で
+yes/no に正規化し、接続性変化イベントと組織ヘルス
+集計に使う）。reflexion の補完（backend 変更なし —
+stats 変換は未知フィールドを無視し、CRUD は既存）:
+変換層が `add-link-monitor`／`modify-link-monitor`
+（upsert）／`remove-link-monitor` を受け、プランの
+新セクション `link_monitors`／`monitored_links` に
+載せる（定義はデータプレーン行を生成しない — 原典の
+no-op translator と同じ）。アタッチは WAN の
+`add-interface`（両形）と dev_id を持つ静的デフォルト
+ルートから捕捉し、解決の意味論は原典どおり
+（absent/null のみ無効化、文字列は定義 id、それ以外
+— 管理側 boolean を含む — は組込み既定値で有効、
+未解決 id は既定値フォールバックを注記で開示）。
+sync エンジンは verb を id でキーイングし
+（`link-monitor:<id>`、原典の保存キー）、両セクションを
+レコード単位で diff しプランテキストに描画する。
+モニタは設定であり、sync 経由で収束する — 第2の
+書き手にはならない。実行時（`linkmonitor.rs`）は
+ML-07 と同じ 1秒 tick スレッドで、その ICMP
+トランスポートを再利用する: リンク毎にターゲットを
+ラウンドロビンでプローブし、成功で事前充填した
+ウィンドウと threshold 回数のヒステリシス、RTT は
+除数16の EWMA（初回シード、失敗は混ぜない）、状態を
+`link-monitor-state.json` に公開し、fork 自身の2経路
+（stats の `wan_monitoring` — 状態がある間だけ、
+fork スキーマで任意フィールド — と device-info の
+`internetAccess`）で報告する。意識的逸脱（§12.7 に
+記録）: (1) 実行時は観測と報告のみでルート metric は
+書き換えない（原典のフェイルオーバー駆動は第2の
+経路書き手になるため。reflexion のフェイルオーバーは
+multilink と経路プロトコルの領分）、(2) HTTP 定義は
+運ぶがプローブしない（原典の WAN モニタも icmp
+ブランチしか読まない）、(3) ソースデバイス束縛なし
+（ML-07 と同じ既知の制限）、(4) drop_rate は最後に
+プローブしたターゲットのウィンドウ失敗率を直接使う
+（原典の半減平均は表示平滑化）、(5) ％→回数の変換は
+欠けたブリッジの責務としてここで定義する: agent 側の
+回数形式で届いた定義はそのまま使い、管理側の％形式は
+backend CRUD の保存形状で、ジョブを発行する側が変換
+する（reflexion の変換層が受けるのは原典が定義した
+agent 側の形式）。検証は変換フィクスチャ（定義の
+パース／既定値／形状エラー、置換／remove、文字列・
+boolean・absent・LAN 除外のアタッチ、ルートアタッチと
+デバイス無し注記、未解決 id の開示）、sync テスト
+（entity キー、増分 remove、レコード単位のプラン diff
+と描画）、スクリプト式フェイクプローバによる実行時
+状態機械テスト（楽観的開始、threshold での down／
+回復、any-target-up、既定値と未知 id フォールバック、
+http 不探、撤回、設定変更リセット、状態ファイル
+往復）、両報告チャネルのクライアントテストまでで、
+エージェントのゲート通過、400 lib＋4 bin テスト。
+実 WAN での実プローブは Phase 6（ED-02）の領分で、
+fork backend の実走による `wan_monitoring` の検証は
+Joi スキーマのソース確認まで（稼働中の Node backend
+では未実施）。

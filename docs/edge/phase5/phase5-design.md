@@ -773,3 +773,156 @@ applier の planner／パース／ディスパッチテストまで。
 チェック `nft -c` も netlink がサンドボックスで遮断され
 実行できない）で、実機確認は ED-02／Phase 6 に残る
 （分類できたとは主張しない）。
+
+### 12.7 リンクモニタ（2026-12-10、パッチ65 / ED-15）
+
+原典の裏取り（flexiagent-src と aikonlee backend）:
+
+- 管理側の定義は fork の追加機能で完成している: 組織
+  レベルの再利用オブジェクト `linkMonitors`
+  （`{name（org 内一意、≤50）, type: icmp|http,
+  servers: [IP]（icmp 用）, urls: []（http 用）,
+  timeout: ms（既定2000）, threshold: 許容成功率 %
+  （0〜100、既定60）, attempts: 回数（既定3）}`）。
+  CRUD は `/api/linkmonitors` で、golden master に
+  収載され、reflexion の backend（汎用 CRUD）と
+  api-client には実装済み。アタッチは WAN インタフェースの
+  `monitorInternet` 設定が担う（fork backend の device
+  record では Boolean（既定 true）だが、deviceLogic の
+  jobParameters は WAN の add-interface params にそのまま
+  コピーする。原典 agent はこの値をモニタの id として
+  扱う）。
+- デバイスへの配送: 原典 agent 側のワイヤは存在する。
+  ジョブ `{entity: "agent", message: "add-link-monitor",
+  params: {id, icmp: {servers, timeout, attempts,
+  threshold}}}`（http は urls）、リクエストキーは
+  `add-link-monitor-<id>`、保存先は system config DB
+  （`FwSystemCfg.get_link_monitors`）。ただし translator
+  （`fwtranslate_add_link_monitor.py`）は意図的な no-op
+  （定義は WAN モニタスレッドへの設定入力であり、
+  データプレーン行は生成しない）。
+- ギャップ（名指しする）: aikonlee backend のどこにも
+  このジョブを発行するコードは無い — LinkMonitor 文書＋
+  インタフェース参照をジョブ化する deviceLogic ブリッジは
+  fork に未構築で、管理機能は CRUD で止まっている
+  （fork のフロントエンド `LinkMonitors.jsx` の注記が
+  「management-side definition only — … has no effect on
+  a real device」と明言している）。閾値の単位も境界で
+  変わる: 管理側は %（60）、agent ジョブの例は回数
+  （attempts 20 に対して threshold 12 ＝ 60%）。
+  %→回数の変換は未構築ブリッジの責務という位置付けで
+  記録する。
+- デバイス側の消費（原典 `FwWanMonitor`、
+  fwwan_monitor.py）: デフォルトルート毎（WAN
+  インタフェース、またはトンネル経由の静的デフォルト
+  ルート）に monitorInternet → モニタ id → icmp 設定を
+  解決する。フォールバック既定値: servers
+  [1.1.1.1, 8.8.8.8]（fwagent_conf.yaml の
+  `monitor_wan.servers`）、probe_timeout 1000 ms
+  （同 `monitor_wan.probe_timeout`）、window 20、
+  threshold 12（fwglobals の WAN_MONITORING_WINDOW_SIZE／
+  WAN_MONITORING_THRESHOLD）。プローブは `fping -I <dev>`
+  で1秒 tick 毎に1サーバをラウンドロビン。サーバ毎に
+  attempts 件のスライディングウィンドウ（成功で事前
+  充填＝楽観的開始）。ヒステリシス: サーバは失敗 ≥
+  threshold で down、成功 ≥ threshold で up。ルートの
+  connected は「いずれかのサーバが up」。効果は3つ:
+  (1) WAN フェイルオーバー（切断中はデフォルトルートの
+  metric に WATERMARK 2,000,000,000 を加算）、
+  (2) QBR 品質フィード（reflexion では ML-07 が別途
+  担当）、(3) 報告。RTT は EWMA（除数16）。
+- 報告チャネル（原典）: (1) `get-device-stats` 応答
+  エントリの `wan_monitoring`:
+  `{<dev_id>: {ifname, rtt, drop_rate, connected}}`
+  — fork backend の Joi スキーマ（`periodic/
+  deviceStatus.js`）に定義があり、それ以外の消費は
+  fork backend 内に無い。(2) agent のインタフェース
+  報告に載る boolean の `internetAccess` を backend が
+  device record 上で 'yes'/'no' に正規化し、接続性変化
+  イベント／通知と組織ヘルス集計に使う。
+
+reflexion の設計: 上記のギャップを reflexion 側で補完
+する（fork の半構築機能の completion であり複製では
+ない）。backend 変更は不要（CRUD は既存、stats 変換は
+未知フィールドを無視する）。
+
+1. 変換層（edge.rs）: `add-link-monitor`／
+   `modify-link-monitor`（add と同じ upsert）／
+   `remove-link-monitor` を処理し、plan の新セクション
+   `link_monitors: Vec<LinkMonitorDef>` と
+   `monitored_links: Vec<MonitoredLink>` に載せる。
+   原典同様データプレーン行は生成しない。検証: id 必須、
+   icmp/http は排他的に1つだけ、targets は非空文字列の
+   配列（空配列は許容し注記）、数値の既定値は原典 agent
+   のフォールバック（timeout 1000／attempts 20／
+   threshold 12）、attempts=0 または threshold=0 は
+   Invalid。同一 id の再 add は置換。
+2. アタッチ: add-interface（DPDK 形とカーネル所有形の
+   両方）の WAN インタフェースと、dev_id を持つ静的
+   デフォルトルート（add-route／add-route-zebra）から
+   `monitorInternet` を捕捉する。意味論は原典どおり:
+   absent／null のみが無効化、文字列はモニタ id、
+   それ以外（Boolean true/false を含む）は既定値で有効
+   （原典は boolean を id として引いて見つからず既定値に
+   落ちる）。dev_id の無いデフォルトルートの
+   monitorInternet は「原典ではトンネルキーで監視するが
+   報告キーが無い」旨を注記する。remove-interface は
+   同じ集合内のアタッチも落とす。finish() で、集合に
+   無い id を指すアタッチは既定値フォールバックを
+   注記で開示する。
+3. sync 統合: entity_key は `link-monitor:<id>`。
+   diff_plans は両セクションをレコード単位で diff する
+   （host_files の diff を `diff_records` に一般化して
+   共用）。plan_is_empty と render_plan（`# link
+   monitors` セクション）にも追加。実ターゲットはこの
+   セクションを物理適用しない（notes と同様、ランタイムが
+   消費する）。モニタは設定であり、sync エンジンが唯一の
+   適用者という原則に従う。
+4. 実行時（新規 `linkmonitor.rs`）: ML-07 と同じ
+   スレッド型（1秒 tick、applied state を毎回読み直す）。
+   リンク毎に resolve（id→定義、無い／見つからない→
+   既定値、http 定義→プローブしない・報告しない、
+   targets が IP として解釈不能のみ→プローブしない）。
+   ターゲット毎のウィンドウ（成功で事前充填）、
+   threshold 回数のヒステリシス、any-server-up、RTT
+   EWMA（除数16、初回シード）。設定変更でウィンドウ
+   リセット（原典の set_monitoring_config 規律）。
+   状態は `link-monitor-state.json` に stage+rename で
+   公開する（形状は `{dev_id: {ifname, rtt,
+   drop_rate, connected}}`、rtt/drop_rate は小数2桁に
+   丸め）。資源ガード: attempts は MAX_WINDOW=1024 に、
+   timeout は 60,000 ms に、threshold は attempts
+   以下にクランプする（resolve 内）。
+5. 報告（client.rs）: get-device-stats エントリに
+   `wan_monitoring` を追加（状態ファイルが非空の
+   ときのみ）。get-device-info のインタフェース
+   エントリに、監視状態のある dev_id について
+   `"internetAccess": <bool>` をマージする。
+6. 起動（main.rs）: `real_target` のとき全プレーンで
+   `spawn_link_monitor(state_dir)`（観測専用なので
+   プレーン不問。file target／simulate では起動しない）。
+
+意識的逸脱（モジュール doc にも記録）: (a) ルート
+metric の書き換え（フェイルオーバー駆動）はしない —
+第2の書き手になるため。状態は観測と報告のみ。
+(b) ソースデバイス束縛なし（ML-07 と同じ既知の制限）。
+(c) HTTP 定義はプローブしない（原典の WAN モニタも
+icmp ブランチしか読まない）。(d) 失敗プローブは RTT
+EWMA に触れない（ML-07 と統一）。(e) drop_rate は
+最後にプローブしたターゲットのウィンドウ失敗率を
+直接使う（原典の半減平均は表示平滑化として扱う）。
+
+検証境界: 変換フィクスチャ（定義のパース／既定値／
+形状エラー、置換／remove、アタッチの string/true/
+absent/非 WAN、ルートアタッチの有無、未解決 id の
+注記）、sync テスト（entity キー、増分 remove、
+レコード単位の diff と描画）、スクリプト式フェイク
+プローバによる実行時状態機械テスト（楽観的開始、
+threshold での down／回復、any-target-up、既定値と
+未知 id フォールバック、http 不探、撤回、設定変更
+リセット、状態ファイル往復）、両報告チャネルの
+クライアントテストまで。実 WAN での実プローブは
+この環境では不可で、Phase 6／ED-02 に残る。fork
+backend の実走による `wan_monitoring` 検証は Joi
+スキーマのソース確認まで（稼働中の Node backend では
+未実施）。

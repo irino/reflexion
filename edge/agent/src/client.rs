@@ -607,7 +607,8 @@ fn sync_report_json(report: &SyncReport) -> Value {
 ///
 /// - `agent/get-device-stats` — one stat entry in the shape the
 ///   backend's validator requires (`ok`, `period`, `utc`, plus
-///   the dummy router's state).
+///   the dummy router's state; the link monitor's published
+///   state rides as `wan_monitoring`, ED-15).
 /// - `agent/sync-device` — the params carry the desired
 ///   `requests` array (and optionally `type: "full-sync"`);
 ///   the sync engine converges the dataplane to it and the
@@ -700,9 +701,22 @@ fn handle_request_with_apps(
             // per component, and `network.interfaces` reports
             // the interfaces the device knows about. An empty
             // `reconfig` hash means "no local config change".
+            let link_state = crate::linkmonitor::load_link_state(applier.state_dir());
             let reported: Vec<Value> = channel_interfaces()
                 .iter()
-                .map(|(dev_id, name, link)| json!({ "devId": dev_id, "name": name, "link": link }))
+                .map(|(dev_id, name, link)| {
+                    let mut iface = json!({ "devId": dev_id, "name": name, "link": link });
+                    // Link monitoring (ED-15): the
+                    // per-interface `internetAccess` the
+                    // fork backend normalises to yes/no
+                    // on the device record, present only
+                    // for interfaces the monitor reports
+                    // on (undefined otherwise, as there).
+                    if let Some(report) = link_state.get(dev_id.as_str()) {
+                        iface["internetAccess"] = json!(report.connected);
+                    }
+                    iface
+                })
                 .collect();
             let info = json!({
                 "device": crate::PROTOCOL_VERSION,
@@ -729,7 +743,7 @@ fn handle_request_with_apps(
                     json!({ "rx_bytes": 0, "rx_pkts": 0, "tx_bytes": 0, "tx_pkts": 0 }),
                 );
             }
-            let entry = json!({
+            let mut entry = json!({
                 "ok": 1,
                 "period": stats_period_secs,
                 "utc": unix_now(),
@@ -739,6 +753,17 @@ fn handle_request_with_apps(
                 "application_stats": apps.stats(),
                 "tunnel_stats": {},
             });
+            // Link monitoring (ED-15): the monitor
+            // thread's published state, in the
+            // `wan_monitoring` shape the fork backend's
+            // stats validator defines (keyed by device
+            // id: {ifname, rtt, drop_rate, connected}).
+            // The field is optional in that schema, so
+            // it rides only once the monitor has state.
+            let link_state = crate::linkmonitor::load_link_state(applier.state_dir());
+            if !link_state.is_empty() {
+                entry["wan_monitoring"] = serde_json::to_value(&link_state).unwrap_or(Value::Null);
+            }
             request.ok(json!([entry]))
         }
         (Some("agent"), Some("get-router-stats")) => {
@@ -1211,6 +1236,99 @@ mod handler_tests {
         assert_eq!(entries[0]["period"], 30);
         assert!(entries[0]["utc"].as_u64().unwrap() > 0);
         assert_eq!(entries[0]["state"], "stopped");
+    }
+
+    #[test]
+    fn stats_poll_carries_wan_monitoring_once_the_monitor_has_state() {
+        use crate::linkmonitor::{save_link_state, LinkReport};
+        let dir = tempfile::tempdir().unwrap();
+        let engine = SyncEngine::new(dir.path()).unwrap();
+        let stats = |engine: &SyncEngine| {
+            handle_request(
+                &request(json!({ "entity": "agent", "message": "get-device-stats" })),
+                engine,
+                30,
+            )
+        };
+        // No monitor state yet: the optional field
+        // stays out of the entry entirely.
+        let response = stats(&engine);
+        assert!(response.msg.message[0].get("wan_monitoring").is_none());
+        // With published state the entry carries it in
+        // the fork validator's shape, keyed by device
+        // id (ED-15).
+        let mut state = std::collections::BTreeMap::new();
+        state.insert(
+            "pci:0000:00:08.0".to_string(),
+            LinkReport {
+                ifname: "wan0".to_string(),
+                rtt: 12.5,
+                drop_rate: 25.0,
+                connected: false,
+            },
+        );
+        save_link_state(dir.path(), &state).unwrap();
+        let response = stats(&engine);
+        assert_eq!(
+            response.msg.message[0]["wan_monitoring"],
+            json!({
+                "pci:0000:00:08.0": {
+                    "ifname": "wan0", "rtt": 12.5,
+                    "drop_rate": 25.0, "connected": false,
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn device_info_marks_internet_access_for_monitored_interfaces() {
+        use crate::linkmonitor::{save_link_state, LinkReport};
+        let dir = tempfile::tempdir().unwrap();
+        let engine = SyncEngine::new(dir.path()).unwrap();
+        let info = |engine: &SyncEngine| -> Vec<Value> {
+            let response = handle_request(
+                &request(json!({ "entity": "agent", "message": "get-device-info" })),
+                engine,
+                30,
+            );
+            assert_eq!(response.msg.ok, 1);
+            response.msg.message["network"]["interfaces"]
+                .as_array()
+                .unwrap()
+                .clone()
+        };
+        // Without monitor state no interface carries
+        // the field (the backend reads it as undefined,
+        // exactly as in the fork).
+        for iface in info(&engine) {
+            assert!(iface.get("internetAccess").is_none(), "{iface}");
+        }
+        // With state, exactly the monitored device ids
+        // gain the boolean (the placeholder ids are the
+        // ones a probeless host reports; on a host with
+        // real interfaces the invariant still holds for
+        // every reported entry).
+        let mut state = std::collections::BTreeMap::new();
+        for (dev_id, connected) in [("pci:0000:00:00.00", true), ("pci:0000:00:01.00", false)] {
+            state.insert(
+                dev_id.to_string(),
+                LinkReport {
+                    ifname: "wan0".to_string(),
+                    rtt: 1.0,
+                    drop_rate: 0.0,
+                    connected,
+                },
+            );
+        }
+        save_link_state(dir.path(), &state).unwrap();
+        for iface in info(&engine) {
+            match state.get(iface["devId"].as_str().unwrap()) {
+                Some(report) => {
+                    assert_eq!(iface["internetAccess"], json!(report.connected), "{iface}")
+                }
+                None => assert!(iface.get("internetAccess").is_none(), "{iface}"),
+            }
+        }
     }
 
     #[test]

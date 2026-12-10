@@ -28,7 +28,7 @@
 //! names are resolved through the target as well.
 
 use crate::applier::{AppliedState, Applier, ApplyError};
-use crate::edge::{translate_with_options, ControlPlane, DataPlane, EdgePlan, HostFile};
+use crate::edge::{translate_with_options, ControlPlane, DataPlane, EdgePlan};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
@@ -154,6 +154,29 @@ pub fn render_plan(plan: &EdgePlan) -> String {
         if !file.content.ends_with('\n') {
             out.push('\n');
         }
+    }
+    out.push_str("# link monitors\n");
+    for def in &plan.link_monitors {
+        let (kind, targets_key) = match def.kind {
+            crate::edge::LinkMonitorKind::Icmp => ("icmp", "servers"),
+            crate::edge::LinkMonitorKind::Http => ("http", "urls"),
+        };
+        out.push_str(&format!(
+            "link-monitor {} {kind} {targets_key} {} timeout {} attempts {} threshold {}\n",
+            def.id,
+            def.targets.join(","),
+            def.timeout_ms,
+            def.attempts,
+            def.threshold
+        ));
+    }
+    for link in &plan.monitored_links {
+        out.push_str(&format!(
+            "monitored-link {} if {} monitor {}\n",
+            link.dev_id,
+            link.ifname,
+            link.monitor_id.as_deref().unwrap_or("defaults")
+        ));
     }
     out.push_str("# notes\n");
     for line in &plan.notes {
@@ -584,6 +607,8 @@ fn plan_is_empty(plan: &EdgePlan) -> bool {
         && plan.host_config.is_empty()
         && plan.host_commands.is_empty()
         && plan.host_files.is_empty()
+        && plan.link_monitors.is_empty()
+        && plan.monitored_links.is_empty()
 }
 
 /// The identity of the configuration entity a request speaks
@@ -620,6 +645,12 @@ pub fn entity_key(request: &Value) -> String {
             format!("vrrp:{}:{}", field("devId"), field("virtualRouterId"))
         }
         "add-switch" | "remove-switch" => format!("switch:{}", field("addr")),
+        // The original keys the stored request
+        // `add-link-monitor-<id>` in its system
+        // configuration (ED-15).
+        "add-link-monitor" | "remove-link-monitor" | "modify-link-monitor" => {
+            format!("link-monitor:{}", field("id"))
+        }
         other => {
             let base = other
                 .strip_prefix("add-")
@@ -710,34 +741,38 @@ pub fn diff_plans(old: &EdgePlan, new: &EdgePlan) -> (EdgePlan, EdgePlan) {
     let (vpp_api, retract_api) = diff_lines(&old.vpp_api, &new.vpp_api);
     let (host_config, retract_host) = diff_lines(&old.host_config, &new.host_config);
     let (host_commands, retract_commands) = diff_lines(&old.host_commands, &new.host_commands);
-    // Host files diff as whole records (path + mode +
-    // content), with the same occurrence counting.
-    fn diff_files(old: &[HostFile], new: &[HostFile]) -> (Vec<HostFile>, Vec<HostFile>) {
-        let mut old_counts: HashMap<&HostFile, usize> = HashMap::new();
-        for file in old {
-            *old_counts.entry(file).or_default() += 1;
+    // Structured sections diff as whole records, with
+    // the same occurrence counting: host files (path +
+    // mode + content), link-monitor definitions and
+    // monitored links (ED-15).
+    fn diff_records<T: Eq + std::hash::Hash + Clone>(old: &[T], new: &[T]) -> (Vec<T>, Vec<T>) {
+        let mut old_counts: HashMap<&T, usize> = HashMap::new();
+        for record in old {
+            *old_counts.entry(record).or_default() += 1;
         }
         let mut apply = Vec::new();
-        for file in new {
-            match old_counts.get_mut(file) {
+        for record in new {
+            match old_counts.get_mut(record) {
                 Some(count) if *count > 0 => *count -= 1,
-                _ => apply.push(file.clone()),
+                _ => apply.push(record.clone()),
             }
         }
-        let mut new_counts: HashMap<&HostFile, usize> = HashMap::new();
-        for file in new {
-            *new_counts.entry(file).or_default() += 1;
+        let mut new_counts: HashMap<&T, usize> = HashMap::new();
+        for record in new {
+            *new_counts.entry(record).or_default() += 1;
         }
         let mut retract = Vec::new();
-        for file in old {
-            match new_counts.get_mut(file) {
+        for record in old {
+            match new_counts.get_mut(record) {
                 Some(count) if *count > 0 => *count -= 1,
-                _ => retract.push(file.clone()),
+                _ => retract.push(record.clone()),
             }
         }
         (apply, retract)
     }
-    let (host_files, retract_files) = diff_files(&old.host_files, &new.host_files);
+    let (host_files, retract_files) = diff_records(&old.host_files, &new.host_files);
+    let (link_monitors, retract_monitors) = diff_records(&old.link_monitors, &new.link_monitors);
+    let (monitored_links, retract_links) = diff_records(&old.monitored_links, &new.monitored_links);
     (
         EdgePlan {
             vpp_cli,
@@ -748,6 +783,8 @@ pub fn diff_plans(old: &EdgePlan, new: &EdgePlan) -> (EdgePlan, EdgePlan) {
             host_config,
             host_commands,
             host_files,
+            link_monitors,
+            monitored_links,
             notes: Vec::new(),
             ..Default::default()
         },
@@ -760,6 +797,8 @@ pub fn diff_plans(old: &EdgePlan, new: &EdgePlan) -> (EdgePlan, EdgePlan) {
             host_config: retract_host,
             host_commands: retract_commands,
             host_files: retract_files,
+            link_monitors: retract_monitors,
+            monitored_links: retract_links,
             notes: Vec::new(),
             ..Default::default()
         },
@@ -872,7 +911,7 @@ mod tests {
 
     #[test]
     fn plan_diff_moves_host_files_as_whole_records() {
-        let file = |content: &str, mode: u32| HostFile {
+        let file = |content: &str, mode: u32| crate::edge::HostFile {
             path: "/etc/swanctl/x509/remote_certificate_edge-b.pem".to_string(),
             mode,
             content: content.to_string(),
@@ -905,6 +944,107 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("PEM-B"), "{text}");
+    }
+
+    #[test]
+    fn link_monitor_entities_key_by_id() {
+        // ED-15: two monitors are two entities (the
+        // original's `add-link-monitor-<id>` store key);
+        // add / modify / remove of one id unify.
+        let add = json!({
+            "entity": "agent", "message": "add-link-monitor",
+            "params": { "id": "a", "icmp": { "servers": ["8.8.8.8"] } },
+        });
+        let other = json!({
+            "entity": "agent", "message": "add-link-monitor",
+            "params": { "id": "b", "icmp": { "servers": ["1.1.1.1"] } },
+        });
+        assert_eq!(entity_key(&add), "link-monitor:a");
+        assert_ne!(entity_key(&add), entity_key(&other));
+        let modify = json!({
+            "entity": "agent", "message": "modify-link-monitor",
+            "params": { "id": "a", "icmp": { "servers": ["9.9.9.9"] } },
+        });
+        assert_eq!(entity_key(&modify), entity_key(&add));
+        let old_set = vec![add.clone()];
+        let new_set = vec![add, other];
+        let diff = diff_requests(&old_set, &new_set);
+        assert_eq!(
+            diff,
+            RequestDiff {
+                added: 1,
+                removed: 0,
+                modified: 0
+            }
+        );
+        // An incremental remove drops exactly its own
+        // monitor from the applied set.
+        let remove = json!({
+            "entity": "agent", "message": "remove-link-monitor",
+            "params": { "id": "a" },
+        });
+        let applied = vec![
+            json!({
+                "entity": "agent", "message": "add-link-monitor",
+                "params": { "id": "a", "icmp": { "servers": ["8.8.8.8"] } },
+            }),
+            json!({
+                "entity": "agent", "message": "add-link-monitor",
+                "params": { "id": "b", "icmp": { "servers": ["1.1.1.1"] } },
+            }),
+        ];
+        let merged = merge_incremental(&applied, &remove);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0]["params"]["id"], "b");
+    }
+
+    #[test]
+    fn plan_diff_moves_link_monitors_as_whole_records() {
+        use crate::edge::{LinkMonitorDef, LinkMonitorKind, MonitoredLink};
+        let def = |targets: &[&str]| LinkMonitorDef {
+            id: "m1".to_string(),
+            kind: LinkMonitorKind::Icmp,
+            targets: targets.iter().map(|t| t.to_string()).collect(),
+            timeout_ms: 1000,
+            attempts: 20,
+            threshold: 12,
+        };
+        let link = MonitoredLink {
+            dev_id: "pci:1".to_string(),
+            ifname: "wan0".to_string(),
+            monitor_id: Some("m1".to_string()),
+        };
+        let old = EdgePlan {
+            link_monitors: vec![def(&["8.8.8.8"])],
+            monitored_links: vec![link.clone()],
+            ..Default::default()
+        };
+        // A monitor-only plan is not "empty", and an
+        // unchanged one diffs to nothing.
+        assert!(!plan_is_empty(&old));
+        let (apply, retract) = diff_plans(&old, &old);
+        assert!(apply.link_monitors.is_empty() && retract.link_monitors.is_empty());
+        assert!(apply.monitored_links.is_empty() && retract.monitored_links.is_empty());
+        // A changed definition moves as a whole record.
+        let new = EdgePlan {
+            link_monitors: vec![def(&["1.1.1.1"])],
+            monitored_links: vec![link],
+            ..Default::default()
+        };
+        let (apply, retract) = diff_plans(&old, &new);
+        assert_eq!(apply.link_monitors, vec![def(&["1.1.1.1"])]);
+        assert_eq!(retract.link_monitors, vec![def(&["8.8.8.8"])]);
+        // The rendered plan names both sections.
+        let text = render_plan(&new);
+        assert!(text.contains("# link monitors"), "{text}");
+        assert!(
+            text.contains("link-monitor m1 icmp servers 1.1.1.1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("monitored-link pci:1 if wan0 monitor m1"),
+            "{text}"
+        );
     }
 
     #[test]
