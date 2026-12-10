@@ -52,12 +52,30 @@
       loop: "{{ vpp_packages }}"
       failed_when: false
 
+    - name: Stop and disable the application runtimes
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        state: stopped
+        enabled: false
+      loop:
+        - docker
+        - ntopng
+      failed_when: false
+
     - name: Remove the VPP, FRR and zebra-rs packages
       ansible.builtin.apt:
         name: "{{ vpp_packages + ['frr', 'zebra-rs', 'cradle-rs'] }}"
         state: absent
         purge: true
         autoremove: true
+
+    - name: Remove the application runtime packages (when provisioned)
+      ansible.builtin.apt:
+        name: "{{ ['docker.io'] + ntop_packages }}"
+        state: absent
+        purge: true
+        autoremove: true
+      when: edge_docker | bool or edge_ntop | bool
 
     - name: Remove the package repositories, keys and pin
       ansible.builtin.file:
@@ -68,6 +86,8 @@
         - /etc/apt/preferences.d/fdio-vpp-pin
         - /etc/apt/sources.list.d/zebra-rs.sources
         - /etc/apt/keyrings/zebra-rs.asc
+        - /etc/apt/sources.list.d/ntop.sources
+        - /etc/apt/keyrings/ntop.asc
 
     - name: Remove the hugepage sysctl and vfio modprobe files
       ansible.builtin.file:

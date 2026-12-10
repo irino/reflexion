@@ -23,6 +23,20 @@ in a **VM**. Three pieces, in boot order:
    both set to a PEM pair the UI serves HTTPS on the same port
    instead of plain HTTP (AG-04; a one-sided pair fails
    startup).
+5. **Application runtimes** (AG-06), both opt-in and off by
+   default: `edge_docker` installs docker.io, the runtime the
+   agent drives (through the `docker` CLI) for the remotevpn
+   application and general container add-ons;
+   `edge_ntop` installs the ntop package set (`pfring-dkms`,
+   `nprobe`, `ntopng`, `n2disk`, `cento`) from ntop's own apt
+   repository — keyring file plus deb822 sources, not the
+   original's apt-key flow — for the host-resident
+   monitorntop application, and leaves the ntopng service
+   stopped and disabled because the agent owns its
+   lifecycle. The agent never installs packages at runtime:
+   a backend application job for an absent runtime fails
+   with an explicit error. `edge_remotevpn_image` overrides
+   the container image the remotevpn application runs.
 
 ## VPP version: pinned daily
 
@@ -132,4 +146,7 @@ VM was later moved to 4 vCPUs and is stable with VPP resident;
 the backend and agent were also stood up on the same VM, and
 device registration plus the apply smoke test ran there. Still
 unverified: a live teardown run, and the real-traffic checks
-(the rest of Phase 6).
+(the rest of Phase 6). The application runtime sections
+(edge_docker / edge_ntop, patch 56) have not had a live run
+either; the ntop repository's 26.04 tree and signing key were
+confirmed reachable, nothing more.

@@ -12,7 +12,7 @@ RestartSec=5
 # The agent keeps its registration state and the last applied plan
 # under its state directory (created by `reflexion-agent register`).
 StateDirectory=reflexion-agent
-Environment=REFLEXION_AGENT_STATE=%S/reflexion-agent
+Environment=REFLEXION_AGENT_STATE=%S/reflexion-agent{% if edge_remotevpn_image %}{{ "\n" }}Environment=REFLEXION_REMOTEVPN_IMAGE={{ edge_remotevpn_image }}{% endif %}{{ "" }}
 # Re-applying the saved plan after a VPP restart is the agent's own
 # job (it watches the VPP API socket); systemd only orders the boot:
 # vpp -> routing daemon (frr or zebra-rs) -> agent.

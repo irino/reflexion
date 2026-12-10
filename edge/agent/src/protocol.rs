@@ -83,7 +83,41 @@ impl Request {
     pub fn ok(&self, message: Value) -> Response {
         Response {
             seq: self.seq.clone(),
-            msg: ResponseBody { ok: 1, message },
+            msg: ResponseBody {
+                ok: 1,
+                message,
+                identity: None,
+            },
+        }
+    }
+
+    /// Builds the success response of an
+    /// `exec-app-action`: the original's applications
+    /// API answers with the application's identifier
+    /// beside `ok` in the reply body
+    /// (`{identity, ok, message}`).
+    pub fn ok_with_identity(&self, identity: &str, message: Value) -> Response {
+        Response {
+            seq: self.seq.clone(),
+            msg: ResponseBody {
+                ok: 1,
+                message,
+                identity: Some(identity.to_string()),
+            },
+        }
+    }
+
+    /// Builds the failure response of an
+    /// `exec-app-action`, which carries the
+    /// application's identifier on failure too.
+    pub fn err_with_identity(&self, identity: &str, message: impl Into<String>) -> Response {
+        Response {
+            seq: self.seq.clone(),
+            msg: ResponseBody {
+                ok: 0,
+                message: Value::String(message.into()),
+                identity: Some(identity.to_string()),
+            },
         }
     }
 
@@ -94,6 +128,7 @@ impl Request {
             msg: ResponseBody {
                 ok: 0,
                 message: Value::String(message.into()),
+                identity: None,
             },
         }
     }
@@ -117,6 +152,11 @@ pub struct ResponseBody {
     pub ok: i64,
     /// Job-specific result (or an error string on failure).
     pub message: Value,
+    /// The answering application's identifier
+    /// (`exec-app-action` replies only); absent from
+    /// every other reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
 }
 
 /// Parses a text frame as a request envelope.

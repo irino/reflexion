@@ -19,6 +19,7 @@
 /// version: the crate is 0.1.0, the protocol it speaks is 6.5.1.
 pub const PROTOCOL_VERSION: &str = "6.5.1";
 
+pub mod applications;
 pub mod applier;
 pub mod cli;
 pub mod client;

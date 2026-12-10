@@ -6,8 +6,8 @@
 //! `main` and the extended `version` output.
 //!
 //! The semantic mapping to the original — including the
-//! conscious deviations (no Pyro RPC, no applications
-//! subsystem, systemd-owned service lifecycle) — is documented
+//! conscious deviations (no Pyro RPC, systemd-owned
+//! service lifecycle) — is documented
 //! in `docs/internal-design.md` ("fwagent CLI parity").
 //!
 //! Handlers return `(exit code, output)` and print nothing
@@ -642,8 +642,8 @@ pub fn version_text(machine_name: &str) -> String {
 /// `reflexion-agent stop` — the original's `fwagent stop`:
 /// disconnect the daemon from the management server. By
 /// default the router (VPP/FRR services) is stopped too
-/// (`-r` keeps it) and applications would be stopped (`-a`
-/// keeps them; this agent manages none). The mechanism is the
+/// (`-r` keeps it) and the applications are stopped (`-a`
+/// keeps them). The mechanism is the
 /// state-dir flag the channel loop polls — see
 /// [`crate::control`].
 pub fn cmd_stop(config: &AgentConfig, args: &ParsedArgs) -> (i32, String) {
@@ -665,7 +665,12 @@ pub fn cmd_stop(config: &AgentConfig, args: &ParsedArgs) -> (i32, String) {
         }
     }
     if !args.flag("dont-stop-applications") {
-        out.push_str("applications: none are managed by this agent; nothing to stop\n");
+        let apps = crate::applications::Applications::new(&config.state_dir);
+        let engine = apps_engine(config, args);
+        for line in apps.stop_all(engine.as_ref()) {
+            out.push_str(&line);
+            out.push('\n');
+        }
     }
     if sysinfo::service_state("reflexion-agent") != "active" {
         out.push_str(
@@ -676,10 +681,22 @@ pub fn cmd_stop(config: &AgentConfig, args: &ParsedArgs) -> (i32, String) {
     (0, out)
 }
 
+/// Builds the sync engine the applications lifecycle
+/// converges its VPP wiring through, from the global
+/// plane/target options (the `configure` tree's
+/// construction). `None` when the options do not
+/// resolve: the lifecycle then runs without the
+/// wiring half rather than not at all.
+fn apps_engine(config: &AgentConfig, args: &ParsedArgs) -> Option<crate::sync::SyncEngine> {
+    let (plane, dataplane) = plane_dataplane(args).ok()?;
+    let real_target = target_is_real(args).ok()?;
+    build_engine(config, plane, dataplane, real_target).ok()
+}
+
 /// `reflexion-agent start` — the original's `fwagent start`:
 /// resume the daemon's management connection. `-r` also starts
-/// the router services; `-a` would start applications (this
-/// agent manages none). When the daemon process itself is not
+/// the router services; `-a` also starts the applications.
+/// When the daemon process itself is not
 /// running, the flag is still cleared and the operator is told
 /// how to launch it — the original's RPC simply failed silently
 /// in that case.
@@ -699,7 +716,12 @@ pub fn cmd_start(config: &AgentConfig, args: &ParsedArgs) -> (i32, String) {
         }
     }
     if args.flag("start-applications") {
-        out.push_str("applications: none are managed by this agent; nothing to start\n");
+        let apps = crate::applications::Applications::new(&config.state_dir);
+        let engine = apps_engine(config, args);
+        for line in apps.start_all(engine.as_ref()) {
+            out.push_str(&line);
+            out.push('\n');
+        }
     }
     if sysinfo::service_state("reflexion-agent") == "active" {
         out.push_str("connection start recorded: the agent will reconnect\n");
@@ -758,6 +780,17 @@ pub fn cmd_reset(config: &AgentConfig, args: &ParsedArgs, confirmed: bool) -> (i
                 1,
                 format!("reset failed: cannot stop the connection: {err}\n"),
             );
+        }
+        // The original's reset uninstalls its
+        // applications (its applications API's `reset`)
+        // before the stores are cleaned; the registry
+        // file itself is part of the state
+        // `control::reset_device` removes below.
+        let apps = crate::applications::Applications::new(&config.state_dir);
+        let engine = apps_engine(config, args);
+        for line in apps.uninstall_all(engine.as_ref()) {
+            out.push_str(&line);
+            out.push('\n');
         }
         match control::reset_device(&config.state_dir) {
             Ok(removed) => {
@@ -1141,11 +1174,33 @@ fn show_database(config: &AgentConfig, what: &str) -> Result<String, String> {
              and their outcomes are reported back to the backend, which owns the job log\n"
                 .to_string(),
         ),
-        "applications" => Ok(
-            "this agent has no applications subsystem (the original's containerized \
-             add-ons); there is no applications database\n"
-                .to_string(),
-        ),
+        "applications" => {
+            let apps = crate::applications::Applications::new(&config.state_dir);
+            match apps.installed() {
+                Ok(list) if list.is_empty() => {
+                    Ok("no applications installed\n".to_string())
+                }
+                Ok(list) => {
+                    let mut out = String::from("installed applications:\n");
+                    for app in &list {
+                        let kind = match app.kind {
+                            crate::applications::AppKind::Host => "host",
+                            crate::applications::AppKind::Container => "container",
+                        };
+                        out.push_str(&format!(
+                            "{} — {} ({}; configured: {}; running: {})\n",
+                            app.identifier,
+                            app.name,
+                            kind,
+                            if app.configured() { "yes" } else { "no" },
+                            if apps.is_running(app) { "yes" } else { "no" },
+                        ));
+                    }
+                    Ok(out)
+                }
+                Err(err) => Err(err),
+            }
+        }
         other => Err(format!(
             "--database expects applications, firewall, frr, general, jobs, multilink, qos, router or system, got {other}"
         )),
@@ -1655,17 +1710,7 @@ fn configure_converge(
     let real_target = target_is_real(args)?;
     let engine = build_engine(config, plane, dataplane, real_target)
         .map_err(|err| format!("cannot open state dir: {err}"))?;
-    let applied = engine
-        .applier()
-        .applied_state()
-        .map_err(|err| format!("cannot read the applied state: {err}"))?
-        .map(|state| state.requests)
-        .unwrap_or_default();
-    let mut desired = crate::localcfg::merge_with_store(&applied, store);
-    desired.extend(extra.iter().cloned());
-    engine
-        .sync(&desired, false)
-        .map_err(|err| format!("sync failed: {err}"))
+    crate::localcfg::converge(&engine, store, extra).map_err(|err| format!("sync failed: {err}"))
 }
 
 fn configure_report(verb_line: &str, report: &crate::sync::SyncReport) -> String {

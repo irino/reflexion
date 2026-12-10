@@ -112,3 +112,36 @@ edge_af_xdp_interfaces: []
 # to enable). Confirm cradle_version against the repository
 # when bumping, as with zebrars_version above.
 cradle_version: "1.1.10"
+
+# Applications (AG-06): the two runtimes the agent's
+# application lifecycle drives. Both are opt-in host
+# provisioning — the agent never installs packages at
+# runtime; a backend application job for a runtime that is
+# absent fails with an explicit error naming the variable
+# below.
+#   edge_docker -- docker.io from the Ubuntu archive: the
+#     container runtime for the remotevpn application and
+#     general add-ons (the agent drives the `docker` CLI).
+#   edge_ntop -- the ntop package set (pfring-dkms, nprobe,
+#     ntopng, n2disk, cento) from ntop's own apt repository,
+#     set up with a keyring file and deb822 sources (the
+#     original's apt-key flow does not exist on 26.04).
+#     pfring-dkms builds the PF_RING kernel module on the
+#     host (DKMS — under Secure Boot the module needs MOK
+#     signing, and a kernel update can leave it unbuilt;
+#     ntopng then falls back to plain capture, which the
+#     agent notes rather than failing over).
+edge_docker: false
+edge_ntop: false
+ntop_packages:
+  - pfring-dkms
+  - nprobe
+  - ntopng
+  - n2disk
+  - cento
+
+# The container image the remotevpn application runs when
+# its install job carries no image of its own (the agent's
+# built-in default is kylemanna/openvpn). Rendered into the
+# agent unit's environment when set.
+edge_remotevpn_image: ""

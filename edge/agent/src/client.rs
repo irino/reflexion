@@ -349,6 +349,22 @@ pub async fn run(
         .replacen("ws://", "http://", 1);
     request.headers_mut().insert("Origin", origin.parse()?);
     let (mut socket, _response) = tokio_tungstenite::connect_async(request).await?;
+    // The applications subsystem (AG-06) lives beside
+    // the sync engine over the same state directory.
+    // On channel entry, applications that were running
+    // with the router are reconciled (the original
+    // starts its applications with its daemon and its
+    // watchdog revives them); failures are reported,
+    // never fatal to the channel.
+    let apps = crate::applications::Applications::new(&config.state_dir).with_device_info(json!({
+        "machineId": machine_id,
+        "agentVersion": crate::PROTOCOL_VERSION,
+    }));
+    if engine.applier().router_running() {
+        for line in apps.start_all(Some(engine)) {
+            eprintln!("applications: {line}");
+        }
+    }
     let mut last_stats_poll: Option<std::time::Instant> = None;
     let mut stop_watch = tokio::time::interval(std::time::Duration::from_secs(1));
     loop {
@@ -378,7 +394,7 @@ pub async fn run(
                     if request.message() == Some("get-device-stats") {
                         last_stats_poll = Some(now);
                     }
-                    let response = handle_request(&request, engine, period);
+                    let response = handle_request_with_apps(&request, engine, period, &apps);
                     for frame in package_response(&response) {
                         socket.send(Message::Text(frame.into())).await?;
                     }
@@ -389,6 +405,20 @@ pub async fn run(
             _ => {}
         }
     }
+}
+
+/// Runs the application requests partitioned out of
+/// a channel message (a sync set, an aggregation)
+/// through the applications subsystem, in order.
+fn run_app_requests(
+    apps: &crate::applications::Applications,
+    requests: &[Value],
+    engine: &SyncEngine,
+) -> Result<(), String> {
+    for request in requests {
+        apps.handle(request, Some(engine))?;
+    }
+    Ok(())
 }
 
 /// The wire shape of a [`SyncReport`] in job replies.
@@ -419,18 +449,77 @@ fn sync_report_json(report: &SyncReport) -> Value {
 ///   last-pushed configuration, as the Phase 4 applier did,
 ///   and interface-level changes arrive as their own jobs.
 /// - `agent/start-router` / `agent/stop-router` — toggles the
-///   dummy router state.
+///   dummy router state (and fires the applications'
+///   router hooks).
+/// - the application verbs (`add-app-install` and family,
+///   AG-06) go to the applications subsystem beside the
+///   engine; a sync set's application requests are
+///   partitioned out and run after the convergence, and an
+///   `agent/aggregated` message dispatches its
+///   sub-requests through this same handler in order.
 /// - the per-resource `add-*` / `remove-*` / `modify-*` verbs
 ///   are folded into the applied request set by the sync
 ///   engine; anything else is answered `ok: 0`, and the job
 ///   layer treats non-1 as failure, which is the truth.
+///
+/// This entry is the engine-only dispatch: it builds the
+/// default applications manager over the engine's state
+/// directory. The channel loop threads its own manager
+/// (with the daemon's device info) through
+/// `handle_request_with_apps`; this entry is the handler
+/// tests' and any engine-only caller's.
+#[allow(dead_code)]
 fn handle_request(
     request: &Request,
     engine: &SyncEngine,
     stats_period_secs: u64,
 ) -> crate::protocol::Response {
+    let apps = crate::applications::Applications::new(engine.applier().state_dir());
+    handle_request_with_apps(request, engine, stats_period_secs, &apps)
+}
+
+fn handle_request_with_apps(
+    request: &Request,
+    engine: &SyncEngine,
+    stats_period_secs: u64,
+    apps: &crate::applications::Applications,
+) -> crate::protocol::Response {
     let applier = engine.applier();
     match (request.entity(), request.message()) {
+        (Some("agent"), Some("aggregated")) => {
+            // The backend wraps a multi-task job into
+            // one aggregated message (an application
+            // install is two tasks); the original
+            // splits it by API and runs each request.
+            // Here each sub-request goes through this
+            // same dispatch, in order, and the first
+            // failure answers the whole job. Unlike the
+            // original, a failure does not roll back
+            // the sub-requests that already ran — the
+            // application lifecycle has no revert
+            // (recorded in the design document).
+            let Some(list) = request
+                .params()
+                .and_then(|params| params.get("requests"))
+                .and_then(Value::as_array)
+            else {
+                return request.err("aggregated request without a requests array");
+            };
+            for sub in list {
+                let sub_request = crate::protocol::Request {
+                    seq: request.seq.clone(),
+                    msg: sub.clone(),
+                    host_id: None,
+                    jobid: None,
+                };
+                let response =
+                    handle_request_with_apps(&sub_request, engine, stats_period_secs, apps);
+                if response.msg.ok != 1 {
+                    return response;
+                }
+            }
+            request.ok(json!({}))
+        }
         (Some("agent"), Some("get-device-info")) => {
             // Sent by the backend immediately after the channel
             // opens. The response is validated against a Joi
@@ -475,6 +564,7 @@ fn handle_request(
                 "running": applier.router_running(),
                 "state": if applier.router_running() { "running" } else { "stopped" },
                 "stats": stats,
+                "application_stats": apps.stats(),
                 "tunnel_stats": {},
             });
             request.ok(json!([entry]))
@@ -518,8 +608,38 @@ fn handle_request(
                     Err(err) => request.err(err.to_string()),
                 };
             };
+            // A sync set can carry application
+            // requests beside the configuration (the
+            // fork's sync builds its application
+            // section from the same task generator as
+            // its application jobs). Those are
+            // lifecycle, not configuration: they are
+            // partitioned out before the sync engine
+            // sees the set and run through the
+            // applications subsystem after the
+            // configuration converged, in order. (The
+            // original runs its three APIs in sequence
+            // with cross-API rollback; a failed
+            // application request here is reported
+            // after the convergence — the lifecycle
+            // has no revert. Recorded in the design
+            // document.)
+            let (app_requests, config_requests): (Vec<Value>, Vec<Value>) =
+                requests.iter().cloned().partition(|req| {
+                    req.get("message")
+                        .and_then(Value::as_str)
+                        .is_some_and(crate::applications::is_app_verb)
+                });
+            if config_requests.is_empty() && !app_requests.is_empty() {
+                return match run_app_requests(apps, &app_requests, engine) {
+                    Ok(()) => request.ok(json!({
+                        "version": applier.current_version().ok().flatten().unwrap_or(0),
+                    })),
+                    Err(err) => request.err(err),
+                };
+            }
             let full_sync = params.get("type").and_then(Value::as_str) == Some("full-sync");
-            match engine.sync(requests, full_sync) {
+            match engine.sync(&config_requests, full_sync) {
                 Ok(report) => {
                     // A backend configuration push supersedes
                     // the local configure slice (AG-05): the
@@ -547,10 +667,16 @@ fn handle_request(
                         obj.insert("version".to_string(), json!(next_version));
                     }
                     match applier.apply(&config) {
-                        Ok(version) => request.ok(json!({
-                            "version": version,
-                            "sync": sync_report_json(&report),
-                        })),
+                        Ok(version) => match run_app_requests(apps, &app_requests, engine) {
+                            Ok(()) => request.ok(json!({
+                                "version": version,
+                                "sync": sync_report_json(&report),
+                            })),
+                            Err(err) => request.err(format!(
+                                "configuration converged (version {version}), but the \
+                                 application request failed: {err}"
+                            )),
+                        },
                         Err(err) => request.err(err.to_string()),
                     }
                 }
@@ -610,12 +736,59 @@ fn handle_request(
         })),
         (Some("agent"), Some("reset-lte")) => request.err("no LTE modem on this device"),
         (Some("agent"), Some("modify-lte-pin")) => request.err("no LTE modem on this device"),
+        // The applications subsystem's verbs (AG-06):
+        // job-driven lifecycle beside the sync engine,
+        // never folded into the applied configuration
+        // set. `exec-app-action` answers with the
+        // application's identifier beside `ok`, as the
+        // original's applications API does.
+        (Some("agent"), Some(verb)) if crate::applications::is_app_verb(verb) => {
+            let job = json!({
+                "entity": request.entity().unwrap_or(""),
+                "message": verb,
+                "params": request.params().cloned().unwrap_or(Value::Null),
+            });
+            let identifier = request
+                .params()
+                .and_then(|params| params.get("identifier"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            match apps.handle(&job, Some(engine)) {
+                Ok(message) => {
+                    if verb == "exec-app-action" {
+                        request.ok_with_identity(identifier, message)
+                    } else {
+                        request.ok(message)
+                    }
+                }
+                Err(err) => {
+                    if verb == "exec-app-action" {
+                        request.err_with_identity(identifier, err)
+                    } else {
+                        request.err(err)
+                    }
+                }
+            }
+        }
         (Some("agent"), Some("start-router")) => match applier.set_router_running(true) {
-            Ok(()) => request.ok(json!({})),
+            Ok(()) => {
+                // The original's applications implement
+                // an on-router-started hook; both bundled
+                // applications start with the router.
+                for line in apps.on_router_started(Some(engine)) {
+                    eprintln!("applications: {line}");
+                }
+                request.ok(json!({}))
+            }
             Err(err) => request.err(err.to_string()),
         },
         (Some("agent"), Some("stop-router")) => match applier.set_router_running(false) {
-            Ok(()) => request.ok(json!({})),
+            Ok(()) => {
+                for line in apps.on_router_stopped(Some(engine)) {
+                    eprintln!("applications: {line}");
+                }
+                request.ok(json!({}))
+            }
             Err(err) => request.err(err.to_string()),
         },
         // Incremental configuration verbs: folded into the
@@ -1124,5 +1297,166 @@ mod handler_tests {
             0,
         );
         assert_eq!(response.msg.ok, 0);
+    }
+
+    // -- applications (AG-06) ---------------------------------------
+
+    use crate::applications::test_support::{FakeRest, SharedRunner};
+    use crate::applications::{Applications, MONITORNTOP_ID, REMOTEVPN_ID};
+
+    fn apps_manager(dir: &std::path::Path, runner: SharedRunner) -> Applications {
+        let ntop = dir.join("ntopng-fixture");
+        std::fs::create_dir_all(&ntop).unwrap();
+        std::fs::write(ntop.join("ntopng.conf"), "# packaged\n").unwrap();
+        Applications::with_parts(
+            dir,
+            Box::new(runner),
+            Box::new(FakeRest::failing()),
+            &ntop,
+            &dir.join("modules"),
+        )
+    }
+
+    fn remotevpn_requests() -> (Value, Value) {
+        let install = json!({
+            "entity": "agent", "message": "add-app-install",
+            "params": { "name": "Remote Worker VPN", "identifier": REMOTEVPN_ID,
+                        "applicationParams": {} },
+        });
+        let config = json!({
+            "entity": "agent", "message": "add-app-config",
+            "params": {
+                "name": "Remote Worker VPN", "identifier": REMOTEVPN_ID,
+                "applicationParams": {
+                    "routeAllTrafficOverVpn": true, "port": "1194",
+                    "caCrt": "CA", "serverKey": "KEY", "serverCrt": "CRT",
+                    "tlsKey": "TLS", "dhKey": "DH",
+                    "vpnPortalServer": ["https://portal.example.com"],
+                    "vpnNetwork": "10.8.0.0/24",
+                },
+            },
+        });
+        (install, config)
+    }
+
+    #[test]
+    fn aggregated_application_install_runs_both_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = SyncEngine::new(dir.path()).unwrap();
+        let apps = apps_manager(dir.path(), SharedRunner::default());
+        let (install, config) = remotevpn_requests();
+        // The backend wraps a multi-task install in
+        // one aggregated job; both sub-requests run.
+        let response = handle_request_with_apps(
+            &request(json!({
+                "entity": "agent", "message": "aggregated",
+                "params": { "requests": [install, config] },
+            })),
+            &engine,
+            0,
+            &apps,
+        );
+        assert_eq!(response.msg.ok, 1, "{}", response.msg.message);
+        let installed = apps.installed().unwrap();
+        assert_eq!(installed.len(), 1);
+        assert!(installed[0].config_params.is_some());
+        // A failing sub-request fails the whole job.
+        let response = handle_request_with_apps(
+            &request(json!({
+                "entity": "agent", "message": "aggregated",
+                "params": { "requests": [
+                    { "entity": "agent", "message": "add-app-install",
+                      "params": { "name": "Other", "identifier": "com.example.other",
+                                  "applicationParams": {} } }
+                ] },
+            })),
+            &engine,
+            0,
+            &apps,
+        );
+        assert_eq!(response.msg.ok, 0);
+    }
+
+    #[test]
+    fn sync_device_partitions_application_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = SyncEngine::new(dir.path()).unwrap();
+        let applier = engine.applier().clone();
+        let apps = apps_manager(dir.path(), SharedRunner::default());
+        let (install, _) = remotevpn_requests();
+        let interface = json!({
+            "entity": "agent", "message": "add-interface",
+            "params": { "dev_id": "pci:0000:00:08.0", "deviceType": "dpdk",
+                        "type": "LAN", "dhcp": "no", "addr": "192.168.1.1/24",
+                        "addr6": "" },
+        });
+        let response = handle_request_with_apps(
+            &request(json!({
+                "entity": "agent", "message": "sync-device",
+                "params": { "requests": [interface, install] },
+            })),
+            &engine,
+            0,
+            &apps,
+        );
+        assert_eq!(response.msg.ok, 1, "{}", response.msg.message);
+        // The applied set holds the configuration
+        // request only; the application lives in its
+        // own registry.
+        let applied = applier.applied_state().unwrap().unwrap();
+        assert_eq!(applied.requests.len(), 1);
+        assert_eq!(applied.requests[0]["message"], "add-interface");
+        assert_eq!(apps.installed().unwrap().len(), 1);
+        // And the stats entry carries the applications
+        // block, like the original's stats reply.
+        let response = handle_request_with_apps(
+            &request(json!({
+                "entity": "agent", "message": "get-device-stats", "params": {}
+            })),
+            &engine,
+            0,
+            &apps,
+        );
+        assert_eq!(response.msg.ok, 1);
+        assert!(
+            response.msg.message[0]["application_stats"][REMOTEVPN_ID].is_object(),
+            "{}",
+            response.msg.message
+        );
+    }
+
+    #[test]
+    fn exec_app_action_answers_with_the_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = SyncEngine::new(dir.path()).unwrap();
+        let apps = apps_manager(dir.path(), SharedRunner::default());
+        let response = handle_request_with_apps(
+            &request(json!({
+                "entity": "agent", "message": "add-app-install",
+                "params": { "name": "Monitor", "identifier": MONITORNTOP_ID,
+                            "applicationParams": {} },
+            })),
+            &engine,
+            0,
+            &apps,
+        );
+        assert_eq!(response.msg.ok, 1, "{}", response.msg.message);
+        // The REST fake fails, so the proxied action
+        // fails - but the failure still carries the
+        // application's identity, as the original's
+        // reply does.
+        let response = handle_request_with_apps(
+            &request(json!({
+                "entity": "agent", "message": "exec-app-action",
+                "params": { "identifier": MONITORNTOP_ID,
+                            "applicationApi": "get_ntopng_status",
+                            "applicationQueries": {} },
+            })),
+            &engine,
+            0,
+            &apps,
+        );
+        assert_eq!(response.msg.ok, 0);
+        assert_eq!(response.msg.identity.as_deref(), Some(MONITORNTOP_ID));
     }
 }

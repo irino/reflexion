@@ -61,8 +61,14 @@ pub fn clear_applied_state(state_dir: &Path) -> Result<Vec<String>, String> {
 
 /// "Reset Device" (the original's `reset`): deletes the identity
 /// plus the applied state, returning the device to unregistered.
+/// The applications registry goes with it (the original's reset
+/// uninstalls its applications and cleans their store; the CLI
+/// reset stops the applications themselves first — the
+/// per-application runtime directories are removed there too).
+/// A soft reset keeps the registry: it clears the router
+/// configuration only, as the original's `reset -s` does.
 pub fn reset_device(state_dir: &Path) -> Result<Vec<String>, String> {
-    let mut names: Vec<&str> = vec!["identity.json"];
+    let mut names: Vec<&str> = vec!["identity.json", crate::applications::APPLICATIONS_FILE];
     names.extend(APPLIED_STATE_FILES);
     remove_state_files(state_dir, &names)
 }

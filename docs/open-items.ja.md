@@ -35,7 +35,10 @@ ED-03 は解決済みへ移動した（合計43→42件、Edge・データプレ
 （Agent 7→6件、合計39件）。2026-12-09 にパッチ54で AG-04
 （UI の TLS なし）を解決（Agent 6→5件、合計38件）。同日パッチ55で
 AG-05（`configure` ツリー未実装）を、router 分岐を sync エンジン
-経由で実装して解決（Agent 5→4件、合計37件）。
+経由で実装して解決（Agent 5→4件、合計37件）。同日パッチ56で
+AG-06 の applications 部分（ハイブリッド方式の applications
+サブシステム）を解決し、残りの2つ（LTE/WiFi の所有、接続回復
+ウォッチドッグ）を新項目 AG-10 に分離（Agent 4件、合計37件で不変）。
 Edge 側の大部分を塞いでいた **ED-01**（汎用実 PlanTarget の不在）は
 パッチ39で解決し、残るのは実 VM での実地実行（ED-02）です。
 
@@ -61,7 +64,7 @@ Edge 側の大部分を塞いでいた **ED-01**（汎用実 PlanTarget の不�
 
 | ID | 項目 | 現状と理由 | 解除条件 |
 |---|---|---|---|
-| AG-06 | 欠けているサブシステム（intentional-deviation） | applications（コンテナ add-on）、LTE/WiFi の所有、接続回復 netplan ウォッチドッグがない。関連オプションは「適用不可」と報告する | add-on／モデム／ウォッチドッグの製品要件 |
+| AG-10 | 欠けているサブシステム（intentional-deviation） | LTE/WiFi の所有と接続回復 netplan ウォッチドッグがない（`get-lte-info`／`get-wifi-info` はバックエンド自身のモデムなし形状、`configure agent connection recovery stop` は適用不可）。関連オプションは「適用不可」と報告する。パッチ56で AG-06 から分離（applications 部分は解決済み付録へ） | モデム／ウォッチドッグの製品要件 |
 | AG-07 | `cli` はオフラインのみ等 | `cli inject_requests` は変換・検証だけで実デーモンへ適用しない（Pyro RPC がない）。`daemon -c/-d` は受理のみ。`dump` は原典の約100プローブと保持3世代を再現していない | 実デーモン注入や完全 fwdump 互換の運用要件 |
 | AG-08 | LTE／Linux 所有デバイスは注記のみ | `add-interface` の LTE/WiFi と `add-lte` は plan の注記止まりで、ホスト側モデム設定を行う適用層がない（実 PlanTarget はパッチ39で入ったがモデム設定はその節にない） | モデムツールの決定 |
 | AG-09 | 実読み取り verb の残り | パッチ38で実装済み：`get-device-os-routes`（`ip -json route`）、`get-device-logs`（ホワイトリスト済み filter の journal 読み、未対応 filter はエラー）、`get-bgp-status`（FRR 面は vtysh 通過）。`reset-lte`／`modify-lte-pin` は偽成功をやめエラー化。残り：VPP 面のパケットトレース（実 VPP 検証済み手順＋非同期収集設計が必要、現状は未実装エラー）、zebra-rs 面の BGP 状態（検証済み vtyctl surface が必要、Phase 6）、モデム搭載ホストでの LTE/WiFi verb（AG-08 のモデムツールと一体） | トレースは Phase 6 の実 VPP 検証、zebra-rs BGP は vtyctl surface の検証、LTE/WiFi は AG-08 |
@@ -703,7 +706,7 @@ OSPF 有効の場合は、デーモンに対して失敗する代わりに
 なし。原典はデーモンの pppoe マネージャ状態を書く）、
 `jobs update`（ローカルのジョブ DB なし。原典は
 `.jobs.sqlite` の行を更新する）、`agent connection
-recovery stop`（回復 netplan ウォッチドッグなし。AG-06）。
+recovery stop`（回復 netplan ウォッチドッグなし。AG-10）。
 テスト: ストアの往復／upsert／マージ、4 verb の VPP／
 カーネル／zebra プレーンでの変換（NONE アドレス、長すぎる
 ホスト名、同一集合内と単独の teardown、名前マップと
@@ -713,3 +716,66 @@ recovery stop`（回復 netplan ウォッチドッグなし。AG-06）。
 ストア消去。internal-design §4（日英）を更新した。新しい
 プラン行の実 VPP での実地実行は、他の全プラン節と同様に
 ED-02 に残る。
+2026-12-09 に AG-06 の applications 部分を解決:
+パッチ56 で、本人のハイブリッド方式の決定により、
+applications は sync エンジンの隣にあるジョブ駆動
+ライフサイクルとして実装した（`edge/agent/src/applications.rs`、
+原典と同じ分離）。5つの verb（`add-app-install` /
+`remove-app-install` / `add-app-config` /
+`remove-app-config` / `exec-app-action`）は状態
+ディレクトリのレジストリ（`applications.json`）に対して
+動き、バックエンドの `aggregated` ラッパーは
+サブリクエスト単位に配送し、sync 集合内のアプリ
+リクエストは分離して設定の収束後に実行する。統計は
+`get-device-stats` の `application_stats` に乗り、
+`start/stop -a`、`stop` の既定のアプリ停止、
+`show --database applications`、reset 時の uninstall も
+配線した。2つの種別がある。*ホスト常駐型*
+（monitorntop のみ）: ntop パッケージ一式と PF_RING
+モジュールはホスト側プロビジョニング（Edge Ansible の
+opt-in ロール `edge_ntop`。keyring＋deb822 ソースで、
+26.04 の apt に無い原典の apt-key フローは使わない）。
+エージェントは ntopng サービス、`ntopng.conf` /
+`ntopng_db.json`、AG-05 のローカルリクエストストア
+経由の tap/SPAN ミラーを管理し、パッケージ不在時は
+install が明示エラーになる。PF_RING はモジュールが
+ロードされていれば使い、無ければ通常キャプチャへの
+フォールバックを注記する。`exec-app-action` は原典の
+5つの REST アクションをプロキシする。*コンテナ型*
+（remotevpn と一般アドオン）: Docker（opt-in ロール
+`edge_docker` が docker.io を導入）を `docker` CLI
+経由で駆動する。remotevpn ではジョブパラメータから
+設定ディレクトリを生成し（server.conf、証明書5点
+（鍵素材は 0600）、auth/up/down/client-connect フック、
+クライアント経路スナップショット）、ホストネットワークの
+コンテナで OpenVPN を動かし、tap＋tc ミラーの配線は
+ローカルストア経由である。ユーザ認証フックは原典
+`auth.py` のシェル移植である（JWT の `server` claim の
+許可照合、デバイス情報をマージして
+`{server}/api/auth/tokens/verify` へ POST、`local` を
+含むサーバでは TLS 検証を省略）。ハイブリッド方式は
+入手可能性の調査を経て選ばれた。flexiWAN のアプリ
+カタログは運営終了したクラウドの背後にあるバックエンド
+DB で（生きたストアはない）、存在するのは同梱2つの
+Python プラグインだけで、どちらも apt-key 前提の
+インストーラと死んだパッケージリポジトリのため 26.04
+ではそのまま壊れる。意識的逸脱（internal-design §4 に
+記録）: aggregated ジョブと sync 集合に原典の API 跨ぎ
+ロールバックはない。クライアント経路は
+configure/start 時点のスナップショットで、接続ごとの
+OSPF/BGP 学習経路は配布しない。monitorntop の
+uninstall はホストパッケージを残す（playbook の共有
+プロビジョニング。原典は削除した）。remotevpn の既定
+イメージ `kylemanna/openvpn` は未検証である（開発環境に
+Docker デーモンが無く、ライフサイクルロジックは
+スクリプト化フェイク（偽 docker/systemctl ランナーと
+偽 REST クライアント）で両種別の
+install→configure→start→統計→stop→remove と前提不在の
+エラー経路を検証した。エージェントのゲートは
+277 lib＋4 bin テストで通過）。AG-06 の残り2つ
+（LTE/WiFi の所有、接続回復ウォッチドッグ）は新項目
+AG-10 に分離したため未決件数は不変である。レジスタの
+訂正も記録する。AG-06 の証拠が挙げた `add-application`
+verb はルータ API のトラフィック識別（アプリ分類）の
+verb であり、アドオンの verb ではない。アドオンの表面は
+上記5 verb である（分類側は ED-11 の領域）。

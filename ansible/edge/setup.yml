@@ -13,7 +13,11 @@
 #                   staticd.
 #      "zebrars" -- zebra-rs (pinned, from the project apt repository),
 #                   a single daemon the agent configures with YAML.
-#   3. reflexion-agent (systemd unit, ordered after vpp and the
+#   3. The application runtimes (AG-06), both opt-in:
+#      docker.io (edge_docker) for container applications,
+#      and the ntop package set (edge_ntop) for the
+#      host-resident monitorntop application.
+#   4. reflexion-agent (systemd unit, ordered after vpp and the
 #      control plane's daemon).
 #
 # Usage:
@@ -266,6 +270,72 @@
         state: present
         update_cache: true
       when: edge_dataplane == 'cradle'
+
+    # --------------------------------------------- applications (AG-06)
+    # The agent's application lifecycle drives two host
+    # runtimes it does not install itself: Docker for
+    # container applications (remotevpn and general
+    # add-ons) and the ntop package set for the
+    # host-resident monitorntop application.
+    - name: Install Docker (the container application runtime)
+      ansible.builtin.apt:
+        name: docker.io
+        state: present
+        update_cache: true
+      when: edge_docker | bool
+
+    - name: Enable and start Docker
+      ansible.builtin.systemd:
+        name: docker
+        enabled: true
+        state: started
+      when: edge_docker | bool
+
+    - name: Ensure the apt keyring directory exists
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: "0755"
+      when: edge_ntop | bool
+
+    # The original fetched this key with apt-key, which
+    # Ubuntu 26.04's apt no longer ships; the keyring
+    # pattern is used instead, as everywhere else here.
+    - name: Install the ntop repository signing key
+      ansible.builtin.get_url:
+        url: "https://packages.ntop.org/apt-stable/ntop.key"
+        dest: /etc/apt/keyrings/ntop.asc
+        mode: "0644"
+      when: edge_ntop | bool
+
+    - name: Add the ntop apt repository (deb822, the original's two suites)
+      ansible.builtin.copy:
+        dest: /etc/apt/sources.list.d/ntop.sources
+        mode: "0644"
+        content: |
+          Types: deb
+          URIs: https://packages.ntop.org/apt-stable/26.04/
+          Suites: x64/ all/
+          Signed-By: /etc/apt/keyrings/ntop.asc
+      when: edge_ntop | bool
+
+    - name: Install the ntop package set (PF_RING via DKMS on the host)
+      ansible.builtin.apt:
+        name: "{{ ntop_packages }}"
+        state: present
+        update_cache: true
+      when: edge_ntop | bool
+
+    # The agent owns the ntopng lifecycle (it starts and
+    # stops the service with the application); the package
+    # must not auto-start it independently.
+    - name: Keep ntopng stopped and disabled (the agent manages it)
+      ansible.builtin.systemd:
+        name: ntopng
+        enabled: false
+        state: stopped
+      when: edge_ntop | bool
+      failed_when: false
 
     # -------------------------------------------------- reflexion-agent
     - name: Check the agent binary source exists

@@ -123,6 +123,31 @@ fn store_path(state_dir: &Path) -> PathBuf {
     state_dir.join(LOCAL_REQUESTS_FILE)
 }
 
+/// Converges the union of the applied (backend)
+/// request set and `store` — plus one-shot `extra`
+/// requests, the delete branches' teardown carriers —
+/// through `engine`. The one converge behind every
+/// local desired-state edit: the `configure` tree
+/// (AG-05) and the applications subsystem's VPP
+/// wiring (AG-06) both drive the sync engine exactly
+/// this way, so a local edit can never become a
+/// second applier.
+pub fn converge(
+    engine: &crate::sync::SyncEngine,
+    store: &LocalStore,
+    extra: &[Value],
+) -> Result<crate::sync::SyncReport, String> {
+    let applied = engine
+        .applier()
+        .applied_state()
+        .map_err(|err| format!("cannot read the applied state: {err}"))?
+        .map(|state| state.requests)
+        .unwrap_or_default();
+    let mut desired = merge_with_store(&applied, store);
+    desired.extend(extra.iter().cloned());
+    engine.sync(&desired, false)
+}
+
 /// Loads the store; an absent file is an empty store.
 pub fn load(state_dir: &Path) -> Result<LocalStore, String> {
     let path = store_path(state_dir);

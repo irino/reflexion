@@ -371,23 +371,76 @@ Dioxus アプリケーションで、最初の仕事は **基準クライアン�
   設定が権威であり、次の `sync-device` プッシュが
   ローカル slice を上書き・撤回してストアを消去し、
   増分ジョブはそのまま残します。
+- **アプリケーション（AG-06）。** 原典のアドオン
+  サブシステムは、ルータ設定とは別の API（Python
+  エージェント内）によるジョブ駆動ライフサイクルで、
+  ここでも同じ形です。5つの verb（`add-app-install` /
+  `remove-app-install` / `add-app-config` /
+  `remove-app-config` / `exec-app-action`、バックエンドの
+  `aggregated` ラッパー、sync 集合が運べるアプリ
+  リクエスト）は、状態ディレクトリに永続化した
+  レジストリ（`applications.json`）に対して動き、
+  適用済み設定集合や EdgePlan には一切入りません。
+  2つの種別は、入手可能性の調査で生きたアプリストアが
+  無いことを確認したうえで 2026-12-09 に決定しました
+  （カタログは運営終了した flexiWAN のクラウドの背後に
+  あるバックエンド DB で、存在するのは同梱2つだけで、
+  どちらも apt-key と死んだパッケージリポジトリを使う
+  Python プラグインのため 26.04 ではそのまま動きません）。
+  *ホスト常駐型* — monitorntop のみ: ntop パッケージ
+  一式と PF_RING カーネルモジュールはホスト側の
+  プロビジョニング（Edge Ansible の opt-in ロール、
+  keyring＋deb822 ソース）。エージェントは ntopng
+  サービス、その設定ファイル、ローカルリクエスト
+  ストア経由の tap/SPAN ミラーを管理し、パッケージが
+  無ければ install は明示エラーになります —
+  エージェントが実行時にパッケージを導入することは
+  決してありません。PF_RING はモジュールがロード
+  されていれば使い、無ければ通常キャプチャへの
+  フォールバックを注記します。*コンテナ型* —
+  remotevpn と一般アドオン: Docker（同じ playbook が
+  プロビジョニング）を `docker` CLI 経由で駆動。
+  エージェントはアプリの設定ディレクトリを生成し
+  （remotevpn ではジョブパラメータからの OpenVPN
+  サーバ設定と証明書ファイル、フックスクリプト、
+  クライアント経路スナップショット）、コンテナの
+  ライフサイクルを管理します。OpenVPN のユーザ認証
+  フックは原典 `auth.py` のシェル移植で、トークンの
+  `server` claim が指す flexiWAN アカウントサービスへ
+  デバイス情報をマージしてログインを POST します
+  （原典どおり）。意識的逸脱として記録するもの:
+  aggregated ジョブは最初の失敗サブリクエストで止まり
+  原典の API 跨ぎロールバックはしません。sync 集合の
+  アプリリクエストは設定の収束後に実行します（どちらも
+  巻き戻しなし）。クライアント経路は、適用済み集合の
+  LAN ネットワークと再配布静的経路の
+  configure/start 時点スナップショットで、原典の
+  接続ごとの実プロトコル照会とは異なります
+  （OSPF/BGP 学習経路は配布されません）。monitorntop の
+  uninstall はホストパッケージを残します（playbook の
+  共有プロビジョニングであるため。原典は削除しました）。
+  remotevpn のコンテナイメージ既定値は
+  `kylemanna/openvpn`（install ジョブの `image` と
+  `REFLEXION_REMOTEVPN_IMAGE` で上書き可）で、開発環境に
+  Docker デーモンが無いため未検証です。アプリ統計は
+  原典どおり `get-device-stats` エントリの
+  `application_stats` に乗ります。
 - **root。** 原典は大半のコマンドで root がなければ
   拒否します。ここに明示的なゲートはありません。状態
   ディレクトリのパーミッションが支配し、playbook の
   インストールでは実質同じことになります。
-- **欠けているサブシステム。** アプリケーション
-  （コンテナアドオン）サブシステム、LTE/WiFi の所有、
-  接続回復 netplan ウォッチドッグはありません。それらを
-  対象とするオプションとコマンドは、黙って無視せず
-  「適用不可」と報告します。
+- **欠けているサブシステム。** LTE/WiFi の所有と
+  接続回復 netplan ウォッチドッグはありません
+  （AG-10）。それらを対象とするオプションとコマンドは、
+  黙って無視せず「適用不可」と報告します。
 
 | 原典 | reflexion |
 | --- | --- |
 | `version` — パッケージ済み版数ファイルからのコンポーネント表 | `version` — 同じ表形式。コンポーネントはホストから実測（`vppctl version`、`vtysh show version`、os-release）するため、表が実態とずれません |
 | `daemon [-c fwagent_conf.yaml] [-d debug_conf.yaml]` — デーモン＋Pyro RPC サービス＋接続ウォッチドッグ | `daemon`（`run` の別名）。`-c`/`-d` は受理して注記するだけで読みません — 設定はフラグと環境変数から来ます |
-| `start [-r] [-a]` — RPC: （再）接続、任意でルータ／アプリケーション開始 | `start` — 停止フラグを解除。`-r` は `systemctl start vpp frr` も実行。`-a` は無効（アプリケーションサブシステムなし）。デーモンプロセスが落ちていてもフラグは解除され、起動方法を案内します（原典の RPC は黙って失敗しました） |
-| `stop [-r/--dont_stop_vpp] [-a] [-q]` — RPC: 切断。既定ではルータとアプリケーションも停止。RPC 失敗時はシェルから VPP を kill | `stop` — 停止フラグを設定（接続中のデーモンは約1秒以内にチャネルを落として待機）。既定では `systemctl stop vpp frr` も実行。`-r` で維持、`-a` は注記のみ |
-| `reset` — プロンプト、デーモン停止、設定 DB＋PPPoE クリア（デーモン側）、アプリケーションリセット、デバイストークン削除、netplan apply、デーモン再開 | `reset` — 同じプロンプト（`-q` で省略）。停止フラグを設定し、identity＋適用済み状態を削除（UI の Advanced ページと同じコードパス）。稼働中のデーモンは identity の消失に気づいて終了します。再登録後にサービスを再起動するのは運用者です |
+| `start [-r] [-a]` — RPC: （再）接続、任意でルータ／アプリケーション開始 | `start` — 停止フラグを解除。`-r` は `systemctl start vpp frr` も実行。`-a` は導入済みアプリケーションも開始。デーモンプロセスが落ちていてもフラグは解除され、起動方法を案内します（原典の RPC は黙って失敗しました） |
+| `stop [-r/--dont_stop_vpp] [-a] [-q]` — RPC: 切断。既定ではルータとアプリケーションも停止。RPC 失敗時はシェルから VPP を kill | `stop` — 停止フラグを設定（接続中のデーモンは約1秒以内にチャネルを落として待機）。既定では `systemctl stop vpp frr` と導入済みアプリケーションの停止も実行。`-r` でサービス維持、`-a` は受理（アプリケーションは既定で停止） |
+| `reset` — プロンプト、デーモン停止、設定 DB＋PPPoE クリア（デーモン側）、アプリケーションリセット、デバイストークン削除、netplan apply、デーモン再開 | `reset` — 同じプロンプト（`-q` で省略）。導入済みアプリケーションを uninstall（best-effort）し、停止フラグを設定し、identity＋適用済み状態を削除（UI の Advanced ページと同じコードパス）。稼働中のデーモンは identity の消失に気づいて終了します。再登録後にサービスを再起動するのは運用者です |
 | `reset -s` — ルータ設定のみクリア。VPP 稼働中は拒否 | `reset -s` — 適用済み状態をクリアし、登録は維持。VPP 稼働中の拒否は不要です。sync エンジンは sync のたびに状態ファイルを読み直すため、稼働中に消しても整合します |
 | `reset -p` — PPPoE サブシステムのインタフェースもクリア | UI の netplan 編集ストア内の PPPoE エントリ（`ppp*` インタフェース、`pppoe` セクション）もクリアし、UI の netplan ファイルを再適用。PPPoE サブシステムはなく、そのストアだけが PPPoE 形状の状態を持ち得ます |
 | `show --agent version` | エージェント＋プロトコル版数の行 |
@@ -399,7 +452,8 @@ Dioxus アプリケーションで、最初の仕事は **基準クライアン�
 | `show --configuration router-pending` | 適用中のみ存在する applier のステージングファイル。通常は「保留中の設定なし」 |
 | `show --networks all/lan/wan` — ロール付きの設定済みインタフェース | ホストのインタフェース一覧と、適用済み設定が宣言する dev_id 単位の設定済みインタフェースとロール（add-interface パラメータの `type`）。設定がロールを持たなければ不明です |
 | `show --database router/system/general/frr/multilink/firewall/qos` — sqlite DB ダンプ群 | ファイルベースの等価物: 適用済みリクエストセット／バックエンドレコード／identity 要約（トークンなし）／適用プラン内の生成済み FRR テキスト／multilink レジストリ／適用済みセットの firewall・qos スライス |
-| `show --database jobs` / `applications` | 存在しない旨を報告: ジョブはバックエンド側にあり、アプリケーションサブシステムはありません |
+| `show --database jobs` | 存在しない旨を報告: ジョブはバックエンド側にあります |
+| `show --database applications` | 導入済みアプリケーションレジストリと、実行状態のライブプローブ（サービス／コンテナ状態） |
 | `show --status daemon` — Pyro ping | `systemctl is-active reflexion-agent` とローカル停止フラグ |
 | `show --status router` | ルータ稼働フラグ（バックエンドの start/stop-router）と VPP サービス状態 |
 | `show --watchdog connection` — 回復ウォッチドッグの状態 | 再接続ループのパラメータとローカル接続状態。独立したウォッチドッグプロセスも回復 netplan もありません |

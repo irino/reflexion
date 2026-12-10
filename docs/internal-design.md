@@ -394,23 +394,84 @@ Cross-cutting differences:
   authoritative, its next `sync-device` push supersedes
   and retracts the local slice and clears the store,
   while incremental jobs leave it in place.
+- **Applications (AG-06).** The original's add-on
+  subsystem is a job-driven lifecycle beside its router
+  configuration (a separate API in the Python agent),
+  and it is one here too: the five verbs
+  (`add-app-install` / `remove-app-install` /
+  `add-app-config` / `remove-app-config` /
+  `exec-app-action`, plus the backend's `aggregated`
+  wrapper and the application requests a sync set can
+  carry) run against a registry persisted in the state
+  directory (`applications.json`); nothing enters the
+  applied configuration set or an EdgePlan. Two kinds,
+  decided 2026-12-09 after an obtainability survey
+  found no living application store (the catalog is a
+  backend database behind flexiWAN's defunct cloud
+  service; only the two bundled applications exist,
+  and both are Python plug-ins whose installers use
+  apt-key and a dead package repository, so neither
+  runs as-is on Ubuntu 26.04). *Host-resident* —
+  monitorntop only: the ntop package set and the
+  PF_RING kernel module are host provisioning (the
+  opt-in Edge Ansible role, keyring + deb822 sources);
+  the agent manages the ntopng service, its
+  configuration file and the tap/SPAN mirroring
+  through the local request store, and install fails
+  with an explicit error when the packages are absent
+  — the agent never installs packages at runtime.
+  PF_RING is used when the module is loaded and noted
+  as a plain-capture fallback when it is not.
+  *Container* — remotevpn and general add-ons: Docker
+  (provisioned by the same playbook), driven through
+  the `docker` CLI; the agent generates the
+  application's configuration directory — for
+  remotevpn, the OpenVPN server configuration and
+  certificate files from the job parameters, the hook
+  scripts and a client-routes snapshot — and manages
+  the container lifecycle. The OpenVPN user
+  authentication hook is a shell port of the
+  original's `auth.py`: it posts the login to the
+  flexiWAN account service named by the token's
+  `server` claim, with the device info merged in,
+  exactly as the original does. Conscious deviations,
+  recorded so they are not rediscovered as bugs: an
+  aggregated job stops at the first failing
+  sub-request without the original's cross-API
+  rollback; a sync set's application requests run
+  after the configuration converged (no revert of
+  either side); client routes are a
+  configure/start-time snapshot of the applied set's
+  LAN networks and redistributed statics, where the
+  original queries the live routing protocols per
+  connection (OSPF/BGP-learned routes are not
+  pushed); monitorntop's uninstall leaves the host
+  packages in place — they are the playbook's shared
+  provisioning — where the original removed them;
+  and the remotevpn container image defaults to
+  `kylemanna/openvpn` (the install job's `image`
+  parameter and `REFLEXION_REMOTEVPN_IMAGE` override
+  it), unverified because no Docker daemon exists in
+  the development environment. Application statistics
+  ride the `get-device-stats` entry as
+  `application_stats`, as the original's do.
 - **Root.** The original refuses to run most commands
   without root. There is no explicit gate here; the state
   directory's permissions govern, which in the playbook
   install amounts to the same thing.
-- **Missing subsystems.** There is no applications
-  (container add-on) subsystem, no LTE/WiFi ownership and
-  no connection-recovery netplan watchdog. Options and
-  commands that target them are accepted and reported as
-  not applicable rather than silently ignored.
+- **Missing subsystems.** There is no LTE/WiFi
+  ownership and no connection-recovery netplan
+  watchdog (AG-10). Options and commands that target
+  them are accepted and reported as not applicable
+  rather than silently ignored.
 
 | Original | reflexion |
 | --- | --- |
 | `version` — component table from a packaged versions file | `version` — same table shape; components are probed from the host (`vppctl version`, `vtysh show version`, os-release), so the table cannot go stale |
 | `daemon [-c fwagent_conf.yaml] [-d debug_conf.yaml]` — daemon + Pyro RPC service + connection watchdog | `daemon` (alias of `run`); `-c`/`-d` accepted and noted, not read — configuration comes from flags and environment |
-| `start [-r] [-a]` — RPC: (re)connect, optionally start router / applications | `start` — clears the stop flag; `-r` also `systemctl start vpp frr`; `-a` is a no-op (no applications subsystem). If the daemon process is down, the flag is still cleared and the operator is told how to launch it (the original's RPC failed silently) |
-| `stop [-r/--dont_stop_vpp] [-a] [-q]` — RPC: disconnect; by default also stop router and applications; shell-kills VPP if the RPC fails | `stop` — sets the stop flag (a connected daemon drops its channel within ~1 s and idles); by default also `systemctl stop vpp frr`; `-r` keeps them; `-a` is a no-op note |
-| `reset` — prompt, stop daemon, clear config DBs + PPPoE (daemon side), reset applications, delete the device token, netplan apply, restart daemon | `reset` — same prompt (waived by `-q`); sets the stop flag, removes identity + applied state (the UI Advanced page's code path). A running daemon exits once the identity is gone; the operator restarts the service after re-registering |
+| `start [-r] [-a]` — RPC: (re)connect, optionally start router / applications | `start` — clears the stop flag; `-r` also `systemctl start vpp frr`; `-a` also starts the installed applications. If the daemon process is down, the flag is still cleared and the operator is told how to launch it (the original's RPC failed silently) |
+| `stop [-r/--dont_stop_vpp] [-a] [-q]` — RPC: disconnect; by default also stop router and applications; shell-kills VPP if the RPC fails | `stop` — sets the stop flag (a connected daemon drops its channel within ~1 s and idles); by default also `systemctl stop vpp frr` and stops the installed applications; `-r` keeps the services; `-a` is accepted (applications stop by default) |
+| `reset` — prompt, stop daemon, clear config DBs + PPPoE (daemon side), reset applications, delete the device token, netplan apply, restart daemon | `reset` — same prompt (waived by `-q`); uninstalls the installed applications (best-effort), sets the stop flag, removes identity + applied state (the UI Advanced page's code path). A running daemon exits once the identity is gone; the operator restarts the service after re-registering |
 | `reset -s` — clear router configuration only; refused while VPP runs | `reset -s` — clears the applied state, registration kept. The VPP refusal is unnecessary: the sync engine re-reads the state files on every sync, so clearing them under a running daemon is consistent |
 | `reset -p` — also clear the PPPoE subsystem's interfaces | also clears PPPoE entries from the UI's netplan edit store (`ppp*` interfaces, a `pppoe` section) and re-applies the UI netplan file. There is no PPPoE subsystem; that store is the only place PPPoE-shaped state can live |
 | `show --agent version` | the agent + protocol version line |
@@ -422,7 +483,8 @@ Cross-cutting differences:
 | `show --configuration router-pending` | the applier's staging file, when a sync is mid-flight; normally "no pending configuration" |
 | `show --networks all/lan/wan` — configured interfaces with roles | the host interface inventory, plus the configured interfaces by dev_id with the roles the applied configuration declares (`type` in add-interface params); roles are unknown when the configuration carries none |
 | `show --database router/system/general/frr/multilink/firewall/qos` — sqlite DB dumps | the file-based equivalents: applied request set / backend record / identity summary (no token) / generated FRR text in the applied plan / multilink registry / the firewall and qos slices of the applied set |
-| `show --database jobs` / `applications` | reported as nonexistent: jobs live in the backend; there is no applications subsystem |
+| `show --database jobs` | reported as nonexistent: jobs live in the backend |
+| `show --database applications` | the installed-application registry with live run-state probes (service / container state) |
 | `show --status daemon` — Pyro ping | `systemctl is-active reflexion-agent`, plus the local stop flag |
 | `show --status router` | the router-running flag (backend start/stop-router) plus the VPP service state |
 | `show --watchdog connection` — recovery watchdog state | the reconnect loop's parameters and local connection state; there is no separate watchdog process and no recovery netplan |
