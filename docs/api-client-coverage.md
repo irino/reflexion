@@ -3,10 +3,11 @@
 This is the BE-02 checklist: every operation of the golden
 master (`reference/golden-master.yaml`) and the `api-client`
 method that covers it. The golden master declares **155
-operations** across 100 paths. Only 154 carry an
-`operationId`; the missing one is `GET /version`, which is why
-counts of "154 operationIds" and "155 operations" both appear
-in the project documents — 155 is the true total.
+operations** across 100 paths, and all 155 carry an
+`operationId`. (Until the PP-04 cleanup, patch 52, only 154
+did — `GET /version` was the missing one — which is why counts
+of "154 operationIds" and "155 operations" both appear in
+older project documents; 155 is the true total.)
 
 **All 155 operations are covered.** Five methods predate BE-02
 (login, register, verify-account, public-config, list devices);
@@ -53,7 +54,7 @@ module of the resource that owns them.
 
 | operationId | METHOD /spec/path | client method | typing | notes |
 |---|---|---|---|---|
-| (none) | GET /version | `get_version` | typed | The one operation without an `operationId` in the golden master. |
+| versionGET | GET /version | `get_version` | typed | The `operationId` was added by the PP-04 cleanup (patch 52); before that this was the one operation without one. |
 | configurationRestServersGET | GET /configuration/restServers | `get_rest_servers` | typed | `RestServers` is an array of URL strings; returned as `Vec<String>`. |
 
 ## Devices

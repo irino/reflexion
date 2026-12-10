@@ -280,8 +280,8 @@ pub struct Interface {
     /// Kernel driver name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub driver: Option<String>,
-    /// Whether addresses come from DHCP: `true` or `false` (a
-    /// string on the wire).
+    /// Whether addresses come from DHCP: `yes` or `no` (a
+    /// string on the wire; the fork validates it as yes/no).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dhcp: Option<String>,
     /// IPv4 address.
@@ -321,8 +321,8 @@ pub struct Interface {
         skip_serializing_if = "Option::is_none"
     )]
     pub monitor_internet: Option<bool>,
-    /// Internet access state: `""`, `true` or `false` (a string on
-    /// the wire).
+    /// Internet access state: `""`, `yes` or `no` (a string on
+    /// the wire; the fork's model enum).
     #[serde(
         rename = "internetAccess",
         default,
@@ -851,12 +851,15 @@ pub struct DeviceConfiguration {
 ///
 /// Golden master schema: `DeviceSyncStatus` (all three fields
 /// required; `state` is `synced`, `syncing`, `not-synced` or
-/// `unknown`; `autoSync` is the string `true` or `false`).
+/// `unknown`; `autoSync` is the string `on` or `off` — the
+/// fork's model enum, restored in the golden master by the
+/// PP-04 cleanup after a YAML 1.1 round-trip had turned the
+/// unquoted values into booleans).
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct DeviceSyncStatus {
     /// Sync state.
     pub state: String,
-    /// Whether automatic sync is enabled (`true` / `false`).
+    /// Whether automatic sync is enabled (`on` / `off`).
     #[serde(rename = "autoSync")]
     pub auto_sync: String,
     /// Remaining automatic sync trials (0–3).
@@ -1173,5 +1176,27 @@ mod tests {
         })
         .unwrap();
         assert_eq!(value["date"], "2027-01-01T00:00:00.000Z");
+    }
+
+    /// PP-04: the fork's yes/no and on/off string enums were
+    /// once read through the golden master's YAML-contaminated
+    /// `[true, false]` forms. Pin the real wire values: the
+    /// fork's device model validates `dhcp` as yes/no and
+    /// `internetAccess` as `""`/yes/no, and its sync model
+    /// enumerates `autoSync` as on/off.
+    #[test]
+    fn yes_no_and_on_off_enums_use_the_forks_string_values() {
+        let iface: Interface =
+            serde_json::from_str(r#"{"dhcp":"yes","internetAccess":"no"}"#).unwrap();
+        assert_eq!(iface.dhcp.as_deref(), Some("yes"));
+        assert_eq!(iface.internet_access.as_deref(), Some("no"));
+
+        let sync: DeviceSyncStatus =
+            serde_json::from_str(r#"{"state":"synced","autoSync":"on","trials":0}"#).unwrap();
+        assert_eq!(sync.auto_sync, "on");
+
+        let sync: DeviceSyncStatus =
+            serde_json::from_str(r#"{"state":"not-synced","autoSync":"off","trials":2}"#).unwrap();
+        assert_eq!(sync.auto_sync, "off");
     }
 }

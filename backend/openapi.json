@@ -49,20 +49,63 @@
         "type": "object"
       },
       "CreateMemberBody": {
-        "description": "Member creation (invite) payload.",
+        "description": "Member creation (invite) payload: the fork's\n`MemberRequest` invitation shape (adopted by the\nmaintainer decision recorded in\n`docs/golden-master-decisions.md`, patch 50), plus the\nbackend's legacy fields. The address is the fork's\n`email`; `username` and `user_email` remain accepted as\naliases. The free-form `role`/`group` predate the\ninvitation shape and are still honoured when no\ninvitation fields are sent (the pre-patch-50 contract);\nwhen invitation fields are sent, they win, as in the\nfork.",
         "properties": {
-          "group": {
-            "description": "Group within the organization."
-          },
-          "role": {
-            "description": "Role within the organization."
-          },
-          "username": {
+          "email": {
             "description": "Invited user's e-mail address.",
             "type": [
               "string",
               "null"
             ]
+          },
+          "group": {
+            "description": "Legacy free-form group (pre-invitation contract)."
+          },
+          "role": {
+            "description": "Legacy free-form role (pre-invitation contract)."
+          },
+          "userEntity": {
+            "description": "The entity the granted role applies to: an\norganization id, a group name, or the account id,\nper `userPermissionTo`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "userFirstName": {
+            "description": "Invited user's first name.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "userId": {
+            "description": "Identifier of an existing user to link when the\naddress itself is unknown (the fork's `userId`; the\nfork's POST resolves by address and carries the\nfield for its PUT — this backend also honours it\nas a link hint).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "userJobTitle": {
+            "description": "Invited user's job title.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "userLastName": {
+            "description": "Invited user's last name.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "userPermissionTo": {
+            "$ref": "#/components/schemas/MemberPermissionTo",
+            "description": "What the granted role applies to."
+          },
+          "userRole": {
+            "$ref": "#/components/schemas/MemberRole",
+            "description": "Role to grant; validated and mapped onto the stored\nmember role by `resolve_invitation`."
           }
         },
         "type": "object"
@@ -158,6 +201,24 @@
           "status"
         ],
         "type": "object"
+      },
+      "MemberPermissionTo": {
+        "description": "What an invitation's role applies to (the fork's\n`MemberRequest.userPermissionTo` enum); see\n[`MemberRole`] for why this is a schema-only type.",
+        "enum": [
+          "account",
+          "group",
+          "organization"
+        ],
+        "type": "string"
+      },
+      "MemberRole": {
+        "description": "Role grantable by a member invitation (the fork's\n`MemberRequest.userRole` enum). Schema-only type: the\nwire value is carried as a string and validated and\nmapped by `resolve_invitation`, so an invalid value\nearns the fork's own 400 message instead of a bare\ndeserialization error.",
+        "enum": [
+          "owner",
+          "manager",
+          "viewer"
+        ],
+        "type": "string"
       },
       "OrganizationSummaryDevices": {
         "description": "Device counters in the organization summary.",
@@ -4195,7 +4256,7 @@
                 }
               }
             },
-            "description": "User email is required"
+            "description": "User email is required, or the invitation fields are invalid (the fork's invitation validation)"
           },
           "401": {
             "content": {
@@ -4213,7 +4274,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "`POST /api/members` — adds a member to the default\norganization. An existing account user is linked; an\nunknown address creates an invited membership (the fork\nsends an invitation e-mail, which the log mailer records).",
+        "summary": "`POST /api/members` — adds a member, in the fork's\ninvitation shape or the backend's legacy shape. An\nexisting account user is linked; an unknown address\ncreates an invited membership (the fork sends an\ninvitation e-mail, which the log mailer records).",
         "tags": [
           "members"
         ]

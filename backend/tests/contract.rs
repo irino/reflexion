@@ -1934,3 +1934,229 @@ async fn be04_parity_flow() {
     assert_eq!(logs["deviceStatus"], "disconnected");
     assert_eq!(logs["logs"], serde_json::json!([]));
 }
+
+/// Patch 50: `POST /api/members` adopts the fork's
+/// invitation payload (the BE-03 undecided item). A
+/// golden-shaped invitation creates the membership with
+/// the mapped role and target; the legacy shape keeps
+/// working; invalid invitation fields are rejected with
+/// 400s, never silently defaulted.
+#[tokio::test]
+async fn member_invitation_fork_shape_and_legacy() {
+    let (base_url, mailer, _state) = start().await;
+    let mut client = Client::new(base_url.clone());
+    client
+        .register(&registration("heidi@example.com"))
+        .await
+        .unwrap();
+    let (id, token) = verification_link_params(&mailer);
+    client
+        .verify_account(&VerifyAccountRequest { id, token })
+        .await
+        .unwrap();
+    client
+        .login(&LoginRequest {
+            username: "heidi@example.com".to_string(),
+            password: "correct horse battery staple".to_string(),
+            captcha: None,
+        })
+        .await
+        .unwrap();
+    let jwt = client.token().unwrap().to_string();
+    let http = reqwest::Client::new();
+    let authed = |request: reqwest::RequestBuilder| request.bearer_auth(&jwt);
+
+    let org: serde_json::Value = authed(http.post(format!("{base_url}/api/organizations")))
+        .json(&serde_json::json!({ "name": "Ops", "group": "default" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let org_id = org["_id"].as_str().unwrap().to_string();
+
+    let post_member =
+        |body: serde_json::Value| authed(http.post(format!("{base_url}/api/members"))).json(&body);
+
+    // (a) Golden-shaped invitation for an unknown address:
+    // the mapped role and the named organization land on
+    // the membership, and the supplied profile is kept.
+    let response = post_member(serde_json::json!({
+        "email": "ivan@example.com",
+        "userFirstName": "Ivan",
+        "userLastName": "Petrov",
+        "userJobTitle": "Operator",
+        "userPermissionTo": "organization",
+        "userEntity": org_id,
+        "userRole": "manager",
+    }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+    let invited: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(invited["role"], "manager");
+    assert_eq!(invited["organization__id"], org_id);
+    assert_eq!(invited["organization_name"], "Ops");
+    assert_eq!(invited["user_email"], "ivan@example.com");
+    assert_eq!(invited["user_name"], "Ivan Petrov");
+    let invited_id = invited["_id"].as_str().unwrap().to_string();
+
+    let member: serde_json::Value =
+        authed(http.get(format!("{base_url}/api/members/{invited_id}")))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+    assert_eq!(member["role"], "manager");
+    assert_eq!(member["to"], "organization");
+    assert_eq!(member["firstName"], "Ivan");
+    assert_eq!(member["invited"], true);
+
+    // The member list renders the invited profile (the
+    // fork's list shows the invited user's name/address).
+    let members: serde_json::Value = authed(http.get(format!("{base_url}/api/members")))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ivan = members
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["_id"] == invited_id)
+        .expect("invited member is listed");
+    assert_eq!(ivan["user_name"], "Ivan Petrov");
+    assert_eq!(ivan["user_email"], "ivan@example.com");
+    assert_eq!(ivan["role"], "manager");
+
+    // (b) The same invitation again is a duplicate at the
+    // same resource level (the fork's refusal).
+    let response = post_member(serde_json::json!({
+        "email": "ivan@example.com",
+        "userPermissionTo": "organization",
+        "userEntity": org_id,
+        "userRole": "viewer",
+    }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // (c) A group-scoped invitation: the group name is the
+    // entity, the membership lives on the default org.
+    let response = post_member(serde_json::json!({
+        "email": "leo@example.com",
+        "userPermissionTo": "group",
+        "userEntity": "field-ops",
+        "userRole": "manager",
+    }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+    let leo: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(leo["role"], "manager");
+    assert_eq!(leo["group"], "field-ops");
+    let leo_id = leo["_id"].as_str().unwrap().to_string();
+    let member: serde_json::Value = authed(http.get(format!("{base_url}/api/members/{leo_id}")))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(member["to"], "group");
+    assert_eq!(member["group"], "field-ops");
+
+    // (d) An existing user is linked (not invited), with
+    // the mapped role; their registered profile names
+    // them in the list.
+    let mut other = Client::new(base_url.clone());
+    other
+        .register(&registration("kate@example.com"))
+        .await
+        .unwrap();
+    let response = post_member(serde_json::json!({
+        "email": "kate@example.com",
+        "userPermissionTo": "organization",
+        "userEntity": org_id,
+        "userRole": "viewer",
+    }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+    let kate: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(kate["role"], "viewer");
+    assert_eq!(kate["user_name"], "Ada Lovelace");
+    let kate_id = kate["_id"].as_str().unwrap().to_string();
+    let member: serde_json::Value = authed(http.get(format!("{base_url}/api/members/{kate_id}")))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(member["invited"], false);
+
+    // (e) The legacy shape still works: address alias and
+    // the free-form role, with the legacy defaults.
+    let response = post_member(serde_json::json!({ "user_email": "judy@example.com" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+    let judy: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(judy["role"], "user");
+    assert_eq!(judy["group"], "default");
+    assert_eq!(judy["user_email"], "judy@example.com");
+
+    // (f) Invalid invitation fields are explicit 400s:
+    // an unknown role, the owner-outside-account
+    // combination, a partial invitation, and an
+    // organization the caller does not own.
+    for body in [
+        serde_json::json!({
+            "email": "x@example.com",
+            "userPermissionTo": "organization",
+            "userEntity": org_id,
+            "userRole": "superuser",
+        }),
+        serde_json::json!({
+            "email": "x@example.com",
+            "userPermissionTo": "organization",
+            "userEntity": org_id,
+            "userRole": "owner",
+        }),
+        serde_json::json!({
+            "email": "x@example.com",
+            "userPermissionTo": "organization",
+            "userRole": "viewer",
+        }),
+        serde_json::json!({
+            "email": "x@example.com",
+            "userPermissionTo": "organization",
+            "userEntity": "65f0000000000000000000ff",
+            "userRole": "viewer",
+        }),
+        serde_json::json!({
+            "email": "heidi@example.com",
+            "userPermissionTo": "account",
+            "userEntity": "account",
+            "userRole": "owner",
+        }),
+    ] {
+        let response = post_member(body).send().await.unwrap();
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "body must be rejected"
+        );
+    }
+}

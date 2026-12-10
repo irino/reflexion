@@ -12,7 +12,7 @@ LICENSING / Phase 5 設計・multilink 設計 / golden-master-decisions）、
 全ページ走査（ドキュメントサイト側の COVERAGE.md）です。
 
 件数: Backend 2、Frontend 3、Agent 7、Edge・データプレーン 13、
-Multilink 5、運用・デプロイ 8、プロジェクト・ライセンス 4、合計42件
+Multilink 5、運用・デプロイ 8、プロジェクト・ライセンス 2、合計40件
 （2026-12-06 に PP-01／PP-03／PP-06 を解決済みへ移動し、PP-05／PP-08 を
 クローズ、PP-09 を追加。同日 BE-02、BE-04、BE-07、BE-06、AG-02、ED-06、
 ML-05、AG-01、ED-01、ED-12、ML-07、OP-02、FE-04 も解決済みへ移動。
@@ -28,6 +28,9 @@ ED-03 は解決済みへ移動した（合計43→42件、Edge・データプレ
 稼働。Backend 3→2件）、ED-18（カーネル tc ホップ経由の VPP プレーン
 送出スケジューリング案。提案のみ・未設計）を追加した
 （Edge・データプレーン 12→13件、合計42件で不変）。
+同日パッチ51で PP-02 を本人の回答により解決（プロジェクト・
+ライセンス 4→3件、合計41件）。同日パッチ52で PP-04（golden master
+の整形）を解決（プロジェクト・ライセンス 3→2件、合計40件）。
 Edge 側の大部分を塞いでいた **ED-01**（汎用実 PlanTarget の不在）は
 パッチ39で解決し、残るのは実 VM での実地実行（ED-02）です。
 
@@ -77,7 +80,7 @@ Edge 側の大部分を塞いでいた **ED-01**（汎用実 PlanTarget の不�
 | ED-15 | リンクモニタの Edge 実装なし | Backend はリンクモニタ文書を持つが、変換 verb がなく、agent に WAN リンク監視（プローブと状態報告）がない | 監視設計（対象・間隔・報告先）＋変換と実行時（ML-07 と関連） |
 | ED-16 | Edge Loopback 機能がない | 原典の「拠点ごとの到達可能な loopback を Interfaces のアクションから追加」は未実装。loopback はトンネル／NAT の内部機構としてのみ存在 | デバイス単位の loopback verb＋Frontend アクション |
 | ED-17 | AI ネットワークヒーリングなし | 原典のトンネル AI ヒーリングに相当するものは全コンポーネントにない | 監視系（ED-15/ML-07）の後に範囲を切った設計 |
-| ED-18 | カーネル tc ホップ経由の VPP+DPDK 送出スケジューリング（提案・未設計） | 本人提案（2026-12-08）: WAN ポートを DPDK に bind せずカーネル所有のままにし、VPP から tap で接続、物理 WAN netdev の tc HTB で送出スケジューリングする（分類は VPP 側が既に書く DSCP マーク、HTB クラスが subport/pipe の代わり）。VPP フォークは不要だが、そのポートは DPDK 高速経路を外れ上限はカーネル＋tap のレートになり、Ansible／ウォッチドッグの管理ホップが増え、トンネル粒度は DSCP キーイングの範囲に限られる。提案の記録のみで未設計。設計書 §11.8 に相互参照あり | VPP プレーンで送出スケジューリングが必須になる配置の具体化（§11.8 の再検討条件） |
+| ED-18 | カーネル tc ホップ経由の VPP+DPDK 送出スケジューリング（提案・未設計） | 本人提案（2026-12-08）: WAN ポートを DPDK に bind せずカーネル所有のままにし、VPP から tap で接続、物理 WAN netdev の tc HTB で送出スケジューリングする（分類は VPP 側が既に書く DSCP マーク、HTB クラスが subport/pipe の代わり）。VPP フォークは不要だが、そのポートは DPDK 高速経路を外れ上限はカーネル＋tap のレートになり、Ansible／ウォッチドッグの管理ホップが増え、トンネル粒度は DSCP キーイングの範囲に限られる。提案の記録のみで未設計。設計書 §11.8 に相互参照あり。変種の確認（2026-12-08）: AF-XDP の送信はカーネル qdisc を迂回するため、WAN=AF-XDP だけでは tc は VPP の送出に効かない。LAN=DPDK のまま使える変種は (a) WAN を af-packet にし送信を dev_queue_xmit 経由にする（af-packet 級の速度、WAN 回線速度が天井なら十分）、(b) AF-XDP を受信専用に保ち送出を tap→カーネルブリッジ→WAN netdev に逃がす（高速受信を保てるがトポロジが大幅に複雑化）。いずれも提案への注記で未設計。本人は変種 (a) を現時点の本命候補と指定（2026-12-08）、(b) はフォールバックとして残す。ステータスは提案・未設計のまま | VPP プレーンで送出スケジューリングが必須になる配置の具体化（§11.8 の再検討条件） |
 
 ## Multilink
 
@@ -106,8 +109,6 @@ Edge 側の大部分を塞いでいた **ED-01**（汎用実 PlanTarget の不�
 
 | ID | 項目 | 現状と理由 | 解除条件 |
 |---|---|---|---|
-| PP-02 | Phase 0 の実物確認2件 | (a) 原典 flexiEdge 実機のベース Ubuntu 版数、(b) 本人の過去の flexiEdge 試行でデバイス接続まで通ったか。どちらも本人の確認待ちのまま。VM アプライアンス経由の Phase 6 で (a) は実質不要になった可能性あり（要確認） | 本人へ確認（(a) は不要化の確認から） |
-| PP-04 | golden master の整形候補 | 生成器を壊した形（`GET /version` の operationId 欠落、`AppIdentification` の `_id`/`id` 衝突、enum の YAML 汚染9件）は実測優先で据え置き。生成への回帰を塞いでいる（BE-02 は手書きカバーで解決済み） | 仕様整形＋両 Node Backend での再検証の決定 |
 | PP-07 | リリースノート／互換表なし | 版数の pin は各文書に散在するが、reflexion 自体のリリース手順・互換マトリクス・変更履歴の規律がない | 初回タグ付きリリース（置き場所はドキュメントサイトが自然） |
 | PP-09 | ドキュメント用スクリーンショット未整備 | 管理 Frontend と agent ローカル UI のきちんとしたスクリーンショットがなく、ドキュメントサイトも repo 内ドキュメントもテキストのみ。代表画面・代表データ・解像度を揃えた撮影セットが必要（PP-08 クローズ時に本人が「必要なのは入力画像の方」と指摘） | 実働 UI（Phase 6 の VM 等）での撮影パス＋配置・命名の規約 |
 
@@ -542,3 +543,59 @@ api-client-coverage の不一致 — 組織作成、トークン作成、組織�
 形状（fork の招待フィールド userRole / userPermissionTo が Backend の
 縮小した CreateMemberBody では黙って落ちる。golden-master-decisions.md
 にも記載）。記録のない乖離と古くなった記録はどちらも diff で落ちる。
+その UNDECIDED はパッチ50（2026-12-08）で本人の決定に従い実装で解消
+した: POST /api/members は fork の招待ペイロードを採用し、userRole の
+写像と各フィールドの扱いは golden-master-decisions.md に記録した。
+members に残る乖離は、生成スキーマが追加で宣言する従来フィールド
+role / group の deliberate 記録のみ。
+2026-12-08 に PP-02（Phase 0 の実物確認2件）を解決: パッチ51 で、
+本人の回答を記録して閉じた。(a) 原典 flexiEdge 実機のベース
+Ubuntu 版数は、実機での発見タスクではなく要件として決着した
+— reflexion は Ubuntu 26.04 をサポートし、それは VM 経路で
+実装・確認済みであるため、実機での版数発見は不要。(b) 本人の
+過去の flexiEdge 試行はデバイス接続まで至っていない（未実施）
+ことが、本人の確認で確定した。
+2026-12-08 に PP-04（golden master の整形候補）を解決: パッチ52 で、
+表現の衛生のみを整形した（各変更は fork の実ソースで裏取り。
+全記録は golden-master-decisions.md の PP-04 節）。(1) `GET /version`
+に `operationId: versionGET` を追加し、全155操作が operationId を
+持つようになった。(2) YAML 汚染 enum（6箇所・10値。Phase 1b の
+「9件」は spike 側の数え方）は golden master 自身の生成過程の
+産物だった: `reference/build-golden-master.py` の PyYAML（YAML 1.1）
+ラウンドトリップで fork 仕様書の無引用 `yes`/`no`/`on`/`off` が
+真偽値化したもの。fork のモデル／サービスに合わせて引用符付き
+文字列へ復元した（`Interface.dhcp`／`internetAccess` は yes/no、
+`DeviceSyncStatus.autoSync` は on/off、dhcp 削除の `force`
+パラメータは yes/no）。`DeviceResponseStatus` は null を enum から
+除いた（fork は `error` に `'timeout'` か null を返し、null は
+`nullable: true` が既に許容するため許容集合は不変）。
+`PeerCryptoAlg` の null は文字列として実在の値だった: fork の
+`models/peers.js` の `cryptoAlgsValues` に文字列 `'null'`（ESP の
+NULL 暗号）が含まれるため、引用符付きで残した。api-client 側で
+汚染された読みを写していた doc コメント3箇所も修正し、実ワイヤ値を
+固定する単体テストを追加した（型は元々 String でワイヤ挙動は不変）。
+(3) `AppIdentification` の `_id`／`id` は削除しなかった: fork の
+モデルと POST 実装が示すとおり両者は別の実在フィールドである
+（`_id` は MongoDB の（サブ）ドキュメント ObjectId で24桁16進、
+`id` は識別自体の識別子で custom／imported 操作の検索キーかつ
+一覧応答で射影されるフィールド。custom では `_id` と同値、imported
+ではインポート元リストの識別子）。どちらを消しても実ペイロードの
+読みが変わるため、仕様側は両方に欠けていた `type: string` の追加と
+対応の description 記録のみを行い、写像と生成器向けの指針を
+決定記録に残した（`_id`／`id` を区別できる生成器はそのまま生成
+可能。progenitor／typify はこのスキーマだけ依然衝突し、その場合は
+手書きクライアントの既存写像 `_id` → `id`、`id` → `legacy_id` を
+使う）。再検証: openapi-spec-validator 0.9.0 で整形後の仕様が妥当、
+openapi-typescript 7.13.0 が全仕様の生成に成功、progenitor 0.17.1
+の縮小文書では以前壊れた形状が通過し（`/version` は operationId
+なしで元のエラーを再現し、追加後は生成成功。enum スキーマ群と
+dhcp 削除オペレーションも生成成功）、失敗は上記の `AppIdentification`
+名前衝突のみ（加えて、複数ボディ型を持つオペレーションに対する
+progenitor 既知の制限 `response_types.len() <= 1` は別件として
+今回発生条件を切り分けた。仕様の欠陥ではない）。Backend と
+api-client のテストは全通過し、deviations 記録の付け替えは不要
+だった（整形した形状は注釈付き比較面に現れない）。検証水準は
+正直に「fork ソース＋パーサ＋生成器」であり、Node Backend の実走は
+行っていない。同じパッチで、パッチ50由来の既存不具合
+（`backend/src/resources.rs` の doc コメント2箇所が doc ゲートを
+落としていた private リンク）もプレーン表記化して同梱した。

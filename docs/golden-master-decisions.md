@@ -67,13 +67,149 @@ Rust Backend の生成 OpenAPI（`backend/openapi.json`）と golden master の
 実測・設計どおりの Backend 契約として確定、undecided = 本人の判断待ち）。
 記録のない乖離と、実在しなくなった記録（stale）は CI で落ちる。
 
-### 判断待ち（undecided）
+### 決定済み（undecided の解消）
 
-- **POST /api/members（request）**: golden master は fork の招待ペイロード
-  （email、userFirstName、userLastName、userJobTitle、userId、userEntity、
-  userPermissionTo、userRole）を宣言するが、Backend の `CreateMemberBody` は
-  アドレス（username、email / user_email の alias 付き。api-client の送信経路）
-  と、自由形式の role / group（その名前のまま）だけを読む。仕様形のリクエストの
-  userRole / userPermissionTo は黙って落ち、メンバーは既定ロールで作られる。
-  fork の招待フィールド名を採用して userRole 列挙を Backend のロールへ写像するか、
-  Backend の縮小契約を正式形とするかは本人の判断待ち。
+- **POST /api/members（request）— 本人決定（2026-12-08）で fork の招待
+  フィールド名を採用し、パッチ50で実装済み**: 当初は Backend の
+  `CreateMemberBody` がアドレス（username、email / user_email の alias 付き）
+  と自由形式の role / group だけを読み、仕様形リクエストの userRole /
+  userPermissionTo が黙って落ちてメンバーが既定ロールで作られていた。
+  決定により招待ペイロード（email、userFirstName、userLastName、
+  userJobTitle、userId、userEntity、userPermissionTo、userRole）を全面採用した。
+  - **userRole の写像**: Backend のメンバー role はプレーンな文字列
+    （自前値は組織作成者の `admin` と従来既定の `user`）なので、写像は
+    fork のロール名そのまま — 招待で作られたメンバーシップは `owner` /
+    `manager` / `viewer` をそのまま保持する。fork の対象別パーミッション
+    ビットマスク（`preDefinedPermissions`）は等価物がない（Backend は
+    メンバーのロールから認可を導出しない）ため保存しない。
+  - **userPermissionTo の写像**: `organization` → userEntity の組織
+    （自アカウント内になければ 400）、`group` → group = userEntity、
+    `account` → 既定組織の上に account スコープとして記録。対象は
+    メンバーシップ payload の `to` に fork と同じキーで残る。
+  - **バリデーション**: fork の `checkMemberParameters` /
+    `validatePermissionCombination` を再現。招待フィールドの一部だけが
+    ある場合は `Invitation Fields Error`、未知の userRole は `Illegal role`、
+    owner の group / organization は `Illegal permission combination`、
+    いずれも 400 で明示的に拒否する（黙って既定に落とさない）。同じ
+    ユーザーへの同一レベルでの二重付与も fork と同じく 400 で拒否する。
+  - **userId**: fork の POST はアドレス解決が正で userId は PUT 用。
+    本 Backend はアドレスで見つからない場合のリンクヒントとしても受理する。
+  - **userFirstName / userLastName / userJobTitle**: fork は未検証
+    ユーザーを新規作成して持たせるが、本 Backend はユーザー行を作らない
+    招待モデルのため、メンバーシップ payload にユーザー文書と同じキー名
+    （firstName / lastName / jobTitle）で保持し、メンバー一覧の表示に使う。
+  - **再現しなかった fork の意味論**: 付与レベルチェック
+    （`checkMemberLevel`。3層メンバーシップモデルを持たないため）、
+    未検証ユーザーの作成と招待メールによるパスワード設定フロー、
+    perms ビットマスク。自分自身への招待の拒否は fork の 500 ではなく
+    400 で再現した。
+  - deviations に残るのは、従来フィールド role / group（自由形式）を
+    生成スキーマが追加で宣言する点のみで、deliberate として記録した
+    （招待フィールドのない従来形の後方互換）。
+
+## PP-04: golden master の整形（2026-12-08、パッチ52）
+
+Phase 1b（`reference/api-client-spike/FINDINGS.md`）で生成器を壊した
+3種の形状を整形した。いずれも表現の衛生のみで意味は変えていない。
+各変更は fork の実ソース（aikonlee 版）で裏取りした。再検証の水準は
+「fork ソース＋標準パーサ検証＋生成器の実走」で、Node Backend の
+実走は行っていない（その旨を明記する）。
+
+### 1. `GET /version` の operationId
+
+`versionGET` を追加した（他の操作の命名規則＝パスセグメントの連結＋
+メソッド大文字）。全155操作が operationId を持つようになった。
+`docs/api-client-coverage.md` の「154 operationIds」の記述も追随した。
+
+### 2. YAML 汚染 enum（6箇所・汚染値10個）
+
+汚染の発生源は golden master の生成過程そのもの:
+`reference/build-golden-master.py` が PyYAML（YAML 1.1）の
+safe_load → dump を通したため、fork 仕様書の無引用 `yes`/`no`/`on`/
+`off` が真偽値に化けて `type: string` の下に書き戻された。再発防止の
+警告を同スクリプトに明記した（YAML 1.2 ローダに替えない限り再生成
+しないこと）。整形では全値を引用符付き文字列で書き、YAML 1.1/1.2
+どちらのパーサでも文字列として読める形にした。
+
+| 箇所 | Before | After | 根拠（fork ソース） |
+|---|---|---|---|
+| `Interface.dhcp` | `[true, false]` | `['yes', 'no']` | `backend/models/devices.js`: `dhcp` は String、`validateDHCP` は "yes or no"、既定 `'no'` |
+| `Interface.internetAccess` | `['', true, false]` | `['', 'yes', 'no']` | 同モデル `internetAccess` の enum `['', 'yes', 'no']` |
+| `DeviceSyncStatus.autoSync` | `[true, false]` | `['on', 'off']` | 同モデル `autoSync` の enum `['on', 'off']`（既定 `'on'`）。`backend/deviceLogic/sync.js` も `'on'` を書く |
+| `DELETE /devices/{id}/dhcp/{dhcpId}` の `force` パラメータ | `[true, false]` | `['yes', 'no']` | `backend/services/DevicesService.js`: `force === 'yes'` で判定 |
+| `DeviceResponseStatus` | enum `[timeout, null]` | enum `[timeout]`（`nullable: true` は維持） | fork は `error` に `'timeout'`（`handleRequestError`）か null（各所の `error: null`）を返す。null は `nullable` が正規の表現で、許容集合は不変 |
+| `PeerCryptoAlg` | enum 中の null | 文字列 `'null'` として残置 | 汚染に見えて実在の値: `backend/models/peers.js` の `cryptoAlgsValues` に文字列 `'null'`（ESP の NULL 暗号）が含まれる |
+
+波及: api-client の `models/devices.rs` の doc コメント3箇所が汚染
+された読み（true/false）を写していたため実値に修正し、実ワイヤ値を
+固定する単体テスト（`yes_no_and_on_off_enums_use_the_forks_string_values`）
+を追加した。型は元々 `String` でワイヤ挙動は不変。Backend 側に
+汚染値の埋め込みはなかった。
+
+### 3. `AppIdentification` の `_id`/`id` — 写像の記録（削除はしない）
+
+Phase 1b の時点では「重複した `id` を消す（`_id` を残す）」が候補
+だったが、fork の実ソースを確認した結果、**両者は別の実在フィールド**
+であり、どちらを消しても実ペイロードの読みが変わるため、削除は
+行わない。確定した写像は次のとおり（仕様名＝ワイヤ名で同一）:
+
+- **`_id`**: MongoDB の（サブ）ドキュメント ObjectId。24桁16進
+  （仕様の minLength/maxLength 24 と一致）。custom 作成時は POST が
+  採番する（`AppIdentificationsService.appIdentificationsPOST`）。
+- **`id`**: アプリ識別自体の識別子（`backend/models/appIdentifications.js`
+  の宣言フィールド、String、1〜24桁＝仕様の制約と一致）。
+  `/appidentifications/custom/{id}`・`/imported/{id}` の検索キーであり、
+  一覧応答（`getAllAppIdentifications`）で射影される。custom では
+  POST が同じ ObjectId を両フィールドに代入するため `_id` と同値、
+  imported ではインポート元リストの識別子（モデル側コメント:
+  "Specific id here is needed in order to keep consistency with the
+  imported app identifications list"）。
+
+仕様側の変更は衛生のみ: 両プロパティに欠けていた `type: string` を
+補い、上記の対応を description に記録した。
+
+生成器への含意: `_id` と `id` を別プロパティとして保持できる生成器
+（openapi-typescript 等）はそのまま生成できる。両者を同じ Rust
+フィールド名に畳む progenitor / typify は、このスキーマだけは依然
+として支援なしに生成できない。その場合の写像は手書き api-client の
+既存規約を使う: `_id` → `id`、`id` → `legacy_id`
+（`api-client/src/models/apps.rs`）。
+
+### 再検証の証跡
+
+- 標準検証: openapi-spec-validator 0.9.0 で整形後の全仕様が
+  OpenAPI 3.0 として妥当。
+- 生成器（全体）: openapi-typescript 7.13.0 が整形後の全仕様
+  （155操作）を生成成功。`AppIdentification` は `_id` と `id` を
+  別プロパティとして生成し、整形した enum は文字列リテラルの
+  union になった。
+- 生成器（progenitor 0.17.1、Phase 1b と同じ系）での縮小文書:
+  - `/version` のみ（応答は 200 のみに絞った文書）: operationId
+    なしでは Phase 1b と同じ `path /version is missing operation ID`
+    で失敗し、`versionGET` 追加後は生成・コンパイル成功。
+  - enum スキーマのみ（`Interface` とその参照先、`DeviceSyncStatus`、
+    `DeviceResponseStatus`、`PeerCryptoAlg`）: 生成・コンパイル成功
+    （Phase 1b では `unexpected value type` で失敗した箇所）。
+  - DHCP 削除オペレーション（応答は 202 のみに絞った文書）:
+    `force` パラメータ含み生成・コンパイル成功。
+  - `AppIdentification` を含む文書: 上記のとおり Rust 名の衝突
+    （`the Rust name 'id' is used by more than one property`）で
+    失敗した。同じ文書に含まれる他の形状は、上記の個別の縮小文書で
+    それぞれ通過を確認済み。
+  - なお、応答に複数の異なるボディスキーマを持つオペレーション
+    （例: `/version` の 200 `Version` と 500 `Error`）では
+    progenitor 0.17.1 の既知の制限 `assertion failed:
+    response_types.len() <= 1` が残る。これは Phase 1b で未分離
+    だったパニックの発生条件を今回切り分けたもので、golden master
+    の欠陥ではない（エラーボディは実在する）ため整形対象外。
+- 回帰: Backend の `cargo test` 全通過（`openapi_diff` 5件・
+  `route_audit` を含む）。整形した形状は注釈付き比較面に現れない
+  ため deviations 記録の付け替えは不要だった。api-client も
+  fmt / clippy / test / doc ゲート全通過。
+- 同梱した既存不具合の修正: パッチ50の `backend/src/resources.rs`
+  の doc コメント2箇所が private 項目 `resolve_invitation` への
+  リンクで doc ゲート（`RUSTDOCFLAGS="-D warnings" cargo doc`）を
+  落としていたため、プレーンなコード表記に直した（パッチ32と同種。
+  PP-04 の整形とは無関係の既存分）。doc コメントは utoipa の生成
+  OpenAPI の description にも流れるため、`backend/openapi.json` も
+  再生成して同梱した（差分は当該 description 2文字列のみ）。

@@ -35,6 +35,7 @@ servers:
 paths:
   /version:
     get:
+      operationId: versionGET
       responses:
         '200':
           content:
@@ -2990,8 +2991,8 @@ paths:
         required: false
         schema:
           enum:
-          - true
-          - false
+          - 'yes'
+          - 'no'
           type: string
       - description: Organization to be filtered by
         explode: true
@@ -10587,11 +10588,21 @@ components:
           protocol: tcp
       properties:
         _id:
+          description: 'MongoDB (sub)document identifier (ObjectId, 24 hex characters). Distinct from the plain
+            `id` property: see the PP-04 mapping in docs/golden-master-decisions.md. Rust code generators that
+            sanitize `_id` and `id` to the same field name cannot generate this schema unaided; the recorded
+            codegen mapping is `_id` -> `id`, `id` -> `legacy_id` (as in the hand-written api-client).'
           maxLength: 24
           minLength: 24
+          type: string
         id:
+          description: 'The app identification''s own identifier: the lookup key of the /appidentifications/custom/{id}
+            and /appidentifications/imported/{id} operations and the identifier projected in list responses. For
+            custom entries it carries the same value as `_id`; for imported entries it is the imported list''s
+            identifier. See the PP-04 mapping in docs/golden-master-decisions.md.'
           maxLength: 24
           minLength: 1
+          type: string
         name:
           maxLength: 30
           minLength: 2
@@ -11982,8 +11993,8 @@ components:
           type: string
         dhcp:
           enum:
-          - true
-          - false
+          - 'yes'
+          - 'no'
           type: string
         IPv4:
           type: string
@@ -12004,8 +12015,8 @@ components:
         internetAccess:
           enum:
           - ''
-          - true
-          - false
+          - 'yes'
+          - 'no'
           type: string
         linkStatus:
           enum:
@@ -12143,8 +12154,8 @@ components:
           type: string
         autoSync:
           enum:
-          - true
-          - false
+          - 'on'
+          - 'off'
           type: string
         trials:
           type: number
@@ -12273,7 +12284,6 @@ components:
     DeviceResponseStatus:
       enum:
       - timeout
-      - null
       type: string
       nullable: true
     DeviceConnectionStatus:
@@ -12762,7 +12772,7 @@ components:
       - blowfish
       - 3idea
       - des-iv32
-      - null
+      - 'null'
       - aes-cbc
       - aes-ctr
       - aes-gcm-16

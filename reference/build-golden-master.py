@@ -1,5 +1,14 @@
 import yaml, copy
 
+# WARNING (PP-04, 2026-12-08): PyYAML's safe_load follows YAML 1.1 and
+# silently converts the fork spec's unquoted yes/no/on/off enum values
+# to booleans; the dump below then writes them back as true/false under
+# `type: string`. That round-trip is how the golden master acquired its
+# YAML-contaminated enums. The golden master has since been cleaned by
+# hand (see docs/golden-master-decisions.md, PP-04); do NOT regenerate
+# it with this script without switching the load/dump to a YAML 1.2
+# loader first, or the contamination returns.
+
 SRC = '/home/hatch/workspace/reflexion/reference/openapi-aikonlee-0fc7616.yaml'
 DST = '/home/hatch/workspace/reflexion/reference/golden-master.yaml'
 

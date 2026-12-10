@@ -167,6 +167,8 @@ pub struct OrganizationSummaryResponse {
         crate::resources::CreateOrgBody,
         crate::resources::SelectOrgBody,
         crate::resources::CreateMemberBody,
+        crate::resources::MemberRole,
+        crate::resources::MemberPermissionTo,
         crate::resources::CreateTokenBody,
         crate::resources::SelectAccountBody,
         crate::device_api::ConnectBody,

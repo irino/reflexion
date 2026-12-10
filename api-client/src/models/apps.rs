@@ -34,15 +34,20 @@ pub struct AppIdentificationRules {
 /// operations, where `_id` is normally absent. The schema
 /// declares both `_id` and a separate `id` property: `_id` maps
 /// to [`AppIdentification::id`] per the crate convention, and
-/// the legacy plain `id` property is kept as
+/// the plain `id` property is kept as
 /// [`AppIdentification::legacy_id`] so the two never collide.
+/// Per the PP-04 mapping recorded in the golden-master
+/// decisions: on the wire, `_id` is the (sub)document ObjectId
+/// and plain `id` is the identification's own identifier (the
+/// fork's lookup key; equal to `_id` for custom entries).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppIdentification {
     /// Backend-assigned identifier (`_id` in the API), if known.
     #[serde(rename = "_id", default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
-    /// Legacy plain `id` property declared alongside `_id` by
-    /// the schema, if present.
+    /// Plain `id` property declared alongside `_id` by the
+    /// schema, if present: the identification's own identifier
+    /// (see the type-level note on the PP-04 mapping).
     #[serde(rename = "id", default, skip_serializing_if = "Option::is_none")]
     pub legacy_id: Option<String>,
     /// Identification name (for example `custom:app-name`).

@@ -348,24 +348,193 @@ pub async fn update_organization(
     Ok(Json(org_doc(&org)).into_response())
 }
 
-/// Member creation (invite) payload.
+/// Role grantable by a member invitation (the fork's
+/// `MemberRequest.userRole` enum). Schema-only type: the
+/// wire value is carried as a string and validated and
+/// mapped by `resolve_invitation`, so an invalid value
+/// earns the fork's own 400 message instead of a bare
+/// deserialization error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, utoipa::ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum MemberRole {
+    /// Account owner (account scope only).
+    Owner,
+    /// Manager.
+    Manager,
+    /// Viewer.
+    Viewer,
+}
+
+/// What an invitation's role applies to (the fork's
+/// `MemberRequest.userPermissionTo` enum); see
+/// [`MemberRole`] for why this is a schema-only type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, utoipa::ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum MemberPermissionTo {
+    /// The whole account.
+    Account,
+    /// One group of organizations.
+    Group,
+    /// One organization.
+    Organization,
+}
+
+/// Member creation (invite) payload: the fork's
+/// `MemberRequest` invitation shape (adopted by the
+/// maintainer decision recorded in
+/// `docs/golden-master-decisions.md`, patch 50), plus the
+/// backend's legacy fields. The address is the fork's
+/// `email`; `username` and `user_email` remain accepted as
+/// aliases. The free-form `role`/`group` predate the
+/// invitation shape and are still honoured when no
+/// invitation fields are sent (the pre-patch-50 contract);
+/// when invitation fields are sent, they win, as in the
+/// fork.
 #[derive(Debug, serde::Deserialize, utoipa::ToSchema)]
 pub struct CreateMemberBody {
     /// Invited user's e-mail address.
-    #[serde(default, alias = "email", alias = "user_email")]
-    pub username: Option<String>,
-    /// Role within the organization.
+    #[serde(default, rename = "email", alias = "username", alias = "user_email")]
+    pub email: Option<String>,
+    /// Identifier of an existing user to link when the
+    /// address itself is unknown (the fork's `userId`; the
+    /// fork's POST resolves by address and carries the
+    /// field for its PUT — this backend also honours it
+    /// as a link hint).
+    #[serde(default, rename = "userId")]
+    pub user_id: Option<String>,
+    /// Invited user's first name.
+    #[serde(default, rename = "userFirstName")]
+    pub user_first_name: Option<String>,
+    /// Invited user's last name.
+    #[serde(default, rename = "userLastName")]
+    pub user_last_name: Option<String>,
+    /// Invited user's job title.
+    #[serde(default, rename = "userJobTitle")]
+    pub user_job_title: Option<String>,
+    /// What the granted role applies to.
+    #[serde(default, rename = "userPermissionTo")]
+    #[schema(value_type = MemberPermissionTo)]
+    pub user_permission_to: Option<String>,
+    /// The entity the granted role applies to: an
+    /// organization id, a group name, or the account id,
+    /// per `userPermissionTo`.
+    #[serde(default, rename = "userEntity")]
+    pub user_entity: Option<String>,
+    /// Role to grant; validated and mapped onto the stored
+    /// member role by `resolve_invitation`.
+    #[serde(default, rename = "userRole")]
+    #[schema(value_type = MemberRole)]
+    pub user_role: Option<String>,
+    /// Legacy free-form role (pre-invitation contract).
     #[serde(default)]
     pub role: Option<Value>,
-    /// Group within the organization.
+    /// Legacy free-form group (pre-invitation contract).
     #[serde(default)]
     pub group: Option<Value>,
 }
 
-/// `POST /api/members` — adds a member to the default
-/// organization. An existing account user is linked; an
-/// unknown address creates an invited membership (the fork
-/// sends an invitation e-mail, which the log mailer records).
+/// A validated invitation grant: the permission target,
+/// the role as stored on the membership, and the entity
+/// the grant applies to.
+struct Invitation {
+    /// `account`, `group` or `organization`.
+    to: &'static str,
+    /// The stored member role: `owner`, `manager` or
+    /// `viewer`.
+    role: &'static str,
+    /// The entity the grant applies to.
+    entity: String,
+}
+
+/// Validates the invitation fields of a member creation
+/// request the way the fork does (`checkMemberParameters`
+/// and `validatePermissionCombination` in the fork's
+/// `MembersService.js` / `models/membership.js`). Returns
+/// `Ok(None)` for a legacy-shaped request (neither
+/// `userRole` nor `userPermissionTo` given — empty strings
+/// count as absent, as the fork's truthiness checks do)
+/// and `Ok(Some(..))` for a complete, valid invitation;
+/// a partially given or invalid invitation is a 400 with
+/// the fork's own message, never a silent default.
+///
+/// The role mapping is the identity on the fork's role
+/// names: this backend stores member roles as plain
+/// strings (its own values are `admin` for an
+/// organization's creator and `user` for the legacy
+/// default), so invitation-created memberships carry the
+/// fork's `owner` / `manager` / `viewer` verbatim. The
+/// fork's per-target permission bitmasks
+/// (`preDefinedPermissions`) have no equivalent here —
+/// this backend does not derive authorization from member
+/// roles — so no permission set is stored.
+fn resolve_invitation(body: &CreateMemberBody) -> ApiResult<Option<Invitation>> {
+    /// The field's value when given and non-empty (the
+    /// fork's truthiness checks treat an empty string as
+    /// absent).
+    fn present(value: &Option<String>) -> Option<&str> {
+        value.as_deref().filter(|v| !v.is_empty())
+    }
+    let role = present(&body.user_role);
+    let to = present(&body.user_permission_to);
+    if role.is_none() && to.is_none() {
+        return Ok(None);
+    }
+    let entity = present(&body.user_entity);
+    let (Some(role), Some(to), Some(entity)) = (role, to, entity) else {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "Invitation Fields Error",
+        ));
+    };
+    let role = match role {
+        "owner" => "owner",
+        "manager" => "manager",
+        "viewer" => "viewer",
+        _ => return Err(api_error(StatusCode::BAD_REQUEST, "Illegal role")),
+    };
+    let to = match to {
+        "account" => "account",
+        "group" => "group",
+        "organization" => "organization",
+        _ => {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "Invalid permission target",
+            ))
+        }
+    };
+    if to != "account" && role == "owner" {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "Illegal permission combination",
+        ));
+    }
+    Ok(Some(Invitation {
+        to,
+        role,
+        entity: entity.to_string(),
+    }))
+}
+
+/// `firstName lastName` from a user-shaped payload (empty
+/// when neither is recorded).
+fn payload_display_name(payload: &Value) -> String {
+    let first = payload
+        .get("firstName")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let last = payload
+        .get("lastName")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    format!("{first} {last}").trim().to_string()
+}
+
+/// `POST /api/members` — adds a member, in the fork's
+/// invitation shape or the backend's legacy shape. An
+/// existing account user is linked; an unknown address
+/// creates an invited membership (the fork sends an
+/// invitation e-mail, which the log mailer records).
 #[utoipa::path(
     post,
     path = "/members",
@@ -374,7 +543,7 @@ pub struct CreateMemberBody {
     request_body = CreateMemberBody,
     responses(
         (status = 201, description = "The created membership, in the backends' flattened join shape (free-form document)", body = serde_json::Value),
-        (status = 400, description = "User email is required", body = crate::openapi::ErrorBody),
+        (status = 400, description = "User email is required, or the invitation fields are invalid (the fork's invitation validation)", body = crate::openapi::ErrorBody),
         (status = 401, description = "No or invalid auth token", body = crate::openapi::ErrorBody),
     ),
 )]
@@ -384,34 +553,163 @@ pub async fn create_member(
     Json(body): Json<CreateMemberBody>,
 ) -> ApiResult<Response> {
     let user = current_user(&state, &headers).await?;
-    let Some(org_id) = default_org(&user) else {
+    let Some(default_org_id) = default_org(&user) else {
         return Err(api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Organization not selected",
         ));
     };
-    let username = body.username.clone().unwrap_or_default();
+    let username = body.email.clone().unwrap_or_default();
     if username.is_empty() {
         return Err(api_error(StatusCode::BAD_REQUEST, "User email is required"));
     }
+    let invitation = resolve_invitation(&body)?;
+    if invitation.is_some() && user.username == username {
+        // The fork rejects inviting yourself (with a 500;
+        // a 400 is this backend's validation status).
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "You can not add yourself",
+        ));
+    }
+    // Resolve the membership's organization and group from
+    // the grant, as the fork's getMembershipQueryParams
+    // does: an organization grant names its organization,
+    // a group grant names its group; an account grant and
+    // the legacy shape live on the caller's default
+    // organization.
+    let (org_id, group): (String, Value) = match &invitation {
+        Some(grant) if grant.to == "organization" => {
+            let org = state
+                .store
+                .get_organization(&grant.entity)
+                .await
+                .map_err(internal_error)?
+                .filter(|org| org.account_id == user.account_id)
+                .ok_or_else(|| {
+                    api_error(
+                        StatusCode::BAD_REQUEST,
+                        "No sufficient permissions for this operation",
+                    )
+                })?;
+            (org.id, json!(""))
+        }
+        Some(grant) if grant.to == "group" => (default_org_id.clone(), json!(grant.entity)),
+        Some(_) => (default_org_id.clone(), json!("")),
+        None => (
+            default_org_id.clone(),
+            body.group.clone().unwrap_or(json!("default")),
+        ),
+    };
+    // Resolve the member's user: by address first (the
+    // fork's order), then by the `userId` link hint; an
+    // address nobody owns becomes an invited membership.
     let existing = state
         .store
         .get_user_by_username(&username)
         .await
         .map_err(internal_error)?;
-    let (member_user_id, invited) = match &existing {
+    let linked = match existing {
+        Some(found) => Some(found),
+        None => match body.user_id.as_deref().filter(|id| !id.is_empty()) {
+            Some(id) => state
+                .store
+                .get_user_by_id(id)
+                .await
+                .map_err(internal_error)?
+                .filter(|found| found.account_id == user.account_id),
+            None => None,
+        },
+    };
+    let (member_user_id, invited) = match &linked {
         Some(found) => (found.id.clone(), false),
         None => (auth::new_id(), true),
     };
+    if let Some(grant) = &invitation {
+        // The fork refuses a second role for the same user
+        // at the same resource level. A member row without
+        // a recorded target is a legacy organization
+        // membership of this organization; an invited row
+        // is matched by its recorded address.
+        let members = state
+            .store
+            .list_members(&org_id)
+            .await
+            .map_err(internal_error)?;
+        let duplicate = members.iter().any(|member| {
+            let same_person = member.user_id == member_user_id
+                || member.payload.get("email").and_then(Value::as_str) == Some(username.as_str());
+            if !same_person {
+                return false;
+            }
+            let member_to = member
+                .payload
+                .get("to")
+                .and_then(Value::as_str)
+                .unwrap_or("organization");
+            match grant.to {
+                "organization" => member_to == "organization",
+                "group" => {
+                    member_to == "group"
+                        && member.payload.get("group").and_then(Value::as_str)
+                            == Some(grant.entity.as_str())
+                }
+                _ => member_to == "account",
+            }
+        });
+        if duplicate {
+            // The fork's message, with the target filled in.
+            let message = match grant.to {
+                "account" => {
+                    "This user already has a role in this account, please delete or edit the existing role."
+                }
+                "group" => {
+                    "This user already has a role in this group, please delete or edit the existing role."
+                }
+                _ => {
+                    "This user already has a role in this organization, please delete or edit the existing role."
+                }
+            };
+            return Err(api_error(StatusCode::BAD_REQUEST, message));
+        }
+    }
+    let mut payload = serde_json::Map::new();
+    payload.insert(
+        "role".to_string(),
+        match &invitation {
+            Some(grant) => json!(grant.role),
+            None => body.role.clone().unwrap_or(json!("user")),
+        },
+    );
+    payload.insert("group".to_string(), group);
+    payload.insert("invited".to_string(), json!(invited));
+    if let Some(grant) = &invitation {
+        payload.insert("to".to_string(), json!(grant.to));
+    }
+    if invited {
+        // An invited member has no user row to carry the
+        // profile the invitation supplied; keep it on the
+        // membership, under the user document's own key
+        // names, so the member list can render it. (The
+        // fork instead creates an unverified user with
+        // these fields; this backend's invited membership
+        // stays user-less until the address registers.)
+        payload.insert("email".to_string(), json!(username));
+        for (key, value) in [
+            ("firstName", &body.user_first_name),
+            ("lastName", &body.user_last_name),
+            ("jobTitle", &body.user_job_title),
+        ] {
+            if let Some(value) = value.as_deref().filter(|v| !v.is_empty()) {
+                payload.insert(key.to_string(), json!(value));
+            }
+        }
+    }
     let member = crate::store::MemberRecord {
         id: auth::new_id(),
         org_id: org_id.clone(),
         user_id: member_user_id,
-        payload: json!({
-            "role": body.role.clone().unwrap_or(json!("user")),
-            "group": body.group.clone().unwrap_or(json!("default")),
-            "invited": invited,
-        }),
+        payload: Value::Object(payload),
     };
     state
         .store
@@ -423,12 +721,16 @@ pub async fn create_member(
         .get_organization(&org_id)
         .await
         .map_err(internal_error)?;
+    let user_name = match &linked {
+        Some(found) => payload_display_name(&found.payload),
+        None => payload_display_name(&member.payload),
+    };
     Ok((
         StatusCode::CREATED,
         Json(json!({
             "_id": member.id,
             "user__id": member.user_id,
-            "user_name": "",
+            "user_name": user_name,
             "user_email": username,
             "to": username,
             "role": member.payload.get("role").cloned().unwrap_or(Value::Null),
@@ -467,23 +769,19 @@ pub async fn list_members(
                 .await
                 .map_err(internal_error)?;
             let (name, email) = match &member_user {
-                Some(u) => {
-                    let first = u
+                Some(u) => (payload_display_name(&u.payload), u.username.clone()),
+                // An invited member has no user row; its
+                // payload carries the profile and address
+                // the invitation supplied (see create_member).
+                None => (
+                    payload_display_name(&member.payload),
+                    member
                         .payload
-                        .get("firstName")
+                        .get("email")
                         .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    let last = u
-                        .payload
-                        .get("lastName")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    (
-                        format!("{first} {last}").trim().to_string(),
-                        u.username.clone(),
-                    )
-                }
-                None => (String::new(), String::new()),
+                        .unwrap_or_default()
+                        .to_string(),
+                ),
             };
             docs.push(json!({
                 "_id": member.id,

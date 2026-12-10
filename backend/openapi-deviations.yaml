@@ -133,18 +133,20 @@
 
 - operation: POST /api/members
   aspect: request
-  status: undecided
+  status: deliberate
   reason: >-
-    UNDECIDED: the golden master declares the fork's
-    invite payload (email, userFirstName, userLastName,
-    userJobTitle, userId, userEntity, userPermissionTo,
-    userRole); the backend's CreateMemberBody reads only
-    the address (username, with email/user_email aliases —
-    the path the api-client uses) plus free-form role and
-    group values under those literal names. A spec-shaped
-    request's userRole / userPermissionTo are therefore
-    silently dropped and the membership is created with
-    the default role. Whether to adopt the fork's invite
-    field names (and map its role enum onto the backend's
-    roles) or to keep the backend's reduced contract is a
-    maintainer decision.
+    Resolved by implementation (patch 50, following the
+    maintainer decision recorded in
+    docs/golden-master-decisions.md): CreateMemberBody now
+    adopts the fork's invite payload — the invitation
+    fields themselves, including the userRole /
+    userPermissionTo enums, match the golden master. The
+    remaining divergence is exactly the backend's legacy
+    free-form `role` and `group` fields, which the
+    generated schema additionally declares and the golden
+    master's MemberRequest does not: they are the
+    pre-invitation contract of this endpoint (the stored
+    role/group when no invitation fields are sent) and
+    stay accepted for backward compatibility. The address
+    aliases (`username`, `user_email`) are serde aliases
+    of `email` and do not appear as schema properties.
