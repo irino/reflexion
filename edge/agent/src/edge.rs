@@ -1816,6 +1816,11 @@ impl Translator {
                 self.notes.push(format!(
                     "add-tunnel {tunnel_id}: kernel data plane: the routing address rides the VXLAN device directly (no loopback/GRE pair as in VPP)"
                 ));
+                if self.dataplane == DataPlane::Cradle {
+                    self.notes.push(format!(
+                        "add-tunnel {tunnel_id}: cradle data plane: the tunnel is carried by the kernel VXLAN device {dev}; cradle's eBPF pipeline does not forward it (the device is not an eBPF port) and cradle has no routed-tunnel form, so the kernel hybrid is the only form (phase5-dataplane-comparison.md)"
+                    ));
+                }
                 self.tunnels.push(Tunnel {
                     id: tunnel_id,
                     ml_labels: ml_labels.clone(),
@@ -1896,6 +1901,11 @@ impl Translator {
                 self.notes.push(format!(
                     "add-tunnel {tunnel_id}: kernel data plane: GRE protected by static xfrm SAs; the VPP transport loopback/VXLAN segment collapses into the GRE link"
                 ));
+                if self.dataplane == DataPlane::Cradle {
+                    self.notes.push(format!(
+                        "add-tunnel {tunnel_id}: cradle data plane: ESP is processed by the kernel xfrm stack — cradle has no ESP form (phase5-dataplane-comparison.md); the GRE device is kernel-carried, not eBPF-forwarded"
+                    ));
+                }
                 self.tunnels.push(Tunnel {
                     id: tunnel_id,
                     ml_labels: ml_labels.clone(),
@@ -2694,6 +2704,28 @@ impl Translator {
         params: &Value,
         _names: &HashMap<String, String>,
     ) -> Result<(), EdgeError> {
+        if self.dataplane == DataPlane::Cradle {
+            // The fallback is disclosed, with the rule
+            // count: on cradle the policy is enforced by
+            // the host nftables table, not by cradle's
+            // policy stage (ED-08, design 12.4).
+            let mut rules = params
+                .get("outbound")
+                .and_then(|outbound| outbound.get("rules"))
+                .and_then(Value::as_array)
+                .map_or(0, |rules| rules.len());
+            if let Some(inbound) = params.get("inbound").and_then(Value::as_object) {
+                for group in inbound.values() {
+                    rules += group
+                        .get("rules")
+                        .and_then(Value::as_array)
+                        .map_or(0, |rules| rules.len());
+                }
+            }
+            self.notes.push(format!(
+                "add-firewall-policy: cradle data plane: the policy's {rules} rule(s) are enforced by the host nftables table, not by cradle's policy stage (Kubernetes-oriented; flexiWAN equivalence unverified — phase5-dataplane-comparison.md)"
+            ));
+        }
         let mut wan_names: Vec<String> = Vec::new();
         if let Some(rules) = params
             .get("outbound")
@@ -3185,6 +3217,12 @@ impl Translator {
         rules: &[Value],
         _names: &HashMap<String, String>,
     ) -> Result<(), EdgeError> {
+        if self.dataplane == DataPlane::Cradle {
+            self.notes.push(format!(
+                "add-lan-nat-policy: cradle data plane: the {} 1:1 rule(s) are enforced by the host nftables table — cradle's NAT is not used (immature for router use — phase5-dataplane-comparison.md)",
+                rules.len()
+            ));
+        }
         for rule in rules {
             if let Some(source) = rule.get("source") {
                 let matched = source.get("match").and_then(Value::as_str).unwrap_or("");
@@ -3847,6 +3885,11 @@ impl Translator {
             ));
             return Ok(());
         }
+        if self.dataplane == DataPlane::Cradle && self.plane == ControlPlane::ZebraRs {
+            // Cradle's native form of the bridge is the
+            // zebra-rs bridge domain (ED-08, design 12.4).
+            return self.add_switch_cradle(addr);
+        }
         let bridge = self.alloc_bridge();
         let host = self.alloc_host();
         let idx = self.loop_seq;
@@ -3881,6 +3924,54 @@ impl Translator {
                 .push(format!("set interface l2 bridge {vpp_name} {bridge}"));
             joined.push(member.dev_id.clone());
         }
+        self.switches.push(Switch {
+            addr: addr.to_string(),
+            bridge,
+            joined,
+        });
+        Ok(())
+    }
+
+    /// `add-switch` on the cradle data plane (ED-08,
+    /// design 12.4): the bridge domain is cradle-native —
+    /// it is declared in the zebra-rs document (the
+    /// `bridge:` list composed in `finish`) and the
+    /// member ports are enslaved there (their `interface:`
+    /// entries carry the `bridge:` leaf, a staged bind in
+    /// zebra-rs), so the domain's forwarding runs in the
+    /// eBPF engine, whose ports these already are. The
+    /// bridge device and its address are host commands:
+    /// zebra-rs drops `interface` addresses for a device
+    /// created in the same commit (its YANG documents the
+    /// limitation), so the address cannot ride the
+    /// document; the host creates the device first and
+    /// zebra-rs's bridge create (NLM_F_CREATE |
+    /// NLM_F_REPLACE) adopts it. Extending the domain
+    /// over EVPN is not rendered: no flexiWAN verb
+    /// carries a VNI or a fabric peer, so there is
+    /// nothing to map it from.
+    fn add_switch_cradle(&mut self, addr: &str) -> Result<(), EdgeError> {
+        let bridge = self.alloc_bridge();
+        let name = format!("br{bridge}");
+        self.host_commands
+            .push(format!("ip link add {name} type bridge"));
+        self.host_commands
+            .push(format!("ip address add {addr} dev {name}"));
+        self.host_commands
+            .push(format!("ip link set dev {name} up"));
+        // Members translated before the switch: their
+        // address moves to the bridge (it is not
+        // programmed on the port), as in the VPP form.
+        let mut joined = Vec::new();
+        for iface in &mut self.ifaces {
+            if iface.addr_cidr.as_deref() == Some(addr) {
+                iface.addr_programmed = false;
+                joined.push(iface.dev_id.clone());
+            }
+        }
+        self.notes.push(format!(
+            "add-switch {addr}: cradle data plane: bridge domain {name} is declared in the zebra-rs config and its member ports are enslaved there (forwarding in the eBPF engine); the bridge device and its address are host commands — zebra-rs drops interface addresses for a device created in the same commit, so the address cannot ride the config document"
+        ));
         self.switches.push(Switch {
             addr: addr.to_string(),
             bridge,
@@ -4287,19 +4378,42 @@ impl Translator {
                 system_config.push("system:".to_string());
                 system_config.push("  ebpf:".to_string());
                 system_config.push("    enabled: true".to_string());
-                let mut ports: Vec<&str> = self
+                // Bridge membership of the switch domains
+                // (ED-08): dev_id -> bridge-domain id,
+                // rendered as the port entries' `bridge:`
+                // leaf and the `bridge:` list below.
+                let membership: std::collections::HashMap<&str, u64> = self
+                    .switches
+                    .iter()
+                    .flat_map(|switch| {
+                        switch
+                            .joined
+                            .iter()
+                            .map(move |dev_id| (dev_id.as_str(), switch.bridge))
+                    })
+                    .collect();
+                let mut ports: Vec<(&str, &str)> = self
                     .ifaces
                     .iter()
-                    .map(|iface| iface.resolved_name.as_str())
+                    .map(|iface| (iface.dev_id.as_str(), iface.resolved_name.as_str()))
                     .collect();
-                ports.sort();
-                ports.dedup();
+                ports.sort_by(|a, b| a.1.cmp(b.1));
+                ports.dedup_by(|a, b| a.1 == b.1);
                 if !ports.is_empty() {
                     system_config.push("interface:".to_string());
-                    for name in ports {
+                    for (dev_id, name) in ports {
                         system_config.push(format!("- if-name: {name}"));
+                        if let Some(bridge) = membership.get(dev_id) {
+                            system_config.push(format!("  bridge: br{bridge}"));
+                        }
                         system_config.push("  ebpf:".to_string());
                         system_config.push("    enabled: true".to_string());
+                    }
+                }
+                if !self.switches.is_empty() {
+                    system_config.push("bridge:".to_string());
+                    for switch in &self.switches {
+                        system_config.push(format!("- name: br{}", switch.bridge));
                     }
                 }
             } else {
@@ -6229,6 +6343,338 @@ mod tests {
         assert!(
             plan.notes.iter().any(|note| note.contains(
                 "rule mlr1: multilink steering is not rendered on the cradle data plane"
+            )),
+            "{:?}",
+            plan.notes
+        );
+    }
+
+    #[test]
+    fn switch_renders_as_a_native_bridge_domain_on_the_cradle_plane() {
+        // ED-08: on cradle the switch is the zebra-rs
+        // bridge domain — the `bridge:` list and the
+        // member ports' `bridge:` leaves ride the system
+        // config (forwarding in the eBPF engine), the
+        // bridge device and its address are host
+        // commands, and no member keeps the bridge
+        // address on the port itself.
+        let names = HashMap::from([
+            ("pci:0000:00:08.0".to_string(), "eth0".to_string()),
+            ("pci:0000:00:09.0".to_string(), "eth1".to_string()),
+            ("pci:0000:00:0a.0".to_string(), "eth2".to_string()),
+        ]);
+        let lan = |dev_id: &str| {
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": dev_id, "deviceType": "dpdk", "type": "LAN",
+                "dhcp": "no", "addr": "192.168.2.1/24", "addr6": ""
+            }})
+        };
+        let requests = vec![
+            lan("pci:0000:00:09.0"),
+            lan("pci:0000:00:0a.0"),
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": "pci:0000:00:08.0", "deviceType": "dpdk", "type": "WAN",
+                "dhcp": "no", "addr": "203.0.113.2/30", "addr6": ""
+            }}),
+            json!({"entity": "agent", "message": "add-switch", "params": {"addr": "192.168.2.1/24"}}),
+        ];
+        let plan =
+            translate_with_options(&requests, &names, ControlPlane::ZebraRs, DataPlane::Cradle)
+                .unwrap();
+        // The zebra document: bridge list + enslaved
+        // member ports; the WAN port is not a member.
+        let doc = plan.system_config.join("\n");
+        assert!(doc.contains("bridge:\n- name: br1"), "{doc}");
+        assert!(
+            doc.contains("- if-name: eth1\n  bridge: br1\n  ebpf:"),
+            "{doc}"
+        );
+        assert!(
+            doc.contains("- if-name: eth2\n  bridge: br1\n  ebpf:"),
+            "{doc}"
+        );
+        assert!(doc.contains("- if-name: eth0\n  ebpf:"), "{doc}");
+        // The bridge device and its address are host
+        // commands, in creation order.
+        let bridge_lines: Vec<&String> = plan
+            .host_commands
+            .iter()
+            .filter(|line| line.contains("br1"))
+            .collect();
+        assert_eq!(
+            bridge_lines,
+            [
+                "ip link add br1 type bridge",
+                "ip address add 192.168.2.1/24 dev br1",
+                "ip link set dev br1 up",
+            ]
+        );
+        // The bridge address is not programmed on a
+        // member port; the WAN address still is.
+        assert!(
+            !plan
+                .host_commands
+                .iter()
+                .any(|line| line == "ip address add 192.168.2.1/24 dev eth1"),
+            "{:?}",
+            plan.host_commands
+        );
+        assert!(
+            plan.host_commands
+                .iter()
+                .any(|line| line == "ip address add 203.0.113.2/30 dev eth0"),
+            "{:?}",
+            plan.host_commands
+        );
+        // No VPP bridge-domain construction survives.
+        assert!(plan.vpp_cli.is_empty(), "{:?}", plan.vpp_cli);
+        assert!(
+            plan.notes
+                .iter()
+                .any(|note| note.contains("bridge domain br1 is declared in the zebra-rs config")),
+            "{:?}",
+            plan.notes
+        );
+    }
+
+    #[test]
+    fn switch_member_translated_after_the_switch_joins_the_cradle_bridge() {
+        // The late-join direction: the switch is declared
+        // first, the member interfaces follow — they join
+        // the domain and do not take the bridge address.
+        let names = HashMap::from([("pci:0000:00:09.0".to_string(), "eth1".to_string())]);
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-switch", "params": {"addr": "192.168.2.1/24"}}),
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": "pci:0000:00:09.0", "deviceType": "dpdk", "type": "LAN",
+                "dhcp": "no", "addr": "192.168.2.1/24", "addr6": ""
+            }}),
+        ];
+        let plan =
+            translate_with_options(&requests, &names, ControlPlane::ZebraRs, DataPlane::Cradle)
+                .unwrap();
+        let doc = plan.system_config.join("\n");
+        assert!(
+            doc.contains("- if-name: eth1\n  bridge: br1\n  ebpf:"),
+            "{doc}"
+        );
+        assert!(doc.contains("bridge:\n- name: br1"), "{doc}");
+        assert!(
+            !plan
+                .host_commands
+                .iter()
+                .any(|line| line == "ip address add 192.168.2.1/24 dev eth1"),
+            "{:?}",
+            plan.host_commands
+        );
+        assert!(
+            plan.host_commands
+                .iter()
+                .any(|line| line == "ip address add 192.168.2.1/24 dev br1"),
+            "{:?}",
+            plan.host_commands
+        );
+    }
+
+    #[test]
+    fn switch_on_the_cradle_plane_with_frr_keeps_the_counted_vpp_form() {
+        // Cradle requires the zebra-rs control plane: with
+        // FRR there is no zebra document to declare the
+        // domain in, so the switch keeps the legacy
+        // treatment (its VPP lines are counted, not
+        // generated) and no bridge is created by host
+        // commands either.
+        let names = HashMap::from([("pci:0000:00:09.0".to_string(), "eth1".to_string())]);
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": "pci:0000:00:09.0", "deviceType": "dpdk", "type": "LAN",
+                "dhcp": "no", "addr": "192.168.2.1/24", "addr6": ""
+            }}),
+            json!({"entity": "agent", "message": "add-switch", "params": {"addr": "192.168.2.1/24"}}),
+        ];
+        let plan = translate_with_options(&requests, &names, ControlPlane::Frr, DataPlane::Cradle)
+            .unwrap();
+        assert!(plan.system_config.is_empty(), "{:?}", plan.system_config);
+        assert!(
+            plan.notes
+                .iter()
+                .any(|note| note.contains("requires the zebra-rs control plane")),
+            "{:?}",
+            plan.notes
+        );
+        assert!(
+            !plan
+                .host_commands
+                .iter()
+                .any(|line| line.contains("type bridge")),
+            "{:?}",
+            plan.host_commands
+        );
+    }
+
+    #[test]
+    fn unencrypted_tunnel_on_cradle_is_kernel_carried_with_a_disclosure() {
+        // ED-08: cradle has no routed-tunnel form, so the
+        // unencrypted tunnel stays the kernel VXLAN
+        // device — with the cradle-specific disclosure
+        // that the eBPF pipeline does not forward it.
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-tunnel", "params": {
+                "tunnel-id": 1, "encryption-mode": "none",
+                "src": "203.0.113.2", "dst": "198.51.100.2",
+                "loopback-iface": {"addr": "10.100.0.2/31", "mac": "02:00:27:fd:00:02",
+                    "mtu": 1500, "routing": "ospf"}
+            }}),
+        ];
+        let plan = translate_with_options(
+            &requests,
+            &names(),
+            ControlPlane::ZebraRs,
+            DataPlane::Cradle,
+        )
+        .unwrap();
+        assert!(
+            plan.host_commands.iter().any(|line| line
+                == "ip link add fwvx1 type vxlan id 1 local 203.0.113.2 remote 198.51.100.2 dstport 4789"),
+            "{:?}",
+            plan.host_commands
+        );
+        assert!(
+            plan.notes.iter().any(|note| note.contains(
+                "cradle data plane: the tunnel is carried by the kernel VXLAN device fwvx1"
+            )),
+            "{:?}",
+            plan.notes
+        );
+        // The kernel plane carries no cradle disclosure.
+        let plan =
+            translate_with_options(&requests, &names(), ControlPlane::Frr, DataPlane::Kernel)
+                .unwrap();
+        assert!(
+            !plan
+                .notes
+                .iter()
+                .any(|note| note.contains("cradle data plane")),
+            "{:?}",
+            plan.notes
+        );
+    }
+
+    #[test]
+    fn psk_tunnel_on_cradle_discloses_the_kernel_esp_fallback() {
+        // ED-08: cradle has no ESP form; the PSK tunnel's
+        // ESP stays in the kernel xfrm stack and the GRE
+        // device is kernel-carried.
+        let requests = vec![psk_tunnel()];
+        let plan = translate_with_options(
+            &requests,
+            &names(),
+            ControlPlane::ZebraRs,
+            DataPlane::Cradle,
+        )
+        .unwrap();
+        assert!(
+            plan.host_commands
+                .iter()
+                .any(|line| line.starts_with("ip xfrm state add")),
+            "{:?}",
+            plan.host_commands
+        );
+        assert!(
+            plan.notes.iter().any(|note| note
+                .contains("cradle data plane: ESP is processed by the kernel xfrm stack")),
+            "{:?}",
+            plan.notes
+        );
+    }
+
+    #[test]
+    fn firewall_policy_on_cradle_discloses_the_nftables_fallback() {
+        // ED-08: the firewall policy is enforced by the
+        // host nftables table on cradle, not by cradle's
+        // policy stage — disclosed with the rule count.
+        let names = HashMap::from([
+            ("pci:0000:00:08.0".to_string(), "eth0".to_string()),
+            ("pci:0000:00:09.0".to_string(), "eth1".to_string()),
+        ]);
+        let requests = vec![
+            lan_interface(),
+            wan_interface(),
+            json!({"entity": "agent", "message": "add-firewall-policy", "params": {
+                "id": "p1",
+                "outbound": {"rules": [{
+                    "id": "r1", "priority": 0,
+                    "classification": {
+                        "source": {"ipPort": {"ip": "192.168.1.0/24"}},
+                        "destination": {"ipProtoPort": {
+                            "ip": "203.0.113.0/24", "ports": "80", "protocols": ["tcp"]
+                        }}
+                    },
+                    "action": {"permit": false}
+                }]}
+            }}),
+        ];
+        let plan =
+            translate_with_options(&requests, &names, ControlPlane::ZebraRs, DataPlane::Cradle)
+                .unwrap();
+        assert!(
+            plan.host_commands
+                .iter()
+                .any(|line| line.starts_with("nft add rule ip reflexion")),
+            "{:?}",
+            plan.host_commands
+        );
+        assert!(
+            plan.notes.iter().any(|note| note.contains(
+                "cradle data plane: the policy's 1 rule(s) are enforced by the host nftables table"
+            )),
+            "{:?}",
+            plan.notes
+        );
+        // The kernel plane carries no cradle disclosure.
+        let plan = translate_with_options(&requests, &names, ControlPlane::Frr, DataPlane::Kernel)
+            .unwrap();
+        assert!(
+            !plan
+                .notes
+                .iter()
+                .any(|note| note.contains("cradle data plane")),
+            "{:?}",
+            plan.notes
+        );
+    }
+
+    #[test]
+    fn lan_nat_policy_on_cradle_discloses_the_nftables_fallback() {
+        // ED-08: cradle's NAT is not used; the 1:1 rules
+        // are enforced by the host nftables table, and
+        // the fallback is disclosed with the rule count.
+        let names = HashMap::from([("pci:0000:00:09.0".to_string(), "eth1".to_string())]);
+        let requests = vec![
+            lan_interface(),
+            json!({"entity": "agent", "message": "add-lan-nat-policy", "params": {
+                "nat44-1to1": [{
+                    "source": {
+                        "interface": "pci:0000:00:09.0",
+                        "match": "10.0.0.0/24", "action": "100.64.0.0/24"
+                    },
+                    "destination": {"match": "100.64.1.0/24", "action": "10.0.1.0/24"}
+                }]
+            }}),
+        ];
+        let plan =
+            translate_with_options(&requests, &names, ControlPlane::ZebraRs, DataPlane::Cradle)
+                .unwrap();
+        assert!(
+            plan.host_commands
+                .iter()
+                .any(|line| line.contains("snat to 100.64.0.0/24")),
+            "{:?}",
+            plan.host_commands
+        );
+        assert!(
+            plan.notes.iter().any(|note| note.contains(
+                "cradle data plane: the 1 1:1 rule(s) are enforced by the host nftables table"
             )),
             "{:?}",
             plan.notes

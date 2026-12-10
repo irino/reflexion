@@ -215,6 +215,8 @@ VPP+DPDK が最速、仮想 NIC では天井がホスト側（vhost）に移っ�
   {enabled: true}}` とインタフェース毎の `ebpf: {enabled: true}`
   を出す（形は zebra-rs の BDD フィクスチャ cradle_spawn で裏取り）。
   FRR と組み合わせると注記に落とし、CLI はエラーで弾く。
+  verb ごとの形（ネイティブ／ハイブリッド／注記）は §12.4
+  （パッチ62 / ED-08）で確定した。
 - VPP+AF-XDP と VPP+DPDK のプランは同一で、差はホスト側にある
   （Ansible の startup.conf と AF_XDP インタフェース作成）。
 - sync エンジンは plane／dataplane の変更を検知して full sync を
@@ -428,3 +430,51 @@ Kernel でも multilink を持つ）を受け、パッチ60 で記録した
   帯域外の非干渉）。実経路の操作はこの環境では不可
   （cap_net_admin が無い）で、実機確認は ED-02／Phase 6 に
   残る。
+
+### 12.4 Cradle プレーンの verb 配線（2026-12-09、パッチ62 / ED-08）
+
+Cradle は §12 の導入以来、eBPF の有効化（system_config）だけが
+cradle 固有で、残りの verb は Kernel プレーンと同じホスト描画を
+共有してきた。本節で verb ごとの形を確定させる。原則は、cradle に
+ネイティブな形がある verb はそちらに寄せ、無い verb は Kernel
+プレーンのホスト／カーネルハイブリッド（§12.1）をそのまま使い、
+ハイブリッドであることと cradle 側の欠けは数えるか明示する注記で
+開示する（黙って落とす・推測で写像する、はしない）。根拠は
+phase5-dataplane-comparison.md（読み取り要点1・2）と zebra-rs の
+設定モデル（config.yang、playset の bgp-evpn-* フィクスチャ）。
+
+| verb | Cradle での形 | 根拠・開示 |
+|---|---|---|
+| add-interface | ハイブリッド＋ネイティブ有効化: アドレスはホスト `ip`、ポートの eBPF 有効化は system_config | 従来どおり。LTE／WiFi はカーネル所有（AG-08） |
+| add-lte | 方針注記（全プレーン共通） | モデム制御はカーネル委任（AG-08） |
+| add-switch | **ネイティブ**: zebra 文書のブリッジドメイン（`bridge:` 一覧＋メンバーポートの `bridge:` リーフ。バインドは zebra-rs の段階的バインドで順序自由）。転送は eBPF エンジン | ブリッジデバイスとそのアドレスはホストコマンド: 同一コミットで作成されるデバイスへの `interface` アドレスは zebra-rs が落とす（YANG に明記された制限）ため文書に載せられず、ホストが先にデバイスを作り、zebra の bridge 作成（NLM_F_CREATE｜NLM_F_REPLACE）がそれを引き継ぐ。EVPN への拡張は描画しない: VNI や対向を運ぶ verb が flexiWAN には無い（写像元が存在しない） |
+| add-tunnel（none） | ハイブリッド: カーネル VXLAN デバイス（fwvx）＋ cradle 注記 | cradle に経路トンネルの形は無く、デバイスは eBPF ポートではないためパイプラインは転送しない旨を注記で開示 |
+| add-tunnel（psk） | ハイブリッド: GRE＋静的 xfrm SA ＋ cradle 注記 | cradle に ESP の形は無い（比較ドキュメント要点2）。ESP はカーネル xfrm が処理する |
+| add-tunnel（ikev2） | 注記のみ | IKE デーモン連携が無い（Kernel プレーンと同じ理由、ED-10） |
+| add-vxlan-config | ハイブリッド側の設定: 既定 VXLAN ポートはカーネルトンネルが使う | 従来どおり |
+| add-route／add-ospf／add-ospf-interface／add-routing-bgp／add-routing-filter／add-routing-general | **ネイティブ（制御プレーン）**: zebra-rs の経路そのものが gRPC tee で cradle に届く | 形は制御プレーン側の既存描画（zebra YAML）。zebra-rs に無い葉は従来どおり理由付きで落とす |
+| add-firewall-policy | ハイブリッド: ホスト nftables ＋ 開示注記（ルール数つき） | cradle の policy ステージは k8s 寄りで flexiWAN 等価は未検証（比較ドキュメント） |
+| add-lan-nat-policy | ハイブリッド: ホスト nftables ＋ 開示注記（ルール数つき） | cradle の NAT はルータ用途では未成熟（比較ドキュメント要点2） |
+| add-qos-policy／add-qos-traffic-map | ハイブリッド: tc HTB（§12.3） | トラフィックマップは数えて注記（ED-11） |
+| add-multilink-policy | **注記のみ（ED-08 の残件）** | 操舵には zebra-rs の RIB／設定文書への agent 専有の書き込み経路が要るが、文書は sync エンジンが所有し（二重の書き手になる）、zebra-rs の設定モデルに品質駆動のネクストホップ選択の面は無い。解除条件: zebra-rs／cradle に操舵の面（tee 経由の SR ポリシー等）が生まれるか、sync エンジン所有の注入経路が設計されること |
+| add-dhcp-config | プレーン非依存: ホストサービスの設定 | 従来どおり |
+| add-vrrp-group | 数えて未生成（全カーネル系プレーン共通） | cradle では仮想 MAC と XDP attach の干渉が未検証（比較ドキュメント） |
+| アプリ識別（add-application 等） | どのプレーンでも未設計 | ED-11 |
+
+SRv6 の扱い（ED-09 の縮小）: zebra-rs のネイティブモデルは
+SRv6 を含む（ロケータ、EVPN over SRv6 の encapsulation）が、
+flexiWAN の verb 集合にはロケータ／SID／VNI を運ぶフィールドが
+無いため、本パッチでも verb から SRv6 構成を描画する箇所は無い。
+ただし Cradle プレーンについては「SRv6 を使わない」という
+先送り自体はここで解除する: プレーンのネイティブモデルが
+SRv6 中心であり、本節の L2 配線も同じモデルの上にあり、
+cradle を選ぶことは SRv6 対応の制御プレーンを選ぶことと
+同義だからである。ED-09 として残るのは (1) VPP プレーンの
+linux-cp による seg6 encap 経路の変換範囲（未検証）と
+cradle tee との排他、(2) verb レベルで SRv6 を要求する要件が
+将来生じた場合の設計、の2点に縮小される。
+
+検証境界: 変換のフィクスチャ（ネイティブ／ハイブリッド／注記／
+従来形の各経路）まで。cradle／eBPF の実走はこの環境では不可で、
+実機確認は ED-02／Phase 6 に残る。zebra-rs のブリッジ引き継ぎと
+段階的バインドの実挙動も同じ側である。

@@ -220,27 +220,46 @@ the VM, **ED-02**.
 - Unblocks: One Edge Ansible run with `edge_control_plane=zebrars` on the VM.
 - Confidence: high.
 
-### ED-08 — Cradle dataplane: only enablement is wired; no SRv6/EVPN/tunnel verb wiring
-- Missing: For `cradle`, the agent's plan only emits the eBPF enablement (`system_config`:
-  system + per-interface `ebpf: enabled`). No flexiWAN verb is translated into cradle-native
-  SRv6/EVPN behaviour, VXLAN, NAT or policy stages; IPsec tunnels have no cradle form (its
-  comparison doc notes cradle has no ESP, NAT is immature for router use). SRv6 in general was
-  deferred project-wide (ED-09). Multilink policies are also notes-only on cradle (folded in
-  from ED-07 by patch 61): cradle's forwarding is its own eBPF pipeline and its routes arrive
-  from zebra-rs over the gRPC tee, so the kernel-plane route steering of patch 61 does not
-  compose with it; a cradle multilink form would be part of this item's verb wiring.
-- Evidence: phase5-design §12 / §12.1; `phase5-dataplane-comparison.md` reading points 1–2 ("cradle has two gaps…"); `edge/agent/src/edge.rs` cradle tests (enablement only).
-- Why deferred: Cradle was added as a selectable plane with enablement; native feature wiring was never sliced.
-- Unblocks: A design decision (SRv6/VXLAN-centric tunnels vs kernel-XFRM hybrid) + translator slices.
+### ED-08 — Cradle dataplane: verb wiring is done (patch 62); multilink steering has no cradle form
+- Resolved part (patch 62, 2026-12-09): the per-verb wiring is fixed in phase5-design §12.4.
+  `add-switch` renders cradle-native — the bridge domain is declared in the zebra-rs document
+  (`bridge:` list + member ports' `bridge:` leaves, a staged bind) and forwarding runs in the
+  eBPF engine; the bridge device and its address are host commands (zebra-rs drops `interface`
+  addresses for a device created in the same commit — its YANG documents the limitation — and
+  its bridge create, NLM_F_CREATE | NLM_F_REPLACE, adopts the host-created device). Routing
+  verbs are native by construction (zebra-rs's routes are what the tee feeds cradle). Tunnels
+  (none/psk), firewall and LAN-NAT stay the kernel hybrid of §12.1, now with cradle-specific
+  counted disclosure notes (cradle has no ESP and no routed-tunnel form; its policy stage is
+  Kubernetes-oriented with flexiWAN equivalence unverified; its NAT is immature for router
+  use — `phase5-dataplane-comparison.md` reading points 1–2). EVPN extension of a bridge
+  domain is not rendered: no flexiWAN verb carries a VNI or a fabric peer.
+- Still missing: multilink steering on cradle (folded in from ED-07 by patch 61). Steering
+  would need an agent-owned write channel into zebra-rs's RIB / config document; the document
+  is owned by the sync engine (a steering loop writing it would be a second writer), and
+  zebra-rs's config model has no quality-driven nexthop-selection surface. The per-rule note
+  in the plan names this precisely.
+- Evidence: phase5-design §12.4 (the per-verb mapping table); zebra-rs `config.yang` (bridge
+  / vxlan lists, the interface `bridge` leaf, the same-commit address limitation) and the
+  `bgp-evpn-*` playset fixtures; `edge/agent/src/edge.rs` cradle fixtures (native bridge,
+  late join, FRR fallback, tunnel/firewall/NAT disclosures).
+- Why deferred: The remaining piece waits on a steering surface that does not exist yet.
+- Unblocks: A zebra-rs/cradle steering surface (e.g. SR-policy programming over the tee), or
+  a sync-engine-owned injection channel the steering loop can drive.
 - Confidence: high.
 
-### ED-09 — SRv6 deferred project-wide (incl. linux-cp conversion-range question)
-- Missing: SRv6 is out of Phase 5 scope; whether zebra-rs nexthop-object / seg6-encap routes
-  survive linux-cp's conversion into VPP is unverified, and cradle-tee + linux-cp must remain
-  mutually exclusive (double programming).
-- Evidence: PLAN §5.33 user decision "deferred on the premise that SRv6 is not used"; phase5-design §1 (out of scope), §10; `phase5-frr-vpp-sync-findings.md` item 1.
-- Why deferred: Explicit user decision 2026-12-01; flexiWAN's own scope doesn't exercise it.
-- Unblocks: A requirement that uses SRv6 on a VPP plane.
+### ED-09 — SRv6: deferral lifted for the cradle plane (patch 62); VPP conversion range and any verb-level requirement remain
+- Narrowed by patch 62 (2026-12-09): the cradle plane's control plane (zebra-rs) is
+  SRv6-native (locators, EVPN-over-SRv6 encapsulation), and the cradle verb wiring of
+  design §12.4 sits on that same model, so the project-wide "SRv6 is not used" deferral no
+  longer applies to the cradle plane. No flexiWAN verb renders SRv6 constructs on any
+  plane: the verb set carries no locator/SID/VNI fields, so there is nothing to map from.
+- Still missing: (1) whether zebra-rs nexthop-object / seg6-encap routes survive linux-cp's
+  conversion into VPP is unverified, and cradle-tee + linux-cp must remain mutually
+  exclusive (double programming); (2) a design for any future verb-level SRv6 requirement.
+- Evidence: PLAN §5.33 user decision "deferred on the premise that SRv6 is not used";
+  phase5-design §1, §10, §12.4; `phase5-frr-vpp-sync-findings.md` item 1.
+- Why deferred: (1) is a VPP-plane verification question; (2) has no requirement behind it.
+- Unblocks: A requirement that uses SRv6 on a VPP plane, or a verb-level SRv6 requirement.
 - Confidence: high.
 
 ### ED-10 — IKEv2 on the kernel dataplane is notes-only (no IKE daemon integration)
