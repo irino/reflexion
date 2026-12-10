@@ -231,8 +231,9 @@ smart sync + full sync フォールバック — は
   です（DPDK ポーリングモードドライバか AF_XDP ソケット）。
   プランは同一です。
 - **multilink は VPP 専用機能です**（§7）。kernel と cradle
-  では multilink（と QoS）にプラン上の等価物がなく、
-  `notes` に報告されます。
+  では multilink にプラン上の等価物がなく、`notes` に報告
+  されます。QoS はそれらのプレーンではホストの `tc`（HTB）
+  コマンドとして描画されます（設計 12.3）。
 - プレーン／データプレーンの選択変更は full sync を強制
   します。
 

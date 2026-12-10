@@ -49,7 +49,11 @@ AG-08 を本人のカーネル委任の決定と、それに伴う挙動の整�
 として登録）を追加（Agent 3件、合計36件で不変）。
 同日パッチ59で AG-10（接続回復ウォッチドッグ）を、sync エンジン
 経由で前回適用済み設定へロールバックする形で実装して解決
-（Agent 3→2件、合計35件）。
+（Agent 3→2件、合計35件）。同日パッチ60で ED-07 の QoS 半分
+（Kernel／Cradle プレーンの tc HTB 写像。phase5-design §12.3）を
+実装して解決し、カーネル版 multilink の精密な設計提案を §12.3 に
+記録したため、ED-07 は multilink に絞って開いたまま、合計35件で
+不変。
 Edge 側の大部分を塞いでいた **ED-01**（汎用実 PlanTarget の不在）は
 パッチ39で解決し、残るのは実 VM での実地実行（ED-02）です。
 
@@ -85,7 +89,7 @@ Edge 側の大部分を塞いでいた **ED-01**（汎用実 PlanTarget の不�
 | ED-02 | 実トラフィック／実 VM 検証（Phase 6） | 傘項目。(a) 転送・NAT・トンネルの通し、(b) multilink のカウンタ増減・品質再選択・キャリアダウン切替、(c) DPDK PMD バインド（vm-nic）、(d) FRR のライブ投入＋読み戻し、(e) `FRR_NAME_PREFIX` の実機照合、(f) zebra-rs の静的経路以外の読み戻し、(g) zebra-rs apt の通し、(h) Edge Ansible の通し（2026-12-05 に初回実行済みで 15/16 のバグを修正。残りはデータプレーン系）。サンドボックスでは tap 作成とパケット注入が塞がれていた | LAN 対向（第2 VM／ホスト）、PCI パススルー設定、Phase 6 の実行時間 |
 | ED-04 | zebra-rs のライブ検証は静的経路のみ | 一文書適用＋読み戻しはパッチ39で実装済み（`system_config`＋`routing_yaml` を1文書に組み fsync+rename で stage、`vtyctl apply --filename`、`show running-config` 読み戻しでトップレベル行の存在を検証。フェイクによる単体検証済み）。残るのはライブ半分のみ: OSPF/BGP/prefix/policy と注記落ちするノブは実 zebra-rs で未読み戻し | ED-02f（VM で `--plane zebrars` の通し） |
 | ED-05 | zebra-rs apt の通し未確認 | サンドボックスではプロキシ都合で apt 取得できず .deb 直取得で検証。playbook の keyring＋deb822＋pin の通しは実 VM 未実施 | VM で `edge_control_plane=zebrars` の Ansible 実行 |
-| ED-07 | カーネル系の QoS／multilink | kernel／cradle では QoS と multilink は生成されず、行数が plan の注記に入るだけ。tc への写像は未設計。QoS 側の範囲には、tc HTB による QoS 階層スケジューリング（Kernel／Cradle プレーン向け＝非 VPP+DPDK プレーンにおける原典 HQoS の指定等価物、2026-12-08 本人決定。今後の実装候補であり won't-do ではない）を明示的に含む。VPP+AF-XDP プレーンは対象外で、VPP 側のパッチ47の縮退を共有する | tc 写像の設計＋実装スライス（QoS 階層は HTB） |
+| ED-07 | カーネル系の multilink（QoS はパッチ60で tc HTB 化） | QoS 半分は解決（パッチ60）: kernel／cradle の QoS は host の `tc` コマンドで描画（WAN 毎の egress HTB ツリー＝ポートクラス＋5キューのリーフクラス、DSCP 分類＋pedit マーキング、RX 全量の ingress ポリサ）。tc に対応物のない要素（トラフィックマップ、重要度別分類ポリサ）はパッチ47と同じ規律で数えて注記。tc 行は実ターゲットで撤去＋再構築により収束。実 tc の実行はこの環境では未検証（ED-02 側）。残るは multilink のみ: 経路レベルの操舵が無く、行数は plan の注記に入るだけ。カーネル形態の精密な設計提案は phase5-design §12.3 に記録済みで、判断事項は3点（ルーティング権限＝agent 専有の ip rule／テーブル、load-balancing の経路レベルの意味、表現できない wan-rx attach）と操舵ループのフェイルセーフ設計。VPP+AF-XDP プレーンは対象外で、VPP 側のパッチ47の縮退を共有する | §12.3 の提案への本人判断（3点の受け入れ＋wan-rx 縮退の注記）、その後で操舵ターゲットの実装スライス |
 | ED-08 | cradle は有効化のみ | plan は eBPF 有効化（`system_config`）だけ。SRv6/EVPN 等の cradle ネイティブな verb 配線はなく、IPsec トンネルの cradle 形もない | 方式決定（SRv6/VXLAN 中心か XFRM 併用か）＋変換スライス |
 | ED-09 | SRv6 の先送り | 2026-12-01 本人決定で対象外。zebra-rs の seg6 経路が linux-cp を通るかも未検証。cradle tee と linux-cp の同時有効化は禁止のまま | SRv6 を使う要件が出たら |
 | ED-10 | カーネル系 IKEv2 は注記のみ | VPP 系の IKEv2 変換は実装済みだが、カーネル系は IKE デーモン連携がなく注記のみ。VPP 系でも証明書ファイルの配置は適用層（ED-01）待ち | IKE デーモン選定＋ホスト設定の描画 |

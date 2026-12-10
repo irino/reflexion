@@ -196,7 +196,7 @@ overrides) choose the stack:
 |---|---|---|
 | `vpp-dpdk` (default) | VPP with DPDK poll-mode drivers | Fastest on physical NICs; the original-compatible base |
 | `vpp-af-xdp` | VPP attached via AF_XDP | The kernel keeps owning the NICs; list them in `edge_af_xdp_interfaces` |
-| `kernel` | No VPP; the routing daemon's kernel FIB forwards | The agent renders `ip` addressing, VXLAN / GRE+xfrm tunnels and nftables NAT/firewall as host commands. QoS and multilink have no kernel equivalent in the plan yet |
+| `kernel` | No VPP; the routing daemon's kernel FIB forwards | The agent renders `ip` addressing, VXLAN / GRE+xfrm tunnels, nftables NAT/firewall and tc QoS as host commands. Multilink has no kernel equivalent in the plan yet |
 | `cradle` | cradle-rs 1.1.10, the eBPF (XDP + TC) engine zebra-rs spawns and supervises | Requires `edge_control_plane: zebrars` |
 
 For the VPP planes, `dpdk_mode` selects how VPP treats PCI
@@ -518,9 +518,20 @@ something approximate.
 
 QoS policies classify by the same application identifications
 and map service class + importance to the edge's queues. On
-the VPP planes this is programmed into VPP; on the kernel
-plane there is no QoS equivalent in the plan yet (the plan
-notes it, as with multilink).
+the VPP planes this is programmed into VPP. On the kernel
+and cradle planes the agent renders the policy as host `tc`
+commands: an HTB tree per WAN interface (a port class at the
+interface's TX rate, the five queues as leaf classes — the
+realtime queue capped at its limit percent, the data queues
+sharing the rate by their weights), classification filters
+that select a queue by the packet's DSCP and mark that DSCP
+on egress, and an ingress policer capping the interface at
+its RX rate. Two pieces have no kernel equivalent and are
+counted in the plan's notes instead of applied: the traffic
+map itself (service class + importance are
+traffic-identification metadata) and the per-importance
+inbound thresholds. The full mapping is design 12.3 in
+`docs/edge/phase5/phase5-design.md`.
 
 ## 5. Operational notes
 
@@ -576,8 +587,9 @@ rollback` restores the previous configuration snapshot.
   forwarding under traffic, DPDK on physical NICs, carrier-down
   failover) is Phase 6 and pending a real VM/hardware — see the
   project status in `README.md`.
-- The kernel data plane has no QoS or multilink equivalent in
-  the plan yet; both are noted in the plan instead of applied.
+- The kernel data plane has no multilink equivalent in the
+  plan yet; it is noted in the plan instead of applied. (QoS
+  is rendered as tc HTB trees — see section 4.2.)
 - The frontend presents several policy collections (path
   selection, QoS, firewall, ...) as named lists with raw-JSON
   detail; rich per-field editors for those are not implemented.

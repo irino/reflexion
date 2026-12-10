@@ -232,8 +232,9 @@ Control plane (who owns routing configuration) × data plane
   NICs (DPDK poll-mode drivers vs AF_XDP sockets); the plan
   is identical.
 - **Multilink is a VPP-only feature** (section 7): on kernel
-  and cradle, multilink (and QoS) have no equivalent in the
-  plan and are reported in `notes`.
+  and cradle, multilink has no equivalent in the plan and is
+  reported in `notes`. QoS on those planes is rendered as
+  host `tc` (HTB) commands (design 12.3).
 - Changing the plane or dataplane selection forces a full
   sync.
 

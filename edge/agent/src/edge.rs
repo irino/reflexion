@@ -220,6 +220,41 @@ struct Iface {
     kernel_owned: bool,
 }
 
+/// The QoS scheduling queues in their fixed order —
+/// the order `add_qos_policy` walks them — with the
+/// HTB class minor each queue takes on kernel-family
+/// data planes (ED-07, design 12.3). A queue's
+/// position in the table is also its HTB priority:
+/// the realtime queue is served first, as in the
+/// original's scheduler.
+const QOS_QUEUE_CLASSES: [(&str, u32); 5] = [
+    ("realtimeQueue", 10),
+    ("controlSignalingQueue", 11),
+    ("primeSelectQueue", 12),
+    ("standardSelectQueue", 13),
+    ("bestEffortQueue", 14),
+];
+
+/// One configured scheduling queue of a QoS policy,
+/// collected for the kernel-family HTB rendering:
+/// the realtime queue carries a `limit` (its
+/// bandwidth limit percent), the data queues carry a
+/// `weight` (their WRR weight); never both.
+struct QueueCfg {
+    /// The queue name (a `QOS_QUEUE_CLASSES` key).
+    queue: &'static str,
+    /// The HTB class minor (1:<minor>).
+    minor: u32,
+    /// The HTB class priority (the fixed-order index).
+    prio: u32,
+    /// The queue's DSCP rewrite value, as a codepoint.
+    dscp: u8,
+    /// The realtime queue's bandwidth limit percent.
+    limit: Option<u64>,
+    /// A data queue's WRR weight.
+    weight: Option<u64>,
+}
+
 /// One LAN switch bridge built by `add-switch`, keyed by
 /// its BVI address. Member interfaces are the ones whose
 /// address equals the bridge address, as in the backend's
@@ -439,6 +474,18 @@ struct Translator {
     /// params. Collected in a pre-pass so the request
     /// order in the set does not matter.
     iface_rx_mbps: HashMap<String, u64>,
+    /// Configured TX bandwidth (Mbps) per `dev_id`,
+    /// collected in the same pre-pass; the kernel-family
+    /// QoS slice (ED-07) derives its HTB tree rates
+    /// from it.
+    iface_tx_mbps: HashMap<String, u64>,
+    /// Kernel-family QoS (ED-07): the interface names
+    /// that already carry a rendered tc tree, mapped to
+    /// the policy that rendered it. One HTB root exists
+    /// per interface, so the first policy to name an
+    /// interface owns its tree; later policies for the
+    /// same interface are counted in the notes.
+    qos_tc_owner: HashMap<String, String>,
     /// Locally configured interfaces (AG-05), by dev_id.
     local_ifaces: Vec<(String, LocalIface)>,
     /// Kernel-family device-creation lines of local
@@ -494,6 +541,8 @@ impl Default for Translator {
             vxlan_port: None,
             switches: Vec::new(),
             iface_rx_mbps: HashMap::new(),
+            iface_tx_mbps: HashMap::new(),
+            qos_tc_owner: HashMap::new(),
             local_ifaces: Vec::new(),
             local_creates: Vec::new(),
             local_announce: Vec::new(),
@@ -3286,6 +3335,311 @@ impl Translator {
         Ok(())
     }
 
+    /// `add-qos-traffic-map` on a kernel-family data
+    /// plane: the map's (service class, importance)
+    /// keys are traffic-identification metadata, which
+    /// no kernel consumer reads (the classification
+    /// machinery is ED-11); kernel classification keys
+    /// on the packet's DSCP instead (design 12.3). The
+    /// entries are counted in the notes, never dropped
+    /// silently — the same discipline the VPP form
+    /// applies to its unapplied pieces (patch 47).
+    fn add_qos_traffic_map_kernel(&mut self, params: &Value) {
+        let Some(map) = params.as_object() else {
+            return;
+        };
+        let mut entries = 0usize;
+        for class in map.values() {
+            for importance in ["low", "medium", "high"] {
+                if class
+                    .get(importance)
+                    .and_then(Value::as_str)
+                    .is_some_and(|value| !value.is_empty())
+                {
+                    entries += 1;
+                }
+            }
+        }
+        if entries > 0 {
+            self.notes.push(format!(
+                "add-qos-traffic-map: {entries} traffic-map entries are not generated on the {} data plane — the (service class, importance) keys are traffic-identification metadata with no kernel consumer (ED-11); classification on this data plane keys on the packet's DSCP (design 12.3)",
+                self.dataplane.as_str()
+            ));
+        }
+    }
+
+    /// `add-qos-policy` on a kernel-family data plane
+    /// (ED-07, design 12.3): the policy is rendered as
+    /// host `tc` commands — an egress HTB tree per WAN
+    /// interface (the designated equivalent of the
+    /// original's HQoS hierarchy for the non-VPP+DPDK
+    /// planes), DSCP classification filters with pedit
+    /// marking, and an ingress policer capping the
+    /// interface at its RX bandwidth. The pieces with
+    /// no kernel equivalent are counted in the notes,
+    /// exactly as the VPP form counts its own
+    /// (patch 47): the traffic map (above) and the
+    /// classification policer's per-importance
+    /// thresholds — importance is classifier metadata,
+    /// not a packet field. Unknown DSCP tags are a
+    /// translation error (the VPP form raises them at
+    /// the applier instead; the tag table is the
+    /// original's, `vppgen::qos_dscp_value`).
+    fn add_qos_policy_kernel(
+        &mut self,
+        params: &Value,
+        names: &HashMap<String, String>,
+    ) -> Result<(), EdgeError> {
+        let policies = params
+            .get("policies")
+            .and_then(Value::as_array)
+            .ok_or_else(|| EdgeError::Invalid("add-qos-policy without policies".into()))?;
+        let mut classification_dropped = 0usize;
+        for policy in policies {
+            let name = str_field(policy, "name")?;
+            let interfaces = policy
+                .get("interfaces")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let scheduling = policy
+                .get("outbound")
+                .and_then(|outbound| outbound.get("scheduling"));
+            for dev_id in interfaces.iter().filter_map(Value::as_str) {
+                let ifname = self.vpp_name_for(names, dev_id, "add-qos-policy")?;
+                // One HTB root exists per interface: the
+                // first policy to name the interface owns
+                // its tree; a later policy's rendering
+                // for the same interface is counted, not
+                // merged (the backend assigns one QoS
+                // policy per device; nothing in the
+                // policy model composes two).
+                if let Some(owner) = self.qos_tc_owner.get(&ifname) {
+                    self.notes.push(format!(
+                        "add-qos-policy: policy {name} interface {ifname}: not rendered — the interface already carries policy {owner}'s tc tree (one HTB root per interface)"
+                    ));
+                    continue;
+                }
+                // The bandwidth bases, with the
+                // original's 100 Mbps default when the
+                // interface carries no `bandwidthMbps`
+                // (the same defaulting the VPP form
+                // discloses for its policers).
+                let mut defaulted: Vec<&str> = Vec::new();
+                let rx_kbps = match self.iface_rx_mbps.get(dev_id) {
+                    Some(mbps) => mbps * 1000,
+                    None => {
+                        defaulted.push("rx");
+                        100_000
+                    }
+                };
+                let tx_kbps = match self.iface_tx_mbps.get(dev_id) {
+                    Some(mbps) => mbps * 1000,
+                    None => {
+                        defaulted.push("tx");
+                        100_000
+                    }
+                };
+                if !defaulted.is_empty() {
+                    self.notes.push(format!(
+                        "add-qos-policy: interface {ifname} carries no bandwidthMbps ({}); the original's 100 Mbps default rates its HTB tree and its ingress policer",
+                        defaulted.join("/")
+                    ));
+                }
+                // The configured queues, in the fixed
+                // order, with every DSCP tag validated
+                // before any line is emitted for this
+                // interface (a bad tag fails the whole
+                // translation rather than leaving a
+                // half-rendered tree).
+                let mut configured: Vec<QueueCfg> = Vec::new();
+                for (prio, (queue, minor)) in QOS_QUEUE_CLASSES.iter().enumerate() {
+                    let Some(settings) = scheduling.and_then(|queues| queues.get(queue)) else {
+                        continue;
+                    };
+                    let dscp_tag = settings
+                        .get("dscpRewrite")
+                        .and_then(Value::as_str)
+                        .unwrap_or("CS0");
+                    let dscp = crate::vppgen::qos_dscp_value(dscp_tag).map_err(|err| {
+                        EdgeError::Invalid(format!("add-qos-policy policy {name}: {err}"))
+                    })?;
+                    let (limit, weight) = if *queue == "realtimeQueue" {
+                        (
+                            Some(
+                                settings
+                                    .get("bandwidthLimitPercent")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0),
+                            ),
+                            None,
+                        )
+                    } else {
+                        (
+                            None,
+                            Some(settings.get("weight").and_then(Value::as_u64).unwrap_or(0)),
+                        )
+                    };
+                    configured.push(QueueCfg {
+                        queue,
+                        minor: *minor,
+                        prio: prio as u32,
+                        dscp,
+                        limit,
+                        weight,
+                    });
+                }
+                if !configured.is_empty() {
+                    self.render_qos_htb(name, &ifname, tx_kbps, &configured);
+                }
+                // Ingress: the interface policer — the
+                // aggregate cap at the full RX rate,
+                // conforming traffic passes, the rest
+                // drops, with the original's burst rule
+                // (100 ms at the rate, floored at
+                // 128*2048 bytes; the same helper the
+                // VPP form's policer configs use).
+                let burst = crate::vppgen::policer_burst_size(rx_kbps * 125);
+                self.host_commands
+                    .push(format!("tc qdisc add dev {ifname} handle ffff: ingress"));
+                self.host_commands.push(format!(
+                    "tc filter add dev {ifname} parent ffff: protocol ip prio 1 u32 match u32 0 0 action police rate {rx_kbps}kbit burst {burst} conform-exceed drop"
+                ));
+                // The classification policer (the
+                // per-importance high/medium/low
+                // thresholds) has no kernel form: it
+                // colours traffic by rate band for a
+                // drop decision keyed on importance,
+                // which is classifier metadata, not a
+                // packet field (ED-11). Counted, as the
+                // VPP form counts its attach (patch 47).
+                classification_dropped += 1;
+                self.qos_tc_owner.insert(ifname, name.to_string());
+            }
+        }
+        if classification_dropped > 0 {
+            self.notes.push(format!(
+                "add-qos-policy: QoS is applied on the {} data plane as tc HTB trees, DSCP classification/marking and ingress policing (design 12.3), but {classification_dropped} classification policer(s) (the per-importance high/medium/low thresholds) are not applied — importance is traffic-identification metadata, not a packet field, so the colour-based drop has no kernel consumer (ED-11); the applied ingress policing is the interface cap at the full RX rate",
+                self.dataplane.as_str()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Renders one interface's egress HTB tree and its
+    /// classification/marking filters into
+    /// `host_commands` (see `add_qos_policy_kernel`).
+    /// The hierarchy is port → queues: the policy model
+    /// carries scheduling per (policy, WAN interface)
+    /// only, so the HQoS subport/pipe levels — runtime
+    /// structure of the original's scheduler, not
+    /// policy content — have nothing to render
+    /// (design 12.3).
+    fn render_qos_htb(
+        &mut self,
+        policy_name: &str,
+        ifname: &str,
+        tx_kbps: u64,
+        configured: &[QueueCfg],
+    ) {
+        // Rates. The realtime queue's limit-percent is
+        // both its guarantee and its cap (rate == ceil)
+        // and it is served first (prio 0): in the
+        // original's scheduler the realtime traffic
+        // class's rate is the limit percent of the pipe
+        // rate and the class is strict-priority. A
+        // limit of 0 is the translator's absent-field
+        // default and expresses no reservation: the
+        // class is rendered uncapped and the choice is
+        // noted (the original's own no-limit value is
+        // 100 — its revert path uses it).
+        // The data queues share the port rate by their
+        // WRR weights (rate = the weight's share, ceil
+        // = the port rate, so a queue can borrow idle
+        // capacity); weights that are all zero express
+        // nothing, so the configured data queues split
+        // the rate equally. A zero rate is floored at
+        // 1 kbit: HTB has no zero-rate class, and the
+        // floor is the smallest expressible share.
+        let total_weight: u64 = configured.iter().filter_map(|q| q.weight).sum();
+        let data_count = configured.iter().filter(|q| q.weight.is_some()).count() as u64;
+        let mut classes: Vec<(u32, u64, u64, u32)> = Vec::new();
+        for q in configured {
+            let (rate, ceil) = match (q.limit, q.weight) {
+                (Some(limit), _) if limit > 0 => {
+                    let rate = (tx_kbps * limit / 100).max(1);
+                    (rate, rate)
+                }
+                (Some(_), _) => (tx_kbps, tx_kbps),
+                (None, Some(weight)) if total_weight > 0 => {
+                    ((tx_kbps * weight / total_weight).max(1), tx_kbps)
+                }
+                (None, Some(_)) => ((tx_kbps / data_count.max(1)).max(1), tx_kbps),
+                (None, None) => unreachable!("a queue carries a limit or a weight"),
+            };
+            classes.push((q.minor, rate, ceil, q.prio));
+        }
+        if configured.iter().any(|q| q.limit == Some(0)) {
+            self.notes.push(format!(
+                "add-qos-policy: policy {policy_name} interface {ifname}: realtimeQueue carries no bandwidthLimitPercent; rendered uncapped at the port rate (the original's no-limit value is 100 percent)"
+            ));
+        }
+        // Unclassified traffic lands in the best-effort
+        // class when the policy configures one (the
+        // original uses bestEffortQueue as the default
+        // queue), else in the last configured queue in
+        // the fixed order.
+        let default_minor = configured
+            .iter()
+            .find(|q| q.queue == "bestEffortQueue")
+            .or_else(|| configured.last())
+            .map(|q| q.minor)
+            .expect("at least one queue is configured");
+        self.host_commands.push(format!(
+            "tc qdisc add dev {ifname} root handle 1: htb default {default_minor}"
+        ));
+        self.host_commands.push(format!(
+            "tc class add dev {ifname} parent 1: classid 1:1 htb rate {tx_kbps}kbit ceil {tx_kbps}kbit"
+        ));
+        for (minor, rate, ceil, prio) in &classes {
+            self.host_commands.push(format!(
+                "tc class add dev {ifname} parent 1:1 classid 1:{minor} htb rate {rate}kbit ceil {ceil}kbit prio {prio}"
+            ));
+        }
+        // Classification and marking: a packet's DSCP
+        // selects its queue — the queue's rewrite value
+        // is its classification key, which makes the
+        // tree a self-consistent DiffServ edge — and
+        // the pedit action asserts that DSCP on egress
+        // (the model's marking element), ECN bits
+        // retained. A DSCP shared by several queues
+        // classifies into the first of them in the
+        // fixed order; the shadowed queues are counted
+        // in a note, not silently unreachable.
+        let mut seen_dscp: Vec<u8> = Vec::new();
+        let mut shadowed: Vec<&str> = Vec::new();
+        let mut filter_prio = 0u32;
+        for q in configured {
+            if seen_dscp.contains(&q.dscp) {
+                shadowed.push(q.queue);
+                continue;
+            }
+            seen_dscp.push(q.dscp);
+            filter_prio += 1;
+            self.host_commands.push(format!(
+                "tc filter add dev {ifname} parent 1: protocol ip prio {filter_prio} u32 match ip dsfield {} 0xfc flowid 1:{} action pedit ex munge ip dsfield set {} retain 0x3",
+                q.dscp << 2, q.minor, q.dscp
+            ));
+        }
+        if !shadowed.is_empty() {
+            self.notes.push(format!(
+                "add-qos-policy: policy {policy_name} interface {ifname}: {} queue(s) ({}) share a DSCP value with an earlier queue; classification reaches the first queue only",
+                shadowed.len(),
+                shadowed.join(", ")
+            ));
+        }
+    }
+
     /// `add-multilink-policy`: each rule becomes a
     /// classification ACL plus an ABF-style policy over
     /// path labels, in the plan's API section. (The
@@ -4500,17 +4854,26 @@ pub fn translate_with_options(
     // pass so the verb order in the set does not
     // matter (the original reads it from its stored
     // device config, which is order-free the same way).
+    // The TX figure feeds the kernel-family HTB tree
+    // rates (ED-07) and is collected alongside.
     for request in requests {
         if request.get("message").and_then(Value::as_str) == Some("add-interface") {
             let params = request.get("params").cloned().unwrap_or(Value::Null);
-            if let (Ok(dev_id), Some(rx)) = (
-                str_field(&params, "dev_id"),
-                params
-                    .get("bandwidthMbps")
-                    .and_then(|bandwidth| bandwidth.get("rx"))
-                    .and_then(Value::as_u64),
-            ) {
+            let Ok(dev_id) = str_field(&params, "dev_id") else {
+                continue;
+            };
+            let bandwidth = params.get("bandwidthMbps");
+            if let Some(rx) = bandwidth
+                .and_then(|bandwidth| bandwidth.get("rx"))
+                .and_then(Value::as_u64)
+            {
                 translator.iface_rx_mbps.insert(dev_id.to_string(), rx);
+            }
+            if let Some(tx) = bandwidth
+                .and_then(|bandwidth| bandwidth.get("tx"))
+                .and_then(Value::as_u64)
+            {
+                translator.iface_tx_mbps.insert(dev_id.to_string(), tx);
             }
         }
     }
@@ -4546,8 +4909,20 @@ pub fn translate_with_options(
             "remove-firewall-policy" | "remove-lan-nat-policy" => translator.notes.push(format!(
                 "{verb}: teardown is derived from the previous plan by the applier"
             )),
-            "add-qos-traffic-map" => translator.add_qos_traffic_map(&params),
-            "add-qos-policy" => translator.add_qos_policy(&params, names)?,
+            "add-qos-traffic-map" => {
+                if translator.dataplane.uses_vpp() {
+                    translator.add_qos_traffic_map(&params)
+                } else {
+                    translator.add_qos_traffic_map_kernel(&params)
+                }
+            }
+            "add-qos-policy" => {
+                if translator.dataplane.uses_vpp() {
+                    translator.add_qos_policy(&params, names)?
+                } else {
+                    translator.add_qos_policy_kernel(&params, names)?
+                }
+            }
             "add-multilink-policy" => translator.add_multilink_policy(&params)?,
             "remove-qos-policy" | "remove-qos-traffic-map" => translator.notes.push(format!(
                 "{verb}: teardown is derived from the previous plan by the applier"
@@ -5405,6 +5780,245 @@ mod tests {
                 .notes
                 .iter()
                 .any(|note| note.contains("carries no bandwidthMbps")),
+            "{:?}",
+            plan.notes
+        );
+    }
+
+    /// The tc lines of a plan, in order (the kernel
+    /// rendering's subsequence of `host_commands`).
+    fn tc_lines(plan: &EdgePlan) -> Vec<String> {
+        plan.host_commands
+            .iter()
+            .filter(|line| line.starts_with("tc "))
+            .cloned()
+            .collect()
+    }
+
+    #[test]
+    fn translates_qos_policy_to_tc_on_the_kernel_plane() {
+        // ED-07 (design 12.3): on the kernel plane the
+        // QoS policy renders as an HTB tree + DSCP
+        // filters + an ingress policer, from the
+        // configured bandwidths (tx 300 / rx 200 Mbps).
+        // The weights are the backend default policy's
+        // 40/30/20/10.
+        let names = HashMap::from([("pci:0000:00:08.0".to_string(), "eth1".to_string())]);
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": "pci:0000:00:08.0", "deviceType": "dpdk", "type": "WAN",
+                "dhcp": "no", "addr": "203.0.113.2/30", "addr6": "",
+                "bandwidthMbps": {"tx": 300, "rx": 200}
+            }}),
+            json!({"entity": "agent", "message": "add-qos-traffic-map", "params": {
+                "telephony": {"low": "bestEffortQueue", "medium": "standardSelectQueue", "high": "realtimeQueue"},
+                "default": {"low": "bestEffortQueue", "medium": "standardSelectQueue", "high": "primeSelectQueue"}
+            }}),
+            json!({"entity": "agent", "message": "add-qos-policy", "params": {
+                "policies": [{
+                    "name": "gold", "interfaces": ["pci:0000:00:08.0"],
+                    "inbound": {"policerBandwidthLimitPercent": {"high": 90, "medium": 70, "low": 50}},
+                    "outbound": {"scheduling": {
+                        "realtimeQueue": {"bandwidthLimitPercent": 30, "dscpRewrite": "EF"},
+                        "controlSignalingQueue": {"weight": 40, "dscpRewrite": "CS6"},
+                        "primeSelectQueue": {"weight": 30, "dscpRewrite": "AF41"},
+                        "standardSelectQueue": {"weight": 20, "dscpRewrite": "AF21"},
+                        "bestEffortQueue": {"weight": 10, "dscpRewrite": "CS0"}
+                    }}
+                }]
+            }}),
+        ];
+        let plan = translate_with_options(&requests, &names, ControlPlane::Frr, DataPlane::Kernel)
+            .unwrap();
+        assert!(plan.vpp_api.is_empty(), "{:?}", plan.vpp_api);
+        assert_eq!(
+            tc_lines(&plan),
+            vec![
+                "tc qdisc add dev eth1 root handle 1: htb default 14",
+                "tc class add dev eth1 parent 1: classid 1:1 htb rate 300000kbit ceil 300000kbit",
+                "tc class add dev eth1 parent 1:1 classid 1:10 htb rate 90000kbit ceil 90000kbit prio 0",
+                "tc class add dev eth1 parent 1:1 classid 1:11 htb rate 120000kbit ceil 300000kbit prio 1",
+                "tc class add dev eth1 parent 1:1 classid 1:12 htb rate 90000kbit ceil 300000kbit prio 2",
+                "tc class add dev eth1 parent 1:1 classid 1:13 htb rate 60000kbit ceil 300000kbit prio 3",
+                "tc class add dev eth1 parent 1:1 classid 1:14 htb rate 30000kbit ceil 300000kbit prio 4",
+                "tc filter add dev eth1 parent 1: protocol ip prio 1 u32 match ip dsfield 184 0xfc flowid 1:10 action pedit ex munge ip dsfield set 46 retain 0x3",
+                "tc filter add dev eth1 parent 1: protocol ip prio 2 u32 match ip dsfield 192 0xfc flowid 1:11 action pedit ex munge ip dsfield set 48 retain 0x3",
+                "tc filter add dev eth1 parent 1: protocol ip prio 3 u32 match ip dsfield 136 0xfc flowid 1:12 action pedit ex munge ip dsfield set 34 retain 0x3",
+                "tc filter add dev eth1 parent 1: protocol ip prio 4 u32 match ip dsfield 72 0xfc flowid 1:13 action pedit ex munge ip dsfield set 18 retain 0x3",
+                "tc filter add dev eth1 parent 1: protocol ip prio 5 u32 match ip dsfield 0 0xfc flowid 1:14 action pedit ex munge ip dsfield set 0 retain 0x3",
+                "tc qdisc add dev eth1 handle ffff: ingress",
+                "tc filter add dev eth1 parent ffff: protocol ip prio 1 u32 match u32 0 0 action police rate 200000kbit burst 2500000 conform-exceed drop",
+            ]
+        );
+        // The two counted degradations, and no
+        // bandwidth defaulting (both figures were
+        // configured).
+        assert!(
+            plan.notes
+                .iter()
+                .any(|note| note.contains("6 traffic-map entries are not generated")),
+            "{:?}",
+            plan.notes
+        );
+        assert!(
+            plan.notes
+                .iter()
+                .any(|note| note.contains("1 classification policer(s)")),
+            "{:?}",
+            plan.notes
+        );
+        assert!(
+            !plan
+                .notes
+                .iter()
+                .any(|note| note.contains("carries no bandwidthMbps")),
+            "{:?}",
+            plan.notes
+        );
+    }
+
+    #[test]
+    fn translates_qos_policy_to_tc_with_defaults_and_shadowing() {
+        // No bandwidthMbps (the 100 Mbps default rates
+        // both directions, disclosed), a realtime queue
+        // without a limit (rendered uncapped, noted),
+        // and two queues sharing DSCP CS0 (the second
+        // is shadowed for classification, noted; its
+        // class still exists and is the HTB default).
+        let names = HashMap::from([("pci:0000:00:08.0".to_string(), "eth1".to_string())]);
+        let requests = vec![
+            wan_interface(),
+            json!({"entity": "agent", "message": "add-qos-policy", "params": {
+                "policies": [{
+                    "name": "gold", "interfaces": ["pci:0000:00:08.0"],
+                    "outbound": {"scheduling": {
+                        "realtimeQueue": {"dscpRewrite": "CS0"},
+                        "bestEffortQueue": {"weight": 10, "dscpRewrite": "CS0"}
+                    }}
+                }]
+            }}),
+        ];
+        let plan = translate_with_options(&requests, &names, ControlPlane::Frr, DataPlane::Kernel)
+            .unwrap();
+        assert_eq!(
+            tc_lines(&plan),
+            vec![
+                "tc qdisc add dev eth1 root handle 1: htb default 14",
+                "tc class add dev eth1 parent 1: classid 1:1 htb rate 100000kbit ceil 100000kbit",
+                "tc class add dev eth1 parent 1:1 classid 1:10 htb rate 100000kbit ceil 100000kbit prio 0",
+                "tc class add dev eth1 parent 1:1 classid 1:14 htb rate 100000kbit ceil 100000kbit prio 4",
+                "tc filter add dev eth1 parent 1: protocol ip prio 1 u32 match ip dsfield 0 0xfc flowid 1:10 action pedit ex munge ip dsfield set 0 retain 0x3",
+                "tc qdisc add dev eth1 handle ffff: ingress",
+                "tc filter add dev eth1 parent ffff: protocol ip prio 1 u32 match u32 0 0 action police rate 100000kbit burst 1250000 conform-exceed drop",
+            ]
+        );
+        for needle in [
+            "carries no bandwidthMbps (rx/tx)",
+            "realtimeQueue carries no bandwidthLimitPercent",
+            "1 queue(s) (bestEffortQueue) share a DSCP value",
+            "1 classification policer(s)",
+        ] {
+            assert!(
+                plan.notes.iter().any(|note| note.contains(needle)),
+                "{needle} missing in {:?}",
+                plan.notes
+            );
+        }
+    }
+
+    #[test]
+    fn qos_policy_kernel_rejects_an_unknown_dscp_tag() {
+        let names = HashMap::from([("pci:0000:00:08.0".to_string(), "eth1".to_string())]);
+        let requests = vec![
+            wan_interface(),
+            json!({"entity": "agent", "message": "add-qos-policy", "params": {
+                "policies": [{
+                    "name": "gold", "interfaces": ["pci:0000:00:08.0"],
+                    "outbound": {"scheduling": {
+                        "realtimeQueue": {"bandwidthLimitPercent": 30, "dscpRewrite": "BOGUS"}
+                    }}
+                }]
+            }}),
+        ];
+        let err = translate_with_options(&requests, &names, ControlPlane::Frr, DataPlane::Kernel)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("unknown DSCP tag `BOGUS`"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn qos_policy_cradle_renders_tc_and_the_first_policy_owns_the_tree() {
+        // Cradle planes get the same tc rendering as
+        // kernel planes (the tree lives on the host
+        // interfaces), and a second policy naming the
+        // same interface is counted, not merged.
+        let names = HashMap::from([("pci:0000:00:08.0".to_string(), "eth1".to_string())]);
+        let requests = vec![
+            wan_interface(),
+            json!({"entity": "agent", "message": "add-qos-policy", "params": {
+                "policies": [
+                    {"name": "gold", "interfaces": ["pci:0000:00:08.0"],
+                     "outbound": {"scheduling": {
+                         "bestEffortQueue": {"weight": 10, "dscpRewrite": "CS0"}
+                     }}},
+                    {"name": "silver", "interfaces": ["pci:0000:00:08.0"],
+                     "outbound": {"scheduling": {
+                         "realtimeQueue": {"bandwidthLimitPercent": 50, "dscpRewrite": "EF"}
+                     }}}
+                ]
+            }}),
+        ];
+        let plan =
+            translate_with_options(&requests, &names, ControlPlane::ZebraRs, DataPlane::Cradle)
+                .unwrap();
+        assert!(!plan.system_config.is_empty());
+        let lines = tc_lines(&plan);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "tc qdisc add dev eth1 root handle 1: htb default 14"),
+            "{lines:?}"
+        );
+        // Silver's realtime class was not rendered.
+        assert!(!lines.iter().any(|line| line.contains("1:10")), "{lines:?}");
+        assert!(
+            plan.notes.iter().any(|note| note
+                .contains("policy silver interface eth1: not rendered")
+                && note.contains("policy gold")),
+            "{:?}",
+            plan.notes
+        );
+    }
+
+    #[test]
+    fn multilink_policy_stays_notes_on_the_kernel_plane() {
+        // ED-07's narrowed remainder: multilink has no
+        // kernel form yet (the design proposal is in
+        // phase5-design 12.3); its plan lines are
+        // counted in the notes, never silently dropped,
+        // and no tc state is rendered for it.
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-multilink-policy", "params": {
+                "id": "mlp1",
+                "rules": [{
+                    "id": "mlr1", "priority": 10,
+                    "classification": {"prefix": {"ip": "10.50.0.0/16", "ports": "", "protocols": []}},
+                    "apply-on-wan-rx": false, "override-default-route": true,
+                    "action": {"links": ["label-a", "label-b"], "fallback": "by-destination", "order": "priority"}
+                }]
+            }}),
+        ];
+        let plan =
+            translate_with_options(&requests, &names(), ControlPlane::Frr, DataPlane::Kernel)
+                .unwrap();
+        assert!(plan.vpp_api.is_empty());
+        assert!(tc_lines(&plan).is_empty(), "{:?}", plan.host_commands);
+        assert!(
+            plan.notes
+                .iter()
+                .any(|note| note.contains("VPP API operations not generated")),
             "{:?}",
             plan.notes
         );

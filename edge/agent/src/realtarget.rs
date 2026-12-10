@@ -62,7 +62,9 @@
 //! plan (the trait's licence, as the FileTarget and
 //! MultilinkTarget already do); only `host_commands` are
 //! applied/retracted line by line, through
-//! [`invert_host_command`] and an nft flush-and-rebuild.
+//! [`invert_host_command`], an nft flush-and-rebuild, and
+//! a tc teardown-and-rebuild (the kernel-family QoS
+//! trees, ED-07 / design 12.3).
 //!
 //! Everything external goes through two seams —
 //! [`CommandRunner`] for processes and [`VppApiOps`] for
@@ -1872,16 +1874,37 @@ pub fn is_nft_line(line: &str) -> bool {
     line.split_whitespace().next() == Some("nft")
 }
 
+/// Whether a `host_commands` line is a traffic-control
+/// line (the kernel-family QoS rendering, ED-07 /
+/// design 12.3). Like the nft lines, tc lines are
+/// rebuild-managed: a qdisc tree is a unit, so any tc
+/// change tears the managed roots down and rebuilds
+/// them from the resulting plan rather than inverting
+/// lines one by one.
+pub fn is_tc_line(line: &str) -> bool {
+    line.split_whitespace().next() == Some("tc")
+}
+
+/// The interface a tc line addresses (the token after
+/// `dev`), for teardown bookkeeping.
+fn tc_interface_name(line: &str) -> Option<String> {
+    let toks: Vec<&str> = line.split_whitespace().collect();
+    toks.windows(2)
+        .find(|pair| pair[0] == "dev")
+        .map(|pair| pair[1].to_string())
+}
+
 /// The mechanical inverse of one `host_commands` line,
 /// for delta retraction:
 ///
 /// - `Ok(Some(argv))` — run this to undo the line;
-/// - `Ok(None)` — an nft line: the caller flush-and-
-///   rebuilds the table from the resulting plan;
+/// - `Ok(None)` — a rebuild-managed line (nft or tc):
+///   the caller rebuilds that family from the
+///   resulting plan;
 /// - `Err` — no mechanical inverse exists (the spec of
 ///   what was created is gone); the engine escalates.
 pub fn invert_host_command(line: &str) -> Result<Option<Vec<String>>, String> {
-    if is_nft_line(line) {
+    if is_nft_line(line) || is_tc_line(line) {
         return Ok(None);
     }
     let toks = split_argv(line)?;
@@ -2353,7 +2376,56 @@ impl RealTarget {
         ))
     }
 
+    /// Tears down the tc state this target manages on
+    /// the given interfaces: the root qdisc (the HTB
+    /// tree) and the ingress qdisc (the policer), the
+    /// two roots the kernel-family QoS rendering
+    /// (ED-07) creates. A root that is not there is
+    /// success (the rebuild that follows installs the
+    /// resulting plan's trees from a clean slate, which
+    /// is also what makes a full re-apply converge
+    /// changed rates instead of tolerating them as
+    /// "File exists").
+    fn teardown_tc(
+        &mut self,
+        interfaces: &std::collections::BTreeSet<String>,
+    ) -> Result<(), String> {
+        for interface in interfaces {
+            for argv in [
+                vec!["tc", "qdisc", "del", "dev", interface.as_str(), "root"],
+                vec!["tc", "qdisc", "del", "dev", interface.as_str(), "ingress"],
+            ] {
+                let output = self.run(&argv)?;
+                let combined = format!("{}{}", output.stdout, output.stderr);
+                if !output.success
+                    && !combined.contains("No such file")
+                    && !combined.contains("does not exist")
+                    && !combined.contains("Cannot find device")
+                {
+                    return Err(format!(
+                        "tc teardown on {interface} failed: {}",
+                        output.stderr.trim()
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn exec_host_commands(&mut self, lines: &[String]) -> Result<(), String> {
+        // tc lines are rebuild-managed (see
+        // `is_tc_line`): a full apply first tears the
+        // managed roots down, so the trees below are
+        // built from a clean slate and changed rates
+        // actually take effect.
+        let tc_interfaces: std::collections::BTreeSet<String> = lines
+            .iter()
+            .filter(|line| is_tc_line(line))
+            .filter_map(|line| tc_interface_name(line))
+            .collect();
+        if !tc_interfaces.is_empty() {
+            self.teardown_tc(&tc_interfaces)?;
+        }
         for line in lines {
             let argv = split_argv(line)?;
             self.run_host_argv(&argv, line)?;
@@ -2393,17 +2465,53 @@ impl RealTarget {
                 self.run_host_argv(&argv, line)?;
             }
         }
+        // tc lines are rebuild-managed the same way
+        // (ED-07): any tc line added or retracted tears
+        // the managed roots down — on every interface
+        // the old or the resulting plan names — and
+        // rebuilds them from the resulting plan. A
+        // changed rate therefore takes effect, which a
+        // line-by-line apply could not do (`tc class
+        // add` on an existing class is a tolerated
+        // "File exists" that changes nothing).
+        let tc_touched = apply
+            .host_commands
+            .iter()
+            .chain(retract.host_commands.iter())
+            .any(|line| is_tc_line(line));
+        if tc_touched {
+            let mut interfaces: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
+            for line in retract
+                .host_commands
+                .iter()
+                .chain(resulting.host_commands.iter())
+                .filter(|line| is_tc_line(line))
+            {
+                if let Some(interface) = tc_interface_name(line) {
+                    interfaces.insert(interface);
+                }
+            }
+            self.teardown_tc(&interfaces)?;
+            for line in resulting.host_commands.iter().filter(|l| is_tc_line(l)) {
+                let argv = split_argv(line)?;
+                self.run_host_argv(&argv, line)?;
+            }
+        }
         for line in &retract.host_commands {
-            if is_nft_line(line) {
-                continue; // handled by the rebuild above
+            if is_nft_line(line) || is_tc_line(line) {
+                continue; // handled by the rebuilds above
             }
             match invert_host_command(line)? {
                 Some(argv) => self.run_host_argv(&argv, line)?,
-                None => unreachable!("nft lines returned above"),
+                None => unreachable!("rebuild-managed lines returned above"),
             }
         }
         for line in &apply.host_commands {
             if nft_retract && is_nft_line(line) {
+                continue; // already rebuilt from the resulting plan
+            }
+            if tc_touched && is_tc_line(line) {
                 continue; // already rebuilt from the resulting plan
             }
             let argv = split_argv(line)?;
@@ -3260,6 +3368,12 @@ mod tests {
         );
         // nft lines are the flush-and-rebuild case.
         assert_eq!(inv("nft add table ip reflexion"), None);
+        // tc lines are the teardown-and-rebuild case
+        // (ED-07), likewise without a line inverse.
+        assert_eq!(
+            inv("tc qdisc add dev eth1 root handle 1: htb default 14"),
+            None
+        );
         // No mechanical inverse: the created thing's spec
         // is not in the line.
         assert!(invert_host_command("ip link del fwvx1").is_err());
@@ -3331,6 +3445,175 @@ mod tests {
             joined
                 .iter()
                 .any(|c| c == "ip address add 10.0.0.1/24 dev eth0"),
+            "{joined:?}"
+        );
+    }
+
+    #[test]
+    fn delta_tc_change_tears_down_and_rebuilds_from_the_resulting_plan() {
+        // ED-07: tc lines are rebuild-managed. A delta
+        // that changes a class rate must tear the tree
+        // down and rebuild it from the resulting plan —
+        // a line-by-line apply would run `tc class add`
+        // against the existing class, a tolerated
+        // "File exists" that changes nothing.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner::default();
+        let mut target = make_target(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::Kernel,
+        );
+        let tree = |rate: u64| -> Vec<String> {
+            vec![
+                "tc qdisc add dev eth1 root handle 1: htb default 14".to_string(),
+                format!(
+                    "tc class add dev eth1 parent 1:1 classid 1:14 htb rate {rate}kbit ceil 100000kbit prio 4"
+                ),
+                "tc qdisc add dev eth1 handle ffff: ingress".to_string(),
+            ]
+        };
+        let resulting = EdgePlan {
+            dataplane: DataPlane::Kernel,
+            host_commands: tree(30000),
+            ..Default::default()
+        };
+        let apply = EdgePlan {
+            dataplane: DataPlane::Kernel,
+            host_commands: vec![tree(30000)[1].clone()],
+            ..Default::default()
+        };
+        let retract = EdgePlan {
+            dataplane: DataPlane::Kernel,
+            host_commands: vec![tree(20000)[1].clone()],
+            ..Default::default()
+        };
+        target.apply_delta(&apply, &retract, &resulting).unwrap();
+        let calls = runner.calls();
+        let joined: Vec<String> = calls.iter().map(|(argv, _)| argv.join(" ")).collect();
+        // Teardown of both roots precedes the rebuild,
+        // and every resulting tc line ran exactly once
+        // (the apply set's class line was not run a
+        // second time).
+        let pos = |needle: &str| {
+            joined
+                .iter()
+                .position(|call| call == needle)
+                .unwrap_or_else(|| panic!("{needle} missing in {joined:?}"))
+        };
+        assert!(
+            pos("tc qdisc del dev eth1 root")
+                < pos("tc qdisc add dev eth1 root handle 1: htb default 14"),
+            "{joined:?}"
+        );
+        assert!(
+            pos("tc qdisc del dev eth1 ingress")
+                < pos("tc qdisc add dev eth1 handle ffff: ingress"),
+            "{joined:?}"
+        );
+        assert_eq!(
+            joined
+                .iter()
+                .filter(|call| call.contains("tc class add"))
+                .count(),
+            1,
+            "{joined:?}"
+        );
+        assert!(
+            joined.iter().any(|call| call.contains("rate 30000kbit")),
+            "{joined:?}"
+        );
+        assert!(
+            !joined.iter().any(|call| call.contains("rate 20000kbit")),
+            "{joined:?}"
+        );
+    }
+
+    #[test]
+    fn delta_tc_removal_tears_down_without_rebuilding() {
+        // The policy left the plan: the delta retracts
+        // tc lines and applies none, so the roots are
+        // torn down and nothing is rebuilt.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner::default();
+        let mut target = make_target(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::Kernel,
+        );
+        let resulting = EdgePlan {
+            dataplane: DataPlane::Kernel,
+            ..Default::default()
+        };
+        let retract = EdgePlan {
+            dataplane: DataPlane::Kernel,
+            host_commands: vec![
+                "tc qdisc add dev eth1 root handle 1: htb default 14".to_string(),
+                "tc qdisc add dev eth1 handle ffff: ingress".to_string(),
+            ],
+            ..Default::default()
+        };
+        target
+            .apply_delta(&EdgePlan::default(), &retract, &resulting)
+            .unwrap();
+        let calls = runner.calls();
+        let joined: Vec<String> = calls.iter().map(|(argv, _)| argv.join(" ")).collect();
+        assert_eq!(
+            joined,
+            vec![
+                "tc qdisc del dev eth1 root".to_string(),
+                "tc qdisc del dev eth1 ingress".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn full_apply_tears_tc_down_before_building() {
+        // A full (re-)apply builds the trees from a
+        // clean slate, so changed rates take effect
+        // instead of being tolerated as "File exists".
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner::default();
+        let mut target = make_target(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::Kernel,
+        );
+        let plan = EdgePlan {
+            dataplane: DataPlane::Kernel,
+            host_commands: vec![
+                "ip address add 203.0.113.2/30 dev eth1".to_string(),
+                "tc qdisc add dev eth1 root handle 1: htb default 14".to_string(),
+            ],
+            ..Default::default()
+        };
+        target.apply_full(&plan).unwrap();
+        let calls = runner.calls();
+        let joined: Vec<String> = calls.iter().map(|(argv, _)| argv.join(" ")).collect();
+        let pos = |needle: &str| {
+            joined
+                .iter()
+                .position(|call| call == needle)
+                .unwrap_or_else(|| panic!("{needle} missing in {joined:?}"))
+        };
+        assert!(
+            pos("tc qdisc del dev eth1 root")
+                < pos("tc qdisc add dev eth1 root handle 1: htb default 14"),
+            "{joined:?}"
+        );
+        // The teardown names only interfaces the plan
+        // carries tc lines for: the addressing line's
+        // interface is the same one here, so no second
+        // teardown appears.
+        assert_eq!(
+            joined
+                .iter()
+                .filter(|call| call.starts_with("tc qdisc del"))
+                .count(),
+            2,
             "{joined:?}"
         );
     }

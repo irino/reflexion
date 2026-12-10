@@ -84,7 +84,13 @@ stays at 3 and the total at 36. Patch 59 (2026-12-09)
 closed AG-10 (the connection-recovery watchdog,
 implemented as a rollback to the previous applied
 configuration through the sync engine — see the
-appendix), so Agent drops to 2 and the total to 35. The item that gates almost everything else on the
+appendix), so Agent drops to 2 and the total to 35.
+Patch 60 (2026-12-09) resolved ED-07's QoS half (the
+tc HTB mapping for the kernel/cradle planes — see the
+narrowed entry) and recorded the precise
+kernel-multilink design proposal in phase5-design
+§12.3, so ED-07 stays open, narrowed to multilink,
+and the total stays at 35. The item that gates almost everything else on the
 edge side was **ED-01** (no generic real PlanTarget), resolved by
 patch 39 — what remains on the edge side is its live execution on
 the VM, **ED-02**.
@@ -209,17 +215,35 @@ the VM, **ED-02**.
 - Unblocks: One Edge Ansible run with `edge_control_plane=zebrars` on the VM.
 - Confidence: high.
 
-### ED-07 — Kernel dataplane: QoS and multilink are notes-only
-- Missing: On `kernel` (and `cradle`) planes, QoS policies and multilink policies are not rendered
-  at all — the translator counts the un-generated lines into plan `notes`. No `tc` mapping exists.
-  The QoS part of the scope explicitly includes **QoS hierarchical scheduling for the Kernel and
-  Cradle planes via tc HTB, as the designated equivalent of the original's HQoS for
-  non-VPP+DPDK planes** (maintainer decision 2026-12-08; future implementation candidate,
-  not a won't-do). The VPP+AF-XDP plane is not part of this scope: it shares the VPP-side
+### ED-07 — Kernel dataplane: multilink policies are notes-only (QoS rendered as tc HTB since patch 60)
+- Resolved half (patch 60, 2026-12-09): QoS on `kernel`/`cradle` planes is rendered as host `tc`
+  commands (phase5-design §12.3), implementing the maintainer decision of 2026-12-08 that **QoS
+  hierarchical scheduling for the Kernel and Cradle planes via tc HTB is the designated equivalent
+  of the original's HQoS for non-VPP+DPDK planes**: an egress HTB tree per WAN interface (port class
+  at the TX rate; the five queues as leaf classes — realtime rate=ceil=limit-percent of TX, data
+  queues' rates from their WRR weights with ceil at the port rate), DSCP classification filters with
+  pedit marking, and an ingress policer capping the interface at its RX rate. The pieces with no
+  kernel equivalent are counted in plan notes, in patch 47's discipline: the traffic map and the
+  classification policer's per-importance thresholds (traffic-identification metadata, ED-11). tc
+  lines converge by teardown-and-rebuild in the real target (a changed rate must take effect; `tc
+  class add` on an existing class is a tolerated no-op). Live tc execution is unverifiable in this
+  environment (no cap_net_admin) — rendering plus fake-runner verification is the boundary; live
+  confirmation joins ED-02. The VPP+AF-XDP plane was not part of this scope: it shares the VPP-side
   QoS degradation of patch 47.
-- Evidence: phase5-design §12 "the remaining unsupported items (QoS, multilink) are made explicit in the notes as a count of the lines not generated"; §12.1 "remaining unsupported: QoS/multilink (the mapping to tc is designed separately)"; §11.8 (the HQoS analysis and the judgment-changing conditions, which cross-reference this entry); `docs/user-guide.md` §4.2/§5.3; `docs/architecture.md` §6.
-- Why deferred: tc mapping needs its own design; VPP planes were the priority base.
-- Unblocks: A design + implementation slice for tc (HTB for the QoS hierarchy — subport/pipe/queue equivalents — plus the remaining mapping, e.g. CAKE where it fits), if kernel-plane feature parity is wanted.
+- Missing (the remaining scope): multilink policies on kernel/cradle planes are still not rendered
+  — the translator counts their lines into plan `notes`. No route-level steering exists.
+- Evidence: phase5-design §12.3 (the tc mapping, and the precise kernel-multilink proposal recorded
+  there); `edge/agent/src/edge.rs` `add_qos_policy_kernel` / `render_qos_htb`;
+  `edge/agent/src/realtarget.rs` (the tc teardown-and-rebuild); `docs/user-guide.md` §4.2/§5.3;
+  `docs/architecture.md` §6.
+- Why deferred: The kernel multilink form is route-level steering, and three of its properties are
+  maintainer decisions, not implementation details (design §12.3): routing authority (agent-owned
+  `ip rule`s and dedicated tables beside the routing daemon's declarative model, with a
+  priority/table allocation policy), the meaning of the `load-balancing` group order at route level
+  (ECMP is a different mechanism with different semantics), and the un-expressible `wan-rx` attach —
+  plus the fail-safe design for a resident steering loop on the forwarding path.
+- Unblocks: A maintainer decision on the §12.3 proposal (accepting those points, with the wan-rx
+  degradation noted), then the steering-target slice the proposal describes.
 - Confidence: high.
 
 ### ED-08 — Cradle dataplane: only enablement is wired; no SRv6/EVPN/tunnel verb wiring
@@ -476,7 +500,7 @@ Do not re-add these. Each was closed by a later PLAN section / verify-full evide
 | FRR→VPP transfer mechanism unknown | PLAN §5.32 (VPPSB tap-inject in the original; linux-cp adopted) |
 | zebra-rs route installation method / SRv6 concern scoping | PLAN §5.32 (plain netlink confirmed) + §5.33 (SRv6 deferred by decision — ED-09) |
 | Control-plane / dataplane selectability | PLAN §5.50–§5.52 (implemented: FRR/zebra-rs × kernel/cradle/AF-XDP/DPDK) |
-| Kernel-plane translator (VXLAN/GRE+xfrm, nftables) "not implemented" | PLAN §5.52(1) (implemented; only QoS/multilink/ikev2 remain notes — ED-07/ED-10) |
+| Kernel-plane translator (VXLAN/GRE+xfrm, nftables) "not implemented" | PLAN §5.52(1) (implemented; QoS rendered as tc HTB since patch 60 — only multilink/ikev2 remain notes — ED-07/ED-10) |
 | zebra-rs distribution form (".deb from releases") | PLAN §5.52(3) (corrected: flat apt repo; playbook rewritten — end-to-end apt run remains ED-05) |
 | Multilink D1–D5 "not started" at each stage; score mode | PLAN 2026-12-04 notes (D1–D5 implemented and live-verified to the sandbox limit; score mode *dropped by decision*, SLA-only — not an open item) |
 | Licensing layout; api-client AGPL→Apache change; `reference/` provenance README | PLAN 2026-12-04 licensing note; `LICENSING.md` (the golden-master question it left open was PP-01, resolved 2026-12-06 — see below) |
