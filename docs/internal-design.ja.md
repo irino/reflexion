@@ -429,10 +429,9 @@ Dioxus アプリケーションで、最初の仕事は **基準クライアン�
   拒否します。ここに明示的なゲートはありません。状態
   ディレクトリのパーミッションが支配し、playbook の
   インストールでは実質同じことになります。
-- **欠けているサブシステム。** 接続回復 netplan
-  ウォッチドッグはありません（AG-10）。それを対象と
-  するオプションとコマンドは、黙って無視せず
-  「適用不可」と報告します。LTE/WiFi の所有は別の
+- **欠けているサブシステム。** この節については残りは
+  ありません: 接続回復ウォッチドッグは存在します
+  （AG-10。下記「接続回復」参照）。LTE/WiFi の所有は別の
   理由で不在です — 設計によるもの（AG-08、
   2026-12-09 決定）: モデムと WiFi の制御はカーネル
   に委任し、agent はモデムツールを持ちません
@@ -453,7 +452,7 @@ Dioxus アプリケーションで、最初の仕事は **基準クライアン�
 | 原典 | reflexion |
 | --- | --- |
 | `version` — パッケージ済み版数ファイルからのコンポーネント表 | `version` — 同じ表形式。コンポーネントはホストから実測（`vppctl version`、`vtysh show version`、os-release）するため、表が実態とずれません |
-| `daemon [-c fwagent_conf.yaml] [-d debug_conf.yaml]` — デーモン＋Pyro RPC サービス＋接続ウォッチドッグ | `daemon`（`run` の別名）。`-c`/`-d` は読む（AG-07、下記「デーモン設定ファイル」参照）: 等価物のある設定は適用し（`agent.server`、`agent.uuid`、チャンク間隔、`daemon.standalone`、`agent.requests.ignored`）、現状と同一の状態を要求する設定は注記つきで受理し、それ以外は設定名と理由を挙げて起動失敗 — 黙って落とす設定はない。Pyro RPC サービス自体は再現しない（状態ディレクトリ＋停止フラグ＋systemd の構成は不変） |
+| `daemon [-c fwagent_conf.yaml] [-d debug_conf.yaml]` — デーモン＋Pyro RPC サービス＋接続ウォッチドッグ | `daemon`（`run` の別名）。`-c`/`-d` は読む（AG-07、下記「デーモン設定ファイル」参照）: 等価物のある設定は適用し（`agent.server`、`agent.uuid`、チャンク間隔、`daemon.standalone`、`agent.requests.ignored`、接続ウォッチドッグの2設定）、現状と同一の状態を要求する設定は注記つきで受理し、それ以外は設定名と理由を挙げて起動失敗 — 黙って落とす設定はない。Pyro RPC サービス自体は再現しない（状態ディレクトリ＋停止フラグ＋systemd の構成は不変） |
 | `start [-r] [-a]` — RPC: （再）接続、任意でルータ／アプリケーション開始 | `start` — 停止フラグを解除。`-r` は `systemctl start vpp frr` も実行。`-a` は導入済みアプリケーションも開始。デーモンプロセスが落ちていてもフラグは解除され、起動方法を案内します（原典の RPC は黙って失敗しました） |
 | `stop [-r/--dont_stop_vpp] [-a] [-q]` — RPC: 切断。既定ではルータとアプリケーションも停止。RPC 失敗時はシェルから VPP を kill | `stop` — 停止フラグを設定（接続中のデーモンは約1秒以内にチャネルを落として待機）。既定では `systemctl stop vpp frr` と導入済みアプリケーションの停止も実行。`-r` でサービス維持、`-a` は受理（アプリケーションは既定で停止） |
 | `reset` — プロンプト、デーモン停止、設定 DB＋PPPoE クリア（デーモン側）、アプリケーションリセット、デバイストークン削除、netplan apply、デーモン再開 | `reset` — 同じプロンプト（`-q` で省略）。導入済みアプリケーションを uninstall（best-effort）し、停止フラグを設定し、identity＋適用済み状態を削除（UI の Advanced ページと同じコードパス）。稼働中のデーモンは identity の消失に気づいて終了します。再登録後にサービスを再起動するのは運用者です |
@@ -472,11 +471,11 @@ Dioxus アプリケーションで、最初の仕事は **基準クライアン�
 | `show --database applications` | 導入済みアプリケーションレジストリと、実行状態のライブプローブ（サービス／コンテナ状態） |
 | `show --status daemon` — Pyro ping | `systemctl is-active reflexion-agent` とローカル停止フラグ |
 | `show --status router` | ルータ稼働フラグ（バックエンドの start/stop-router）と VPP サービス状態 |
-| `show --watchdog connection` — 回復ウォッチドッグの状態 | 再接続ループのパラメータとローカル接続状態。独立したウォッチドッグプロセスも回復 netplan もありません |
+| `show --watchdog connection` — 回復ウォッチドッグの状態 | 永続化された回復レコードの状態名（IDLE／IN_PROGRESS／FAILED／RECOVERED）とカウンタ・タイムスタンプ、それにデーモンのローカル状態。原典は稼働中の状態機械に RPC で問い合わせて答えるが、ここではデーモンが遷移のたびにレコードを永続化し、`show` がそれを読み戻す（AG-10。下記「接続回復」参照） |
 | `cli [-f script] [-t template] [-I] [-c] [-i api] [-l] [-q]` — 稼働中デーモンへ RPC でエージェント API を実行。`inject_requests` はリクエストファイルを実ルータへ適用 | 実注入（AG-07、下記「実注入」参照）: セットを状態ディレクトリの inbox に置き、稼働中デーモンが backend ジョブと同じ経路で処理する。CLI は結果記録を最大10秒待ち、リクエスト単位の結果を報告（`-I`）。`-i` では原典の `return-value-start … return-value-end` 行を出力（単一リクエストは原典どおりその応答を返し、セットは `{"ok": 1}`）。デーモン不在時に投入したセットは拒否されず次回起動時に処理される — 同期 RPC との文書化された差異。`-t` テンプレートは原典の YAML（構造的置換、ハードウェア節は DMI で選択）と JSON の両方に対応。`-c` は終了時にローカルリクエストストア（適用済み状態）をクリア — 原典がリクエスト DB を消すのと同じ。`-l` は受理（inbox にローカル実体は不要）。オフライン検証は `plan` の役目のまま |
 | `dump [-f] [-p] [-c] [--full]` — 約100のシェルプローブを `fwdump-<host>-<ts>.tar.gz` へ。通常＝共通サブセット、full＝コアドンプ含む全て。`-c` はエージェントログを切り詰め。呼び出し側がダンプを3世代保持 | `dump` — 同じ命名とフラグ。通常メンバー: エージェント各ユニットのジャーナル、チェッカー結果、インタフェース一覧、版数（UI のアーカイブ）。`--full` はジャーナルを広げ、適用済み設定ドキュメント（`current.json`、適用済みリクエスト、描画済みプラン）を追加 — identity／トークン／パスワード素材は決して含みません。`-c` は systemd ジャーナルを rotate＋vacuum（ジャーナルにユニット単位のクリアはありません）。AG-07 以降、原典のプローブ全数（111件）を CommandRunner シーム経由で再現: VPP プローブは原典どおり VPP 稼働時のみ実行するが、スキップは記録する。ここに存在しないサブシステムのプローブ（autosense、PPPoE、hostapd、LTE、tap-inject、DPDK HQoS、fwabf の link/attach 一覧）は理由つき unavailable として記録し、`probe-index.txt` に全プローブの処分を一覧する。コピーは1ファイル16MiB 上限（超過は記録）。full の名前は `fwdump-<host>-full-<ts>.tar.gz` で、VPP コアダンプは一覧のみ（本体はコピーしない）。呼び出し側の種別ごと保持3世代は `write_dump` に実装（書き込み後に剪定するためディスク上の件数は3を超えない） |
 | `simulate [-c N] [-r] [-d]` — N 台の疑似デバイスを登録し接続保持。`-d` はローカルのデバイス一覧をクリア | `simulate` — 同じ。レジストリは `<state-dir>/simulate/` に永続化。`-d` はローカルレジストリのみクリア。原典もサーバ側のデバイスは決して削除しません |
-| `configure agent connection recovery stop` | 適用不可: 回復 netplan ウォッチドッグはありません（上記参照）。接続自体は `stop` が扱います |
+| `configure agent connection recovery stop` | 実装済み（AG-10）: ウォッチドッグの永続レコードを解除し、ロールバックが有効な間は、それが置き換えたリクエストセットを sync エンジン経由で再適用する — 原典の単独操作「回復が置き換えたものを元に戻す」をこの agent のストアに対する形にしたもの |
 | `configure jobs update …` | 非対応: ローカルのジョブ DB がありません |
 | `configure pppoe interfaces create/delete …` | 非対応: PPPoE サブシステムがありません（`reset -p` 参照） |
 | `configure router interfaces create/delete …`、`configure router span create/delete …` | 実装済み（AG-05）: ローカルリクエストストア＋sync エンジン経由（上記「ローカル設定」参照）— 直接書き込みはしません。インタフェースはストア割当 id 付き tapv2 デバイス（`create tap id <n>` で名前 `tap<n>` が決定的）またはカーネルの `ip tuntap` デバイスとして描かれ、OSPF/BGP の広告は集合のルーティング設定に付きます。意図的な差異（いずれも影響するプランに注記）: fork の VPPSB tun フレーバーと `--no-vppsb` は上流に等価物がありません（tapv2 は常にホスト側を持つ tap）。原典の作成時 feature attach は命令的ですが、ここでは宣言的です。delete は `--dev-id` キーです（原典の `--vpp-if-name` 表記も受理し、ストアに対して解決します）。集合に BGP 設定が無い場合の BGP 広告は、広告せず注記します |
@@ -493,13 +492,17 @@ Dioxus アプリケーションで、最初の仕事は **基準クライアン�
 スイッチ、ignored リクエスト一覧、プロファイラを持つ。どちらの
 ファイルの設定も、処分はすべて明示する:
 
-- **適用**（5つ）: `agent.server`（`--server` フラグが優先）、
+- **適用**（7つ）: `agent.server`（`--server` フラグが優先）、
   `agent.uuid`（machine-id 上書き）、
   `agent.message_transmission.delay_between_chunks`（原典の検証範囲
   10〜5000ms に clamp。チャネルの分割応答の間隔）、
   `daemon.standalone`（管理へ接続しない。注入は処理し、登録も不要）、
   `agent.requests.ignored`（チャネルと注入 inbox が処理せず
-  `ok: 1` を返す verb。原典どおり受信点で判定）。
+  `ok: 1` を返す verb。原典どおり受信点で判定）、
+  `agent.watchdog.connection.enabled`／
+  `agent.watchdog.connection.router_cfg_window`（接続回復
+  ウォッチドッグ。AG-10。下記「接続回復」参照。既定は原典
+  どおり on・240秒）。
 - **注記つき受理**: このエージェントが既にいる状態を要求する設定 —
   `agent.bypass_certificate: false`（TLS 検証は常時 on）、
   `agent.debug: false`、`edgeui.enabled: true`（UI は別コマンド／
@@ -513,8 +516,7 @@ Dioxus アプリケーションで、最初の仕事は **基準クライアン�
   `agent.monitor_wan.*`（品質モニタは適用済み multilink リンク
   専用・1秒固定）、`agent.fqdn_resolver.*`（FQDN リゾルバなし）、
   `agent.watchdog.deadlock.*`（デッドロック監視なし）、
-  `agent.watchdog.connection.enabled: true`（回復ウォッチドッグ
-  なし — AG-10）、`agent.vrouter.api_read_timeout`（VPP API の
+  `agent.vrouter.api_read_timeout`（VPP API の
   I/O タイムアウトは固定定数でスロットなし）、
   `edgeui.enabled: false`（UI はデーモンの管轄外）、STUN／PPPoE／
   autosense の feature スイッチ（両位置とも）と
@@ -537,6 +539,52 @@ Dioxus アプリケーションで、最初の仕事は **基準クライアン�
 エンジン経由で冪等なので安全）、変換は**デーモン側**の設定で
 行われる（CLI の `--plane`/`--dataplane`/`--ifname` は注入を
 調整しなくなり、検証＋注記のみ。オフライン検証は `plan`）。
+
+### 接続回復（AG-10）
+
+接続回復ウォッチドッグは `edge/agent/src/recovery.rs` にある。
+原典の形（`fwwatchdog.py`＋`fwrecover_connection.py`）: 接続
+ループが接続試行の結果をウォッチドッグへ報告する。永続化された
+失敗カウンタが最初の失敗を無視し、2回目から回復の梯子が始まる
+— ルータ停止（設定変更が `watchdog.connection.router_cfg_window`
+内＝既定240秒のときのみ。0は回復全体の無効化）、既知の良好な
+回復 netplan の適用（接続成功のたびに再生成）、autosense の
+工場出荷リセット、再起動 — の順で、各段には次の段へ進むまでに
+再接続失敗2回の試行が与えられ、状態機械は通して永続化される。
+
+ここでは梯子は、この構成が持つ唯一の回復に畳まれる。sync
+エンジンは設定変更が成功するたびに、置き換えた適用済み状態を
+スナップショットし（状態ディレクトリの `applied-previous.json`）、
+デーモンがウォッチドッグの設定変更時刻を記録するためのフックを
+発火する。チャネルは接続試行の結果をウォッチドッグへ供給する
+（レコードは供給のたびに `recovery.json` から読み直し、遷移の
+たびに永続化するので、武装したエピソードは agent の再起動を
+生き延びる）。連続失敗2回目に、最後の設定変更がウィンドウ内で
+スナップショットが存在すれば、ウォッチドッグは唯一の段を発火
+する — sync エンジン経由でスナップショットへ再収束させる
+（`SyncEngine::rollback_to_previous`。スナップショットは回転
+せずフックも発火しない）— そしてその後の再接続結果で判定する:
+さらに2回失敗すればエピソードは FAILED、成功すれば RECOVERED
+に落ち着く（デバイスはロールバックされた設定で動き、backend の
+プッシュが取って代わるとレコードは消える）。
+`show --watchdog connection` は永続化された状態を報告し、
+`configure agent connection recovery stop` はレコードを解除し、
+ロールバックが有効な間は置き換えられたリクエストセットを
+エンジン経由で再適用する — 原典の単独の回復停止操作を、この
+agent のストアに対する形にしたもの。
+
+意識的逸脱（モジュール内にも記録）: netplan／autosense／再起動
+の段には等価物がない（agent が所有する netplan ファイルはなく、
+autosense はなく、ホスト再起動の権限もない）ため、ロールバック
+段が開始できないか試行を使い切ると、状態機械は原典の「梯子を
+使い切った」状態である FAILED に落ちる。原典の WAN モニタによる
+拒否（インターネットに届く間は回復しない）には相談できる
+プローブがここにないため、回復は再接続失敗だけで進む。失敗した
+ハンドシェイクはすべて失敗した試行として数える（原典は応答が
+全くなかった試行だけを数える）。RECOVERED は新しい失敗列に
+対して IDLE と同様に武装する（原典の更新経路には供給すべき
+アクティブな段が残っておらず、ディスパッチャがその例外を
+飲み込むため、原典でも実質何も起きない）。
 
 ## 5. ラベルレジストリ（`edge/agent/src/multilink.rs` 内）
 

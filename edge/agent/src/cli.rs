@@ -1241,13 +1241,24 @@ pub(crate) fn show_watchdog(config: &AgentConfig, what: &str) -> Result<String, 
     if what != "connection" {
         return Err(format!("--watchdog expects connection, got {what}"));
     }
-    // The original reports its connection-recovery watchdog:
-    // the state machine that re-establishes management
-    // connectivity (including a recovery netplan). This agent's
-    // recovery is the daemon's reconnect loop with exponential
-    // backoff (1s doubling to 60s) — there is no separate
-    // watchdog process and no recovery netplan. What can be
-    // reported truthfully is the connection's local state.
+    // The original reports its connection-recovery
+    // watchdog's state — the state machine that
+    // re-establishes management connectivity — over its
+    // RPC service. This agent has the watchdog (AG-10,
+    // see the recovery module) but no RPC: the daemon
+    // persists the machine's record in the state
+    // directory on every transition, and this reads it
+    // back. The state name leads, as the original's
+    // answer is the state name; the lines after it are
+    // the record's facts and the daemon's local state.
+    let watchdog = crate::recovery::RecoveryWatchdog::load(
+        &config.state_dir,
+        crate::recovery::ConnectionWatchdogSettings::default(),
+    );
+    let fmt_time = |secs: Option<u64>| match secs {
+        Some(secs) => secs.to_string(),
+        None => "-".to_string(),
+    };
     let identity = Identity::load(&config.state_dir).map_err(|err| err.to_string())?;
     let restarts = sysinfo::command_first_line(
         "systemctl",
@@ -1255,12 +1266,21 @@ pub(crate) fn show_watchdog(config: &AgentConfig, what: &str) -> Result<String, 
     )
     .unwrap_or_else(|| "unknown".to_string());
     Ok(format!(
-        "connection recovery: reconnect loop with exponential backoff (1s doubling to 60s)\n\
+        "connection recovery: {}\n\
+         reconnect failures: {}\n\
+         configuration changed (unix time): {}\n\
+         recovery started (unix time): {}\n\
+         running on the rolled-back configuration: {}\n\
          daemon service: {}\n\
          service restarts: {restarts}\n\
          registered: {}\n\
          broker: {}\n\
          connection stopped locally: {}\n",
+        watchdog.state().as_str(),
+        watchdog.reconnect_failures(),
+        fmt_time(watchdog.config_changed_at()),
+        fmt_time(watchdog.recovery_started_at()),
+        watchdog.rolled_back(),
         sysinfo::service_state("reflexion-agent"),
         identity.is_some(),
         identity
@@ -1888,8 +1908,12 @@ pub fn cmd_cli(config: &AgentConfig, args: &ParsedArgs) -> (i32, String) {
 /// which supersedes and retracts them; backend incremental
 /// jobs leave them in place. The branches whose target
 /// genuinely does not exist here (PPPoE, the local jobs
-/// database, the recovery watchdog) keep the per-path
-/// not-supported answers.
+/// database) keep the per-path not-supported answers.
+/// The `agent connection recovery stop` branch is the
+/// odd one out, as in the original: it is not desired
+/// state at all but an operation on the connection-
+/// recovery watchdog's persisted record (AG-10, see
+/// `configure_recovery_stop` below).
 pub fn cmd_configure(config: &AgentConfig, args: &ParsedArgs) -> (i32, String) {
     let path: Vec<&str> = args.positional.iter().map(String::as_str).collect();
     match path.as_slice() {
@@ -1897,14 +1921,7 @@ pub fn cmd_configure(config: &AgentConfig, args: &ParsedArgs) -> (i32, String) {
         ["router", "interfaces", "delete"] => configure_interfaces_delete(config, args),
         ["router", "span", "create"] => configure_span(config, args, false),
         ["router", "span", "delete"] => configure_span(config, args, true),
-        ["agent", "connection", "recovery", "stop"] => (
-            1,
-            "not applicable: the original stops its connection-recovery watchdog \
-             (a recovery netplan applied while the management connection is down). \
-             This agent has no recovery netplan; its recovery is the daemon's \
-             reconnect loop. To stop the connection itself, use `reflexion-agent stop`.\n"
-                .to_string(),
-        ),
+        ["agent", "connection", "recovery", "stop"] => configure_recovery_stop(config, args),
         ["jobs", "update", ..] => (
             1,
             "not supported: the original updates a record in the daemon's local \
@@ -1960,6 +1977,87 @@ fn configure_report(verb_line: &str, report: &crate::sync::SyncReport) -> String
         report.removed,
         report.modified
     )
+}
+
+/// `configure agent connection recovery stop` (AG-10):
+/// leaves connection-recovery mode. The original's
+/// command is a standalone operation, not a daemon call:
+/// it restores the netplan files its recovery displaced
+/// and removes the recovery netplan, ending recovery
+/// mode on disk. The mapping here is the same shape over
+/// this agent's stores: the watchdog's persisted record
+/// is disarmed, and when a rollback is in effect the
+/// request set it displaced is re-applied through the
+/// sync engine (built exactly as the daemon builds its
+/// own) before the record is cleared — "put back what
+/// recovery displaced". A running daemon re-reads the
+/// record on its next connection outcome, so the stop
+/// lands without any RPC. With nothing in progress the
+/// command is a no-op success, as the original's is.
+fn configure_recovery_stop(config: &AgentConfig, args: &ParsedArgs) -> (i32, String) {
+    let mut watchdog = crate::recovery::RecoveryWatchdog::load(
+        &config.state_dir,
+        crate::recovery::ConnectionWatchdogSettings::default(),
+    );
+    let prior = watchdog.state();
+    let mut out = String::new();
+    if watchdog.rolled_back() {
+        let Some(displaced) = watchdog.displaced_requests().map(|reqs| reqs.to_vec()) else {
+            return (
+                1,
+                "cannot stop connection recovery: the record says a rollback is \
+                 in effect but holds no displaced configuration to restore\n"
+                    .to_string(),
+            );
+        };
+        let (plane, dataplane) = match plane_dataplane(args) {
+            Ok(pair) => pair,
+            Err(err) => return (1, format!("{err}\n")),
+        };
+        let real_target = match target_is_real(args) {
+            Ok(real) => real,
+            Err(err) => return (1, format!("{err}\n")),
+        };
+        let engine = match build_engine(config, plane, dataplane, real_target) {
+            Ok(engine) => engine,
+            Err(err) => return (1, format!("cannot open state dir: {err}\n")),
+        };
+        match engine.sync(&displaced, true) {
+            Ok(report) => {
+                out.push_str(&format!(
+                    "restored the configuration the rollback displaced \
+                     (sync: {}, added {}, removed {}, modified {})\n",
+                    report.mode.as_str(),
+                    report.added,
+                    report.removed,
+                    report.modified
+                ));
+                watchdog.clear_rolled_back();
+            }
+            Err(err) => {
+                return (
+                    1,
+                    format!(
+                        "cannot stop connection recovery: restoring the displaced \
+                         configuration failed: {err}\n"
+                    ),
+                );
+            }
+        }
+    }
+    watchdog.stop();
+    if let Err(err) = watchdog.save(&config.state_dir) {
+        return (1, format!("cannot stop connection recovery: {err}\n"));
+    }
+    if prior == crate::recovery::RecoveryState::Idle && out.is_empty() {
+        out.push_str("connection recovery is not in progress\n");
+    } else {
+        out.push_str(&format!(
+            "connection recovery stopped (was {})\n",
+            prior.as_str()
+        ));
+    }
+    (0, out)
 }
 
 /// A required configure option, or the branch's usage error.
@@ -2924,14 +3022,80 @@ devices:
         let (code, out) = cmd_configure(&config, &args);
         assert_eq!(code, 1);
         assert!(out.contains("not supported"), "{out}");
-        let args = configure_args(&["agent", "connection", "recovery", "stop"]);
-        let (code, out) = cmd_configure(&config, &args);
-        assert_eq!(code, 1);
-        assert!(out.contains("not applicable"), "{out}");
         let args = configure_args(&["bogus"]);
         let (code, out) = cmd_configure(&config, &args);
         assert_eq!(code, 1);
         assert!(out.contains("usage:"), "{out}");
+    }
+
+    #[test]
+    fn configure_recovery_stop_is_a_noop_when_nothing_is_in_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        let args = configure_args(&["agent", "connection", "recovery", "stop"]);
+        let (code, out) = cmd_configure(&config, &args);
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains("not in progress"), "{out}");
+    }
+
+    #[test]
+    fn configure_recovery_stop_restores_the_displaced_configuration() {
+        use crate::recovery::{ConnectionWatchdogSettings, RecoveryState, RecoveryWatchdog};
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        // Two configurations through the engine (the
+        // second snapshots the first), then the
+        // watchdog's rollback to the first, exactly as
+        // the channel feed performs it.
+        let engine = build_engine(
+            &config,
+            crate::edge::ControlPlane::Frr,
+            crate::edge::DataPlane::VppDpdk,
+            false,
+        )
+        .unwrap();
+        let iface = |addr: &str| {
+            json!({ "entity": "interfaces", "message": "add-interface",
+                "params": { "dev_id": "pci:1", "deviceType": "dpdk", "type": "WAN",
+                            "addr": addr, "isAssigned": true } })
+        };
+        let first = vec![iface("10.0.0.1/24")];
+        let second = vec![iface("10.0.0.2/24")];
+        engine.sync(&first, false).unwrap();
+        engine.sync(&second, false).unwrap();
+        let mut watchdog =
+            RecoveryWatchdog::load(dir.path(), ConnectionWatchdogSettings::default());
+        watchdog.note_config_changed(std::time::SystemTime::now());
+        watchdog.on_connect_failed(std::time::SystemTime::now(), true);
+        assert_eq!(
+            watchdog.on_connect_failed(std::time::SystemTime::now(), true),
+            crate::recovery::RecoveryAction::RollbackToPrevious
+        );
+        engine.rollback_to_previous().unwrap();
+        watchdog.note_rollback_applied(second.clone());
+        watchdog.save(dir.path()).unwrap();
+        drop(engine);
+
+        let args = configure_args(&["agent", "connection", "recovery", "stop"]);
+        let (code, out) = cmd_configure(&config, &args);
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains("restored the configuration"), "{out}");
+        assert!(
+            out.contains("connection recovery stopped (was IN_PROGRESS)"),
+            "{out}"
+        );
+        // The displaced (second) configuration is
+        // applied again and the record is disarmed.
+        let applier = Applier::new(dir.path()).unwrap();
+        let applied = applier.applied_state().unwrap().unwrap();
+        assert_eq!(applied.requests, second);
+        let watchdog = RecoveryWatchdog::load(dir.path(), ConnectionWatchdogSettings::default());
+        assert_eq!(watchdog.state(), RecoveryState::Idle);
+        assert!(!watchdog.rolled_back());
+        // And `show --watchdog connection` reports the
+        // real state.
+        let out = show_watchdog(&config, "connection").unwrap();
+        assert!(out.contains("connection recovery: IDLE"), "{out}");
     }
 
     // -- version --------------------------------------------------------

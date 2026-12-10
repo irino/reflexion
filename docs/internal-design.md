@@ -459,12 +459,11 @@ Cross-cutting differences:
   without root. There is no explicit gate here; the state
   directory's permissions govern, which in the playbook
   install amounts to the same thing.
-- **Missing subsystems.** There is no
-  connection-recovery netplan watchdog (AG-10).
-  Options and commands that target it are accepted
-  and reported as not applicable rather than
-  silently ignored. LTE/WiFi *ownership* is absent
-  by a different mechanism — by design (AG-08,
+- **Missing subsystems.** None remain in this
+  section: the connection-recovery watchdog exists
+  (AG-10, see "Connection recovery" below). LTE/WiFi
+  *ownership* is absent by a different mechanism — by
+  design (AG-08,
   decided 2026-12-09): modem and WiFi control is
   delegated to the kernel, the agent has no modem
   tooling (no ModemManager/QMI/AT, no SIM/APN/band
@@ -485,7 +484,7 @@ Cross-cutting differences:
 | Original | reflexion |
 | --- | --- |
 | `version` — component table from a packaged versions file | `version` — same table shape; components are probed from the host (`vppctl version`, `vtysh show version`, os-release), so the table cannot go stale |
-| `daemon [-c fwagent_conf.yaml] [-d debug_conf.yaml]` — daemon + Pyro RPC service + connection watchdog | `daemon` (alias of `run`); `-c`/`-d` are read (AG-07, see "Daemon configuration files" below): the settings with an equivalent here are applied (`agent.server`, `agent.uuid`, the chunk delay, `daemon.standalone`, `agent.requests.ignored`), settings that merely restate this agent's fixed behaviour are noted, and every other setting fails the start by name and reason — nothing is silently dropped. The Pyro RPC service itself is not reproduced (the state-dir + stop-flag + systemd architecture stands) |
+| `daemon [-c fwagent_conf.yaml] [-d debug_conf.yaml]` — daemon + Pyro RPC service + connection watchdog | `daemon` (alias of `run`); `-c`/`-d` are read (AG-07, see "Daemon configuration files" below): the settings with an equivalent here are applied (`agent.server`, `agent.uuid`, the chunk delay, `daemon.standalone`, `agent.requests.ignored`, the connection watchdog's two settings), settings that merely restate this agent's fixed behaviour are noted, and every other setting fails the start by name and reason — nothing is silently dropped. The Pyro RPC service itself is not reproduced (the state-dir + stop-flag + systemd architecture stands) |
 | `start [-r] [-a]` — RPC: (re)connect, optionally start router / applications | `start` — clears the stop flag; `-r` also `systemctl start vpp frr`; `-a` also starts the installed applications. If the daemon process is down, the flag is still cleared and the operator is told how to launch it (the original's RPC failed silently) |
 | `stop [-r/--dont_stop_vpp] [-a] [-q]` — RPC: disconnect; by default also stop router and applications; shell-kills VPP if the RPC fails | `stop` — sets the stop flag (a connected daemon drops its channel within ~1 s and idles); by default also `systemctl stop vpp frr` and stops the installed applications; `-r` keeps the services; `-a` is accepted (applications stop by default) |
 | `reset` — prompt, stop daemon, clear config DBs + PPPoE (daemon side), reset applications, delete the device token, netplan apply, restart daemon | `reset` — same prompt (waived by `-q`); uninstalls the installed applications (best-effort), sets the stop flag, removes identity + applied state (the UI Advanced page's code path). A running daemon exits once the identity is gone; the operator restarts the service after re-registering |
@@ -504,11 +503,11 @@ Cross-cutting differences:
 | `show --database applications` | the installed-application registry with live run-state probes (service / container state) |
 | `show --status daemon` — Pyro ping | `systemctl is-active reflexion-agent`, plus the local stop flag |
 | `show --status router` | the router-running flag (backend start/stop-router) plus the VPP service state |
-| `show --watchdog connection` — recovery watchdog state | the reconnect loop's parameters and local connection state; there is no separate watchdog process and no recovery netplan |
+| `show --watchdog connection` — recovery watchdog state | the persisted recovery record's state name (IDLE / IN_PROGRESS / FAILED / RECOVERED) with its counters and timestamps, plus the daemon's local state. The original answers over RPC from the live machine; here the daemon persists the record on every transition and `show` reads it back (AG-10, see "Connection recovery" below) |
 | `cli [-f script] [-t template] [-I] [-c] [-i api] [-l] [-q]` — execute agent APIs against the running daemon over RPC; `inject_requests` applies a request file to the live router | live injection (AG-07, see "Live injection" below): the set is dropped into the state-dir inbox and the running daemon processes it through the same job path as backend jobs; the CLI waits up to 10 s for the result record, reports per-request results (`-I`) and prints the original's `return-value-start … return-value-end` line for `-i` (a single request returns its reply, as the original; a set returns `{"ok": 1}`). A set no daemon answers in time stays queued and is processed at the next daemon start — the documented difference from the original's synchronous RPC, which refuses when the daemon is down. `-t` templates accept the original's YAML (structural substitution, hardware-section selection from DMI) as well as JSON objects. `-c` cleans the local request store (the applied state) on exit, as the original cleans its request DB. `-l` accepted (the inbox needs no local instance). Offline validation remains `plan`'s job |
 | `dump [-f] [-p] [-c] [--full]` — ~100 shell probes into `fwdump-<host>-<ts>.tar.gz`; normal = common subset, full = everything incl. coredumps; `-c` truncates the agent log; the caller keeps the last 3 dumps | `dump` — same naming and flags. Normal members: the agent units' journals, checker results, interface inventory, versions (the UI archive). `--full` widens the journals and adds the applied configuration documents (`current.json`, applied requests, rendered plan) — never identity/token/password material. `-c` rotates and vacuums the systemd journal (the journal has no per-unit clear). Since AG-07 the original's full probe set (111 probes) is reproduced through the command-runner seam: VPP probes are gated on VPP running exactly as the original, except the skip is recorded; probes whose subsystem does not exist here (autosense, PPPoE, hostapd, LTE, tap-inject, DPDK HQoS, the fwabf link/attach listings) are recorded in the archive as unavailable with the reason, and `probe-index.txt` lists every probe's disposition. Copies are capped at 16 MiB per file (recorded as skipped). Full dumps are named `fwdump-<host>-full-<ts>.tar.gz` and copy VPP core dumps as a listing only, never the binaries. The caller's keep-last-3 retention per dump type is implemented in `write_dump` (after the write, so the on-disk count never exceeds 3) |
 | `simulate [-c N] [-r] [-d]` — register N fake devices, hold them connected; `-d` clears the local device list | `simulate` — same, with a persisted registry under `<state-dir>/simulate/`. `-d` clears the local registry only; the original likewise never deletes the devices server-side |
-| `configure agent connection recovery stop` | not applicable: no recovery-netplan watchdog (see above); `stop` covers the connection itself |
+| `configure agent connection recovery stop` | implemented (AG-10): disarms the watchdog's persisted record and, when a rollback is in effect, re-applies the request set it displaced through the sync engine — the original's standalone "restore what recovery displaced" operation over this agent's stores |
 | `configure jobs update …` | not supported: no local jobs database |
 | `configure pppoe interfaces create/delete …` | not supported: no PPPoE subsystem (see `reset -p`) |
 | `configure router interfaces create/delete …`, `configure router span create/delete …` | implemented (AG-05) via the local request store + sync engine (see "Local configuration" above) — never as direct writes. The interface renders as a tapv2 device with a store-allocated id (`create tap id <n>`, so its name `tap<n>` is deterministic) or a kernel `ip tuntap` device; OSPF/BGP announcements attach to the set's routing configuration. Deliberate differences, each noted in the affected plan: the fork's VPPSB tun flavour and `--no-vppsb` have no upstream equivalent (tapv2 is always a tap with a host side); the original's create-time feature attach is imperative — here features are declarative, so policies naming the dev_id attach through their own requests; delete is keyed by `--dev-id` (the original's `--vpp-if-name` spelling is accepted and resolved against the store); a BGP announcement with no BGP configuration in the set is noted, not announced |
@@ -527,7 +526,7 @@ switch, feature switches, the ignored-requests list and the
 profiler. Every setting found in either file is disposed of
 explicitly:
 
-- **Applied** (5): `agent.server` (the `--server` flag wins),
+- **Applied** (7): `agent.server` (the `--server` flag wins),
   `agent.uuid` (the machine-id override),
   `agent.message_transmission.delay_between_chunks` (clamped to
   the original's 10–5000 ms validation range; paces the channel's
@@ -535,12 +534,17 @@ explicitly:
   connection; injections are still processed, and no
   registration is required), `agent.requests.ignored` (verbs the
   channel and the injection inbox answer `ok: 1` without
-  processing, checked at the receive point as in the original).
+  processing, checked at the receive point as in the original),
+  and `agent.watchdog.connection.enabled` /
+  `agent.watchdog.connection.router_cfg_window` (the
+  connection-recovery watchdog, AG-10 — see "Connection
+  recovery" below; the defaults are the original's: on,
+  240 s).
 - **Accepted as noted** when a setting requests the state this
   agent is already in: `agent.bypass_certificate: false` (TLS
   verification is always on), `agent.debug: false`,
   `edgeui.enabled: true` (the UI is a separate command/unit),
-  the watchdog/feature switches in their off position for
+  the deadlock-watchdog and feature switches in their off position for
   subsystems that do not exist here, empty
   `network.debugger_interface.ethernets`, `profiling` off.
 - **Rejected, failing the start**, each naming the setting and
@@ -553,8 +557,7 @@ explicitly:
   is fixed-scope: applied multilink links, 1 s interval),
   `agent.fqdn_resolver.*` (no FQDN resolver),
   `agent.watchdog.deadlock.*` (no deadlock watchdog),
-  `agent.watchdog.connection.enabled: true` (no recovery
-  watchdog — AG-10), `agent.vrouter.api_read_timeout` (the VPP
+  `agent.vrouter.api_read_timeout` (the VPP
   API I/O timeout is a fixed constant with no slot),
   `edgeui.enabled: false` (the UI is not the daemon's to
   disable), the feature switches for STUN / PPPoE / autosense in
@@ -582,6 +585,65 @@ is idempotent through the sync engine), and the *daemon*
 translates the set with its own plane settings (the CLI's
 `--plane`/`--dataplane`/`--ifname` no longer tune an injection;
 they are validated and noted, and offline validation is `plan`).
+
+### Connection recovery (AG-10)
+
+The connection-recovery watchdog lives in
+`edge/agent/src/recovery.rs`. The original's shape
+(`fwwatchdog.py` + `fwrecover_connection.py`): the
+connection loop reports every connect attempt's outcome
+to the watchdog; a persisted failure counter ignores the
+first failure; from the second, a ladder of recoveries
+starts — stop the router (only when the configuration
+changed within `watchdog.connection.router_cfg_window`,
+default 240 s, 0 disabling the whole recovery), apply a
+known-good recovery netplan (regenerated on every
+successful connection), reset autosense to factory
+settings, reboot — each rung granted two further failed
+attempts before the next runs, the machine's state
+persisted throughout.
+
+Here the ladder collapses to the one recovery this
+architecture has. The sync engine snapshots the displaced
+applied state on every successful configuration change
+(`applied-previous.json` in the state directory) and
+fires a hook the daemon uses to stamp the watchdog's
+configuration-change time. The channel feeds each
+connection attempt's outcome to the watchdog (the record
+is re-read from `recovery.json` on every feed and
+persisted on every transition, so an armed episode
+survives an agent restart); from the second consecutive
+failure, when the last configuration change is inside
+the window and a snapshot exists, the watchdog fires its
+single rung — re-converging to the snapshot through the
+sync engine (`SyncEngine::rollback_to_previous`, which
+neither rotates the snapshot nor fires the hook) — and
+judges it by the reconnect outcomes that follow: two
+more failures mark the episode FAILED, a success settles
+it RECOVERED (the device runs on the rolled-back
+configuration until a backend push supersedes it, which
+clears the record). `show --watchdog connection` reports
+the persisted state; `configure agent connection
+recovery stop` disarms the record and, while a rollback
+is in effect, re-applies the displaced request set
+through the engine — the original's standalone
+stop-recovery operation over this agent's stores.
+
+Conscious deviations, recorded in the module as well:
+the netplan / autosense / reboot rungs have no equivalent
+(no agent-owned netplan files, no autosense, no
+host-reboot authority) — when the rollback rung cannot
+start or exhausts its trials the machine lands in FAILED,
+the original's exhausted-ladder state; the original's
+WAN-monitor veto (no recovery while the internet is
+reachable) has no probe to consult here, so recovery
+proceeds on reconnect failures alone; every failed
+handshake counts as a failed attempt, where the original
+counts only attempts that drew no response; and RECOVERED
+arms like IDLE for a fresh failure sequence, where the
+original's update path has no active rung left to feed
+(its dispatcher swallows the resulting exception, so
+nothing happens there either).
 
 ## 5. The label registry (in `edge/agent/src/multilink.rs`)
 

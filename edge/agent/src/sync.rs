@@ -13,6 +13,13 @@
 //! - A failed delta first rolls back by re-applying the
 //!   previous plan in full; only if that also fails does the
 //!   engine escalate to the full sync of the desired set.
+//! - Every successful sync that changes the applied set
+//!   snapshots the displaced state as the *previous*
+//!   applied state (`applied-previous.json`): the
+//!   connection-recovery watchdog's rollback target
+//!   (AG-10, see [`crate::recovery`]).
+//!   [`SyncEngine::rollback_to_previous`] re-converges to
+//!   it without rotating the snapshot.
 //!
 //! What "apply" means physically is the [`PlanTarget`]'s job.
 //! The target bundled here, [`FileTarget`], persists the
@@ -187,6 +194,11 @@ pub struct SyncEngine {
     target: Mutex<Box<dyn PlanTarget>>,
     plane: ControlPlane,
     dataplane: DataPlane,
+    /// Notified after a sync successfully *changed* the
+    /// applied set (the connection-recovery watchdog's
+    /// configuration-change record, AG-10). Set by the
+    /// daemon; absent everywhere else.
+    on_config_applied: Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl SyncEngine {
@@ -242,7 +254,17 @@ impl SyncEngine {
             target: Mutex::new(target),
             plane,
             dataplane,
+            on_config_applied: Mutex::new(None),
         }
+    }
+
+    /// Installs the hook notified after a sync
+    /// successfully changes the applied set (see the
+    /// field's documentation). The watchdog's own
+    /// rollback sync does not fire it: a rollback is a
+    /// recovery action, not a configuration change.
+    pub fn set_config_applied_hook(&self, hook: std::sync::Arc<dyn Fn() + Send + Sync>) {
+        *self.on_config_applied.lock().expect("config hook mutex") = Some(hook);
     }
 
     /// The control plane this engine translates for.
@@ -265,6 +287,33 @@ impl SyncEngine {
     /// `requests` array). `full_sync` is the backend's explicit
     /// `type: "full-sync"`.
     pub fn sync(&self, desired: &[Value], full_sync: bool) -> Result<SyncReport, String> {
+        self.sync_impl(desired, full_sync, true)
+    }
+
+    /// Re-converges to the previous applied configuration
+    /// — the connection-recovery watchdog's rollback
+    /// (AG-10). The rollback is a full sync of the
+    /// snapshotted prior request set with the history
+    /// recording switched off: it must neither rotate
+    /// the snapshot (the pre-change state stays the
+    /// rollback target until a genuine configuration
+    /// application supersedes it) nor fire the
+    /// configuration-applied hook.
+    pub fn rollback_to_previous(&self) -> Result<SyncReport, String> {
+        let previous = self
+            .applier
+            .previous_applied_state()
+            .map_err(|err| err.to_string())?
+            .ok_or_else(|| "no previous configuration snapshot to roll back to".to_string())?;
+        self.sync_impl(&previous.requests, true, false)
+    }
+
+    fn sync_impl(
+        &self,
+        desired: &[Value],
+        full_sync: bool,
+        record_history: bool,
+    ) -> Result<SyncReport, String> {
         let state = self
             .applier
             .applied_state()
@@ -312,7 +361,13 @@ impl SyncEngine {
                 }
                 return Err(format!("full sync failed: {err}"));
             }
-            self.save(desired, &new_plan, &target.multilink_state())?;
+            self.save_with_history(
+                &state,
+                desired,
+                &new_plan,
+                &target.multilink_state(),
+                record_history,
+            )?;
             return Ok(SyncReport {
                 mode: SyncMode::Full,
                 added: diff.added,
@@ -335,7 +390,13 @@ impl SyncEngine {
 
         match target.apply_delta(&apply, &retract, &new_plan) {
             Ok(()) => {
-                self.save(desired, &new_plan, &target.multilink_state())?;
+                self.save_with_history(
+                    &state,
+                    desired,
+                    &new_plan,
+                    &target.multilink_state(),
+                    record_history,
+                )?;
                 Ok(SyncReport {
                     mode: SyncMode::Smart,
                     added: diff.added,
@@ -355,7 +416,13 @@ impl SyncEngine {
                 }
                 match target.apply_full(&new_plan) {
                     Ok(()) => {
-                        self.save(desired, &new_plan, &target.multilink_state())?;
+                        self.save_with_history(
+                            &state,
+                            desired,
+                            &new_plan,
+                            &target.multilink_state(),
+                            record_history,
+                        )?;
                         Ok(SyncReport {
                             mode: SyncMode::Full,
                             added: diff.added,
@@ -408,6 +475,45 @@ impl SyncEngine {
                 multilink: multilink.clone(),
             })
             .map_err(|err| err.to_string())
+    }
+
+    /// [`SyncEngine::save`] plus the history recording
+    /// (AG-10): when a sync successfully *changed* the
+    /// applied set, the displaced state becomes the
+    /// previous-applied snapshot — the connection-recovery
+    /// watchdog's rollback target — and the
+    /// configuration-applied hook fires. Both are
+    /// best-effort after the authoritative applied save
+    /// above (the snapshot is written from the state the
+    /// sync loaded on entry, so a failure here leaves a
+    /// stale-but-valid earlier snapshot, never a corrupt
+    /// one). The watchdog's rollback sync passes
+    /// `record_history = false` and skips both.
+    fn save_with_history(
+        &self,
+        prior: &Option<AppliedState>,
+        requests: &[Value],
+        plan: &EdgePlan,
+        multilink: &crate::multilink::MultilinkState,
+        record_history: bool,
+    ) -> Result<(), String> {
+        self.save(requests, plan, multilink)?;
+        if record_history {
+            if let Some(prior) = prior {
+                if prior.requests != requests {
+                    let _ = self.applier.save_previous_applied(prior);
+                    let hook = self
+                        .on_config_applied
+                        .lock()
+                        .expect("config hook mutex")
+                        .clone();
+                    if let Some(hook) = hook {
+                        hook();
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The multilink ("path selection") statistics for a
@@ -925,5 +1031,71 @@ mod tests {
         let report = cradle.sync(&requests, false).unwrap();
         assert_eq!(report.mode, SyncMode::Full);
         assert_eq!(cradle.dataplane(), DataPlane::Cradle);
+    }
+
+    #[test]
+    fn successful_change_snapshots_the_previous_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = SyncEngine::new(dir.path()).unwrap();
+        let first = vec![iface("pci:1", "10.0.0.1/24")];
+        let second = vec![iface("pci:1", "10.0.0.2/24")];
+        engine.sync(&first, false).unwrap();
+        // Nothing to roll back to yet: only one
+        // configuration has ever been applied.
+        assert!(engine.applier().previous_applied_state().unwrap().is_none());
+        engine.sync(&second, false).unwrap();
+        let previous = engine
+            .applier()
+            .previous_applied_state()
+            .unwrap()
+            .expect("the displaced state was snapshotted");
+        assert_eq!(previous.requests, first);
+        // Re-applying the same set changes nothing and
+        // must not rotate the snapshot onto itself.
+        engine.sync(&second, false).unwrap();
+        let previous = engine.applier().previous_applied_state().unwrap().unwrap();
+        assert_eq!(previous.requests, first);
+    }
+
+    #[test]
+    fn rollback_converges_to_the_snapshot_without_rotating_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = SyncEngine::new(dir.path()).unwrap();
+        let first = vec![iface("pci:1", "10.0.0.1/24")];
+        let second = vec![iface("pci:1", "10.0.0.2/24")];
+        engine.sync(&first, false).unwrap();
+        engine.sync(&second, false).unwrap();
+        let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = fired.clone();
+        engine.set_config_applied_hook(std::sync::Arc::new(move || {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }));
+        engine.rollback_to_previous().unwrap();
+        let applied = engine.applier().applied_state().unwrap().unwrap();
+        assert_eq!(applied.requests, first);
+        // The snapshot still names the pre-change state,
+        // and the rollback did not fire the hook.
+        let previous = engine.applier().previous_applied_state().unwrap().unwrap();
+        assert_eq!(previous.requests, first);
+        assert!(!fired.load(std::sync::atomic::Ordering::SeqCst));
+        // A genuine change afterwards rotates the
+        // snapshot and fires the hook as usual.
+        engine.sync(&second, false).unwrap();
+        assert!(fired.load(std::sync::atomic::Ordering::SeqCst));
+        let previous = engine.applier().previous_applied_state().unwrap().unwrap();
+        assert_eq!(previous.requests, first);
+    }
+
+    #[test]
+    fn rollback_without_a_snapshot_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = SyncEngine::new(dir.path()).unwrap();
+        let err = engine.rollback_to_previous().unwrap_err();
+        assert!(err.contains("no previous configuration snapshot"), "{err}");
+        engine
+            .sync(&[iface("pci:1", "10.0.0.1/24")], false)
+            .unwrap();
+        // One applied configuration is not a snapshot.
+        assert!(engine.rollback_to_previous().is_err());
     }
 }

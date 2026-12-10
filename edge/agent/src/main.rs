@@ -461,6 +461,29 @@ async fn run_channel(config: &AgentConfig, args: &ParsedArgs) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // AG-10: the connection-recovery watchdog's
+    // configuration-change record. Every successful sync
+    // through the daemon's engine that changes the
+    // applied set stamps the watchdog's persisted record;
+    // the watchdog itself is fed by the channel (see
+    // client::feed_connection_outcome) and rolls back
+    // through this same engine. With the watchdog
+    // disabled the hook is not installed and no record is
+    // kept.
+    if daemon_conf.connection_watchdog.enabled {
+        let state_dir = config.state_dir.clone();
+        let watchdog_settings = daemon_conf.connection_watchdog.clone();
+        engine.set_config_applied_hook(std::sync::Arc::new(move || {
+            let mut watchdog = reflexion_agent::recovery::RecoveryWatchdog::load(
+                &state_dir,
+                watchdog_settings.clone(),
+            );
+            watchdog.note_config_changed(std::time::SystemTime::now());
+            if let Err(err) = watchdog.save(&state_dir) {
+                eprintln!("connection watchdog: {err}");
+            }
+        }));
+    }
     // ML-07: with the real target on a VPP dataplane, the
     // multilink quality monitor probes the applied links
     // and feeds the plug-in's quality values, on its own
@@ -534,6 +557,7 @@ async fn run_channel(config: &AgentConfig, args: &ParsedArgs) -> ExitCode {
     let channel_settings = reflexion_agent::client::ChannelSettings {
         chunk_delay: daemon_conf.chunk_delay.unwrap_or_default(),
         ignored_requests: daemon_conf.ignored_requests.clone(),
+        recovery: Some(daemon_conf.connection_watchdog.clone()),
     };
     let mut backoff = Duration::from_secs(1);
     loop {

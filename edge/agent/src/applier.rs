@@ -189,6 +189,45 @@ impl Applier {
         fs::rename(self.applied_staging_path(), self.applied_path())?;
         Ok(())
     }
+
+    fn previous_applied_path(&self) -> PathBuf {
+        self.dir.join("applied-previous.json")
+    }
+
+    fn previous_applied_staging_path(&self) -> PathBuf {
+        self.dir.join("applied-previous-staging.json")
+    }
+
+    /// The applied state the last configuration change
+    /// displaced — the connection-recovery watchdog's
+    /// rollback target (AG-10), snapshotted by the sync
+    /// engine on every successful change. Absent until a
+    /// second distinct configuration has been applied.
+    pub fn previous_applied_state(&self) -> Result<Option<AppliedState>, ApplyError> {
+        match fs::read_to_string(self.previous_applied_path()) {
+            Ok(text) => Ok(Some(
+                serde_json::from_str(&text).map_err(|err| ApplyError::Invalid(err.to_string()))?,
+            )),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// Persists the previous-applied snapshot, with the
+    /// same stage + fsync + atomic rename discipline as
+    /// [`Applier::save_applied`].
+    pub fn save_previous_applied(&self, state: &AppliedState) -> Result<(), ApplyError> {
+        {
+            let mut file = fs::File::create(self.previous_applied_staging_path())?;
+            file.write_all(serde_json::to_string(state)?.as_bytes())?;
+            file.sync_all()?;
+        }
+        fs::rename(
+            self.previous_applied_staging_path(),
+            self.previous_applied_path(),
+        )?;
+        Ok(())
+    }
 }
 
 impl Applier {

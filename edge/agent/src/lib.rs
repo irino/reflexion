@@ -35,6 +35,7 @@ pub mod monitor;
 pub mod multilink;
 pub mod protocol;
 pub mod realtarget;
+pub mod recovery;
 pub mod simulate;
 pub mod sync;
 pub mod sysinfo;

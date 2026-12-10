@@ -316,6 +316,15 @@ pub struct ChannelSettings {
     /// local injection inbox), as the original checks
     /// them in its receive loop.
     pub ignored_requests: Vec<String>,
+    /// The connection-recovery watchdog's settings
+    /// (AG-10): when present and enabled, each connection
+    /// attempt's outcome is fed to the watchdog persisted
+    /// in the state directory, and a rollback it decides
+    /// on is executed through the sync engine before the
+    /// connection error is returned. Absent (the
+    /// [`run`] entry, the simulator) means no watchdog,
+    /// the historical behaviour.
+    pub recovery: Option<crate::recovery::ConnectionWatchdogSettings>,
 }
 
 impl ChannelSettings {
@@ -403,7 +412,16 @@ pub async fn run_with_settings(
         .replacen("wss://", "https://", 1)
         .replacen("ws://", "http://", 1);
     request.headers_mut().insert("Origin", origin.parse()?);
-    let (mut socket, _response) = tokio_tungstenite::connect_async(request).await?;
+    let (mut socket, _response) = match tokio_tungstenite::connect_async(request).await {
+        Ok(pair) => {
+            feed_connection_outcome(config, engine, settings, true);
+            pair
+        }
+        Err(err) => {
+            feed_connection_outcome(config, engine, settings, false);
+            return Err(err.into());
+        }
+    };
     // The applications subsystem (AG-06) lives beside
     // the sync engine over the same state directory.
     // On channel entry, applications that were running
@@ -477,6 +495,85 @@ pub async fn run_with_settings(
             Err(err) => return Err(err.into()),
             _ => {}
         }
+    }
+}
+
+/// Feeds one connection attempt's outcome to the
+/// connection-recovery watchdog (AG-10, see
+/// [`crate::recovery`]), when the daemon configuration
+/// enables it. The original's connection loop reports
+/// every attempt the same way. The watchdog record is
+/// re-read from the state directory on every feed and
+/// persisted on every transition, so the CLI's operator
+/// stop (which edits the same record) is authoritative
+/// the moment it lands. A rollback the watchdog decides
+/// on is executed here — the channel is the one place
+/// that knows the attempt failed and has the engine at
+/// hand — through the sync engine, the only applier;
+/// its outcome is logged, and the state machine judges
+/// the rollback purely by the reconnect outcomes that
+/// follow, as the original does.
+fn feed_connection_outcome(
+    config: &AgentConfig,
+    engine: &SyncEngine,
+    settings: &ChannelSettings,
+    connected: bool,
+) {
+    let Some(watchdog_settings) = &settings.recovery else {
+        return;
+    };
+    if !watchdog_settings.enabled {
+        return;
+    }
+    let mut watchdog =
+        crate::recovery::RecoveryWatchdog::load(&config.state_dir, watchdog_settings.clone());
+    if connected {
+        watchdog.on_connected();
+    } else {
+        let has_target = engine
+            .applier()
+            .previous_applied_state()
+            .map(|state| state.is_some())
+            .unwrap_or(false);
+        let now = std::time::SystemTime::now();
+        if watchdog.on_connect_failed(now, has_target)
+            == crate::recovery::RecoveryAction::RollbackToPrevious
+        {
+            // Persist the armed episode before touching
+            // the dataplane: a crash mid-rollback still
+            // leaves an accurate record.
+            if let Err(err) = watchdog.save(&config.state_dir) {
+                eprintln!("connection watchdog: cannot persist its record: {err}");
+            }
+            let displaced = engine
+                .applier()
+                .applied_state()
+                .ok()
+                .flatten()
+                .map(|state| state.requests);
+            match engine.rollback_to_previous() {
+                Ok(report) => {
+                    eprintln!(
+                        "connection watchdog: management connection lost after a \
+                         configuration change; rolled back to the previous \
+                         configuration (mode {})",
+                        report.mode.as_str()
+                    );
+                    if let Some(displaced) = displaced {
+                        watchdog.note_rollback_applied(displaced);
+                    }
+                }
+                Err(err) => {
+                    eprintln!(
+                        "connection watchdog: rollback to the previous \
+                         configuration failed: {err}"
+                    );
+                }
+            }
+        }
+    }
+    if let Err(err) = watchdog.save(&config.state_dir) {
+        eprintln!("connection watchdog: cannot persist its record: {err}");
     }
 }
 
@@ -1145,6 +1242,88 @@ mod handler_tests {
         );
         assert_eq!(response.msg.ok, 1);
         assert_eq!(response.msg.message, json!({}));
+    }
+
+    #[test]
+    fn connection_watchdog_rolls_back_after_two_failed_attempts() {
+        use crate::recovery::{ConnectionWatchdogSettings, RecoveryState, RecoveryWatchdog};
+        let dir = tempfile::tempdir().unwrap();
+        let config = AgentConfig {
+            server: "https://manage.example:3443".to_string(),
+            machine_name: "test-edge".to_string(),
+            state_dir: dir.path().to_path_buf(),
+            machine_id_override: None,
+        };
+        let engine = SyncEngine::new(dir.path()).unwrap();
+        let iface = |addr: &str| {
+            json!({ "entity": "interfaces", "message": "add-interface",
+                "params": { "dev_id": "pci:1", "deviceType": "dpdk", "type": "WAN",
+                            "addr": addr, "isAssigned": true } })
+        };
+        let first = vec![iface("10.0.0.1/24")];
+        let second = vec![iface("10.0.0.2/24")];
+        engine.sync(&first, false).unwrap();
+        engine.sync(&second, false).unwrap();
+        // The daemon's configuration-applied hook records
+        // the change, arming the window.
+        let mut watchdog =
+            RecoveryWatchdog::load(dir.path(), ConnectionWatchdogSettings::default());
+        watchdog.note_config_changed(std::time::SystemTime::now());
+        watchdog.save(dir.path()).unwrap();
+
+        let settings = ChannelSettings {
+            recovery: Some(ConnectionWatchdogSettings::default()),
+            ..Default::default()
+        };
+        // The first failure is ignored (the original's
+        // one-more-chance rule).
+        feed_connection_outcome(&config, &engine, &settings, false);
+        let applied = engine.applier().applied_state().unwrap().unwrap();
+        assert_eq!(applied.requests, second);
+        // The second failure fires the rollback through
+        // the engine.
+        feed_connection_outcome(&config, &engine, &settings, false);
+        let applied = engine.applier().applied_state().unwrap().unwrap();
+        assert_eq!(applied.requests, first);
+        let watchdog = RecoveryWatchdog::load(dir.path(), ConnectionWatchdogSettings::default());
+        assert_eq!(watchdog.state(), RecoveryState::InProgress);
+        assert!(watchdog.rolled_back());
+        assert_eq!(watchdog.displaced_requests(), Some(second.as_slice()));
+        // The connection returns: the episode is judged
+        // recovered, on the rolled-back configuration.
+        feed_connection_outcome(&config, &engine, &settings, true);
+        let watchdog = RecoveryWatchdog::load(dir.path(), ConnectionWatchdogSettings::default());
+        assert_eq!(watchdog.state(), RecoveryState::Recovered);
+        assert_eq!(watchdog.reconnect_failures(), 0);
+    }
+
+    #[test]
+    fn connection_watchdog_absent_or_disabled_feeds_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = AgentConfig {
+            server: "https://manage.example:3443".to_string(),
+            machine_name: "test-edge".to_string(),
+            state_dir: dir.path().to_path_buf(),
+            machine_id_override: None,
+        };
+        let engine = SyncEngine::new(dir.path()).unwrap();
+        // No watchdog configured (the `run` entry's
+        // historical behaviour).
+        let settings = ChannelSettings::default();
+        feed_connection_outcome(&config, &engine, &settings, false);
+        feed_connection_outcome(&config, &engine, &settings, false);
+        assert!(!dir.path().join(crate::recovery::RECOVERY_FILE).exists());
+        // Configured but disabled.
+        let settings = ChannelSettings {
+            recovery: Some(crate::recovery::ConnectionWatchdogSettings {
+                enabled: false,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        feed_connection_outcome(&config, &engine, &settings, false);
+        feed_connection_outcome(&config, &engine, &settings, false);
+        assert!(!dir.path().join(crate::recovery::RECOVERY_FILE).exists());
     }
 
     #[test]

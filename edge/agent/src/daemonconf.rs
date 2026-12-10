@@ -29,10 +29,9 @@
 //!
 //! The applied settings are few, because most of the
 //! original's knobs tune subsystems this agent does not
-//! have (its Pyro RPC service, the connection-recovery
-//! watchdog, the WAN monitor's unassigned-interface
-//! probing, the FQDN resolver, STUN, PPPoE, autosense, a
-//! Python profiler). They are:
+//! have (its Pyro RPC service, the WAN monitor's
+//! unassigned-interface probing, the FQDN resolver,
+//! STUN, PPPoE, autosense, a Python profiler). They are:
 //!
 //! - `agent.server` — the management server URL (the
 //!   daemon's `--server` flag wins when both are given);
@@ -45,6 +44,15 @@
 //! - `daemon.standalone` — start the router side but do
 //!   not connect to the management server (the original
 //!   skips `connect_to_management` the same way);
+//! - `agent.watchdog.connection.enabled` /
+//!   `agent.watchdog.connection.router_cfg_window` — the
+//!   connection-recovery watchdog (AG-10, see
+//!   [`crate::recovery`]): whether it runs, and how
+//!   recent a configuration change must be for a lost
+//!   connection to be rolled back to the previous
+//!   configuration (0 disables the recovery, the
+//!   original's user opt-out). The defaults are the
+//!   original's: on, 240 seconds;
 //! - `agent.requests.ignored` — request verbs the channel
 //!   answers `ok: 1` without processing, exactly as the
 //!   original's receive loop does (for `sync-device` the
@@ -73,6 +81,11 @@ pub struct DaemonSettings {
     pub standalone: bool,
     /// `agent.requests.ignored` from the debug conf.
     pub ignored_requests: Vec<String>,
+    /// `agent.watchdog.connection` from the agent conf
+    /// (AG-10): the connection-recovery watchdog's
+    /// settings. The default is the original's
+    /// compiled-in one (enabled, 240 s window).
+    pub connection_watchdog: crate::recovery::ConnectionWatchdogSettings,
     /// Settings that were present, have no equivalent,
     /// and request the state this agent is already in:
     /// accepted, with no effect. Printed at daemon start.
@@ -368,39 +381,45 @@ impl Walk {
                 "connection" => {
                     if let Some(connection) = object(self, file, "agent.watchdog.connection", value)
                     {
-                        // The section tunes one subsystem; it
-                        // is judged as a unit: explicitly
-                        // disabled, it requests the state this
-                        // agent is in; enabled (or defaulted,
-                        // the original's default is on), it
-                        // requests a watchdog that is not here.
-                        let enabled = connection.get("enabled").and_then(|value| {
-                            self.boolean(file, "agent.watchdog.connection.enabled", value)
-                        });
-                        for key in connection.keys() {
+                        // Both settings apply (AG-10): the
+                        // watchdog exists now, so `enabled`
+                        // in either position and the window
+                        // are real settings, not notes or
+                        // rejections. The defaults (on,
+                        // 240 s) are already in the settings
+                        // the walk started from.
+                        for (key, value) in connection {
                             match key.as_str() {
-                                "enabled" | "router_cfg_window" => {}
+                                "enabled" => {
+                                    if let Some(enabled) = self.boolean(
+                                        file,
+                                        "agent.watchdog.connection.enabled",
+                                        value,
+                                    ) {
+                                        self.settings.connection_watchdog.enabled = enabled;
+                                    }
+                                }
+                                "router_cfg_window" => match self.integer(
+                                    file,
+                                    "agent.watchdog.connection.router_cfg_window",
+                                    value,
+                                ) {
+                                    Some(secs) if secs >= 0 => {
+                                        self.settings.connection_watchdog.router_cfg_window =
+                                            std::time::Duration::from_secs(secs as u64);
+                                    }
+                                    Some(_) => self.reject(
+                                        file,
+                                        "agent.watchdog.connection.router_cfg_window",
+                                        "the window is a number of seconds and cannot \
+                                         be negative",
+                                    ),
+                                    None => {}
+                                },
                                 _ => {
                                     self.unknown(file, &format!("agent.watchdog.connection.{key}"))
                                 }
                             }
-                        }
-                        if enabled == Some(false) {
-                            self.note(
-                                file,
-                                "agent.watchdog.connection",
-                                "disabled — already the behaviour (there is no \
-                                 connection-recovery watchdog; recovery is the \
-                                 channel's reconnect loop)",
-                            );
-                        } else {
-                            self.reject(
-                                file,
-                                "agent.watchdog.connection",
-                                "there is no connection-recovery watchdog (AG-10): \
-                                 recovery is the channel's reconnect loop, with \
-                                 no recovery netplan for it to apply",
-                            );
                         }
                     }
                 }
@@ -810,7 +829,6 @@ profiling:
             "agent.monitor_wan.probe_timeout",
             "agent.fqdn_resolver.resolution_interval",
             "agent.watchdog.deadlock.enabled",
-            "agent.watchdog.connection",
             "agent.vrouter.api_read_timeout",
             "edgeui.enabled",
         ] {
@@ -819,6 +837,9 @@ profiling:
         // bypass_certificate: false requests the state this
         // agent is in, so it is a note, not a failure.
         assert!(!err.contains("bypass_certificate"), "{err}");
+        // The connection watchdog exists (AG-10): its
+        // section applies, so it must not be named either.
+        assert!(!err.contains("agent.watchdog.connection"), "{err}");
     }
 
     #[test]
@@ -849,7 +870,71 @@ profiling:
             Some("agent:\n  features:\n    pppoe:\n      enabled: false\nprofiling:\n  enabled: false\n"),
         )
         .unwrap();
-        assert_eq!(settings.notes.len(), 6, "{:?}", settings.notes);
+        // Five notes: the connection section is not one of
+        // them any more — `enabled: false` applies now
+        // (AG-10), it does not merely restate the agent's
+        // behaviour.
+        assert_eq!(settings.notes.len(), 5, "{:?}", settings.notes);
+        assert!(!settings.connection_watchdog.enabled);
+    }
+
+    #[test]
+    fn connection_watchdog_settings_are_applied() {
+        // The defaults are the original's: on, 240 s.
+        let settings = load_from(None, None).unwrap();
+        assert!(settings.connection_watchdog.enabled);
+        assert_eq!(
+            settings.connection_watchdog.router_cfg_window,
+            Duration::from_secs(240)
+        );
+        let settings = load_from(
+            Some(
+                "agent:\n  watchdog:\n    connection:\n      enabled: true\n      router_cfg_window: 600\n",
+            ),
+            None,
+        )
+        .unwrap();
+        assert!(settings.connection_watchdog.enabled);
+        assert_eq!(
+            settings.connection_watchdog.router_cfg_window,
+            Duration::from_secs(600)
+        );
+        // A zero window is the user's opt-out and applies
+        // as zero, not as an error.
+        let settings = load_from(
+            Some("agent:\n  watchdog:\n    connection:\n      router_cfg_window: 0\n"),
+            None,
+        )
+        .unwrap();
+        assert!(settings.connection_watchdog.router_cfg_window.is_zero());
+    }
+
+    #[test]
+    fn connection_watchdog_window_type_errors_name_the_setting() {
+        let err = load_from(
+            Some("agent:\n  watchdog:\n    connection:\n      router_cfg_window: soon\n"),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("agent.watchdog.connection.router_cfg_window"),
+            "{err}"
+        );
+        let err = load_from(
+            Some("agent:\n  watchdog:\n    connection:\n      router_cfg_window: -5\n"),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("agent.watchdog.connection.router_cfg_window"),
+            "{err}"
+        );
+        let err = load_from(
+            Some("agent:\n  watchdog:\n    connection:\n      bogus: 1\n"),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("agent.watchdog.connection.bogus"), "{err}");
     }
 
     #[test]

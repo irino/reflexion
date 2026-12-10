@@ -18,17 +18,25 @@ use std::process::Command;
 
 /// The applied-configuration state files: the applier's current
 /// / previous / staging documents, the sync engine's applied
-/// state (plus its staging file) and the local configure store
+/// state (plus its staging file), the previous-applied snapshot
+/// and the connection-recovery watchdog's record (AG-10 — both
+/// describe the pre-change configuration, and clearing the
+/// configuration must not leave the watchdog able to roll back
+/// to it) and the local configure store
 /// (AG-05 — locally configured state is configuration too, and
 /// clearing it must not leave the tree able to resurrect what
 /// was cleared). The identity is *not* in this list — clearing
 /// the configuration keeps the registration.
-pub const APPLIED_STATE_FILES: [&str; 6] = [
+pub const APPLIED_STATE_FILES: [&str; 10] = [
     "current.json",
     "previous.json",
     "staging.json",
     "applied.json",
     "applied-staging.json",
+    "applied-previous.json",
+    "applied-previous-staging.json",
+    crate::recovery::RECOVERY_FILE,
+    "recovery-staging.json",
     crate::localcfg::LOCAL_REQUESTS_FILE,
 ];
 
