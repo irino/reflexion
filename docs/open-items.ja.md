@@ -11,8 +11,8 @@ LICENSING / Phase 5 設計・multilink 設計 / golden-master-decisions）、
 第一者ソースのマーカー grep、および flexiWAN 6.5.1 ドキュメントの
 全ページ走査（ドキュメントサイト側の COVERAGE.md）です。
 
-件数: Backend 2、Frontend 3、Agent 2、Edge・データプレーン 8、
-Multilink 5、運用・デプロイ 8、プロジェクト・ライセンス 2、合計30件
+件数: Backend 2、Frontend 3、Agent 2、Edge・データプレーン 7、
+Multilink 5、運用・デプロイ 8、プロジェクト・ライセンス 2、合計29件
 （2026-12-06 に PP-01／PP-03／PP-06 を解決済みへ移動し、PP-05／PP-08 を
 クローズ、PP-09 を追加。同日 BE-02、BE-04、BE-07、BE-06、AG-02、ED-06、
 ML-05、AG-01、ED-01、ED-12、ML-07、OP-02、FE-04 も解決済みへ移動。
@@ -72,7 +72,12 @@ fork 自身の報告形状）を解決（Edge・データプレーン
 Loopback の運用者向け機能化: 全プレーンでの変換層の
 `loopback:<n>` 描画と原典の OSPF 広告、api-client の
 フィールド、Frontend の追加／削除節）を解決
-（Edge・データプレーン 9→8件、合計30件）。
+（Edge・データプレーン 9→8件、合計30件）。同日パッチ67で
+ED-17（AI ネットワークヒーリング: 原典の機構は
+マーケティング名を冠した backend の閾値自動化であり、
+reflexion 側の対応物は ML-07／ED-15 の信号に対する
+opt-in・ポリシー駆動の agent 側エンジン）を解決
+（Edge・データプレーン 8→7件、合計29件）。
 Edge 側の大部分を塞いでいた **ED-01**（汎用実 PlanTarget の不在）は
 パッチ39で解決し、残るのは実 VM での実地実行（ED-02）です。
 
@@ -111,7 +116,6 @@ Edge 側の大部分を塞いでいた **ED-01**（汎用実 PlanTarget の不�
 | ED-08 | cradle の verb 配線は完了（パッチ62）。残るは multilink 操舵 | パッチ62（2026-12-09）で verb ごとの形を設計 §12.4 に確定：`add-switch` は cradle ネイティブ（zebra 文書のブリッジドメイン＝`bridge:` 一覧＋ポートの `bridge:` リーフの段階的バインド、転送は eBPF。ブリッジデバイスとアドレスはホストコマンド — 同一コミットで作成されるデバイスへの interface アドレスは zebra-rs が落とすことが YANG に明記され、bridge 作成（CREATE｜REPLACE）がホスト作成分を引き継ぐ）。経路 verb は構造上ネイティブ（zebra-rs の経路が tee で cradle に届く）。トンネル（none/psk）・ファイアウォール・LAN-NAT は §12.1 のカーネルハイブリッドのままで、cradle 固有の開示注記（数つき）を追加（cradle に ESP と経路トンネルの形はなく、policy ステージは k8s 寄りで等価未検証、NAT はルータ用途で未成熟 — 比較ドキュメント要点1・2）。ブリッジドメインの EVPN 拡張は描画しない（VNI や対向を運ぶ verb が無い）。残件は multilink 操舵のみ：zebra-rs の RIB／設定文書への agent 専有の書き込み経路が要るが、文書は sync エンジンが所有し（二重の書き手）、設定モデルに品質駆動のネクストホップ選択の面が無い | zebra-rs／cradle に操舵の面（tee 経由の SR ポリシー等）が生まれるか、sync エンジン所有の注入経路が設計されること |
 | ED-09 | SRv6：cradle プレーンは先送り解除（パッチ62）。残るは VPP 変換範囲と verb レベルの要件 | パッチ62で縮小：cradle の制御プレーン（zebra-rs）は SRv6 ネイティブ（ロケータ、EVPN over SRv6）で、§12.4 の配線も同じモデルの上にあるため、「SRv6 は使わない」という全体の先送りは cradle プレーンには適用しない。ただし verb から SRv6 構成を描画する箇所は全プレーンで無い（verb 集合にロケータ／SID／VNI のフィールドが無い）。残り：(1) zebra-rs の seg6 encap 経路が linux-cp の変換を通るか未検証（cradle tee と linux-cp の同時有効化は禁止のまま）、(2) verb レベルで SRv6 を要求する将来の要件への設計 | VPP プレーンで SRv6 を使う要件、または verb レベルの SRv6 要件 |
 | ED-14 | FRR ライブ検証の不足 | サンドボックスでは権限不足で FRR デーモンを起動できず、生成設定のライブ投入＋読み戻しは未記録（`vtysh -C` の構文受理まで） | VM の FRR へ生成済み OSPF＋静的設定を投入し読み戻す |
-| ED-17 | AI ネットワークヒーリングなし | 原典のトンネル AI ヒーリングに相当するものは全コンポーネントにない | 監視入力は両方とも揃った（ML-07 はパッチ40、ED-15 はパッチ65）。範囲を切った設計 |
 | ED-18 | カーネル tc ホップ経由の VPP+DPDK 送出スケジューリング（提案・未設計） | 本人提案（2026-12-08）: WAN ポートを DPDK に bind せずカーネル所有のままにし、VPP から tap で接続、物理 WAN netdev の tc HTB で送出スケジューリングする（分類は VPP 側が既に書く DSCP マーク、HTB クラスが subport/pipe の代わり）。VPP フォークは不要だが、そのポートは DPDK 高速経路を外れ上限はカーネル＋tap のレートになり、Ansible／ウォッチドッグの管理ホップが増え、トンネル粒度は DSCP キーイングの範囲に限られる。提案の記録のみで未設計。設計書 §11.8 に相互参照あり。変種の確認（2026-12-08）: AF-XDP の送信はカーネル qdisc を迂回するため、WAN=AF-XDP だけでは tc は VPP の送出に効かない。LAN=DPDK のまま使える変種は (a) WAN を af-packet にし送信を dev_queue_xmit 経由にする（af-packet 級の速度、WAN 回線速度が天井なら十分）、(b) AF-XDP を受信専用に保ち送出を tap→カーネルブリッジ→WAN netdev に逃がす（高速受信を保てるがトポロジが大幅に複雑化）。いずれも提案への注記で未設計。本人は変種 (a) を現時点の本命候補と指定（2026-12-08）、(b) はフォールバックとして残す。ステータスは提案・未設計のまま | VPP プレーンで送出スケジューリングが必須になる配置の具体化（§11.8 の再検討条件） |
 
 ## Multilink
@@ -1347,3 +1351,67 @@ IPv6 形、範囲外・不正の拒否、カーネル系 dummy
 api-client の往復テスト、frontend の wasm check
 まで。実 OSPF 広告と他エッジからの到達性のライブ
 確認は Phase 6（ED-02）の領分。
+2026-12-10 に ED-17 を解決: 設計は phase5-design
+§12.9。原典の裏取り（公式ドキュメント、fork
+backend、原典 agent ソース）: 「AI Based Network
+Healing」は管理 backend の自動化で、出荷コードの
+どこにも学習・ベースライン推定は無い。「AI」は
+イベント検出＋レートリミッタ＋通知へのマーケ
+ティング名。中核は (1) STUN の公衆 IP/ポート変動
+への抑制（`publicAddressLimiter`: 1時間に5回で
+当該インタフェースを1時間ブロック。ブロック中は
+全トンネルが pending＝デバイス設定から外れて
+再構築停止、推奨文付き通知。2分毎の
+`releasePendingTunnels` が解除する）と、(2) 自己
+修復 reconfig ループ（get-device-info のドリフト
+検出→reconfig で収束。エラーは
+`reconfigErrorsLimiter`＝1分に5回で1時間ブロック
+＋「Failed self-healing」通知）。常時オンで、
+ヒーリング自体のポリシーリソースは無い。デルタ
+を明示する: この機構は backend に住み主信号は
+STUN 観測の公衆アドレス変動だが、reflexion には
+STUN サブシステムが無く backend に pending
+トンネルの状態機械も無いため、そのままは複製
+できない。ドリフト収束の半分は sync エンジンの
+常時収束に内在する。reflexion の対応物は agent
+側の opt-in エンジン: 運搬は reflexion 設計の
+`add-healing-policy` 系 verb がプランの新節
+`healing_policies` に載せ（entity キー
+`healing-policy:<id>`）、エンジン
+（`edge/agent/src/healing.rs`）は消費者／トリガー
+であって第2の書き手にはならない。信号は ML-07
+の新規公開スナップショット `quality-state.json`
+（VPP フィーダとカーネル操舵ループの両方が発行）
+とリンクモニタの公開状態（ED-15）。30秒より古い
+品質は拒否し、計測されていないトンネルは
+`no-signal` と報告して健全とは扱わない（現状、
+品質計測は `link-quality` multilink ポリシーが
+ML-07 ゲートを開いている間だけ走る）。アクション
+は `restart-tunnel`（トンネルの request を除いた
+集合→全集合を履歴不記録の `SyncEngine::resync`
+で再収束。AG-10 のロールバック用スナップショット
+がトンネルの無い中間集合になることはない。除去
+失敗時は全集合を戻してからエラー）と `report`
+（記録のみ。リンクポリシーに許される唯一の
+アクションで、変換時に restart を拒否する）。
+ガードレール: `sustain-cycles` 回の連続違反で
+発火（既定3）、`cooldown-secs` のクールダウン
+（既定900）、`max-attempts` 回で打ち止め（既定3。
+健全観測でスタンドダウンし予算も戻る）。全
+トリガー・結果は `healing-state.json` の監査
+ログ（上限100件）に残し、stats の `healing`
+フィールドと `show --healing status` で公開する。
+設計から外したもの: STUN 変動抑制と pending
+トンネル状態（基盤が無い）、推奨文の生成
+（監査記録がトリガーの事実を運ぶ）、ヒーリング
+からの操舵作動（multilink の領分）。検証は変換
+フィクスチャ、sync のキー／diff／描画、モニタの
+スナップショット公開、スクリプト式信号フィード
+による決定ループ（発火、クールダウン、上限
+停止、回復スタンドダウン、古い品質の拒否）、
+ファイルターゲットでの実行器（再収束と AG-10
+スナップショット不変の証明）、stats／CLI の
+報告テストまで。agent ゲート通過（lib 427＋
+bin 4件）。実トンネルでの実修復は Phase 6
+（ED-02）の領分で、実トンネルを修復したとは
+主張しない。

@@ -1154,6 +1154,12 @@ fn steering_cycle<P: ProbeTransport>(
     let mut feed = CaptureFeed::new(&desired);
     monitor.cycle(&view, &mut feed)?;
     let now = now_unix();
+    // Publish the same quality snapshot the VPP
+    // feeder publishes (ED-17): on this plane the
+    // steering loop is the ML-07 monitor's only
+    // runner, and the healing engine reads the file
+    // whichever loop produced it.
+    crate::monitor::publish_quality_snapshot(monitor, state_dir, now);
     for (if_name, values) in &feed.quality {
         stored.quality.insert(
             if_name.clone(),

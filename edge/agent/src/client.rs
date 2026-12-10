@@ -608,7 +608,8 @@ fn sync_report_json(report: &SyncReport) -> Value {
 /// - `agent/get-device-stats` — one stat entry in the shape the
 ///   backend's validator requires (`ok`, `period`, `utc`, plus
 ///   the dummy router's state; the link monitor's published
-///   state rides as `wan_monitoring`, ED-15).
+///   state rides as `wan_monitoring`, ED-15, and the healing
+///   engine's state as `healing`, ED-17).
 /// - `agent/sync-device` — the params carry the desired
 ///   `requests` array (and optionally `type: "full-sync"`);
 ///   the sync engine converges the dataplane to it and the
@@ -763,6 +764,19 @@ fn handle_request_with_apps(
             let link_state = crate::linkmonitor::load_link_state(applier.state_dir());
             if !link_state.is_empty() {
                 entry["wan_monitoring"] = serde_json::to_value(&link_state).unwrap_or(Value::Null);
+            }
+            // Healing (ED-17): the healing engine's
+            // persisted state — per-policy runtimes
+            // and the audit log — so an operator can
+            // see what the automation did and why.
+            // A reflexion-side field (the original's
+            // healing is backend automation and has no
+            // device stats shape); it rides only once
+            // the engine has state, like
+            // `wan_monitoring` above.
+            let healing_state = crate::healing::load_healing_state(applier.state_dir());
+            if !healing_state.policies.is_empty() || !healing_state.events.is_empty() {
+                entry["healing"] = serde_json::to_value(&healing_state).unwrap_or(Value::Null);
             }
             request.ok(json!([entry]))
         }
@@ -1236,6 +1250,53 @@ mod handler_tests {
         assert_eq!(entries[0]["period"], 30);
         assert!(entries[0]["utc"].as_u64().unwrap() > 0);
         assert_eq!(entries[0]["state"], "stopped");
+    }
+
+    #[test]
+    fn stats_poll_carries_healing_once_the_engine_has_state() {
+        use crate::healing::{save_healing_state, HealEvent, HealingState, PolicyRuntime};
+        let dir = tempfile::tempdir().unwrap();
+        let engine = SyncEngine::new(dir.path()).unwrap();
+        let stats = |engine: &SyncEngine| {
+            handle_request(
+                &request(json!({ "entity": "agent", "message": "get-device-stats" })),
+                engine,
+                30,
+            )
+        };
+        // No healing state yet: the field stays out.
+        let response = stats(&engine);
+        assert!(response.msg.message[0].get("healing").is_none());
+        // With persisted state the entry carries the
+        // runtimes and the audit log (ED-17).
+        let mut state = HealingState::default();
+        state.policies.insert(
+            "p1".to_string(),
+            PolicyRuntime {
+                attempts: 1,
+                last_assessment: "breach".to_string(),
+                last_action_at: Some(100),
+                ..PolicyRuntime::default()
+            },
+        );
+        state.events.push(HealEvent {
+            at_unix: 100,
+            policy_id: "p1".to_string(),
+            target: "tunnel-7".to_string(),
+            trigger: "loss 50.0% > 20.0%".to_string(),
+            action: "report".to_string(),
+            outcome: "recorded".to_string(),
+        });
+        save_healing_state(dir.path(), &state).unwrap();
+        let response = stats(&engine);
+        assert_eq!(
+            response.msg.message[0]["healing"]["policies"]["p1"]["attempts"],
+            json!(1)
+        );
+        assert_eq!(
+            response.msg.message[0]["healing"]["events"][0]["action"],
+            json!("report")
+        );
     }
 
     #[test]

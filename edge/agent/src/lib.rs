@@ -29,6 +29,7 @@ pub mod daemonconf;
 pub mod dump;
 pub mod edge;
 pub mod fwabf;
+pub mod healing;
 pub mod inject;
 pub mod kernelml;
 pub mod linkmonitor;

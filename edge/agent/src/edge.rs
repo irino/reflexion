@@ -37,6 +37,11 @@
 //!   the definition is configuration for the agent's
 //!   link-monitor runtime ([`crate::linkmonitor`]), which
 //!   reads it back from the persisted applied plan.
+//! - `healing_policies`: the healing policies
+//!   (`add-healing-policy`, ED-17), likewise runtime
+//!   configuration — for the agent's healing engine
+//!   ([`crate::healing`]), which reads them back from
+//!   the persisted applied plan.
 //! - `notes`: decisions a human or the applier must know about
 //!   (kernel-owned device types, DHCP direction, lifecycle verbs).
 //!
@@ -263,6 +268,91 @@ pub struct MonitoredLink {
     pub monitor_id: Option<String>,
 }
 
+/// What a healing policy watches (ED-17).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum HealingTargetKind {
+    /// A tunnel, watched through the ML-07 quality
+    /// monitor's published per-tunnel quality.
+    Tunnel,
+    /// A monitored WAN link, watched through the
+    /// link monitor's published state (ED-15).
+    Link,
+}
+
+/// What a healing policy does when its trigger holds
+/// (ED-17).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum HealingAction {
+    /// Re-establish the tunnel: the healing engine
+    /// re-converges the applied set without the
+    /// tunnel's requests and then with them, through
+    /// the sync engine (the only applier). Tunnel
+    /// targets only — a link has no equivalent safe
+    /// executor.
+    RestartTunnel,
+    /// Record and report the trigger; actuate
+    /// nothing.
+    Report,
+}
+
+/// One healing policy, normalised from an
+/// `add-healing-policy` request (ED-17). The carriage
+/// is reflexion-designed: the original's healing is
+/// always-on automation in its management backend and
+/// has no device-side policy resource, so reflexion
+/// makes healing opt-in per policy instead (design
+/// 12.9). A policy whose action is
+/// [`HealingAction::Report`] never actuates anything.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct HealingPolicy {
+    /// The policy's id (the sync engine's entity key
+    /// is `healing-policy:<id>`).
+    pub id: String,
+    /// What the policy watches.
+    pub target: HealingTargetKind,
+    /// The tunnel id, for
+    /// [`HealingTargetKind::Tunnel`] (the quality key
+    /// is `tunnel-<tunnel_id>`, as in the multilink
+    /// state).
+    #[serde(default)]
+    pub tunnel_id: Option<String>,
+    /// The monitored link's device id, for
+    /// [`HealingTargetKind::Link`] (the link-monitor
+    /// state's key).
+    #[serde(default)]
+    pub dev_id: Option<String>,
+    /// Loss ceiling in percent: a tunnel breaches
+    /// while its measured loss is above this. At
+    /// least one of `max_loss_pct` / `max_rtt_ms`
+    /// must be set for a tunnel policy.
+    #[serde(default)]
+    pub max_loss_pct: Option<f64>,
+    /// RTT ceiling in milliseconds: a tunnel
+    /// breaches while its measured RTT is above
+    /// this.
+    #[serde(default)]
+    pub max_rtt_ms: Option<f64>,
+    /// Consecutive breaching evaluations the trigger
+    /// must hold for before the policy acts.
+    pub sustain_cycles: u64,
+    /// What the policy does when the trigger holds.
+    pub action: HealingAction,
+    /// Minimum seconds between two actions of this
+    /// policy on its target.
+    pub cooldown_secs: u64,
+    /// Actions allowed before the policy stops
+    /// (escalates) until the target is seen healthy
+    /// again.
+    pub max_attempts: u64,
+}
+
+/// The default `sustain-cycles` of a healing policy.
+pub const HEALING_DEFAULT_SUSTAIN_CYCLES: u64 = 3;
+/// The default `cooldown-secs` of a healing policy.
+pub const HEALING_DEFAULT_COOLDOWN_SECS: u64 = 900;
+/// The default `max-attempts` of a healing policy.
+pub const HEALING_DEFAULT_MAX_ATTEMPTS: u64 = 3;
+
 /// A translated edge configuration.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EdgePlan {
@@ -313,6 +403,13 @@ pub struct EdgePlan {
     /// to.
     #[serde(default)]
     pub monitored_links: Vec<MonitoredLink>,
+    /// Healing policies carried by the set (ED-17):
+    /// opt-in automation configuration for the agent's
+    /// healing engine, converged with the plan like
+    /// every other section — they program nothing on
+    /// the host or the dataplane.
+    #[serde(default)]
+    pub healing_policies: Vec<HealingPolicy>,
     /// Notes for the operator / applier.
     pub notes: Vec<String>,
 }
@@ -775,6 +872,9 @@ struct Translator {
     /// `monitorInternet` setting of WAN interfaces and
     /// of static default routes.
     monitored_links: Vec<MonitoredLink>,
+    /// Healing policies (ED-17), upserted by id as
+    /// the `add-healing-policy` verbs arrive.
+    healing_policies: Vec<HealingPolicy>,
 }
 
 impl Default for Translator {
@@ -839,6 +939,7 @@ impl Default for Translator {
             local_announce: Vec::new(),
             link_monitors: Vec::new(),
             monitored_links: Vec::new(),
+            healing_policies: Vec::new(),
         }
     }
 }
@@ -5302,6 +5403,139 @@ impl Translator {
         Ok(())
     }
 
+    /// `add-healing-policy` (ED-17): a healing policy,
+    /// stored as plan configuration for the agent's
+    /// healing engine ([`crate::healing`]). The verb
+    /// generates no dataplane lines — healing is
+    /// opt-in automation the runtime consumes, never
+    /// part of the applied configuration itself. The
+    /// carriage is reflexion-designed (the original's
+    /// healing is always-on backend automation with no
+    /// device-side policy resource; design 12.9), so
+    /// the shape is kept small and strict: a policy
+    /// must name its target and, for a tunnel, at
+    /// least one quality ceiling; `restart-tunnel`
+    /// is accepted for tunnel targets only, a link
+    /// having no safe executor (the link monitor
+    /// observes and reports, ED-15).
+    fn add_healing_policy(&mut self, params: &Value) -> Result<(), EdgeError> {
+        let id = str_field(params, "id")?.to_string();
+        let invalid = |msg: String| EdgeError::Invalid(format!("add-healing-policy {id}: {msg}"));
+        let target = match params.get("target").and_then(Value::as_str) {
+            Some("tunnel") => HealingTargetKind::Tunnel,
+            Some("link") => HealingTargetKind::Link,
+            _ => return Err(invalid("target must be \"tunnel\" or \"link\"".to_string())),
+        };
+        let tunnel_id = match target {
+            HealingTargetKind::Tunnel => {
+                // Tunnel ids ride the wire as strings
+                // or numbers (the add-tunnel verb's own
+                // field is carried either way); the
+                // quality key spells it as the multilink
+                // state does, via Display.
+                let tunnel_id = match params.get("tunnel-id") {
+                    Some(Value::String(text)) if !text.is_empty() => text.clone(),
+                    Some(Value::Number(number)) => number.to_string(),
+                    _ => return Err(invalid("a tunnel policy requires tunnel-id".to_string())),
+                };
+                Some(tunnel_id)
+            }
+            HealingTargetKind::Link => None,
+        };
+        let dev_id = match target {
+            HealingTargetKind::Link => Some(
+                str_field(params, "dev_id")
+                    .map_err(|_| invalid("a link policy requires dev_id".to_string()))?
+                    .to_string(),
+            ),
+            HealingTargetKind::Tunnel => None,
+        };
+        let ceiling = |key: &str| -> Result<Option<f64>, EdgeError> {
+            match params.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(value) => value
+                    .as_f64()
+                    .filter(|f| f.is_finite() && *f >= 0.0)
+                    .map(Some)
+                    .ok_or_else(|| invalid(format!("{key} is not a non-negative number"))),
+            }
+        };
+        let max_loss_pct = ceiling("max-loss-pct")?;
+        let max_rtt_ms = ceiling("max-rtt-ms")?;
+        if target == HealingTargetKind::Tunnel && max_loss_pct.is_none() && max_rtt_ms.is_none() {
+            return Err(invalid(
+                "a tunnel policy requires at least one of max-loss-pct / max-rtt-ms".to_string(),
+            ));
+        }
+        let action = match params.get("action").and_then(Value::as_str) {
+            None | Some("report") => HealingAction::Report,
+            Some("restart-tunnel") => HealingAction::RestartTunnel,
+            Some(other) => {
+                return Err(invalid(format!(
+                    "unknown action {other} (report | restart-tunnel)"
+                )))
+            }
+        };
+        if action == HealingAction::RestartTunnel && target != HealingTargetKind::Tunnel {
+            return Err(invalid(
+                "restart-tunnel applies to tunnel targets only; a link policy can only report"
+                    .to_string(),
+            ));
+        }
+        let count = |key: &str, default: u64| -> Result<u64, EdgeError> {
+            match params.get(key) {
+                None | Some(Value::Null) => Ok(default),
+                Some(value) => value
+                    .as_u64()
+                    .or_else(|| {
+                        value
+                            .as_f64()
+                            .filter(|f| f.fract() == 0.0 && *f >= 0.0)
+                            .map(|f| f as u64)
+                    })
+                    .filter(|n| *n >= 1)
+                    .ok_or_else(|| invalid(format!("{key} is not a positive integer"))),
+            }
+        };
+        let policy = HealingPolicy {
+            id: id.clone(),
+            target,
+            tunnel_id,
+            dev_id,
+            max_loss_pct,
+            max_rtt_ms,
+            sustain_cycles: count("sustain-cycles", HEALING_DEFAULT_SUSTAIN_CYCLES)?,
+            action,
+            cooldown_secs: count("cooldown-secs", HEALING_DEFAULT_COOLDOWN_SECS)?,
+            max_attempts: count("max-attempts", HEALING_DEFAULT_MAX_ATTEMPTS)?,
+        };
+        match self
+            .healing_policies
+            .iter_mut()
+            .find(|existing| existing.id == id)
+        {
+            Some(existing) => *existing = policy,
+            None => self.healing_policies.push(policy),
+        }
+        Ok(())
+    }
+
+    /// `remove-healing-policy` (ED-17): drops the
+    /// policy from the set (the engine stands down
+    /// with the plan change). A remove for an id the
+    /// set does not carry is noted, not an error.
+    fn remove_healing_policy(&mut self, params: &Value) -> Result<(), EdgeError> {
+        let id = str_field(params, "id")?;
+        let before = self.healing_policies.len();
+        self.healing_policies.retain(|existing| existing.id != id);
+        if self.healing_policies.len() == before {
+            self.notes.push(format!(
+                "remove-healing-policy {id}: no such healing policy in this set"
+            ));
+        }
+        Ok(())
+    }
+
     /// Records a link-monitoring attachment (ED-15)
     /// from a `monitorInternet` setting, for the
     /// interface (or default route) identified by
@@ -5601,6 +5835,7 @@ impl Translator {
         // the fallback is disclosed here.
         let link_monitors = std::mem::take(&mut self.link_monitors);
         let monitored_links = std::mem::take(&mut self.monitored_links);
+        let healing_policies = std::mem::take(&mut self.healing_policies);
         for link in &monitored_links {
             if let Some(id) = &link.monitor_id {
                 if !link_monitors.iter().any(|def| &def.id == id) {
@@ -5774,6 +6009,7 @@ impl Translator {
                 host_files,
                 link_monitors,
                 monitored_links,
+                healing_policies,
                 notes,
             };
         }
@@ -5823,6 +6059,7 @@ impl Translator {
             host_files,
             link_monitors,
             monitored_links,
+            healing_policies,
             notes,
         }
     }
@@ -6976,6 +7213,10 @@ pub fn translate_with_options(
             "add-lte" => translator.add_lte(&params)?,
             "add-link-monitor" | "modify-link-monitor" => translator.add_link_monitor(&params)?,
             "remove-link-monitor" => translator.remove_link_monitor(&params)?,
+            "add-healing-policy" | "modify-healing-policy" => {
+                translator.add_healing_policy(&params)?
+            }
+            "remove-healing-policy" => translator.remove_healing_policy(&params)?,
             "remove-switch" | "remove-vrrp-group" | "remove-dhcp-config" | "remove-lte" => {
                 translator.notes.push(format!(
                     "{verb}: teardown is derived from the previous plan by the applier"
@@ -10023,6 +10264,104 @@ mod tests {
         )
         .unwrap();
         assert!(plan.link_monitors.is_empty());
+    }
+
+    fn healing_policy_request(params: Value) -> Value {
+        json!({"entity": "agent", "message": "add-healing-policy", "params": params})
+    }
+
+    #[test]
+    fn healing_policies_are_carried_in_the_plan() {
+        let plan = translate(
+            &[
+                healing_policy_request(json!({
+                    "id": "tunnel-health", "target": "tunnel", "tunnel-id": 7,
+                    "max-loss-pct": 20.0, "max-rtt-ms": 300,
+                    "action": "restart-tunnel", "sustain-cycles": 4,
+                    "cooldown-secs": 600, "max-attempts": 2
+                })),
+                healing_policy_request(json!({
+                    "id": "wan-watch", "target": "link", "dev_id": "pci:0000:00:08.0"
+                })),
+            ],
+            &names(),
+        )
+        .unwrap();
+        assert_eq!(plan.healing_policies.len(), 2);
+        let tunnel = &plan.healing_policies[0];
+        assert_eq!(tunnel.target, HealingTargetKind::Tunnel);
+        assert_eq!(tunnel.tunnel_id.as_deref(), Some("7"));
+        assert_eq!(tunnel.max_loss_pct, Some(20.0));
+        assert_eq!(tunnel.max_rtt_ms, Some(300.0));
+        assert_eq!(tunnel.action, HealingAction::RestartTunnel);
+        assert_eq!(tunnel.sustain_cycles, 4);
+        assert_eq!(tunnel.cooldown_secs, 600);
+        assert_eq!(tunnel.max_attempts, 2);
+        // The link policy rides the defaults: report
+        // only, 3 / 900 / 3.
+        let link = &plan.healing_policies[1];
+        assert_eq!(link.target, HealingTargetKind::Link);
+        assert_eq!(link.dev_id.as_deref(), Some("pci:0000:00:08.0"));
+        assert_eq!(link.action, HealingAction::Report);
+        assert_eq!(link.sustain_cycles, HEALING_DEFAULT_SUSTAIN_CYCLES);
+        assert_eq!(link.cooldown_secs, HEALING_DEFAULT_COOLDOWN_SECS);
+        assert_eq!(link.max_attempts, HEALING_DEFAULT_MAX_ATTEMPTS);
+        // Policies program nothing by themselves.
+        assert!(plan.vpp_cli.is_empty() && plan.host_commands.is_empty());
+    }
+
+    #[test]
+    fn healing_policy_rejects_bad_shapes() {
+        for params in [
+            json!({"target": "tunnel", "tunnel-id": 7, "max-loss-pct": 20.0}), // no id
+            json!({"id": "x"}),                                                // no target
+            json!({"id": "x", "target": "device"}),                            // bad target
+            json!({"id": "x", "target": "tunnel", "max-loss-pct": 20.0}),      // no tunnel-id
+            json!({"id": "x", "target": "tunnel", "tunnel-id": 7}),            // no ceiling
+            json!({"id": "x", "target": "tunnel", "tunnel-id": 7,
+                   "max-loss-pct": -1.0}), // negative ceiling
+            json!({"id": "x", "target": "link"}),                              // no dev_id
+            json!({"id": "x", "target": "link", "dev_id": "pci:1",
+                   "action": "restart-tunnel"}), // link restart
+            json!({"id": "x", "target": "tunnel", "tunnel-id": 7,
+                   "max-rtt-ms": 100, "action": "explode"}), // bad action
+            json!({"id": "x", "target": "tunnel", "tunnel-id": 7,
+                   "max-rtt-ms": 100, "sustain-cycles": 0}), // zero sustain
+        ] {
+            let err = translate(&[healing_policy_request(params)], &names()).unwrap_err();
+            assert!(matches!(err, EdgeError::Invalid(_)), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn healing_policy_add_replaces_and_remove_drops() {
+        let plan = translate(
+            &[
+                healing_policy_request(json!({
+                    "id": "p", "target": "tunnel", "tunnel-id": 7, "max-loss-pct": 20.0
+                })),
+                healing_policy_request(json!({
+                    "id": "p", "target": "tunnel", "tunnel-id": 7, "max-loss-pct": 5.0
+                })),
+            ],
+            &names(),
+        )
+        .unwrap();
+        assert_eq!(plan.healing_policies.len(), 1);
+        assert_eq!(plan.healing_policies[0].max_loss_pct, Some(5.0));
+
+        let plan = translate(
+            &[
+                healing_policy_request(json!({
+                    "id": "p", "target": "tunnel", "tunnel-id": 7, "max-loss-pct": 20.0
+                })),
+                json!({"entity": "agent", "message": "remove-healing-policy",
+                       "params": {"id": "p"}}),
+            ],
+            &names(),
+        )
+        .unwrap();
+        assert!(plan.healing_policies.is_empty());
     }
 
     #[test]

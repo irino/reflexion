@@ -158,6 +158,7 @@ pub fn spec_for(command: &str) -> ArgSpec {
                 "database",
                 "status",
                 "watchdog",
+                "healing",
             ],
             multi_opts: &[],
             flag_opts: &[],
@@ -1256,6 +1257,71 @@ pub(crate) fn show_status(config: &AgentConfig, what: &str) -> Result<String, St
     }
 }
 
+pub(crate) fn show_healing(config: &AgentConfig, what: &str) -> Result<String, String> {
+    if what != "status" {
+        return Err(format!("--healing expects status, got {what}"));
+    }
+    // The healing engine (ED-17) persists its
+    // per-policy runtimes and audit log in the state
+    // directory on every evaluation; this reads them
+    // back with the policies the applied set carries,
+    // so an operator can audit what the automation
+    // did and why. (The original's healing is
+    // backend automation and has no device CLI; this
+    // selector is the reflexion-side surface for its
+    // agent-side counterpart.)
+    let applier = crate::applier::Applier::new(&config.state_dir).map_err(|err| err.to_string())?;
+    let applied = applier.applied_state().map_err(|err| err.to_string())?;
+    let policies: Vec<crate::edge::HealingPolicy> = applied
+        .as_ref()
+        .map(|state| state.plan.healing_policies.clone())
+        .unwrap_or_default();
+    let state = crate::healing::load_healing_state(&config.state_dir);
+    let mut out = String::new();
+    if policies.is_empty() {
+        out.push_str("healing: no policies in the applied configuration (healing is opt-in)\n");
+    }
+    for policy in &policies {
+        let target = crate::healing::target_label(policy);
+        let action = match policy.action {
+            crate::edge::HealingAction::RestartTunnel => "restart-tunnel",
+            crate::edge::HealingAction::Report => "report",
+        };
+        out.push_str(&format!(
+            "policy {}: target {target}, action {action}, sustain {}, cooldown {}s, max attempts {}\n",
+            policy.id, policy.sustain_cycles, policy.cooldown_secs, policy.max_attempts
+        ));
+        match state.policies.get(&policy.id) {
+            Some(runtime) => out.push_str(&format!(
+                "  state: {}, attempts {}, cooldown until {}, last action {}\n",
+                runtime.last_assessment,
+                runtime.attempts,
+                runtime.cooldown_until,
+                runtime
+                    .last_action_at
+                    .map(|t| t.to_string())
+                    .unwrap_or_else(|| "-".to_string())
+            )),
+            None => out.push_str("  state: not evaluated yet\n"),
+        }
+    }
+    if !state.events.is_empty() {
+        out.push_str("recent healing events:\n");
+        for event in state.events.iter().rev().take(10) {
+            out.push_str(&format!(
+                "  {} policy {} target {} [{}] {} -> {}\n",
+                event.at_unix,
+                event.policy_id,
+                event.target,
+                event.action,
+                event.trigger,
+                event.outcome
+            ));
+        }
+    }
+    Ok(out)
+}
+
 pub(crate) fn show_watchdog(config: &AgentConfig, what: &str) -> Result<String, String> {
     if what != "connection" {
         return Err(format!("--watchdog expects connection, got {what}"));
@@ -1344,6 +1410,9 @@ pub fn cmd_show(config: &AgentConfig, args: &ParsedArgs) -> (i32, String) {
         if let Some(what) = args.value("watchdog") {
             run(show_watchdog(config, what))?;
         }
+        if let Some(what) = args.value("healing") {
+            run(show_healing(config, what))?;
+        }
         Ok(())
     })();
     match outcome {
@@ -1351,7 +1420,7 @@ pub fn cmd_show(config: &AgentConfig, args: &ParsedArgs) -> (i32, String) {
         Ok(()) if !any => (
             1,
             "show requires at least one of --agent, --configuration, --networks, \
-             --database, --status or --watchdog (each takes a value; see --help)\n"
+             --database, --status, --watchdog or --healing (each takes a value; see --help)\n"
                 .to_string(),
         ),
         Ok(()) => (0, out),
@@ -3115,6 +3184,54 @@ devices:
         // real state.
         let out = show_watchdog(&config, "connection").unwrap();
         assert!(out.contains("connection recovery: IDLE"), "{out}");
+    }
+
+    // -- show --healing -------------------------------------------------
+
+    #[test]
+    fn show_healing_reports_policies_state_and_events() {
+        use crate::healing::{record_event, save_healing_state, HealEvent, HealingState};
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        // No applied configuration: the opt-in nature
+        // is the report.
+        let out = show_healing(&config, "status").unwrap();
+        assert!(out.contains("no policies"), "{out}");
+        assert!(show_healing(&config, "bogus").is_err());
+        // Apply a set carrying one policy, persist a
+        // runtime and one audit event: all three ride
+        // the report.
+        let engine = build_engine(&config, ControlPlane::Frr, DataPlane::VppDpdk, false).unwrap();
+        engine
+            .sync(
+                &[
+                    json!({"entity": "agent", "message": "add-healing-policy", "params": {
+                        "id": "p1", "target": "tunnel", "tunnel-id": 7,
+                        "max-loss-pct": 20.0, "action": "restart-tunnel"
+                    }}),
+                ],
+                false,
+            )
+            .unwrap();
+        let mut state = HealingState::default();
+        record_event(
+            &mut state,
+            HealEvent {
+                at_unix: 42,
+                policy_id: "p1".to_string(),
+                target: "tunnel-7".to_string(),
+                trigger: "loss 50.0% > 20.0%".to_string(),
+                action: "restart-tunnel".to_string(),
+                outcome: "ok".to_string(),
+            },
+        );
+        save_healing_state(dir.path(), &state).unwrap();
+        let out = show_healing(&config, "status").unwrap();
+        assert!(
+            out.contains("policy p1: target tunnel-7, action restart-tunnel"),
+            "{out}"
+        );
+        assert!(out.contains("loss 50.0% > 20.0%"), "{out}");
     }
 
     // -- version --------------------------------------------------------

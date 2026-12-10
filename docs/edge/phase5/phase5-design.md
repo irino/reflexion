@@ -1039,3 +1039,109 @@ dev_id・不正アドレスのエラー）、api-client の
 往復テスト、frontend の wasm check まで。実 OSPF
 広告のライブ確認（他エッジからの到達性を含む）は
 Phase 6／ED-02 の領分で、この環境では実施できない。
+
+### 12.9 ネットワークヒーリング（2026-12-10、パッチ67 / ED-17）
+
+原典の裏取り（公式ドキュメント Management > AI Based
+Network Healing、aikonlee backend、flexiagent-src）:
+
+- 「AI Based Network Healing」は管理 backend 側の
+  自動化であり、出荷コードのどこにも学習・ベース
+  ライン推定は無い。「AI」はイベント検出＋レート
+  リミッタ＋通知＋推奨文に対するマーケティング名。
+- 中核機構は2つ。(1) STUN が報告する公衆 IP/ポート
+  変動への抑制: `publicAddressLimiter`（1時間に5回
+  の変動で当該インタフェースを1時間ブロック
+  `publicAddrBlockTime`）。ブロックされると backend
+  はそのインタフェースの全トンネルを **pending**
+  （デバイス設定から外れ、再構築が止まる）にして、
+  推奨文（「STUN を無効化せよ／Sync で再有効化」）付き
+  通知を出す。2分毎の周期タスク
+  `releasePendingTunnels` がブロック解除（waitForStun
+  は3分経過）で pending を解放する。(2) 自己修復
+  reconfig ループ: backend が get-device-info を
+  ポーリングし、デバイス報告の reconfig ハッシュ
+  変化（ドリフト）を検出すると reconfig ジョブで
+  収束させる。エラーは `reconfigErrorsLimiter`
+  （1分に5回で1時間ブロック）で数え、超過すると
+  「Failed self-healing」通知になる。
+- 有効範囲は常時オン（ヒーリング自体のポリシー
+  リソースは fork に無い。通知設定のみ組織単位）。
+  対象はインタフェース単位（リミッタのキー）、
+  トンネル単位（pending）、デバイス単位（reconfig）。
+
+そのままは複製できない（デルタを明示する）:
+この機構は backend に住み、主信号は STUN が観測する
+公衆アドレス変動だが、reflexion には STUN サブ
+システムが無く（daemonconf は `stun` を起動時に
+拒否する）、backend に pending トンネルの状態機械も
+無い。一方ドリフト収束の半分は、sync エンジンが
+常に望ましい設定へ収束させる設計そのものに内在
+する。残る agent 側の半分を、この agent が実際に
+持つ信号で設計したのが本節である。
+
+reflexion の実装:
+
+1. 信号: ML-07 品質モニタの公開スナップショット
+   （`quality-state.json`、キー `tunnel-<id>`、新規。
+   VPP フィーダとカーネル操舵ループの両方が発行
+   する）と、リンクモニタの公開状態
+   （`link-monitor-state.json`、ED-15）。トンネル
+   ポリシーは、そのトンネルの品質が計測されている
+   間だけ発火しうる（現状は `link-quality` multilink
+   ポリシーが ML-07 ゲートを開いている間）。信号が
+   無い・30秒より古い場合は `no-signal` と報告し、
+   「健全」とは決して扱わない。
+2. ポリシー: 何も有効化しなければ何も修復しない
+   （opt-in）。運搬は reflexion 設計の
+   `add-healing-policy` / `modify-healing-policy` /
+   `remove-healing-policy`（原典にデバイス側ポリシー
+   リソースは無いこと自体がデルタ）。プランの新節
+   `healing_policies` に載り、sync が entity キー
+   `healing-policy:<id>` で収束させる（データプレーン
+   行は生成しない。リンクモニタ定義と同じ規律）。
+   ポリシーは対象（tunnel＋`tunnel-id`、または
+   link＋`dev_id`）、上限（`max-loss-pct` /
+   `max-rtt-ms`、トンネルは少なくとも一方必須）、
+   `sustain-cycles`（既定3）、`action`、
+   `cooldown-secs`（既定900）、`max-attempts`
+   （既定3）を持つ。
+3. アクション: `restart-tunnel` はトンネルの
+   request を除いた集合→全集合の順に
+   `SyncEngine::resync` で再収束させて再確立する
+   （適用者は sync エンジンのみ。resync は履歴を
+   記録しないため、AG-10 のロールバック用スナップ
+   ショットがトンネルの無い中間集合になることは
+   決してない。除去フェーズが失敗したら全集合を
+   戻してからエラーを返す）。`report` は記録のみで
+   何も作動させない。リンクポリシーは `report` のみ
+   （変換時に `restart-tunnel` を拒否する。監視
+   リンクには安全な実行器が無く、リンクモニタは
+   観測と報告が設計、ED-15）。
+4. ガードレール: トリガーは `sustain-cycles` 回の
+   連続違反評価で初めて成立する。作動後は
+   `cooldown-secs` のクールダウン。`max-attempts`
+   回で打ち止め（exhausted）となり、対象が健全と
+   観測されるまで再開しない（回復時のスタンド
+   ダウンで試行予算も戻る）。ポリシーが集合から
+   消えれば実行時状態も忘れる。全トリガー・
+   アクション・結果は `healing-state.json` の監査
+   ログ（上限100件）に記録し、stats 応答の
+   `healing` フィールドと `show --healing status`
+   で公開する。
+5. 設計から外したもの（理由つき）: 原典の STUN
+   変動抑制と pending トンネル状態（STUN サブ
+   システムが無く、設定する backend 側 pending
+   状態も無い）。推奨文の生成（fork の推奨は通知内
+   の人間向けテキストであり、ここでは監査記録が
+   トリガーの事実を運ぶ）。ヒーリングからの経路
+   metric／操舵の作動（操舵は multilink 自前の
+   機械の領分であり、第2の書き手は禁止）。
+
+検証境界: 決定ループはスクリプト式の信号フィードで
+検証した（発火、クールダウン抑制、試行上限での
+停止、回復スタンドダウン、古い品質の拒否）。
+再確立の実行器はファイルターゲットで検証した
+（トンネルの再収束と履歴不記録）。実トンネルでの
+実修復は Phase 6／ED-02 の領分で、この環境では
+実施できない。

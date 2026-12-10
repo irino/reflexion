@@ -178,6 +178,38 @@ pub fn render_plan(plan: &EdgePlan) -> String {
             link.monitor_id.as_deref().unwrap_or("defaults")
         ));
     }
+    out.push_str("# healing policies\n");
+    for policy in &plan.healing_policies {
+        let (target, target_id) = match policy.target {
+            crate::edge::HealingTargetKind::Tunnel => {
+                ("tunnel", policy.tunnel_id.as_deref().unwrap_or(""))
+            }
+            crate::edge::HealingTargetKind::Link => {
+                ("link", policy.dev_id.as_deref().unwrap_or(""))
+            }
+        };
+        let action = match policy.action {
+            crate::edge::HealingAction::RestartTunnel => "restart-tunnel",
+            crate::edge::HealingAction::Report => "report",
+        };
+        out.push_str(&format!(
+            "healing-policy {} {target} {} loss {} rtt {} sustain {} action {} cooldown {} attempts {}\n",
+            policy.id,
+            target_id,
+            policy
+                .max_loss_pct
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "-".to_string()),
+            policy
+                .max_rtt_ms
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "-".to_string()),
+            policy.sustain_cycles,
+            action,
+            policy.cooldown_secs,
+            policy.max_attempts
+        ));
+    }
     out.push_str("# notes\n");
     for line in &plan.notes {
         out.push_str(line);
@@ -341,6 +373,19 @@ impl SyncEngine {
             .map_err(|err| err.to_string())?
             .ok_or_else(|| "no previous configuration snapshot to roll back to".to_string())?;
         self.sync_impl(&previous.requests, true, false)
+    }
+
+    /// Re-converges to `desired` as automation, not as
+    /// a configuration change: the healing engine's
+    /// tunnel restart (ED-17) removes a tunnel's
+    /// requests and restores them through this entry.
+    /// Like the watchdog's rollback, it records no
+    /// history — the intermediate (tunnel-less) set
+    /// must never become the AG-10 rollback snapshot,
+    /// and the configuration-applied hook must not
+    /// stamp a change the operator never made.
+    pub fn resync(&self, desired: &[Value]) -> Result<SyncReport, String> {
+        self.sync_impl(desired, false, false)
     }
 
     fn sync_impl(
@@ -609,6 +654,7 @@ fn plan_is_empty(plan: &EdgePlan) -> bool {
         && plan.host_files.is_empty()
         && plan.link_monitors.is_empty()
         && plan.monitored_links.is_empty()
+        && plan.healing_policies.is_empty()
 }
 
 /// The identity of the configuration entity a request speaks
@@ -650,6 +696,11 @@ pub fn entity_key(request: &Value) -> String {
         // configuration (ED-15).
         "add-link-monitor" | "remove-link-monitor" | "modify-link-monitor" => {
             format!("link-monitor:{}", field("id"))
+        }
+        // Healing policies (ED-17) key by their id,
+        // like the link monitors.
+        "add-healing-policy" | "remove-healing-policy" | "modify-healing-policy" => {
+            format!("healing-policy:{}", field("id"))
         }
         other => {
             let base = other
@@ -770,9 +821,38 @@ pub fn diff_plans(old: &EdgePlan, new: &EdgePlan) -> (EdgePlan, EdgePlan) {
         }
         (apply, retract)
     }
+    // Healing policies (ED-17) diff as whole records
+    // too, but their thresholds are floats, so the
+    // occurrence counting runs on PartialEq rather
+    // than Hash.
+    fn diff_records_by_eq<T: PartialEq + Clone>(old: &[T], new: &[T]) -> (Vec<T>, Vec<T>) {
+        let mut unmatched_old: Vec<&T> = old.iter().collect();
+        let mut apply = Vec::new();
+        for record in new {
+            match unmatched_old.iter().position(|old| *old == record) {
+                Some(pos) => {
+                    unmatched_old.remove(pos);
+                }
+                None => apply.push(record.clone()),
+            }
+        }
+        let mut unmatched_new: Vec<&T> = new.iter().collect();
+        let mut retract = Vec::new();
+        for record in old {
+            match unmatched_new.iter().position(|new| *new == record) {
+                Some(pos) => {
+                    unmatched_new.remove(pos);
+                }
+                None => retract.push(record.clone()),
+            }
+        }
+        (apply, retract)
+    }
     let (host_files, retract_files) = diff_records(&old.host_files, &new.host_files);
     let (link_monitors, retract_monitors) = diff_records(&old.link_monitors, &new.link_monitors);
     let (monitored_links, retract_links) = diff_records(&old.monitored_links, &new.monitored_links);
+    let (healing_policies, retract_policies) =
+        diff_records_by_eq(&old.healing_policies, &new.healing_policies);
     (
         EdgePlan {
             vpp_cli,
@@ -785,6 +865,7 @@ pub fn diff_plans(old: &EdgePlan, new: &EdgePlan) -> (EdgePlan, EdgePlan) {
             host_files,
             link_monitors,
             monitored_links,
+            healing_policies,
             notes: Vec::new(),
             ..Default::default()
         },
@@ -799,6 +880,7 @@ pub fn diff_plans(old: &EdgePlan, new: &EdgePlan) -> (EdgePlan, EdgePlan) {
             host_files: retract_files,
             link_monitors: retract_monitors,
             monitored_links: retract_links,
+            healing_policies: retract_policies,
             notes: Vec::new(),
             ..Default::default()
         },
@@ -996,6 +1078,72 @@ mod tests {
         let merged = merge_incremental(&applied, &remove);
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0]["params"]["id"], "b");
+    }
+
+    #[test]
+    fn healing_policy_entities_key_by_id() {
+        // ED-17: policies key by id, like the link
+        // monitors; add / modify / remove of one id
+        // unify, and an incremental remove drops the
+        // entity.
+        let add = json!({
+            "entity": "agent", "message": "add-healing-policy",
+            "params": { "id": "p1", "target": "tunnel", "tunnel-id": 7,
+                        "max-loss-pct": 20.0, "action": "restart-tunnel" },
+        });
+        let other = json!({
+            "entity": "agent", "message": "add-healing-policy",
+            "params": { "id": "p2", "target": "link", "dev_id": "pci:1" },
+        });
+        assert_eq!(entity_key(&add), "healing-policy:p1");
+        assert_ne!(entity_key(&add), entity_key(&other));
+        let remove = json!({
+            "entity": "agent", "message": "remove-healing-policy",
+            "params": { "id": "p1" },
+        });
+        assert_eq!(entity_key(&remove), entity_key(&add));
+        let merged = merge_incremental(&[add, other.clone()], &remove);
+        assert_eq!(merged, vec![other]);
+    }
+
+    #[test]
+    fn plan_diff_moves_healing_policies_as_whole_records() {
+        use crate::edge::{HealingAction, HealingPolicy, HealingTargetKind};
+        let policy = |loss: f64| HealingPolicy {
+            id: "p1".to_string(),
+            target: HealingTargetKind::Tunnel,
+            tunnel_id: Some("7".to_string()),
+            dev_id: None,
+            max_loss_pct: Some(loss),
+            max_rtt_ms: None,
+            sustain_cycles: 3,
+            action: HealingAction::RestartTunnel,
+            cooldown_secs: 900,
+            max_attempts: 3,
+        };
+        let old = EdgePlan {
+            healing_policies: vec![policy(20.0)],
+            ..Default::default()
+        };
+        assert!(!plan_is_empty(&old));
+        let (apply, retract) = diff_plans(&old, &old);
+        assert!(apply.healing_policies.is_empty() && retract.healing_policies.is_empty());
+        let new = EdgePlan {
+            healing_policies: vec![policy(5.0)],
+            ..Default::default()
+        };
+        let (apply, retract) = diff_plans(&old, &new);
+        assert_eq!(apply.healing_policies, vec![policy(5.0)]);
+        assert_eq!(retract.healing_policies, vec![policy(20.0)]);
+        let text = render_plan(&new);
+        assert!(text.contains("# healing policies"), "{text}");
+        assert!(
+            text.contains(
+                "healing-policy p1 tunnel 7 loss 5 rtt - sustain 3 \
+                 action restart-tunnel cooldown 900 attempts 3"
+            ),
+            "{text}"
+        );
     }
 
     #[test]

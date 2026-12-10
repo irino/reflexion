@@ -78,9 +78,9 @@
 //! this probe does not bind a source device) all remain
 //! with ML-01 / Phase 6 on the user's VM.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::Ipv4Addr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::applier::Applier;
@@ -584,6 +584,109 @@ impl<P: ProbeTransport> QualityMonitor<P> {
         }
         Ok(summary)
     }
+
+    /// The current measured quality of every tracked
+    /// link, keyed by probe-target key (`tunnel-<id>`
+    /// / WAN keys, as in the multilink state): the
+    /// `(loss %, delay ms, jitter ms)` triple each
+    /// tracker would feed now. Published for consumers
+    /// that evaluate quality without a dataplane feed
+    /// of their own — the healing engine (ED-17) reads
+    /// it through [`load_quality_state`].
+    pub fn quality_snapshot(&self) -> BTreeMap<String, (f64, f64, f64)> {
+        self.trackers
+            .iter()
+            .map(|(key, tracker)| (key.clone(), tracker.quality()))
+            .collect()
+    }
+}
+
+// ----------------------------------------------------------------
+// The published quality snapshot (ED-17).
+// ----------------------------------------------------------------
+
+/// The runtime-state file the quality snapshot is
+/// published to, in the agent state directory.
+pub const QUALITY_STATE_FILE: &str = "quality-state.json";
+
+/// One link's published quality: the ML-07 monitor's
+/// current measurement for a probe target, with the
+/// time it was published (unix seconds) so consumers
+/// can refuse stale data.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct QualityEntry {
+    /// Loss, percent.
+    pub loss_pct: f64,
+    /// RTT EWMA, milliseconds.
+    pub delay_ms: f64,
+    /// Jitter estimate, milliseconds.
+    pub jitter_ms: f64,
+    /// When the monitor published this entry (unix
+    /// seconds).
+    pub at_unix: u64,
+}
+
+fn quality_state_path(state_dir: &Path) -> PathBuf {
+    state_dir.join(QUALITY_STATE_FILE)
+}
+
+/// Loads the published quality snapshot (empty when
+/// no monitor has published yet, or the file cannot
+/// be read or parsed).
+pub fn load_quality_state(state_dir: &Path) -> BTreeMap<String, QualityEntry> {
+    match std::fs::read_to_string(quality_state_path(state_dir)) {
+        Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
+        Err(_) => BTreeMap::new(),
+    }
+}
+
+/// Publishes the quality snapshot with the store's
+/// stage + fsync + rename discipline.
+pub fn save_quality_state(
+    state_dir: &Path,
+    state: &BTreeMap<String, QualityEntry>,
+) -> Result<(), String> {
+    let staging = state_dir.join(format!("{QUALITY_STATE_FILE}.staging"));
+    let target = quality_state_path(state_dir);
+    let write = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&staging)?;
+        use std::io::Write;
+        file.write_all(serde_json::to_string(state).unwrap_or_default().as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&staging, &target)
+    })();
+    write.map_err(|err| format!("cannot publish quality state: {err}"))
+}
+
+/// Stamps a monitor's current snapshot with `now`
+/// (unix seconds) and publishes it. Called by the
+/// production loops that run a [`QualityMonitor`]
+/// (the VPP feeder below and the kernel steering
+/// loop) so the healing engine sees the same quality
+/// whichever of them is running.
+pub fn publish_quality_snapshot<P: ProbeTransport>(
+    monitor: &QualityMonitor<P>,
+    state_dir: &Path,
+    now_unix: u64,
+) {
+    let state: BTreeMap<String, QualityEntry> = monitor
+        .quality_snapshot()
+        .into_iter()
+        .map(|(key, (loss_pct, delay_ms, jitter_ms))| {
+            (
+                key,
+                QualityEntry {
+                    loss_pct,
+                    delay_ms,
+                    jitter_ms,
+                    at_unix: now_unix,
+                },
+            )
+        })
+        .collect();
+    if let Err(err) = save_quality_state(state_dir, &state) {
+        eprintln!("quality monitor: {err}");
+    }
 }
 
 // ----------------------------------------------------------------
@@ -623,6 +726,14 @@ pub fn spawn_quality_monitor(
                     if let Err(err) = monitor.cycle(&state.multilink, &mut feed) {
                         eprintln!("quality monitor: cycle failed: {err}");
                     }
+                    publish_quality_snapshot(
+                        &monitor,
+                        &state_dir,
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0),
+                    );
                 }
                 Ok(None) => {}
                 Err(err) => {
@@ -967,6 +1078,34 @@ mod tests {
         // Only the tunnel link changed (loss 0 -> 50).
         assert_eq!(summary.fed, 1);
         assert_eq!(feed.fed, vec![(3, 50.0, 40.0, 0.0)]);
+    }
+
+    #[test]
+    fn quality_snapshot_is_published_for_other_consumers() {
+        // ED-17: the snapshot carries the trackers'
+        // current quality by probe-target key, and
+        // the published file round-trips.
+        let state = state_with_quality_group();
+        let probe = FakeProbe::default()
+            .scripted("10.100.0.2", &[Some(40), None])
+            .scripted("192.168.1.1", &[Some(20), Some(20)]);
+        let mut monitor = QualityMonitor::new(probe);
+        let mut feed = FakeFeed {
+            interfaces: vec![(3, "loop1".to_string()), (5, "wan1".to_string())],
+            ..FakeFeed::default()
+        };
+        monitor.cycle(&state, &mut feed).unwrap();
+        monitor.cycle(&state, &mut feed).unwrap();
+        let snapshot = monitor.quality_snapshot();
+        let (loss, delay, _jitter) = snapshot["tunnel-1"];
+        assert_eq!(loss, 50.0);
+        assert_eq!(delay, 40.0);
+
+        let dir = tempfile::tempdir().unwrap();
+        publish_quality_snapshot(&monitor, dir.path(), 1234);
+        let loaded = load_quality_state(dir.path());
+        assert_eq!(loaded["tunnel-1"].loss_pct, 50.0);
+        assert_eq!(loaded["tunnel-1"].at_unix, 1234);
     }
 
     #[test]

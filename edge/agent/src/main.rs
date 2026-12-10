@@ -550,6 +550,22 @@ async fn run_channel(config: &AgentConfig, args: &ParsedArgs) -> ExitCode {
     } else {
         None
     };
+    // ED-17: the healing engine evaluates the applied
+    // healing policies over the published quality and
+    // link-monitor signals and actuates tunnel
+    // restarts through the shared sync engine. It is
+    // a consumer/trigger, never a second writer, and
+    // it actuates — so, like the steering loop, it
+    // runs only with the real target; the file target
+    // and `simulate` never start it.
+    let _healing = if real_target {
+        Some(reflexion_agent::healing::spawn_healing(
+            engine.clone(),
+            config.state_dir.clone(),
+        ))
+    } else {
+        None
+    };
     // AG-07: the injection inbox watcher — `cli
     // inject_requests` drops request sets into the state
     // dir and this thread processes them through the same
