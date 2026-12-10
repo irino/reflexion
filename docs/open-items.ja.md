@@ -11,8 +11,8 @@ LICENSING / Phase 5 設計・multilink 設計 / golden-master-decisions）、
 第一者ソースのマーカー grep、および flexiWAN 6.5.1 ドキュメントの
 全ページ走査（ドキュメントサイト側の COVERAGE.md）です。
 
-件数: Backend 2、Frontend 3、Agent 4、Edge・データプレーン 13、
-Multilink 5、運用・デプロイ 8、プロジェクト・ライセンス 2、合計37件
+件数: Backend 2、Frontend 3、Agent 3、Edge・データプレーン 13、
+Multilink 5、運用・デプロイ 8、プロジェクト・ライセンス 2、合計36件
 （2026-12-06 に PP-01／PP-03／PP-06 を解決済みへ移動し、PP-05／PP-08 を
 クローズ、PP-09 を追加。同日 BE-02、BE-04、BE-07、BE-06、AG-02、ED-06、
 ML-05、AG-01、ED-01、ED-12、ML-07、OP-02、FE-04 も解決済みへ移動。
@@ -39,6 +39,9 @@ AG-05（`configure` ツリー未実装）を、router 分岐を sync エンジ�
 AG-06 の applications 部分（ハイブリッド方式の applications
 サブシステム）を解決し、残りの2つ（LTE/WiFi の所有、接続回復
 ウォッチドッグ）を新項目 AG-10 に分離（Agent 4件、合計37件で不変）。
+同日パッチ57で AG-07（`cli` の実デーモン注入、YAML テンプレート、
+デーモン `-c`/`-d` の読み込み、fwdump プローブの全数再現と
+保持3世代）を解決（Agent 4→3件、合計36件）。
 Edge 側の大部分を塞いでいた **ED-01**（汎用実 PlanTarget の不在）は
 パッチ39で解決し、残るのは実 VM での実地実行（ED-02）です。
 
@@ -65,7 +68,6 @@ Edge 側の大部分を塞いでいた **ED-01**（汎用実 PlanTarget の不�
 | ID | 項目 | 現状と理由 | 解除条件 |
 |---|---|---|---|
 | AG-10 | 欠けているサブシステム（intentional-deviation） | LTE/WiFi の所有と接続回復 netplan ウォッチドッグがない（`get-lte-info`／`get-wifi-info` はバックエンド自身のモデムなし形状、`configure agent connection recovery stop` は適用不可）。関連オプションは「適用不可」と報告する。パッチ56で AG-06 から分離（applications 部分は解決済み付録へ） | モデム／ウォッチドッグの製品要件 |
-| AG-07 | `cli` はオフラインのみ等 | `cli inject_requests` は変換・検証だけで実デーモンへ適用しない（Pyro RPC がない）。`daemon -c/-d` は受理のみ。`dump` は原典の約100プローブと保持3世代を再現していない | 実デーモン注入や完全 fwdump 互換の運用要件 |
 | AG-08 | LTE／Linux 所有デバイスは注記のみ | `add-interface` の LTE/WiFi と `add-lte` は plan の注記止まりで、ホスト側モデム設定を行う適用層がない（実 PlanTarget はパッチ39で入ったがモデム設定はその節にない） | モデムツールの決定 |
 | AG-09 | 実読み取り verb の残り | パッチ38で実装済み：`get-device-os-routes`（`ip -json route`）、`get-device-logs`（ホワイトリスト済み filter の journal 読み、未対応 filter はエラー）、`get-bgp-status`（FRR 面は vtysh 通過）。`reset-lte`／`modify-lte-pin` は偽成功をやめエラー化。残り：VPP 面のパケットトレース（実 VPP 検証済み手順＋非同期収集設計が必要、現状は未実装エラー）、zebra-rs 面の BGP 状態（検証済み vtyctl surface が必要、Phase 6）、モデム搭載ホストでの LTE/WiFi verb（AG-08 のモデムツールと一体） | トレースは Phase 6 の実 VPP 検証、zebra-rs BGP は vtyctl surface の検証、LTE/WiFi は AG-08 |
 
@@ -779,3 +781,71 @@ AG-10 に分離したため未決件数は不変である。レジスタの
 verb はルータ API のトラフィック識別（アプリ分類）の
 verb であり、アドオンの verb ではない。アドオンの表面は
 上記5 verb である（分類側は ED-11 の領域）。
+2026-12-09 に AG-07 を解決: パッチ57 で3点すべてを実装した。
+(a) 実注入（`edge/agent/src/inject.rs`）: RPC を持たない原則は
+維持し、`cli … inject_requests` はリクエストセットを状態
+ディレクトリの `inbox/<id>.json` に置き（stage＋rename）、
+稼働中デーモンのウォッチャースレッドが backend ジョブと
+同じ入口（`client::handle_request`）で処理して
+`<id>.result.json` に結果を書く。戻り値は原典の形状
+（セットは `{"ok": 1}`、単一リクエストはその応答本体、
+`ignore_errors` なしの失敗は `{"ok": 0, "error": …}` で残りを
+実行しない）。Pyro の同期 RPC との残存差異は明記した:
+inbox はキューである（デーモン不在時の投入は拒否されず
+次回起動時に処理される）、配送は at-least-once（全 verb が
+sync エンジン経由で冪等なので安全）、変換はデーモン側の
+設定で行われる（CLI の `--plane` 等は検証＋注記のみとなり、
+オフライン検証は `plan` に一本化）。`-t` テンプレートは
+原典の YAML にも対応（`fwutils.replace_file_variables` の
+構造的置換を再現。`devices:` のハードウェア節は DMI の
+vendor/product で選択し globals にマージ）。
+(b) デーモンファイル（`edge/agent/src/daemonconf.rs`）:
+`-c fwagent_conf.yaml` と `-d debug_conf.yaml` を読むように
+した。適用は5つ（`agent.server`（フラグ優先）、`agent.uuid`
+（machine-id 上書き）、`delay_between_chunks`（原典の検証
+範囲10〜5000ms に clamp、チャンク間 pacing）、
+`daemon.standalone`（接続せず注入のみ処理、登録も不要）、
+`agent.requests.ignored`（受信点で `ok: 1` 応答のみ））。
+現状と同一の状態を要求する値（証明書検証 on の維持、
+debug off、UI 有効、存在しないサブシステムの off、
+空の debugger 一覧、profiling off）は note として受理。
+それ以外は設定名と理由を挙げて起動失敗（`agent.token`、
+`bypass_certificate: true`、`debug: true`、`daemon_socket`、
+`logical_interface_ip`、`monitor_wan.*`、`fqdn_resolver.*`、
+`watchdog.deadlock.*`、`watchdog.connection` の有効化
+（AG-10）、`vrouter.api_read_timeout`、`edgeui.enabled: false`、
+STUN/PPPoE/autosense/wan_monitor の feature スイッチ、
+空でない debugger 一覧、`profiling.enabled: true`、
+未知キー（任意の深さ））。黙って落とす設定はない。
+(c) dump の広さ（`edge/agent/src/dump.rs`）: 原典の
+プローブ表111件（`g_dumpers`＋`dump_all` の追加分）を
+CommandRunner シーム経由で再現。VPP コマンドはピン版数
+27.02 の上流表記（`show ikev2 …`、`show classify tables`、
+nat44 の `verbose` なし、`systemd-resolve` の後継
+`resolvectl`）。`vpp_acl_dump` は `show acl-plugin acl`、
+1:1 アクションは LAN-NAT プラグインの
+`show reflexion-lannat` へ写像。`fwagent show …` 系は
+CLI 自身のレンダラを再利用。`fwagent_conf` は状態
+ディレクトリのホワイトリストコピー（identity／トークン／
+パスワード／simulate／inbox は構造的に除外し、その旨を
+`_contents.txt` に明記）。全プローブが必ずメンバーを出す:
+失敗は失敗文、空コピーは `_missing.txt`、16MiB 超は
+`_skipped.txt`、VPP 停止時の VPP プローブは「vpp not
+running」の記録（原典は無言でスキップ）、存在しない
+サブシステムは理由つき unavailable 記録（autosense、
+PPPoE、hostapd ×2、LTE ファイル、アプリの dump フック、
+fwagent_logs のファイル配置、tap-inject ×2、DPDK HQoS ×2、
+fwabf の link/attach 一覧）。`probe-index.txt` に全
+プローブの処分を一覧する。full 専用の追加はローテート
+済みログのコピーと VPP コアダンプの「一覧のみ」（本体は
+コピーしない）。full の既定名は
+`fwdump-<host>-full-<ts>.tar.gz`。保持は `write_dump` が
+書き込み後に種別ごと最新3件へ剪定する（原典は作成前に
+剪定するため一時的に4件になりうる点が差異）。
+検証: エージェントのフルゲート（fmt／clippy／test／doc）
+通過、301 lib＋4 bin テスト（注入の往復・失敗順序・
+ignore-errors・ignored verb・ウォッチャーを偽デーモン
+ハーネスで、daemonconf の処分を原典サンプルで、プローブを
+偽ランナーで）、実バイナリのスモーク（standalone デーモンが
+キュー済みと新規の注入を処理、不正な conf は設定名つきで
+拒否、probe index つき dump）も実施。

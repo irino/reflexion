@@ -1739,6 +1739,7 @@ impl Ui {
             server,
             machine_name: self.config.machine_name.clone(),
             state_dir: self.config.state_dir.clone(),
+            machine_id_override: self.config.machine_id_override.clone(),
         };
         match client::register(&config, token.trim()).await {
             Ok(identity) => redirect_flash(
@@ -2080,6 +2081,7 @@ mod tests {
             server: "https://localhost:3443".to_string(),
             machine_name: "edge-test".to_string(),
             state_dir: dir.to_path_buf(),
+            machine_id_override: None,
         }
     }
 
@@ -2223,6 +2225,7 @@ mod tests {
             server: "https://localhost:3443".to_string(),
             machine_name: "edge-test".to_string(),
             state_dir: dir.path().to_path_buf(),
+            machine_id_override: None,
         };
         let settings = resolve_settings(None, 8080, password.map(str::to_string));
         let ui = Ui {

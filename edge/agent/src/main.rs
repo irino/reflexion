@@ -10,9 +10,9 @@
 //! - `run` / `daemon` — hold the device channel open
 //!   (reconnecting with backoff), applying configurations and
 //!   reporting statistics. `daemon` is the original's name for
-//!   the same mode; its `-c`/`-d` config-file options are
-//!   accepted for compatibility (this agent is configured by
-//!   flags and environment; the files are not read).
+//!   the same mode; its `-c`/`-d` configuration files are read
+//!   (see the `daemonconf` module: settings with an equivalent
+//!   here are applied, the rest fail the start by name).
 //! - `start` / `stop` — resume / suspend the daemon's
 //!   management connection (a state-dir flag the channel loop
 //!   polls), optionally starting / stopping the router
@@ -25,9 +25,10 @@
 //!   database / status / watchdog information.
 //! - `dump [-f FILE] [-p DIR] [--full] [-c]` — write a support
 //!   archive (the original's `fwdump`).
-//! - `cli` — offline request runner over the same translation
-//!   path as `plan` (`-f` script file, `-i` inline API, or
-//!   interactive stdin).
+//! - `cli` — live request injection into the running daemon
+//!   through the state-dir inbox (`-f` script file, `-i`
+//!   inline API, or interactive stdin); offline validation
+//!   stays with `plan`.
 //! - `simulate -c N [-r] [-d]` — register and hold N fake
 //!   devices against the backend (load-test tool).
 //! - `configure ...` — the original's dynamic command tree
@@ -123,6 +124,7 @@ fn build_config(args: &ParsedArgs) -> AgentConfig {
             .to_string(),
         machine_name,
         state_dir,
+        machine_id_override: None,
     }
 }
 
@@ -399,17 +401,45 @@ async fn main() -> ExitCode {
 /// reset), the daemon exits so a fresh registration starts
 /// clean.
 async fn run_channel(config: &AgentConfig, args: &ParsedArgs) -> ExitCode {
-    for name in ["agent-conf", "debug-conf"] {
-        if let Some(path) = args.value(name) {
-            eprintln!(
-                "note: --{name} {path} accepted for fwagent compatibility; \
-                 this agent is configured by flags and environment, the file is not read"
-            );
+    // AG-07: the daemon configuration files (-c/-d) are
+    // read now. A file that asks for something this agent
+    // does not have fails the start, naming every such
+    // setting; settings that merely restate this agent's
+    // fixed behaviour are noted, not fatal.
+    let daemon_conf = match reflexion_agent::daemonconf::load(
+        args.value("agent-conf").map(std::path::Path::new),
+        args.value("debug-conf").map(std::path::Path::new),
+    ) {
+        Ok(conf) => conf,
+        Err(err) => {
+            eprintln!("reflexion-agent: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    for note in &daemon_conf.notes {
+        eprintln!("note: daemon configuration: {note}");
+    }
+    let mut config = config.clone();
+    if args.value("server").is_none() {
+        if let Some(server) = &daemon_conf.server {
+            config.server = server.clone();
         }
     }
-    let Some(mut identity) = load_identity(config) else {
-        return ExitCode::FAILURE;
+    if let Some(machine_id) = &daemon_conf.machine_id {
+        config.machine_id_override = Some(machine_id.clone());
+    }
+    let config = &config;
+    // Standalone mode (the debug configuration) never
+    // connects to the management server, so it does not
+    // need a registration; every other daemon mode does.
+    let identity = if daemon_conf.standalone {
+        Identity::load(&config.state_dir).ok().flatten()
+    } else {
+        load_identity(config)
     };
+    if identity.is_none() && !daemon_conf.standalone {
+        return ExitCode::FAILURE;
+    }
     let (plane, dataplane) = match cli::plane_dataplane(args) {
         Ok(pair) => pair,
         Err(err) => {
@@ -466,8 +496,45 @@ async fn run_channel(config: &AgentConfig, args: &ParsedArgs) -> ExitCode {
     } else {
         None
     };
+    // AG-07: the injection inbox watcher — `cli
+    // inject_requests` drops request sets into the state
+    // dir and this thread processes them through the same
+    // job path as backend jobs (see the inject module).
+    let _injection_watcher = reflexion_agent::inject::spawn_watcher(
+        engine.clone(),
+        config.state_dir.clone(),
+        daemon_conf.ignored_requests.clone(),
+    );
+    if daemon_conf.standalone {
+        // The debug configuration's standalone mode: the
+        // original skips connect_to_management entirely.
+        // Injections are still processed (the watcher
+        // above); the daemon idles until stopped — and
+        // here `stop` ends it, there being no connection
+        // to idle.
+        eprintln!(
+            "standalone mode (debug configuration): not connecting to the backend; \
+             processing injections until stopped"
+        );
+        loop {
+            if control::connection_stopped(&config.state_dir) {
+                eprintln!("stopped locally; exiting standalone daemon");
+                return ExitCode::SUCCESS;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+    // Past the standalone branch an identity is required
+    // (checked above).
+    let Some(mut identity) = identity else {
+        return ExitCode::FAILURE;
+    };
     let broker = args.value("broker");
     let stop_flag = config.state_dir.join(control::CONNECTION_STOPPED_FILE);
+    let channel_settings = reflexion_agent::client::ChannelSettings {
+        chunk_delay: daemon_conf.chunk_delay.unwrap_or_default(),
+        ignored_requests: daemon_conf.ignored_requests.clone(),
+    };
     let mut backoff = Duration::from_secs(1);
     loop {
         if control::connection_stopped(&config.state_dir) {
@@ -498,7 +565,16 @@ async fn run_channel(config: &AgentConfig, args: &ParsedArgs) -> ExitCode {
             backoff = Duration::from_secs(1);
             continue;
         }
-        match client::run(config, &identity, &engine, broker, Some(&stop_flag)).await {
+        match client::run_with_settings(
+            config,
+            &identity,
+            &engine,
+            broker,
+            Some(&stop_flag),
+            &channel_settings,
+        )
+        .await
+        {
             Ok(()) => {}
             Err(err) => {
                 if err.to_string() == client::STOPPED_BY_CONTROL {

@@ -262,9 +262,11 @@ reflexion-agent show --status daemon        # デーモンは動いているか
 reflexion-agent show --configuration all    # 適用済み設定
 reflexion-agent show --networks all         # インタフェースとそのロール
 reflexion-agent dump           # サポートアーカイブ（fwdump-<host>-<時刻>.tar.gz;
-                               # --full は適用済み設定も追加）
-reflexion-agent cli -f requests.json   # オフライン: リクエストセットを変換し、
-                               # -I でリクエスト単位の結果を報告
+                               # --full は適用済み設定とプローブ全数を追加;
+                               # 種別ごとに最新3件を保持）
+reflexion-agent cli -f requests.json   # リクエストセットを稼働中デーモンへ注入
+                               # （backend プッシュと同じ適用。-I で単位結果、
+                               # -t は JSON／YAML テンプレート）
 reflexion-agent simulate -c 10 --token <トークン>   # 負荷試験: 疑似デバイス10台を保持
 ```
 
@@ -278,6 +280,17 @@ reflexion-agent simulate -c 10 --token <トークン>   # 負荷試験: 疑似�
 オプション名は原典のアンダースコア表記も受理します
 （`--dont_stop_vpp` は `--dont-stop-vpp` と同じ）。短い
 オプションは原典の文字を踏襲します。
+
+`run`/`daemon` は原典の2つの設定ファイル
+`-c fwagent_conf.yaml` と `-d debug_conf.yaml` も読みます。
+等価物のある設定は適用され（管理サーバ、machine-id の
+上書き、チャンク間隔、デバッグ側の standalone モードと
+ignored リクエスト一覧）、このエージェントにないものを
+要求する設定は、設定名と理由を示して起動を止めます —
+黙って無視される設定はありません。`cli` の注入は状態
+ディレクトリ経由のキューです。デーモンが動いていなければ
+リクエストセットは拒否されず、次回デーモン起動時に処理
+され、コマンドは「キュー済み」と報告します。
 
 全サブコマンド共通のオプションは `--state-dir DIR`（既定:
 環境変数 `REFLEXION_AGENT_STATE` が設定されていればその値、

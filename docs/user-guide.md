@@ -265,9 +265,11 @@ reflexion-agent show --status daemon        # is the daemon running?
 reflexion-agent show --configuration all    # applied configuration
 reflexion-agent show --networks all         # interfaces and their roles
 reflexion-agent dump           # support archive (fwdump-<host>-<time>.tar.gz;
-                               # --full adds the applied configuration)
-reflexion-agent cli -f requests.json   # offline: translate a request set,
-                               # report per-request results with -I
+                               # --full adds the applied configuration and the
+                               # full probe set; the last 3 dumps of each kind are kept)
+reflexion-agent cli -f requests.json   # inject a request set into the running
+                               # daemon (applied like a backend push; -I reports
+                               # per-request results, -t takes a JSON or YAML template)
 reflexion-agent simulate -c 10 --token <token>   # load-test: hold 10 fake devices
 ```
 
@@ -282,6 +284,19 @@ service. Long option names also accept the original's
 underscore spellings (`--dont_stop_vpp` works like
 `--dont-stop-vpp`), and short options mirror the original's
 letters.
+
+`run`/`daemon` also read the original's two configuration
+files, `-c fwagent_conf.yaml` and `-d debug_conf.yaml`.
+Settings that have an equivalent here are applied (the
+management server, a machine-id override, the chunk delay,
+the debug file's standalone mode and ignored-requests list);
+a setting that asks for something this agent does not have
+stops the daemon from starting and names the setting and
+the reason — nothing is silently ignored. `cli` injection
+is queued through the state directory: if no daemon is
+running, the request set is not refused but processed when
+the daemon next starts, and the command reports it as
+queued.
 
 Options that apply to all subcommands: `--state-dir DIR`
 (default: the `REFLEXION_AGENT_STATE` environment variable

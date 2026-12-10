@@ -941,7 +941,7 @@ fn interface_roles(requests: &[Value]) -> Vec<(String, String, String)> {
     roles
 }
 
-fn show_agent(config: &AgentConfig, what: &str) -> Result<String, String> {
+pub(crate) fn show_agent(config: &AgentConfig, what: &str) -> Result<String, String> {
     match what {
         "version" => Ok(format!(
             "reflexion-agent {} (protocol {})\n",
@@ -972,7 +972,7 @@ fn show_agent(config: &AgentConfig, what: &str) -> Result<String, String> {
     }
 }
 
-fn show_configuration(config: &AgentConfig, what: &str) -> Result<String, String> {
+pub(crate) fn show_configuration(config: &AgentConfig, what: &str) -> Result<String, String> {
     let requests = applied_requests(config);
     match what {
         "all" => {
@@ -1050,7 +1050,7 @@ fn show_configuration(config: &AgentConfig, what: &str) -> Result<String, String
     }
 }
 
-fn show_networks(config: &AgentConfig, what: &str) -> Result<String, String> {
+pub(crate) fn show_networks(config: &AgentConfig, what: &str) -> Result<String, String> {
     if !matches!(what, "all" | "lan" | "wan") {
         return Err(format!("--networks expects all, lan or wan, got {what}"));
     }
@@ -1105,7 +1105,7 @@ fn show_networks(config: &AgentConfig, what: &str) -> Result<String, String> {
     Ok(out)
 }
 
-fn show_database(config: &AgentConfig, what: &str) -> Result<String, String> {
+pub(crate) fn show_database(config: &AgentConfig, what: &str) -> Result<String, String> {
     let requests = applied_requests(config).unwrap_or_default();
     let filter_requests = |needle: &str| -> Vec<Value> {
         requests
@@ -1207,7 +1207,7 @@ fn show_database(config: &AgentConfig, what: &str) -> Result<String, String> {
     }
 }
 
-fn show_status(config: &AgentConfig, what: &str) -> Result<String, String> {
+pub(crate) fn show_status(config: &AgentConfig, what: &str) -> Result<String, String> {
     match what {
         "daemon" => {
             let state = sysinfo::service_state("reflexion-agent");
@@ -1237,7 +1237,7 @@ fn show_status(config: &AgentConfig, what: &str) -> Result<String, String> {
     }
 }
 
-fn show_watchdog(config: &AgentConfig, what: &str) -> Result<String, String> {
+pub(crate) fn show_watchdog(config: &AgentConfig, what: &str) -> Result<String, String> {
     if what != "connection" {
         return Err(format!("--watchdog expects connection, got {what}"));
     }
@@ -1389,80 +1389,285 @@ pub fn apply_template(script: &str, template: &Value) -> String {
     out
 }
 
-/// The result of running a request set through the translation
-/// path (the same one `plan` uses).
-pub struct ExecOutcome {
-    pub ok: bool,
-    pub report: String,
-}
+/// How long `cli` waits for the daemon to process an
+/// injection before reporting it as queued (the daemon's
+/// inbox watcher passes every half second, so a running
+/// daemon answers in about a second).
+pub const INJECT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Translates a request set and reports the outcome. Without
-/// `ignore_errors` the set is translated as a unit (the sync
-/// path's atomicity); with it, each request is translated on
-/// its own and per-request results are reported, like the
-/// original's `inject_requests(ignore_errors=True)`.
-pub fn execute_requests(
-    requests: &[Value],
-    names: &HashMap<String, String>,
-    plane: ControlPlane,
-    dataplane: DataPlane,
-    ignore_errors: bool,
-) -> ExecOutcome {
-    if !ignore_errors {
-        return match crate::edge::translate_with_options(requests, names, plane, dataplane) {
-            Ok(plan) => ExecOutcome {
-                ok: true,
-                report: plan_text(&plan),
-            },
-            Err(err) => ExecOutcome {
-                ok: false,
-                report: format!("translation failed: {err}\n"),
-            },
-        };
-    }
-    let mut report = String::new();
-    let mut succeeded = 0;
-    for request in requests {
-        let verb = request
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("<no verb>");
-        match crate::edge::translate_with_options(
-            std::slice::from_ref(request),
-            names,
-            plane,
-            dataplane,
-        ) {
-            Ok(_) => {
-                succeeded += 1;
-                report.push_str(&format!("ok {verb}\n"));
-            }
-            Err(err) => {
-                report.push_str(&format!("error {verb}: {err}\n"));
-            }
+/// How long an interactive `cli` line waits for its
+/// result before the session falls back to queueing.
+const INTERACTIVE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The per-request report of a processed injection, in
+/// the established `ok <verb>` / `error <verb>: …` lines.
+fn injection_report(result: &crate::inject::InjectResult) -> String {
+    let mut out = String::new();
+    for outcome in &result.results {
+        let verb = outcome.message.as_deref().unwrap_or("<no verb>");
+        if outcome.ok {
+            out.push_str(&format!("ok {verb}\n"));
+        } else {
+            let message = match &outcome.response["message"] {
+                Value::String(text) => text.clone(),
+                other => other.to_string(),
+            };
+            out.push_str(&format!("error {verb}: {message}\n"));
         }
     }
-    ExecOutcome {
-        ok: succeeded > 0,
-        report,
+    out
+}
+
+/// Submits one request set to the running daemon through
+/// the state-dir inbox ([`crate::inject`]) and waits up
+/// to `wait` for its result record. Returns the exit
+/// code, the report text, and the return value for the
+/// `-i` path's `return-value-start … return-value-end`
+/// line (the original's shapes, carried by the result
+/// record). A set no daemon processes in time is not an
+/// error of the set: it stays queued, the report says
+/// so, and the exit code is 1.
+pub fn run_injection(
+    config: &AgentConfig,
+    requests: &[Value],
+    ignore_errors: bool,
+    wait: std::time::Duration,
+) -> (i32, String, Option<Value>) {
+    let id = match crate::inject::submit(&config.state_dir, requests, ignore_errors) {
+        Ok(id) => id,
+        Err(err) => {
+            return (
+                1,
+                format!("injection failed: {err}\n"),
+                Some(json!({ "ok": 0, "error": err })),
+            );
+        }
+    };
+    match crate::inject::await_result(&config.state_dir, &id, wait) {
+        Some(_) => {
+            let result = crate::inject::take_result(&config.state_dir, &id)
+                .expect("the result record await_result just read");
+            let exit = if result.return_value["ok"] == json!(1) {
+                0
+            } else {
+                1
+            };
+            let return_value = result.return_value.clone();
+            (exit, injection_report(&result), Some(return_value))
+        }
+        None => {
+            let error = format!(
+                "no daemon answered within {}s; the request set stays queued in {} \
+                 and will be processed when a daemon runs (result record: {})",
+                wait.as_secs(),
+                crate::inject::drop_path(&config.state_dir, &id).display(),
+                crate::inject::result_path(&config.state_dir, &id).display(),
+            );
+            (
+                1,
+                format!("queued: {error}\n"),
+                Some(json!({ "ok": 0, "error": error })),
+            )
+        }
     }
 }
 
 /// Loads a request set from a file, applying the optional
-/// template substitution first.
+/// template substitution first. Two template forms:
+///
+/// - a JSON object — this agent's established form,
+///   substituted into the script text by
+///   [`apply_template`];
+/// - a YAML mapping — the original's form (AG-07). Its
+///   substitution is structural, over the parsed
+///   requests' `params`, and replicates
+///   `fwutils.replace_file_variables`: a `devices:`
+///   mapping selects the hardware section matching this
+///   host (DMI vendor/product, the data `lshw -c system`
+///   reports in the original) merged over
+///   `devices.globals`; any other mapping is used as the
+///   substitution data directly.
 fn load_script(path: &str, template_path: Option<&str>) -> Result<Vec<Value>, String> {
     let text = std::fs::read_to_string(path).map_err(|err| format!("cannot read {path}: {err}"))?;
-    let text = match template_path {
-        Some(template_path) => {
-            let template_text = std::fs::read_to_string(template_path)
-                .map_err(|err| format!("cannot read {template_path}: {err}"))?;
-            let template: Value = serde_json::from_str(&template_text)
-                .map_err(|err| format!("{template_path}: invalid JSON: {err}"))?;
-            apply_template(&text, &template)
-        }
-        None => text,
+    let Some(template_path) = template_path else {
+        return load_requests(&text).map_err(|err| format!("{path}: {err}"));
     };
-    load_requests(&text).map_err(|err| format!("{path}: {err}"))
+    let template_text = std::fs::read_to_string(template_path)
+        .map_err(|err| format!("cannot read {template_path}: {err}"))?;
+    if let Ok(template) = serde_json::from_str::<Value>(&template_text) {
+        let text = apply_template(&text, &template);
+        return load_requests(&text).map_err(|err| format!("{path}: {err}"));
+    }
+    let data = template_data(&template_text).map_err(|err| format!("{template_path}: {err}"))?;
+    let mut requests = load_requests(&text).map_err(|err| format!("{path}: {err}"))?;
+    for request in &mut requests {
+        if let Some(params) = request.get_mut("params") {
+            let substituted = substitute_structural(params, &data)
+                .map_err(|err| format!("{template_path}: {err}"))?;
+            *params = substituted;
+        }
+    }
+    Ok(requests)
+}
+
+/// Parses a YAML template into the substitution data:
+/// for the original's `devices:` shape, the merged
+/// globals + hardware section (see
+/// [`select_template_data`]); otherwise the mapping
+/// itself.
+fn template_data(template_text: &str) -> Result<serde_json::Map<String, Value>, String> {
+    let yaml: serde_yaml::Value =
+        serde_yaml::from_str(template_text).map_err(|err| format!("invalid template: {err}"))?;
+    let json_text =
+        serde_json::to_string(&yaml).map_err(|err| format!("invalid template: {err}"))?;
+    let value: Value =
+        serde_json::from_str(&json_text).map_err(|err| format!("invalid template: {err}"))?;
+    let root = value
+        .as_object()
+        .ok_or_else(|| "the template is not a mapping".to_string())?;
+    match root.get("devices").and_then(Value::as_object) {
+        Some(devices) => {
+            let (vendor, product) = dmi_vendor_product();
+            Ok(select_template_data(
+                devices,
+                vendor.as_deref(),
+                product.as_deref(),
+            ))
+        }
+        None => Ok(root.clone()),
+    }
+}
+
+/// Selects and merges the substitution data from a
+/// template's `devices:` mapping, the original's
+/// `get_template_data_by_hw`: the section keyed
+/// `<vendor>__<product with spaces as underscores>`,
+/// else the vendor, else the product, else `globals`
+/// alone; the chosen section's entries merge over the
+/// globals (per entry, the section's fields win).
+pub fn select_template_data(
+    devices: &serde_json::Map<String, Value>,
+    vendor: Option<&str>,
+    product: Option<&str>,
+) -> serde_json::Map<String, Value> {
+    let globals = devices
+        .get("globals")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut candidates: Vec<String> = Vec::new();
+    if let (Some(vendor), Some(product)) = (vendor, product) {
+        candidates.push(format!("{vendor}__{}", product.replace(' ', "_")));
+    }
+    if let Some(vendor) = vendor {
+        candidates.push(vendor.to_string());
+    }
+    if let Some(product) = product {
+        candidates.push(product.to_string());
+    }
+    let section = candidates
+        .iter()
+        .find_map(|key| devices.get(key).and_then(Value::as_object));
+    let Some(section) = section else {
+        return globals;
+    };
+    let mut out = section.clone();
+    for (key, global_value) in &globals {
+        match (global_value, out.get(key)) {
+            (Value::Object(global_fields), Some(Value::Object(section_fields))) => {
+                let mut merged = global_fields.clone();
+                for (field, value) in section_fields {
+                    merged.insert(field.clone(), value.clone());
+                }
+                out.insert(key.clone(), Value::Object(merged));
+            }
+            (_, Some(_)) => {}
+            (value, None) => {
+                out.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    out
+}
+
+/// This host's DMI vendor and product (the values the
+/// original reads out of `lshw -c system`), from sysfs.
+fn dmi_vendor_product() -> (Option<String>, Option<String>) {
+    let read = |name: &str| {
+        std::fs::read_to_string(format!("/sys/class/dmi/id/{name}"))
+            .map(|text| text.trim().to_string())
+            .ok()
+            .filter(|text| !text.is_empty())
+    };
+    (read("sys_vendor"), read("product_name"))
+}
+
+/// The original's structural template substitution
+/// (`fwutils.replace_file_variables`'s inner `replace`):
+/// within strings, `__NAME__` (the whole value) is
+/// replaced by the template entry as an object — with
+/// its `name` and `tamper` keys removed, as the original
+/// removes them — and `__NAME__field__subfield…` walks
+/// the entry, the scalar landing after any prefix the
+/// string carries (`vlan.101.__INTERFACE_1__dev_id`).
+/// A missing entry or field is an error naming it (the
+/// original raises `KeyError`).
+fn substitute_structural(
+    value: &Value,
+    data: &serde_json::Map<String, Value>,
+) -> Result<Value, String> {
+    match value {
+        Value::Array(items) => items
+            .iter()
+            .map(|item| substitute_structural(item, data))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Value::Array),
+        Value::Object(map) => map
+            .iter()
+            .map(|(key, value)| {
+                substitute_structural(value, data).map(|value| (key.clone(), value))
+            })
+            .collect::<Result<serde_json::Map<_, _>, _>>()
+            .map(Value::Object),
+        Value::String(text) => substitute_string(text, data),
+        other => Ok(other.clone()),
+    }
+}
+
+fn substitute_string(text: &str, data: &serde_json::Map<String, Value>) -> Result<Value, String> {
+    if !text.contains("__") {
+        return Ok(Value::String(text.to_string()));
+    }
+    let path: Vec<&str> = text.split("__").collect();
+    let prefix = path[0];
+    let interface = path[1];
+    let steps: Vec<&str> = path
+        .iter()
+        .filter(|el| !el.is_empty() && **el != prefix)
+        .copied()
+        .collect();
+    if steps.len() == 1 {
+        let mut entry = data.get(interface).cloned().ok_or_else(|| {
+            format!("template variable {text:?}: no template entry {interface:?}")
+        })?;
+        if let Some(map) = entry.as_object_mut() {
+            map.remove("name");
+            map.remove("tamper");
+        }
+        return Ok(entry);
+    }
+    let mut replacement = Value::Object(data.clone());
+    for step in &steps {
+        replacement = replacement
+            .get(step)
+            .cloned()
+            .ok_or_else(|| format!("template variable {text:?}: no template field {step:?}"))?;
+    }
+    let scalar = match &replacement {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    };
+    Ok(Value::String(format!("{prefix}{scalar}")))
 }
 
 /// `reflexion-agent cli` — the original's `fwagent cli`: runs
@@ -1471,26 +1676,44 @@ fn load_script(path: &str, template_path: Option<&str>) -> Result<Vec<Value>, St
 /// interactively from stdin (one JSON request per line).
 ///
 /// The original executes against the *running daemon* over
-/// RPC, so requests take effect on the live router. This agent
-/// has no daemon RPC: `cli` is an offline runner over the same
-/// translation path as `plan` — it validates and translates,
-/// and reports per-request results, but does not mutate the
-/// running daemon. `-c` cleans the local request store (the
-/// applied state) on exit, as the original cleans its request
-/// database. `-l` (the original's hidden local-instance flag)
-/// is accepted: offline execution is inherently local here.
+/// RPC, so requests take effect on the live router. This
+/// agent has no daemon RPC either; since AG-07 injection is
+/// live through the state-dir inbox ([`crate::inject`]): the
+/// set is dropped for the running daemon, which processes
+/// it through the same job path as backend jobs, and the
+/// CLI waits briefly for the result record. The semantic
+/// differences that remain versus the synchronous RPC (a
+/// queue rather than a call, the daemon's own translation
+/// settings) are documented in [`crate::inject`]. `-c`
+/// cleans the local request store (the applied state) on
+/// exit, as the original cleans its request database. `-l`
+/// (the original's hidden local-instance flag) is accepted
+/// and not needed: the inbox needs no local instance.
 pub fn cmd_cli(config: &AgentConfig, args: &ParsedArgs) -> (i32, String) {
-    let (plane, dataplane) = match plane_dataplane(args) {
-        Ok(pair) => pair,
-        Err(err) => return (1, format!("cli failed: {err}\n")),
-    };
-    let names = match ifname_map(args) {
-        Ok(names) => names,
-        Err(err) => return (1, format!("cli failed: {err}\n")),
-    };
+    // The plane flags are still validated (a mistyped
+    // value errors), but since AG-07 injection is live:
+    // the *running daemon* translates the injected set
+    // with its own settings, so the flags no longer tune
+    // anything here — say so rather than pretend.
+    let tuning_given = args.value("plane").is_some()
+        || args.value("dataplane").is_some()
+        || !args.values_all("ifname").is_empty();
+    if let Err(err) = plane_dataplane(args) {
+        return (1, format!("cli failed: {err}\n"));
+    }
+    if let Err(err) = ifname_map(args) {
+        return (1, format!("cli failed: {err}\n"));
+    }
     let quiet = args.flag("quiet");
-    let mut ignore_errors = args.flag("ignore-errors");
     let mut out = String::new();
+    if tuning_given {
+        out.push_str(
+            "note: --plane/--dataplane/--ifname tuned the offline validation this \
+             command used to run; an injection is now translated by the running \
+             daemon with its own settings (for offline validation use `plan`)\n",
+        );
+    }
+    let mut ignore_errors = args.flag("ignore-errors");
     let mut exit = 0;
 
     let api = args.values_all("api");
@@ -1537,17 +1760,14 @@ pub fn cmd_cli(config: &AgentConfig, args: &ParsedArgs) -> (i32, String) {
         };
         match loaded {
             Ok(requests) => {
-                let outcome = execute_requests(&requests, &names, plane, dataplane, ignore_errors);
+                let (code, report, return_value) =
+                    run_injection(config, &requests, ignore_errors, INJECT_WAIT);
                 if !quiet {
-                    out.push_str(&outcome.report);
+                    out.push_str(&report);
                 }
-                let ret = if outcome.ok {
-                    json!({ "ok": 1 })
-                } else {
-                    json!({ "ok": 0, "error": "translation failed" })
-                };
+                let ret = return_value.unwrap_or_else(|| json!({ "ok": 0 }));
                 out.push_str(&format!("return-value-start {ret} return-value-end\n"));
-                if !outcome.ok {
+                if code != 0 {
                     exit = 1;
                 }
             }
@@ -1560,11 +1780,12 @@ pub fn cmd_cli(config: &AgentConfig, args: &ParsedArgs) -> (i32, String) {
     } else if let Some(script) = args.value("script-file") {
         match load_script(script, args.value("template")) {
             Ok(requests) => {
-                let outcome = execute_requests(&requests, &names, plane, dataplane, ignore_errors);
+                let (code, report, _) =
+                    run_injection(config, &requests, ignore_errors, INJECT_WAIT);
                 if !quiet {
-                    out.push_str(&outcome.report);
+                    out.push_str(&report);
                 }
-                if !outcome.ok {
+                if code != 0 {
                     exit = 1;
                 }
             }
@@ -1572,10 +1793,15 @@ pub fn cmd_cli(config: &AgentConfig, args: &ParsedArgs) -> (i32, String) {
         }
     } else {
         // Interactive: one JSON request per line from stdin,
-        // translated on its own; `quit` / EOF ends the loop.
+        // injected on its own; `quit` / EOF ends the loop.
+        // The first line waits briefly for its result; if
+        // no daemon answers, the session falls back to
+        // queueing (submit and move on) rather than
+        // stalling on every line.
         use std::io::BufRead;
         let stdin = std::io::stdin();
         let mut lines = stdin.lock().lines();
+        let mut daemon_seen = true;
         while let Some(Ok(line)) = lines.next() {
             let line = line.trim();
             if line.is_empty() {
@@ -1595,8 +1821,19 @@ pub fn cmd_cli(config: &AgentConfig, args: &ParsedArgs) -> (i32, String) {
                 });
             match loaded {
                 Ok(requests) => {
-                    let outcome = execute_requests(&requests, &names, plane, dataplane, true);
-                    out.push_str(&outcome.report);
+                    if daemon_seen {
+                        let (_, report, _) =
+                            run_injection(config, &requests, true, INTERACTIVE_WAIT);
+                        if report.starts_with("queued:") {
+                            daemon_seen = false;
+                        }
+                        out.push_str(&report);
+                    } else {
+                        match crate::inject::submit(&config.state_dir, &requests, true) {
+                            Ok(id) => out.push_str(&format!("queued {id}\n")),
+                            Err(err) => out.push_str(&format!("error: {err}\n")),
+                        }
+                    }
                 }
                 Err(err) => {
                     out.push_str(&format!("error: {err}\n"));
@@ -1999,6 +2236,7 @@ mod tests {
             server: "https://localhost:3443".to_string(),
             machine_name: "test-edge".to_string(),
             state_dir: dir.to_path_buf(),
+            machine_id_override: None,
         }
     }
 
@@ -2280,38 +2518,146 @@ mod tests {
         assert!(out.contains("\"name\":\"enp0s8\"") || out.contains("\"name\": \"enp0s8\""));
     }
 
+    fn sync_script() -> Vec<Value> {
+        vec![json!({
+            "entity": "agent", "message": "sync-device",
+            "params": { "requests": [{
+                "entity": "agent", "message": "add-interface",
+                "params": { "dev_id": "pci:0000:00:08.0", "deviceType": "dpdk",
+                            "type": "LAN", "dhcp": "no",
+                            "addr": "192.168.1.1/24", "addr6": "" } }] },
+        })]
+    }
+
+    /// Spins the inbox watcher over a fresh state dir, the
+    /// loopback daemon the injection tests run against.
+    fn live_daemon(config: &AgentConfig) -> std::sync::Arc<crate::sync::SyncEngine> {
+        let engine = std::sync::Arc::new(crate::sync::SyncEngine::new(&config.state_dir).unwrap());
+        crate::inject::spawn_watcher(engine.clone(), config.state_dir.clone(), Vec::new());
+        engine
+    }
+
     #[test]
-    fn execute_requests_translates_and_reports() {
-        let requests = vec![json!({"entity": "agent", "message": "start-router", "params": {}})];
-        let outcome = execute_requests(
-            &requests,
-            &HashMap::new(),
-            ControlPlane::Frr,
-            DataPlane::VppDpdk,
+    fn injection_runs_live_against_the_watcher() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        let engine = live_daemon(&config);
+        let (code, report, return_value) = run_injection(
+            &config,
+            &sync_script(),
             false,
+            std::time::Duration::from_secs(5),
         );
-        assert!(outcome.ok);
-        assert!(outcome.report.contains("# notes"));
+        assert_eq!(code, 0, "{report}");
+        assert!(report.contains("ok sync-device"), "{report}");
+        assert_eq!(return_value.unwrap()["ok"], json!(1));
+        // The set landed through the job path.
+        let applied = engine.applier().applied_state().unwrap().unwrap();
+        assert_eq!(applied.requests.len(), 1);
+    }
 
-        let outcome = execute_requests(
-            &requests,
-            &HashMap::new(),
-            ControlPlane::Frr,
-            DataPlane::VppDpdk,
-            true,
-        );
-        assert!(outcome.ok);
-        assert!(outcome.report.contains("ok start-router"));
-
-        let bad = vec![json!({"entity": "agent", "message": "no-such-verb", "params": {}})];
-        let outcome = execute_requests(
-            &bad,
-            &HashMap::new(),
-            ControlPlane::Frr,
-            DataPlane::VppDpdk,
+    #[test]
+    fn injection_without_a_daemon_reports_queued() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        let (code, report, return_value) = run_injection(
+            &config,
+            &sync_script(),
             false,
+            std::time::Duration::from_millis(50),
         );
-        assert!(!outcome.ok);
+        assert_eq!(code, 1);
+        assert!(report.starts_with("queued:"), "{report}");
+        assert_eq!(return_value.unwrap()["ok"], json!(0));
+        // And the drop is still there for a later daemon.
+        let inbox = std::fs::read_dir(dir.path().join("inbox")).unwrap();
+        assert_eq!(inbox.count(), 1);
+    }
+
+    #[test]
+    fn cli_file_injection_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        live_daemon(&config);
+        let script = dir.path().join("requests.json");
+        std::fs::write(&script, serde_json::to_string(&sync_script()).unwrap()).unwrap();
+        let args = parse(
+            &strings(&["-f", script.to_str().unwrap()]),
+            &spec_for("cli"),
+        )
+        .unwrap();
+        let (code, out) = cmd_cli(&config, &args);
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains("ok sync-device"), "{out}");
+    }
+
+    #[test]
+    fn yaml_template_selects_the_hardware_section() {
+        // The original's template shape (fwagent/tests
+        // conftest): globals plus a per-machine section.
+        let template = r#"
+devices:
+  globals:
+    INTERFACE_1:
+      dev_id: pci:0000:00:03.0
+      addr: 10.0.0.1/24
+      name: drop-me
+      tamper: drop-me-too
+  QEMU__Standard_PC:
+    INTERFACE_1:
+      dev_id: pci:0000:00:08.0
+"#;
+        let parsed: Value = {
+            let yaml: serde_yaml::Value = serde_yaml::from_str(template).unwrap();
+            serde_json::from_str(&serde_json::to_string(&yaml).unwrap()).unwrap()
+        };
+        let devices = parsed["devices"].as_object().unwrap();
+        let data = select_template_data(devices, Some("QEMU"), Some("Standard PC"));
+        // The section's dev_id wins; the globals' addr
+        // fills in.
+        assert_eq!(data["INTERFACE_1"]["dev_id"], json!("pci:0000:00:08.0"));
+        assert_eq!(data["INTERFACE_1"]["addr"], json!("10.0.0.1/24"));
+        // An unknown machine falls back to globals.
+        let data = select_template_data(devices, Some("ACME"), Some("Box"));
+        assert_eq!(data["INTERFACE_1"]["dev_id"], json!("pci:0000:00:03.0"));
+    }
+
+    #[test]
+    fn yaml_template_substitutes_structurally() {
+        let dir = tempfile::tempdir().unwrap();
+        let template = dir.path().join("template.yaml");
+        std::fs::write(
+            &template,
+            "INTERFACE_1:\n  dev_id: pci:0000:00:08.0\n  addr: 10.0.0.1/24\n  name: n\n  tamper: t\n",
+        )
+        .unwrap();
+        let script = dir.path().join("requests.json");
+        std::fs::write(
+            &script,
+            r#"[{"entity": "agent", "message": "add-interface",
+                 "params": {"iface": "__INTERFACE_1__",
+                            "dev_id": "__INTERFACE_1__dev_id",
+                            "note": "plain"}}]"#,
+        )
+        .unwrap();
+        let requests =
+            load_script(script.to_str().unwrap(), Some(template.to_str().unwrap())).unwrap();
+        let params = &requests[0]["params"];
+        // Whole-object replacement drops name/tamper.
+        assert_eq!(
+            params["iface"],
+            json!({ "dev_id": "pci:0000:00:08.0", "addr": "10.0.0.1/24" })
+        );
+        assert_eq!(params["dev_id"], json!("pci:0000:00:08.0"));
+        assert_eq!(params["note"], json!("plain"));
+        // A missing field is an error naming it.
+        let err = substitute_structural(&json!("__INTERFACE_1__nope"), &{
+            let mut map = serde_json::Map::new();
+            map.insert("INTERFACE_1".to_string(), json!({ "dev_id": "x" }));
+            map
+        })
+        .unwrap_err();
+        assert!(err.contains("nope"), "{err}");
     }
 
     #[test]

@@ -299,6 +299,36 @@ async fn register_with_inventory(
 /// idle instead of reconnecting.
 pub const STOPPED_BY_CONTROL: &str = "connection stopped by local control";
 
+/// The daemon-configuration knobs that reach the channel
+/// (AG-07, from [`crate::daemonconf`]): the pacing between
+/// the chunk frames of a large response
+/// (`agent.message_transmission.delay_between_chunks`) and
+/// the request verbs answered without processing
+/// (debug conf `agent.requests.ignored`). The defaults are
+/// the historical behaviour: no pacing, nothing ignored.
+#[derive(Debug, Clone, Default)]
+pub struct ChannelSettings {
+    /// Pause inserted between the frames of a chunked
+    /// response (zero = send back to back).
+    pub chunk_delay: std::time::Duration,
+    /// Verbs answered `ok: 1` without being processed,
+    /// checked where requests arrive (this loop and the
+    /// local injection inbox), as the original checks
+    /// them in its receive loop.
+    pub ignored_requests: Vec<String>,
+}
+
+impl ChannelSettings {
+    /// Whether this request's verb is on the ignored
+    /// list: such requests are answered `ok: 1` without
+    /// being processed, the original's debug feature.
+    pub fn is_ignored(&self, request: &Request) -> bool {
+        request
+            .message()
+            .is_some_and(|verb| self.ignored_requests.iter().any(|v| v == verb))
+    }
+}
+
 /// Runs the channel loop until the connection drops: answers
 /// backend requests (applying configurations through `applier`,
 /// serving the `get-device-stats` polls). The protocol has no
@@ -318,6 +348,31 @@ pub async fn run(
     engine: &SyncEngine,
     broker_override: Option<&str>,
     stop_flag: Option<&std::path::Path>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    run_with_settings(
+        config,
+        identity,
+        engine,
+        broker_override,
+        stop_flag,
+        &ChannelSettings::default(),
+    )
+    .await
+}
+
+/// [`run`] with the daemon configuration's channel
+/// settings applied (see [`ChannelSettings`]). `run`
+/// itself keeps its historical signature — the backend's
+/// end-to-end tests and the load simulator call it with
+/// the defaults.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_with_settings(
+    config: &AgentConfig,
+    identity: &Identity,
+    engine: &SyncEngine,
+    broker_override: Option<&str>,
+    stop_flag: Option<&std::path::Path>,
+    settings: &ChannelSettings,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let machine_id = config.machine_id()?;
     // The broker address returned at registration is either a
@@ -394,8 +449,26 @@ pub async fn run(
                     if request.message() == Some("get-device-stats") {
                         last_stats_poll = Some(now);
                     }
-                    let response = handle_request_with_apps(&request, engine, period, &apps);
-                    for frame in package_response(&response) {
+                    // The debug conf's ignored list: the
+                    // request is answered ok without being
+                    // processed, as the original's receive
+                    // loop answers it (for sync-device the
+                    // original also resets its configuration
+                    // signature so the backend does not
+                    // retry; this agent keeps no signature —
+                    // its version record only advances when
+                    // a sync actually runs).
+                    let response = if settings.is_ignored(&request) {
+                        request.ok(json!({}))
+                    } else {
+                        handle_request_with_apps(&request, engine, period, &apps)
+                    };
+                    let frames = package_response(&response);
+                    let paced = frames.len() > 1 && !settings.chunk_delay.is_zero();
+                    for (index, frame) in frames.into_iter().enumerate() {
+                        if paced && index > 0 {
+                            tokio::time::sleep(settings.chunk_delay).await;
+                        }
                         socket.send(Message::Text(frame.into())).await?;
                     }
                 }
@@ -467,9 +540,11 @@ fn sync_report_json(report: &SyncReport) -> Value {
 /// directory. The channel loop threads its own manager
 /// (with the daemon's device info) through
 /// `handle_request_with_apps`; this entry is the handler
-/// tests' and any engine-only caller's.
-#[allow(dead_code)]
-fn handle_request(
+/// tests' and the local injection inbox's (AG-07: the
+/// inbox watcher dispatches dropped request sets through
+/// exactly this, so an injected job takes the same path
+/// as a backend job).
+pub fn handle_request(
     request: &Request,
     engine: &SyncEngine,
     stats_period_secs: u64,

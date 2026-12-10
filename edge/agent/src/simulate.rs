@@ -111,6 +111,7 @@ fn device_config(base: &AgentConfig, device: &SimDevice) -> AgentConfig {
         server: base.server.clone(),
         machine_name: format!("sim-{}-{}", device.index, base.machine_name),
         state_dir: device.dir.clone(),
+        machine_id_override: None,
     }
 }
 

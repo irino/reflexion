@@ -468,7 +468,7 @@ Cross-cutting differences:
 | Original | reflexion |
 | --- | --- |
 | `version` — component table from a packaged versions file | `version` — same table shape; components are probed from the host (`vppctl version`, `vtysh show version`, os-release), so the table cannot go stale |
-| `daemon [-c fwagent_conf.yaml] [-d debug_conf.yaml]` — daemon + Pyro RPC service + connection watchdog | `daemon` (alias of `run`); `-c`/`-d` accepted and noted, not read — configuration comes from flags and environment |
+| `daemon [-c fwagent_conf.yaml] [-d debug_conf.yaml]` — daemon + Pyro RPC service + connection watchdog | `daemon` (alias of `run`); `-c`/`-d` are read (AG-07, see "Daemon configuration files" below): the settings with an equivalent here are applied (`agent.server`, `agent.uuid`, the chunk delay, `daemon.standalone`, `agent.requests.ignored`), settings that merely restate this agent's fixed behaviour are noted, and every other setting fails the start by name and reason — nothing is silently dropped. The Pyro RPC service itself is not reproduced (the state-dir + stop-flag + systemd architecture stands) |
 | `start [-r] [-a]` — RPC: (re)connect, optionally start router / applications | `start` — clears the stop flag; `-r` also `systemctl start vpp frr`; `-a` also starts the installed applications. If the daemon process is down, the flag is still cleared and the operator is told how to launch it (the original's RPC failed silently) |
 | `stop [-r/--dont_stop_vpp] [-a] [-q]` — RPC: disconnect; by default also stop router and applications; shell-kills VPP if the RPC fails | `stop` — sets the stop flag (a connected daemon drops its channel within ~1 s and idles); by default also `systemctl stop vpp frr` and stops the installed applications; `-r` keeps the services; `-a` is accepted (applications stop by default) |
 | `reset` — prompt, stop daemon, clear config DBs + PPPoE (daemon side), reset applications, delete the device token, netplan apply, restart daemon | `reset` — same prompt (waived by `-q`); uninstalls the installed applications (best-effort), sets the stop flag, removes identity + applied state (the UI Advanced page's code path). A running daemon exits once the identity is gone; the operator restarts the service after re-registering |
@@ -488,8 +488,8 @@ Cross-cutting differences:
 | `show --status daemon` — Pyro ping | `systemctl is-active reflexion-agent`, plus the local stop flag |
 | `show --status router` | the router-running flag (backend start/stop-router) plus the VPP service state |
 | `show --watchdog connection` — recovery watchdog state | the reconnect loop's parameters and local connection state; there is no separate watchdog process and no recovery netplan |
-| `cli [-f script] [-t template] [-I] [-c] [-i api] [-l] [-q]` — execute agent APIs against the running daemon over RPC; `inject_requests` applies a request file to the live router | offline runner over the same translation path as `plan`: validates/translates and reports per-request results (`-I`), prints the original's `return-value-start … return-value-end` line for `-i`. Nothing is applied to the running system — there is no daemon RPC to apply through. `-t` templates are JSON objects, not YAML (no YAML parser in the dependency set). `-c` cleans the local request store (the applied state) on exit, as the original cleans its request DB. `-l` accepted (execution is inherently local) |
-| `dump [-f] [-p] [-c] [--full]` — ~100 shell probes into `fwdump-<host>-<ts>.tar.gz`; normal = common subset, full = everything incl. coredumps; `-c` truncates the agent log; the caller keeps the last 3 dumps | `dump` — same naming and flags. Normal members: the agent units' journals, checker results, interface inventory, versions (the UI archive). `--full` widens the journals and adds the applied configuration documents (`current.json`, applied requests, rendered plan) — never identity/token/password material. `-c` rotates and vacuums the systemd journal (the journal has no per-unit clear). The probe breadth and the 3-dump retention are not replicated |
+| `cli [-f script] [-t template] [-I] [-c] [-i api] [-l] [-q]` — execute agent APIs against the running daemon over RPC; `inject_requests` applies a request file to the live router | live injection (AG-07, see "Live injection" below): the set is dropped into the state-dir inbox and the running daemon processes it through the same job path as backend jobs; the CLI waits up to 10 s for the result record, reports per-request results (`-I`) and prints the original's `return-value-start … return-value-end` line for `-i` (a single request returns its reply, as the original; a set returns `{"ok": 1}`). A set no daemon answers in time stays queued and is processed at the next daemon start — the documented difference from the original's synchronous RPC, which refuses when the daemon is down. `-t` templates accept the original's YAML (structural substitution, hardware-section selection from DMI) as well as JSON objects. `-c` cleans the local request store (the applied state) on exit, as the original cleans its request DB. `-l` accepted (the inbox needs no local instance). Offline validation remains `plan`'s job |
+| `dump [-f] [-p] [-c] [--full]` — ~100 shell probes into `fwdump-<host>-<ts>.tar.gz`; normal = common subset, full = everything incl. coredumps; `-c` truncates the agent log; the caller keeps the last 3 dumps | `dump` — same naming and flags. Normal members: the agent units' journals, checker results, interface inventory, versions (the UI archive). `--full` widens the journals and adds the applied configuration documents (`current.json`, applied requests, rendered plan) — never identity/token/password material. `-c` rotates and vacuums the systemd journal (the journal has no per-unit clear). Since AG-07 the original's full probe set (111 probes) is reproduced through the command-runner seam: VPP probes are gated on VPP running exactly as the original, except the skip is recorded; probes whose subsystem does not exist here (autosense, PPPoE, hostapd, LTE, tap-inject, DPDK HQoS, the fwabf link/attach listings) are recorded in the archive as unavailable with the reason, and `probe-index.txt` lists every probe's disposition. Copies are capped at 16 MiB per file (recorded as skipped). Full dumps are named `fwdump-<host>-full-<ts>.tar.gz` and copy VPP core dumps as a listing only, never the binaries. The caller's keep-last-3 retention per dump type is implemented in `write_dump` (after the write, so the on-disk count never exceeds 3) |
 | `simulate [-c N] [-r] [-d]` — register N fake devices, hold them connected; `-d` clears the local device list | `simulate` — same, with a persisted registry under `<state-dir>/simulate/`. `-d` clears the local registry only; the original likewise never deletes the devices server-side |
 | `configure agent connection recovery stop` | not applicable: no recovery-netplan watchdog (see above); `stop` covers the connection itself |
 | `configure jobs update …` | not supported: no local jobs database |
@@ -497,6 +497,74 @@ Cross-cutting differences:
 | `configure router interfaces create/delete …`, `configure router span create/delete …` | implemented (AG-05) via the local request store + sync engine (see "Local configuration" above) — never as direct writes. The interface renders as a tapv2 device with a store-allocated id (`create tap id <n>`, so its name `tap<n>` is deterministic) or a kernel `ip tuntap` device; OSPF/BGP announcements attach to the set's routing configuration. Deliberate differences, each noted in the affected plan: the fork's VPPSB tun flavour and `--no-vppsb` have no upstream equivalent (tapv2 is always a tap with a host side); the original's create-time feature attach is imperative — here features are declarative, so policies naming the dev_id attach through their own requests; delete is keyed by `--dev-id` (the original's `--vpp-if-name` spelling is accepted and resolved against the store); a BGP announcement with no BGP configuration in the set is noted, not announced |
 | `--appl_id` (internal) | accepted, ignored |
 | `fwkill` (`tools/common/fwkill.py`) — stop daemon + VPP, restore startup.conf, optional config reset | `ansible/edge/fwkill.sh`, installed to `/usr/local/sbin/fwkill`: `reflexion-agent stop -r -q`, stop the agent/UI/VPP/FRR services, restore `startup.conf.baseline`, `netplan apply`; `--clean_cfg` maps to `reflexion-agent reset -s -p -q` |
+
+### Daemon configuration files and live injection (AG-07)
+
+The daemon's two files are read by `edge/agent/src/daemonconf.rs`.
+The agent conf (`-c`, the original's `fwagent_conf.yaml`, read by
+its `FwConfiguration`) carries the management server, the device
+identity and the subsystem knobs; the debug conf (`-d`,
+`debug_conf.yaml`, deep-updated over defaults by
+`load_debug_configuration_from_file`) carries the standalone
+switch, feature switches, the ignored-requests list and the
+profiler. Every setting found in either file is disposed of
+explicitly:
+
+- **Applied** (5): `agent.server` (the `--server` flag wins),
+  `agent.uuid` (the machine-id override),
+  `agent.message_transmission.delay_between_chunks` (clamped to
+  the original's 10–5000 ms validation range; paces the channel's
+  chunked replies), `daemon.standalone` (no management
+  connection; injections are still processed, and no
+  registration is required), `agent.requests.ignored` (verbs the
+  channel and the injection inbox answer `ok: 1` without
+  processing, checked at the receive point as in the original).
+- **Accepted as noted** when a setting requests the state this
+  agent is already in: `agent.bypass_certificate: false` (TLS
+  verification is always on), `agent.debug: false`,
+  `edgeui.enabled: true` (the UI is a separate command/unit),
+  the watchdog/feature switches in their off position for
+  subsystems that do not exist here, empty
+  `network.debugger_interface.ethernets`, `profiling` off.
+- **Rejected, failing the start**, each naming the setting and
+  the reason: `agent.token` (no token file is read; registration
+  is the `register` command), `agent.bypass_certificate: true`,
+  `agent.debug: true` (no log-level mechanism),
+  `agent.daemon_socket` (there is no RPC service),
+  `agent.logical_interface_ip` (no advertisement slot in the
+  translation layer), `agent.monitor_wan.*` (the quality monitor
+  is fixed-scope: applied multilink links, 1 s interval),
+  `agent.fqdn_resolver.*` (no FQDN resolver),
+  `agent.watchdog.deadlock.*` (no deadlock watchdog),
+  `agent.watchdog.connection.enabled: true` (no recovery
+  watchdog — AG-10), `agent.vrouter.api_read_timeout` (the VPP
+  API I/O timeout is a fixed constant with no slot),
+  `edgeui.enabled: false` (the UI is not the daemon's to
+  disable), the feature switches for STUN / PPPoE / autosense in
+  either position and `agent.features.wan_monitor` likewise (no
+  such subsystems, and no flag slot), a non-empty
+  debugger-interface list, and `profiling.enabled: true`. An
+  unknown key at any depth likewise fails, naming the key.
+
+Live injection (`edge/agent/src/inject.rs`) is the no-RPC
+architecture's answer to the original's Pyro call: `cli` writes
+the request set to `<state-dir>/inbox/<id>.json` (stage + rename,
+so a partial drop is never picked up); the daemon's watcher
+thread dispatches each request through `client::handle_request`
+— the same entry as a backend job, so a set takes exactly the
+effect a backend push would — and writes
+`<id>.result.json` with the per-request replies and the return
+value in the original's shapes. Three semantic differences from
+the synchronous RPC remain, by construction: the inbox is a
+*queue* (a set injected while no daemon runs is processed at the
+next daemon start instead of refused with "Device management not
+running"; the CLI's wait is a reporting timeout, not a
+cancellation), delivery is at-least-once (a daemon dying between
+processing and result-writing reprocesses the set — every verb
+is idempotent through the sync engine), and the *daemon*
+translates the set with its own plane settings (the CLI's
+`--plane`/`--dataplane`/`--ifname` no longer tune an injection;
+they are validated and noted, and offline validation is `plan`).
 
 ## 5. The label registry (in `edge/agent/src/multilink.rs`)
 

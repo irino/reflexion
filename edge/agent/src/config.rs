@@ -20,12 +20,22 @@ pub struct AgentConfig {
     pub machine_name: String,
     /// State directory (identity, applied configuration).
     pub state_dir: PathBuf,
+    /// An explicit machine-id override (the daemon
+    /// configuration file's `agent.uuid`, AG-07): when set,
+    /// [`AgentConfig::machine_id`] returns it verbatim, as
+    /// the original returns its configured UUID instead of
+    /// the DMI product UUID.
+    pub machine_id_override: Option<String>,
 }
 
 impl AgentConfig {
-    /// This machine's id: `/etc/machine-id` when readable,
+    /// This machine's id: the configured override when one
+    /// is set, else `/etc/machine-id` when readable,
     /// otherwise a persisted generated id from the state dir.
     pub fn machine_id(&self) -> std::io::Result<String> {
+        if let Some(id) = &self.machine_id_override {
+            return Ok(id.clone());
+        }
         if let Ok(text) = fs::read_to_string("/etc/machine-id") {
             let id = text.trim();
             if !id.is_empty() {
@@ -116,6 +126,18 @@ mod tests {
         };
         identity.store(dir.path()).unwrap();
         assert_eq!(Identity::load(dir.path()).unwrap(), Some(identity));
+    }
+
+    #[test]
+    fn machine_id_override_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = AgentConfig {
+            server: "https://localhost:3443".to_string(),
+            machine_name: "test-edge".to_string(),
+            state_dir: dir.path().to_path_buf(),
+            machine_id_override: Some("configured-uuid".to_string()),
+        };
+        assert_eq!(config.machine_id().unwrap(), "configured-uuid");
     }
 
     #[test]

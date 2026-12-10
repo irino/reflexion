@@ -437,7 +437,7 @@ Dioxus アプリケーションで、最初の仕事は **基準クライアン�
 | 原典 | reflexion |
 | --- | --- |
 | `version` — パッケージ済み版数ファイルからのコンポーネント表 | `version` — 同じ表形式。コンポーネントはホストから実測（`vppctl version`、`vtysh show version`、os-release）するため、表が実態とずれません |
-| `daemon [-c fwagent_conf.yaml] [-d debug_conf.yaml]` — デーモン＋Pyro RPC サービス＋接続ウォッチドッグ | `daemon`（`run` の別名）。`-c`/`-d` は受理して注記するだけで読みません — 設定はフラグと環境変数から来ます |
+| `daemon [-c fwagent_conf.yaml] [-d debug_conf.yaml]` — デーモン＋Pyro RPC サービス＋接続ウォッチドッグ | `daemon`（`run` の別名）。`-c`/`-d` は読む（AG-07、下記「デーモン設定ファイル」参照）: 等価物のある設定は適用し（`agent.server`、`agent.uuid`、チャンク間隔、`daemon.standalone`、`agent.requests.ignored`）、現状と同一の状態を要求する設定は注記つきで受理し、それ以外は設定名と理由を挙げて起動失敗 — 黙って落とす設定はない。Pyro RPC サービス自体は再現しない（状態ディレクトリ＋停止フラグ＋systemd の構成は不変） |
 | `start [-r] [-a]` — RPC: （再）接続、任意でルータ／アプリケーション開始 | `start` — 停止フラグを解除。`-r` は `systemctl start vpp frr` も実行。`-a` は導入済みアプリケーションも開始。デーモンプロセスが落ちていてもフラグは解除され、起動方法を案内します（原典の RPC は黙って失敗しました） |
 | `stop [-r/--dont_stop_vpp] [-a] [-q]` — RPC: 切断。既定ではルータとアプリケーションも停止。RPC 失敗時はシェルから VPP を kill | `stop` — 停止フラグを設定（接続中のデーモンは約1秒以内にチャネルを落として待機）。既定では `systemctl stop vpp frr` と導入済みアプリケーションの停止も実行。`-r` でサービス維持、`-a` は受理（アプリケーションは既定で停止） |
 | `reset` — プロンプト、デーモン停止、設定 DB＋PPPoE クリア（デーモン側）、アプリケーションリセット、デバイストークン削除、netplan apply、デーモン再開 | `reset` — 同じプロンプト（`-q` で省略）。導入済みアプリケーションを uninstall（best-effort）し、停止フラグを設定し、identity＋適用済み状態を削除（UI の Advanced ページと同じコードパス）。稼働中のデーモンは identity の消失に気づいて終了します。再登録後にサービスを再起動するのは運用者です |
@@ -457,8 +457,8 @@ Dioxus アプリケーションで、最初の仕事は **基準クライアン�
 | `show --status daemon` — Pyro ping | `systemctl is-active reflexion-agent` とローカル停止フラグ |
 | `show --status router` | ルータ稼働フラグ（バックエンドの start/stop-router）と VPP サービス状態 |
 | `show --watchdog connection` — 回復ウォッチドッグの状態 | 再接続ループのパラメータとローカル接続状態。独立したウォッチドッグプロセスも回復 netplan もありません |
-| `cli [-f script] [-t template] [-I] [-c] [-i api] [-l] [-q]` — 稼働中デーモンへ RPC でエージェント API を実行。`inject_requests` はリクエストファイルを実ルータへ適用 | `plan` と同じ変換経路によるオフラインランナー: 検証／変換し、リクエスト単位の結果を報告（`-I`）。`-i` では原典の `return-value-start … return-value-end` 行を出力。稼働中のシステムへは適用しません — 適用するデーモン RPC がないためです。`-t` テンプレートは YAML ではなく JSON オブジェクト（依存セットに YAML パーサなし）。`-c` は終了時にローカルリクエストストア（適用済み状態）をクリア — 原典がリクエスト DB を消すのと同じ。`-l` は受理（実行は本質的にローカル） |
-| `dump [-f] [-p] [-c] [--full]` — 約100のシェルプローブを `fwdump-<host>-<ts>.tar.gz` へ。通常＝共通サブセット、full＝コアドンプ含む全て。`-c` はエージェントログを切り詰め。呼び出し側がダンプを3世代保持 | `dump` — 同じ命名とフラグ。通常メンバー: エージェント各ユニットのジャーナル、チェッカー結果、インタフェース一覧、版数（UI のアーカイブ）。`--full` はジャーナルを広げ、適用済み設定ドキュメント（`current.json`、適用済みリクエスト、描画済みプラン）を追加 — identity／トークン／パスワード素材は決して含みません。`-c` は systemd ジャーナルを rotate＋vacuum（ジャーナルにユニット単位のクリアはありません）。プローブの広さと3世代保持は再現していません |
+| `cli [-f script] [-t template] [-I] [-c] [-i api] [-l] [-q]` — 稼働中デーモンへ RPC でエージェント API を実行。`inject_requests` はリクエストファイルを実ルータへ適用 | 実注入（AG-07、下記「実注入」参照）: セットを状態ディレクトリの inbox に置き、稼働中デーモンが backend ジョブと同じ経路で処理する。CLI は結果記録を最大10秒待ち、リクエスト単位の結果を報告（`-I`）。`-i` では原典の `return-value-start … return-value-end` 行を出力（単一リクエストは原典どおりその応答を返し、セットは `{"ok": 1}`）。デーモン不在時に投入したセットは拒否されず次回起動時に処理される — 同期 RPC との文書化された差異。`-t` テンプレートは原典の YAML（構造的置換、ハードウェア節は DMI で選択）と JSON の両方に対応。`-c` は終了時にローカルリクエストストア（適用済み状態）をクリア — 原典がリクエスト DB を消すのと同じ。`-l` は受理（inbox にローカル実体は不要）。オフライン検証は `plan` の役目のまま |
+| `dump [-f] [-p] [-c] [--full]` — 約100のシェルプローブを `fwdump-<host>-<ts>.tar.gz` へ。通常＝共通サブセット、full＝コアドンプ含む全て。`-c` はエージェントログを切り詰め。呼び出し側がダンプを3世代保持 | `dump` — 同じ命名とフラグ。通常メンバー: エージェント各ユニットのジャーナル、チェッカー結果、インタフェース一覧、版数（UI のアーカイブ）。`--full` はジャーナルを広げ、適用済み設定ドキュメント（`current.json`、適用済みリクエスト、描画済みプラン）を追加 — identity／トークン／パスワード素材は決して含みません。`-c` は systemd ジャーナルを rotate＋vacuum（ジャーナルにユニット単位のクリアはありません）。AG-07 以降、原典のプローブ全数（111件）を CommandRunner シーム経由で再現: VPP プローブは原典どおり VPP 稼働時のみ実行するが、スキップは記録する。ここに存在しないサブシステムのプローブ（autosense、PPPoE、hostapd、LTE、tap-inject、DPDK HQoS、fwabf の link/attach 一覧）は理由つき unavailable として記録し、`probe-index.txt` に全プローブの処分を一覧する。コピーは1ファイル16MiB 上限（超過は記録）。full の名前は `fwdump-<host>-full-<ts>.tar.gz` で、VPP コアダンプは一覧のみ（本体はコピーしない）。呼び出し側の種別ごと保持3世代は `write_dump` に実装（書き込み後に剪定するためディスク上の件数は3を超えない） |
 | `simulate [-c N] [-r] [-d]` — N 台の疑似デバイスを登録し接続保持。`-d` はローカルのデバイス一覧をクリア | `simulate` — 同じ。レジストリは `<state-dir>/simulate/` に永続化。`-d` はローカルレジストリのみクリア。原典もサーバ側のデバイスは決して削除しません |
 | `configure agent connection recovery stop` | 適用不可: 回復 netplan ウォッチドッグはありません（上記参照）。接続自体は `stop` が扱います |
 | `configure jobs update …` | 非対応: ローカルのジョブ DB がありません |
@@ -466,6 +466,61 @@ Dioxus アプリケーションで、最初の仕事は **基準クライアン�
 | `configure router interfaces create/delete …`、`configure router span create/delete …` | 実装済み（AG-05）: ローカルリクエストストア＋sync エンジン経由（上記「ローカル設定」参照）— 直接書き込みはしません。インタフェースはストア割当 id 付き tapv2 デバイス（`create tap id <n>` で名前 `tap<n>` が決定的）またはカーネルの `ip tuntap` デバイスとして描かれ、OSPF/BGP の広告は集合のルーティング設定に付きます。意図的な差異（いずれも影響するプランに注記）: fork の VPPSB tun フレーバーと `--no-vppsb` は上流に等価物がありません（tapv2 は常にホスト側を持つ tap）。原典の作成時 feature attach は命令的ですが、ここでは宣言的です。delete は `--dev-id` キーです（原典の `--vpp-if-name` 表記も受理し、ストアに対して解決します）。集合に BGP 設定が無い場合の BGP 広告は、広告せず注記します |
 | `--appl_id`（内部用） | 受理して無視 |
 | `fwkill`（`tools/common/fwkill.py`）— デーモン＋VPP 停止、startup.conf 復元、任意で設定リセット | `ansible/edge/fwkill.sh`（`/usr/local/sbin/fwkill` へ導入）: `reflexion-agent stop -r -q`、agent/UI/VPP/FRR サービス停止、`startup.conf.baseline` の復元、`netplan apply`。`--clean_cfg` は `reflexion-agent reset -s -p -q` に対応 |
+
+### デーモン設定ファイルと実注入（AG-07）
+
+デーモンの2ファイルは `edge/agent/src/daemonconf.rs` が読む。
+エージェント設定（`-c`、原典の `fwagent_conf.yaml`、`FwConfiguration`
+が読む）は管理サーバ・デバイス同一性・サブシステムのノブを持ち、
+デバッグ設定（`-d`、`debug_conf.yaml`、`load_debug_configuration_from_file`
+がデフォルトへ deep-update する）は standalone スイッチ、feature
+スイッチ、ignored リクエスト一覧、プロファイラを持つ。どちらの
+ファイルの設定も、処分はすべて明示する:
+
+- **適用**（5つ）: `agent.server`（`--server` フラグが優先）、
+  `agent.uuid`（machine-id 上書き）、
+  `agent.message_transmission.delay_between_chunks`（原典の検証範囲
+  10〜5000ms に clamp。チャネルの分割応答の間隔）、
+  `daemon.standalone`（管理へ接続しない。注入は処理し、登録も不要）、
+  `agent.requests.ignored`（チャネルと注入 inbox が処理せず
+  `ok: 1` を返す verb。原典どおり受信点で判定）。
+- **注記つき受理**: このエージェントが既にいる状態を要求する設定 —
+  `agent.bypass_certificate: false`（TLS 検証は常時 on）、
+  `agent.debug: false`、`edgeui.enabled: true`（UI は別コマンド／
+  ユニット）、存在しないサブシステムのスイッチの off 位置、
+  空の `network.debugger_interface.ethernets`、`profiling` off。
+- **起動失敗（設定名と理由を明示）**: `agent.token`（トークン
+  ファイルは読まない。登録は `register` コマンド）、
+  `agent.bypass_certificate: true`、`agent.debug: true`
+  （ログレベル機構なし）、`agent.daemon_socket`（RPC サービスなし）、
+  `agent.logical_interface_ip`（変換層に広告スロットなし）、
+  `agent.monitor_wan.*`（品質モニタは適用済み multilink リンク
+  専用・1秒固定）、`agent.fqdn_resolver.*`（FQDN リゾルバなし）、
+  `agent.watchdog.deadlock.*`（デッドロック監視なし）、
+  `agent.watchdog.connection.enabled: true`（回復ウォッチドッグ
+  なし — AG-10）、`agent.vrouter.api_read_timeout`（VPP API の
+  I/O タイムアウトは固定定数でスロットなし）、
+  `edgeui.enabled: false`（UI はデーモンの管轄外）、STUN／PPPoE／
+  autosense の feature スイッチ（両位置とも）と
+  `agent.features.wan_monitor`（サブシステムがなくフラグの
+  スロットもない）、空でない debugger インタフェース一覧、
+  `profiling.enabled: true`。未知キーも任意の深さで名前を挙げて失敗。
+
+実注入（`edge/agent/src/inject.rs`）は、RPC を持たない構成のまま
+原典の Pyro 呼び出しに答えるもの: `cli` はリクエストセットを
+`<state-dir>/inbox/<id>.json` に書く（stage＋rename で書きかけは
+拾わない）。デーモンのウォッチャースレッドが各リクエストを
+`client::handle_request`（backend ジョブと同じ入口。したがって
+セットの効果は backend プッシュと完全に同じ）で処理し、
+`<id>.result.json` にリクエスト単位の応答と原典形状の戻り値を
+書く。同期 RPC との差異は構造上3つ残る: inbox は**キュー**である
+（デーモン不在時の投入は "Device management not running" で
+拒否されず次回起動時に処理される。CLI の待機は報告の打ち切りで
+あって取り消しではない）、配送は at-least-once（処理と結果
+書き込みの間でデーモンが死ぬと再処理する。全 verb が sync
+エンジン経由で冪等なので安全）、変換は**デーモン側**の設定で
+行われる（CLI の `--plane`/`--dataplane`/`--ifname` は注入を
+調整しなくなり、検証＋注記のみ。オフライン検証は `plan`）。
 
 ## 5. ラベルレジストリ（`edge/agent/src/multilink.rs` 内）
 
