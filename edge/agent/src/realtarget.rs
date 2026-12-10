@@ -9,6 +9,22 @@
 //! - `host_commands` first on kernel/cradle planes (the
 //!   interfaces the rest of the plan talks about are created
 //!   by them), one argv per line, shell-less;
+//! - `host_files` next (ED-10): whole files the plan
+//!   carries — the IKEv2 remote-certificate files and the
+//!   strongSwan (swanctl) configuration for kernel-family
+//!   IKEv2 — converged to the resulting plan before the
+//!   sections that reference them run (the VPP IKEv2
+//!   profile's auth call names the certificate path;
+//!   charon reads the swanctl file). Convergence is
+//!   record-based (`host-files.json` in the state
+//!   directory): changed files are staged-written with
+//!   their permission bits, files the plan dropped are
+//!   removed. When the swanctl file's content moves, the
+//!   removed connections are terminated first
+//!   (best-effort) and the new set is loaded with
+//!   `swanctl --load-all`; swanctl has no unload command,
+//!   so a removed connection's *definition* stays in
+//!   charon until it restarts — its file and SAs do not;
 //! - `vpp_cli` through `vppctl`, one invocation per line
 //!   (`vppctl` exits 0 for rejected commands, so the output
 //!   is scanned for the CLI's error markers). One family
@@ -84,7 +100,7 @@
 //! so dump errors fall through silently to the records.
 
 use crate::applier::ApplyError;
-use crate::edge::{ControlPlane, DataPlane, EdgePlan};
+use crate::edge::{ControlPlane, DataPlane, EdgePlan, HostFile, SWANCTL_CONF_PATH};
 use crate::fwabf::{AclRule, ApiTransport, FwabfTransport};
 use crate::multilink::MultilinkTarget;
 use crate::sync::{FileTarget, PlanTarget};
@@ -93,6 +109,7 @@ use crate::vppgen::{self, Ikev2Setting};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -500,7 +517,7 @@ impl ProdVppApiOps {
             transport: ApiTransport::new(socket.clone()),
             client: VppApiClient::new(socket, "reflexion-agent"),
             tags: HashMap::new(),
-            ikev2_cert_dir: PathBuf::from("/var/lib/reflexion-agent/ikev2"),
+            ikev2_cert_dir: PathBuf::from(crate::edge::IKEV2_CERT_DIR),
             qos_applied: HashMap::new(),
             qos_next_map_id: 1,
         }
@@ -509,9 +526,10 @@ impl ProdVppApiOps {
     /// The directory holding the IKEv2 certificate files
     /// (the original's `IKEV2_FOLDER` rule:
     /// `remote_certificate_<device-id>.pem`). The files
-    /// themselves are provisioned on the host (ED-10);
-    /// the auth call only names the path, exactly as the
-    /// original's does.
+    /// themselves are provisioned by the real target's
+    /// host-file executor from the plan, before this
+    /// section runs (ED-10); the auth call only names
+    /// the path, exactly as the original's does.
     pub fn with_ikev2_cert_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.ikev2_cert_dir = dir.into();
         self
@@ -594,8 +612,9 @@ impl ProdVppApiOps {
                 // The original's auth data is the remote
                 // certificate's file path (its
                 // remote_certificate_filename_get rule);
-                // the file itself is host-provisioned
-                // (ED-10).
+                // the file itself is provisioned from
+                // the plan's host files before this
+                // section runs (ED-10).
                 let path = self
                     .ikev2_cert_dir
                     .join(format!("remote_certificate_{remote_id}.pem"));
@@ -1397,6 +1416,14 @@ pub struct TargetConfig {
     /// The agent state directory (staging files, the
     /// name book, the file record).
     pub state_dir: PathBuf,
+    /// The `swanctl` binary (strongSwan): loads the
+    /// IKEv2 configuration the plan's host files carry
+    /// and terminates removed connections (ED-10).
+    pub swanctl: PathBuf,
+    /// The swanctl include file the agent manages; the
+    /// translator renders it into the plan's
+    /// `host_files` under this path (ED-10).
+    pub swanctl_config_path: PathBuf,
 }
 
 impl Default for TargetConfig {
@@ -1410,6 +1437,8 @@ impl Default for TargetConfig {
             host_config_path: PathBuf::from("/etc/dhcp/dhcpd.conf"),
             host_config_unit: "isc-dhcp-server".to_string(),
             state_dir: PathBuf::from("/var/lib/reflexion-agent"),
+            swanctl: PathBuf::from("swanctl"),
+            swanctl_config_path: PathBuf::from(SWANCTL_CONF_PATH),
         }
     }
 }
@@ -1447,6 +1476,18 @@ impl NameBook {
 /// used across the agent: stage in the same directory,
 /// fsync, rename.
 fn staged_write(path: &Path, content: &[u8]) -> Result<(), String> {
+    staged_write_inner(path, content, None)
+}
+
+/// [`staged_write`] with explicit permission bits,
+/// applied to the staging file before the rename
+/// (ED-10: the swanctl configuration carries PSKs and
+/// is written 0600; certificate files are 0644).
+fn staged_write_mode(path: &Path, content: &[u8], mode: u32) -> Result<(), String> {
+    staged_write_inner(path, content, Some(mode))
+}
+
+fn staged_write_inner(path: &Path, content: &[u8], mode: Option<u32>) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|err| format!("cannot create {}: {err}", parent.display()))?;
@@ -1454,11 +1495,97 @@ fn staged_write(path: &Path, content: &[u8]) -> Result<(), String> {
     let staging = path.with_extension("reflexion-staging");
     let write = (|| -> std::io::Result<()> {
         let mut file = fs::File::create(&staging)?;
+        if let Some(mode) = mode {
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
+        }
         file.write_all(content)?;
         file.sync_all()?;
         fs::rename(&staging, path)
     })();
     write.map_err(|err| format!("cannot write {}: {err}", path.display()))
+}
+
+/// The real target's record of the host files it has
+/// provisioned (ED-10): `host-files.json` in the state
+/// directory. Only paths and modes are recorded — the
+/// content's source of truth is the applied plan, and
+/// convergence compares against the disk — plus the
+/// swanctl connection names the provisioned
+/// configuration defined, so a removal can terminate
+/// the SAs by name.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct HostFilesRecord {
+    /// The provisioned files (path + permission bits).
+    #[serde(default)]
+    files: Vec<HostFileEntry>,
+    /// The connection names of the provisioned swanctl
+    /// configuration.
+    #[serde(default)]
+    swanctl_connections: Vec<String>,
+}
+
+/// One provisioned host file, as recorded (see
+/// [`HostFilesRecord`]).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct HostFileEntry {
+    /// Absolute path of the file on the host.
+    path: String,
+    /// The permission bits it was written with.
+    mode: u32,
+}
+
+impl HostFilesRecord {
+    fn load(state_dir: &Path) -> Result<Self, String> {
+        let path = state_dir.join("host-files.json");
+        match fs::read_to_string(&path) {
+            Ok(text) => serde_json::from_str(&text)
+                .map_err(|err| format!("cannot parse {}: {err}", path.display())),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                Ok(HostFilesRecord::default())
+            }
+            Err(err) => Err(format!("cannot read {}: {err}", path.display())),
+        }
+    }
+
+    fn save(&self, state_dir: &Path) -> Result<(), String> {
+        let text = serde_json::to_string(self)
+            .map_err(|err| format!("cannot serialize the host-files record: {err}"))?;
+        staged_write(&state_dir.join("host-files.json"), text.as_bytes())
+    }
+}
+
+/// The connection names a rendered swanctl
+/// configuration defines: the depth-1 block names of
+/// its `connections` section. The file is
+/// agent-generated, so a structural scan of the
+/// renderer's own output shape is exact.
+fn parse_swanctl_connection_names(content: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut in_connections = false;
+    let mut depth: i32 = 0;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if !in_connections {
+            if trimmed == "connections {" {
+                in_connections = true;
+                depth = 1;
+            }
+            continue;
+        }
+        if depth == 1 {
+            if let Some(name) = trimmed.strip_suffix('{') {
+                let name = name.trim();
+                if !name.is_empty() {
+                    names.push(name.to_string());
+                }
+            }
+        }
+        depth += trimmed.matches('{').count() as i32 - trimmed.matches('}').count() as i32;
+        if depth <= 0 {
+            break;
+        }
+    }
+    names
 }
 
 // ----------------------------------------------------------------
@@ -2027,14 +2154,25 @@ enum ApplyMode<'a> {
 /// The pre-apply snapshot the target restores on failure:
 /// the name book and the previous contents of the two
 /// files the target owns outright (the host-config sink
-/// and the assembled zebra-rs document). The multilink
-/// component snapshots its own state internally, and the
-/// file record only moves after everything else succeeded.
+/// and the assembled zebra-rs document), plus — ED-10 —
+/// the previous bytes and permission bits of every host
+/// file the target has provisioned or the incoming plan
+/// carries, and of the provisioning record itself. The
+/// multilink component snapshots its own state
+/// internally, and the file record only moves after
+/// everything else succeeded.
 struct Snapshot {
     names: NameBook,
     host_file: Option<Vec<u8>>,
     zebra_file: Option<Vec<u8>>,
+    host_files: Vec<HostFileSnapshot>,
+    host_files_record: Option<Vec<u8>>,
 }
+
+/// One host file's snapshotted state (ED-10): its path
+/// and, when the file existed, its previous bytes and
+/// permission bits (`None` = the file was absent).
+type HostFileSnapshot = (PathBuf, Option<(Vec<u8>, u32)>);
 
 /// The generic real [`PlanTarget`] (ED-01). See the
 /// module documentation for the executor discipline.
@@ -2129,6 +2267,122 @@ impl RealTarget {
     }
 
     // -- section executors --------------------------------
+
+    /// Converges the plan's `host_files` (ED-10) to the
+    /// resulting plan: files whose content or permission
+    /// bits moved are staged-written, recorded files the
+    /// plan dropped are removed, and a changed swanctl
+    /// configuration is pushed into charon — the removed
+    /// connections terminated first (best-effort: charon
+    /// may be down and the SA may already be gone, so a
+    /// failed terminate is journaled loudly, never
+    /// fatal), then `swanctl --load-all`, whose failure
+    /// *is* fatal (the configuration on disk would
+    /// otherwise silently diverge from the daemon's).
+    /// Runs on every apply, like the other stateful
+    /// sections; an unchanged file is not rewritten.
+    fn exec_host_files(&mut self, resulting: &EdgePlan) -> Result<(), String> {
+        let record = HostFilesRecord::load(&self.cfg.state_dir)?;
+        // The resulting plan's files by path. One path
+        // carried twice with different content or modes
+        // is a converter bug, not a choice to arbitrate.
+        let mut wanted: BTreeMap<&str, &HostFile> = BTreeMap::new();
+        for file in &resulting.host_files {
+            match wanted.get(file.path.as_str()) {
+                Some(existing) if *existing != file => {
+                    return Err(format!(
+                        "host files: {} is carried twice with different content or modes",
+                        file.path
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    wanted.insert(file.path.as_str(), file);
+                }
+            }
+        }
+        let swanctl_path = self.cfg.swanctl_config_path.display().to_string();
+        let new_swan = wanted.get(swanctl_path.as_str()).copied();
+        let old_swan_content = fs::read(&self.cfg.swanctl_config_path).ok();
+        let swan_changed = match new_swan {
+            Some(file) => old_swan_content.as_deref() != Some(file.content.as_bytes()),
+            None => {
+                old_swan_content.is_some()
+                    && record.files.iter().any(|entry| entry.path == swanctl_path)
+            }
+        };
+        for (path, file) in &wanted {
+            let path = Path::new(path);
+            let current = fs::read(path).ok();
+            let current_mode = fs::metadata(path)
+                .map(|meta| meta.permissions().mode() & 0o7777)
+                .ok();
+            if current.as_deref() != Some(file.content.as_bytes())
+                || current_mode != Some(file.mode)
+            {
+                staged_write_mode(path, file.content.as_bytes(), file.mode)?;
+            }
+        }
+        for entry in &record.files {
+            if !wanted.contains_key(entry.path.as_str()) {
+                match fs::remove_file(&entry.path) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        return Err(format!("cannot remove {}: {err}", entry.path));
+                    }
+                }
+            }
+        }
+        let new_connections: Vec<String> = new_swan
+            .map(|file| parse_swanctl_connection_names(&file.content))
+            .unwrap_or_default();
+        if swan_changed {
+            let swanctl = self.cfg.swanctl.display().to_string();
+            for name in &record.swanctl_connections {
+                if new_connections.contains(name) {
+                    continue;
+                }
+                match self.run(&[&swanctl, "--terminate", "--ike", name]) {
+                    Ok(output) if output.success => {}
+                    Ok(output) => eprintln!(
+                        "reflexion-agent: swanctl --terminate --ike {name} did not \
+                         succeed ({}); its SAs may outlive the configuration",
+                        output.stderr.trim()
+                    ),
+                    Err(err) => eprintln!(
+                        "reflexion-agent: swanctl --terminate --ike {name} could \
+                         not run ({err}); its SAs may outlive the configuration"
+                    ),
+                }
+            }
+            if new_swan.is_some() {
+                let output = self.run(&[&swanctl, "--load-all"])?;
+                Self::check(&output, "swanctl --load-all")?;
+            } else if !record.swanctl_connections.is_empty() {
+                eprintln!(
+                    "reflexion-agent: the strongSwan configuration was removed \
+                     and its connections terminated, but swanctl has no unload \
+                     command: the connection definitions stay in charon until \
+                     it restarts (ED-10)"
+                );
+            }
+        }
+        let new_record = HostFilesRecord {
+            files: wanted
+                .values()
+                .map(|file| HostFileEntry {
+                    path: file.path.clone(),
+                    mode: file.mode,
+                })
+                .collect(),
+            swanctl_connections: new_connections,
+        };
+        if new_record != record {
+            new_record.save(&self.cfg.state_dir)?;
+        }
+        Ok(())
+    }
 
     fn exec_vpp_cli(&mut self, lines: &[String]) -> Result<(), String> {
         let socket = self.cfg.vpp_cli_socket.display().to_string();
@@ -2538,11 +2792,37 @@ impl RealTarget {
 
     // -- apply orchestration -------------------------------
 
-    fn snapshot(&self) -> Snapshot {
+    fn snapshot(&self, plan: &EdgePlan) -> Snapshot {
+        // The host files in play (ED-10): everything the
+        // provisioning record names, plus everything the
+        // incoming plan carries.
+        let mut paths: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
+        if let Ok(record) = HostFilesRecord::load(&self.cfg.state_dir) {
+            for entry in &record.files {
+                paths.insert(PathBuf::from(&entry.path));
+            }
+        }
+        for file in &plan.host_files {
+            paths.insert(PathBuf::from(&file.path));
+        }
+        let host_files = paths
+            .into_iter()
+            .map(|path| {
+                let previous = fs::read(&path).ok().map(|bytes| {
+                    let mode = fs::metadata(&path)
+                        .map(|meta| meta.permissions().mode() & 0o7777)
+                        .unwrap_or(0o644);
+                    (bytes, mode)
+                });
+                (path, previous)
+            })
+            .collect();
         Snapshot {
             names: self.names.clone(),
             host_file: fs::read(&self.cfg.host_config_path).ok(),
             zebra_file: fs::read(self.zebra_path()).ok(),
+            host_files,
+            host_files_record: fs::read(self.cfg.state_dir.join("host-files.json")).ok(),
         }
     }
 
@@ -2560,6 +2840,31 @@ impl RealTarget {
                 None => {
                     let _ = fs::remove_file(&path);
                 }
+            }
+        }
+        // The host files and their record (ED-10): bytes
+        // and permission bits back, or the file away.
+        // charon's loaded state is not part of the
+        // snapshot — the sync engine's re-apply of the
+        // previous plan re-converges it through
+        // `exec_host_files`, the host_config discipline.
+        for (path, previous) in &snapshot.host_files {
+            match previous {
+                Some((bytes, mode)) => {
+                    let _ = staged_write_mode(path, bytes, *mode);
+                }
+                None => {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
+        let record_path = self.cfg.state_dir.join("host-files.json");
+        match &snapshot.host_files_record {
+            Some(bytes) => {
+                let _ = staged_write(&record_path, bytes);
+            }
+            None => {
+                let _ = fs::remove_file(&record_path);
             }
         }
     }
@@ -2590,6 +2895,12 @@ impl RealTarget {
                 self.exec_host_delta(apply, retract, plan)?;
             }
         }
+        // Host files next (ED-10): the sections below
+        // reference them — the VPP IKEv2 profile's auth
+        // call names the certificate path, charon reads
+        // the swanctl configuration — so they converge
+        // to the resulting plan before either runs.
+        self.exec_host_files(plan)?;
         // The anti-replay-window CLI lines are split out
         // and run after the vpp_api section: they name an
         // IKEv2 profile that section creates, and the CLI
@@ -2652,7 +2963,7 @@ impl RealTarget {
     }
 
     fn apply_guarded(&mut self, plan: &EdgePlan, mode: ApplyMode) -> Result<(), String> {
-        let snapshot = self.snapshot();
+        let snapshot = self.snapshot(plan);
         match self.apply_inner(plan, mode) {
             Ok(()) => Ok(()),
             Err(err) => {
@@ -3054,6 +3365,250 @@ mod tests {
                 .any(|event| event.contains("anti-replay-window")),
             "{:?}",
             log.events()
+        );
+    }
+
+    // -- host files (ED-10) ------------------------------
+
+    fn cfg_with_swanctl(dir: &Path) -> TargetConfig {
+        let mut cfg = cfg_for(dir);
+        cfg.swanctl_config_path = dir.join("swanctl/conf.d/reflexion.conf");
+        cfg
+    }
+
+    fn make_target_with_cfg(
+        dir: &Path,
+        runner: Box<dyn CommandRunner>,
+        vpp: Box<dyn VppApiOps>,
+        dataplane: DataPlane,
+        cfg: TargetConfig,
+    ) -> RealTarget {
+        RealTarget::new(runner, vpp, dir, cfg, ControlPlane::Frr, dataplane, None).unwrap()
+    }
+
+    fn file_mode(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    #[test]
+    fn host_files_write_rotate_and_remove_with_the_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner::default();
+        let mut target = make_target(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::VppDpdk,
+        );
+        let cert_path = dir.path().join("ikev2/remote_certificate_edge-b.pem");
+        let plan = EdgePlan {
+            host_files: vec![HostFile {
+                path: cert_path.display().to_string(),
+                mode: 0o644,
+                content: "-----BEGIN CERTIFICATE-----\nQUJD\n-----END CERTIFICATE-----\n"
+                    .to_string(),
+            }],
+            ..Default::default()
+        };
+        target.apply_full(&plan).unwrap();
+        assert_eq!(
+            fs::read_to_string(&cert_path).unwrap(),
+            "-----BEGIN CERTIFICATE-----\nQUJD\n-----END CERTIFICATE-----\n"
+        );
+        assert_eq!(file_mode(&cert_path), 0o644);
+        // The record names the provisioned file.
+        let record: HostFilesRecord =
+            serde_json::from_str(&fs::read_to_string(dir.path().join("host-files.json")).unwrap())
+                .unwrap();
+        assert_eq!(record.files.len(), 1);
+        assert_eq!(record.files[0].mode, 0o644);
+
+        // Rotation: same path, new content and mode.
+        let rotated = EdgePlan {
+            host_files: vec![HostFile {
+                path: cert_path.display().to_string(),
+                mode: 0o600,
+                content: "-----BEGIN CERTIFICATE-----\nREVG\n-----END CERTIFICATE-----\n"
+                    .to_string(),
+            }],
+            ..Default::default()
+        };
+        target.apply_full(&rotated).unwrap();
+        assert_eq!(
+            fs::read_to_string(&cert_path).unwrap(),
+            "-----BEGIN CERTIFICATE-----\nREVG\n-----END CERTIFICATE-----\n"
+        );
+        assert_eq!(file_mode(&cert_path), 0o600);
+
+        // Removal: the empty plan retracts the file.
+        target.apply_full(&EdgePlan::default()).unwrap();
+        assert!(!cert_path.exists());
+        let record: HostFilesRecord =
+            serde_json::from_str(&fs::read_to_string(dir.path().join("host-files.json")).unwrap())
+                .unwrap();
+        assert!(record.files.is_empty());
+        // No swanctl configuration was ever in play, so
+        // swanctl is never invoked.
+        assert_eq!(runner.calls_matching("swanctl"), 0);
+    }
+
+    #[test]
+    fn swanctl_loads_on_change_terminates_removed_and_is_quiet_when_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cfg_with_swanctl(dir.path());
+        let conf_path = cfg.swanctl_config_path.clone();
+        let runner = SharedRunner::default();
+        let mut target = make_target_with_cfg(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::Kernel,
+            cfg,
+        );
+        let conf = |names: &[&str]| -> EdgePlan {
+            let mut content = String::from("connections {\n");
+            for name in names {
+                content.push_str(&format!("    {name} {{\n        version = 2\n    }}\n"));
+            }
+            content.push_str("}\n");
+            EdgePlan {
+                host_files: vec![HostFile {
+                    path: conf_path.display().to_string(),
+                    mode: 0o600,
+                    content,
+                }],
+                ..Default::default()
+            }
+        };
+        target.apply_full(&conf(&["tunnel-3", "tunnel-4"])).unwrap();
+        assert!(conf_path.exists());
+        assert_eq!(file_mode(&conf_path), 0o600);
+        assert_eq!(runner.calls_matching("swanctl --load-all"), 1);
+        assert_eq!(runner.calls_matching("--terminate"), 0);
+
+        // An unchanged re-apply runs nothing.
+        target.apply_full(&conf(&["tunnel-3", "tunnel-4"])).unwrap();
+        assert_eq!(runner.calls_matching("swanctl --load-all"), 1);
+        assert_eq!(runner.calls_matching("--terminate"), 0);
+
+        // tunnel-4 leaves: its SAs are terminated, then
+        // the new set is loaded.
+        target.apply_full(&conf(&["tunnel-3"])).unwrap();
+        assert_eq!(runner.calls_matching("--terminate --ike tunnel-4"), 1);
+        assert_eq!(runner.calls_matching("swanctl --load-all"), 2);
+        let calls = runner.calls();
+        let terminate_at = calls
+            .iter()
+            .position(|(argv, _)| argv.join(" ").contains("--terminate"))
+            .unwrap();
+        let second_load_at = calls
+            .iter()
+            .rposition(|(argv, _)| argv.join(" ").contains("--load-all"))
+            .unwrap();
+        assert!(terminate_at < second_load_at, "{calls:?}");
+
+        // The last tunnel leaves: the file is removed and
+        // its SAs terminated; there is nothing to load.
+        target.apply_full(&EdgePlan::default()).unwrap();
+        assert!(!conf_path.exists());
+        assert_eq!(runner.calls_matching("--terminate --ike tunnel-3"), 1);
+        assert_eq!(runner.calls_matching("swanctl --load-all"), 2);
+    }
+
+    #[test]
+    fn swanctl_connection_names_come_from_the_connections_section() {
+        let names = parse_swanctl_connection_names(
+            "# comment\nconnections {\n    tunnel-3 {\n        children {\n            \
+             tunnel-3 {\n            }\n        }\n    }\n    tunnel-4 {\n    }\n}\n\
+             secrets {\n    ike-tunnel-3 {\n    }\n}\n",
+        );
+        assert_eq!(names, vec!["tunnel-3".to_string(), "tunnel-4".to_string()]);
+        assert!(parse_swanctl_connection_names("").is_empty());
+    }
+
+    /// Ops that read the certificate file at the moment
+    /// the IKEv2 profile operations run, so the test can
+    /// prove the file was already provisioned.
+    struct CertProbeOps {
+        inner: FakeVppApiOps,
+        cert_path: PathBuf,
+        seen: Arc<Mutex<Option<String>>>,
+    }
+
+    impl VppApiOps for CertProbeOps {
+        fn acl_replace(&mut self, tag: &str, rules: &[AclRule]) -> Result<u32, String> {
+            self.inner.acl_replace(tag, rules)
+        }
+        fn acl_apply(&mut self, interface: &str, tag: &str) -> Result<(), String> {
+            self.inner.acl_apply(interface, tag)
+        }
+        fn nat44_interface_feature(&mut self, feature: &Nat44Feature) -> Result<(), String> {
+            self.inner.nat44_interface_feature(feature)
+        }
+        fn nat44_static_mapping(&mut self, mapping: &Nat44Mapping) -> Result<(), String> {
+            self.inner.nat44_static_mapping(mapping)
+        }
+        fn ikev2(&mut self, op: &Ikev2Op) -> Result<(), String> {
+            *self.seen.lock().expect("probe lock") = fs::read_to_string(&self.cert_path).ok();
+            self.inner.ikev2(op)
+        }
+        fn vrrp_vr(&mut self, vr: &VrrpVr) -> Result<(), String> {
+            self.inner.vrrp_vr(vr)
+        }
+        fn lan_nat_converge(
+            &mut self,
+            rules: &[LanNatRule],
+            loopback: Option<&str>,
+        ) -> Result<(), String> {
+            self.inner.lan_nat_converge(rules, loopback)
+        }
+        fn qos_converge(
+            &mut self,
+            traffic_map: &[(String, String, String)],
+            policies: &[QosPolicyIface],
+        ) -> Result<(), String> {
+            self.inner.qos_converge(traffic_map, policies)
+        }
+        fn sw_interface_dump(&mut self) -> Result<Vec<(u32, String)>, String> {
+            self.inner.sw_interface_dump()
+        }
+    }
+
+    #[test]
+    fn the_certificate_file_lands_before_the_ikev2_profile_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let cert_path = dir.path().join("ikev2/remote_certificate_edge-b.pem");
+        let seen: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let ops = CertProbeOps {
+            inner: FakeVppApiOps::default(),
+            cert_path: cert_path.clone(),
+            seen: seen.clone(),
+        };
+        let mut target = make_target(
+            dir.path(),
+            boxed(FakeRunner::new()),
+            Box::new(ops),
+            DataPlane::VppDpdk,
+        );
+        let plan = EdgePlan {
+            vpp_api: vec![
+                "ikev2 profile add tunnel-3".to_string(),
+                "ikev2 profile set tunnel-3 auth certificate edge-b".to_string(),
+            ],
+            host_files: vec![HostFile {
+                path: cert_path.display().to_string(),
+                mode: 0o644,
+                content: "-----BEGIN CERTIFICATE-----\nQUJD\n-----END CERTIFICATE-----\n"
+                    .to_string(),
+            }],
+            ..Default::default()
+        };
+        target.apply_full(&plan).unwrap();
+        // At the moment the profile's auth call ran, the
+        // certificate it names was already on disk.
+        assert_eq!(
+            seen.lock().expect("probe lock").as_deref(),
+            Some("-----BEGIN CERTIFICATE-----\nQUJD\n-----END CERTIFICATE-----\n")
         );
     }
 

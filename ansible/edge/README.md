@@ -37,6 +37,16 @@ in a **VM**. Three pieces, in boot order:
    a backend application job for an absent runtime fails
    with an explicit error. `edge_remotevpn_image` overrides
    the container image the remotevpn application runs.
+6. **strongSwan** (ED-10), opt-in via `edge_strongswan`:
+   the IKE daemon for IKEv2 tunnels on the kernel and
+   cradle data planes. The playbook installs the Ubuntu
+   packages (`strongswan-swanctl`, `strongswan-charon`,
+   `charon-systemd`), prepares `/etc/swanctl/conf.d` and
+   `/etc/swanctl/x509`, and starts the `strongswan` unit;
+   the agent renders the connections and certificates
+   there as plan host files and loads them with
+   `swanctl --load-all`. Without it, a kernel-family
+   IKEv2 tunnel fails at apply time naming swanctl.
 
 ## VPP version: pinned daily
 
@@ -149,4 +159,5 @@ unverified: a live teardown run, and the real-traffic checks
 (the rest of Phase 6). The application runtime sections
 (edge_docker / edge_ntop, patch 56) have not had a live run
 either; the ntop repository's 26.04 tree and signing key were
-confirmed reachable, nothing more.
+confirmed reachable, nothing more. The strongSwan section
+(edge_strongswan, patch 63) likewise has no live run yet.

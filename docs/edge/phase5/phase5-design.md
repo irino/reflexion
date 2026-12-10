@@ -247,8 +247,9 @@ VPP+DPDK が最速、仮想 NIC では天井がホスト側（vhost）に移っ�
   VPP 名から xfrm 名へ写像し、写像できないものはエラーにする。
   OSPF／BGP のフックは VPP 経路と共有しデバイス名を対象にする。
   VXLAN の L2 輸送セグメントは GRE の L3 リンクに畳まれる
-  （注記に明示）。ikev2 はユーザ空間の IKE デーモンが要るため
-  注記のみ。
+  （注記に明示）。ikev2 はユーザ空間の IKE デーモン
+  （strongSwan）が担い、GRE デバイス＋swanctl 設定として
+  描画する（§12.5、パッチ63）。
 - NAT／ファイアウォール: nftables の単一テーブル `ip reflexion`
   に寄せる。NAT チェーン（prerouting／postrouting）で LAN NAT の
   1:1 変換、ポートフォワード（DNAT＋フォワード許可）、1:1 NAT を
@@ -258,9 +259,10 @@ VPP+DPDK が最速、仮想 NIC では天井がホスト側（vhost）に移っ�
   WAN からの未照合通信を forward／input 両方で drop する
   （原典のインバウンド deny-all 終端に相当）。アプリ分類ルールは
   VPP 経路と同様に注記へ落とす。
-- 残る未対応: ikev2 の IKE デーモン連携。QoS の tc 写像と
-  multilink のカーネル形態は §12.3（パッチ60／61）で実装済み
-  （Cradle の multilink は §12.3 の理由で注記のまま、ED-08）。
+- 本節の未対応は解消済み: ikev2 の IKE デーモン連携は
+  §12.5（パッチ63）、QoS の tc 写像と multilink のカーネル
+  形態は §12.3（パッチ60／61）で実装済み（Cradle の
+  multilink は §12.3 の理由で注記のまま、ED-08）。
 
 ### 12.2 zebra-rs の配布形態（2026-12-03 確認）
 
@@ -285,8 +287,10 @@ VPP+DPDK が最速、仮想 NIC では天井がホスト側（vhost）に移っ�
   取得して導入した（実 VM での apt 通し確認は Phase 6 の残件）。
 
 残件（Phase 6）: 各セクションの実物 PlanTarget（VPP バイナリ
-API、vtysh、vtyctl apply、host コマンドの実行）、ikev2 の IKE
-デーモン連携、実機での速度確認。カーネル系の QoS 表現と
+API、vtysh、vtyctl apply、host コマンドの実行）と実機での
+速度確認。ikev2 の IKE デーモン連携は §12.5（パッチ63）で
+実装済みで、実デーモンでの交渉確認だけが ED-02 に残る。
+カーネル系の QoS 表現と
 multilink 操舵は §12.3（パッチ60／61）で実装済みだが、その
 実トラフィックでの挙動確認も Phase 6 側に残る。
 
@@ -450,7 +454,7 @@ phase5-dataplane-comparison.md（読み取り要点1・2）と zebra-rs の
 | add-switch | **ネイティブ**: zebra 文書のブリッジドメイン（`bridge:` 一覧＋メンバーポートの `bridge:` リーフ。バインドは zebra-rs の段階的バインドで順序自由）。転送は eBPF エンジン | ブリッジデバイスとそのアドレスはホストコマンド: 同一コミットで作成されるデバイスへの `interface` アドレスは zebra-rs が落とす（YANG に明記された制限）ため文書に載せられず、ホストが先にデバイスを作り、zebra の bridge 作成（NLM_F_CREATE｜NLM_F_REPLACE）がそれを引き継ぐ。EVPN への拡張は描画しない: VNI や対向を運ぶ verb が flexiWAN には無い（写像元が存在しない） |
 | add-tunnel（none） | ハイブリッド: カーネル VXLAN デバイス（fwvx）＋ cradle 注記 | cradle に経路トンネルの形は無く、デバイスは eBPF ポートではないためパイプラインは転送しない旨を注記で開示 |
 | add-tunnel（psk） | ハイブリッド: GRE＋静的 xfrm SA ＋ cradle 注記 | cradle に ESP の形は無い（比較ドキュメント要点2）。ESP はカーネル xfrm が処理する |
-| add-tunnel（ikev2） | 注記のみ | IKE デーモン連携が無い（Kernel プレーンと同じ理由、ED-10） |
+| add-tunnel（ikev2） | ハイブリッド: GRE デバイス＋strongSwan（§12.5）＋ cradle 注記 | cradle に ESP の形は無く IKE はホストの charon が担う（psk 形と同じ理由、パッチ63 で ED-10 解決） |
 | add-vxlan-config | ハイブリッド側の設定: 既定 VXLAN ポートはカーネルトンネルが使う | 従来どおり |
 | add-route／add-ospf／add-ospf-interface／add-routing-bgp／add-routing-filter／add-routing-general | **ネイティブ（制御プレーン）**: zebra-rs の経路そのものが gRPC tee で cradle に届く | 形は制御プレーン側の既存描画（zebra YAML）。zebra-rs に無い葉は従来どおり理由付きで落とす |
 | add-firewall-policy | ハイブリッド: ホスト nftables ＋ 開示注記（ルール数つき） | cradle の policy ステージは k8s 寄りで flexiWAN 等価は未検証（比較ドキュメント） |
@@ -478,3 +482,133 @@ cradle tee との排他、(2) verb レベルで SRv6 を要求する要件が
 従来形の各経路）まで。cradle／eBPF の実走はこの環境では不可で、
 実機確認は ED-02／Phase 6 に残る。zebra-rs のブリッジ引き継ぎと
 段階的バインドの実挙動も同じ側である。
+
+### 12.5 カーネル系 IKEv2：strongSwan 写像（2026-12-09、パッチ63 / ED-10）
+
+§11.8 で候補として記録した「Kernel プレーン＋strongSwan」を
+実装し、ED-10 を閉じた。対象は Kernel／Cradle 両プレーン
+（Cradle は §12.4 のハイブリッド規律どおり、ESP はカーネル
+xfrm が担い、IKE はホストの charon が担う）。合わせて
+VPP プレーンの証明書配置（変換層の注記が約束してきた
+「applier が配置する」の実体）も本パッチで実装した。
+
+変換層（カーネル系）:
+
+- トンネル形状は psk 形の GRE デバイス（`fwg<id>`）そのもの。
+  ただし静的 xfrm state／policy は出さない（デーモンが交渉
+  して入れる）。静的形（psk／none）の描画は従来どおり不変。
+- ikev2 パラメータは swanctl 設定に描画し、プランの
+  `host_files` 節に載せる。接続ファイルは
+  `/etc/swanctl/conf.d/reflexion.conf`（0600、PSK を含む
+  ため）1本に全接続と secrets を集約する。証明書モードの
+  リモート証明書は `/etc/swanctl/x509/remote_certificate_<device-id>.pem`
+  （0644、原典のファイル名規則）として別 host file にする。
+- 写像（モデル → swanctl）:
+  接続は `connections.tunnel-<id>`（`local_addrs`＝src、
+  `remote_addrs`＝dst、`version = 2`）。ike proposal は
+  `proposals = <enc>[-<integ>]-<dh>`、esp proposal は
+  `esp_proposals = <enc>[-<integ>]`（DH は PFS のときだけ
+  付ける）。`ike_lifetime` は接続の `rekey_time`、`lifetime`
+  は child の `rekey_time`（いずれも 0 は backend の未設定
+  センチネルとして省略し、strongSwan の既定に委ねる —
+  0s をそのまま書くのは病理的なため）。`pfs` は独立した
+  真偽値なので、true のとき ESP proposal に DH グループを
+  含めて表す（esp の dh-group、無ければ ike の dh-group）。
+  replay は child の `replay_window = 512` を常時描画する
+  （原典の常時 replay-check と 448→512 の判断は §11.8／
+  パッチ48 と同じ）。`role = initiator` は child の
+  `start_action = start`（responder は既定の none）。
+  TS は `local_ts`／`remote_ts` で、モデルに無い場合は
+  GRE エンドポイント（`{src}/32[gre]`／`{dst}/32[gre]`、
+  静的形の xfrm ポリシーが選ぶ対象の写し）にする。
+  認証は PSK が local／remote とも `auth = psk`＋
+  `secrets.ike-tunnel-<id>`（id は remote-device-id、
+  無ければ dst）。証明書は local／remote とも
+  `auth = pubkey`、remote の id は原典どおり
+  `<remote-id>-<tunnel-id>` に修飾し、`remote.certs` に
+  証明書ファイル名を書く。
+- アルゴリズム写像: 暗号は aes-cbc→`aes<bits>`、
+  aes-ctr→`aes<bits>ctr`、aes-gcm-16→`aes<bits>gcm16`
+  （AEAD は integ 成分を持たない）、3des／des／null。
+  鍵長は spec の `key-size` 欄か `-<bits>` サフィックス、
+  既定 128。完全性は sha1-96→sha1、md5-96→md5、
+  hmac-sha2-256-128→sha256、-384-192→sha384、
+  -512-256→sha512、aes-xcbc-96→aesxcbc、cmac-96→aescmac。
+  DH は modp／ecp の各群（modp-1024-160→modp1024s160 等）。
+  strongSwan に名前の無いもの（rc5／idea／cast／blowfish、
+  sha1-160／md5-128／des-mac／kpdk-md5、GMAC 系）は
+  推測せず変換エラーにする。
+- 数えて注記する縮退: (1) TS のポート範囲（カーネル
+  バックエンドは単一ポートのみ受理する。プロトコルの
+  無い単一ポートも付け先が無く同様）、(2) PFS を要求
+  されたが DH グループがモデルに無い、または esp
+  proposal 自体が無い場合（PFS なしで描画）、
+  (3) responder 形（proposals がリクエストに無い）では
+  strongSwan の既定 proposal が効く旨。
+- DPD はモデルに存在しない（原典変換層にも backend の
+  設定にも DPD パラメータは無い）ため、写像するものが
+  無い。strongSwan の既定（`dpd_delay` 0＝無効）が
+  適用される。
+- ローカル証明書はトンネル設定では運ばれない（原典でも
+  デバイス上で生成される）ため、local は証明書を名前
+  指定せず、charon の資格情報ストア（ホスト側で配置
+  済みのローカル鍵／証明書）から選ばせる。デバイス
+  証明書の生成 verb（get-device-certificate）は本パッチ
+  の範囲外で、従来どおり未実装。
+
+実ターゲット（host_files 実行器。VPP プレーンの証明書
+配置と共通）:
+
+- EdgePlan に `host_files` 節（`{path, mode, content}`）
+  を新設した（serde 既定値で旧 applied.json と互換）。
+  sync エンジンの diff／描画にも含め、FileTarget は
+  プラン保存だけなので自動的に乗る。
+- RealTarget は結果プランへ収束する: 内容／mode が
+  変わったファイルだけを stage＋fsync＋rename で書き
+  （mode は stage 時に付ける）、記録（state ディレクトリ
+  の `host-files.json`。path／mode と swanctl 接続名のみ）
+  にあって結果プランに無いファイルは削除する。適用順は
+  host_commands の直後・vpp_cli／vpp_api の前で、
+  VPP プレーンの証明書配置はこの順序で満たされる
+  （ikev2 profile の auth 呼び出しが名指すパスに、
+  ファイルが先に在る）。
+- swanctl の規律: 設定ファイルの内容が変わった場合のみ
+  発火する。消えた接続は `swanctl --terminate --ike <name>`
+  で終了させる（best-effort: SA が既に無い・charon が
+  止まっている場合も許容し、失敗はジャーナルに明記
+  する）。残る設定は `swanctl --load-all` で読み込む
+  （失敗はエラーとして表面化させる）。swanctl CLI に
+  接続定義の unload は無いため、最後の接続が消えた後も
+  定義自体は charon の再起動まで残る（ファイルと SA は
+  消える）。この strongSwan の性質は隠さずここに記録
+  する。
+- 失敗時のスナップショットは host_files の対象パス
+  （記録∪プラン）の旧バイト＋旧 mode と記録自体を
+  退避する。charon のロード状態はバイト復元では戻ら
+  ないが、sync エンジンの前プラン再適用で実行器が
+  再収束させる（host_config と同じ規律）。
+- VPP プレーン: 変換層が証明書モードでリモート証明書を
+  host file として
+  `/var/lib/reflexion-agent/ikev2/remote_certificate_<remote-id>.pem`
+  （0644）に載せ、ProdVppApiOps の既定 cert dir は
+  変換層の定数（`IKEV2_CERT_DIR`）に一致させた。
+  証明書モードで remote-device-id が無い場合はファイル名
+  が付けられないため変換エラーとした（新規の明示エラー）。
+
+Ansible: Edge Ansible に `edge_strongswan`（既定 false）を
+追加し、strongswan-swanctl／strongswan-charon／
+charon-systemd を導入、`/etc/swanctl/conf.d` と
+`/etc/swanctl/x509` を用意して strongswan ユニットを
+起動する（docker／ntop と同じ opt-in 方式。agent ユニット
+への依存は足さず、ランタイム不在は agent 側が swanctl の
+不在として明示エラーにする）。teardown は停止＋purge を
+対向させた。パッケージ構成とユニット名は Ubuntu の
+charon-systemd 前提で、26.04 での実走は未確認。
+
+検証境界: 描画フィクスチャ（全パラメータ、PSK／証明書
+認証、縮退注記、エラーパス）と実行器のテスト
+（write/rotate/remove、パーミッション、load-all／
+terminate の規律、証明書が profile 適用前に書かれる
+ことの順序）まで。実 strongSwan での交渉や実 charon への
+ロードはこの環境では不可で、実機確認は ED-02／Phase 6
+に残る（交渉したとは主張しない）。

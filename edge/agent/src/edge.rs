@@ -25,6 +25,10 @@
 //!   maps each line to the corresponding API call.
 //! - `host_config`: configuration text for host services
 //!   (the DHCP server), in the service's native syntax.
+//! - `host_files`: whole files the applier provisions on
+//!   the host (IKEv2 certificate files, the strongSwan
+//!   configuration for kernel-family IKEv2 tunnels),
+//!   each with its path and permission bits (ED-10).
 //! - `notes`: decisions a human or the applier must know about
 //!   (kernel-owned device types, DHCP direction, lifecycle verbs).
 //!
@@ -129,6 +133,46 @@ impl DataPlane {
     }
 }
 
+/// The directory holding the IKEv2 certificate files
+/// on the host (the original's `IKEV2_FOLDER` rule,
+/// under the agent state directory): the applier
+/// provisions `remote_certificate_<device-id>.pem`
+/// files there for the VPP binary-API auth call, which
+/// names the path (ED-10).
+pub const IKEV2_CERT_DIR: &str = "/var/lib/reflexion-agent/ikev2";
+
+/// The strongSwan configuration file the applier
+/// manages for kernel-family IKEv2 tunnels (ED-10):
+/// one include file in swanctl's `conf.d`, holding the
+/// plan's `connections` and `secrets` sections. The
+/// stock `swanctl.conf` includes `conf.d/*.conf`.
+pub const SWANCTL_CONF_PATH: &str = "/etc/swanctl/conf.d/reflexion.conf";
+
+/// strongSwan's certificate directory: the remote
+/// peers' certificates are provisioned there under the
+/// original's file-name rule
+/// (`remote_certificate_<device-id>.pem`), and a
+/// connection's `remote.certs` names the file (ED-10).
+pub const SWANCTL_X509_DIR: &str = "/etc/swanctl/x509";
+
+/// One host file the applier provisions: a whole file
+/// (path, permission bits, content) carried by the
+/// plan and converged by the real target before the
+/// sections that reference it run — the IKEv2
+/// certificate files and the strongSwan configuration
+/// (ED-10). The file target only stores it, like every
+/// other section.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct HostFile {
+    /// Absolute path of the file on the host.
+    pub path: String,
+    /// Unix permission bits for the file (e.g. `0o600`
+    /// for key-bearing content).
+    pub mode: u32,
+    /// The file's full content.
+    pub content: String,
+}
+
 /// A translated edge configuration.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EdgePlan {
@@ -161,6 +205,12 @@ pub struct EdgePlan {
     /// kernel-family data planes, in application order.
     #[serde(default)]
     pub host_commands: Vec<String>,
+    /// Host files the applier provisions (IKEv2
+    /// certificates, the strongSwan configuration),
+    /// converged before the sections that reference
+    /// them run (ED-10).
+    #[serde(default)]
+    pub host_files: Vec<HostFile>,
     /// Notes for the operator / applier.
     pub notes: Vec<String>,
 }
@@ -414,6 +464,19 @@ struct Translator {
     vpp_api: Vec<String>,
     host_config: Vec<String>,
     host_commands: Vec<String>,
+    /// Host files the applier provisions (ED-10): the
+    /// IKEv2 remote-certificate files on every plane,
+    /// and on kernel-family planes the strongSwan
+    /// certificate files. The strongSwan configuration
+    /// file itself is assembled in `finish` from
+    /// `swanctl_connections` / `swanctl_secrets`.
+    host_files: Vec<HostFile>,
+    /// Rendered strongSwan `connections` entries
+    /// (kernel-family IKEv2 tunnels), in request order.
+    swanctl_connections: Vec<String>,
+    /// Rendered strongSwan `secrets` entries (the
+    /// kernel-family IKEv2 PSKs), in request order.
+    swanctl_secrets: Vec<String>,
     notes: Vec<String>,
     /// `interface <host>` FRR blocks, keyed by host name.
     frr_interfaces: Vec<(String, Vec<String>)>,
@@ -515,6 +578,9 @@ impl Default for Translator {
             vpp_api: Vec::new(),
             host_config: Vec::new(),
             host_commands: Vec::new(),
+            host_files: Vec::new(),
+            swanctl_connections: Vec::new(),
+            swanctl_secrets: Vec::new(),
             notes: Vec::new(),
             frr_interfaces: Vec::new(),
             frr_ospf: Vec::new(),
@@ -1560,13 +1626,33 @@ impl Translator {
                     let remote_id = ikev2
                         .get("remote-device-id")
                         .and_then(Value::as_str)
-                        .unwrap_or("");
+                        .filter(|value| !value.is_empty())
+                        .ok_or_else(|| {
+                            EdgeError::Invalid(format!(
+                                "add-tunnel {tunnel_id}: ikev2 certificate without a remote-device-id"
+                            ))
+                        })?;
                     self.vpp_api.push(format!(
                         "ikev2 profile set {profile} auth certificate {remote_id}"
                     ));
+                    // The certificate itself rides the
+                    // plan as a host file (ED-10): the
+                    // applier writes it under the
+                    // original's file-name rule before
+                    // the profile above is applied (the
+                    // auth call names this very path),
+                    // and removes it when the tunnel
+                    // leaves the plan.
+                    let pem = ikev2_certificate_pem(ikev2, tunnel_id)?;
+                    let path = format!("{IKEV2_CERT_DIR}/remote_certificate_{remote_id}.pem");
                     self.notes.push(format!(
-                        "add-tunnel {tunnel_id}: ikev2 certificate files are provisioned on the host by the applier"
+                        "add-tunnel {tunnel_id}: the ikev2 remote certificate for {remote_id} is carried in the plan and provisioned by the applier at {path}"
                     ));
+                    self.host_files.push(HostFile {
+                        path,
+                        mode: 0o644,
+                        content: pem,
+                    });
                 } else {
                     return Err(EdgeError::Invalid(format!(
                         "add-tunnel {tunnel_id}: ikev2 without a psk or a certificate"
@@ -1773,9 +1859,11 @@ impl Translator {
     /// device carrying the routing address directly
     /// (unencrypted), or a GRE device protected by static
     /// xfrm SAs (PSK). The routing hookup is shared with
-    /// the VPP path; only the underlay differs. IKEv2
-    /// needs a userspace IKE daemon and is noted, not
-    /// built.
+    /// the VPP path; only the underlay differs. IKEv2 is
+    /// daemon-driven instead: the GRE device is plain
+    /// and the IKE parameters render as strongSwan
+    /// (swanctl) configuration in the plan's host files
+    /// (ED-10, design 12.5).
     #[allow(clippy::too_many_arguments)]
     fn add_tunnel_kernel(
         &mut self,
@@ -1929,9 +2017,52 @@ impl Translator {
                 self.tunnel_routing_hook(tunnel_id, lb, addr, routing, &dev);
             }
             "ikev2" => {
-                self.notes.push(format!(
-                    "add-tunnel {tunnel_id}: ikev2 tunnels need a userspace IKE daemon on the kernel data plane; not generated"
+                // The GRE device is the psk form's, minus
+                // the static xfrm states/policies: the
+                // daemon (strongSwan's charon, driven by
+                // the swanctl configuration rendered by
+                // `add_swanctl_tunnel`) negotiates the SAs
+                // and installs its own xfrm state for the
+                // GRE traffic between the endpoints.
+                let dev = format!("fwg{tunnel_id}");
+                self.host_commands.push(format!(
+                    "ip tunnel add {dev} mode gre local {src} remote {dst} ttl 255"
                 ));
+                self.host_commands
+                    .push(format!("ip address add {addr} dev {dev}"));
+                self.host_commands
+                    .push(format!("ip link set dev {dev} mtu {mtu}"));
+                self.host_commands.push(format!("ip link set dev {dev} up"));
+                self.add_swanctl_tunnel(params, tunnel_id, src, dst)?;
+                self.notes.push(format!(
+                    "add-tunnel {tunnel_id}: kernel data plane: GRE protected by strongSwan IKEv2 — the swanctl configuration rides the plan's host files (ED-10, design 12.5); no static xfrm state is generated"
+                ));
+                if self.dataplane == DataPlane::Cradle {
+                    self.notes.push(format!(
+                        "add-tunnel {tunnel_id}: cradle data plane: ESP is processed by the kernel xfrm stack under strongSwan — cradle has no ESP form (phase5-dataplane-comparison.md); the GRE device is kernel-carried, not eBPF-forwarded"
+                    ));
+                }
+                self.tunnels.push(Tunnel {
+                    id: tunnel_id,
+                    ml_labels: ml_labels.clone(),
+                    loop0: dev.clone(),
+                    loop1: None,
+                    gre: Some(dev.clone()),
+                    vxlan: dev.clone(),
+                    sa_ids: None,
+                    loop0_addr: addr.to_string(),
+                    bgp_remote_asn,
+                    ikev2_profile: Some(format!("tunnel-{tunnel_id}")),
+                    kernel_sa: None,
+                });
+                if self.dataplane == DataPlane::Kernel && !ml_labels.is_empty() {
+                    let via = tunnel_peer(addr).unwrap_or_else(|| "?".to_string());
+                    self.vpp_api.push(format!(
+                        "multilink link add tunnel-{tunnel_id} labels {} via {via} if {dev}",
+                        ml_labels.join(",")
+                    ));
+                }
+                self.tunnel_routing_hook(tunnel_id, lb, addr, routing, &dev);
             }
             other => {
                 return Err(EdgeError::Invalid(format!(
@@ -1944,6 +2075,225 @@ impl Translator {
                 "add-tunnel {tunnel_id}: tcp-mss-clamp {mss} is applied outside the plan for now"
             ));
         }
+        Ok(())
+    }
+
+    /// Renders one kernel-family IKEv2 tunnel as
+    /// strongSwan configuration (ED-10, design 12.5):
+    /// one `connections` entry in the swanctl file
+    /// `finish` assembles (plus its `secrets` entry in
+    /// PSK mode), and the remote certificate as a host
+    /// file in certificate mode. The parameter mapping
+    /// is the VPP profile model's: proposals, lifetimes
+    /// and PFS/DH map to the strongSwan concepts of the
+    /// same name; what has no strongSwan form is counted
+    /// in the notes, never guessed.
+    fn add_swanctl_tunnel(
+        &mut self,
+        params: &Value,
+        tunnel_id: u64,
+        src: &str,
+        dst: &str,
+    ) -> Result<(), EdgeError> {
+        let ikev2 = params
+            .get("ikev2")
+            .filter(|value| value.is_object())
+            .ok_or_else(|| {
+                EdgeError::Invalid(format!(
+                    "add-tunnel {tunnel_id}: ikev2 mode without ikev2 parameters"
+                ))
+            })?;
+        let name = format!("tunnel-{tunnel_id}");
+        let psk = ikev2
+            .get("psk")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty());
+        let certificate_mode = ikev2.get("certificate").is_some();
+        let local_id = ikev2
+            .get("local-device-id")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty());
+        let remote_id = ikev2
+            .get("remote-device-id")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty());
+
+        // Authentication first: it decides the local /
+        // remote auth methods, the secrets entry (PSK)
+        // and the certificate host file (certificate).
+        let (local_auth, remote_auth, remote_cert_file) = if let Some(psk) = psk {
+            self.swanctl_secrets.push(format!(
+                "    ike-{name} {{\n        id = {}\n        secret = \"{}\"\n    }}\n",
+                remote_id.unwrap_or(dst),
+                swanctl_escape(psk),
+            ));
+            ("psk", "psk", None)
+        } else if certificate_mode {
+            let remote_id = remote_id.ok_or_else(|| {
+                EdgeError::Invalid(format!(
+                    "add-tunnel {tunnel_id}: ikev2 certificate without a remote-device-id"
+                ))
+            })?;
+            let pem = ikev2_certificate_pem(ikev2, tunnel_id)?;
+            let file_name = format!("remote_certificate_{remote_id}.pem");
+            let path = format!("{SWANCTL_X509_DIR}/{file_name}");
+            self.notes.push(format!(
+                "add-tunnel {tunnel_id}: the ikev2 remote certificate for {remote_id} is carried in the plan and provisioned by the applier at {path}"
+            ));
+            self.host_files.push(HostFile {
+                path,
+                mode: 0o644,
+                content: pem,
+            });
+            ("pubkey", "pubkey", Some(file_name))
+        } else {
+            return Err(EdgeError::Invalid(format!(
+                "add-tunnel {tunnel_id}: ikev2 without a psk or a certificate"
+            )));
+        };
+
+        let mut block = String::new();
+        block.push_str(&format!("    {name} {{\n"));
+        block.push_str(&format!("        local_addrs = {src}\n"));
+        block.push_str(&format!("        remote_addrs = {dst}\n"));
+        block.push_str("        version = 2\n");
+        let ike_spec = ikev2.get("ike").filter(|value| value.is_object());
+        let esp_spec = ikev2.get("esp").filter(|value| value.is_object());
+        if let Some(spec) = ike_spec {
+            let proposal = swanctl_proposal(spec, tunnel_id, "ike")?;
+            block.push_str(&format!("        proposals = {proposal}\n"));
+        }
+        // The backend's 0 is its unset sentinel (the PFS
+        // gate drops the lifetimes to 0); strongSwan's
+        // own 0s would be pathological, so 0 renders as
+        // absent and the daemon default governs.
+        if let Some(value) = ikev2
+            .get("ike_lifetime")
+            .and_then(Value::as_u64)
+            .filter(|value| *value > 0)
+        {
+            block.push_str(&format!("        rekey_time = {value}s\n"));
+        }
+        block.push_str("        local {\n");
+        block.push_str(&format!("            auth = {local_auth}\n"));
+        if let Some(local_id) = local_id {
+            block.push_str(&format!("            id = {local_id}\n"));
+        }
+        block.push_str("        }\n");
+        block.push_str("        remote {\n");
+        block.push_str(&format!("            auth = {remote_auth}\n"));
+        if let Some(remote_id) = remote_id {
+            // In certificate mode the original qualifies
+            // the remote id with the tunnel number, as
+            // the VPP form does.
+            let rendered = if certificate_mode {
+                format!("{remote_id}-{tunnel_id}")
+            } else {
+                remote_id.to_string()
+            };
+            block.push_str(&format!("            id = {rendered}\n"));
+        }
+        if let Some(file_name) = &remote_cert_file {
+            block.push_str(&format!("            certs = {file_name}\n"));
+        }
+        block.push_str("        }\n");
+
+        // The child SA: GRE between the endpoints is the
+        // default traffic selector (the static form's
+        // xfrm policies select exactly that); a modelled
+        // selector replaces it.
+        block.push_str("        children {\n");
+        block.push_str(&format!("            {name} {{\n"));
+        let local_ts = swanctl_traffic_selector(
+            ikev2.get("local-ts"),
+            &format!("{src}/32[gre]"),
+            tunnel_id,
+            "local",
+            &mut self.notes,
+        );
+        let remote_ts = swanctl_traffic_selector(
+            ikev2.get("remote-ts"),
+            &format!("{dst}/32[gre]"),
+            tunnel_id,
+            "remote",
+            &mut self.notes,
+        );
+        block.push_str(&format!("                local_ts = {local_ts}\n"));
+        block.push_str(&format!("                remote_ts = {remote_ts}\n"));
+        let pfs = ikev2.get("pfs").and_then(Value::as_bool);
+        if let Some(spec) = esp_spec {
+            let mut pfs_dh: Option<String> = None;
+            if pfs == Some(true) {
+                // PFS is a separate boolean in the model
+                // (the ESP transform set carries no DH on
+                // its own); strongSwan expresses it as
+                // the DH group inside the ESP proposal —
+                // the esp spec's group first, the ike
+                // spec's as the fallback.
+                let dh_field = spec
+                    .get("dh-group")
+                    .or_else(|| spec.get("dh"))
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .or_else(|| {
+                        ike_spec.and_then(|ike| {
+                            ike.get("dh-group")
+                                .or_else(|| ike.get("dh"))
+                                .and_then(Value::as_str)
+                                .filter(|value| !value.is_empty())
+                        })
+                    });
+                match dh_field {
+                    Some(raw) => match swanctl_dh_group(raw, tunnel_id)? {
+                        Some(token) => pfs_dh = Some(token),
+                        None => self.notes.push(format!(
+                            "add-tunnel {tunnel_id}: pfs is requested but the DH group is `none`; PFS is not rendered (counted degradation, ED-10)"
+                        )),
+                    },
+                    None => self.notes.push(format!(
+                        "add-tunnel {tunnel_id}: pfs is requested but neither the esp nor the ike proposal carries a DH group; PFS is not rendered (counted degradation, ED-10)"
+                    )),
+                }
+            }
+            let proposal = swanctl_proposal(spec, tunnel_id, "esp")?;
+            let proposal = match pfs_dh {
+                Some(token) => format!("{proposal}-{token}"),
+                None => proposal,
+            };
+            block.push_str(&format!("                esp_proposals = {proposal}\n"));
+        } else if pfs == Some(true) {
+            self.notes.push(format!(
+                "add-tunnel {tunnel_id}: pfs is requested but the request carries no esp proposal to attach a DH group to; PFS is not rendered (counted degradation, ED-10)"
+            ));
+        }
+        if let Some(value) = ikev2
+            .get("lifetime")
+            .and_then(Value::as_u64)
+            .filter(|value| *value > 0)
+        {
+            block.push_str(&format!("                rekey_time = {value}s\n"));
+        }
+        // The original enables the replay check on every
+        // profile with window 448; strongSwan takes the
+        // window per child, and the power-of-two choice
+        // of the VPP form (design 11.8) is kept.
+        block.push_str("                replay_window = 512\n");
+        if ikev2.get("role").and_then(Value::as_str) == Some("initiator") {
+            block.push_str("                start_action = start\n");
+        }
+        block.push_str("            }\n");
+        block.push_str("        }\n");
+        block.push_str("    }\n");
+        if ike_spec.is_none() && esp_spec.is_none() {
+            // The responder-side shape: the backend sends
+            // no proposals or lifetimes for it, so the
+            // daemon's defaults govern — stated, not
+            // silently assumed.
+            self.notes.push(format!(
+                "add-tunnel {tunnel_id}: the request carries no ike/esp proposals for this tunnel; the strongSwan default proposals apply"
+            ));
+        }
+        self.swanctl_connections.push(block);
         Ok(())
     }
 
@@ -4316,6 +4666,41 @@ impl Translator {
         let host_config = std::mem::take(&mut self.host_config);
         let mut host_commands = std::mem::take(&mut self.host_commands);
         let mut notes = std::mem::take(&mut self.notes);
+        // The strongSwan configuration file (ED-10) is
+        // assembled here, once the set's IKEv2 tunnels
+        // are all known: one include file holding every
+        // connection and secret, provisioned ahead of
+        // the per-tunnel certificate files.
+        let mut host_files = std::mem::take(&mut self.host_files);
+        if !self.swanctl_connections.is_empty() {
+            let mut content = String::new();
+            content.push_str(
+                "# Managed by reflexion-agent: the kernel-family IKEv2\n\
+                 # tunnels of the applied configuration, in swanctl.conf\n\
+                 # syntax. The applier rewrites this file when the plan\n\
+                 # changes it and removes it with the last tunnel.\n",
+            );
+            content.push_str("connections {\n");
+            for block in &self.swanctl_connections {
+                content.push_str(block);
+            }
+            content.push_str("}\n");
+            if !self.swanctl_secrets.is_empty() {
+                content.push_str("secrets {\n");
+                for block in &self.swanctl_secrets {
+                    content.push_str(block);
+                }
+                content.push_str("}\n");
+            }
+            host_files.insert(
+                0,
+                HostFile {
+                    path: SWANCTL_CONF_PATH.to_string(),
+                    mode: 0o600,
+                    content,
+                },
+            );
+        }
         let mut system_config = Vec::new();
         if !self.dataplane.uses_vpp() {
             // Kernel-family data planes forward without
@@ -4441,6 +4826,7 @@ impl Translator {
                 vpp_api,
                 host_config,
                 host_commands,
+                host_files,
                 notes,
             };
         }
@@ -4487,9 +4873,283 @@ impl Translator {
             vpp_api,
             host_config,
             host_commands,
+            host_files,
             notes,
         }
     }
+}
+
+/// Extracts the remote peer's certificate PEM from an
+/// ikev2 parameter object (ED-10): the backend carries
+/// it as one string or as a list of string fragments
+/// (the original's wire form, which the fork backend
+/// joins before sending — both shapes occur), and the
+/// plan carries the joined text with a trailing newline
+/// guaranteed.
+fn ikev2_certificate_pem(ikev2: &Value, tunnel_id: u64) -> Result<String, EdgeError> {
+    let cert = ikev2.get("certificate").ok_or_else(|| {
+        EdgeError::Invalid(format!(
+            "add-tunnel {tunnel_id}: ikev2 without a certificate"
+        ))
+    })?;
+    let mut pem = match cert {
+        Value::String(text) => text.clone(),
+        Value::Array(items) => {
+            let mut joined = String::new();
+            for item in items {
+                let Some(fragment) = item.as_str() else {
+                    return Err(EdgeError::Invalid(format!(
+                        "add-tunnel {tunnel_id}: ikev2 certificate fragments must be strings"
+                    )));
+                };
+                joined.push_str(fragment);
+            }
+            joined
+        }
+        _ => {
+            return Err(EdgeError::Invalid(format!(
+            "add-tunnel {tunnel_id}: ikev2 certificate is neither a string nor a list of strings"
+        )))
+        }
+    };
+    if !pem.ends_with('\n') {
+        pem.push('\n');
+    }
+    Ok(pem)
+}
+
+/// Escapes a value for a double-quoted swanctl string
+/// (the PSK in a `secrets` entry).
+fn swanctl_escape(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// The strongSwan encryption token for one ike/esp
+/// proposal spec (ED-10), and whether it is an AEAD
+/// cipher (whose proposal carries no separate integrity
+/// component). The model's key size comes from the
+/// spec's `key-size` field or the `-<bits>` suffix of
+/// `crypto-alg`, defaulting to 128 — the VPP table's
+/// spellings are the input vocabulary; what strongSwan
+/// cannot name is an error, not a guess.
+fn swanctl_encryption(
+    spec: &Value,
+    tunnel_id: u64,
+    kind: &str,
+) -> Result<(String, bool), EdgeError> {
+    let name = spec
+        .get("crypto-alg")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            EdgeError::Invalid(format!(
+                "add-tunnel {tunnel_id}: ikev2 {kind} proposal without a crypto-alg"
+            ))
+        })?;
+    let (base, suffix_bits) = ["aes-cbc", "aes-ctr", "aes-gcm-16"]
+        .iter()
+        .find_map(|base| {
+            if name == *base {
+                Some((*base, None))
+            } else {
+                name.strip_prefix(base)
+                    .and_then(|rest| rest.strip_prefix('-'))
+                    .and_then(|bits| bits.parse::<u64>().ok())
+                    .map(|bits| (*base, Some(bits)))
+            }
+        })
+        .unwrap_or((name, None));
+    let bits = spec.get("key-size").and_then(Value::as_u64).or(suffix_bits);
+    let checked_bits = |bits: Option<u64>| -> Result<u64, EdgeError> {
+        let bits = bits.unwrap_or(128);
+        if matches!(bits, 128 | 192 | 256) {
+            Ok(bits)
+        } else {
+            Err(EdgeError::Invalid(format!(
+                "add-tunnel {tunnel_id}: ikev2 key size {bits} has no strongSwan mapping"
+            )))
+        }
+    };
+    match base {
+        "aes-cbc" => Ok((format!("aes{}", checked_bits(bits)?), false)),
+        "aes-ctr" => Ok((format!("aes{}ctr", checked_bits(bits)?), false)),
+        "aes-gcm-16" => Ok((format!("aes{}gcm16", checked_bits(bits)?), true)),
+        "3des" => Ok(("3des".to_string(), false)),
+        "des" => Ok(("des".to_string(), false)),
+        "null" => Ok(("null".to_string(), false)),
+        other => Err(EdgeError::Invalid(format!(
+            "add-tunnel {tunnel_id}: ikev2 crypto-alg {other} has no strongSwan mapping"
+        ))),
+    }
+}
+
+/// The strongSwan integrity token for one proposal
+/// spec: `None` for an AEAD cipher (the integrity is
+/// the cipher's own) and an error where the model
+/// demands an integrity algorithm strongSwan cannot
+/// name (the truncated variants the VPP table carries
+/// for its own wire format, the GMAC family).
+fn swanctl_integrity(
+    spec: &Value,
+    aead: bool,
+    tunnel_id: u64,
+    kind: &str,
+) -> Result<Option<String>, EdgeError> {
+    let name = spec
+        .get("integr-alg")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty());
+    match name {
+        None | Some("none") if aead => Ok(None),
+        None => Err(EdgeError::Invalid(format!(
+            "add-tunnel {tunnel_id}: ikev2 {kind} proposal without an integr-alg for a non-AEAD cipher"
+        ))),
+        Some("none") => Err(EdgeError::Invalid(format!(
+            "add-tunnel {tunnel_id}: ikev2 {kind} proposal with integr-alg `none` for a non-AEAD cipher has no strongSwan mapping"
+        ))),
+        Some("sha1-96") => Ok(Some("sha1".to_string())),
+        Some("md5-96") => Ok(Some("md5".to_string())),
+        Some("hmac-sha2-256-128") => Ok(Some("sha256".to_string())),
+        Some("hmac-sha2-384-192") => Ok(Some("sha384".to_string())),
+        Some("hmac-sha2-512-256") => Ok(Some("sha512".to_string())),
+        Some("aes-xcbc-96") => Ok(Some("aesxcbc".to_string())),
+        Some("cmac-96") => Ok(Some("aescmac".to_string())),
+        Some(other) => Err(EdgeError::Invalid(format!(
+            "add-tunnel {tunnel_id}: ikev2 integr-alg {other} has no strongSwan mapping"
+        ))),
+    }
+}
+
+/// The strongSwan DH-group token for a model group
+/// name (both the dashed backend spellings and the
+/// undashed translator spellings occur): `Ok(None)` for
+/// `none`, an error for a group strongSwan cannot name.
+fn swanctl_dh_group(name: &str, tunnel_id: u64) -> Result<Option<String>, EdgeError> {
+    let token = match name {
+        "none" => return Ok(None),
+        "modp-768" | "modp768" => "modp768",
+        "modp-1024" | "modp1024" => "modp1024",
+        "modp-1536" | "modp1536" => "modp1536",
+        "modp-2048" | "modp2048" => "modp2048",
+        "modp-3072" | "modp3072" => "modp3072",
+        "modp-4096" | "modp4096" => "modp4096",
+        "modp-6144" | "modp6144" => "modp6144",
+        "modp-8192" | "modp8192" => "modp8192",
+        "ecp-192" | "ecp192" => "ecp192",
+        "ecp-256" | "ecp256" => "ecp256",
+        "ecp-384" | "ecp384" => "ecp384",
+        "ecp-521" | "ecp521" => "ecp521",
+        "modp-1024-160" | "modp1024s160" => "modp1024s160",
+        "modp-2048-224" | "modp2048s224" => "modp2048s224",
+        "modp-2048-256" | "modp2048s256" => "modp2048s256",
+        other => {
+            return Err(EdgeError::Invalid(format!(
+                "add-tunnel {tunnel_id}: ikev2 dh-group {other} has no strongSwan mapping"
+            )))
+        }
+    };
+    Ok(Some(token.to_string()))
+}
+
+/// Assembles one strongSwan proposal string from an
+/// ike/esp spec: `<enc>[-<integ>][-<dh>]`. The IKE
+/// proposal must carry a DH group (an IKE proposal
+/// without one cannot be negotiated); the ESP
+/// proposal's DH group is PFS and is attached by the
+/// caller, which owns the model's separate `pfs` flag.
+fn swanctl_proposal(spec: &Value, tunnel_id: u64, kind: &str) -> Result<String, EdgeError> {
+    let (encryption, aead) = swanctl_encryption(spec, tunnel_id, kind)?;
+    let mut parts = vec![encryption];
+    if let Some(integrity) = swanctl_integrity(spec, aead, tunnel_id, kind)? {
+        parts.push(integrity);
+    }
+    if kind == "ike" {
+        let dh = spec
+            .get("dh-group")
+            .or_else(|| spec.get("dh"))
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                EdgeError::Invalid(format!(
+                    "add-tunnel {tunnel_id}: ikev2 ike proposal without a dh-group"
+                ))
+            })?;
+        let token = swanctl_dh_group(dh, tunnel_id)?.ok_or_else(|| {
+            EdgeError::Invalid(format!(
+                "add-tunnel {tunnel_id}: ikev2 ike proposal with dh-group `none` has no strongSwan mapping"
+            ))
+        })?;
+        parts.push(token);
+    }
+    Ok(parts.join("-"))
+}
+
+/// Renders one swanctl traffic selector from the
+/// model's TS object (the original always sets one,
+/// defaulting to the whole IPv4 space). The kernel
+/// backend accepts a single port only, so a modelled
+/// port range — and a port with no protocol to attach
+/// to — is counted in the notes and not rendered.
+fn swanctl_traffic_selector(
+    ts: Option<&Value>,
+    fallback: &str,
+    tunnel_id: u64,
+    side: &str,
+    notes: &mut Vec<String>,
+) -> String {
+    let Some(ts) = ts.filter(|value| value.is_object()) else {
+        return fallback.to_string();
+    };
+    let start = ts
+        .get("start-addr")
+        .and_then(Value::as_str)
+        .unwrap_or("0.0.0.0");
+    let end = ts
+        .get("end-addr")
+        .and_then(Value::as_str)
+        .unwrap_or("255.255.255.255");
+    let mut selector = if start == "0.0.0.0" && end == "255.255.255.255" {
+        "0.0.0.0/0".to_string()
+    } else if start == end {
+        match start.parse::<std::net::IpAddr>() {
+            Ok(std::net::IpAddr::V4(_)) => format!("{start}/32"),
+            Ok(std::net::IpAddr::V6(_)) => format!("{start}/128"),
+            Err(_) => format!("{start}-{end}"),
+        }
+    } else {
+        format!("{start}-{end}")
+    };
+    let protocol = match ts.get("protocol") {
+        Some(Value::String(text)) if !text.is_empty() && text != "any" => Some(text.to_lowercase()),
+        Some(Value::Number(number)) if number.as_u64() != Some(0) => Some(number.to_string()),
+        _ => None,
+    };
+    let first_port = ts.get("start-port").and_then(Value::as_u64).unwrap_or(0);
+    let last_port = ts.get("end-port").and_then(Value::as_u64).unwrap_or(65535);
+    let mut bracket_done = false;
+    if first_port != 0 || last_port != 65535 {
+        if first_port == last_port {
+            match &protocol {
+                Some(protocol) => {
+                    selector.push_str(&format!("[{protocol}/{first_port}]"));
+                    bracket_done = true;
+                }
+                None => notes.push(format!(
+                    "add-tunnel {tunnel_id}: the {side} traffic selector's port {first_port} has no protocol to attach to in swanctl syntax; the port is not rendered (counted degradation, ED-10)"
+                )),
+            }
+        } else {
+            notes.push(format!(
+                "add-tunnel {tunnel_id}: the {side} traffic selector's port range {first_port}-{last_port} is not rendered — the kernel backend accepts single ports only (counted degradation, ED-10)"
+            ));
+        }
+    }
+    if let Some(protocol) = &protocol {
+        if !bracket_done {
+            selector.push_str(&format!("[{protocol}]"));
+        }
+    }
+    selector
 }
 
 /// Builds one `ipsec sa add` command from a backend SA
@@ -5418,6 +6078,280 @@ mod tests {
             .notes
             .iter()
             .any(|note| note.contains("anti-replay window set to 512")));
+    }
+
+    fn ikev2_kernel_tunnel(ikev2: Value) -> Value {
+        let mut tunnel = psk_tunnel();
+        tunnel["params"]["encryption-mode"] = json!("ikev2");
+        tunnel["params"].as_object_mut().unwrap().remove("ipsec");
+        tunnel["params"]["ikev2"] = ikev2;
+        tunnel
+    }
+
+    #[test]
+    fn kernel_dataplane_renders_an_ikev2_tunnel_as_swanctl() {
+        let tunnel = ikev2_kernel_tunnel(json!({
+            "psk": "shared-secret", "role": "initiator",
+            "local-device-id": "edge-a", "remote-device-id": "edge-b",
+            "ike": {"crypto-alg": "aes-cbc-128", "integr-alg": "sha1-96", "dh-group": "modp2048"},
+            "esp": {"crypto-alg": "aes-cbc-128", "integr-alg": "sha1-96"},
+            "pfs": true, "lifetime": 3600, "ike_lifetime": 86400
+        }));
+        let plan = translate_with_options(
+            &[tunnel],
+            &names(),
+            ControlPlane::ZebraRs,
+            DataPlane::Kernel,
+        )
+        .unwrap();
+        // The GRE device is the psk form's, but no static
+        // xfrm state is generated: the daemon negotiates.
+        assert!(plan.host_commands.contains(
+            &"ip tunnel add fwg3 mode gre local 203.0.113.2 remote 198.51.100.2 ttl 255"
+                .to_string()
+        ));
+        assert!(!plan.host_commands.iter().any(|line| line.contains("xfrm")));
+        // The whole IKEv2 parameter set lands in the one
+        // swanctl host file (0600: it carries the PSK).
+        // PFS is the esp proposal's DH group, taken from
+        // the ike proposal when the esp spec has none.
+        assert_eq!(plan.host_files.len(), 1);
+        let conf = &plan.host_files[0];
+        assert_eq!(conf.path, SWANCTL_CONF_PATH);
+        assert_eq!(conf.mode, 0o600);
+        assert_eq!(
+            conf.content,
+            "# Managed by reflexion-agent: the kernel-family IKEv2\n\
+             # tunnels of the applied configuration, in swanctl.conf\n\
+             # syntax. The applier rewrites this file when the plan\n\
+             # changes it and removes it with the last tunnel.\n\
+             connections {\n\
+             \x20   tunnel-3 {\n\
+             \x20       local_addrs = 203.0.113.2\n\
+             \x20       remote_addrs = 198.51.100.2\n\
+             \x20       version = 2\n\
+             \x20       proposals = aes128-sha1-modp2048\n\
+             \x20       rekey_time = 86400s\n\
+             \x20       local {\n\
+             \x20           auth = psk\n\
+             \x20           id = edge-a\n\
+             \x20       }\n\
+             \x20       remote {\n\
+             \x20           auth = psk\n\
+             \x20           id = edge-b\n\
+             \x20       }\n\
+             \x20       children {\n\
+             \x20           tunnel-3 {\n\
+             \x20               local_ts = 203.0.113.2/32[gre]\n\
+             \x20               remote_ts = 198.51.100.2/32[gre]\n\
+             \x20               esp_proposals = aes128-sha1-modp2048\n\
+             \x20               rekey_time = 3600s\n\
+             \x20               replay_window = 512\n\
+             \x20               start_action = start\n\
+             \x20           }\n\
+             \x20       }\n\
+             \x20   }\n\
+             }\n\
+             secrets {\n\
+             \x20   ike-tunnel-3 {\n\
+             \x20       id = edge-b\n\
+             \x20       secret = \"shared-secret\"\n\
+             \x20   }\n\
+             }\n"
+        );
+        assert!(plan
+            .notes
+            .iter()
+            .any(|note| note.contains("GRE protected by strongSwan IKEv2")));
+    }
+
+    #[test]
+    fn cradle_dataplane_renders_an_ikev2_certificate_tunnel_as_swanctl() {
+        // The responder-side shape: certificate only, no
+        // proposals or lifetimes in the request.
+        let tunnel = ikev2_kernel_tunnel(json!({
+            "role": "responder",
+            "remote-device-id": "edge-b",
+            "certificate": [
+                "-----BEGIN CERTIFICATE-----\n",
+                "QUJD\n",
+                "-----END CERTIFICATE-----\n"
+            ]
+        }));
+        let plan = translate_with_options(
+            &[tunnel],
+            &names(),
+            ControlPlane::ZebraRs,
+            DataPlane::Cradle,
+        )
+        .unwrap();
+        // The remote certificate rides the plan as a
+        // host file under strongSwan's certificate
+        // directory, fragments joined.
+        assert_eq!(plan.host_files.len(), 2);
+        let cert = &plan.host_files[1];
+        assert_eq!(cert.path, "/etc/swanctl/x509/remote_certificate_edge-b.pem");
+        assert_eq!(cert.mode, 0o644);
+        assert_eq!(
+            cert.content,
+            "-----BEGIN CERTIFICATE-----\nQUJD\n-----END CERTIFICATE-----\n"
+        );
+        let conf = &plan.host_files[0];
+        assert_eq!(conf.path, SWANCTL_CONF_PATH);
+        assert!(conf.content.contains("auth = pubkey"), "{}", conf.content);
+        // The original qualifies the remote id with the
+        // tunnel number in certificate mode.
+        assert!(conf.content.contains("id = edge-b-3"), "{}", conf.content);
+        assert!(
+            conf.content
+                .contains("certs = remote_certificate_edge-b.pem"),
+            "{}",
+            conf.content
+        );
+        // No PSK, no secrets section; no proposals in
+        // the request, no start action for a responder.
+        assert!(!conf.content.contains("secrets {"), "{}", conf.content);
+        assert!(!conf.content.contains("esp_proposals"), "{}", conf.content);
+        assert!(!conf.content.contains("start_action"), "{}", conf.content);
+        assert!(plan
+            .notes
+            .iter()
+            .any(|note| note.contains("the strongSwan default proposals apply")));
+        assert!(plan
+            .notes
+            .iter()
+            .any(|note| note.contains("ESP is processed by the kernel xfrm stack")));
+    }
+
+    #[test]
+    fn kernel_ikev2_degradations_are_counted_in_the_notes() {
+        // PFS requested, an esp proposal present, but no
+        // DH group anywhere (and no ike proposal at all):
+        // the ESP proposal renders without a DH group and
+        // the drop is counted, not silently assumed.
+        let tunnel = ikev2_kernel_tunnel(json!({
+            "psk": "shared-secret", "role": "initiator",
+            "remote-device-id": "edge-b",
+            "esp": {"crypto-alg": "aes-cbc", "integr-alg": "sha1-96", "key-size": 256},
+            "pfs": true,
+            "local-ts": {"start-addr": "10.0.0.0", "end-addr": "10.0.0.255",
+                "protocol": "tcp", "start-port": 8000, "end-port": 8010}
+        }));
+        let plan = translate_with_options(
+            &[tunnel],
+            &names(),
+            ControlPlane::ZebraRs,
+            DataPlane::Kernel,
+        )
+        .unwrap();
+        let conf = &plan.host_files[0];
+        // The key size comes from the spec's key-size
+        // field when the algorithm name carries none.
+        assert!(
+            conf.content.contains("esp_proposals = aes256-sha1"),
+            "{}",
+            conf.content
+        );
+        assert!(
+            plan.notes
+                .iter()
+                .any(|note| note
+                    .contains("pfs is requested but neither the esp nor the ike proposal"))
+        );
+        // The port range cannot be expressed for the
+        // kernel backend; the selector keeps its
+        // protocol and the drop is counted.
+        assert!(
+            conf.content.contains("local_ts = 10.0.0.0-10.0.0.255[tcp]"),
+            "{}",
+            conf.content
+        );
+        assert!(plan
+            .notes
+            .iter()
+            .any(|note| note.contains("port range 8000-8010 is not rendered")));
+    }
+
+    #[test]
+    fn kernel_ikev2_unmappable_parameters_fail_the_translation() {
+        // An algorithm strongSwan cannot name is an
+        // error, not a guessed mapping.
+        let tunnel = ikev2_kernel_tunnel(json!({
+            "psk": "shared-secret", "role": "initiator",
+            "ike": {"crypto-alg": "rc5", "integr-alg": "sha1-96", "dh-group": "modp2048"}
+        }));
+        let err = translate_with_options(
+            &[tunnel],
+            &names(),
+            ControlPlane::ZebraRs,
+            DataPlane::Kernel,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err}").contains("crypto-alg rc5 has no strongSwan mapping"),
+            "{err}"
+        );
+        // Certificate mode without a remote device id
+        // cannot name the certificate file.
+        let tunnel = ikev2_kernel_tunnel(json!({
+            "role": "responder",
+            "certificate": "-----BEGIN CERTIFICATE-----\nQUJD\n-----END CERTIFICATE-----\n"
+        }));
+        let err = translate_with_options(
+            &[tunnel],
+            &names(),
+            ControlPlane::ZebraRs,
+            DataPlane::Kernel,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err}").contains("ikev2 certificate without a remote-device-id"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn vpp_ikev2_certificate_rides_the_plan_as_a_host_file() {
+        // The request shape is plane-independent; the
+        // helper's name only reflects where it was first
+        // used.
+        let tunnel = ikev2_kernel_tunnel(json!({
+            "role": "initiator",
+            "remote-device-id": "edge-b",
+            "certificate": "-----BEGIN CERTIFICATE-----\nQUJD\n-----END CERTIFICATE-----"
+        }));
+        let plan = translate(&[tunnel], &names()).unwrap();
+        assert!(plan
+            .vpp_api
+            .contains(&"ikev2 profile set tunnel-3 auth certificate edge-b".to_string()));
+        assert_eq!(plan.host_files.len(), 1);
+        let cert = &plan.host_files[0];
+        assert_eq!(
+            cert.path,
+            "/var/lib/reflexion-agent/ikev2/remote_certificate_edge-b.pem"
+        );
+        assert_eq!(cert.mode, 0o644);
+        // The trailing newline is guaranteed.
+        assert_eq!(
+            cert.content,
+            "-----BEGIN CERTIFICATE-----\nQUJD\n-----END CERTIFICATE-----\n"
+        );
+        assert!(plan
+            .notes
+            .iter()
+            .any(|note| note.contains("carried in the plan and provisioned by the applier")));
+        // Certificate mode without a remote device id
+        // fails on the VPP plane too (the file cannot be
+        // named).
+        let tunnel = ikev2_kernel_tunnel(json!({
+            "role": "responder",
+            "certificate": "-----BEGIN CERTIFICATE-----\nQUJD\n-----END CERTIFICATE-----\n"
+        }));
+        let err = translate(&[tunnel], &names()).unwrap_err();
+        assert!(
+            format!("{err}").contains("ikev2 certificate without a remote-device-id"),
+            "{err}"
+        );
     }
 
     #[test]

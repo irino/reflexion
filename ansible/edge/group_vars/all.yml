@@ -145,3 +145,25 @@ ntop_packages:
 # built-in default is kylemanna/openvpn). Rendered into the
 # agent unit's environment when set.
 edge_remotevpn_image: ""
+
+# IKE daemon for the kernel-family data planes (ED-10):
+# strongSwan (charon, driven through swanctl) negotiates
+# the IKEv2 tunnels on the "kernel" and "cradle" data
+# planes — the agent renders the connections into
+# /etc/swanctl/conf.d/reflexion.conf (mode 0600; the file
+# carries the PSKs) plus the peers' certificates under
+# /etc/swanctl/x509, and loads them with
+# `swanctl --load-all`. The static xfrm form covers the
+# psk/none tunnel modes only; ikev2 mode is
+# daemon-driven. Opt-in like the application runtimes
+# above — the agent never installs packages at runtime,
+# and a kernel-family ikev2 tunnel applied without the
+# daemon fails with swanctl's absence in the error.
+# Packages are the Ubuntu archive's; the unit is
+# strongswan.service, from the charon-systemd package
+# (the package set has not had a live run on 26.04 yet).
+edge_strongswan: false
+strongswan_packages:
+  - strongswan-swanctl
+  - strongswan-charon
+  - charon-systemd

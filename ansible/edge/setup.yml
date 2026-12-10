@@ -16,7 +16,9 @@
 #   3. The application runtimes (AG-06), both opt-in:
 #      docker.io (edge_docker) for container applications,
 #      and the ntop package set (edge_ntop) for the
-#      host-resident monitorntop application.
+#      host-resident monitorntop application. strongSwan
+#      (edge_strongswan, ED-10) is the same kind of opt-in:
+#      the IKE daemon for kernel-family IKEv2 tunnels.
 #   4. reflexion-agent (systemd unit, ordered after vpp and the
 #      control plane's daemon).
 #
@@ -336,6 +338,36 @@
         state: stopped
       when: edge_ntop | bool
       failed_when: false
+
+    # ------------------------------------------------ strongSwan (ED-10)
+    # The IKE daemon for kernel-family IKEv2 tunnels: the
+    # agent renders the swanctl configuration and the
+    # peers' certificates as plan host files and loads
+    # them through swanctl; the daemon itself is host
+    # provisioning, opt-in like the runtimes above.
+    - name: Install strongSwan (the kernel-family IKE daemon)
+      ansible.builtin.apt:
+        name: "{{ strongswan_packages }}"
+        state: present
+        update_cache: true
+      when: edge_strongswan | bool
+
+    - name: Ensure the swanctl include and certificate directories exist
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - /etc/swanctl/conf.d
+        - /etc/swanctl/x509
+      when: edge_strongswan | bool
+
+    - name: Enable and start strongSwan (charon)
+      ansible.builtin.systemd:
+        name: strongswan
+        enabled: true
+        state: started
+      when: edge_strongswan | bool
 
     # -------------------------------------------------- reflexion-agent
     - name: Check the agent binary source exists

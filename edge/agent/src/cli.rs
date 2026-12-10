@@ -469,7 +469,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
 /// Shared by `plan` and the `cli` command.
 pub fn plan_text(plan: &EdgePlan) -> String {
     let mut out = String::new();
-    let sections: [(&str, &[String]); 8] = [
+    let sections: [(&str, &[String]); 7] = [
         ("vpp cli", &plan.vpp_cli),
         ("frr config", &plan.frr_config),
         ("zebra-rs config", &plan.routing_yaml),
@@ -477,7 +477,6 @@ pub fn plan_text(plan: &EdgePlan) -> String {
         ("vpp api", &plan.vpp_api),
         ("host config", &plan.host_config),
         ("host commands", &plan.host_commands),
-        ("notes", &plan.notes),
     ];
     for (title, lines) in sections {
         out.push_str(&format!("# {title}\n"));
@@ -485,6 +484,19 @@ pub fn plan_text(plan: &EdgePlan) -> String {
             out.push_str(line);
             out.push('\n');
         }
+    }
+    out.push_str("# host files\n");
+    for file in &plan.host_files {
+        out.push_str(&format!("{} mode {:04o}\n", file.path, file.mode));
+        out.push_str(&file.content);
+        if !file.content.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out.push_str("# notes\n");
+    for line in &plan.notes {
+        out.push_str(line);
+        out.push('\n');
     }
     out
 }

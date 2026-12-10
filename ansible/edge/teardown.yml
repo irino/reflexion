@@ -77,6 +77,21 @@
         autoremove: true
       when: edge_docker | bool or edge_ntop | bool
 
+    - name: Stop and disable strongSwan (when provisioned)
+      ansible.builtin.systemd:
+        name: strongswan
+        state: stopped
+        enabled: false
+      failed_when: false
+
+    - name: Remove the strongSwan packages (when provisioned)
+      ansible.builtin.apt:
+        name: "{{ strongswan_packages }}"
+        state: absent
+        purge: true
+        autoremove: true
+      when: edge_strongswan | bool
+
     - name: Remove the package repositories, keys and pin
       ansible.builtin.file:
         path: "{{ item }}"

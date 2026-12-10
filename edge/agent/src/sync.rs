@@ -28,7 +28,7 @@
 //! names are resolved through the target as well.
 
 use crate::applier::{AppliedState, Applier, ApplyError};
-use crate::edge::{translate_with_options, ControlPlane, DataPlane, EdgePlan};
+use crate::edge::{translate_with_options, ControlPlane, DataPlane, EdgePlan, HostFile};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
@@ -131,7 +131,7 @@ impl PlanTarget for FileTarget {
 /// Renders a plan the way the `plan` subcommand prints it.
 pub fn render_plan(plan: &EdgePlan) -> String {
     let mut out = String::new();
-    let sections: [(&str, &Vec<String>); 8] = [
+    let sections: [(&str, &Vec<String>); 7] = [
         ("vpp cli", &plan.vpp_cli),
         ("frr config", &plan.frr_config),
         ("zebra-rs system config", &plan.system_config),
@@ -139,7 +139,6 @@ pub fn render_plan(plan: &EdgePlan) -> String {
         ("vpp api", &plan.vpp_api),
         ("host config", &plan.host_config),
         ("host commands", &plan.host_commands),
-        ("notes", &plan.notes),
     ];
     for (name, lines) in sections {
         out.push_str(&format!("# {name}\n"));
@@ -147,6 +146,19 @@ pub fn render_plan(plan: &EdgePlan) -> String {
             out.push_str(line);
             out.push('\n');
         }
+    }
+    out.push_str("# host files\n");
+    for file in &plan.host_files {
+        out.push_str(&format!("{} mode {:04o}\n", file.path, file.mode));
+        out.push_str(&file.content);
+        if !file.content.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out.push_str("# notes\n");
+    for line in &plan.notes {
+        out.push_str(line);
+        out.push('\n');
     }
     out
 }
@@ -571,6 +583,7 @@ fn plan_is_empty(plan: &EdgePlan) -> bool {
         && plan.vpp_api.is_empty()
         && plan.host_config.is_empty()
         && plan.host_commands.is_empty()
+        && plan.host_files.is_empty()
 }
 
 /// The identity of the configuration entity a request speaks
@@ -697,6 +710,34 @@ pub fn diff_plans(old: &EdgePlan, new: &EdgePlan) -> (EdgePlan, EdgePlan) {
     let (vpp_api, retract_api) = diff_lines(&old.vpp_api, &new.vpp_api);
     let (host_config, retract_host) = diff_lines(&old.host_config, &new.host_config);
     let (host_commands, retract_commands) = diff_lines(&old.host_commands, &new.host_commands);
+    // Host files diff as whole records (path + mode +
+    // content), with the same occurrence counting.
+    fn diff_files(old: &[HostFile], new: &[HostFile]) -> (Vec<HostFile>, Vec<HostFile>) {
+        let mut old_counts: HashMap<&HostFile, usize> = HashMap::new();
+        for file in old {
+            *old_counts.entry(file).or_default() += 1;
+        }
+        let mut apply = Vec::new();
+        for file in new {
+            match old_counts.get_mut(file) {
+                Some(count) if *count > 0 => *count -= 1,
+                _ => apply.push(file.clone()),
+            }
+        }
+        let mut new_counts: HashMap<&HostFile, usize> = HashMap::new();
+        for file in new {
+            *new_counts.entry(file).or_default() += 1;
+        }
+        let mut retract = Vec::new();
+        for file in old {
+            match new_counts.get_mut(file) {
+                Some(count) if *count > 0 => *count -= 1,
+                _ => retract.push(file.clone()),
+            }
+        }
+        (apply, retract)
+    }
+    let (host_files, retract_files) = diff_files(&old.host_files, &new.host_files);
     (
         EdgePlan {
             vpp_cli,
@@ -706,6 +747,7 @@ pub fn diff_plans(old: &EdgePlan, new: &EdgePlan) -> (EdgePlan, EdgePlan) {
             vpp_api,
             host_config,
             host_commands,
+            host_files,
             notes: Vec::new(),
             ..Default::default()
         },
@@ -717,6 +759,7 @@ pub fn diff_plans(old: &EdgePlan, new: &EdgePlan) -> (EdgePlan, EdgePlan) {
             vpp_api: retract_api,
             host_config: retract_host,
             host_commands: retract_commands,
+            host_files: retract_files,
             notes: Vec::new(),
             ..Default::default()
         },
@@ -825,6 +868,43 @@ mod tests {
         let (apply, retract) = diff_plans(&old, &new);
         assert_eq!(apply.vpp_cli, vec!["c".to_string()]);
         assert_eq!(retract.vpp_cli, vec!["a".to_string(), "b".to_string()]);
+    }
+
+    #[test]
+    fn plan_diff_moves_host_files_as_whole_records() {
+        let file = |content: &str, mode: u32| HostFile {
+            path: "/etc/swanctl/x509/remote_certificate_edge-b.pem".to_string(),
+            mode,
+            content: content.to_string(),
+        };
+        let old = EdgePlan {
+            host_files: vec![file("PEM-A", 0o644)],
+            ..Default::default()
+        };
+        // Unchanged: nothing to apply or retract, and a
+        // host-file-only plan is not "empty".
+        let (apply, retract) = diff_plans(&old, &old);
+        assert!(apply.host_files.is_empty());
+        assert!(retract.host_files.is_empty());
+        assert!(!plan_is_empty(&old));
+        // A content or mode change moves the whole
+        // record both ways.
+        let new = EdgePlan {
+            host_files: vec![file("PEM-B", 0o600)],
+            ..Default::default()
+        };
+        let (apply, retract) = diff_plans(&old, &new);
+        assert_eq!(apply.host_files, vec![file("PEM-B", 0o600)]);
+        assert_eq!(retract.host_files, vec![file("PEM-A", 0o644)]);
+        // The rendered record names the file and its
+        // mode.
+        let text = render_plan(&new);
+        assert!(text.contains("# host files"), "{text}");
+        assert!(
+            text.contains("remote_certificate_edge-b.pem mode 0600"),
+            "{text}"
+        );
+        assert!(text.contains("PEM-B"), "{text}");
     }
 
     #[test]
