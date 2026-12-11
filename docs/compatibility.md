@@ -1,0 +1,189 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
+# Compatibility matrix
+
+What reflexion is compatible with, what it runs on, which component
+versions are pinned, and — stated as plainly as the claims — what has
+actually been verified where. Every claim here traces to a record in
+this repository (a design document, a verification note, the
+open-items register); where verification is pending, the matrix says
+so instead of upgrading the claim.
+
+Status at this writing (2026-12-11): **pre-release**. No reflexion
+release has been cut or tagged; the tree carries version `0.1.0`.
+The management plane and the agent's control paths are exercised
+live; edge forwarding under real traffic has never been observed
+(Phase 6, open item ED-02). The full list of what is open is
+[open-items.md](open-items.md); this document is the user-facing
+summary of it.
+
+## Versioning
+
+reflexion's own version is a single number for the whole stack.
+Backend, frontend, api-client, agent and the VPP plugins are
+released together under one version — they are compatibility-coupled
+(the agent and backend share the device protocol, the frontend and
+api-client share the Northbound contract), and independent component
+versions would imply a support matrix nobody has verified. Every
+crate in the tree carries that version in its `Cargo.toml`.
+
+- The scheme is [Semantic Versioning](https://semver.org/) with the
+  pre-1.0 reading: while the version is `0.MINOR.PATCH`, `MINOR`
+  carries features and may carry breaking changes, `PATCH` carries
+  fixes only. Pre-releases, if cut, use `-alpha.N` / `-beta.N` /
+  `-rc.N` suffixes. The git tag for a release is `vX.Y.Z`.
+- The current version is `0.1.0`, unreleased. It becomes the first
+  release version when tagged; until then the changelog's
+  `[Unreleased]` section is the release note in progress
+  ([../CHANGELOG.md](../CHANGELOG.md) states the process).
+- `1.0.0` is reserved for the point where the edge data plane is
+  production-verified — Phase 6 real-traffic validation (ED-02)
+  closed — and an upgrade path exists for deployed devices (OP-09).
+  Before that, `0.x` is the honest signal.
+
+Two other numbers travel with the stack and are **not** the reflexion
+version:
+
+| Number | Current | Meaning |
+|---|---|---|
+| Compatibility version | `6.5.1` | The flexiWAN protocol/API version reflexion presents to its peers: the agent registers and speaks as a 6.5.1 device, and the backend accepts the version window the fork accepts. It changes only when the compatibility baseline changes. |
+| Golden-master revision | `6.5.1-reflexion.1` | The revision of `reference/golden-master.yaml`, the pinned Northbound contract (155 operations, 100 paths, 171 schemas). The suffix after `-reflexion.` increments when the golden master's shapes are corrected without the baseline changing (as in the patch-52 cleanup); a baseline change moves the `6.5.1` part. |
+
+A release entry in the changelog states all three numbers, plus the
+pinned component versions below.
+
+## flexiWAN compatibility
+
+The compatibility baseline is the **aikonlee fork of flexiWAN
+v6.5.1** (commit `0fc7616`), verified to be a strict superset of
+upstream flexiWAN v6.3.37 (OpenAPI 91 → 96 paths, no deletions; see
+[aikonlee-vs-upstream-diff.md](aikonlee-vs-upstream-diff.md)). The
+golden master was derived from that fork's specification and
+corrected against its measured behaviour
+([golden-master-decisions.md](golden-master-decisions.md),
+[golden-master-diffs.md](golden-master-diffs.md)).
+
+| Surface | Compatibility | Verification |
+|---|---|---|
+| Northbound REST API | All 155 golden-master operations implemented, including undocumented behaviour (login route, `Refresh-JWT` header, `APIKEY` alone = 401). The backend's generated OpenAPI has 157 operations; the two extra are the reflexion device-channel operations, and every shape deviation from the golden master is recorded with a reason in `backend/openapi-deviations.yaml` and diffed in CI. | Contract tests against the golden master; frontend↔backend acceptance run; live captcha with real Turnstile keys not yet performed (BE-01). |
+| Device protocol (agent ↔ backend) | Registration, WebSocket channel, job vocabulary, `sync-device` request sets, zlib+base64 response format with chunking — the fork's shapes, protocol version presented as `6.5.1`. | Live interop both ways that have been run: the reflexion agent against the aikonlee Node backend, and the reflexion agent against the reflexion backend on the maintainer's VM (registration, connection, apply). The **original flexiEdge agent against the reflexion backend has not been run** and is not claimed. |
+| Edge configuration semantics | Request sets translate to the same constructs the original agent produces, with the plane-specific renderings below. Conscious deviations are recorded in the design documents and summarised under [Known limitations](#known-limitations). | Translator fixtures and plan-shape tests; generated FRR text syntax-accepted by `vtysh -C`; live apply-and-readback on a running FRR not yet recorded (ED-14). |
+| Management UX | Resource surface, per-field editors and the three dashboards cover the original's management screens; the agent's local Web UI reproduces the original's screens. The world map is a coordinate plot without a coastline dataset (stated in the UI). | Frontend host tests and wasm build; desktop compile-verified in CI only; no screenshot set yet (PP-09), no mobile target (FE-01). |
+
+## Supported platform
+
+| Component | Platform | Notes |
+|---|---|---|
+| Edge host | **Ubuntu 26.04** | A requirement, not a preference (PP-02): the Edge Ansible asserts it, and the VPP/FRR packaging below is the 26.04 packaging. The first live run was on a VirtualBox VM (2026-12-05); bare-metal installation is neither provided nor validated (OP-08). |
+| Management backend | Linux; PostgreSQL or embedded SQLite | Runs from the management Ansible or as a single binary with the SQLite store. No PostgreSQL major-version floor is declared yet — the playbook installs the distribution's `postgresql` package, or takes an external database URL. SQLite standalone operation is implemented and test-covered but not operationally validated (BE-05). |
+| Management frontend | Browser (wasm); desktop build compile-verified in CI | The desktop binary has not been packaged or run. Mobile is deferred (FE-01). |
+| Reference environment | Ubuntu 24.04 / 26.04 (aikonlee Node stack) | The Ansible under `ansible/` for the aikonlee stack rebuilds the *reference* system for interop testing; it is not a reflexion support claim. Its 26.04 full run and teardown have not been recorded (OP-03). |
+
+## Pinned component versions
+
+Pins are exact where drift would change behaviour; apt is configured
+not to drift them. A release entry restates this table.
+
+| Component | Pin | Source | Notes |
+|---|---|---|---|
+| VPP | `27.02-rc0~975-g84d995637` | FD.io `master` packagecloud repository, apt pin + hold | A daily build, because the stable FD.io repositories publish no Ubuntu 26.04 build. When VPP 27.02 is released, the pin switches to the `fdio/2702` repository and is re-pinned (OP-05). DPDK comes from the VPP-bundled `vpp-plugin-dpdk`, not a separate pin. The multilink and LAN-NAT plugins are additionally build- and load-verified against the VPP 26.06 tree; 26.06 is a verification tree, not a deployment pin. |
+| FRR | 10.5.x (`10.5.1-1ubuntu4.1` observed on the VM) | Ubuntu 26.04 archive | Not pinned beyond the distribution's version; the agent drives it through vtysh text. |
+| zebra-rs | `26.12.1` | The zebra-rs project's own apt repository, pinned | The end-to-end `apt` install on a real VM is not yet confirmed (ED-05); sandbox verification used directly downloaded `.deb`s. |
+| cradle-rs | `1.1.10` | Same repository, pinned | Spawned and supervised by zebra-rs. |
+| PostgreSQL | distribution package, no declared floor | Ubuntu archive (management Ansible) or external | JSONB document store. See the platform table. |
+| SQLite | bundled libsqlite3 (`libsqlite3-sys` `bundled`) | Compiled into the backend binary | The single-binary form has no host libsqlite3 dependency. |
+| strongSwan | distribution packages (`strongswan-swanctl`, `strongswan-charon`, `charon-systemd`) | Ubuntu archive, opt-in (`edge_strongswan`, default off) | Kernel-family IKEv2. Package set follows Ubuntu's charon-systemd packaging; no live 26.04 negotiation run yet. |
+| Docker / ntopng | host-provided, opt-in (`edge_docker` / `edge_ntop`, default off) | Host | Applications subsystem: the agent manages container lifecycle and tap wiring; it does not install PF_RING/ntopng itself. Real Docker/ntopng startup is a real-host confirmation item. |
+
+## Control plane × data plane
+
+Control plane = who owns routing configuration; data plane = who
+forwards. `cradle` requires zebra-rs (zebra-rs spawns the engine and
+tees its routes into it); every other combination is selectable, and
+changing the selection forces a full sync. The design record is
+[architecture.md](architecture.md) §6 and
+[edge/phase5/phase5-design.md](edge/phase5/phase5-design.md) §12.
+
+|  | VPP+DPDK (default) | VPP+AF_XDP | kernel | cradle |
+|---|---|---|---|---|
+| **FRR** (default) | The original-compatible base. Edge Ansible live run on the VM (VPP + FRR installed and running, agent registered and applying). **Forwarding under traffic not verified (ED-02).** | Same plan as DPDK; only NIC attachment differs. Rendering verified; no live AF_XDP run recorded. | Rendering + executor tests (VXLAN, GRE+xfrm, nftables, tc HTB, route-level multilink steering). Real route manipulation needs privileges the development environment lacks; live behaviour is ED-02. | Not supported — cradle requires zebra-rs. |
+| **zebra-rs** | Rendering verified; linux-cp carries zebra-rs's kernel routes into VPP as it does FRR's. Whether nexthop-object / seg6 routes survive linux-cp conversion is unverified (ED-09). | Rendering verified; same linux-cp caveat. | Rendering verified. Live zebra-rs verification to date covers a static route applied and read back; OSPF/BGP/policy YAML readback is outstanding (ED-04). | Verb wiring implemented (native bridge via the zebra-rs document; tunnels/firewall/NAT as the disclosed kernel hybrid). Multilink steering has no cradle form (ED-08). No live cradle run recorded. |
+
+Feature form by data plane, where it differs:
+
+| Feature | VPP planes | kernel | cradle |
+|---|---|---|---|
+| Multilink | Full form: `reflexion-fwabf` plugin, per-packet selection, IPv4 + IPv6 (extension), per-policy quality overrides (extension). Control plane verified live; traffic not (ML-01). CLI transport cannot create ACLs or reset stats on the pinned VPP build — the binary API is the full path (ML-06, kept open by maintainer decision). | Route-level steering through agent-owned `ip rule`s/tables, same eligibility engine; load balancing is ECMP flow hashing (disclosed semantic difference); wan-rx attach not expressible, counted in plan notes. | Not applied — cradle's eBPF pipeline does not consult kernel policy rules (ED-08). |
+| QoS | Classification, DSCP marking, inbound policing applied; outbound hierarchical scheduling counted and disclosed, not applied (no upstream HQoS; re-port examined and declined). Egress scheduling via a kernel tc hop is a recorded proposal, not a design (ED-18). | tc HTB egress tree with DSCP classification — the designated HQoS equivalent. | tc HTB, as kernel. |
+| IKEv2 | VPP ikev2 plugin; replay window set to 512 (the original's 448 is not a power of two; upstream replay check is always on). IKE SA lifetime has no upstream concept (peer-driven) and PFS cannot be initiator-enforced — recorded residual limitations. Certificate files are provisioned by the applier. | strongSwan via swanctl rendering. No DPD parameter exists in the model, so strongSwan's default governs; removed connection definitions stay in charon until it restarts (swanctl has no unload). | As kernel. |
+| LAN NAT 1:1 | reflexion's own `vpp-plugin-lannat`, semantics reproduced; traffic unverified. | nftables. | nftables (kernel hybrid, disclosed). |
+| SRv6 | No verb renders SRv6 on any plane (the verb set carries no locator/SID fields); linux-cp conversion range unverified (ED-09). | — | zebra-rs is SRv6-native, but no flexiWAN verb maps to it. |
+
+## Verification boundary
+
+Three levels, kept separate everywhere in this project:
+
+- **Development environment (sandbox)**: unit/contract/fixture
+  tests for every crate, translator plan shapes, plugin builds and
+  live control-plane exercise against extracted VPP 26.06 and the
+  pinned 27.02 daily (binary-API round-trips, full-sync/no-op/revoke
+  cycles, counters at zero), FRR syntax acceptance (`vtysh -C`),
+  zebra-rs static-route apply + readback in a container, live
+  agent↔Node-backend interop. The sandbox has no `cap_net_admin` /
+  tap / DPDK access, so nothing that needs real forwarding can be
+  verified there — that limit is the reason for the next two levels,
+  not an oversight.
+- **Maintainer's VM** (VirtualBox, Ubuntu 26.04, from 2026-12-05):
+  Edge Ansible convergence, pinned VPP + FRR running, backend +
+  PostgreSQL + agent registration and apply. The VM's LAN segment
+  has no peer yet, so traffic tests cannot run there today.
+- **Awaiting real hardware / a LAN peer (Phase 6)**: end-to-end
+  forwarding, NAT and tunnels under traffic; multilink counters,
+  enforcement direction, quality-driven re-selection and
+  carrier-down failover; DPDK PMD binding on physical NICs; FRR
+  live apply + readback; zebra-rs OSPF/BGP/policy readback and the
+  apt-repository install; plugin throughput (the single global
+  mutex, ML-04, is unmeasured until traffic exists); real
+  Docker/ntopng and strongSwan negotiation. This is ED-02 and its
+  sub-items, and it gates any production claim for the data plane.
+
+## Known limitations
+
+The user-facing subset of [open-items.md](open-items.md) (24 open
+entries). Anything not listed here but open there is process or
+proposal bookkeeping.
+
+- **No production-verified data plane** (ED-02/ML-01): see the
+  verification boundary above. This is the limitation that matters
+  most.
+- **No distribution form yet**: no installation media or
+  virtual-appliance images (OP-07), no bare-metal path (OP-08), no
+  device software upgrade mechanism (OP-09), no production secrets
+  provisioning/rotation story (OP-06; the management Ansible refuses
+  placeholder secrets, which is the current floor), and reflexion's
+  own deployment target is undecided (OP-01).
+- **VPP is a pinned daily build** until 27.02 is released and the
+  pin moves to `fdio/2702` (OP-05).
+- **Plane asymmetries** are in the tables above: cradle has no
+  multilink steering (ED-08); VPP-plane outbound QoS scheduling is
+  disclosed, not applied; the multilink CLI transport cannot create
+  ACLs or reset stats on the pinned build (ML-06).
+- **LTE/WiFi are kernel-delegated by decision**: the agent carries
+  no modem tooling (no ModemManager/QMI/AT, no SIM/APN control);
+  `add-lte` is answered with that policy. A NetworkManager channel
+  for kernel-owned interfaces is permitted and registered for when a
+  concrete need appears (AG-11).
+- **Original-behaviour deviations, conscious and recorded**: the
+  connection-recovery watchdog is a rollback to the previous applied
+  configuration only (no netplan/autosense/reboot rungs); healing is
+  an opt-in agent-side engine, not the backend threshold automation
+  the original calls AI, and healing state does not appear in the
+  connectivity dashboard because the backend's statistics transform
+  does not retain it; organisation creation does not reproduce the
+  fork's notifications seed; IPv6 multilink and per-policy quality
+  overrides are extensions the original does not have.
+- **Unverified operational corners**: live captcha with real keys
+  (BE-01), SQLite standalone operation at scale (BE-05), Edge
+  Ansible teardown live run (OP-04), aikonlee reference Ansible
+  26.04 full run (OP-03), live device-read verbs for VPP packet
+  traces and zebra-rs BGP (AG-09).

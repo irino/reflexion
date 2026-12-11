@@ -111,6 +111,9 @@ content.
 | `docs/aikonlee-vs-upstream-diff.md` | The reference fork (aikonlee v6.5.1) vs upstream flexiWAN v6.3.37 |
 | `docs/auth-verification.md` | Measured authentication behaviour of the original backends |
 | Per-crate `README.md` files | Component-level usage and verification notes |
+| `docs/compatibility.md` | Versioning, the flexiWAN baseline, pinned component versions, the plane matrix, known limitations |
+| `CHANGELOG.md` | Release notes and the entry discipline; the pre-release state until the first tag |
+| `docs/open-items.md` | The register of everything deferred, undecided or not yet validated |
 | `LICENSING.md`, `reference/README.md` | License layout and the provenance of the reference material |
 
 The design documents are the current specification; the

@@ -1,0 +1,193 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
+# 互換性マトリクス
+
+reflexion が何と互換で、何の上で動き、どのコンポーネント版数が
+ピン留めされていて、そして——主張と同じくらい率直に——何が
+どこまで検証済みかを示す文書です。ここにある主張はすべて
+リポジトリ内の記録（設計書、検証記録、未決事項登録簿）に
+遡れるもので、検証が未了のところは主張を引き上げずに
+その旨を書きます。英語版 `docs/compatibility.md` が正本で、
+本書はその日本語版です。
+
+現時点（2026-12-11）の状態：**プレリリース**。reflexion の
+リリースはまだ切られておらず、タグもありません。ツリー内の
+版数は `0.1.0` です。管理プレーンと agent の制御経路は
+実地に動かしていますが、エッジの実トラフィック転送は
+未観測です（Phase 6、未決事項 ED-02）。未決の全リストは
+[open-items.ja.md](open-items.ja.md) で、本書はその
+利用者向け要約です。
+
+## バージョニング
+
+reflexion 自体の版数はスタック全体で1つです。backend、
+frontend、api-client、agent、VPP プラグインは同一版数で
+一緒にリリースします。これらは互換性で結合しており
+（agent と backend はデバイスプロトコルを、frontend と
+api-client は Northbound 契約を共有）、コンポーネント毎の
+独立版数は、誰も検証していないサポートマトリクスを
+含意してしまうためです。ツリー内の全クレートが
+`Cargo.toml` にその版数を持ちます。
+
+- 方式は [Semantic Versioning](https://semver.org/) の
+  pre-1.0 読みです。版数が `0.MINOR.PATCH` の間、`MINOR` は
+  機能追加（破壊的変更を含みうる）、`PATCH` は修正のみ。
+  プレリリースを切る場合は `-alpha.N` / `-beta.N` / `-rc.N`
+  接尾辞を使います。リリースの git タグは `vX.Y.Z` です。
+- 現在の版数は `0.1.0`、未リリースです。タグを打った時点で
+  これが初回リリース版数になります。それまでは変更履歴の
+  `[Unreleased]` 節が作成中のリリースノートです
+  （手順は [../CHANGELOG.md](../CHANGELOG.md)）。
+- `1.0.0` は、エッジデータプレーンが本番検証済みになった
+  時点——Phase 6 の実トラフィック検証（ED-02）完了——かつ
+  配備済みデバイスへのアップグレード経路（OP-09）が
+  存在する時点に取っておきます。それまでは `0.x` が
+  正直な信号です。
+
+スタックに付随する、reflexion の版数**ではない**2つの数字：
+
+| 数字 | 現在値 | 意味 |
+|---|---|---|
+| 互換版数 | `6.5.1` | reflexion が相手に提示する flexiWAN プロトコル／API 版数。agent は 6.5.1 デバイスとして登録・通信し、backend は fork と同じ版数ウィンドウを受け付けます。互換ベースラインが変わる時だけ動きます。 |
+| golden master リビジョン | `6.5.1-reflexion.1` | ピン留めした Northbound 契約 `reference/golden-master.yaml`（155操作・100パス・171スキーマ）のリビジョン。`-reflexion.` の後の数字は、ベースラインを変えずに golden master の形状を訂正した時（パッチ52の整形など）に増えます。ベースライン変更時は `6.5.1` 部分が動きます。 |
+
+変更履歴のリリース項目は、この3つの数字と下記のピン留め
+コンポーネント版数を明記します。
+
+## flexiWAN 互換性
+
+互換ベースラインは **flexiWAN v6.5.1 の aikonlee fork**
+（コミット `0fc7616`）で、上流 flexiWAN v6.3.37 の完全な
+上位互換であることを確認済みです（OpenAPI 91→96パス、
+削除なし。[aikonlee-vs-upstream-diff.md](aikonlee-vs-upstream-diff.md)
+参照）。golden master はその fork の仕様から導出し、
+実測挙動で訂正したものです
+（[golden-master-decisions.md](golden-master-decisions.md)、
+[golden-master-diffs.md](golden-master-diffs.md)）。
+
+| 表面 | 互換性 | 検証 |
+|---|---|---|
+| Northbound REST API | golden master の全155操作を実装。文書化されていない挙動（ログイン経路、`Refresh-JWT` ヘッダ、`APIKEY` 単独は401）を含む。backend の生成 OpenAPI は157操作で、差の2件は reflexion のデバイスチャネル操作。golden master との形状の乖離はすべて理由付きで `backend/openapi-deviations.yaml` に記録し、CI で diff します。 | golden master に対する契約テスト、frontend↔backend の合格確認。実 Turnstile キーでのライブ captcha は未実施（BE-01）。 |
+| デバイスプロトコル（agent↔backend） | 登録、WebSocket チャネル、ジョブ語彙、`sync-device` リクエストセット、チャンク分割付き zlib+base64 応答形式——fork の形状そのままで、提示プロトコル版数は `6.5.1`。 | 実地に通したのは2方向：reflexion agent↔aikonlee Node backend のライブ相互接続と、本人の VM 上での reflexion agent↔reflexion backend（登録・接続・適用）。**原典 flexiEdge agent↔reflexion backend は未実施で、主張しません。** |
+| エッジ設定の意味論 | リクエストセットは原典 agent が生成するのと同じ構成要素へ変換され、プレーン毎の描画は下記のとおり。意識的な逸脱は設計書に記録し、[既知の制限](#既知の制限)に要約します。 | 変換層フィクスチャとプラン形状テスト。生成 FRR テキストは `vtysh -C` で構文受理。稼働中 FRR へのライブ適用＋読み戻しは未記録（ED-14）。 |
+| 管理 UX | リソース画面、フィールド単位エディタ、3つのダッシュボードで原典の管理画面をカバー。agent ローカル Web UI は原典画面を再現。世界地図は海岸線データセットなしの座標プロット（UI に明記）。 | frontend ホストテストと wasm ビルド。デスクトップは CI でのコンパイル確認のみ。スクリーンショット未整備（PP-09）、モバイル対象なし（FE-01）。 |
+
+## 対応プラットフォーム
+
+| コンポーネント | プラットフォーム | 備考 |
+|---|---|---|
+| エッジホスト | **Ubuntu 26.04** | 選好ではなく要件です（PP-02）。Edge Ansible が assert し、下記の VPP/FRR パッケージングは 26.04 のものです。初回実地は VirtualBox VM（2026-12-05）。ベアメタル導入経路は提供も検証もありません（OP-08）。 |
+| 管理 backend | Linux。PostgreSQL または組み込み SQLite | 管理 Ansible から、または SQLite ストアの単一バイナリとして動作。PostgreSQL のメジャー版数の下限は未宣言です（playbook はディストリビューションの `postgresql` パッケージを入れるか、外部 DB URL を受けます）。SQLite 単体形態は実装・テスト済みですが運用検証は未了（BE-05）。 |
+| 管理 frontend | ブラウザ（wasm）。デスクトップビルドは CI でコンパイル確認 | デスクトップバイナリの梱包・実行は未実施。モバイルは先送り（FE-01）。 |
+| 参照環境 | Ubuntu 24.04 / 26.04（aikonlee Node スタック） | `ansible/` 配下の aikonlee 用 Ansible は相互接続テスト用の*参照*システム再構築であり、reflexion のサポート主張ではありません。26.04 の通し実行と teardown は未記録（OP-03）。 |
+
+## ピン留めコンポーネント版数
+
+挙動が変わる箇所は正確にピン留めし、apt がドリフトさせない
+よう設定しています。リリース項目はこの表を再掲します。
+
+| コンポーネント | ピン | 入手元 | 備考 |
+|---|---|---|---|
+| VPP | `27.02-rc0~975-g84d995637` | FD.io `master` packagecloud リポジトリ、apt pin＋hold | 安定版 FD.io リポジトリに Ubuntu 26.04 ビルドが無いため daily ビルドです。VPP 27.02 正式リリース後は `fdio/2702` リポジトリへ切り替えて再 pin します（OP-05）。DPDK は別ピンではなく VPP 同梱の `vpp-plugin-dpdk` から。multilink と LAN-NAT のプラグインは VPP 26.06 ツリーでもビルド＋ロード確認済みですが、26.06 は検証ツリーであって配備ピンではありません。 |
+| FRR | 10.5.x（VM 実測 `10.5.1-1ubuntu4.1`） | Ubuntu 26.04 アーカイブ | ディストリビューション版数以上のピンはなし。agent は vtysh テキストで駆動します。 |
+| zebra-rs | `26.12.1` | zebra-rs プロジェクト自身の apt リポジトリ、ピン留め | 実 VM での `apt` 導入の通しは未確認（ED-05）。サンドボックス検証は .deb の直接ダウンロードでした。 |
+| cradle-rs | `1.1.10` | 同リポジトリ、ピン留め | zebra-rs が起動・監督します。 |
+| PostgreSQL | ディストリビューションのパッケージ、下限未宣言 | Ubuntu アーカイブ（管理 Ansible）または外部 | JSONB ドキュメントストア。プラットフォーム表を参照。 |
+| SQLite | 同梱 libsqlite3（`libsqlite3-sys` の `bundled`） | backend バイナリにコンパイル | 単一バイナリ形態はホストの libsqlite3 に依存しません。 |
+| strongSwan | ディストリビューションのパッケージ（`strongswan-swanctl`、`strongswan-charon`、`charon-systemd`） | Ubuntu アーカイブ、opt-in（`edge_strongswan`、既定オフ） | カーネル系 IKEv2。パッケージ構成は Ubuntu の charon-systemd 梱包に従います。26.04 での実交渉は未実施。 |
+| Docker / ntopng | ホスト提供、opt-in（`edge_docker` / `edge_ntop`、既定オフ） | ホスト | applications サブシステム：agent はコンテナのライフサイクルと tap 配線を管理し、PF_RING/ntopng 自体は導入しません。実 Docker/ntopng 起動は実機確認事項です。 |
+
+## 制御プレーン × データプレーン
+
+制御プレーン＝ルーティング設定の所有者、データプレーン＝
+転送の担い手。`cradle` は zebra-rs が必須です（zebra-rs が
+エンジンを起動・監督し、経路を tee で流し込むため）。
+他の組み合わせはすべて選択可能で、選択変更は full sync を
+強制します。設計記録は [architecture.ja.md](architecture.ja.md)
+§6 と [edge/phase5/phase5-design.md](edge/phase5/phase5-design.md)
+§12 です。
+
+|  | VPP+DPDK（既定） | VPP+AF_XDP | kernel | cradle |
+|---|---|---|---|---|
+| **FRR**（既定） | 原典互換の基本形。VM で Edge Ansible 実地済み（VPP＋FRR 稼働、agent 登録・適用）。**実トラフィック転送は未検証（ED-02）。** | プランは DPDK と同一で NIC 接続方式だけが異なります。描画検証済み、AF_XDP のライブ実行記録なし。 | 描画＋実行器テスト（VXLAN、GRE+xfrm、nftables、tc HTB、経路レベルの multilink 操舵）。実経路操作には開発環境に無い権限が必要で、ライブ挙動は ED-02。 | 非対応——cradle は zebra-rs が必須です。 |
+| **zebra-rs** | 描画検証済み。linux-cp が FRR の場合と同様に zebra-rs のカーネル経路を VPP へ運びます。nexthop オブジェクト／seg6 経路が linux-cp 変換を生き残るかは未検証（ED-09）。 | 描画検証済み。linux-cp の留保は同上。 | 描画検証済み。zebra-rs のライブ検証は静的経路の適用＋読み戻しまでで、OSPF/BGP/ポリシー YAML の読み戻しは未了（ED-04）。 | verb 配線実装済み（zebra-rs ドキュメント経由のネイティブブリッジ。トンネル/firewall/NAT は開示付きカーネルハイブリッド）。multilink 操舵の cradle 形態はありません（ED-08）。cradle のライブ実行記録なし。 |
+
+データプレーンで形態が変わる機能：
+
+| 機能 | VPP 系 | kernel | cradle |
+|---|---|---|---|
+| multilink | 完全形：`reflexion-fwabf` プラグイン、パケット単位選択、IPv4＋IPv6（拡張）、ポリシー毎品質オーバーライド（拡張）。制御プレーンはライブ確認済み、トラフィックは未（ML-01）。CLI トランスポートはピン版数 VPP ビルドで ACL 作成と統計リセットができず、バイナリ API が完全経路です（ML-06、本人の決定で開いたまま）。 | agent 専有の `ip rule`／テーブルによる経路レベル操舵、適格性エンジンは共通。load balancing は ECMP フローハッシュ（意味差を開示）。wan-rx attach は表現不可でプラン注記に計数。 | 適用しません——cradle の eBPF パイプラインはカーネルのポリシー経路を見ません（ED-08）。 |
+| QoS | 分類・DSCP マーキング・inbound ポリシングを適用。outbound 階層スケジューリングは計数して開示し、適用しません（上流 VPP に HQoS 相当が無く、再移植は検討の上で見送り）。カーネル tc ホップ経由の送出スケジューリングは提案記録のみで未設計（ED-18）。 | tc HTB 送出ツリー＋DSCP 分類——HQoS の指定等価物。 | kernel と同じ tc HTB。 |
+| IKEv2 | VPP ikev2 プラグイン。replay 窓は 512（原典の 448 は2の冪でなく、上流の replay チェックは常時有効）。IKE SA 寿命は上流に概念が無く相手主導、PFS は主導・強制不可——残存制限として記録。証明書ファイルは applier が配置。 | swanctl 描画による strongSwan。モデルに DPD パラメータ自体が無いため strongSwan 既定が支配。削除した接続定義は charon 再起動まで残ります（swanctl に unload が無い）。 | kernel と同じ。 |
+| LAN NAT 1:1 | 自前プラグイン `vpp-plugin-lannat` で意味論を再現。トラフィック未検証。 | nftables。 | nftables（開示付きカーネルハイブリッド）。 |
+| SRv6 | どのプレーンでも verb が SRv6 を描画しません（verb 集合に locator/SID フィールドが無い）。linux-cp 変換範囲は未検証（ED-09）。 | — | zebra-rs は SRv6 ネイティブですが、写像元の flexiWAN verb がありません。 |
+
+## 検証境界
+
+3つの水準を、本プロジェクトでは常に分けて扱います。
+
+- **開発環境（サンドボックス）**：全クレートの単体／契約／
+  フィクスチャテスト、変換層のプラン形状、抽出した VPP
+  26.06 とピン版数 27.02 daily に対するプラグインのビルドと
+  ライブ制御プレーン確認（バイナリ API 往復、full-sync／
+  no-op／revoke サイクル、カウンタはゼロ）、FRR 構文受理
+  （`vtysh -C`）、コンテナ内での zebra-rs 静的経路適用＋
+  読み戻し、agent↔Node backend のライブ相互接続。
+  サンドボックスには `cap_net_admin`／tap／DPDK が無いため、
+  実転送を要するものは原理的に検証できません——それが
+  次の2水準が存在する理由であり、見落としではありません。
+- **本人の VM**（VirtualBox、Ubuntu 26.04、2026-12-05 から）：
+  Edge Ansible の収束、ピン版数 VPP＋FRR 稼働、backend＋
+  PostgreSQL＋agent の登録と適用。VM の LAN セグメントには
+  まだ対向が無いため、現時点ではトラフィック試験は
+  実行できません。
+- **実機／LAN 対向待ち（Phase 6）**：実トラフィックでの
+  転送・NAT・トンネル、multilink のカウンタ・強制方向・
+  品質駆動の再選択・キャリア断フェイルオーバー、実 NIC
+  での DPDK PMD バインド、FRR ライブ適用＋読み戻し、
+  zebra-rs の OSPF/BGP/ポリシー読み戻しと apt リポジトリ
+  導入、プラグインのスループット（単一グローバル mutex、
+  ML-04 はトラフィックが存在するまで未計測）、実
+  Docker/ntopng と strongSwan 交渉。これは ED-02 とその
+  サブ項目であり、データプレーンの本番主張はこれに
+  掛かっています。
+
+## 既知の制限
+
+[open-items.ja.md](open-items.ja.md)（未決24件）の利用者向け
+部分集合です。ここに無くてあちらにあるものは、手続きや
+提案の帳簿です。
+
+- **本番検証済みのデータプレーンが無い**（ED-02/ML-01）：
+  上記の検証境界を参照。これが最も重い制限です。
+- **配布形態がまだ無い**：インストール媒体・仮想アプライアンス
+  イメージなし（OP-07）、ベアメタル経路なし（OP-08）、
+  デバイスのソフトウェア更新機構なし（OP-09）、本番の
+  秘密情報供給・ローテーションなし（OP-06。管理 Ansible が
+  プレースホルダ秘密情報を拒否するのが現在の下限）、
+  reflexion 自体のデプロイ先は未決定（OP-01）。
+- **VPP はピン留めした daily ビルド**で、27.02 正式後に
+  `fdio/2702` へ移ります（OP-05）。
+- **プレーン間の非対称**は上表のとおり：cradle に multilink
+  操舵なし（ED-08）、VPP 系の outbound QoS スケジューリングは
+  開示のみで未適用、multilink の CLI トランスポートは
+  ピン版数ビルドで ACL 作成・統計リセット不可（ML-06）。
+- **LTE/WiFi は決定によりカーネル委任**：agent はモデム
+  ツールを持ちません（ModemManager/QMI/AT なし、SIM/APN
+  制御なし）。`add-lte` にはその方針自体を回答します。
+  カーネル所有インタフェース向け NetworkManager チャネルは
+  許容され、具体的な必要が生じた時点の項目として登録済み
+  です（AG-11）。
+- **原典挙動からの意識的・記録済みの逸脱**：接続回復
+  ウォッチドッグは前回適用済み設定へのロールバックのみ
+  （netplan/autosense/再起動の段なし）。ヒーリングは
+  opt-in の agent 側エンジンで、原典が AI と呼ぶ backend
+  閾値自動化ではなく、ヒーリング状態は backend の統計変換が
+  保持しないため接続性ダッシュボードに現れません。組織作成は
+  fork の notifications シードを再現しません。IPv6 multilink と
+  ポリシー毎品質オーバーライドは原典に無い拡張です。
+- **未検証の運用面**：実キーでのライブ captcha（BE-01）、
+  SQLite 単体形態の規模運用（BE-05）、Edge Ansible teardown
+  のライブ実行（OP-04）、aikonlee 参照 Ansible の 26.04
+  通し実行（OP-03）、VPP パケットトレースと zebra-rs BGP の
+  ライブデバイス読み取り verb（AG-09）。

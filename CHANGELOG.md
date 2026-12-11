@@ -1,0 +1,190 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
+# Changelog
+
+All notable changes to reflexion are recorded in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and reflexion versions follow [Semantic Versioning](https://semver.org/)
+with the pre-1.0 rules stated in
+[docs/compatibility.md](docs/compatibility.md#versioning). In short: the
+whole stack (backend, frontend, api-client, agent, VPP plugins) carries
+one version and is released together; while the version is `0.x`,
+`MINOR` carries features and may carry breaking changes, and `PATCH`
+carries fixes only. The flexiWAN compatibility version the stack
+presents to its peers (`6.5.1`) and the golden-master revision
+(`6.5.1-reflexion.N`) are separate numbers, defined in the same
+document; a changelog entry states all three when they change.
+
+## How entries are added
+
+- Every change that a user or operator could observe — a feature, a
+  behaviour change, a fixed bug, a removed or deprecated surface, a
+  changed component pin, a changed compatibility claim — gets a bullet
+  under `## [Unreleased]` in the same patch that makes the change,
+  grouped under `Added` / `Changed` / `Deprecated` / `Removed` /
+  `Fixed` / `Security`. Internal refactors with no observable effect
+  need no entry.
+- Entries state facts, not intentions: what changed, for which
+  component, and the verification level when it is less than the
+  reader would assume (for example "rendering verified; live traffic
+  not yet"). The open-items register (`docs/open-items.md`) remains the
+  record of what is *not* done; the changelog does not duplicate it,
+  but a release entry links the register state it shipped with.
+- At release time, `[Unreleased]` becomes
+  `## [X.Y.Z] - YYYY-MM-DD`, a fresh empty `[Unreleased]` is opened
+  above it, and the release entry additionally states: the flexiWAN
+  compatibility version and golden-master revision, the pinned
+  component versions (VPP, FRR, zebra-rs, cradle-rs, database forms —
+  the table in `docs/compatibility.md` is updated to match), any
+  upgrade or migration steps, and any known limitation that changed
+  since the previous release. The git tag is `vX.Y.Z`.
+
+## [Unreleased]
+
+No release of reflexion has been cut yet; the tree carries version
+`0.1.0` in every crate, and that number becomes the first release
+version when it is tagged. What follows is the state of the
+implementation as of 2026-12-11, recorded so the first release entry
+has a factual base. The verification boundary matters throughout:
+the management plane and the agent's control paths are exercised
+live, while edge forwarding under real traffic is Phase 6 work that
+has not happened yet (open item ED-02). See
+[docs/compatibility.md](docs/compatibility.md) for the matrix form of
+this state and `docs/open-items.md` for everything still open.
+
+### Added
+
+- **Management backend** (`backend/`, Apache-2.0): a Rust
+  reimplementation of the flexiManage Northbound REST API against the
+  golden master (`reference/golden-master.yaml`, revision
+  `6.5.1-reflexion.1`: 155 operations, 100 paths, 171 schemas, derived
+  from the aikonlee fork of flexiWAN v6.5.1). All 155 operations are
+  implemented, including the behaviours the upstream OpenAPI does not
+  describe (login at `POST /api/users/login`, the JWT in the
+  `Refresh-JWT` response header, an `APIKEY` header alone not
+  authenticating). The generated OpenAPI document (157 operations,
+  including the two reflexion-only device-channel operations) is
+  diffed against the golden master in CI, with every deviation
+  recorded with a reason in `backend/openapi-deviations.yaml`.
+- **Device channel**: registration at `POST /api/connect/register`,
+  the WebSocket channel (WSS when TLS is configured), the
+  `{entity, message, params}` job vocabulary, the `sync-device`
+  request-set model, and the original agent's zlib+base64 response
+  format (`compressed: 1`, 8192-character chunking) reproduced
+  byte-for-byte in shape. The agent presents protocol version
+  `6.5.1`.
+- **Store**: PostgreSQL with JSONB payloads, or a single-binary form
+  with embedded SQLite (bundled libsqlite3, no host dependency); one
+  `Store` type serves both, and the contract and end-to-end suites
+  pass on both. Operational validation of the SQLite standalone form
+  is still open (BE-05).
+- **Backend TLS**: native HTTPS (axum-server + rustls) with the
+  original's certificate configuration keys; HTTP redirects to HTTPS
+  when certificates are configured, and unreadable certificates fail
+  startup instead of degrading silently.
+- **Management frontend** (`frontend/`, Apache-2.0): one Dioxus
+  codebase for web (wasm) and desktop, consuming the shared
+  api-client crate. Resource screens for the full API surface,
+  per-field editors for the loosely-typed collections (policies,
+  IPsec peers, app identifications, VRRP groups, jobs, app store,
+  invoices) that preserve unmodelled document fields verbatim across
+  an edit, and the three management dashboards (network
+  connectivity, world map, traffic PPS/BPS). The world map is a
+  self-contained coordinate plot with no tile service and no bundled
+  coastline dataset, and says so in the UI. The desktop build is
+  compile-verified in CI; it has not been packaged or run as a
+  desktop application. Mobile is deferred (FE-01).
+- **API client** (`api-client/`, Apache-2.0): a hand-written Rust
+  client with typed methods for all 155 golden-master operations
+  (free-form bodies stay `serde_json::Value`, marked untyped-by-spec
+  in `docs/api-client-coverage.md`).
+- **Edge agent** (`edge/agent/`, AGPL-3.0-or-later): registration and
+  the device channel, the translator from backend request sets to an
+  edge plan, and the sync engine that is the single writer of edge
+  configuration (diff apply with full-sync fallback, rollback to the
+  previous applied configuration, VPP binary-API application, FRR
+  vtysh application, zebra-rs YAML application with readback). The
+  original agent's local Web UI (login/session, Home / Troubleshoot /
+  Advanced, System Checker with safe-scope auto-fix, optional HTTPS
+  in the backend's certificate scheme) and `fwagent` CLI parity are
+  reproduced, as are the `configure` tree's router branches, live
+  `cli` injection, daemon `-c`/`-d` configuration files with
+  per-setting dispositions, and the diagnostics dump. The
+  connection-recovery watchdog rolls back to the previous applied
+  configuration through the sync engine; the original's
+  netplan/autosense/reboot rungs have no equivalent and that
+  deviation is recorded. Applications run in a hybrid form:
+  host-resident for the monitorntop pattern (the agent manages
+  lifecycle and tap wiring; PF_RING/ntopng are the host's), Docker
+  containers for remotevpn-style add-ons. LTE/WiFi interfaces are
+  delegated to the kernel by maintainer decision — the agent carries
+  no modem tooling.
+- **Selectable planes**: control plane FRR (vtysh) or zebra-rs
+  (YANG-shaped YAML); data plane VPP+DPDK (default), VPP+AF_XDP,
+  kernel FIB, or cradle-rs eBPF (which requires zebra-rs). The
+  combination matrix and per-combination status are in
+  `docs/compatibility.md`. Kernel-family rendering covers VXLAN and
+  GRE+xfrm tunnels, IKEv2 through strongSwan, nftables NAT/firewall,
+  and tc HTB QoS. On the VPP planes, QoS classification, DSCP
+  marking and inbound policing are applied, while outbound
+  hierarchical scheduling is counted and disclosed in plan notes
+  rather than applied — upstream VPP has no HQoS equivalent, and
+  re-porting it was examined and declined.
+- **Multilink** (`edge/ml-core/` + `edge/vpp-plugin-multilink/`,
+  AGPL-3.0-or-later): an open reimplementation of flexiWAN's closed
+  fwabf plugin — SLA-threshold eligibility over per-service-class
+  requirement profiles (defaults derived from ITU-T G.1010,
+  replaceable at runtime), hysteresis, best-effort fallback, ICMP
+  quality probing, an fwabf-compatible CLI and binary API. Two
+  deliberate extensions beyond the original: IPv6 multilink (the
+  original is IPv4-only) and per-policy quality-requirement
+  overrides (the original's policy model carries no numeric
+  thresholds). On the kernel plane the same policies steer at route
+  level through agent-owned `ip rule`s and tables (load balancing is
+  ECMP flow hashing, a disclosed semantic difference); on cradle
+  there is no steering surface yet (ED-08). The plugin's control
+  plane, CLI and binary-API round-trips are verified live against
+  VPP 26.06 and the pinned 27.02 daily; packet-level behaviour under
+  traffic is not (ML-01).
+- **LAN-NAT 1:1 plugin** (`edge/vpp-plugin-lannat/`,
+  AGPL-3.0-or-later): the fork-only `nat44_1to1_*` semantics
+  reimplemented as reflexion's own VPP plugin, build- and
+  load-verified against both pinned VPP trees; translation under
+  real traffic is Phase 6.
+- **Application identification**: the original's rule model
+  (destination rules, categories, service classes 0–15, importance)
+  implemented as a classification → DSCP-marking → QoS loop inside
+  reflexion's own machinery, since the original's tagging depends on
+  fork-VPP internals. FQDN rules and some `trafficId` references are
+  counted and disclosed, not expanded.
+- **Link monitors, Edge Loopback, network healing**: three
+  half-built or marketing-named original features completed or
+  scoped honestly — link-monitor definitions delivered to the device
+  and reported in the fork's shapes; Edge Loopback rendered on every
+  plane with the original's OSPF advertisement; healing as an
+  opt-in, policy-driven agent-side engine over quality/link signals
+  with cooldown, attempt limits and audit, repairs only through the
+  sync engine.
+- **Deployment scaffolding**: Edge Ansible for an Ubuntu 26.04 host
+  (first live run on the maintainer's VirtualBox VM, 2026-12-05:
+  pinned VPP and FRR installed and running, backend and agent
+  registered and applying), management Ansible, and the aikonlee
+  reference-environment Ansible. There is no installation media, no
+  virtual-appliance image, no device upgrade mechanism and no
+  production secrets story yet (OP-06 – OP-09), and reflexion's own
+  deployment target is undecided (OP-01).
+- **Licensing layout**: component-wise licenses with one-line SPDX
+  headers — Apache-2.0 for backend/frontend/api-client/ansible/docs,
+  AGPL-3.0-or-later for agent/ml-core/VPP plugins — audited in
+  `LICENSING.md`. Security reports are taken privately
+  (`SECURITY.md`).
+
+### Known limitations at this point
+
+The user-facing subset is summarised in
+[docs/compatibility.md](docs/compatibility.md#known-limitations);
+the full register is `docs/open-items.md` (24 open entries after
+this change). The load-bearing one: **edge forwarding has never
+carried real traffic** — do not treat the data plane as
+production-verified until Phase 6 (ED-02) closes.

@@ -107,6 +107,9 @@ Python のエージェントはそれぞれ大きな依存ツリーのセキュ�
 | `docs/aikonlee-vs-upstream-diff.md` | 基準フォーク（aikonlee v6.5.1）と上流 flexiWAN v6.3.37 の差分 |
 | `docs/auth-verification.md` | 原典バックエンドの認証挙動の実測 |
 | クレートごとの `README.md` | コンポーネント単位の使い方と検証ノート |
+| `docs/compatibility.md` | バージョニング、flexiWAN ベースライン、ピン留め版数、プレーン対応表、既知の制限 |
+| `CHANGELOG.md` | リリースノートと項目規律。初回タグまではプレリリース状態 |
+| `docs/open-items.md` | 先送り・未決・未検証の全登録簿 |
 | `LICENSING.md`、`reference/README.md` | ライセンス配置と参照素材の出所 |
 
 設計文書が現在の仕様であり、`docs/` 配下の調査記録はその

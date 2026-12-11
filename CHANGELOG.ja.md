@@ -1,0 +1,178 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
+# 変更履歴
+
+reflexion の注目すべき変更はすべてこのファイルに記録します。
+英語版 `CHANGELOG.md` が正本で、本書はその日本語版です。
+
+形式は [Keep a Changelog](https://keepachangelog.com/ja/1.1.0/)
+に従い、版数は [Semantic Versioning](https://semver.org/lang/ja/)
+の pre-1.0 規則（[docs/compatibility.ja.md](docs/compatibility.ja.md)
+のバージョニング節）に従います。要点：スタック全体
+（backend、frontend、api-client、agent、VPP プラグイン）は
+1つの版数を持ち一緒にリリースされ、`0.x` の間は `MINOR` が
+機能追加（破壊的変更を含みうる）、`PATCH` が修正のみです。
+相手に提示する flexiWAN 互換版数（`6.5.1`）と golden master
+リビジョン（`6.5.1-reflexion.N`）は別の数字で、同文書に
+定義があります。変更履歴の項目は、変わった時に3つとも
+明記します。
+
+## 項目の追加方法
+
+- 利用者・運用者が観測できる変更——機能、挙動変更、バグ修正、
+  削除・非推奨化された表面、コンポーネントのピン変更、互換性
+  主張の変更——は、その変更を行うパッチの中で
+  `## [Unreleased]` の下に、`Added` / `Changed` / `Deprecated` /
+  `Removed` / `Fixed` / `Security` に分けて1行追加します。
+  観測可能な影響の無い内部リファクタは不要です。
+- 項目は意図ではなく事実を書きます：何が、どのコンポーネントで
+  変わったか。検証水準が読み手の想定より低い場合はそれも
+  （例：「描画検証済み、ライブトラフィックは未」）。
+  「できていないこと」の記録は未決事項登録簿
+  （`docs/open-items.md`）が担い、変更履歴はそれを複製
+  しません。ただしリリース項目は、出荷時点の登録簿状態へ
+  リンクします。
+- リリース時には `[Unreleased]` を `## [X.Y.Z] - YYYY-MM-DD` に
+  変え、その上に新しい空の `[Unreleased]` を開きます。
+  リリース項目は追加で、flexiWAN 互換版数と golden master
+  リビジョン、ピン留めコンポーネント版数（VPP、FRR、zebra-rs、
+  cradle-rs、データベース形態——`docs/compatibility.md` の表を
+  合わせて更新）、アップグレード／移行手順、前リリースから
+  変わった既知の制限を明記します。git タグは `vX.Y.Z` です。
+
+## [Unreleased]
+
+reflexion のリリースはまだ切られていません。全クレートの
+版数は `0.1.0` で、タグを打った時点でこれが初回リリース
+版数になります。以下は 2026-12-11 時点の実装状態で、初回
+リリース項目の事実上の土台として記録するものです。検証境界が
+全体を通じて重要です：管理プレーンと agent の制御経路は
+実地に動かしていますが、エッジの実トラフィック転送は
+Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
+マトリクス形式は [docs/compatibility.ja.md](docs/compatibility.ja.md)、
+未決の全件は `docs/open-items.ja.md` を参照してください。
+
+### Added
+
+- **管理 backend**（`backend/`、Apache-2.0）：golden master
+  （`reference/golden-master.yaml`、リビジョン
+  `6.5.1-reflexion.1`、155操作・100パス・171スキーマ。
+  flexiWAN v6.5.1 の aikonlee fork 由来）に対する flexiManage
+  Northbound REST API の Rust 再実装。全155操作を実装し、上流
+  OpenAPI が記述しない挙動（ログインは `POST /api/users/login`、
+  JWT は `Refresh-JWT` 応答ヘッダ、`APIKEY` ヘッダ単独は認証に
+  ならない）を含みます。生成 OpenAPI（157操作。差の2件は
+  reflexion のデバイスチャネル操作）は CI で golden master と
+  diff し、乖離はすべて理由付きで
+  `backend/openapi-deviations.yaml` に記録します。
+- **デバイスチャネル**：`POST /api/connect/register` での登録、
+  WebSocket チャネル（TLS 設定時は WSS）、`{entity, message,
+  params}` のジョブ語彙、`sync-device` リクエストセットモデル、
+  原典 agent の zlib+base64 応答形式（`compressed: 1`、
+  8192文字チャンク分割）を形状そのままに再現。agent の提示
+  プロトコル版数は `6.5.1`。
+- **ストア**：PostgreSQL＋JSONB、または組み込み SQLite
+  （同梱 libsqlite3、ホスト依存なし）の単一バイナリ形態。
+  1つの `Store` 型が両方を担い、契約・E2E スイートは両方で
+  通過します。SQLite 単体形態の運用検証は未決（BE-05）。
+- **backend TLS**：原典の証明書設定キーによるネイティブ HTTPS
+  （axum-server＋rustls）。証明書設定時は HTTP から HTTPS へ
+  リダイレクトし、読めない証明書は黙って劣化せず起動を
+  失敗させます。
+- **管理 frontend**（`frontend/`、Apache-2.0）：Web（wasm）と
+  デスクトップで1つの Dioxus コードベース。共有 api-client
+  クレートを使用。全 API 表面のリソース画面、緩い型の
+  コレクション（ポリシー、IPsec ピア、アプリ識別、VRRP
+  グループ、ジョブ、app store、請求書）向けフィールド単位
+  エディタ（未モデルフィールドを編集の往復で verbatim に
+  保持）、3つの管理ダッシュボード（ネットワーク接続性、
+  世界地図、トラフィック PPS/BPS）。世界地図はタイル
+  サービスも海岸線データセットも無い自己完結の座標プロットで、
+  UI に明記します。デスクトップビルドは CI でコンパイル
+  確認のみで、梱包・実行は未実施。モバイルは先送り（FE-01）。
+- **API クライアント**（`api-client/`、Apache-2.0）：golden
+  master 全155操作に型付きメソッドを持つ手書き Rust
+  クライアント（自由形式ボディは `serde_json::Value` のまま、
+  `docs/api-client-coverage.md` に untyped-by-spec と明記）。
+- **エッジ agent**（`edge/agent/`、AGPL-3.0-or-later）：登録と
+  デバイスチャネル、backend リクエストセットからエッジプラン
+  への変換層、エッジ設定の単一書き手である sync エンジン
+  （差分適用＋full-sync フォールバック、前回適用済み設定への
+  ロールバック、VPP バイナリ API 適用、FRR vtysh 適用、
+  読み戻し付き zebra-rs YAML 適用）。原典 agent のローカル
+  Web UI（ログイン／セッション、Home / Troubleshoot /
+  Advanced、安全範囲 auto-fix 付き System Checker、backend と
+  同じ証明書方式の任意 HTTPS）と `fwagent` CLI パリティ、
+  `configure` ツリーの router 分岐、ライブ `cli` 注入、
+  設定毎の処分付きデーモン `-c`/`-d` 設定ファイル、診断
+  ダンプを再現。接続回復ウォッチドッグは sync エンジン経由で
+  前回適用済み設定へロールバックします（原典の
+  netplan/autosense/再起動の段に相当物は無く、逸脱として
+  記録）。applications はハイブリッド形態：monitorntop 型は
+  ホスト常駐（agent はライフサイクルと tap 配線、PF_RING/
+  ntopng はホスト側）、remotevpn 型アドオンは Docker
+  コンテナ。LTE/WiFi インタフェースは本人の決定でカーネル
+  委任——agent はモデムツールを持ちません。
+- **選択式プレーン**：制御プレーンは FRR（vtysh）または
+  zebra-rs（YANG 形状 YAML）。データプレーンは VPP+DPDK
+  （既定）、VPP+AF_XDP、カーネル FIB、cradle-rs eBPF
+  （zebra-rs 必須）。組み合わせマトリクスと組み合わせ毎の
+  状態は `docs/compatibility.ja.md` にあります。カーネル系
+  描画は VXLAN、GRE+xfrm トンネル、strongSwan 経由 IKEv2、
+  nftables NAT/firewall、tc HTB QoS をカバー。VPP 系では QoS
+  分類・DSCP マーキング・inbound ポリシングを適用し、
+  outbound 階層スケジューリングは適用せずプラン注記に計数・
+  開示します——上流 VPP に HQoS 相当が無く、再移植は検討の
+  上で見送りました。
+- **multilink**（`edge/ml-core/`＋`edge/vpp-plugin-multilink/`、
+  AGPL-3.0-or-later）：flexiWAN の非公開 fwabf プラグインの
+  オープンな再実装——サービスクラス毎要件プロファイル
+  （既定値は ITU-T G.1010 由来、実行時差し替え可能）に対する
+  SLA 閾値適格性、ヒステリシス、best-effort フォールバック、
+  ICMP 品質プローブ、fwabf 互換 CLI とバイナリ API。原典に
+  無い意図的な拡張が2つ：IPv6 multilink（原典は IPv4 のみ）と
+  ポリシー毎品質要件オーバーライド（原典のポリシーモデルに
+  数値閾値が無い）。カーネルプレーンでは同じポリシーが
+  agent 専有 `ip rule`／テーブルで経路レベル操舵されます
+  （load balancing は ECMP フローハッシュ、意味差を開示）。
+  cradle には操舵面がまだありません（ED-08）。プラグインの
+  制御プレーン・CLI・バイナリ API 往復は VPP 26.06 とピン
+  版数 27.02 daily に対してライブ確認済み、実トラフィック
+  下のパケット挙動は未（ML-01）。
+- **LAN-NAT 1:1 プラグイン**（`edge/vpp-plugin-lannat/`、
+  AGPL-3.0-or-later）：fork 専用の `nat44_1to1_*` 意味論を
+  自前 VPP プラグインとして再実装。両ピン版数 VPP ツリーで
+  ビルド＋ロード確認済み、実トラフィック下の変換は Phase 6。
+- **アプリケーション識別**：原典のルールモデル（宛先規則、
+  カテゴリ、サービスクラス0〜15、重要度）を、原典のタグ付けが
+  fork VPP 内部属性依存のため、reflexion 自前の機械の中の
+  分類→DSCP マーキング→QoS ループとして実装。FQDN ルールと
+  一部の `trafficId` 参照は展開せず計数・開示します。
+- **リンクモニタ、Edge Loopback、ネットワークヒーリング**：
+  半構築またはマーケティング名の原典機能3件を補完・正直に
+  スコープ——リンクモニタ定義をデバイスへ配信し fork の形状で
+  報告、Edge Loopback を全プレーンで原典の OSPF 広告付きで
+  描画、ヒーリングは品質／リンク信号に対する opt-in・
+  ポリシー駆動の agent 側エンジン（クールダウン、試行上限、
+  監査付き、修復は sync エンジン経由のみ）。
+- **デプロイの足場**：Ubuntu 26.04 ホスト向け Edge Ansible
+  （本人の VirtualBox VM で 2026-12-05 に初回実地：ピン版数
+  VPP と FRR が稼働、backend と agent が登録・適用）、管理
+  Ansible、aikonlee 参照環境 Ansible。インストール媒体、
+  仮想アプライアンスイメージ、デバイス更新機構、本番の
+  秘密情報運用はまだ無く（OP-06〜OP-09）、reflexion 自体の
+  デプロイ先は未決定（OP-01）。
+- **ライセンス配置**：SPDX 1行ヘッダ付きのコンポーネント毎
+  ライセンス——backend/frontend/api-client/ansible/docs は
+  Apache-2.0、agent/ml-core/VPP プラグインは
+  AGPL-3.0-or-later。監査は `LICENSING.md`。セキュリティ報告は
+  非公開で受けます（`SECURITY.md`）。
+
+### 現時点の既知の制限
+
+利用者向け部分集合は
+[docs/compatibility.ja.md](docs/compatibility.ja.md#既知の制限)
+に要約し、全登録簿は `docs/open-items.ja.md` です（本変更後
+未決24件）。重いのは1つ：**エッジ転送は実トラフィックを
+一度も運んでいません**——Phase 6（ED-02）が閉じるまで
+データプレーンを本番検証済みと扱わないでください。
