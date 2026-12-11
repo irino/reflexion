@@ -140,6 +140,14 @@ certificate is configured (see 1.1), or, with default
 settings, `http://localhost:3000`.
 On the web build the session persists in browser local storage.
 
+![Management frontend login screen](images/frontend-login.png)
+
+*The login screen. The screenshots in this guide are captures
+of a local demo stack with fictional data (an invented
+organization, devices and addresses), taken at a 1440×900
+viewport; they show the screens as built, not a production
+deployment.*
+
 The backend does not serve the frontend dist — there is no
 static-file serving in it. Host the built dist with your own
 static server, and add that server's origin to the backend's
@@ -402,6 +410,27 @@ status badges. It has six pages:
   frontend first, as the original requires. Both actions ask
   for confirmation on a separate page before they run.
 
+![Agent local UI home page](images/agent-home.png)
+
+*Home: device information, registration state and service
+pills (demo capture; on this host the systemd units are not
+installed, which the pills report as such).*
+
+![Agent local UI system checker](images/agent-system-checker.png)
+
+*System Checker: Passed / Warning / Failed lines, with a Fix
+button on the lines that offer a safe fix.*
+
+![Agent local UI troubleshoot page](images/agent-troubleshoot.png)
+
+*Troubleshoot: unit journals with a line count and filter,
+plus the all-logs download.*
+
+![Agent local UI advanced page](images/agent-advanced.png)
+
+*Advanced: the System Services table and the danger zone
+(clear configuration / reset device).*
+
 Access control: set an admin password with the
 `REFLEXION_UI_PASSWORD` environment variable or a `ui-password`
 file in the state directory. The UI then serves a login form
@@ -410,7 +439,14 @@ session cookie (HttpOnly, 12-hour sessions, Logout in the
 topbar), and unauthenticated requests redirect to the login
 page. **With no password set, the UI binds the loopback
 interface only and skips the login** — it is never served
-unauthenticated on a LAN address. `--bind` / `--port` (default
+unauthenticated on a LAN address.
+
+![Agent local UI login page](images/agent-login.png)
+
+*The local UI login (user `admin`, the configured admin
+password).*
+
+`--bind` / `--port` (default
 8080) override the listen address; a non-loopback `--bind`
 without a password is refused back to loopback. The UI speaks
 plain HTTP by default: on a LAN, treat it as a setup tool on a
@@ -478,6 +514,38 @@ Troubleshoot). The screens the code implements:
   save, free-form subtrees (for example a QoS policy's
   outbound/inbound objects) are edited as JSON inside the form,
   and the raw-JSON document view remains available.
+
+The screens below are demo-data captures (see the note in
+1.2): a fictional organization with seven branch edges.
+
+![Organization summary](images/frontend-summary.png)
+
+*Summary: device and tunnel counters for the organization.*
+
+![Device list](images/frontend-devices.png)
+
+*Devices: approval and connection state per device.*
+
+![Network connectivity dashboard](images/frontend-connectivity.png)
+
+*Network connectivity: devices with their link-monitor
+internet access, and the tunnels between them.*
+
+![World map dashboard](images/frontend-world-map.png)
+
+*World map: devices plotted by stored coordinates on the
+equirectangular coordinate plot; devices without coordinates
+are listed below it.*
+
+![Traffic PPS/BPS dashboard](images/frontend-traffic.png)
+
+*Traffic PPS/BPS: aggregate receive/transmit rates across
+all devices, from the stored statistics.*
+
+![Path selection policy editor](images/frontend-policy-editor.png)
+
+*The per-field editor for a path selection policy, with its
+rules; the raw-JSON view remains one click away.*
 
 ### 4.1 Path selection and quality-based routing
 

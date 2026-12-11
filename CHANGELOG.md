@@ -179,12 +179,17 @@ this state and `docs/open-items.md` for everything still open.
   AGPL-3.0-or-later for agent/ml-core/VPP plugins — audited in
   `LICENSING.md`. Security reports are taken privately
   (`SECURITY.md`).
+- **Documentation screenshots** (`docs/images/`): a twelve-screen
+  capture set of the management frontend and the agent local UI at
+  a consistent 1440×900 viewport, referenced from the user guide
+  (EN+JA). Captured against a local demo stack with fictional data
+  only; the guide states this where the images appear.
 
 ### Known limitations at this point
 
 The user-facing subset is summarised in
 [docs/compatibility.md](docs/compatibility.md#known-limitations);
-the full register is `docs/open-items.md` (24 open entries after
+the full register is `docs/open-items.md` (23 open entries after
 this change). The load-bearing one: **edge forwarding has never
 carried real traffic** — do not treat the data plane as
 production-verified until Phase 6 (ED-02) closes.

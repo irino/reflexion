@@ -137,6 +137,13 @@ dx serve --platform web        # Web ビルド
 Web ビルドではセッションはブラウザのローカルストレージに
 保持されます。
 
+![管理フロントエンドのログイン画面](images/frontend-login.png)
+
+*ログイン画面。本ガイドのスクリーンショットは、架空の
+データ（作り物の組織・デバイス・アドレス）を入れたローカル
+デモスタックを 1440×900 のビューポートで撮影したものです。
+本番配備ではなく、ビルドされた画面そのものを示します。*
+
 バックエンドはフロントエンドの dist を配信しません —
 静的ファイル配信の機能自体がありません。ビルドした dist は
 自分で用意した静的サーバで配信し、そのサーバのオリジンを
@@ -397,6 +404,27 @@ ignored リクエスト一覧）、このエージェントにないものを
   デバイスを削除してください）を備えます。どちらの操作も
   実行前に別の確認ページを挟みます。
 
+![agent ローカル UI の Home ページ](images/agent-home.png)
+
+*Home: デバイス情報、登録状態、サービスのピル（デモ撮影。
+このホストでは systemd ユニットが未導入のため、ピルは
+その通りに表示しています）。*
+
+![agent ローカル UI の System Checker](images/agent-system-checker.png)
+
+*System Checker: Passed／Warning／Failed の行と、安全な
+修正がある行の Fix ボタン。*
+
+![agent ローカル UI の Troubleshoot ページ](images/agent-troubleshoot.png)
+
+*Troubleshoot: 行数とフィルタ付きのユニットジャーナルと、
+全ログのダウンロード。*
+
+![agent ローカル UI の Advanced ページ](images/agent-advanced.png)
+
+*Advanced: System Services 表と危険ゾーン（設定クリア／
+デバイスリセット）。*
+
 アクセス制御: 管理パスワードは環境変数
 `REFLEXION_UI_PASSWORD` か状態ディレクトリの `ui-password`
 ファイルで設定します。設定時は `/login` にログインフォーム
@@ -405,7 +433,14 @@ ignored リクエスト一覧）、このエージェントにないものを
 未認証のリクエストはログインページへリダイレクトします。
 **パスワード未設定の場合、UI はループバックインタフェース
 にだけ bind し、ログインも省きます** — LAN アドレスで無認証
-に晒すことは決してしません。`--bind`／`--port`（既定 8080）
+に晒すことは決してしません。
+
+![agent ローカル UI のログインページ](images/agent-login.png)
+
+*ローカル UI のログイン（ユーザ `admin`、設定した管理
+パスワード）。*
+
+`--bind`／`--port`（既定 8080）
 で待ち受け先を変更できますが、パスワードなしの非ループ
 バック `--bind` はループバックへ戻されます。UI は既定で
 平文 HTTP です。LAN では（原典の管理ネットワークのような）
@@ -469,6 +504,37 @@ App Store、Troubleshoot）。コードが実装している画面は
   部分木（QoS ポリシーの outbound／inbound など）は
   フォーム内の JSON として編集し、raw JSON のドキュメント
   表示も残ります。
+
+以下の画面はデモデータの撮影です（1.2 の注記参照）。
+架空の組織に7つの拠点エッジがある状態です。
+
+![組織サマリー](images/frontend-summary.png)
+
+*Summary: 組織のデバイスとトンネルのカウンタ。*
+
+![デバイス一覧](images/frontend-devices.png)
+
+*Devices: デバイス毎の承認と接続状態。*
+
+![ネットワーク接続性ダッシュボード](images/frontend-connectivity.png)
+
+*ネットワーク接続性: リンクモニタのインターネットアクセス
+付きのデバイスと、その間のトンネル。*
+
+![世界地図ダッシュボード](images/frontend-world-map.png)
+
+*世界地図: 保存された座標を等距円筒の座標プロットに描画。
+座標の無いデバイスは下に一覧表示されます。*
+
+![トラフィック PPS/BPS ダッシュボード](images/frontend-traffic.png)
+
+*トラフィック PPS/BPS: 保存された統計から集計した全
+デバイスの受信／送信レート。*
+
+![パス選択ポリシーのエディタ](images/frontend-policy-editor.png)
+
+*パス選択ポリシーのフィールド単位エディタとそのルール。
+raw JSON 表示は1クリックで切り替えられます。*
 
 ### 4.1 パス選択と品質ベースルーティング
 
