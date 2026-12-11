@@ -207,6 +207,7 @@ async fn agent_registers_connects_and_applies() {
         server: base_url.clone(),
         machine_name: "e2e-edge".to_string(),
         state_dir: state_dir.path().to_path_buf(),
+        machine_id_override: None,
     };
     let identity = reflexion_agent::client::register(&agent_config, &registration_token)
         .await
@@ -343,6 +344,7 @@ async fn queued_lte_reset_is_delivered_on_connect() {
         server: base_url.clone(),
         machine_name: "e2e-lte".to_string(),
         state_dir: state_dir.path().to_path_buf(),
+        machine_id_override: None,
     };
     let identity = reflexion_agent::client::register(&agent_config, &registration_token)
         .await

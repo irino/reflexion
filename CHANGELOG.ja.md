@@ -174,6 +174,19 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
   ローカルデモスタックに対する撮影で、ガイドの該当箇所に
   その旨を明記しています。
 
+### Fixed
+
+- **backend e2e テストのビルド**（`backend/tests/agent_e2e.rs`）：
+  2か所の `AgentConfig` 構築に `machine_id_override: None` を
+  渡すようになりました。このフィールドはパッチ57（AG-07）で
+  追加されましたが、agent のみの変更では backend ゲートが
+  走らなかったため、CI が捕まえるまでテストターゲットが
+  コンパイル不能でした。pre-commit フックは今後、パス依存先が
+  変わったときにも依存側クレートのゲートを走らせ
+  （backend は api-client/agent/ml-core、frontend は
+  api-client、agent は ml-core の変更で）、backend の CI
+  ワークフローも `edge/ml-core/**` で起動します。
+
 ### 現時点の既知の制限
 
 利用者向け部分集合は

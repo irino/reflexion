@@ -6,6 +6,17 @@
 #   cargo test
 #   cargo doc (warnings denied)
 #
+# A crate's gate also runs when a crate it depends on (by path)
+# changes, because a dependency's API change can break the dependent
+# crate's targets without touching its files: backend dev-depends on
+# api-client and edge/agent, frontend depends on api-client, and
+# edge/agent depends on edge/ml-core (so ml-core also reaches the
+# backend gate through the agent). Patch 57 added
+# AgentConfig::machine_id_override and only the agent gate ran; the
+# backend e2e test that constructs AgentConfig stopped compiling and
+# CI caught it later. The dependency edges below exist so that class
+# of break fails here instead.
+#
 # Enable once per clone:
 #   git config core.hooksPath .githooks
 #
@@ -26,8 +37,27 @@ run_gate() {
         && RUSTDOCFLAGS="-D warnings" cargo doc --no-deps)
 }
 
-for crate in frontend api-client backend; do
+# touched <path-prefix>: true when a staged file is under it.
+touched() {
     case "$staged" in
-        *"$crate/"*) run_gate "$crate" ;;
+        *"$1/"*) return 0 ;;
+        *) return 1 ;;
     esac
-done
+}
+
+if touched frontend || touched api-client; then
+    run_gate frontend
+fi
+if touched api-client; then
+    run_gate api-client
+fi
+if touched backend || touched api-client || touched edge/agent \
+    || touched edge/ml-core; then
+    run_gate backend
+fi
+if touched edge/agent || touched edge/ml-core; then
+    run_gate edge/agent
+fi
+if touched edge/ml-core; then
+    run_gate edge/ml-core
+fi

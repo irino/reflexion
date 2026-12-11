@@ -185,6 +185,18 @@ this state and `docs/open-items.md` for everything still open.
   (EN+JA). Captured against a local demo stack with fictional data
   only; the guide states this where the images appear.
 
+### Fixed
+
+- **Backend e2e test build** (`backend/tests/agent_e2e.rs`): the two
+  `AgentConfig` constructions now pass `machine_id_override: None`.
+  The field was added in patch 57 (AG-07) and the backend gate did
+  not run for that agent-only change, so the test target stopped
+  compiling until CI caught it. The pre-commit hook now runs a
+  crate's gate when a path dependency changes (backend on
+  api-client/agent/ml-core, frontend on api-client, agent on
+  ml-core), and the backend CI workflow also triggers on
+  `edge/ml-core/**`.
+
 ### Known limitations at this point
 
 The user-facing subset is summarised in
