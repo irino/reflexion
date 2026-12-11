@@ -476,3 +476,81 @@ fieldset.editor-row > legend {
     font-weight: 600;
     color: var(--muted);
 }
+
+/* ---------- dashboards (FE-05) ---------- */
+
+.note {
+    color: var(--muted);
+    font-size: 0.9rem;
+}
+
+svg.world-map,
+svg.chart {
+    display: block;
+    width: 100%;
+    max-width: 56rem;
+    height: auto;
+    border: 1px solid var(--border);
+    border-radius: 0.5rem;
+    background: var(--surface);
+}
+
+.map-bg {
+    fill: #eef4f9;
+}
+
+.graticule {
+    stroke: #c9d8e4;
+    stroke-width: 0.7;
+}
+
+.graticule.strong {
+    stroke: #9db8cc;
+    stroke-width: 1.1;
+}
+
+.marker {
+    fill: #ffffff;
+    stroke: var(--muted);
+    stroke-width: 1.6;
+}
+
+.marker.connected {
+    fill: var(--accent);
+    stroke: var(--accent-hover);
+}
+
+.gridline {
+    stroke: var(--border-soft);
+    stroke-width: 1;
+}
+
+.axis-label {
+    fill: var(--muted);
+    font-size: 11px;
+}
+
+.chart-line {
+    fill: none;
+    stroke-width: 1.8;
+}
+
+.chart-line.rx {
+    stroke: var(--accent);
+}
+
+.chart-line.tx {
+    stroke: #d97706;
+}
+
+.legend {
+    font-weight: 600;
+}
+
+.legend.rx {
+    color: var(--accent);
+}
+
+.legend.tx {
+    color: #d97706;
+}

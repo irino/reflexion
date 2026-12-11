@@ -10,12 +10,34 @@ use serde::{Deserialize, Serialize};
 ///
 /// Golden master schema: `DeviceStatistics`. The schema declares a
 /// single property, `status`, as a free-form object and no
-/// `required` list; the payload is therefore kept as untyped JSON.
+/// `required` list; the per-device statistics rows the backend
+/// actually serves (`queryDeviceStats`) additionally carry the
+/// rate fields below — the same shape the golden master's
+/// `TunnelStatistics` example documents — so those are typed here
+/// for the traffic dashboard, all optional.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct DeviceStatistics {
     /// Free-form status object reported for the device.
     #[serde(default)]
     pub status: Option<serde_json::Value>,
+    /// Sample time (Unix seconds), on rate rows.
+    #[serde(default)]
+    pub time: Option<i64>,
+    /// Interface the row aggregates (`"All"` when summed).
+    #[serde(default)]
+    pub interface: Option<String>,
+    /// Received bytes per second, on rate rows.
+    #[serde(default)]
+    pub rx_bps: Option<f64>,
+    /// Transmitted bytes per second, on rate rows.
+    #[serde(default)]
+    pub tx_bps: Option<f64>,
+    /// Received packets per second, on rate rows.
+    #[serde(default)]
+    pub rx_pps: Option<f64>,
+    /// Transmitted packets per second, on rate rows.
+    #[serde(default)]
+    pub tx_pps: Option<f64>,
 }
 
 /// A tunnel between two devices, as returned by
@@ -381,6 +403,22 @@ mod tests {
 
         let empty: DeviceStatistics = serde_json::from_str("{}").unwrap();
         assert_eq!(empty.status, None);
+        assert_eq!(empty.rx_bps, None);
+    }
+
+    #[test]
+    fn device_statistics_parses_backend_rate_row() {
+        // The row shape the backend's per-device statistics
+        // aggregation serves (the traffic dashboard's input).
+        let parsed: DeviceStatistics = serde_json::from_str(
+            r#"{"time":1596904500,"interface":"All","rx_bps":1102.5,
+                "tx_bps":1319.25,"rx_pps":6.0,"tx_pps":7.5}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.time, Some(1596904500));
+        assert_eq!(parsed.interface.as_deref(), Some("All"));
+        assert_eq!(parsed.rx_bps, Some(1102.5));
+        assert_eq!(parsed.tx_pps, Some(7.5));
     }
 
     #[test]

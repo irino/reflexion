@@ -431,9 +431,19 @@ HTTPS のみ（ブラウザは `https://…` を開く）、片方のみ・
 ## 4. 管理ワークフロー
 
 フロントエンドのサイドバーは原典 flexiWAN の UI に倣って
-います（Home、Account、Users、Inventory、Traffic
-Optimization、Security、High-Availability、App Store、
-Troubleshoot）。コードが実装している画面は次の通りです。
+います（Home、Dashboards、Account、Users、Inventory、
+Traffic Optimization、Security、High-Availability、
+App Store、Troubleshoot）。コードが実装している画面は
+次の通りです。
+
+- **ダッシュボード** — ネットワーク接続性（各デバイスの
+  承認／接続状態、報告がある場合のリンクモニタの
+  インターネットアクセス、デバイス間のトンネル）、世界地図
+  （保存された座標を経緯線付きの座標プロットに描画。地図
+  タイルは読み込まず、座標の無いデバイスはプロットの下に
+  一覧表示）、トラフィック PPS/BPS（保存されたデバイス毎
+  統計から全デバイスの受信／送信レートを集計。バイト
+  レートは B/s と表示）。
 
 - **アカウントと組織** — アカウント選択。組織の一覧、作成、
   デフォルト組織の選択、削除。メンバー（一覧、招待、除去）。

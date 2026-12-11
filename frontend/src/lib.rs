@@ -20,8 +20,11 @@
 //! - [`editor`] — the per-field editors for the loosely-typed
 //!   collections (field specs from the golden master, draft editing
 //!   that preserves unmodelled fields).
+//! - [`dashboard`] — the management dashboards' pure logic
+//!   (world-map projection, traffic-chart scaling/downsampling).
 
 pub mod app;
+pub mod dashboard;
 pub mod editor;
 pub mod session;
 

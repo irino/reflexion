@@ -438,9 +438,19 @@ configured.
 ## 4. The management workflow
 
 The frontend's sidebar follows the original flexiWAN UI
-(Home, Account, Users, Inventory, Traffic Optimization,
-Security, High-Availability, App Store, Troubleshoot). The
-screens the code implements:
+(Home, Dashboards, Account, Users, Inventory, Traffic
+Optimization, Security, High-Availability, App Store,
+Troubleshoot). The screens the code implements:
+
+- **Dashboards** — network connectivity (each device's
+  approval/connection state, its link-monitor internet
+  access when reported, and the tunnels between devices);
+  the world map (devices plotted by their stored coordinates
+  on a coordinate plot with a graticule — no map tiles are
+  loaded, and devices without coordinates are listed below
+  the plot); and traffic PPS/BPS (aggregate receive/transmit
+  rates across all devices, from the stored per-device
+  statistics; byte rates are labelled B/s).
 
 - **Accounts and organizations** — account selection;
   organization list, creation, default-organization selection,

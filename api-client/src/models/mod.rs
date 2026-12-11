@@ -213,6 +213,12 @@ pub struct Device {
     /// backend.
     #[serde(default, rename = "isConnected")]
     pub is_connected: Option<bool>,
+    /// Geographic coordinates `[latitude, longitude]`, if set
+    /// (the world-map dashboard plots these). The fork seeds them
+    /// from GeoIP at registration and the operator can replace
+    /// them through `PUT /api/devices/{id}/coords`.
+    #[serde(default)]
+    pub coords: Option<Vec<f64>>,
 }
 
 #[cfg(test)]
@@ -332,6 +338,7 @@ mod tests {
             "org": "65f0000000000000000000bb",
             "isApproved": true,
             "isConnected": false,
+            "coords": [35.68, 139.69],
             "deviceToken": "not-modelled",
             "versions": {"agent": "6.5.1"}
         }"#;
@@ -340,5 +347,7 @@ mod tests {
         assert_eq!(device.name, "edge-1");
         assert_eq!(device.is_approved, Some(true));
         assert_eq!(device.is_connected, Some(false));
+        assert_eq!(device.coords, Some(vec![35.68, 139.69]));
+        assert_eq!(sparse.coords, None);
     }
 }

@@ -5,7 +5,9 @@
 //! backend's OpenAPI:
 //!
 //! - login, registration and e-mail verification,
-//! - an organization summary (dashboard counters),
+//! - an organization summary (dashboard counters) and the three
+//!   management dashboards (network connectivity, world map,
+//!   traffic PPS/BPS — see [`crate::dashboard`]),
 //! - the device list, a device detail view with configuration,
 //!   status, health, statistics and static routes, device approval,
 //!   configuration apply and deletion,
@@ -26,6 +28,7 @@
 //! the slice is a reference client for checking backend compatibility, and
 //! deep links are not a requirement yet.
 
+use crate::dashboard::{self, ChartArea, TrafficPoint};
 use crate::editor::{self, Collection, FieldKind, FieldSpec, PathSeg, WriteMode};
 use crate::session::{default_store, Session};
 use dioxus::prelude::*;
@@ -54,6 +57,12 @@ enum View {
     Tunnels,
     /// Organization summary dashboard.
     Summary,
+    /// Network connectivity dashboard.
+    Connectivity,
+    /// World map dashboard.
+    WorldMap,
+    /// Traffic PPS/BPS dashboard.
+    Traffic,
     /// Account list.
     Accounts,
     /// API access token list.
@@ -400,8 +409,8 @@ fn LoginScreen(session: Signal<Option<Session>>) -> Element {
 /// Traffic Optimization, Security, High-Availability, App Store,
 /// Troubleshoot), the signed-in user with the logout action at the
 /// bottom, and the current view in the content area. The official
-/// Dashboards and About groups have no screens in this client, so
-/// they are omitted rather than shown empty.
+/// About group has no screen in this client, so it is omitted
+/// rather than shown empty.
 #[component]
 fn Shell(session: Signal<Option<Session>>, active: Session) -> Element {
     let view = use_context_provider(|| Signal::new(View::Devices));
@@ -420,6 +429,12 @@ fn Shell(session: Signal<Option<Session>>, active: Session) -> Element {
                     div { class: "nav-group",
                         h3 { class: "nav-group-title", "Home" }
                         NavButton { view, target: View::Summary, label: "Summary" }
+                    }
+                    div { class: "nav-group",
+                        h3 { class: "nav-group-title", "Dashboards" }
+                        NavButton { view, target: View::Connectivity, label: "Network connectivity" }
+                        NavButton { view, target: View::WorldMap, label: "World map" }
+                        NavButton { view, target: View::Traffic, label: "Traffic PPS/BPS" }
                     }
                     div { class: "nav-group",
                         h3 { class: "nav-group-title", "Account" }
@@ -485,6 +500,11 @@ fn Shell(session: Signal<Option<Session>>, active: Session) -> Element {
                 View::Members => rsx! { MemberList { session, active: active.clone() } },
                 View::Tunnels => rsx! { TunnelList { session, active: active.clone() } },
                 View::Summary => rsx! { SummaryScreen { session, active: active.clone() } },
+                View::Connectivity => rsx! {
+                    ConnectivityScreen { session, active: active.clone() }
+                },
+                View::WorldMap => rsx! { WorldMapScreen { session, active: active.clone() } },
+                View::Traffic => rsx! { TrafficScreen { session, active: active.clone() } },
                 View::Accounts => rsx! { AccountList { session, active: active.clone() } },
                 View::AccessTokens => rsx! {
                     AccessTokenScreen { session, active: active.clone() }
@@ -1931,6 +1951,442 @@ fn SummaryScreen(session: Signal<Option<Session>>, active: Session) -> Element {
                         }
                     }
                 }
+            },
+        }
+    }
+}
+
+/// Dashboard: network connectivity — every device with its
+/// approval/connection state and link-monitor internet access
+/// (when reported), plus the tunnels between devices.
+///
+/// Data sources are the existing reads only: the device
+/// documents (`GET /api/devices`, untyped so the per-interface
+/// `internetAccess` values are visible) and the tunnel list.
+/// Healing state is not presented here: it rides in the agents'
+/// statistics entries, which the backend's stored-statistics
+/// conversion does not retain, so no API read carries it.
+#[component]
+fn ConnectivityScreen(session: Signal<Option<Session>>, active: Session) -> Element {
+    let view = use_context::<Signal<View>>();
+    let mut view = view;
+    let client = client_for(&active);
+    let data = use_resource(move || {
+        let mut client = client.clone();
+        async move {
+            let devices = client.list_values("/api/devices").await?;
+            let tunnels = client
+                .list_tunnels(None, None, None, None, None, None, None)
+                .await?;
+            Ok::<_, ApiError>((devices, tunnels))
+        }
+    });
+    expire_session_on_auth_error(session, data);
+
+    rsx! {
+        h2 { "Network connectivity" }
+        match &*data.read() {
+            None => rsx! { p { "Loading..." } },
+            Some(Err(problem)) => rsx! { p { class: "error", "{problem}" } },
+            Some(Ok((devices, tunnels))) => {
+                let connected = devices
+                    .iter()
+                    .filter(|device| {
+                        device.get("isConnected").and_then(Value::as_bool) == Some(true)
+                    })
+                    .count();
+                let active_tunnels = tunnels
+                    .iter()
+                    .filter(|tunnel| tunnel.is_active == Some(true))
+                    .count();
+                rsx! {
+                    p {
+                        "{connected} of {devices.len()} devices connected; "
+                        "{active_tunnels} of {tunnels.len()} tunnels active."
+                    }
+                    h3 { "Devices" }
+                    if devices.is_empty() {
+                        p { "No devices yet." }
+                    } else {
+                        table {
+                            thead {
+                                tr {
+                                    th { "Name" }
+                                    th { "Site" }
+                                    th { "Approved" }
+                                    th { "Connected" }
+                                    th { "Internet access" }
+                                }
+                            }
+                            tbody {
+                                for device in devices.iter() {
+                                    tr {
+                                        key: "{doc_id(device).unwrap_or_default()}",
+                                        td {
+                                            if let Some(id) = doc_id(device) {
+                                                a {
+                                                    href: "#",
+                                                    onclick: move |event: MouseEvent| {
+                                                        event.prevent_default();
+                                                        view.set(View::DeviceDetail(id.clone()));
+                                                    },
+                                                    {doc_title(device)}
+                                                }
+                                            } else {
+                                                {doc_title(device)}
+                                            }
+                                        }
+                                        td { {doc_str(device, &["site"]).unwrap_or_default()} }
+                                        td {
+                                            {yes_no(
+                                                device.get("isApproved").and_then(Value::as_bool),
+                                            )}
+                                        }
+                                        td {
+                                            {yes_no(
+                                                device.get("isConnected").and_then(Value::as_bool),
+                                            )}
+                                        }
+                                        td {
+                                            {match dashboard::internet_access(device) {
+                                                Some(true) => "yes",
+                                                Some(false) => "no",
+                                                None => "unknown",
+                                            }}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        p { class: "note",
+                            "Internet access is the link monitor's report; "
+                            "\"unknown\" means no interface has reported it."
+                        }
+                    }
+                    h3 { "Tunnels" }
+                    if tunnels.is_empty() {
+                        p { "No tunnels." }
+                    } else {
+                        table {
+                            thead {
+                                tr {
+                                    th { "Number" }
+                                    th { "Device A" }
+                                    th { "Device B" }
+                                    th { "Status" }
+                                    th { "Active" }
+                                }
+                            }
+                            tbody {
+                                for tunnel in tunnels.iter() {
+                                    tr {
+                                        key: "{tunnel.id}",
+                                        td {
+                                            {tunnel
+                                                .num
+                                                .map(|num| num.to_string())
+                                                .unwrap_or_default()}
+                                        }
+                                        td { {dashboard::endpoint_name(tunnel.device_a.as_ref())} }
+                                        td { {dashboard::endpoint_name(tunnel.device_b.as_ref())} }
+                                        td { {tunnel.tunnel_status.clone().unwrap_or_default()} }
+                                        td { {yes_no(tunnel.is_active)} }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Dashboard: world map — devices plotted by their stored
+/// `coords` (`[latitude, longitude]`) on a self-contained
+/// equirectangular coordinate plot (graticule + markers; no
+/// tile service, no bundled coastline). Devices without valid
+/// coordinates are listed below the plot, never omitted.
+#[component]
+fn WorldMapScreen(session: Signal<Option<Session>>, active: Session) -> Element {
+    let client = client_for(&active);
+    let devices = use_resource(move || {
+        let mut client = client.clone();
+        async move { client.list_devices().await }
+    });
+    expire_session_on_auth_error(session, devices);
+
+    // Graticule every 30 degrees; equator and prime meridian
+    // are drawn stronger.
+    let mut graticule: Vec<(f64, f64, f64, f64, bool)> = Vec::new();
+    for longitude in (-150..=150).step_by(30) {
+        let (x, _) = dashboard::project(0.0, longitude as f64, 720.0, 360.0);
+        graticule.push((x, 0.0, x, 360.0, longitude == 0));
+    }
+    for latitude in (-60..=60).step_by(30) {
+        let (_, y) = dashboard::project(latitude as f64, 0.0, 720.0, 360.0);
+        graticule.push((0.0, y, 720.0, y, latitude == 0));
+    }
+
+    rsx! {
+        h2 { "World map" }
+        match &*devices.read() {
+            None => rsx! { p { "Loading..." } },
+            Some(Err(problem)) => rsx! { p { class: "error", "{problem}" } },
+            Some(Ok(list)) => {
+                let plotted: Vec<_> = list
+                    .iter()
+                    .filter_map(|device| {
+                        dashboard::valid_coords(device.coords.as_deref())
+                            .map(|coords| (device, coords))
+                    })
+                    .collect();
+                let unplotted: Vec<_> = list
+                    .iter()
+                    .filter(|device| {
+                        dashboard::valid_coords(device.coords.as_deref()).is_none()
+                    })
+                    .collect();
+                rsx! {
+                    p { class: "note",
+                        "Coordinate plot (equirectangular): longitude across, "
+                        "latitude down, graticule every 30 degrees. No map "
+                        "tiles or coastline data are loaded."
+                    }
+                    svg {
+                        class: "world-map",
+                        view_box: "0 0 720 360",
+                        role: "img",
+                        rect { class: "map-bg", x: "0", y: "0", width: "720", height: "360" }
+                        for (x1, y1, x2, y2, strong) in graticule.iter() {
+                            line {
+                                class: if *strong { "graticule strong" } else { "graticule" },
+                                x1: "{x1:.1}",
+                                y1: "{y1:.1}",
+                                x2: "{x2:.1}",
+                                y2: "{y2:.1}",
+                            }
+                        }
+                        for (device, (latitude, longitude)) in plotted.iter() {
+                            {
+                                let (x, y) =
+                                    dashboard::project(*latitude, *longitude, 720.0, 360.0);
+                                rsx! {
+                                    circle {
+                                        key: "{device.id}",
+                                        class: if device.is_connected == Some(true) {
+                                            "marker connected"
+                                        } else {
+                                            "marker"
+                                        },
+                                        cx: "{x:.1}",
+                                        cy: "{y:.1}",
+                                        r: "5",
+                                        title {
+                                            "{device.name} ({latitude:.2}, {longitude:.2})"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    p {
+                        "{plotted.len()} of {list.len()} devices plotted "
+                        "(filled markers are connected)."
+                    }
+                    if !unplotted.is_empty() {
+                        h3 { "Devices without coordinates" }
+                        table {
+                            thead {
+                                tr {
+                                    th { "Name" }
+                                    th { "Site" }
+                                    th { "Connected" }
+                                }
+                            }
+                            tbody {
+                                for device in unplotted.iter() {
+                                    tr {
+                                        key: "{device.id}",
+                                        td { "{device.name}" }
+                                        td { {device.site.clone().unwrap_or_default()} }
+                                        td { {yes_no(device.is_connected)} }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One traffic chart: inline SVG with two rate lines (receive
+/// and transmit), gridlines and formatted axis labels. All
+/// scaling is [`crate::dashboard`] pure logic.
+#[component]
+fn TrafficChart(title: &'static str, points: Vec<TrafficPoint>, packets: bool) -> Element {
+    let area = ChartArea {
+        width: 720.0,
+        height: 240.0,
+        pad_left: 72.0,
+        pad_right: 12.0,
+        pad_top: 12.0,
+        pad_bottom: 28.0,
+    };
+    let peak = points
+        .iter()
+        .map(|point| point.rx.max(point.tx))
+        .fold(0.0_f64, f64::max);
+    let y_max = dashboard::nice_max(peak);
+    let ticks = dashboard::axis_ticks(y_max, 4);
+    let format = if packets {
+        dashboard::format_packet_rate
+    } else {
+        dashboard::format_byte_rate
+    };
+    let rx_line = dashboard::polyline_points(&points, true, &area, y_max);
+    let tx_line = dashboard::polyline_points(&points, false, &area, y_max);
+    let latest = points.last().copied();
+    let time_labels: Vec<(f64, String)> = if points.is_empty() {
+        Vec::new()
+    } else {
+        let first = points.first().unwrap();
+        let middle = &points[points.len() / 2];
+        let last = points.last().unwrap();
+        vec![
+            (area.left(), dashboard::format_time_hhmm(first.time)),
+            (
+                (area.left() + area.right()) / 2.0,
+                dashboard::format_time_hhmm(middle.time),
+            ),
+            (area.right(), dashboard::format_time_hhmm(last.time)),
+        ]
+    };
+
+    rsx! {
+        h3 { "{title}" }
+        if points.is_empty() {
+            p { "No statistics samples yet." }
+        } else {
+            svg {
+                class: "chart",
+                view_box: "0 0 720 240",
+                role: "img",
+                for tick in ticks.iter() {
+                    line {
+                        class: "gridline",
+                        x1: "{area.left():.1}",
+                        y1: "{area.y(*tick, y_max):.1}",
+                        x2: "{area.right():.1}",
+                        y2: "{area.y(*tick, y_max):.1}",
+                    }
+                    text {
+                        class: "axis-label",
+                        x: "{area.left() - 6.0:.1}",
+                        y: "{area.y(*tick, y_max) + 4.0:.1}",
+                        text_anchor: "end",
+                        {format(*tick)}
+                    }
+                }
+                polyline { class: "chart-line rx", points: "{rx_line}" }
+                polyline { class: "chart-line tx", points: "{tx_line}" }
+                for (x, label) in time_labels.iter() {
+                    text {
+                        class: "axis-label",
+                        x: "{x:.1}",
+                        y: "{area.height - 8.0:.1}",
+                        text_anchor: "middle",
+                        "{label}"
+                    }
+                }
+            }
+            if let Some(latest) = latest {
+                p { class: "note",
+                    span { class: "legend rx", "Receive" }
+                    " {format(latest.rx)} · "
+                    span { class: "legend tx", "Transmit" }
+                    " {format(latest.tx)} (latest sample, UTC times)"
+                }
+            }
+        }
+    }
+}
+
+/// Dashboard: traffic PPS/BPS — aggregate receive/transmit
+/// rates across all devices, from each device's stored
+/// statistics series (`GET /api/devices/{id}/statistics`, the
+/// backend's per-interface rate aggregation). Byte rates are
+/// labelled B/s: the backend's `rx_bps`/`tx_bps` are bytes per
+/// second despite the name.
+#[component]
+fn TrafficScreen(session: Signal<Option<Session>>, active: Session) -> Element {
+    let client = client_for(&active);
+    let data = use_resource(move || {
+        let mut client = client.clone();
+        async move {
+            let devices = client.list_devices().await?;
+            let mut byte_series: Vec<Vec<TrafficPoint>> = Vec::new();
+            let mut packet_series: Vec<Vec<TrafficPoint>> = Vec::new();
+            let mut failed = 0usize;
+            for device in &devices {
+                match client
+                    .get_device_statistics(&device.id, None, None, None, None)
+                    .await
+                {
+                    Ok(rows) => {
+                        byte_series.push(
+                            rows.iter()
+                                .filter_map(|row| {
+                                    Some(TrafficPoint {
+                                        time: row.time?,
+                                        rx: row.rx_bps.unwrap_or(0.0),
+                                        tx: row.tx_bps.unwrap_or(0.0),
+                                    })
+                                })
+                                .collect(),
+                        );
+                        packet_series.push(
+                            rows.iter()
+                                .filter_map(|row| {
+                                    Some(TrafficPoint {
+                                        time: row.time?,
+                                        rx: row.rx_pps.unwrap_or(0.0),
+                                        tx: row.tx_pps.unwrap_or(0.0),
+                                    })
+                                })
+                                .collect(),
+                        );
+                    }
+                    Err(_) => failed += 1,
+                }
+            }
+            Ok::<_, ApiError>((
+                dashboard::downsample(&dashboard::aggregate_series(&byte_series), 120),
+                dashboard::downsample(&dashboard::aggregate_series(&packet_series), 120),
+                devices.len(),
+                failed,
+            ))
+        }
+    });
+    expire_session_on_auth_error(session, data);
+
+    rsx! {
+        h2 { "Traffic PPS/BPS" }
+        match &*data.read() {
+            None => rsx! { p { "Loading..." } },
+            Some(Err(problem)) => rsx! { p { class: "error", "{problem}" } },
+            Some(Ok((bytes, packets, device_count, failed))) => rsx! {
+                p {
+                    "Aggregate across {device_count} devices"
+                    if *failed > 0 {
+                        " ({failed} devices' statistics could not be read)"
+                    }
+                    "."
+                }
+                TrafficChart { title: "Bytes per second", points: bytes.clone(), packets: false }
+                TrafficChart { title: "Packets per second", points: packets.clone(), packets: true }
             },
         }
     }

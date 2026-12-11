@@ -19,7 +19,13 @@ OpenAPI (91 paths):
 - Registration and e-mail verification (`/api/users/register`,
   `/api/users/verify-account`)
 - Summary dashboard (device / tunnel counters of the default
-  organization)
+  organization) and the three management dashboards: network
+  connectivity (device connection state, link-monitor internet
+  access, tunnels), world map (devices plotted by their stored
+  coordinates on a self-contained equirectangular coordinate
+  plot — no tile service, no bundled coastline; devices without
+  coordinates are listed) and traffic PPS/BPS (aggregate
+  receive/transmit rate charts as inline SVG)
 - Device list and detail view: approval, configuration apply,
   deletion, static routes (list / add / delete) and JSON views of
   configuration, status, health, statistics, tunnels and logs
@@ -46,7 +52,7 @@ OpenAPI (91 paths):
 Navigation is in-memory state, not a router.
 
 The presentation follows the official flexiWAN management UI: a dark
-sidebar groups the screens (Home, Account, Users, Inventory, Traffic
+sidebar groups the screens (Home, Dashboards, Account, Users, Inventory, Traffic
 Optimization, Security, High-Availability, App Store, Troubleshoot)
 next to the content area, and the login screen is a centered card.
 Styling lives in the single dependency-free stylesheet

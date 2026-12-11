@@ -184,6 +184,25 @@ several upstream endpoints that fail their own validation).
   stricter than the backend's acceptance: required markers
   are shown, saving is always attempted, and backend errors
   surface as-is.
+- The management dashboards (FE-05) are three screens over
+  existing reads only: network connectivity (device documents
+  plus the tunnel list; per-interface `internetAccess` from
+  the link monitor when reported), the world map (device
+  `coords` on a self-contained equirectangular coordinate
+  plot — no tile service and no bundled coastline dataset,
+  so the plot is an honest graticule with markers, and
+  devices without valid coordinates are listed), and traffic
+  PPS/BPS (per-device stored-statistics series aggregated
+  client-side into inline-SVG rate charts; the backend's
+  `rx_bps`/`tx_bps` are byte rates and are labelled B/s).
+  Projection, aggregation, downsampling and axis scaling are
+  pure functions in `frontend/src/dashboard.rs`, unit-tested
+  on the host. Healing state is not presented: it rides in
+  the agents' statistics entries, which the backend's
+  stored-statistics conversion does not retain, so no API
+  read carries it. The api-client gained the two shapes the
+  dashboards genuinely need: `Device.coords` and the rate
+  fields on `DeviceStatistics` rows.
 
 ## 4. agent (`edge/agent/`, AGPL-3.0-or-later)
 
