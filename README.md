@@ -114,6 +114,7 @@ content.
 | `docs/compatibility.md` | Versioning, the flexiWAN baseline, pinned component versions, the plane matrix, known limitations |
 | `docs/sqlite-standalone.md` | Measured fleet-size ceiling of the embedded SQLite store form, and when to migrate to PostgreSQL |
 | `CHANGELOG.md` | Release notes and the entry discipline; the pre-release state until the first tag |
+| `docs/phase6-validation-runbook.md` | Phase 6 real-traffic validation: lab topology, ordered test procedures P6-01–P6-21, evidence and results recording |
 | `docs/open-items.md` | The register of everything deferred, undecided or not yet validated |
 | `LICENSING.md`, `reference/README.md` | License layout and the provenance of the reference material |
 

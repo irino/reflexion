@@ -110,6 +110,7 @@ Python のエージェントはそれぞれ大きな依存ツリーのセキュ�
 | `docs/compatibility.md` | バージョニング、flexiWAN ベースライン、ピン留め版数、プレーン対応表、既知の制限 |
 | `docs/sqlite-standalone.md` | SQLite 組み込みストア形態の実測フリート規模上限と、PostgreSQL へ移行すべき時点 |
 | `CHANGELOG.md` | リリースノートと項目規律。初回タグまではプレリリース状態 |
+| `docs/phase6-validation-runbook.ja.md` | Phase 6 実トラフィック検証：ラボトポロジ、順序付きテスト手順 P6-01〜P6-21、証拠と結果記録 |
 | `docs/open-items.md` | 先送り・未決・未検証の全登録簿 |
 | `LICENSING.md`、`reference/README.md` | ライセンス配置と参照素材の出所 |
 

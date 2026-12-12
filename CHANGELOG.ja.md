@@ -54,6 +54,13 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Added
 
+- **Phase 6 検証ランブック**（`docs/phase6-validation-runbook.ja.md`、
+  日英、パッチ81）：保守者の VirtualBox ラボ向けの順序付き実
+  トラフィックテスト手順（P6-01〜P6-21）。トポロジとアドレス計画、
+  合否基準、採取ヘルパー（`scripts/phase6-evidence.sh`）付きの証拠
+  規律、安全／スナップショット点、結果記録テンプレートを含み、
+  実機待ち登録簿項目の全件をカバーします。準備のみで、Phase 6 の
+  実行はまだ無く、検証主張は変わりません。
 - **管理 backend**（`backend/`、Apache-2.0）：golden master
   （`reference/golden-master.yaml`、リビジョン
   `6.5.1-reflexion.1`、155操作・100パス・171スキーマ。

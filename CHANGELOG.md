@@ -55,6 +55,14 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Added
 
+- **Phase 6 validation runbook** (`docs/phase6-validation-runbook.md`,
+  EN+JA, patch 81): the ordered real-traffic test procedures
+  (P6-01–P6-21) for the maintainer's VirtualBox lab — topology and
+  addressing plan, pass/fail criteria, evidence discipline with a
+  capture helper (`scripts/phase6-evidence.sh`), safety/snapshot
+  points, and a results-recording template — covering every
+  real-machine-pending register item. Preparation only: no Phase 6
+  run has happened yet, and no verification claim changes.
 - **Management backend** (`backend/`, Apache-2.0): a Rust
   reimplementation of the flexiManage Northbound REST API against the
   golden master (`reference/golden-master.yaml`, revision

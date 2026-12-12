@@ -235,7 +235,7 @@ the VM, **ED-02**.
 - Still missing: (1) `get-device-packet-traces` on a VPP dataplane — the verb now answers `err("packet traces not implemented")` there (non-VPP planes keep `[]`); a real implementation needs a live-VPP-verified trace add/show/clear sequence (node names unverified) and an async/out-of-band collection design, because the trace wait cannot run inside the synchronous channel handler. (2) `get-bgp-status` on the zebra-rs plane — still `{}`; no verified vtyctl show-bgp surface exists in this repository, and none will be fabricated. (3) The LTE/WiFi verbs: **decided by design** (AG-08 kernel delegation, patch 58) — not a remainder. `get-lte-info` / `get-wifi-info` keep the backend's no-modem shapes permanently (generic kernel interface state remains available through the ordinary interface reads), and `reset-lte` / `modify-lte-pin` fail naming the policy instead of implying missing hardware.
 - Evidence: `edge/agent/src/sysinfo.rs` live-read collectors and their parser tests; `edge/agent/src/client.rs` dispatch and the rewritten `runtime_reads_answer_the_empty_shapes` handler test; `backend/src/generic.rs` device sub-resource routes (`device_logs`, `device_traces`, …).
 - Why deferred: Phase 3 closed the *backend* side of these operations against the fork's shapes; the agent-side collection was left as stubs. Patch 38 closed the half that is collectable from the host today; the remainder each waits on something outside the agent (a live VPP, a zebra-rs surface).
-- Unblocks: For traces, a Phase 6 live-VPP session to verify the trace sequence plus an out-of-band collection design; for zebra-rs BGP, a verified vtyctl show-bgp surface (Phase 6). For LTE/WiFi, nothing — decided by design in AG-08.
+- Unblocks: For traces, a Phase 6 live-VPP session to verify the trace sequence plus an out-of-band collection design; for zebra-rs BGP, a verified vtyctl show-bgp surface (Phase 6). For LTE/WiFi, nothing — decided by design in AG-08. Runbook: [phase6-validation-runbook.md](phase6-validation-runbook.md) P6-15 step 3 (BGP surface) and P6-16 (trace sequence) — surface capture only; neither half closes without the implementation.
 - Confidence: high.
 
 ### AG-11 — NetworkManager channel for kernel-owned interfaces (future candidate)
@@ -269,7 +269,7 @@ the VM, **ED-02**.
     (see Appendix note) and the dataplane-traffic parts above remain undone.
 - Evidence: `README.md` Project status — "What remains is Phase 6: verification on real hardware / a real VM — actual traffic through the multilink node, DPDK on physical NICs, the Edge Ansible run end to end"; `docs/user-guide.md` §5.3; phase5-design §9/§10; PLAN §5.38 "verification on real hardware is Phase 6", §5.52 (FRR vtysh cross-check not performed), multilink D3/D4 notes (traffic injection blocked; "leftovers handed to real hardware: forwarding and counter verification under real traffic, real-NIC/DPDK forwarding, real traffic over tunnel loopbacks, failover on carrier down").
 - Why deferred: Sandbox cannot do tap/DPDK/real-NIC traffic; the user's VM work only started 2026-12-05 and its LAN segment has no peer yet.
-- Unblocks: A LAN peer (second VM/host on the internal network), `vm-nic` PCI passthrough config, and Phase 6 run time.
+- Unblocks: A LAN peer (second VM/host on the internal network), `vm-nic` PCI passthrough config, and Phase 6 run time. Runbook: [phase6-validation-runbook.md](phase6-validation-runbook.md) P6-01–P6-13 (topology in section 1).
 - Confidence: high for a–g; ED-02h = needs coordinator check (how much of the 2026-12-05 run closes it).
 
 ### ED-04 — zebra-rs targets: only a static route ever verified live (the one-document apply + readback is implemented)
@@ -284,7 +284,7 @@ the VM, **ED-02**.
   apply fails (unit-verified with a fake runner, incl. the mismatch case).
 - Evidence: PLAN §5.50 "cross-checking the YAML form on real hardware… is Phase 6"; §5.52 + phase5-design §12.2 (static route applied + read back in a 26.04 container; "readback is required, because the apply exit code alone cannot decide the result"); phase5-design §11.7 "cross-checking on real hardware is Phase 6"; patch 39 (`realtarget.rs` `exec_zebra`).
 - Why deferred: Container verification was the Muse-side limit; full readback needs the VM.
-- Unblocks: ED-02f — a `--plane zebrars` run on the VM exercising OSPF/BGP/prefix/policy YAML.
+- Unblocks: ED-02f — a `--plane zebrars` run on the VM exercising OSPF/BGP/prefix/policy YAML. Runbook: [phase6-validation-runbook.md](phase6-validation-runbook.md) P6-15.
 - Confidence: high.
 
 ### ED-05 — zebra-rs apt-repo: end-to-end `apt` install on a real VM not yet confirmed
@@ -293,7 +293,7 @@ the VM, **ED-02**.
   been run end-to-end by apt on a real VM.
 - Evidence: PLAN §5.52 "an end-to-end apt run on a real VM is a Phase 6 leftover"; phase5-design §12.2 same.
 - Why deferred: Sandbox proxy limitation.
-- Unblocks: One Edge Ansible run with `edge_control_plane=zebrars` on the VM.
+- Unblocks: One Edge Ansible run with `edge_control_plane=zebrars` on the VM. Runbook: [phase6-validation-runbook.md](phase6-validation-runbook.md) P6-14.
 - Confidence: high.
 
 ### ED-08 — Cradle dataplane: verb wiring is done (patch 62); multilink steering has no cradle form
@@ -345,7 +345,7 @@ the VM, **ED-02**.
   apply+readback cycle is not recorded in the sources inspected.
 - Evidence: PLAN §5.52 "the FRR-side vtysh cross-check has not been performed (…Podman cannot be used in this VM)"; alignment record of `vtysh -C` exit-0-only verification.
 - Why deferred: Capability limits in sandbox; VM Phase 6 just started.
-- Unblocks: One apply of a translator-generated OSPF+static config on the VM's FRR with readback.
+- Unblocks: One apply of a translator-generated OSPF+static config on the VM's FRR with readback. Runbook: [phase6-validation-runbook.md](phase6-validation-runbook.md) P6-11.
 - Confidence: needs coordinator check.
 
 ---
@@ -369,7 +369,7 @@ the VM, **ED-02**.
   against extracted VPP 26.06 and pinned 27.02 in the sandbox — with all counters at 0.
 - Evidence: PLAN D3 note ("traffic injection is blocked in this sandbox… leftovers handed to real hardware"), D4/D5 notes ("all that remains is the real-traffic verification on the user's VM, shared with the main body of D4 (including counter movement and quality-driven re-selection)"); `edge/vpp-plugin-multilink/README.md` (~108–114); multilink design status header (said "D5 open" until patch 22 corrected it).
 - Why deferred: Traffic injection is impossible in the sandbox (see ED-02b).
-- Unblocks: ED-02 VM setup with two interfaces/links and a traffic generator or peer.
+- Unblocks: ED-02 VM setup with two interfaces/links and a traffic generator or peer. Runbook: [phase6-validation-runbook.md](phase6-validation-runbook.md) P6-08/P6-09.
 - Confidence: high.
 
 ### ML-04 — Plugin data path uses a single global mutex (recorded simplification)
@@ -378,7 +378,7 @@ the VM, **ED-02**.
   until ML-01 traffic exists).
 - Evidence: `docs/internal-design.md` §7 — "a recorded simplification of the design's per-worker sharding (design section 4, D3 notes)"; PLAN D3 note (same, with revisit condition "revisit if multicore throughput becomes a problem").
 - Why deferred: Simplicity/safety for D3; revisit only if multicore throughput becomes a problem.
-- Unblocks: ML-01 performance results showing contention.
+- Unblocks: ML-01 performance results showing contention. Runbook: [phase6-validation-runbook.md](phase6-validation-runbook.md) P6-10 (observation during ML-01).
 - Confidence: high.
 
 ### ML-06 — CLI transport cannot create ACLs / reset stats on this VPP build (binary API is the only full path)
@@ -410,7 +410,7 @@ the VM, **ED-02**.
   mongod start); teardown.yml was syntax-checked only.
 - Evidence: PLAN §5.14 verification results; §5.22 residual list — "an end-to-end run of setup-26.04.yml on a real host, a live run of teardown.yml" (still listed as residual there; no later PLAN section closes it).
 - Why deferred: 24.04 run sufficed to rebuild the live-interop environment (§5.22).
-- Unblocks: One real-host (or fresh VM) run of each. Note: this is the *Node reference* env, not reflexion itself — low product value unless the interop rig is rebuilt on 26.04.
+- Unblocks: One real-host (or fresh VM) run of each. Note: this is the *Node reference* env, not reflexion itself — low product value unless the interop rig is rebuilt on 26.04. Runbook: [phase6-validation-runbook.md](phase6-validation-runbook.md) P6-20 step 2.
 - Confidence: high.
 
 ### OP-04 — Edge Ansible teardown.yml live run not recorded
@@ -418,7 +418,7 @@ the VM, **ED-02**.
   first live run on 2026-12-05, producing patches 15/16; teardown is not mentioned).
 - Evidence: PLAN 2026-12-05 patch-15/16 section (setup only); `ansible/edge/README.md` verification-status section (rewritten in patch 22 after the first live run; teardown itself still has no live run).
 - Why deferred: Setup verification took priority in the first VM run.
-- Unblocks: Running teardown on the VM after Phase 6 testing.
+- Unblocks: Running teardown on the VM after Phase 6 testing. Runbook: [phase6-validation-runbook.md](phase6-validation-runbook.md) P6-21.
 - Confidence: needs coordinator check.
 
 ### OP-05 — VPP pin is a master daily; switch to fdio/2702 on the 27.02 release is future work
@@ -449,7 +449,7 @@ the VM, **ED-02**.
 - Missing: The agent half is done: an `upgdSched` schedule carrying `version` + `sha256` queues the original's `upgrade-device-sw` job with the checksum pinned over the authenticated device channel (the trust anchor; a reflexion protocol extension — the fork's params carry only `version`), the agent downloads the edge tarball at the scheduled time with jitter, refuses checksum mismatches and unforced downgrades, swaps the versioned install layout, and the launcher systemd starts it through health-gates the new binary on its backend reconnect, rolling back to `previous` on crash-on-start or reconnect timeout. Attempts/outcomes are audited (`upgrade.json`, local UI, stats reply, device document). The agent/backend compatibility window is documented (compatibility doc: same `0.MINOR` freely, one minor apart during migration, never more; MAJOR terms after 1.0.0). What remains: (1) host-OS upgrade (`upgrade-linux-sw` is a named refusal on the agent; the original documents scheduled/host-OS upgrades), and (2) the first live device upgrade and a forced-rollback drill — verification so far is a local fake release server plus launcher fixtures, no real device has upgraded.
 - Evidence: patch 79 tests (happy-path swap, checksum-mismatch and downgrade refusals, crash-on-start and reconnect-timeout rollbacks, scheduled-time jitter; backend job-queue contract test); fork `applyUpgrade.js` for the original trigger shape; user guide section 5.4.
 - Why deferred: Host-OS upgrade is a separate, heavier mechanism (distro upgrade on a forwarding appliance) and was split off by the maintainer's decision; the live run shares Phase 6.
-- Unblocks: Phase 6 for the live upgrade + rollback drill; a host-OS upgrade design (package source, reboot orchestration, dataplane restore) for the rest.
+- Unblocks: Phase 6 for the live upgrade + rollback drill; a host-OS upgrade design (package source, reboot orchestration, dataplane restore) for the rest. Runbook: [phase6-validation-runbook.md](phase6-validation-runbook.md) P6-19.
 - Confidence: high.
 
 ## Appendix — Resolved / not open (mentioned as pending in older text, later completed)
