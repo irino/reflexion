@@ -57,8 +57,11 @@ The two settings every install must make:
   URL (default `sqlite://reflexion.db`) selects the embedded
   SQLite form.
 - **Secrets** — `USER_SECRET_KEY` and `DEVICE_SECRET_KEY` sign
-  the user and device tokens. Set real values; the built-in
-  defaults are development placeholders.
+  the user and device tokens. Either set real values, or leave
+  them unset and the backend generates strong ones on first
+  boot (see "Token secrets and rotation" below). The built-in
+  defaults are public development placeholders, and the
+  backend refuses to start if one is configured explicitly.
 - **TLS (optional)** — `HTTPS_CERT` and `HTTPS_CERT_KEY`
   (keys `httpsCert` / `httpsCertKey`) name the PEM certificate
   (chain) and private-key files for the HTTPS listener, the
@@ -114,6 +117,75 @@ the playbook configure the same binary the same way. (The
 Ansible trees under `reference/` install the *original Node*
 backends; they are kept as the compatibility reference, not
 as the deployment route for reflexion itself.)
+
+#### Token secrets and rotation
+
+The two token secrets resolve at startup, before anything
+binds, in this precedence order: environment variable, JSON
+overlay value, generated-secrets file, and — only under the
+explicit development flag — the placeholder.
+
+- **Provided.** Set `USER_SECRET_KEY` / `DEVICE_SECRET_KEY`
+  (or the `userTokenSecretKey` / `deviceTokenSecretKey`
+  overlay keys) to real random values. This is the
+  management-Ansible route: the playbook asserts real values
+  and renders them into its mode-0600 EnvironmentFile, and
+  the backend then never touches a secrets file.
+- **Generated.** Leave a secret unset (or empty) and the
+  backend generates 32 random bytes from the OS RNG on first
+  boot and persists it to the secrets file, mode **0600**;
+  later boots load it back, so tokens survive restarts. The
+  file is `reflexion-secrets.json` next to the SQLite
+  database file, or in the working directory for the
+  PostgreSQL form; `REFLEXION_SECRETS_FILE` (key
+  `secretsFile`) overrides the path. Back the file up with
+  the database: losing it means a fresh secret is generated
+  and every token signed with the old one stops verifying.
+  A secrets file readable by group/other (mode wider than
+  0600) refuses startup rather than being silently tightened
+  — the secret may already have been exposed, so the choice
+  between `chmod 600` and rotation is the operator's.
+- **Placeholder refusal.** Configuring either secret — or a
+  rotation slot below — to the built-in placeholder
+  `CHANGE_ME_IN_PRODUCTION` fails startup with the variable
+  named. The only bypass is `ALLOW_DEVELOPMENT_SECRETS=true`
+  (key `allowDevelopmentSecrets`), for local development
+  only; the `NODE_ENV` profile deliberately cannot carry
+  this meaning, because it defaults to `development`.
+
+**Rotation.** Each secret has a previous-key slot,
+`USER_SECRET_KEY_PREVIOUS` / `DEVICE_SECRET_KEY_PREVIOUS`.
+While a slot is set, tokens signed with the previous secret
+still verify and new tokens are signed with the current
+secret:
+
+1. Set the `*_PREVIOUS` variable to the outgoing value and
+   the main variable to a fresh random value; restart.
+2. Wait out the outstanding tokens. User refresh tokens live
+   7 days by default (`userRefreshTokenExpiration`), so a
+   week covers every session. Device registration tokens do
+   not expire: wait until every outstanding one has been
+   used, or reissue/delete them to shorten the window.
+   Already-registered devices are unaffected either way —
+   the device channel compares the stored device token, it
+   does not re-verify its signature.
+3. Unset the `*_PREVIOUS` variable and restart. From then on
+   only the new secret verifies.
+
+On the Ansible route the same procedure runs through the
+`reflexion_user_secret_key_previous` /
+`reflexion_device_secret_key_previous` variables (see
+`ansible/management/README.md`). On the generated route,
+copy the current value out of the secrets file into the
+`*_PREVIOUS` environment variable (through a mode-0600
+environment file, not a command line), delete that entry
+from the secrets file, and restart — the backend generates
+the new current secret while the old one verifies from the
+slot; then wait and drop the slot as above. If a secret is
+believed compromised, skip the waiting step: drop the slot
+(or never set it) and accept that outstanding tokens of
+that family stop verifying — users log in again, unused
+registration tokens must be reissued.
 
 ### 1.2 Frontend
 

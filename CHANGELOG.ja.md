@@ -187,11 +187,31 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
   api-client、agent は ml-core の変更で）、backend の CI
   ワークフローも `edge/ml-core/**` で起動します。
 
+### Security
+
+- **本番トークン秘密鍵の供給**（backend、OP-06）：backend は
+  `USER_SECRET_KEY` / `DEVICE_SECRET_KEY`（またはローテーション
+  スロット）が公開の開発用プレースホルダに明示設定されていると
+  起動を拒否します。唯一の回避は専用フラグ
+  `ALLOW_DEVELOPMENT_SECRETS=true` です。未設定の秘密鍵は初回
+  起動時に OS の乱数生成器から生成され、SQLite データベースの
+  隣の `reflexion-secrets.json` にモード 0600 で永続化されます
+  （パスは `REFLEXION_SECRETS_FILE` で変更可）。環境変数と
+  オーバーレイの値が優先し、両方の秘密鍵が供給されていれば
+  ファイルには触れないため、管理 Ansible 経路は不変です。
+  group/other が読める秘密鍵ファイルは起動を拒否します。
+  ローテーションには前任キー用スロット
+  （`USER_SECRET_KEY_PREVIOUS` / `DEVICE_SECRET_KEY_PREVIOUS`、
+  管理 Ansible では `reflexion_*_secret_key_previous`）が付き、
+  前任の秘密鍵で署名されたトークンは検証でき続け、新しい
+  トークンは現行の秘密鍵で署名されます。手順はユーザーガイド
+  §1.1 にあります。
+
 ### 現時点の既知の制限
 
 利用者向け部分集合は
 [docs/compatibility.ja.md](docs/compatibility.ja.md#既知の制限)
 に要約し、全登録簿は `docs/open-items.ja.md` です（本変更後
-未決23件）。重いのは1つ：**エッジ転送は実トラフィックを
+未決22件）。重いのは1つ：**エッジ転送は実トラフィックを
 一度も運んでいません**——Phase 6（ED-02）が閉じるまで
 データプレーンを本番検証済みと扱わないでください。

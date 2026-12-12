@@ -197,11 +197,32 @@ this state and `docs/open-items.md` for everything still open.
   ml-core), and the backend CI workflow also triggers on
   `edge/ml-core/**`.
 
+### Security
+
+- **Production token-secret provisioning** (backend, OP-06): the
+  backend refuses to start when `USER_SECRET_KEY` /
+  `DEVICE_SECRET_KEY` (or a rotation slot) is explicitly
+  configured to the public development placeholder — the only
+  bypass is the dedicated `ALLOW_DEVELOPMENT_SECRETS=true` flag.
+  A secret left unset is generated from the OS RNG on first boot
+  and persisted mode-0600 in `reflexion-secrets.json` next to
+  the SQLite database (path overridable via
+  `REFLEXION_SECRETS_FILE`); environment and overlay values take
+  precedence, and the file is untouched when both secrets are
+  provided, so the management-Ansible route is unchanged. A
+  group/other-readable secrets file refuses startup. Rotation
+  gains previous-key slots (`USER_SECRET_KEY_PREVIOUS` /
+  `DEVICE_SECRET_KEY_PREVIOUS`, wired through the management
+  Ansible as `reflexion_*_secret_key_previous`): tokens signed
+  with the previous secret keep verifying while new tokens are
+  signed with the current one. Procedure in the user guide
+  §1.1.
+
 ### Known limitations at this point
 
 The user-facing subset is summarised in
 [docs/compatibility.md](docs/compatibility.md#known-limitations);
-the full register is `docs/open-items.md` (23 open entries after
+the full register is `docs/open-items.md` (22 open entries after
 this change). The load-bearing one: **edge forwarding has never
 carried real traffic** — do not treat the data plane as
 production-verified until Phase 6 (ED-02) closes.

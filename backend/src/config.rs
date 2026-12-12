@@ -35,9 +35,21 @@
 //! The effective captcha policy mirrors the fork's
 //! `getClientConfig()`: captcha counts as enforced when the profile
 //! is production *or* `captchaEnforced` is set.
+//!
+//! Token secrets (`userTokenSecretKey` / `deviceTokenSecretKey`)
+//! keep the Node backends' placeholder defaults at this layer so
+//! the loader stays a faithful `configs.js` twin, but the binary
+//! never serves with them: `secrets::resolve` runs at startup
+//! (OP-06) and refuses an explicitly configured placeholder,
+//! generates and persists a strong secret for an unset one, and
+//! honours the previous-key slots
+//! (`userTokenSecretKeyPrevious` / `deviceTokenSecretKeyPrevious`)
+//! that rotation verifies against. Which keys the operator set
+//! explicitly (overlay file or environment) is therefore tracked
+//! alongside the merged values.
 
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Dedicated environment variable names that do not follow the
 /// generic UPPER_SNAKE_CASE rule, taken from both `configs.js`
@@ -45,6 +57,9 @@ use std::collections::HashMap;
 const ENV_ALIASES: &[(&str, &str)] = &[
     ("userTokenSecretKey", "USER_SECRET_KEY"),
     ("deviceTokenSecretKey", "DEVICE_SECRET_KEY"),
+    ("userTokenSecretKeyPrevious", "USER_SECRET_KEY_PREVIOUS"),
+    ("deviceTokenSecretKeyPrevious", "DEVICE_SECRET_KEY_PREVIOUS"),
+    ("secretsFile", "REFLEXION_SECRETS_FILE"),
     ("agentBroker", "AGENT_BROKER_URL"),
     ("corsWhiteList", "CORS_WHITELIST"),
     ("restServerUrl", "REST_SERVER_URL"),
@@ -76,10 +91,42 @@ fn generic_env_name(key: &str) -> String {
 /// The merged configuration: defaults, overlaid with the JSON file
 /// (default section, then the active profile's section), overlaid
 /// with environment variables.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Config {
     values: Map<String, Value>,
     profile: String,
+    /// Keys the operator set explicitly, via the JSON overlay or
+    /// the environment (as opposed to the built-in defaults).
+    /// `secrets::resolve` needs the distinction: an explicitly
+    /// configured placeholder secret is a startup refusal, an
+    /// unset one is generated and persisted.
+    explicit: HashSet<String>,
+}
+
+/// Keys whose values must never appear in a debug rendering.
+const REDACTED_KEYS: &[&str] = &[
+    "userTokenSecretKey",
+    "deviceTokenSecretKey",
+    "userTokenSecretKeyPrevious",
+    "deviceTokenSecretKeyPrevious",
+    "captchaKey",
+    "mailerPassword",
+];
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut values = self.values.clone();
+        for key in REDACTED_KEYS {
+            if values.contains_key(*key) {
+                values.insert(key.to_string(), Value::from("<redacted>"));
+            }
+        }
+        f.debug_struct("Config")
+            .field("values", &values)
+            .field("profile", &self.profile)
+            .field("explicit", &self.explicit)
+            .finish()
+    }
 }
 
 impl Config {
@@ -93,16 +140,17 @@ impl Config {
             .cloned()
             .unwrap_or_else(|| "development".to_string());
         let mut values = Self::defaults();
+        let mut explicit = HashSet::new();
         if let Some(file) = file.and_then(Value::as_object) {
             if let Some(defaults) = file.get("default").and_then(Value::as_object) {
-                merge(&mut values, defaults);
+                merge(&mut values, defaults, &mut explicit);
             }
             if let Some(section) = file.get(&profile).and_then(Value::as_object) {
-                merge(&mut values, section);
+                merge(&mut values, section, &mut explicit);
             }
             // A flat overlay (no profile sections) applies directly.
             if !file.contains_key("default") && !file.contains_key(&profile) {
-                merge(&mut values, file);
+                merge(&mut values, file, &mut explicit);
             }
         }
         // Environment overrides: dedicated aliases first, then the
@@ -121,11 +169,16 @@ impl Config {
             {
                 if let Some(raw) = env.get(env_name) {
                     values.insert(key.clone(), coerce_like(values.get(&key), raw));
+                    explicit.insert(key.clone());
                     break;
                 }
             }
         }
-        Config { values, profile }
+        Config {
+            values,
+            profile,
+            explicit,
+        }
     }
 
     /// Loads the configuration from the process environment and the
@@ -225,9 +278,67 @@ impl Config {
     }
 
     /// Secret used to sign user JWTs (`userTokenSecretKey`).
+    /// After `secrets::resolve` this is never the placeholder
+    /// outside explicit development mode.
     pub fn user_token_secret(&self) -> String {
         self.get_string("userTokenSecretKey")
-            .unwrap_or_else(|| "CHANGE_ME_IN_PRODUCTION".to_string())
+            .unwrap_or_else(|| crate::secrets::PLACEHOLDER_SECRET.to_string())
+    }
+
+    /// Secret used to sign device-channel JWTs
+    /// (`deviceTokenSecretKey`).
+    pub fn device_token_secret(&self) -> String {
+        self.get_string("deviceTokenSecretKey")
+            .unwrap_or_else(|| crate::secrets::PLACEHOLDER_SECRET.to_string())
+    }
+
+    /// Previous user-token secret (`userTokenSecretKeyPrevious`,
+    /// env `USER_SECRET_KEY_PREVIOUS`): during rotation, tokens
+    /// signed with it still verify while new tokens are signed
+    /// with the current secret. `None` when unset or empty.
+    pub fn user_token_secret_previous(&self) -> Option<String> {
+        self.get_string("userTokenSecretKeyPrevious")
+            .filter(|value| !value.is_empty())
+    }
+
+    /// Previous device-token secret
+    /// (`deviceTokenSecretKeyPrevious`, env
+    /// `DEVICE_SECRET_KEY_PREVIOUS`); see
+    /// [`Config::user_token_secret_previous`].
+    pub fn device_token_secret_previous(&self) -> Option<String> {
+        self.get_string("deviceTokenSecretKeyPrevious")
+            .filter(|value| !value.is_empty())
+    }
+
+    /// Whether the development placeholder secrets are explicitly
+    /// allowed (`allowDevelopmentSecrets`, env
+    /// `ALLOW_DEVELOPMENT_SECRETS`, default false). This is the
+    /// only bypass of the startup placeholder refusal, and it is
+    /// deliberately a dedicated flag: the `NODE_ENV` profile
+    /// defaults to `development`, so the profile cannot carry
+    /// this meaning.
+    pub fn allow_development_secrets(&self) -> bool {
+        self.get_bool("allowDevelopmentSecrets").unwrap_or(false)
+    }
+
+    /// Path of the generated-secrets file (`secretsFile`, env
+    /// `REFLEXION_SECRETS_FILE`); empty selects the default
+    /// location derived in `secrets::resolve` (next to the
+    /// SQLite database file, else the working directory).
+    pub fn secrets_file(&self) -> String {
+        self.get_string("secretsFile").unwrap_or_default()
+    }
+
+    /// Whether `key` was set explicitly (overlay or environment)
+    /// rather than taken from the built-in defaults.
+    pub(crate) fn was_explicit(&self, key: &str) -> bool {
+        self.explicit.contains(key)
+    }
+
+    /// Replaces a string value; used by `secrets::resolve` to
+    /// install a generated or persisted secret.
+    pub(crate) fn set_string(&mut self, key: &str, value: String) {
+        self.values.insert(key.to_string(), Value::from(value));
     }
 
     /// Access-token lifetime in seconds (`userTokenExpiration`).
@@ -310,6 +421,19 @@ impl Config {
             "deviceTokenSecretKey",
             Value::from("CHANGE_ME_IN_PRODUCTION"),
         );
+        // Rotation slots (OP-06, reflexion-only keys): the
+        // previous secret each token family still verifies
+        // against while a rotation is in flight. Empty (the
+        // default) means no rotation in progress.
+        put("userTokenSecretKeyPrevious", Value::from(""));
+        put("deviceTokenSecretKeyPrevious", Value::from(""));
+        // Generated-secrets file (OP-06, reflexion-only key):
+        // where first-boot generated secrets persist. Empty
+        // selects the derived default (see `secrets::resolve`).
+        put("secretsFile", Value::from(""));
+        // Explicit development-mode bypass for the placeholder
+        // refusal (OP-06). Never set this in production.
+        put("allowDevelopmentSecrets", Value::from(false));
         put("userTokenExpiration", Value::from(300));
         put("userRefreshTokenExpiration", Value::from(604_800));
         put("userIpReqRateLimit", Value::from(300));
@@ -387,9 +511,14 @@ impl Config {
 
 /// Shallow-merges `overlay` into `base` (later keys win), matching
 /// how `configs.js` combines its profile sections.
-fn merge(base: &mut Map<String, Value>, overlay: &Map<String, Value>) {
+fn merge(
+    base: &mut Map<String, Value>,
+    overlay: &Map<String, Value>,
+    explicit: &mut HashSet<String>,
+) {
     for (key, value) in overlay {
         base.insert(key.clone(), value.clone());
+        explicit.insert(key.clone());
     }
 }
 
@@ -517,6 +646,44 @@ mod tests {
         assert_eq!(config.https_cert_key(), "/srv/tls/domain.key");
         assert!(!config.should_redirect_https());
         assert_eq!(config.redirect_https_port(), 443);
+    }
+
+    #[test]
+    fn secret_rotation_slots_and_dev_flag_take_env_overrides() {
+        let config = Config::from_sources(
+            None,
+            &env(&[
+                ("USER_SECRET_KEY_PREVIOUS", "old-user"),
+                ("DEVICE_SECRET_KEY_PREVIOUS", "old-device"),
+                ("REFLEXION_SECRETS_FILE", "/var/lib/reflexion/secrets.json"),
+                ("ALLOW_DEVELOPMENT_SECRETS", "true"),
+            ]),
+        );
+        assert_eq!(
+            config.user_token_secret_previous().as_deref(),
+            Some("old-user")
+        );
+        assert_eq!(
+            config.device_token_secret_previous().as_deref(),
+            Some("old-device")
+        );
+        assert_eq!(config.secrets_file(), "/var/lib/reflexion/secrets.json");
+        assert!(config.allow_development_secrets());
+
+        let config = Config::from_sources(None, &env(&[]));
+        assert_eq!(config.user_token_secret_previous(), None);
+        assert_eq!(config.device_token_secret_previous(), None);
+        assert!(!config.allow_development_secrets());
+    }
+
+    #[test]
+    fn explicit_keys_are_tracked_and_debug_redacts_secrets() {
+        let config = Config::from_sources(None, &env(&[("USER_SECRET_KEY", "do-not-print-me")]));
+        assert!(config.was_explicit("userTokenSecretKey"));
+        assert!(!config.was_explicit("deviceTokenSecretKey"));
+        let rendered = format!("{config:?}");
+        assert!(!rendered.contains("do-not-print-me"), "{rendered}");
+        assert!(rendered.contains("<redacted>"), "{rendered}");
     }
 
     #[test]

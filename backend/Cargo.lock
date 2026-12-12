@@ -1160,6 +1160,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ml-core"
+version = "0.1.0"
+
+[[package]]
 name = "nom"
 version = "8.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1570,11 +1574,15 @@ dependencies = [
  "base64 0.22.1",
  "flate2",
  "futures-util",
+ "ml-core",
  "reqwest",
+ "rustls",
  "serde",
  "serde_json",
+ "serde_yaml",
  "socket2",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite 0.28.0",
 ]
 

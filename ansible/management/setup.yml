@@ -22,7 +22,11 @@
 # The play refuses to run with placeholder secrets or without
 # AGENT_BROKER_URL: a management host configured that way would
 # sign tokens with the public default key, or tell every edge
-# to connect to a broker address that is not this host.
+# to connect to a broker address that is not this host. The
+# backend refuses an explicitly configured placeholder at
+# startup too (OP-06) and would generate+persist secrets left
+# unset; the assert stays because this route's secrets are
+# operator-provisioned (vault), not daemon-generated state.
 #
 # Usage:
 #   ansible-playbook -i <inventory> setup.yml \
@@ -47,11 +51,14 @@
           - reflexion_user_secret_key != "CHANGE_ME_IN_PRODUCTION"
           - reflexion_device_secret_key | length > 0
           - reflexion_device_secret_key != "CHANGE_ME_IN_PRODUCTION"
+          - reflexion_user_secret_key_previous != "CHANGE_ME_IN_PRODUCTION"
+          - reflexion_device_secret_key_previous != "CHANGE_ME_IN_PRODUCTION"
         fail_msg: >-
           Set reflexion_user_secret_key and reflexion_device_secret_key
           to real random values (vault or -e). The backend signs user
           and device JWTs with them; its built-in defaults are public
-          development placeholders.
+          development placeholders. The *_previous rotation slots,
+          when set, must likewise carry the real outgoing secret.
 
     - name: Require the public agent broker address
       ansible.builtin.assert:

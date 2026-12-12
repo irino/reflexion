@@ -201,6 +201,26 @@ pub fn verify_token(secret: &str, token: &str) -> Result<Claims, jsonwebtoken::e
     Ok(data.claims)
 }
 
+/// Verifies a Bearer token against the current secret, falling
+/// back to the previous secret while a rotation is in flight
+/// (OP-06): tokens signed before the rotation keep verifying
+/// until they expire, while issuance always signs with the
+/// current secret. When both fail, the current secret's error
+/// is the one returned.
+pub fn verify_token_with_previous(
+    secret: &str,
+    previous: Option<&str>,
+    token: &str,
+) -> Result<Claims, jsonwebtoken::errors::Error> {
+    match verify_token(secret, token) {
+        Ok(claims) => Ok(claims),
+        Err(error) => match previous {
+            Some(previous) => verify_token(previous, token).map_err(|_| error),
+            None => Err(error),
+        },
+    }
+}
+
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -220,6 +240,26 @@ pub fn sign_device_claims(
         claims,
         &EncodingKey::from_secret(secret.as_bytes()),
     )
+}
+
+/// Verifies a device-channel JWT against the current secret,
+/// falling back to the previous secret while a rotation is in
+/// flight (OP-06) — registration tokens issued before the
+/// rotation keep verifying until they are reissued or the
+/// previous slot is dropped. Signing always uses the current
+/// secret.
+pub fn verify_device_claims_with_previous(
+    secret: &str,
+    previous: Option<&str>,
+    token: &str,
+) -> Result<serde_json::Value, jsonwebtoken::errors::Error> {
+    match verify_device_claims(secret, token) {
+        Ok(claims) => Ok(claims),
+        Err(error) => match previous {
+            Some(previous) => verify_device_claims(previous, token).map_err(|_| error),
+            None => Err(error),
+        },
+    }
 }
 
 /// Verifies a device-channel JWT and returns its claims object.
@@ -260,6 +300,38 @@ mod tests {
         assert_eq!(new_id().len(), 24);
         assert!(new_id().chars().all(|c| c.is_ascii_hexdigit()));
         assert_eq!(new_verification_token().len(), 30);
+    }
+
+    #[test]
+    fn rotation_verifies_previous_and_signs_current() {
+        // A token signed with the outgoing secret verifies while
+        // the previous slot carries it, and stops verifying once
+        // the slot is dropped.
+        let old_token =
+            issue_refresh_token("old-secret", "abc", "a@example.com", false, 600).unwrap();
+        let claims =
+            verify_token_with_previous("new-secret", Some("old-secret"), &old_token).unwrap();
+        assert_eq!(claims.user_id, "abc");
+        assert!(verify_token_with_previous("new-secret", None, &old_token).is_err());
+        assert!(verify_token_with_previous("new-secret", Some("other"), &old_token).is_err());
+
+        // New issuance uses the current secret only.
+        let new_token =
+            issue_refresh_token("new-secret", "abc", "a@example.com", false, 600).unwrap();
+        assert!(verify_token("new-secret", &new_token).is_ok());
+        assert!(verify_token("old-secret", &new_token).is_err());
+
+        // The device family rotates the same way.
+        let claims = serde_json::json!({"org": "o1", "account": "a1", "server": "https://h:3443"});
+        let old_device = sign_device_claims("old-device", &claims).unwrap();
+        assert!(
+            verify_device_claims_with_previous("new-device", Some("old-device"), &old_device)
+                .is_ok()
+        );
+        assert!(verify_device_claims_with_previous("new-device", None, &old_device).is_err());
+        let new_device = sign_device_claims("new-device", &claims).unwrap();
+        assert!(verify_device_claims("new-device", &new_device).is_ok());
+        assert!(verify_device_claims("old-device", &new_device).is_err());
     }
 
     #[test]

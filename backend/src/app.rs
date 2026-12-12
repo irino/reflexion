@@ -986,8 +986,12 @@ pub(crate) fn authenticate(state: &AppState, headers: &HeaderMap) -> ApiResult<C
     let Some(token) = raw.strip_prefix("Bearer ") else {
         return Err(api_error(StatusCode::UNAUTHORIZED, "No auth token"));
     };
-    auth::verify_token(&state.config.user_token_secret(), token)
-        .map_err(|_| api_error(StatusCode::UNAUTHORIZED, "Invalid token"))
+    auth::verify_token_with_previous(
+        &state.config.user_token_secret(),
+        state.config.user_token_secret_previous().as_deref(),
+        token,
+    )
+    .map_err(|_| api_error(StatusCode::UNAUTHORIZED, "Invalid token"))
 }
 
 #[utoipa::path(

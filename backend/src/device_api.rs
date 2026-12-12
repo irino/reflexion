@@ -195,8 +195,12 @@ pub async fn connect_device(
             .or(body.fwagent_version.as_deref()),
     )?;
     let secret = device_secret(&state.config);
-    let claims = auth::verify_device_claims(&secret, &body.token)
-        .map_err(|_| api_error(StatusCode::UNAUTHORIZED, "Invalid token"))?;
+    let claims = auth::verify_device_claims_with_previous(
+        &secret,
+        state.config.device_token_secret_previous().as_deref(),
+        &body.token,
+    )
+    .map_err(|_| api_error(StatusCode::UNAUTHORIZED, "Invalid token"))?;
     let org_id = claims
         .get("org")
         .and_then(Value::as_str)

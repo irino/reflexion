@@ -33,8 +33,29 @@ reflexion_https_port: 3443
 # backend's built-in default CHANGE_ME_IN_PRODUCTION. Set them in
 # a vault-encrypted vars file or with -e; they are written only
 # into the 0600 EnvironmentFile, never into the unit.
+#
+# The backend itself also refuses an explicitly configured
+# placeholder at startup, and an install that leaves the secrets
+# unset gets strong ones generated into a 0600 file next to the
+# database (OP-06). This playbook deliberately keeps requiring
+# operator-provided values anyway: on the Ansible route the
+# secrets are vault-managed configuration, not state the daemon
+# invents inside its state directory.
 reflexion_user_secret_key: ""
 reflexion_device_secret_key: ""
+# Rotation slots (optional): while rotating a secret, set the
+# *_previous variable to the outgoing value and the main
+# variable to the new one, run the playbook, wait out the
+# outstanding tokens (user refresh tokens: 7 days by default;
+# device registration tokens: until reissued or used), then
+# clear the *_previous variable and run the playbook again.
+# Tokens signed with the previous secret verify during the
+# window; new tokens are signed with the current secret. Empty
+# (the default) renders no USER_SECRET_KEY_PREVIOUS /
+# DEVICE_SECRET_KEY_PREVIOUS line. See the README's rotation
+# section.
+reflexion_user_secret_key_previous: ""
+reflexion_device_secret_key_previous: ""
 
 # --- Agent broker (REQUIRED) --------------------------------------
 # AGENT_BROKER_URL (backend key agentBroker): the public host:port

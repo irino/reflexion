@@ -25,7 +25,43 @@ references it:
   `reflexion_agent_broker_url` is set — a management host that
   signed tokens with the public default key, or told every edge
   to connect to `localhost`, would be broken in ways that only
-  surface later.
+  surface later. The backend now also refuses an explicitly
+  configured placeholder at startup, and a non-Ansible install
+  that leaves the secrets unset gets strong ones generated
+  into a mode-0600 file next to the database (OP-06; see the
+  user guide §1.1). The assert stays regardless: on this route
+  the secrets are operator-provisioned vault material, not
+  state the daemon invents in its state directory.
+
+## Rotating the token secrets
+
+Each secret has a previous-key slot
+(`reflexion_user_secret_key_previous` /
+`reflexion_device_secret_key_previous`, rendered as
+`USER_SECRET_KEY_PREVIOUS` / `DEVICE_SECRET_KEY_PREVIOUS`).
+While a slot is set, tokens signed with the previous secret
+still verify and new tokens are signed with the current one,
+so rotation needs no flag day:
+
+1. Set the `*_previous` variable to the outgoing value and the
+   main variable to a fresh random value; run the playbook
+   (the service restarts onto the new pair).
+2. Wait out the outstanding tokens: user refresh tokens live
+   7 days by default (`userRefreshTokenExpiration`), so a week
+   covers every session; device registration tokens do not
+   expire, so wait until every outstanding one has been used
+   or reissue/delete them to shorten the window. Already
+   registered devices are unaffected either way — the device
+   channel compares the stored device token, it does not
+   re-verify its signature.
+3. Clear the `*_previous` variable and run the playbook again.
+   From that restart, only the new secret verifies.
+
+Rotate one secret at a time or both together; the slots are
+independent. If a secret is believed compromised, skip the
+waiting step: clear the slot immediately and accept that
+outstanding tokens of that family stop verifying (users log
+in again; unused registration tokens must be reissued).
 
 ## Database
 

@@ -149,7 +149,7 @@ Three levels, kept separate everywhere in this project:
 
 ## Known limitations
 
-The user-facing subset of [open-items.md](open-items.md) (24 open
+The user-facing subset of [open-items.md](open-items.md) (22 open
 entries). Anything not listed here but open there is process or
 proposal bookkeeping.
 
@@ -158,9 +158,7 @@ proposal bookkeeping.
   most.
 - **No distribution form yet**: no installation media or
   virtual-appliance images (OP-07), no bare-metal path (OP-08), no
-  device software upgrade mechanism (OP-09), no production secrets
-  provisioning/rotation story (OP-06; the management Ansible refuses
-  placeholder secrets, which is the current floor), and reflexion's
+  device software upgrade mechanism (OP-09), and reflexion's
   own deployment target is undecided (OP-01).
 - **VPP is a pinned daily build** until 27.02 is released and the
   pin moves to `fdio/2702` (OP-05).

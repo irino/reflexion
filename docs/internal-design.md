@@ -51,6 +51,21 @@ An axum service in a handful of modules:
   dedicated aliases plus the generic UPPER_SNAKE_CASE rule.
   Defaults are the union of the official and fork defaults,
   the fork winning — the fork is the reference version.
+- `secrets.rs` — the OP-06 startup hardening over the
+  loader: an explicitly configured placeholder token secret
+  refuses startup (the only bypass is the dedicated
+  `ALLOW_DEVELOPMENT_SECRETS` flag), an unset secret is
+  generated from the OS RNG and persisted mode-0600 next to
+  the database (environment and overlay values take
+  precedence and the file is untouched when both secrets are
+  provided), a group/other-readable secrets file refuses
+  rather than being silently tightened, and the
+  previous-key slots (`USER_SECRET_KEY_PREVIOUS` /
+  `DEVICE_SECRET_KEY_PREVIOUS`) are what rotation verifies
+  against while signing uses the current secret. The loader
+  tracks which keys were set explicitly to make the
+  placeholder distinction, and its `Debug` rendering redacts
+  secret values.
 - `auth.rs` — HS256 JWTs signed with `userTokenSecretKey`.
   The token the API accepts as Bearer and the token returned
   in `Refresh-JWT` are the same mechanism; rotation happens

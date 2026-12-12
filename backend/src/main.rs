@@ -12,7 +12,23 @@ use std::net::SocketAddr;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let config = Config::load();
+    let mut config = Config::load();
+    // Token secrets (OP-06) resolve before anything binds or
+    // connects: an explicitly configured placeholder refuses
+    // startup, an unset secret is generated and persisted, and
+    // the previous-key slots rotation verifies against are
+    // validated. Notes name files/variables only, never values.
+    match reflexion_backend::secrets::resolve(&mut config) {
+        Ok(notes) => {
+            for note in notes {
+                eprintln!("{note}");
+            }
+        }
+        Err(error) => {
+            eprintln!("error: {error}");
+            std::process::exit(1);
+        }
+    }
     if config.captcha_enforced() && config.captcha_key().is_empty() {
         eprintln!(
             "warning: captcha is enforced but captchaKey is empty; \

@@ -12,5 +12,6 @@ pub mod generic;
 pub mod mail;
 pub mod openapi;
 pub mod resources;
+pub mod secrets;
 pub mod store;
 pub mod tls;

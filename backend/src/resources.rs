@@ -816,9 +816,7 @@ pub async fn delete_member(
 
 /// The device-token signing secret from the configuration.
 pub(crate) fn device_secret(config: &crate::config::Config) -> String {
-    config
-        .get_string("deviceTokenSecretKey")
-        .unwrap_or_default()
+    config.device_token_secret()
 }
 
 /// The broker address advertised in registration tokens and
