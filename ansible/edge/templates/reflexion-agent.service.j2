@@ -6,13 +6,19 @@ Wants=network-online.target{% if edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp'] %}
 
 [Service]
 Type=simple
-ExecStart={{ reflexion_agent_bin }} run --target real{% if edge_control_plane == 'zebrars' %} --plane zebrars{% endif %}{% if edge_dataplane != 'vpp-dpdk' %} --dataplane {{ edge_dataplane }}{% endif %}{{ "" }}
+ExecStart={{ reflexion_agent_launcher }} launch -- run --target real{% if edge_control_plane == 'zebrars' %} --plane zebrars{% endif %}{% if edge_dataplane != 'vpp-dpdk' %} --dataplane {{ edge_dataplane }}{% endif %}{{ "" }}
 Restart=on-failure
 RestartSec=5
+# Started through the upgrade launcher (OP-09): it supervises
+# <install-dir>/current/reflexion-agent, health-gates a
+# swapped-in version on its backend reconnect, and rolls back
+# to `previous` on crash or reconnect timeout. The launcher
+# exits with the agent's status otherwise, so Restart= above
+# keeps its meaning.
 # The agent keeps its registration state and the last applied plan
 # under its state directory (created by `reflexion-agent register`).
 StateDirectory=reflexion-agent
-Environment=REFLEXION_AGENT_STATE=%S/reflexion-agent{% if edge_remotevpn_image %}{{ "\n" }}Environment=REFLEXION_REMOTEVPN_IMAGE={{ edge_remotevpn_image }}{% endif %}{{ "" }}
+Environment=REFLEXION_AGENT_STATE=%S/reflexion-agent{{ "\n" }}Environment=REFLEXION_AGENT_INSTALL_DIR={{ reflexion_agent_install_dir }}{{ "\n" }}Environment=REFLEXION_UPGRADE_HEALTH_SECS={{ edge_upgrade_health_secs }}{% if edge_release_base %}{{ "\n" }}Environment=REFLEXION_RELEASE_BASE={{ edge_release_base }}{% endif %}{% if edge_remotevpn_image %}{{ "\n" }}Environment=REFLEXION_REMOTEVPN_IMAGE={{ edge_remotevpn_image }}{% endif %}{{ "" }}
 # Re-applying the saved plan after a VPP restart is the agent's own
 # job (it watches the VPP API socket); systemd only orders the boot:
 # vpp -> routing daemon (frr or zebra-rs) -> agent.

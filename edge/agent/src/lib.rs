@@ -43,6 +43,7 @@ pub mod simulate;
 pub mod sync;
 pub mod sysinfo;
 pub mod ui;
+pub mod upgrade;
 pub mod vppapi;
 pub mod vppgen;
 pub mod watchdog;

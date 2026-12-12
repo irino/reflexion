@@ -659,6 +659,9 @@ pub struct HomeView {
     pub applied_version: Option<u64>,
     /// (display label, systemd state) for the service rows.
     pub services: Vec<(String, String)>,
+    /// Self-upgrade audit summary (OP-09), when an upgrade
+    /// instruction has ever been seen: (phase, detail).
+    pub upgrade: Option<(String, String)>,
 }
 
 /// Renders the Home page: the Device Information card, in the
@@ -710,6 +713,26 @@ pub fn render_home(view: &HomeView, query: &HashMap<String, String>, user: Optio
     kv("Applied configuration", applied);
     for (label, state) in &view.services {
         kv(label, service_pill(state));
+    }
+    // OP-09: the last self-upgrade attempt and its outcome,
+    // refusals and rollbacks included — the same audit the
+    // backend sees in the stats reply.
+    if let Some((phase, detail)) = &view.upgrade {
+        kv(
+            "Software upgrade",
+            format!(
+                "{} &nbsp;{}",
+                pill(
+                    match phase.as_str() {
+                        "committed" => "pass",
+                        "refused" | "failed" | "rolled-back" => "fail",
+                        _ => "warn",
+                    },
+                    phase,
+                ),
+                escape_html(detail)
+            ),
+        );
     }
     let body = format!(
         "<section class=\"card\"><h2>Device Information</h2>\
@@ -1459,6 +1482,8 @@ impl Ui {
             broker: identity.map(|identity| identity.server),
             applied_version,
             services,
+            upgrade: crate::upgrade::load_state(&self.config.state_dir)
+                .map(|state| (state.phase, state.detail)),
         };
         response_html(&render_home(&view, query, self.user_label()))
     }
@@ -2357,6 +2382,10 @@ mod tests {
                 ("Device management".to_string(), "active".to_string()),
                 ("Data plane (VPP)".to_string(), "inactive".to_string()),
             ],
+            upgrade: Some((
+                "rolled-back".to_string(),
+                "new agent did not reconnect; restored 0.1.0".to_string(),
+            )),
         };
         let page = render_home(&view, &HashMap::new(), Some("admin"));
         assert!(page.contains("Device Information"));
@@ -2365,6 +2394,8 @@ mod tests {
         assert!(page.contains("version 7"));
         assert!(page.contains(">running</span>"));
         assert!(page.contains(">stopped</span>"));
+        assert!(page.contains("Software upgrade"));
+        assert!(page.contains("rolled-back"));
         assert!(page.contains("Logout"));
         // Sidebar order: Home before System Checker before Advanced.
         let home = page.find(">Home<").unwrap();

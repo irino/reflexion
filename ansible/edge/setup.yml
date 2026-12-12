@@ -401,13 +401,69 @@
         - reflexion_agent_src | length > 0
         - not reflexion_agent_src_stat.stat.exists
 
-    - name: Install the reflexion-agent binary
+    # OP-09 self-upgrade layout: versioned binary directory,
+    # current/previous symlinks, and the launcher copy that
+    # systemd starts (and upgrades never replace).
+    - name: Create the agent install layout
+      ansible.builtin.file:
+        path: "{{ reflexion_agent_install_dir }}/versions/{{ reflexion_agent_version }}"
+        state: directory
+        mode: "0755"
+      when: reflexion_agent_src | length > 0
+
+    - name: Install the reflexion-agent binary into the layout
       ansible.builtin.copy:
         src: "{{ reflexion_agent_src }}"
-        dest: "{{ reflexion_agent_bin }}"
+        dest: "{{ reflexion_agent_install_dir }}/versions/{{ reflexion_agent_version }}/reflexion-agent"
         mode: "0755"
       when: reflexion_agent_src | length > 0
       notify: Restart reflexion-agent
+
+    - name: Verify the installed binary reports the pinned version
+      ansible.builtin.command:
+        cmd: "{{ reflexion_agent_install_dir }}/versions/{{ reflexion_agent_version }}/reflexion-agent --version"
+      register: reflexion_agent_version_out
+      changed_when: false
+      when: reflexion_agent_src | length > 0
+
+    - name: Fail when the binary version does not match the pin
+      ansible.builtin.fail:
+        msg: >-
+          {{ reflexion_agent_src }} reports
+          "{{ reflexion_agent_version_out.stdout }}", not
+          reflexion_agent_version={{ reflexion_agent_version }}.
+          Set reflexion_agent_version to the binary's version.
+      when:
+        - reflexion_agent_src | length > 0
+        - reflexion_agent_version not in reflexion_agent_version_out.stdout
+
+    - name: Install the upgrade launcher (never replaced by upgrades)
+      ansible.builtin.copy:
+        src: "{{ reflexion_agent_src }}"
+        dest: "{{ reflexion_agent_launcher }}"
+        mode: "0755"
+      when: reflexion_agent_src | length > 0
+      notify: Restart reflexion-agent
+
+    - name: Point current and previous at the pinned version
+      ansible.builtin.file:
+        src: "versions/{{ reflexion_agent_version }}"
+        dest: "{{ reflexion_agent_install_dir }}/{{ item }}"
+        state: link
+        force: true
+      loop:
+        - current
+        - previous
+      when: reflexion_agent_src | length > 0
+      notify: Restart reflexion-agent
+
+    - name: Link the agent CLI path into the layout
+      ansible.builtin.file:
+        src: "{{ reflexion_agent_install_dir }}/current/reflexion-agent"
+        dest: "{{ reflexion_agent_bin }}"
+        state: link
+        force: true
+      when: reflexion_agent_src | length > 0
 
     - name: Install fwkill (emergency shutdown back to plain netplan)
       ansible.builtin.copy:

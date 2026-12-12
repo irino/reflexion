@@ -889,6 +889,7 @@ systemd の `StateDirectory` を指す `REFLEXION_AGENT_STATE`
 | `plan-current.txt` | ファイルターゲットの場合: 現在適用中のプランテキスト |
 | `ui-interfaces.json` | ローカル Web UI のインタフェース編集セット（`/etc/netplan/60-reflexion-ui.yaml` の生成元） |
 | `ui-password` | 任意: ローカル Web UI の管理パスワード（`REFLEXION_UI_PASSWORD` の代替） |
+| `upgrade.json` | 自己アップグレードの監査記録（5.4節）：フェーズ、目標版数、試行・拒否・ロールバックの履歴 |
 
 エージェントは stderr にログを出します。エッジのユニットの
 下では systemd ジャーナルです（`journalctl -u
@@ -911,3 +912,68 @@ rollback` は前の設定スナップショットを復元します。
   自由形式とする部分木（QoS の outbound／inbound、ポリシーの
   classification、購入済みアプリの configuration）は個別
   コントロールではなくフォーム内の JSON として編集します。
+
+### 5.4 agent ソフトウェアのアップグレード
+
+agent は backend の指示で自己アップグレードします。ホスト OS
+はこの機構ではアップグレードしません。必要なレイアウトは
+Edge Ansible が導入します：
+`/usr/local/lib/reflexion-agent/versions/<version>/` 配下の
+版数付きバイナリ、その隣の `current`／`previous` シンボリック
+リンク、そして systemd が agent を起動する際に経由する
+launcher コピー（`reflexion-agent-launcher`、アップグレード
+では置き換わりません）です。
+
+デバイスをアップグレードするには、目標版数とエッジ tarball
+の SHA-256（リリースの `SHA256SUMS` から）を載せた
+アップグレードスケジュールを POST します：
+
+```sh
+curl -X POST "$BACKEND/api/devices/$DEVICE_ID/upgdSched" \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"version": "0.2.0", "sha256": "<SHA256SUMS の hex>"}'
+```
+
+`"date": "2026-12-20T03:00:00Z"` を加えるとスケジュール実行
+になります（各デバイスは最大5分のジッタを加えるため、
+フリートがリリースホストに殺到しません。予定時刻にオフライン
+だったデバイスは再接続時にアップグレードします）。一括経路
+（`devices: [...]` 付きの `POST /api/devices/upgdSched`）も
+同じフィールドを受け付けます。日付だけのスケジュールは従来
+動作のままです（保存のみ、キューなし）。
+
+デバイス側で起きること：
+
+1. backend は原典の `upgrade-device-sw` ジョブをチェックサム
+   拡張付きでキューします。**認証済みデバイスチャネル経由で
+   届くチェックサムが信頼の錨**です。agent は
+   `reflexion-edge-<version>-x86_64-unknown-linux-gnu.tar.gz`
+   をリリースベース（既定はプロジェクトの GitHub Releases。
+   指示内の `releaseBase` またはデバイス側の
+   `REFLEXION_RELEASE_BASE` で上書き可）からダウンロードし、
+   backend がピン留めしたハッシュと一致しない tarball は
+   拒否します。ダウンロード元を支配するだけではバイナリを
+   差し替えられません（backend も支配しない限り）。
+2. 実行中版数より新しくない目標は拒否します（意図的な
+   ダウングレードは `"force": true`）。配置したバイナリは
+   `current` になる前に、起動して目標版数を報告しなければ
+   なりません。差し替え自体はシンボリックリンクの rename
+   です。
+3. launcher が新 agent を起動してヘルスゲートします。
+   ヘルスウィンドウ（`edge_upgrade_health_secs`、既定300秒）
+   内に再接続して backend のポーリングに応答しなければ
+   なりません。起動時クラッシュや再接続タイムアウトでは
+   `previous` を復元して再起動します——運用者の操作なしに、
+   デバイスが取り残されることはありません。
+4. 全ての試行と結果——受理、拒否（チェックサム、
+   ダウングレード）、失敗、ロールバック、コミット——は
+   `upgrade.json` に記録され、ローカル UI の Home に表示され、
+   統計応答で backend へ報告されます（デバイス文書の
+   `upgrade` フィールドで見えます）。
+
+フリート全体のアップグレード順序は
+[compatibility.ja.md](compatibility.ja.md) の互換ウィンドウに
+従います：同じマイナー系は自由、移行中は1マイナー違いまで
+（backend 先行、次に agent）、それ以上は不可。実デバイスでの
+アップグレードはまだ実行されていません。初回と強制
+ロールバック訓練は Phase 6 検証に属します。

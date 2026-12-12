@@ -184,7 +184,15 @@ and operations drops to 7 and the total to 22. Patch 77
 (tag-triggered release tarballs + SHA256SUMS + provenance
 attestations, with a dispatch dry run — see the appendix)
 and narrowed OP-07 to installation media / virtual-appliance
-images, so the count is unchanged at 22.
+images, so the count is unchanged at 22. Patch 78 (2026-12-12)
+provided OP-08's baremetal desk half (opt-in target checks +
+install guide) and narrowed it to the live baremetal run,
+count unchanged. Patch 79 (2026-12-12) implemented OP-09's
+agent self-upgrade (backend-pinned checksum over the device
+channel, launcher health gate with automatic rollback,
+compatibility window documented) and narrowed OP-09 to
+host-OS upgrade plus the first live upgrade, count unchanged
+at 22.
 The item that gates almost everything else on the
 edge side was **ED-01** (no generic real PlanTarget), resolved by
 patch 39 — what remains on the edge side is its live execution on
@@ -444,11 +452,11 @@ the VM, **ED-02**.
 - Unblocks: One baremetal host run with console access (shares most of ED-02's validation).
 - Confidence: high.
 
-### OP-09 — Device software upgrade mechanism is absent (only schedule records exist)
-- Missing: The backend carries upgrade-schedule documents (`upgdSched` device sub-resources and bulk routes) as data, but no component downloads, applies, or verifies an agent/OS upgrade on a device, and there is no reflexion version-compatibility policy for upgrades (the original documents one-major-back compatibility and scheduled/host-OS upgrades).
-- Evidence: flexiWAN docs walk, Management > Device Upgrade (Upgrade now; Scheduled Upgrades; Host OS Upgrade); `backend/src/app.rs`/`generic.rs` upgdSched handlers are document storage; no upgrade code in `edge/agent/src/`.
-- Why deferred: Never sliced; deployment (OP-01) is undecided.
-- Unblocks: OP-01 plus an upgrade design (package source, signing, rollback).
+### OP-09 — Host-OS upgrade absent; agent self-upgrade implemented, first live run pending (narrowed by patch 79)
+- Missing: The agent half is done: an `upgdSched` schedule carrying `version` + `sha256` queues the original's `upgrade-device-sw` job with the checksum pinned over the authenticated device channel (the trust anchor; a reflexion protocol extension — the fork's params carry only `version`), the agent downloads the edge tarball at the scheduled time with jitter, refuses checksum mismatches and unforced downgrades, swaps the versioned install layout, and the launcher systemd starts it through health-gates the new binary on its backend reconnect, rolling back to `previous` on crash-on-start or reconnect timeout. Attempts/outcomes are audited (`upgrade.json`, local UI, stats reply, device document). The agent/backend compatibility window is documented (compatibility doc: same `0.MINOR` freely, one minor apart during migration, never more; MAJOR terms after 1.0.0). What remains: (1) host-OS upgrade (`upgrade-linux-sw` is a named refusal on the agent; the original documents scheduled/host-OS upgrades), and (2) the first live device upgrade and a forced-rollback drill — verification so far is a local fake release server plus launcher fixtures, no real device has upgraded.
+- Evidence: patch 79 tests (happy-path swap, checksum-mismatch and downgrade refusals, crash-on-start and reconnect-timeout rollbacks, scheduled-time jitter; backend job-queue contract test); fork `applyUpgrade.js` for the original trigger shape; user guide section 5.4.
+- Why deferred: Host-OS upgrade is a separate, heavier mechanism (distro upgrade on a forwarding appliance) and was split off by the maintainer's decision; the live run shares Phase 6.
+- Unblocks: Phase 6 for the live upgrade + rollback drill; a host-OS upgrade design (package source, reboot orchestration, dataplane restore) for the rest.
 - Confidence: high.
 
 ## Appendix — Resolved / not open (mentioned as pending in older text, later completed)
@@ -533,5 +541,6 @@ Do not re-add these. Each was closed by a later PLAN section / verify-full evide
 | SQLite standalone "option to keep" (§0 item 5) as a *design-only* item | Implemented (BE-05) — only its deployment/operations side remains |
 
 | OP-07 download-distribution half: no download page/checksum distribution | Patch 77 (2026-12-12), on the maintainer's decision to implement the distribution half and leave media/images open: `scripts/package-release.sh` builds the deployables in release mode (`--locked`, `x86_64-unknown-linux-gnu`) and assembles two versioned tarballs grouped by deployment shape — management (`bin/reflexion-backend` + the frontend static bundle, the two pieces the management host runs) and edge (`bin/reflexion-agent`; the rest of the edge stack is Ansible-installed distribution/project packaging) — each with licence files, `LICENSING.md`, `CHANGELOG.md` and a README/install note stating the glibc floor the build produced, plus a `SHA256SUMS`. The frontend bundle is cargo + wasm-bindgen directly (CLI version checked against `frontend/Cargo.lock`), not the Dioxus CLI, whose build-time esbuild download a release pipeline should not depend on. The script refuses a version the lockstep crates do not carry. `.github/workflows/release.yml` runs it on `v*.*.*` tags (runner pinned to ubuntu-24.04, so the glibc floor is 2.39), verifies checksums, attests build provenance (`actions/attest-build-provenance`), and publishes a GitHub Release with notes extracted from the CHANGELOG section for the version (failing the run if that section does not exist); `workflow_dispatch` is a dry run that uploads workflow artifacts and publishes nothing. `reflexion-backend --version`/`--help` were added (the agent already answered `--version`); both report the lockstep crate version. Verified locally end to end: script run, tarball listings, `sha256sum -c` OK, extracted binaries' `--version`, backend starting against a temp SQLite store and answering (401 without auth, as expected), version-mismatch refusal. NOT yet proven: the workflow on GitHub — the first tag or dispatch run is the maintainer's act. OP-07 itself stays open, narrowed to ISO/virtual-appliance images |
+| OP-09 agent self-upgrade half: no component downloads, applies, or verifies an agent upgrade, and no version-compatibility policy | Patch 79 (2026-12-12), on the maintainer's decision to design and implement the agent half and split host-OS upgrade off: the trigger is the original's own job verb (`agent/upgrade-device-sw`, `params.version`, as the fork backend queues it), extended with `sha256`/`force`/`scheduleTime`/`releaseBase` as a recorded reflexion protocol extension. The backend queues that job from an `upgdSched` schedule carrying `version` + `sha256` (bare-date schedules keep the stored-document behaviour); the checksum over the authenticated device channel is the trust anchor, never the download source. The agent executes at the scheduled time with per-device jitter (immediate otherwise; offline devices upgrade on reconnect), refuses checksum mismatches and unforced downgrades, sanity-runs the staged binary, and atomically swaps the versioned install layout (`versions/<v>`, `current`/`previous` symlinks, Edge Ansible). The rollback watcher is a launcher copy upgrades never replace: systemd starts the agent through it, it health-gates the swapped-in binary on answering the backend's post-connect poll within the window (default 300s), and crash-on-start or reconnect timeout restores `previous` automatically. Audit: `upgrade.json` history, local-UI Home row, stats-reply `upgrade` field mirrored onto the device document. Compatibility window documented in the compatibility doc (same `0.MINOR` freely, one minor apart during migration, never more). Verified with a local fake release server and launcher fixtures (happy swap, both refusals, both rollbacks, scheduling) plus a backend contract test for the queued job. NOT yet proven: a live device upgrade and a forced-rollback drill (Phase 6). OP-09 itself stays open, narrowed to host-OS upgrade plus that live run |
 *End of inventory.*
 

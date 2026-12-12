@@ -52,6 +52,38 @@ version:
 A release entry in the changelog states all three numbers, plus the
 pinned component versions below.
 
+### Agent/backend upgrade compatibility
+
+The lockstep version is the upgrade unit: an agent upgrades to a
+reflexion version, not to a protocol version, and the presented
+protocol version (`6.5.1`) does not move with it. The supported
+window is therefore stated in lockstep terms:
+
+- **Same `0.MINOR` line, any PATCH apart**: supported. PATCH
+  releases carry fixes only (above), so an agent and a backend on
+  the same minor line interoperate, and patch upgrades may be
+  applied to devices before or after the backend.
+- **One `0.MINOR` apart**: supported for the duration of an
+  upgrade, in either direction — upgrade the backend first, then
+  roll the agents (the agent self-upgrade, user guide section
+  5.4), or roll agents first when a device fix cannot wait. A
+  MINOR may carry breaking changes, so this window is a migration
+  path, not a steady state: do not leave a fleet split across
+  minor lines.
+- **More than one `0.MINOR` apart**: not supported. Step through
+  the intermediate minor line.
+- After `1.0.0` the same shape reads in MAJOR terms (the
+  original's one-major-back rule): same major any minor, one
+  major apart during migration, never more.
+
+The agent enforces the mechanical half of this on the device: an
+upgrade instruction whose target is not newer than the running
+version is refused unless the operator explicitly forces it, and
+a swapped-in agent that cannot reconnect to the backend within
+the health window is rolled back automatically (user guide
+section 5.4). The window above is policy the operator schedules
+by; nothing in the protocol negotiates it.
+
 ## flexiWAN compatibility
 
 The compatibility baseline is the **aikonlee fork of flexiWAN

@@ -899,6 +899,7 @@ in step even if the directory is renamed):
 | `plan-current.txt` | With the file target: the currently applied plan text |
 | `ui-interfaces.json` | The local web UI's interface edit set (what `/etc/netplan/60-reflexion-ui.yaml` is rendered from) |
 | `ui-password` | Optional: the local web UI's admin password (alternative to `REFLEXION_UI_PASSWORD`) |
+| `upgrade.json` | The self-upgrade audit record (section 5.4): phase, target version, and the history of attempts, refusals and rollbacks |
 
 The agent logs to stderr; under the edge unit that is the
 systemd journal (`journalctl -u reflexion-agent`). The
@@ -921,3 +922,64 @@ rollback` restores the previous configuration snapshot.
   (QoS outbound/inbound, policy classification, a purchased
   application's configuration) are edited as JSON inside the
   form rather than as individual controls.
+
+### 5.4 Upgrading the agent software
+
+The agent upgrades itself on the backend's instruction; the host
+OS is not upgraded by this mechanism. The Edge Ansible installs
+the layout it needs: versioned binaries under
+`/usr/local/lib/reflexion-agent/versions/<version>/`, `current`
+and `previous` symlinks beside them, and systemd starting the
+agent through a launcher copy (`reflexion-agent-launcher`) that
+upgrades never replace.
+
+To upgrade devices, post an upgrade schedule carrying the target
+version and the edge tarball's SHA-256 (from the release's
+`SHA256SUMS`):
+
+```sh
+curl -X POST "$BACKEND/api/devices/$DEVICE_ID/upgdSched" \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"version": "0.2.0", "sha256": "<hex from SHA256SUMS>"}'
+```
+
+Add `"date": "2026-12-20T03:00:00Z"` to schedule it (each device
+adds up to five minutes of jitter so a fleet does not stampede
+the release host; a device offline at the appointed time upgrades
+when it reconnects). The bulk route
+(`POST /api/devices/upgdSched` with `devices: [...]`) takes the
+same fields. A schedule with only a date keeps the historical
+behaviour: stored, nothing queued.
+
+What happens on the device:
+
+1. The backend queues the original's `upgrade-device-sw` job,
+   extended with the checksum. **The checksum arriving over the
+   authenticated device channel is the trust anchor**: the agent
+   downloads `reflexion-edge-<version>-x86_64-unknown-linux-gnu.tar.gz`
+   from the release base (the project's GitHub Releases by
+   default; `releaseBase` in the instruction or
+   `REFLEXION_RELEASE_BASE` on the device overrides it) and
+   refuses the tarball unless it matches the backend-pinned hash.
+   Whoever controls the download source cannot substitute a
+   binary without also controlling the backend.
+2. A target that is not newer than the running version is
+   refused (add `"force": true` for a deliberate downgrade). The
+   staged binary must run and report the target version before
+   it can become `current`; the swap itself is a symlink rename.
+3. The launcher starts the new agent and health-gates it: it
+   must reconnect and answer the backend's poll within the
+   health window (`edge_upgrade_health_secs`, default 300s). A
+   crash on startup or a reconnect timeout restores `previous`
+   and restarts it — no operator action, no stranded device.
+4. Every attempt and outcome — accepted, refused (checksum,
+   downgrade), failed, rolled back, committed — is recorded in
+   `upgrade.json`, shown on the local UI's Home page, and
+   reported to the backend in the statistics reply (visible as
+   the device document's `upgrade` field).
+
+Upgrade order across a fleet follows the compatibility window in
+[compatibility.md](compatibility.md): same minor line freely, one
+minor apart during a migration (backend first, then agents),
+never more. No live device upgrade has run yet; the first one,
+and a forced-rollback drill, belong to Phase 6 validation.

@@ -49,6 +49,12 @@
 //!   configured it serves HTTPS on the same port instead.
 //! - `version` — component versions (this agent, the device
 //!   protocol, VPP/FRR when installed).
+//! - `launch -- <agent args>` — the self-upgrade rollback
+//!   watcher (OP-09): supervises the installed layout's
+//!   `current` binary, committing or rolling back a pending
+//!   upgrade by its reconnect health proof. systemd starts
+//!   the agent through this; it is a copy upgrades never
+//!   replace.
 //!
 //! `--state-dir DIR` (default: the `REFLEXION_AGENT_STATE`
 //! environment variable when set, else `/var/lib/reflexion-agent`)
@@ -86,6 +92,7 @@ commands:
   plan        print the edge plan a request-set file implies
   ui          serve the local web UI (--port, default 8080; --https-cert/--https-cert-key for HTTPS)
   version     component versions
+  launch      supervise the installed agent (self-upgrade rollback watcher): launch -- <agent args>
 
 global options: --state-dir DIR, --machine-name NAME, --server URL
 per-command options are listed in the user guide (section 3)";
@@ -162,6 +169,18 @@ async fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         _ => {}
+    }
+    if command == "launch" {
+        // Everything after `--` is the supervised agent's
+        // own argument list, verbatim.
+        let child_args: Vec<String> = match raw.iter().position(|a| a == "--") {
+            Some(idx) => raw[idx + 1..].to_vec(),
+            None => raw[1..].to_vec(),
+        };
+        let state_dir = resolve_state_dir(None, std::env::var_os("REFLEXION_AGENT_STATE"));
+        let config = reflexion_agent::upgrade::LaunchConfig::from_env(&state_dir);
+        let code = reflexion_agent::upgrade::launch(&config, &child_args);
+        return ExitCode::from(u8::try_from(code).unwrap_or(1));
     }
     let spec = cli::spec_for(command);
     let args = match cli::parse(&raw[1..], &spec) {
@@ -599,6 +618,9 @@ async fn run_channel(config: &AgentConfig, args: &ParsedArgs) -> ExitCode {
     let Some(mut identity) = identity else {
         return ExitCode::FAILURE;
     };
+    // OP-09: an accepted scheduled upgrade survives a daemon
+    // restart in upgrade.json; resume its executor.
+    reflexion_agent::upgrade::resume_pending(&config.state_dir, &config.machine_name);
     let broker = args.value("broker");
     let stop_flag = config.state_dir.join(control::CONNECTION_STOPPED_FILE);
     let channel_settings = reflexion_agent::client::ChannelSettings {

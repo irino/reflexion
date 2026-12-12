@@ -32,6 +32,8 @@
         - /etc/systemd/system/reflexion-agent.service
         - /etc/systemd/system/reflexion-agent-ui.service
         - "{{ reflexion_agent_bin }}"
+        - "{{ reflexion_agent_launcher }}"
+        - "{{ reflexion_agent_install_dir }}"
         - /usr/local/sbin/fwkill
 
     - name: Stop and disable VPP and the routing daemon

@@ -2122,16 +2122,89 @@ pub async fn devices_statistics(
 /// Stores an upgrade schedule on each addressed device.
 /// Body: `{devices: [ids], schedule: {...}}` (the schedule is
 /// also accepted at the top level).
+///
+/// OP-09: when the schedule carries the reflexion extension
+/// fields `version` + `sha256` (the target reflexion version
+/// and the expected SHA-256 of its edge release tarball),
+/// the schedule is also queued to each device as the
+/// original's own upgrade job — task
+/// `{entity: "agent", message: "upgrade-device-sw",
+/// params: {version, sha256, force?, scheduleTime?,
+/// releaseBase?}}` — through the same job queue the LTE
+/// reset uses. The checksum travelling over this
+/// authenticated channel is the trust anchor for the
+/// download (see the agent's `upgrade` module): the release
+/// host only supplies bytes. A schedule without the
+/// extension fields keeps the historical behaviour (stored
+/// document only, as the fork's route does with a bare
+/// date). `date` becomes the job's `scheduleTime`.
 async fn store_upgrade_schedule(
-    state: &AppState,
+    state: &std::sync::Arc<AppState>,
     user: &UserRecord,
     body: &Value,
     only_id: Option<&str>,
 ) -> ApiResult<()> {
-    let schedule = body
+    let mut schedule = body
         .get("schedule")
         .cloned()
         .unwrap_or_else(|| body.clone());
+    // The extension fields may sit on the schedule or the
+    // top level (the bulk shape puts `devices` beside them).
+    let field = |name: &str| schedule.get(name).or_else(|| body.get(name)).cloned();
+    let version = field("version");
+    let sha256 = field("sha256");
+    let instruction = match (&version, &sha256) {
+        (Some(version), Some(sha256)) => {
+            let version = version.as_str().unwrap_or_default();
+            let sha256 = sha256.as_str().unwrap_or_default();
+            let version_ok = {
+                let core = version.split('-').next().unwrap_or_default();
+                let parts: Vec<&str> = core.split('.').collect();
+                parts.len() == 3
+                    && parts
+                        .iter()
+                        .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+            };
+            if !version_ok {
+                return Err(api_error(
+                    StatusCode::BAD_REQUEST,
+                    "upgrade version must be X.Y.Z",
+                ));
+            }
+            if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(api_error(
+                    StatusCode::BAD_REQUEST,
+                    "upgrade sha256 must be 64 hex characters",
+                ));
+            }
+            let mut params = json!({
+                "version": version,
+                "sha256": sha256.to_ascii_lowercase(),
+            });
+            if let Some(force) = field("force") {
+                params["force"] = force;
+            }
+            if let Some(date) = field("date").or_else(|| field("scheduleTime")) {
+                params["scheduleTime"] = date;
+            }
+            if let Some(base) = field("releaseBase") {
+                params["releaseBase"] = base;
+            }
+            Some(params)
+        }
+        (None, None) => None,
+        _ => {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "upgrade schedule needs both version and sha256",
+            ));
+        }
+    };
+    if instruction.is_some() {
+        if let Some(obj) = schedule.as_object_mut() {
+            obj.insert("jobQueued".to_string(), json!(true));
+        }
+    }
     let ids: Vec<String> = match only_id {
         Some(id) => vec![id.to_string()],
         None => body
@@ -2159,6 +2232,40 @@ async fn store_upgrade_schedule(
             .update_device(&device)
             .await
             .map_err(internal_error)?;
+        if let Some(params) = &instruction {
+            let job = DocRecord {
+                collection: "jobs".to_string(),
+                id: auth::new_id(),
+                org_id: device.org_id.clone(),
+                account_id: String::new(),
+                payload: json!({
+                    "title": format!(
+                        "Upgrade device {}",
+                        device.payload.get("name").and_then(Value::as_str).unwrap_or(id)
+                    ),
+                    "device": device.id,
+                    "method": "upgrade",
+                    "status": "pending",
+                    "task": {
+                        "entity": "agent",
+                        "message": "upgrade-device-sw",
+                        "params": params,
+                    },
+                    "response": {
+                        "method": "upgrade",
+                        "data": { "device": device.id, "org": device.org_id },
+                    },
+                }),
+            };
+            state.store.insert_doc(&job).await.map_err(internal_error)?;
+            if device_connected(state, &device) {
+                let queue_state = state.clone();
+                let queue_device = device.clone();
+                tokio::spawn(async move {
+                    crate::device_api::dispatch_queued_jobs(&queue_state, &queue_device).await;
+                });
+            }
+        }
     }
     Ok(())
 }
@@ -2789,6 +2896,25 @@ pub(crate) async fn store_device_stats(
         ),
         None => (Vec::new(), None),
     };
+    // OP-09: the agent's self-upgrade audit record rides
+    // the stats entry; mirror the latest one onto the
+    // device document so the outcome (committed, refused,
+    // rolled back) is visible on the device read, not only
+    // in raw statistics.
+    if let Some(upgrade) = raw_entries
+        .last()
+        .and_then(|entry| entry.get("upgrade"))
+        .cloned()
+    {
+        if let Ok(Some(mut device)) = state.store.get_device(&device.id).await {
+            if device.payload.get("upgrade") != Some(&upgrade) {
+                if let Some(obj) = device.payload.as_object_mut() {
+                    obj.insert("upgrade".to_string(), upgrade);
+                }
+                let _ = state.store.update_device(&device).await;
+            }
+        }
+    }
     entries.extend(convert_stats_entries(raw_entries, last_raw.as_ref()));
     if entries.len() > 1000 {
         entries.drain(0..entries.len() - 1000);

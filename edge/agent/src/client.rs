@@ -719,8 +719,19 @@ fn handle_request_with_apps(
                     iface
                 })
                 .collect();
+            // OP-09 health proof: answering the backend's
+            // post-connect poll is what commits a pending
+            // self-upgrade (see crate::upgrade).
+            crate::upgrade::note_connected(
+                applier.state_dir(),
+                env!("CARGO_PKG_VERSION"),
+            );
             let info = json!({
                 "device": crate::PROTOCOL_VERSION,
+                // The reflexion (lockstep) version beside the
+                // presented protocol version: upgrade
+                // instructions target this number.
+                "reflexionVersion": env!("CARGO_PKG_VERSION"),
                 "components": {
                     "agent": { "version": crate::PROTOCOL_VERSION },
                     "router": { "version": crate::PROTOCOL_VERSION },
@@ -777,6 +788,13 @@ fn handle_request_with_apps(
             let healing_state = crate::healing::load_healing_state(applier.state_dir());
             if !healing_state.policies.is_empty() || !healing_state.events.is_empty() {
                 entry["healing"] = serde_json::to_value(&healing_state).unwrap_or(Value::Null);
+            }
+            // OP-09: the self-upgrade audit record (attempts,
+            // refusals, rollbacks, commits) rides the stats
+            // reply once any instruction has been seen, so
+            // the backend sees outcomes, not just successes.
+            if let Some(upgrade) = crate::upgrade::load_state(applier.state_dir()) {
+                entry["upgrade"] = upgrade.stats_value();
             }
             request.ok(json!([entry]))
         }
@@ -955,6 +973,44 @@ fn handle_request_with_apps(
         (Some("agent"), Some("modify-lte-pin")) => request.err(
             "modem control is delegated to the kernel by design; this agent does not manage modems",
         ),
+        // Self-upgrade (OP-09): the original's job verb.
+        // The instruction is validated and recorded here;
+        // download/verify/swap runs on the executor thread
+        // (at the scheduled time when one is set), because
+        // the job reply cannot wait for a download. The
+        // outcome reaches the backend through the stats
+        // reply's `upgrade` audit record.
+        (Some("agent"), Some("upgrade-device-sw")) => {
+            let params = request.params().cloned().unwrap_or(Value::Null);
+            match crate::upgrade::Instruction::from_params(&params) {
+                Ok(instruction) => {
+                    let executor =
+                        crate::upgrade::Executor::from_env(applier.state_dir());
+                    let seed = format!(
+                        "{}:{}",
+                        config_machine_seed(applier.state_dir()),
+                        instruction.version
+                    );
+                    match executor.accept(&instruction, &seed) {
+                        Ok(delay) => {
+                            crate::upgrade::spawn_executor(executor, delay);
+                            request.ok(json!({
+                                "accepted": true,
+                                "targetVersion": instruction.version,
+                                "delaySecs": delay,
+                            }))
+                        }
+                        Err(err) => request.err(err),
+                    }
+                }
+                Err(err) => request.err(err),
+            }
+        }
+        // Host-OS upgrade is the OP-09 remainder: named
+        // refusal, not a fake success.
+        (Some("agent"), Some("upgrade-linux-sw")) => request.err(
+            "host OS upgrade is not implemented; only the agent              self-upgrade (upgrade-device-sw) exists",
+        ),
         // The applications subsystem's verbs (AG-06):
         // job-driven lifecycle beside the sync engine,
         // never folded into the applied configuration
@@ -1038,6 +1094,17 @@ fn handle_request_with_apps(
             request.message().unwrap_or("<none>")
         )),
     }
+}
+
+/// Jitter seed for a scheduled upgrade: the persisted
+/// machine identity when readable, else the state path —
+/// either way stable per device.
+fn config_machine_seed(state_dir: &std::path::Path) -> String {
+    std::fs::read_to_string("/etc/machine-id")
+        .map(|text| text.trim().to_string())
+        .ok()
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| state_dir.display().to_string())
 }
 
 /// Current unix time in seconds.

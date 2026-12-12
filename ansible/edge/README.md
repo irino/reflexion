@@ -11,7 +11,16 @@ pieces, in boot order:
    `edge_control_plane` (see below): FRR by default, or zebra-rs.
    The dataplane (VPP + linux-cp) is identical either way.
 3. **reflexion-agent** as a systemd unit ordered after VPP and the
-   control plane's daemon.
+   control plane's daemon. The binary is installed into the
+   self-upgrade layout (`/usr/local/lib/reflexion-agent/versions/
+   <version>/` with `current`/`previous` symlinks;
+   `reflexion_agent_version` must match the binary and is
+   verified) and systemd starts it through the upgrade launcher
+   (`/usr/local/bin/reflexion-agent-launcher`, a copy upgrades
+   never replace) which health-gates a swapped-in version on its
+   backend reconnect and rolls back on crash or timeout (OP-09;
+   user guide section 5.4). Re-running the playbook re-pins
+   `current`/`previous` to `reflexion_agent_version`.
 4. **reflexion-agent-ui**, the agent's local web UI (home,
    system checker, interfaces, registration, log viewing and
    download, service restarts and clear/reset — the counterpart

@@ -23,6 +23,9 @@ serde_yaml = "0.9"
 flate2 = "1"
 base64 = "0.22"
 socket2 = "0.6"
+# OP-09 self-upgrade: tarball checksum verification against
+# the backend-pinned hash.
+sha2 = "0.10"
 # UI HTTPS (AG-04): rustls only — no system OpenSSL dependency.
 # Same versions and provider posture as the backend's TLS stack
 # (backend/Cargo.toml): the crypto provider is pinned to `ring`

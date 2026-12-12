@@ -207,6 +207,26 @@ this state and `docs/open-items.md` for everything still open.
   serial console, first-boot verification and recovery.
   Verified by fixtures (refusals included); no baremetal run
   has happened yet (OP-08, narrowed to that validation).
+- **Agent self-upgrade** (agent + backend + `ansible/edge/`,
+  user guide section 5.4): an upgrade schedule carrying
+  `version` + `sha256` queues the original's
+  `upgrade-device-sw` job with the checksum pinned over the
+  authenticated device channel (the trust anchor; the release
+  host only supplies bytes). The agent downloads the edge
+  tarball at the scheduled time (with jitter), refuses checksum
+  mismatches and unforced downgrades, swaps the versioned
+  install layout's `current` symlink, and the launcher that
+  systemd starts it through health-gates the new binary on its
+  backend reconnect — crash on startup or reconnect timeout
+  rolls back to `previous` automatically. Attempts and outcomes
+  are audited in `upgrade.json`, the local UI, and the stats
+  reply. The agent/backend compatibility window (same minor
+  freely, one minor apart during migration) is documented in
+  `docs/compatibility.md`. Verified against a local fake
+  release server (happy path, checksum and downgrade refusals,
+  crash and timeout rollbacks, scheduling); no live device
+  upgrade has run yet, and host-OS upgrade remains open
+  (OP-09, narrowed).
 
 ### Fixed
 

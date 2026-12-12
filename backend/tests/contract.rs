@@ -2160,3 +2160,117 @@ async fn member_invitation_fork_shape_and_legacy() {
         );
     }
 }
+
+/// OP-09: an upgrade schedule carrying the reflexion
+/// extension fields (`version` + `sha256`) queues the
+/// original's `upgrade-device-sw` job with the checksum
+/// pinned over the authenticated channel; a bare-date
+/// schedule keeps the historical stored-document behaviour;
+/// a half-specified instruction is refused.
+#[tokio::test]
+async fn upgrade_schedule_queues_self_upgrade_job() {
+    let (base_url, mailer, state) = start().await;
+    let mut client = Client::new(base_url.clone());
+    client
+        .register(&registration("upg@example.com"))
+        .await
+        .unwrap();
+    let (id, token) = verification_link_params(&mailer);
+    client
+        .verify_account(&VerifyAccountRequest { id, token })
+        .await
+        .unwrap();
+    client
+        .login(&LoginRequest {
+            username: "upg@example.com".to_string(),
+            password: "correct horse battery staple".to_string(),
+            captcha: None,
+        })
+        .await
+        .unwrap();
+    let jwt = client.token().unwrap().to_string();
+    let http = reqwest::Client::new();
+    let org: serde_json::Value = http
+        .post(format!("{base_url}/api/organizations"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({ "name": "Sites", "group": "default" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let org_id = org["_id"].as_str().unwrap().to_string();
+    let device_id = reflexion_backend::auth::new_id();
+    state
+        .store
+        .insert_device(&reflexion_backend::store::DeviceRecord {
+            id: device_id.clone(),
+            org_id: org_id.clone(),
+            name: "edge-upg".to_string(),
+            payload: serde_json::json!({
+                "name": "edge-upg",
+                "machineId": "m-upg",
+                "isApproved": true,
+                "isConnected": false,
+            }),
+        })
+        .await
+        .unwrap();
+
+    // Half an instruction (version without checksum): 400.
+    let status = http
+        .post(format!("{base_url}/api/devices/{device_id}/upgdSched"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({ "version": "0.2.0" }))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(status, reqwest::StatusCode::BAD_REQUEST);
+
+    // The full instruction queues the job.
+    let sha = "a".repeat(64);
+    let status = http
+        .post(format!("{base_url}/api/devices/{device_id}/upgdSched"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({
+            "date": "2026-12-20T03:00:00Z",
+            "version": "0.2.0",
+            "sha256": sha,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(status, reqwest::StatusCode::ACCEPTED);
+    let jobs = state.store.list_docs("jobs", &org_id, "").await.unwrap();
+    assert_eq!(jobs.len(), 1);
+    let job = &jobs[0].payload;
+    assert_eq!(job["status"], "pending");
+    assert_eq!(job["device"], device_id);
+    assert_eq!(job["task"]["entity"], "agent");
+    assert_eq!(job["task"]["message"], "upgrade-device-sw");
+    assert_eq!(job["task"]["params"]["version"], "0.2.0");
+    assert_eq!(job["task"]["params"]["sha256"], sha);
+    assert_eq!(
+        job["task"]["params"]["scheduleTime"],
+        "2026-12-20T03:00:00Z"
+    );
+    let device = state.store.get_device(&device_id).await.unwrap().unwrap();
+    assert_eq!(device.payload["upgradeSchedule"]["jobQueued"], true);
+
+    // A bare-date schedule stores the document and queues
+    // nothing (the fork's historical shape).
+    let status = http
+        .post(format!("{base_url}/api/devices/{device_id}/upgdSched"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({ "date": "2026-12-21T03:00:00Z" }))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(status, reqwest::StatusCode::ACCEPTED);
+    let jobs = state.store.list_docs("jobs", &org_id, "").await.unwrap();
+    assert_eq!(jobs.len(), 1, "bare date must not queue a job");
+}
