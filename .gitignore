@@ -4,3 +4,6 @@ target/
 
 # The VPP plug-in's second target directory for the VPP 27.02 build.
 target2702/
+
+# Release packaging output (scripts/package-release.sh default).
+dist/

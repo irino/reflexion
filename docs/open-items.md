@@ -32,7 +32,7 @@ How to read an entry:
   ambiguous or split between sources; those entries say what to
   check. Do not act on them blindly.
 
-Counts (2026-12-05; updated 2026-12-11): Backend 2, Frontend 1,
+Counts (2026-12-05; updated 2026-12-12): Backend 2, Frontend 1,
 Agent 2, Edge and dataplane 7, Multilink 3, Deployment and
 operations 7, Project/process and licensing 0 — 22 open entries,
 plus a resolved appendix. Patch 45 (2026-12-07) narrowed ED-03 to
@@ -179,7 +179,12 @@ provisioning: startup refusal of an explicitly configured
 placeholder, first-boot generation persisted mode-0600 next
 to the database, previous-key rotation slots wired through
 the management Ansible — see the appendix), so Deployment
-and operations drops to 7 and the total to 22.
+and operations drops to 7 and the total to 22. Patch 77
+(2026-12-12) implemented OP-07's download-distribution half
+(tag-triggered release tarballs + SHA256SUMS + provenance
+attestations, with a dispatch dry run — see the appendix)
+and narrowed OP-07 to installation media / virtual-appliance
+images, so the count is unchanged at 22.
 The item that gates almost everything else on the
 edge side was **ED-01** (no generic real PlanTarget), resolved by
 patch 39 — what remains on the edge side is its live execution on
@@ -425,11 +430,11 @@ the VM, **ED-02**.
 - Unblocks: The 27.02 release appearing in fdio/2702.
 - Confidence: high.
 
-### OP-07 — No installation media, virtual-appliance images, or download distribution
-- Missing: reflexion ships no ISO installer, no pre-built virtual appliances (VMware/KVM/VirtualBox), and no download page/checksum distribution, all of which the original's installation section is built around. The only install routes are building from source and the Edge Ansible on an already-installed Ubuntu 26.04 VM.
-- Evidence: flexiWAN docs walk, Installation (System Requirements; Supported platforms; Getting & Installing; Installing) and Guides > Baremetal / VM installation; this repository has no image-building tooling.
-- Why deferred: OP-01 (deployment considered last); source + Ansible sufficed for development and Phase 6.
-- Unblocks: OP-01 decision, then an image/packaging slice.
+### OP-07 — No installation media or virtual-appliance images (download distribution implemented, patch 77)
+- Missing: reflexion ships no ISO installer and no pre-built virtual appliances (VMware/KVM/VirtualBox), which the original's installation section is built around. The download-distribution half is done (patch 77, see the appendix): a `vX.Y.Z` tag publishes management (backend + frontend bundle) and edge (agent) tarballs with `SHA256SUMS` and build-provenance attestations as a GitHub Release, and the tarballs feed the existing manual and Ansible install routes. What remains is media/images, which need image-building tooling this repository does not have and hypervisor validation it cannot do here. The release workflow itself has not yet run on GitHub — the first tag (or a `workflow_dispatch` dry run) is the maintainer's act that proves it.
+- Evidence: flexiWAN docs walk, Installation (System Requirements; Supported platforms; Getting & Installing; Installing) and Guides > Baremetal / VM installation; `scripts/package-release.sh` + `.github/workflows/release.yml` (patch 77).
+- Why deferred: OP-01 (deployment considered last); source + Ansible sufficed for development and Phase 6. The maintainer entered the deployment cluster on 2026-12-11 and chose the distribution half first.
+- Unblocks: An image-building slice (ISO/appliance tooling) plus a hypervisor to validate the images on; separately, the maintainer's first tag or dispatch run to prove the release workflow live.
 - Confidence: high.
 
 ### OP-08 — Baremetal installation path is neither provided nor validated
@@ -527,5 +532,6 @@ Do not re-add these. Each was closed by a later PLAN section / verify-full evide
 | Edge Ansible playbook bugs found on first VM run | PLAN patches 15 (fdio keyring) + 16 (agent-unit Jinja newline) — fixed and formalised |
 | SQLite standalone "option to keep" (§0 item 5) as a *design-only* item | Implemented (BE-05) — only its deployment/operations side remains |
 
+| OP-07 download-distribution half: no download page/checksum distribution | Patch 77 (2026-12-12), on the maintainer's decision to implement the distribution half and leave media/images open: `scripts/package-release.sh` builds the deployables in release mode (`--locked`, `x86_64-unknown-linux-gnu`) and assembles two versioned tarballs grouped by deployment shape — management (`bin/reflexion-backend` + the frontend static bundle, the two pieces the management host runs) and edge (`bin/reflexion-agent`; the rest of the edge stack is Ansible-installed distribution/project packaging) — each with licence files, `LICENSING.md`, `CHANGELOG.md` and a README/install note stating the glibc floor the build produced, plus a `SHA256SUMS`. The frontend bundle is cargo + wasm-bindgen directly (CLI version checked against `frontend/Cargo.lock`), not the Dioxus CLI, whose build-time esbuild download a release pipeline should not depend on. The script refuses a version the lockstep crates do not carry. `.github/workflows/release.yml` runs it on `v*.*.*` tags (runner pinned to ubuntu-24.04, so the glibc floor is 2.39), verifies checksums, attests build provenance (`actions/attest-build-provenance`), and publishes a GitHub Release with notes extracted from the CHANGELOG section for the version (failing the run if that section does not exist); `workflow_dispatch` is a dry run that uploads workflow artifacts and publishes nothing. `reflexion-backend --version`/`--help` were added (the agent already answered `--version`); both report the lockstep crate version. Verified locally end to end: script run, tarball listings, `sha256sum -c` OK, extracted binaries' `--version`, backend starting against a temp SQLite store and answering (401 without auth, as expected), version-mismatch refusal. NOT yet proven: the workflow on GitHub — the first tag or dispatch run is the maintainer's act. OP-07 itself stays open, narrowed to ISO/virtual-appliance images |
 *End of inventory.*
 

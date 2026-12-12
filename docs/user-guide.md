@@ -19,9 +19,56 @@ A reflexion system has two halves:
 
 ## 1. Deploying the management side
 
+### Downloading a release
+
+Tagged releases publish two tarballs plus a `SHA256SUMS` file
+on the project's GitHub Releases page, grouped the way the
+deployment shape dictates:
+
+- `reflexion-management-<version>-x86_64-unknown-linux-gnu.tar.gz`
+  — `bin/reflexion-backend` and `frontend/` (the static web
+  bundle: `index.html`, JS glue and the wasm module), with the
+  licence files and a README. These are the two pieces the
+  management host runs.
+- `reflexion-edge-<version>-x86_64-unknown-linux-gnu.tar.gz`
+  — `bin/reflexion-agent`, with its licence files and a README.
+  The edge host runs only the agent from reflexion itself; the
+  data/control planes come from the Edge Ansible (section 2).
+
+Verify the download before unpacking, and identify the
+binaries after:
+
+```sh
+sha256sum -c SHA256SUMS
+tar xzf reflexion-management-<version>-x86_64-unknown-linux-gnu.tar.gz
+reflexion-management-<version>/bin/reflexion-backend --version
+```
+
+The binaries target `x86_64-unknown-linux-gnu` and link glibc
+dynamically; release builds run on Ubuntu 24.04, so they need
+glibc 2.39 or newer (the edge host's Ubuntu 26.04 is well past
+that). Each tarball's README states the floor its build
+produced. Release artifacts also carry GitHub build-provenance
+attestations (`gh attestation verify <tarball> --owner <owner>`
+checks one against the workflow that built it).
+
+The tarballs feed the same routes the rest of this guide
+describes — they change where the binaries come from, not how
+they are configured. Manually: run the backend binary as in
+1.1 and host `frontend/` with your own static server as in
+1.2. With Ansible: point `reflexion_backend_src` and
+`reflexion_frontend_dist_src` (`ansible/management/`) at the
+management tarball's contents, and `reflexion_agent_src`
+(`ansible/edge/`) at the edge tarball's binary. Building from
+source remains an equally supported route; the packaging
+script itself is `scripts/package-release.sh` in the
+repository. There is no ISO installer or virtual-appliance
+image yet (open item OP-07).
+
 ### 1.1 Backend
 
-Build and run the binary:
+Build and run the binary (or unpack the management tarball
+above and run its `bin/reflexion-backend`):
 
 ```sh
 cd backend

@@ -1,0 +1,100 @@
+name: release
+
+# Release distribution (OP-07's download half): a vX.Y.Z tag
+# builds the management and edge tarballs with
+# scripts/package-release.sh and publishes them, with SHA256SUMS
+# and build-provenance attestations, as a GitHub Release whose
+# notes are the CHANGELOG section for that version.
+# workflow_dispatch is the dry run: same build, artifacts
+# uploaded to the workflow run, nothing published — so the
+# pipeline is testable before the first tag exists.
+#
+# The runner is pinned to ubuntu-24.04 (not ubuntu-latest) so
+# the binaries' glibc floor stays at 2.39 instead of drifting
+# with the latest image; bump it deliberately, with the floor
+# stated in the release notes.
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu, wasm32-unknown-unknown
+      - name: Install the wasm-bindgen CLI matching frontend/Cargo.lock
+        run: |
+          version="$(awk '
+            /^\[\[package\]\]/ { name = "" }
+            /^name = "wasm-bindgen"$/ { name = "wasm-bindgen" }
+            name == "wasm-bindgen" && /^version = / {
+              gsub(/"/, "", $3); print $3; exit
+            }' frontend/Cargo.lock)"
+          echo "wasm-bindgen crate version: $version"
+          cargo install wasm-bindgen-cli --version "$version" --locked
+      - name: Package the release tarballs
+        env:
+          # Tag runs package the tagged version (the script
+          # refuses a version the crates do not carry); dry runs
+          # package the version the tree carries.
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          if [ "$REF_TYPE" = "tag" ]; then
+            scripts/package-release.sh "$REF_NAME" dist/release
+          else
+            scripts/package-release.sh "" dist/release
+          fi
+      - name: Verify checksums
+        working-directory: dist/release
+        run: sha256sum -c SHA256SUMS
+      - name: Upload workflow artifacts (dry-run evidence)
+        uses: actions/upload-artifact@v4
+        with:
+          name: reflexion-release-${{ github.ref_name }}
+          path: dist/release/
+          if-no-files-found: error
+      - name: Attest build provenance
+        if: github.ref_type == 'tag'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "dist/release/*.tar.gz"
+      - name: Extract the CHANGELOG section for this version
+        if: github.ref_type == 'tag'
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          version="${REF_NAME#v}"
+          awk -v version="$version" '
+            $0 ~ "^## \\[" version "\\]" { in_section = 1; print; next }
+            in_section && /^## \[/ { exit }
+            in_section { print }
+          ' CHANGELOG.md > dist/release-notes.md
+          if [ ! -s dist/release-notes.md ]; then
+            echo "error: CHANGELOG.md has no section for $version" >&2
+            echo "rename [Unreleased] to [$version] before tagging" >&2
+            exit 1
+          fi
+          cat dist/release-notes.md
+      - name: Publish the GitHub Release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          gh release create "$REF_NAME" \
+            dist/release/*.tar.gz dist/release/SHA256SUMS \
+            --title "reflexion $REF_NAME" \
+            --notes-file dist/release-notes.md \
+            --verify-tag

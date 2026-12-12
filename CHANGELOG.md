@@ -171,9 +171,9 @@ this state and `docs/open-items.md` for everything still open.
   pinned VPP and FRR installed and running, backend and agent
   registered and applying), management Ansible, and the aikonlee
   reference-environment Ansible. There is no installation media, no
-  virtual-appliance image, no device upgrade mechanism and no
-  production secrets story yet (OP-06 – OP-09), and reflexion's own
-  deployment target is undecided (OP-01).
+  virtual-appliance image and no device upgrade mechanism yet
+  (OP-07 – OP-09), and reflexion's own deployment target is
+  undecided (OP-01).
 - **Licensing layout**: component-wise licenses with one-line SPDX
   headers — Apache-2.0 for backend/frontend/api-client/ansible/docs,
   AGPL-3.0-or-later for agent/ml-core/VPP plugins — audited in
@@ -184,6 +184,18 @@ this state and `docs/open-items.md` for everything still open.
   a consistent 1440×900 viewport, referenced from the user guide
   (EN+JA). Captured against a local demo stack with fictional data
   only; the guide states this where the images appear.
+- **Release distribution** (`scripts/package-release.sh`,
+  `.github/workflows/release.yml`): a `vX.Y.Z` tag builds and
+  publishes two versioned tarballs — management (backend binary +
+  frontend static bundle) and edge (agent binary), both
+  `x86_64-unknown-linux-gnu` with a glibc 2.39 floor — plus
+  `SHA256SUMS` and GitHub build-provenance attestations, as a
+  GitHub Release whose notes are this file's section for the
+  version. A `workflow_dispatch` dry run builds the same
+  artifacts without publishing. The pipeline is verified locally
+  end to end; it has not yet run on GitHub, and no release has
+  been tagged. Installation media and virtual-appliance images
+  remain open (OP-07, narrowed).
 
 ### Fixed
 

@@ -12,6 +12,30 @@ use std::net::SocketAddr;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // `--version` / `--help` answer before any configuration,
+    // secret resolution or binding, so a packaged binary can be
+    // identified (and smoke-tested) without side effects. The
+    // version is the lockstep stack version (see
+    // docs/compatibility.md, "Versioning").
+    match std::env::args().nth(1).as_deref() {
+        Some("--version" | "-V") => {
+            println!("reflexion-backend {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Some("--help" | "-h") => {
+            println!(
+                "usage: reflexion-backend [--version | --help]\n\
+                 \n\
+                 With no argument the backend loads its configuration \
+                 (REFLEXION_CONFIG overlay file plus environment \
+                 overrides), opens the store and serves the HTTP API \
+                 (and HTTPS when a certificate pair is configured). \
+                 See docs/user-guide.md section 1.1."
+            );
+            return Ok(());
+        }
+        _ => {}
+    }
     let mut config = Config::load();
     // Token secrets (OP-06) resolve before anything binds or
     // connects: an explicitly configured placeholder refuses

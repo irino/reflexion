@@ -18,9 +18,57 @@ reflexion システムは2つの半分からなります。
 
 ## 1. 管理側の導入
 
+### リリースのダウンロード
+
+タグ付きリリースは、配備形態に合わせた2つの tarball と
+`SHA256SUMS` ファイルをプロジェクトの GitHub Releases
+ページに公開します。
+
+- `reflexion-management-<version>-x86_64-unknown-linux-gnu.tar.gz`
+  — `bin/reflexion-backend` と `frontend/`（静的 Web
+  バンドル：`index.html`、JS グルー、wasm モジュール）に
+  ライセンスファイルと README を添えたもの。管理ホストが
+  動かす2点です。
+- `reflexion-edge-<version>-x86_64-unknown-linux-gnu.tar.gz`
+  — `bin/reflexion-agent` にライセンスファイルと README を
+  添えたもの。エッジホストが reflexion 自体から動かすのは
+  agent だけで、データ／制御プレーンは Edge Ansible
+  （2節）が入れます。
+
+展開前にダウンロードを検証し、展開後にバイナリを同定します。
+
+```sh
+sha256sum -c SHA256SUMS
+tar xzf reflexion-management-<version>-x86_64-unknown-linux-gnu.tar.gz
+reflexion-management-<version>/bin/reflexion-backend --version
+```
+
+バイナリは `x86_64-unknown-linux-gnu` 向けで glibc を動的
+リンクします。リリースビルドは Ubuntu 24.04 で行うため
+glibc 2.39 以降が必要です（エッジホストの Ubuntu 26.04 は
+十分新しい）。各 tarball の README にそのビルドの下限が
+書いてあります。リリース成果物には GitHub のビルド来歴
+アテステーションも付きます（`gh attestation verify
+<tarball> --owner <owner>` で、ビルドしたワークフローに
+対して検証できます）。
+
+tarball は本ガイドの残りで述べる経路へそのまま入ります。
+変わるのはバイナリの入手元だけで、設定方法は変わりません。
+手動なら 1.1 のとおり backend バイナリを動かし、`frontend/`
+を 1.2 のとおり自分の静的サーバで配信します。Ansible なら
+`reflexion_backend_src` と `reflexion_frontend_dist_src`
+（`ansible/management/`）を管理 tarball の中身に、
+`reflexion_agent_src`（`ansible/edge/`）をエッジ tarball の
+バイナリに向けてください。ソースからのビルドも同等に
+サポートされる経路のままで、梱包スクリプト自体は
+リポジトリの `scripts/package-release.sh` です。ISO
+インストーラや仮想アプライアンスイメージはまだありません
+（未決 OP-07）。
+
 ### 1.1 バックエンド
 
-バイナリをビルドして実行します。
+バイナリをビルドして実行します（上の管理 tarball を展開して
+その `bin/reflexion-backend` を実行しても同じです）。
 
 ```sh
 cd backend

@@ -156,10 +156,15 @@ proposal bookkeeping.
 - **No production-verified data plane** (ED-02/ML-01): see the
   verification boundary above. This is the limitation that matters
   most.
-- **No distribution form yet**: no installation media or
-  virtual-appliance images (OP-07), no bare-metal path (OP-08), no
-  device software upgrade mechanism (OP-09), and reflexion's
-  own deployment target is undecided (OP-01).
+- **Distribution is tarballs only**: tagged releases publish
+  management (backend + frontend bundle) and edge (agent)
+  tarballs for `x86_64-unknown-linux-gnu` (glibc 2.39 floor)
+  with `SHA256SUMS` and build-provenance attestations, feeding
+  the manual and Ansible install routes. No installation media
+  or virtual-appliance images yet (OP-07, narrowed), no
+  bare-metal path (OP-08), no device software upgrade mechanism
+  (OP-09), and reflexion's own deployment target is undecided
+  (OP-01). The release workflow has not yet run on GitHub.
 - **VPP is a pinned daily build** until 27.02 is released and the
   pin moves to `fdio/2702` (OP-05).
 - **Plane asymmetries** are in the tables above: cradle has no

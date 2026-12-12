@@ -159,9 +159,9 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
   （本人の VirtualBox VM で 2026-12-05 に初回実地：ピン版数
   VPP と FRR が稼働、backend と agent が登録・適用）、管理
   Ansible、aikonlee 参照環境 Ansible。インストール媒体、
-  仮想アプライアンスイメージ、デバイス更新機構、本番の
-  秘密情報運用はまだ無く（OP-06〜OP-09）、reflexion 自体の
-  デプロイ先は未決定（OP-01）。
+  仮想アプライアンスイメージ、デバイス更新機構はまだ無く
+  （OP-07〜OP-09）、reflexion 自体のデプロイ先は未決定
+  （OP-01）。
 - **ライセンス配置**：SPDX 1行ヘッダ付きのコンポーネント毎
   ライセンス——backend/frontend/api-client/ansible/docs は
   Apache-2.0、agent/ml-core/VPP プラグインは
@@ -173,6 +173,19 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
   ユーザーガイド（日英）から参照します。架空データのみの
   ローカルデモスタックに対する撮影で、ガイドの該当箇所に
   その旨を明記しています。
+- **リリース配布**（`scripts/package-release.sh`、
+  `.github/workflows/release.yml`）：`vX.Y.Z` タグで版数付き
+  tarball 2点——管理（backend バイナリ＋フロントエンド静的
+  バンドル）とエッジ（agent バイナリ）、いずれも
+  `x86_64-unknown-linux-gnu` で glibc 下限 2.39——を
+  `SHA256SUMS` と GitHub ビルド来歴アテステーション付きで
+  ビルド・公開し、本ファイルの該当版数節をリリースノートと
+  する GitHub Release にします。`workflow_dispatch` の
+  ドライランは同じ成果物を公開なしでビルドします。
+  パイプラインはローカルで通し検証済みですが、GitHub 上では
+  まだ実行されておらず、リリースのタグもまだありません。
+  インストール媒体と仮想アプライアンスイメージは未決のまま
+  です（OP-07、縮小）。
 
 ### Fixed
 
