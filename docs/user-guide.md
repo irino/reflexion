@@ -292,8 +292,9 @@ server's job.
 
 ## 2. Deploying an edge
 
-The Edge Ansible (`ansible/edge/`) targets a **VM running
-Ubuntu 26.04**. It installs, in boot order: VPP (for the VPP
+The Edge Ansible (`ansible/edge/`) targets **Ubuntu 26.04**,
+by default in a VM; baremetal is an explicit opt-in
+(section 2.3). It installs, in boot order: VPP (for the VPP
 data planes), the routing control plane, and the
 `reflexion-agent` systemd unit ordered after both.
 
@@ -364,6 +365,110 @@ registration is an operator step, not part of the playbook.
 Switching the control plane on a live host is a playbook re-run
 plus a re-sync: the agent notices the plane change in its
 applied state and converges with a full apply.
+
+### 2.3 Baremetal
+
+> **Status:** baremetal is supported by design, not yet by
+> validation. No baremetal run has happened; the first one is
+> part of Phase 6 and shares most of ED-02's validation (DPDK
+> poll-mode drivers on real NICs, IOMMU grouping, hugepage
+> allocation, link negotiation, real-traffic forwarding). Treat
+> the first host as a validation exercise with console access,
+> not as a production install.
+
+Set `edge_target: baremetal` (the default `vm` changes
+nothing). Before installing anything, the playbook then runs
+the checks in `ansible/edge/tasks/target-checks.yml`, above
+all management-access protection: the designated management
+interface must exist, carry a global IPv4 address, and appear
+in no WAN/LAN list, no AF_XDP list, and no DPDK PCI list
+(resolved through `/sys` to the kernel interface it currently
+is) — the playbook refuses a configuration in which VPP/DPDK
+would seize the interface you manage the host through. It
+also refuses vfio noiommu mode on baremetal unless
+`edge_baremetal_allow_unsafe_noiommu: true` accepts
+unrestricted device DMA on IOMMU-less hardware, and warns
+about CPU/memory sizing, a missing LAN designation, hugepage
+allocation state, and invisible IOMMU groups.
+
+**Hardware.** Two requirement sets apply, and they are not the
+same document. The original flexiWAN system requirements —
+the thresholds the agent's System Checker enforces — are at
+least 2 CPU cores (3 when QoS is used), 4 GiB RAM minimum
+(8 GiB recommended), 16 GiB disk, and at least two NICs.
+reflexion's pins add their own expectations on top: the VPP
+planes reserve `vpp_nr_hugepages` × 2 MiB (1024 × 2 MiB =
+2 GiB by default) before VPP starts, VPP's poll-mode workers
+spin on their cores (plan main core + workers plus headroom
+for the management plane; the 2-vCPU VM starved until it was
+raised to 4), and DPDK binding needs NICs with a poll-mode
+driver in the bundled DPDK plus an IOMMU (VT-d / AMD-Vi)
+enabled in firmware. USB NICs have no DPDK path; use PCIe
+NICs for the data plane. Under Secure Boot, the opt-in
+`edge_ntop` PF_RING DKMS module additionally needs MOK
+signing, and a kernel update can leave it unbuilt.
+
+**NIC planning.** Three physical ports is the comfortable
+shape: management (kernel-owned forever, static address,
+SSH), WAN, and LAN. Two ports (management + WAN, LAN served
+elsewhere or single-arm) also works; the playbook warns when
+no LAN is designated so the choice is conscious. Decide the
+role of every port before installing, and record the PCI
+address of each data-plane port (`lspci -D`, `ethtool -i`):
+`vpp_pci_devices` is written in PCI addresses, the interface
+designation in kernel names, and the checks cross-verify the
+two.
+
+**Installer flow.** Install Ubuntu Server 26.04 from the
+official image. In the installer, configure only the
+management interface (static address recommended) and enable
+the OpenSSH server; leave WAN/LAN unconfigured in netplan —
+the agent owns their addressing, and a netplan address on a
+port DPDK later binds is a confusion source. For headless
+hosts, set up the serial console before first boot if the
+hardware offers one (IPMI SOL or a physical UART): add
+`console=tty0 console=ttyS0,115200n8` to
+`GRUB_CMDLINE_LINUX` in `/etc/default/grub`, run
+`update-grub`, and enable `serial-getty@ttyS0`. Confirm SSH
+reachability on the management address, then run the
+playbook from your workstation:
+
+```sh
+ansible-playbook -i inventory setup.yml \
+    -e edge_target=baremetal \
+    -e edge_mgmt_interface=eno1 \
+    -e '{"edge_wan_interfaces": ["eno2"],
+         "edge_lan_interfaces": ["eno3"],
+         "vpp_pci_devices": ["0000:03:00.0", "0000:04:00.0"]}' \
+    -e dpdk_mode=vm-nic -e vpp_vfio_noiommu=false
+```
+
+(`dpdk_mode=vm-nic` is the historical name for "bind the
+listed PCI NICs to vfio-pci"; it is the same mechanism on
+baremetal. With `edge_dataplane: vpp-af-xdp` or the kernel
+planes, no PCI binding happens and `vpp_pci_devices` stays
+empty; the AF_XDP interface list is checked the same way.)
+
+**First-boot verification.** After the run — and again after
+a reboot, which is when hugepages, vfio binding, and unit
+ordering prove themselves — check: management SSH still
+answers; `systemctl status vpp frr reflexion-agent` (or
+`zebra-rs`); `grep HugePages /proc/meminfo` shows the
+reservation; `lspci -k` shows the data-plane NICs on
+`vfio-pci` and the management NIC on its kernel driver; the
+agent's local UI System Checker is green; and only then
+register the device (section 3).
+
+**Recovery.** If management access is lost anyway, use the
+serial console or a local keyboard: `systemctl stop vpp
+reflexion-agent` stops the data plane, `fwkill` returns the
+host to plain netplan, and `teardown.yml` with the same
+`vpp_pci_devices` list unbinds the NICs from vfio-pci back
+to their kernel drivers (clearing `driver_override` and
+re-probing). A NIC whose management role was taken by
+mistake can be reclaimed the same way by hand:
+`echo "" > /sys/bus/pci/devices/<pci>/driver_override`,
+unbind, then `echo <pci> > /sys/bus/pci/drivers_probe`.
 
 ## 3. Running the agent
 

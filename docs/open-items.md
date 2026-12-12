@@ -437,11 +437,11 @@ the VM, **ED-02**.
 - Unblocks: An image-building slice (ISO/appliance tooling) plus a hypervisor to validate the images on; separately, the maintainer's first tag or dispatch run to prove the release workflow live.
 - Confidence: high.
 
-### OP-08 — Baremetal installation path is neither provided nor validated
-- Missing: The Edge Ansible asserts an Ubuntu 26.04 VM target; running the same stack on baremetal (real NICs, installer flow, serial console) has never been done, and no baremetal-specific guidance exists.
-- Evidence: `ansible/edge/setup.yml` target assertion; flexiWAN docs walk, Guides > Baremetal / VM installation.
-- Why deferred: Phase 6 uses the user's VirtualBox VM by design.
-- Unblocks: One baremetal host run (shares most of ED-02's validation).
+### OP-08 — Baremetal path provided, validation pending (narrowed by patch 78)
+- Missing: The desk half is done: `edge_target: baremetal` opt-in in the Edge Ansible with management-interface protection checks (`ansible/edge/tasks/target-checks.yml`: management interface designated, addressed, and absent from every WAN/LAN/AF_XDP/DPDK list, PCI addresses resolved through /sys; noiommu refused without explicit override; CPU/memory floor asserted, sizing/hugepage/IOMMU warnings), teardown unbinds DPDK NICs back to kernel drivers, and a baremetal install guide (user guide section 2.3, EN+JA). What remains is the live run: the same stack on baremetal (real NICs and DPDK PMDs, IOMMU grouping, hugepage allocation, installer flow, serial console) has never been done.
+- Evidence: patch 78 fixtures (VM mode passes; management == WAN, missing PCI device, and default noiommu on baremetal all refused; assertion logic for PCI-address seizure exercised); no baremetal host run recorded.
+- Why deferred: Phase 6 uses the user's VirtualBox VM by design; the first baremetal host is a validation exercise.
+- Unblocks: One baremetal host run with console access (shares most of ED-02's validation).
 - Confidence: high.
 
 ### OP-09 — Device software upgrade mechanism is absent (only schedule records exist)

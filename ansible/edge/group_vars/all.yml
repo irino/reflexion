@@ -1,4 +1,23 @@
-# reflexion edge -- default variables (Ubuntu 26.04, VM target)
+# reflexion edge -- default variables (Ubuntu 26.04)
+#
+# Target shape: "vm" (default; the shape every live run so far
+# used) or "baremetal" (explicit opt-in, OP-08). Baremetal mode
+# requires the interface designation below and runs the safety
+# checks in tasks/target-checks.yml before installing anything:
+# the management interface must exist, be addressed, and appear
+# in no WAN/LAN/AF_XDP/DPDK list, so VPP can never seize the
+# interface the operator manages the host through. No baremetal
+# run has happened yet; the mode is supported by design, with
+# validation pending the first real host (shared with ED-02).
+edge_target: vm
+# Baremetal only: kernel interface names as `ip link` shows them.
+edge_mgmt_interface: ""
+edge_wan_interfaces: []
+edge_lan_interfaces: []
+# Baremetal only: accept vfio noiommu mode (unrestricted device
+# DMA) on hardware without an IOMMU. The playbook refuses
+# vpp_vfio_noiommu on baremetal unless this is set.
+edge_baremetal_allow_unsafe_noiommu: false
 #
 # VPP comes from the FD.io packagecloud "master" repository: the
 # stable repositories carry no Ubuntu 26.04 (resolute) build, master

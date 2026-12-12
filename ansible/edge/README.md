@@ -1,7 +1,9 @@
 # reflexion edge -- Ansible
 
-Sets up a reflexion edge host on **Ubuntu 26.04 (resolute)** running
-in a **VM**. Three pieces, in boot order:
+Sets up a reflexion edge host on **Ubuntu 26.04 (resolute)**,
+by default in a **VM**; baremetal is an explicit opt-in
+(`edge_target: baremetal`, see "Baremetal" below). Three
+pieces, in boot order:
 
 1. **VPP** from the FD.io packagecloud repository, with linux-cp for
    the FRR -> kernel FIB -> VPP FIB route sync.
@@ -121,9 +123,11 @@ agent generated the dpdk section at router start):
   interfaces are tap / af_packet / virtio-user. This is the variant
   that also works in restricted VMs and containers.
 - `vm-nic` -- the PCI addresses in `vpp_pci_devices` are bound to
-  `vfio-pci` (driver_override) and whitelisted as `dev` entries.
-  With `vpp_vfio_noiommu: true` (default) vfio runs in noiommu
-  mode, for VMs without a vIOMMU.
+  `vfio-pci` (driver_override) and whitelisted as `dev` entries
+  (the name is historical; the same mechanism binds real NICs
+  on baremetal). With `vpp_vfio_noiommu: true` (default) vfio
+  runs in noiommu mode, for VMs without a vIOMMU; baremetal
+  mode refuses that default (see below).
 
 Hugepages default to the original flexiEdge's 1024 x 2MB
 (`vpp_nr_hugepages`).
@@ -137,6 +141,29 @@ ansible-playbook -i inventory setup.yml -e dpdk_mode=vm-nic \
     -e '{"vpp_pci_devices": ["0000:00:05.0"]}'
 ansible-playbook -i inventory teardown.yml
 ```
+
+## Baremetal
+
+`edge_target: baremetal` accepts a physical Ubuntu 26.04 host.
+It requires `edge_mgmt_interface`, `edge_wan_interfaces` and
+`edge_lan_interfaces` (kernel interface names), and runs
+`tasks/target-checks.yml` before installing anything: the
+management interface must exist, carry a global IPv4 address,
+and appear in no WAN/LAN list, no `edge_af_xdp_interfaces`,
+and no `vpp_pci_devices` entry (PCI addresses are resolved
+through `/sys` to the kernel interface they currently are) —
+the playbook refuses a configuration where VPP/DPDK would
+seize the management interface. vfio noiommu mode is refused
+unless `edge_baremetal_allow_unsafe_noiommu: true` accepts
+unrestricted device DMA; the original's CPU/memory floor
+(2 cores, 4 GiB) is asserted, and sizing, hugepage and IOMMU
+expectations are warnings. `teardown.yml` with the same
+`vpp_pci_devices` list unbinds the NICs back to their kernel
+drivers. Hardware, NIC planning, installer flow, serial
+console, first-boot verification and recovery are in the user
+guide, section 2.3. No baremetal run has happened yet
+(OP-08): the mode is supported by design, validation pending
+the first real host.
 
 The agent service is enabled but expects a prior
 `reflexion-agent register` (its state lives in
@@ -155,8 +182,8 @@ the agent unit template) were fixed as patches 15 and 16. The
 VM was later moved to 4 vCPUs and is stable with VPP resident;
 the backend and agent were also stood up on the same VM, and
 device registration plus the apply smoke test ran there. Still
-unverified: a live teardown run, and the real-traffic checks
-(the rest of Phase 6). The application runtime sections
+unverified: a live teardown run, any baremetal run (OP-08),
+and the real-traffic checks (the rest of Phase 6). The application runtime sections
 (edge_docker / edge_ntop, patch 56) have not had a live run
 either; the ntop repository's 26.04 tree and signing key were
 confirmed reachable, nothing more. The strongSwan section

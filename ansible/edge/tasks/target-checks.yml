@@ -1,0 +1,206 @@
+---
+# Target checks for the edge playbook (OP-08).
+#
+# edge_target selects the host shape: "vm" (default, the shape
+# every live run so far used) or "baremetal" (explicit opt-in).
+# The baremetal checks run before anything is installed and exist
+# above all to prevent the classic lock-out: VPP/DPDK seizing the
+# interface the operator manages the host through. On a VM that
+# mistake costs a console click; on baremetal it can cost a site
+# visit, so the playbook refuses the configuration instead of
+# applying it.
+- name: Require a known edge target and DPDK mode
+  ansible.builtin.assert:
+    that:
+      - edge_target in ['vm', 'baremetal']
+      - dpdk_mode in ['no-pci', 'vm-nic']
+    fail_msg: >-
+      edge_target must be "vm" or "baremetal" and dpdk_mode must be
+      "no-pci" or "vm-nic" (got edge_target={{ edge_target }},
+      dpdk_mode={{ dpdk_mode }}).
+
+- name: Baremetal target checks
+  when: edge_target == 'baremetal'
+  block:
+    - name: Require a designated management interface that exists
+      ansible.builtin.assert:
+        that:
+          - edge_mgmt_interface | length > 0
+          - edge_mgmt_interface != 'lo'
+          - edge_mgmt_interface in ansible_interfaces
+        fail_msg: >-
+          Baremetal mode requires edge_mgmt_interface naming an
+          existing non-loopback interface (got
+          "{{ edge_mgmt_interface }}"; host interfaces:
+          {{ ansible_interfaces | join(', ') }}). The management
+          interface is never given to VPP/DPDK.
+
+    - name: Require designated WAN/LAN interfaces distinct from management
+      ansible.builtin.assert:
+        that:
+          - edge_wan_interfaces | length > 0
+          - edge_wan_interfaces | difference(ansible_interfaces) | length == 0
+          - edge_lan_interfaces | difference(ansible_interfaces) | length == 0
+          - edge_mgmt_interface not in edge_wan_interfaces
+          - edge_mgmt_interface not in edge_lan_interfaces
+          - edge_wan_interfaces | intersect(edge_lan_interfaces) | length == 0
+          - >-
+            (edge_wan_interfaces + edge_lan_interfaces) | unique | length
+            == (edge_wan_interfaces + edge_lan_interfaces) | length
+        fail_msg: >-
+          edge_wan_interfaces must name at least one existing
+          interface, edge_lan_interfaces only existing ones, and
+          neither list may contain the management interface
+          ({{ edge_mgmt_interface }}) or overlap the other list
+          (wan={{ edge_wan_interfaces }}, lan={{ edge_lan_interfaces }},
+          host interfaces: {{ ansible_interfaces | join(', ') }}).
+
+    - name: Refuse AF_XDP attachment to the management interface
+      ansible.builtin.assert:
+        that:
+          - edge_mgmt_interface not in edge_af_xdp_interfaces
+          - edge_af_xdp_interfaces | difference(ansible_interfaces) | length == 0
+        fail_msg: >-
+          edge_af_xdp_interfaces ({{ edge_af_xdp_interfaces }}) must
+          name existing interfaces and must not contain the
+          management interface ({{ edge_mgmt_interface }}): VPP
+          would take over its traffic.
+
+    - name: Probe the management interface address and link state
+      ansible.builtin.shell: |
+        echo "operstate=$(cat /sys/class/net/{{ edge_mgmt_interface }}/operstate 2>/dev/null)"
+        ip -o -4 addr show dev {{ edge_mgmt_interface }} scope global
+      args:
+        executable: /bin/bash
+      register: reflexion_mgmt_probe
+      changed_when: false
+
+    - name: Require the management interface addressed and not down
+      ansible.builtin.assert:
+        that:
+          - "'operstate=down' not in reflexion_mgmt_probe.stdout"
+          - "'inet ' in reflexion_mgmt_probe.stdout"
+        fail_msg: >-
+          Management interface {{ edge_mgmt_interface }} has no
+          global IPv4 address or its link is down
+          ({{ reflexion_mgmt_probe.stdout_lines | join('; ') }}).
+          Configure it (netplan, static address recommended) and
+          confirm SSH reachability before running this playbook.
+
+    # Resolve every PCI device VPP would bind to the kernel
+    # interface it currently is, so the management interface
+    # cannot be seized by PCI address either. A device with no
+    # net/ entry is already bound away from its kernel driver
+    # (a re-run); that case can only be warned about, because
+    # the mapping is no longer observable.
+    - name: Probe the kernel interface behind each DPDK PCI device
+      ansible.builtin.shell: |
+        for dev in {{ vpp_pci_devices | join(' ') }}; do
+          if [ ! -d "/sys/bus/pci/devices/$dev" ]; then
+            echo "$dev|MISSING|"
+            continue
+          fi
+          ifname=$(ls "/sys/bus/pci/devices/$dev/net" 2>/dev/null | head -n 1)
+          driver=$(basename "$(readlink "/sys/bus/pci/devices/$dev/driver" 2>/dev/null)" 2>/dev/null)
+          echo "$dev|$ifname|$driver"
+        done
+      args:
+        executable: /bin/bash
+      register: reflexion_pci_probe
+      changed_when: false
+      when: vpp_pci_devices | length > 0
+
+    - name: Refuse DPDK binding of the management interface by PCI address
+      ansible.builtin.assert:
+        that:
+          - reflexion_pci_probe.stdout is not search('\\|MISSING\\|')
+          - reflexion_pci_probe.stdout is not search('\\|' ~ edge_mgmt_interface ~ '\\|')
+        fail_msg: >-
+          vpp_pci_devices {{ vpp_pci_devices }} must all exist and
+          none may be the management interface
+          ({{ edge_mgmt_interface }}); probe result:
+          {{ reflexion_pci_probe.stdout_lines | join('; ') }}.
+          Binding it to vfio-pci would cut off management access.
+      when: vpp_pci_devices | length > 0
+
+    - name: Warn about PCI devices already bound away from the kernel
+      ansible.builtin.debug:
+        msg: >-
+          Some vpp_pci_devices have no kernel interface any more
+          (already bound, presumably by an earlier run), so the
+          management-interface check could not observe them:
+          {{ reflexion_pci_probe.stdout_lines | join('; ') }}.
+          Confirm none of them is {{ edge_mgmt_interface }}.
+      when:
+        - vpp_pci_devices | length > 0
+        - reflexion_pci_probe.stdout is search('\\|\\|')
+
+    - name: Refuse unsafe vfio noiommu mode on baremetal by default
+      ansible.builtin.assert:
+        that:
+          - >-
+            not (dpdk_mode == 'vm-nic' and vpp_vfio_noiommu | bool
+            and not edge_baremetal_allow_unsafe_noiommu | bool)
+        fail_msg: >-
+          vpp_vfio_noiommu defaults to true for VMs without a
+          vIOMMU; on baremetal, enable the IOMMU (VT-d / AMD-Vi)
+          in firmware and set vpp_vfio_noiommu=false. Only if the
+          hardware has no IOMMU, set
+          edge_baremetal_allow_unsafe_noiommu=true to accept that
+          devices then get unrestricted DMA.
+
+    - name: Require the original's minimum CPU and memory
+      ansible.builtin.assert:
+        that:
+          - ansible_processor_vcpus >= 2
+          - ansible_memtotal_mb >= 3584
+        fail_msg: >-
+          The flexiWAN system requirements the agent's System
+          Checker enforces are at least 2 CPU cores (3 with QoS)
+          and 4 GiB RAM (8 GiB recommended); this host reports
+          {{ ansible_processor_vcpus }} vCPU(s) and
+          {{ ansible_memtotal_mb }} MiB.
+
+    - name: Probe hugepage and IOMMU state
+      ansible.builtin.shell: |
+        echo "nr_hugepages=$(cat /proc/sys/vm/nr_hugepages 2>/dev/null || echo 0)"
+        echo "iommu_groups=$(ls /sys/kernel/iommu_groups 2>/dev/null | wc -l)"
+      args:
+        executable: /bin/bash
+      register: reflexion_hw_probe
+      changed_when: false
+
+    - name: Warn about baremetal sizing and firmware expectations
+      ansible.builtin.debug:
+        msg: "{{ item }}"
+      loop: >-
+        {{
+          (['2 vCPUs: the original requires 3 when QoS is used, '
+            ~ 'and VPP poll-mode workers will contend with the '
+            ~ 'management plane.']
+           if ansible_processor_vcpus == 2 else [])
+          + (['Memory is below the recommended 8 GiB; the VPP '
+              ~ 'hugepage reservation alone is '
+              ~ (vpp_nr_hugepages * 2) ~ ' MiB.']
+             if ansible_memtotal_mb < 7680 else [])
+          + (['No LAN interface designated: single-arm edge; '
+              ~ 'confirm that is the intent.']
+             if edge_lan_interfaces | length == 0 else [])
+          + (['Current vm.nr_hugepages is below the configured '
+              ~ vpp_nr_hugepages ~ '; allocation can fail on a '
+              ~ 'fragmented host and a reboot after the playbook '
+              ~ 'run may be needed before VPP starts cleanly.']
+             if edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp']
+             and ((reflexion_hw_probe.stdout
+                  | regex_search('nr_hugepages=(\d+)', '\1')
+                  or ['0']) | first | int) < vpp_nr_hugepages else [])
+          + (['No IOMMU groups visible: vfio-pci binding needs '
+              ~ 'the IOMMU enabled in firmware (and intel_iommu=on '
+              ~ '/ amd_iommu=on if the kernel does not enable it '
+              ~ 'by default), or the explicit noiommu override.']
+             if dpdk_mode == 'vm-nic'
+             and ((reflexion_hw_probe.stdout
+                  | regex_search('iommu_groups=(\d+)', '\1')
+                  or ['0']) | first | int) == 0 else [])
+        }}
+      when: item | length > 0

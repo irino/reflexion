@@ -186,7 +186,7 @@ Edge 側の大部分を塞いでいた **ED-01**（汎用実 PlanTarget の不�
 | OP-04 | Edge teardown の実地未記録 | Edge Ansible は setup の初回実地（2026-12-05）までで、teardown の実行記録がない（要確認） | Phase 6 後に VM で teardown を実行 |
 | OP-05 | VPP は master daily の pin | 27.02-rc0 の daily を pin＋hold 中。27.02 正式後は fdio/2702 への切替と再 pin が必要。プラグインのツリー内ビルドも 27.02 専用 | fdio/2702 に 27.02 が出たら |
 | OP-07 | インストール媒体・イメージなし（ダウンロード配布はパッチ77で実装） | ISO インストーラと仮想アプライアンス（VMware/KVM/VirtualBox）はない。ダウンロード配布は完了：`vX.Y.Z` タグで管理（backend＋frontend バンドル）とエッジ（agent）の tarball を SHA256SUMS＋ビルド来歴アテステーション付きで GitHub Release に公開し、既存の手動／Ansible 導入経路へ入る。残るのは媒体／イメージ（構築ツールとハイパーバイザ検証が必要）。リリースワークフロー自体は GitHub 上で未実行 | イメージ構築スライス＋検証用ハイパーバイザ。別途、本人の初回タグまたは dispatch ドライランでワークフローを実証 |
-| OP-08 | ベアメタルの経路なし | Edge Ansible は Ubuntu 26.04 の VM 前提を assert する。実機（実 NIC、インストーラ、シリアル）での通しはない | 実機1台での通し（ED-02 と大半共有） |
+| OP-08 | ベアメタル経路は提供済み・検証待ち（パッチ78で縮小） | `edge_target: baremetal` opt-in＋管理インタフェース保護チェック＋導入ガイド（ユーザーガイド2.3節）は完了。実機（実 NIC と DPDK PMD、IOMMU、hugepages、インストーラ、シリアル）での通しは未実施 | コンソールのある実機1台での通し（ED-02 と大半共有） |
 | OP-09 | デバイスのアップグレード機構なし | Backend の `upgdSched` は文書の保存のみ。agent/OS のアップグレード取得・適用・検証や版数互換ポリシーはない | OP-01＋アップグレード設計（配布元、署名、ロールバック） |
 
 ## 解決済み（再掲しないための付録）

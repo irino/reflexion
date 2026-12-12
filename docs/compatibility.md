@@ -74,7 +74,7 @@ corrected against its measured behaviour
 
 | Component | Platform | Notes |
 |---|---|---|
-| Edge host | **Ubuntu 26.04** | A requirement, not a preference (PP-02): the Edge Ansible asserts it, and the VPP/FRR packaging below is the 26.04 packaging. The first live run was on a VirtualBox VM (2026-12-05); bare-metal installation is neither provided nor validated (OP-08). |
+| Edge host | **Ubuntu 26.04** | A requirement, not a preference (PP-02): the Edge Ansible asserts it, and the VPP/FRR packaging below is the 26.04 packaging. The first live run was on a VirtualBox VM (2026-12-05) and the VM shape is the validated one; baremetal is an explicit opt-in (`edge_target: baremetal`) with management-interface protection checks and an install guide, supported by design with validation pending the first real host (OP-08, narrowed). |
 | Management backend | Linux; PostgreSQL or embedded SQLite | Runs from the management Ansible or as a single binary with the SQLite store. No PostgreSQL major-version floor is declared yet — the playbook installs the distribution's `postgresql` package, or takes an external database URL. SQLite standalone operation is implemented and test-covered but not operationally validated (BE-05). |
 | Management frontend | Browser (wasm); desktop build compile-verified in CI | The desktop binary has not been packaged or run. Mobile is deferred (FE-01). |
 | Reference environment | Ubuntu 24.04 / 26.04 (aikonlee Node stack) | The Ansible under `ansible/` for the aikonlee stack rebuilds the *reference* system for interop testing; it is not a reflexion support claim. Its 26.04 full run and teardown have not been recorded (OP-03). |
@@ -161,8 +161,9 @@ proposal bookkeeping.
   tarballs for `x86_64-unknown-linux-gnu` (glibc 2.39 floor)
   with `SHA256SUMS` and build-provenance attestations, feeding
   the manual and Ansible install routes. No installation media
-  or virtual-appliance images yet (OP-07, narrowed), no
-  bare-metal path (OP-08), no device software upgrade mechanism
+  or virtual-appliance images yet (OP-07, narrowed), a
+  bare-metal path that is provided but not yet validated on
+  real hardware (OP-08, narrowed), no device software upgrade mechanism
   (OP-09), and reflexion's own deployment target is undecided
   (OP-01). The release workflow has not yet run on GitHub.
 - **VPP is a pinned daily build** until 27.02 is released and the

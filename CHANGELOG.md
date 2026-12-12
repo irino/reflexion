@@ -196,6 +196,17 @@ this state and `docs/open-items.md` for everything still open.
   end to end; it has not yet run on GitHub, and no release has
   been tagged. Installation media and virtual-appliance images
   remain open (OP-07, narrowed).
+- **Baremetal edge target** (`ansible/edge/`, user guide
+  section 2.3): `edge_target: baremetal` opt-in with
+  management-interface protection checks that run before any
+  install (the management interface must be designated,
+  addressed, and absent from every WAN/LAN/AF_XDP/DPDK list;
+  vfio noiommu refused without an explicit override), teardown
+  unbinding DPDK NICs back to kernel drivers, and an install
+  guide covering hardware, NIC planning, installer flow,
+  serial console, first-boot verification and recovery.
+  Verified by fixtures (refusals included); no baremetal run
+  has happened yet (OP-08, narrowed to that validation).
 
 ### Fixed
 

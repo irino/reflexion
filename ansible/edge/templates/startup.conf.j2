@@ -48,7 +48,7 @@ dpdk {
   ## af_packet / virtio-user at runtime.
   no-pci
 {% else %}
-  ## Variant vm-nic: bind only the listed VM NICs (whitelist, the
+  ## Variant vm-nic: bind only the listed NICs (whitelist, the
   ## same shape the original agent generates at router start).
   uio-driver {{ vpp_uio_driver }}
 {% for pci in vpp_pci_devices %}

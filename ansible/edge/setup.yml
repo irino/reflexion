@@ -1,5 +1,9 @@
 ---
-# reflexion edge setup -- Ubuntu 26.04 (resolute), VM target.
+# reflexion edge setup -- Ubuntu 26.04 (resolute).
+# Target shape is edge_target: "vm" (default) or "baremetal"
+# (opt-in; management-interface protection checks run first --
+# see tasks/target-checks.yml and the user guide's baremetal
+# section).
 #
 # Installs, in boot order:
 #   1. VPP (FD.io packagecloud, pinned daily -- see group_vars)
@@ -26,6 +30,12 @@
 #   ansible-playbook -i <inventory> setup.yml
 #   ansible-playbook -i <inventory> setup.yml -e dpdk_mode=vm-nic \
 #       -e '{"vpp_pci_devices": ["0000:00:05.0"]}'
+#   ansible-playbook -i <inventory> setup.yml -e edge_target=baremetal \
+#       -e edge_mgmt_interface=eno1 \
+#       -e '{"edge_wan_interfaces": ["eno2"],
+#            "edge_lan_interfaces": ["eno3"],
+#            "vpp_pci_devices": ["0000:03:00.0", "0000:04:00.0"]}' \
+#       -e dpdk_mode=vm-nic -e vpp_vfio_noiommu=false
 - name: Set up a reflexion edge host
   hosts: all
   become: true
@@ -36,6 +46,9 @@
           - ansible_distribution == "Ubuntu"
           - ansible_distribution_version == "26.04"
         fail_msg: "This playbook targets Ubuntu 26.04 (resolute) only."
+
+    - name: Check the target shape (baremetal safety checks)
+      ansible.builtin.include_tasks: tasks/target-checks.yml
 
     - name: Require zebra-rs for the cradle data plane
       ansible.builtin.assert:

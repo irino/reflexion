@@ -292,8 +292,9 @@ API 呼び出しを拒否します。`ansible/management/` プレイブックは
 
 ## 2. エッジの導入
 
-Edge Ansible（`ansible/edge/`）の対象は **Ubuntu 26.04 を
-動かす VM** です。起動順に、VPP（VPP データプレーンの場合）、
+Edge Ansible（`ansible/edge/`）の対象は **Ubuntu 26.04**
+で、既定は VM、ベアメタルは明示的な opt-in です（2.3 節）。
+起動順に、VPP（VPP データプレーンの場合）、
 ルーティング制御プレーン、そして両者の後に順序付けされた
 `reflexion-agent` systemd ユニットを導入します。
 
@@ -363,6 +364,110 @@ ansible-playbook -i inventory teardown.yml
 稼働中のホストで制御プレーンを切り替えるのは、プレイブック
 の再実行 + 再 sync です。エージェントは適用済み状態の中で
 プレーン変更に気付き、full apply で収束します。
+
+### 2.3 ベアメタル
+
+> **状態:** ベアメタルは設計上サポートしますが、検証はまだ
+> です。ベアメタルでの実行は一度も無く、初回は Phase 6 の
+> 一部として ED-02 の検証の大半（実 NIC での DPDK PMD、
+> IOMMU グルーピング、hugepages 確保、リンクネゴシエー
+> ション、実トラフィック転送）を共有します。最初の1台は
+> 本番導入ではなく、コンソールアクセスのある検証作業と
+> して扱ってください。
+
+`edge_target: baremetal` を設定します（既定の `vm` は従来
+通りです）。するとプレイブックは、何かを導入する前に
+`ansible/edge/tasks/target-checks.yml` のチェックを実行し
+ます。中心は管理アクセスの保護です。指定した管理インタ
+フェースが存在し、グローバル IPv4 アドレスを持ち、WAN/LAN
+リストにも AF_XDP リストにも DPDK の PCI リスト（`/sys`
+経由で現在のカーネルインタフェースに解決して照合）にも
+現れないことを要求し、VPP/DPDK が管理用インタフェースを
+掴む構成は拒否します。あわせて、vfio の noiommu モードは
+`edge_baremetal_allow_unsafe_noiommu: true` で IOMMU 無し
+ハードウェアの無制限 DMA を受け入れない限り拒否し、CPU/
+メモリのサイジング、LAN 未指定、hugepages 確保状態、
+IOMMU グループ不可視については警告します。
+
+**ハードウェア。** 要件は2系統あり、同じ文書ではありま
+せん。原典 flexiWAN のシステム要件（エージェントの
+System Checker が強制する閾値）は、CPU 2コア以上（QoS
+使用時は3コア）、RAM 4 GiB 以上（8 GiB 推奨）、ディスク
+16 GiB、NIC 2枚以上です。reflexion の pin はその上に
+独自の前提を重ねます。VPP プレーンは VPP 起動前に
+`vpp_nr_hugepages` × 2 MiB（既定 1024 × 2 MiB = 2 GiB）を
+確保し、VPP のポーリングワーカーはコアを占有するので
+（メインコア + ワーカーに管理プレーンの余裕を見てくだ
+さい。2 vCPU の VM は管理経路が飢餓し 4 vCPU 化で安定
+しました）、DPDK バインドには同梱 DPDK に PMD のある
+NIC と、ファームウェアで有効化した IOMMU（VT-d / AMD-Vi）
+が必要です。USB NIC には DPDK 経路が無いため、データ
+プレーンには PCIe NIC を使ってください。Secure Boot 下
+では、opt-in の `edge_ntop` の PF_RING DKMS モジュールに
+MOK 署名が別途必要で、カーネル更新で未ビルドのままに
+なることがあります。
+
+**NIC 計画。** 物理ポート3つが無理のない形です。管理
+（常時カーネル所有、静的アドレス、SSH）、WAN、LAN です。
+2ポート（管理 + WAN、LAN は別途または片腕）でも動き、
+LAN 未指定時はプレイブックが警告するので選択は意識的に
+なります。導入前に全ポートの役割を決め、データプレーン
+各ポートの PCI アドレスを記録してください（`lspci -D`、
+`ethtool -i`）。`vpp_pci_devices` は PCI アドレスで、
+インタフェース指定はカーネル名で書き、チェックが両者を
+相互照合します。
+
+**インストーラの流れ。** 公式イメージから Ubuntu Server
+26.04 を導入します。インストーラでは管理インタフェース
+だけを設定し（静的アドレス推奨）、OpenSSH サーバを有効化
+してください。WAN/LAN は netplan で未設定のままにします。
+アドレス付けはエージェントの担当で、後で DPDK がバインド
+するポートに netplan のアドレスがあると混乱の元です。
+ヘッドレス機では、ハードウェアにシリアルコンソール
+（IPMI SOL または物理 UART）があれば初回起動前に設定
+します。`/etc/default/grub` の `GRUB_CMDLINE_LINUX` に
+`console=tty0 console=ttyS0,115200n8` を追加し、
+`update-grub` を実行、`serial-getty@ttyS0` を有効化して
+ください。管理アドレスへの SSH 到達を確認してから、手元
+からプレイブックを実行します。
+
+```sh
+ansible-playbook -i inventory setup.yml \
+    -e edge_target=baremetal \
+    -e edge_mgmt_interface=eno1 \
+    -e '{"edge_wan_interfaces": ["eno2"],
+         "edge_lan_interfaces": ["eno3"],
+         "vpp_pci_devices": ["0000:03:00.0", "0000:04:00.0"]}' \
+    -e dpdk_mode=vm-nic -e vpp_vfio_noiommu=false
+```
+
+（`dpdk_mode=vm-nic` は「列挙した PCI NIC を vfio-pci に
+バインドする」の歴史的な名前で、ベアメタルでも同じ機構
+です。`edge_dataplane: vpp-af-xdp` やカーネル系プレーン
+では PCI バインドは起きず `vpp_pci_devices` は空のまま
+です。AF_XDP のインタフェースリストも同じようにチェック
+されます。）
+
+**初回起動の確認。** 実行後、そして hugepages・vfio
+バインド・ユニット順序が本当に効く再起動後にもう一度、
+次を確認してください。管理 SSH が応答すること、
+`systemctl status vpp frr reflexion-agent`（または
+`zebra-rs`）、`grep HugePages /proc/meminfo` で確保が
+見えること、`lspci -k` でデータプレーン NIC が
+`vfio-pci`、管理 NIC がカーネルドライバであること、
+エージェントのローカル UI の System Checker が緑である
+こと。その後にデバイス登録（3節）を行います。
+
+**復旧。** それでも管理アクセスを失ったら、シリアル
+コンソールかローカルキーボードを使います。
+`systemctl stop vpp reflexion-agent` でデータプレーンを
+止め、`fwkill` で素の netplan に戻し、同じ
+`vpp_pci_devices` リストを渡した `teardown.yml` が NIC を
+vfio-pci からカーネルドライバへ戻します
+（`driver_override` の消去と再プローブ）。誤って管理役を
+取られた NIC は手作業でも同じ手順で取り戻せます。
+`echo "" > /sys/bus/pci/devices/<pci>/driver_override`、
+unbind、`echo <pci> > /sys/bus/pci/drivers_probe` です。
 
 ## 3. エージェントの実行
 

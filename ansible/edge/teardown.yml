@@ -45,6 +45,29 @@
         - zebra-rs
       failed_when: false
 
+    # Return DPDK-bound NICs to their kernel drivers. On
+    # baremetal this is the recovery path if a WAN/LAN device
+    # must become a plain kernel interface again; it is a no-op
+    # unless the same vpp_pci_devices list is passed here.
+    - name: Unbind DPDK NICs from vfio-pci back to the kernel
+      ansible.builtin.shell: |
+        dev={{ item }}
+        if [ -e "/sys/bus/pci/devices/$dev/driver_override" ]; then
+          echo "" > "/sys/bus/pci/devices/$dev/driver_override"
+          if [ -L "/sys/bus/pci/devices/$dev/driver" ]; then
+            echo "$dev" > "/sys/bus/pci/devices/$dev/driver/unbind"
+          fi
+          echo "$dev" > /sys/bus/pci/drivers_probe || true
+          echo "changed"
+        fi
+      args:
+        executable: /bin/bash
+      loop: "{{ vpp_pci_devices }}"
+      when: dpdk_mode == 'vm-nic'
+      register: reflexion_vfio_unbind
+      changed_when: "'changed' in reflexion_vfio_unbind.stdout"
+      failed_when: false
+
     - name: Unhold the VPP packages
       ansible.builtin.dpkg_selections:
         name: "{{ item }}"
