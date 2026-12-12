@@ -112,6 +112,7 @@ content.
 | `docs/auth-verification.md` | Measured authentication behaviour of the original backends |
 | Per-crate `README.md` files | Component-level usage and verification notes |
 | `docs/compatibility.md` | Versioning, the flexiWAN baseline, pinned component versions, the plane matrix, known limitations |
+| `docs/sqlite-standalone.md` | Measured fleet-size ceiling of the embedded SQLite store form, and when to migrate to PostgreSQL |
 | `CHANGELOG.md` | Release notes and the entry discipline; the pre-release state until the first tag |
 | `docs/open-items.md` | The register of everything deferred, undecided or not yet validated |
 | `LICENSING.md`, `reference/README.md` | License layout and the provenance of the reference material |

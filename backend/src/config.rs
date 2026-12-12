@@ -370,6 +370,19 @@ impl Config {
         self.profile == "production" || self.get_bool("captchaEnforced").unwrap_or(false)
     }
 
+    /// Statistics poll period (`statsPollPeriod`, env
+    /// `STATS_POLL_PERIOD`, milliseconds): how often the backend
+    /// sends `get-device-stats` to each connected device and
+    /// stores the answer. The fork's key and default (30 s).
+    /// Values below one second are clamped to one second: the
+    /// poll rewrites each device's stored statistics document,
+    /// so a sub-second period is a self-inflicted write storm
+    /// at fleet scale (see docs/sqlite-standalone.md).
+    pub fn stats_poll_period(&self) -> std::time::Duration {
+        let millis = self.get_u64("statsPollPeriod").unwrap_or(30_000);
+        std::time::Duration::from_millis(millis.max(1_000))
+    }
+
     /// Database URL (`databaseUrl` / `DATABASE_URL`). Defaults to
     /// an embedded SQLite file so the binary runs standalone.
     pub fn database_url(&self) -> String {
@@ -505,6 +518,10 @@ impl Config {
             ]),
         );
         put("databaseUrl", Value::from("sqlite://reflexion.db"));
+        // The fork's statistics poll period (configs.js
+        // `statsPollPeriod`, milliseconds): one
+        // `get-device-stats` per connected device per period.
+        put("statsPollPeriod", Value::from(30_000));
         map
     }
 }
@@ -567,6 +584,24 @@ mod tests {
         assert_eq!(config.user_token_expiration(), 300);
         assert!(config.captcha_enforced());
         assert_eq!(config.profile(), "development");
+        assert_eq!(
+            config.stats_poll_period(),
+            std::time::Duration::from_secs(30)
+        );
+    }
+
+    #[test]
+    fn stats_poll_period_takes_env_override_and_clamps() {
+        let config = Config::from_sources(None, &env(&[("STATS_POLL_PERIOD", "60000")]));
+        assert_eq!(
+            config.stats_poll_period(),
+            std::time::Duration::from_secs(60)
+        );
+        let config = Config::from_sources(None, &env(&[("STATS_POLL_PERIOD", "10")]));
+        assert_eq!(
+            config.stats_poll_period(),
+            std::time::Duration::from_secs(1)
+        );
     }
 
     #[test]

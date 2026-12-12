@@ -108,7 +108,7 @@ api-client は Northbound 契約を共有）、コンポーネント毎の
 | コンポーネント | プラットフォーム | 備考 |
 |---|---|---|
 | エッジホスト | **Ubuntu 26.04** | 選好ではなく要件です（PP-02）。Edge Ansible が assert し、下記の VPP/FRR パッケージングは 26.04 のものです。初回実地は VirtualBox VM（2026-12-05）で、検証済みの形は VM です。ベアメタルは明示的な opt-in（`edge_target: baremetal`）で、管理インタフェース保護チェックと導入ガイド付きの設計上サポート、実機初回での検証待ちです（OP-08、縮小）。 |
-| 管理 backend | Linux。PostgreSQL または組み込み SQLite | 管理 Ansible から、または SQLite ストアの単一バイナリとして動作。PostgreSQL のメジャー版数の下限は未宣言です（playbook はディストリビューションの `postgresql` パッケージを入れるか、外部 DB URL を受けます）。SQLite 単体形態は実装・テスト済みですが運用検証は未了（BE-05）。 |
+| 管理 backend | Linux。PostgreSQL または組み込み SQLite | 管理 Ansible から、または SQLite ストアの単一バイナリとして動作。PostgreSQL のメジャー版数の下限は未宣言です（playbook はディストリビューションの `postgresql` パッケージを入れるか、外部 DB URL を受けます）。SQLite 単体形態は上限を明示して負荷実測済みです（実測ホストで250台は余裕、500台は取り込み単体まで。条件と PostgreSQL 移行閾値は [sqlite-standalone.ja.md](sqlite-standalone.ja.md)）。 |
 | 管理 frontend | ブラウザ（wasm）。デスクトップビルドは CI でコンパイル確認 | デスクトップバイナリの梱包・実行は未実施。モバイルは先送り（FE-01）。 |
 | 参照環境 | Ubuntu 24.04 / 26.04（aikonlee Node スタック） | `ansible/` 配下の aikonlee 用 Ansible は相互接続テスト用の*参照*システム再構築であり、reflexion のサポート主張ではありません。26.04 の通し実行と teardown は未記録（OP-03）。 |
 
@@ -185,7 +185,7 @@ api-client は Northbound 契約を共有）、コンポーネント毎の
 
 ## 既知の制限
 
-[open-items.ja.md](open-items.ja.md)（未決22件）の利用者向け
+[open-items.ja.md](open-items.ja.md)（未決21件）の利用者向け
 部分集合です。ここに無くてあちらにあるものは、手続きや
 提案の帳簿です。
 
@@ -221,8 +221,11 @@ api-client は Northbound 契約を共有）、コンポーネント毎の
   保持しないため接続性ダッシュボードに現れません。組織作成は
   fork の notifications シードを再現しません。IPv6 multilink と
   ポリシー毎品質オーバーライドは原典に無い拡張です。
+- **SQLite 単体形態の上限**：開発 VM で統計取り込み500台まで
+  実測し、運用者読み取り混合負荷は250〜500台の間で飽和します。
+  500台超は未実測で、PostgreSQL が明示された経路です
+  （[sqlite-standalone.ja.md](sqlite-standalone.ja.md)）。
 - **未検証の運用面**：実キーでのライブ captcha（BE-01）、
-  SQLite 単体形態の規模運用（BE-05）、Edge Ansible teardown
-  のライブ実行（OP-04）、aikonlee 参照 Ansible の 26.04
-  通し実行（OP-03）、VPP パケットトレースと zebra-rs BGP の
-  ライブデバイス読み取り verb（AG-09）。
+  Edge Ansible teardown のライブ実行（OP-04）、aikonlee 参照
+  Ansible の 26.04 通し実行（OP-03）、VPP パケットトレースと
+  zebra-rs BGP のライブデバイス読み取り verb（AG-09）。

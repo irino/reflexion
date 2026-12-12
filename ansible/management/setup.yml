@@ -144,6 +144,17 @@
       when: reflexion_backend_src | length > 0
       notify: Restart reflexion-backend
 
+    # ---------------------------------------------------------- sqlite
+    # The backend embeds libsqlite3 and needs no host library,
+    # but the documented online-backup / integrity-check
+    # procedure (user guide section 5.5) drives the sqlite3 CLI.
+    - name: Install the sqlite3 CLI for backup and integrity checks
+      ansible.builtin.apt:
+        name: sqlite3
+        state: present
+        update_cache: true
+      when: reflexion_database == 'sqlite'
+
     # -------------------------------------------------------- postgres
     - name: Install a local PostgreSQL server (optional branch)
       ansible.builtin.apt:

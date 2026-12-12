@@ -44,7 +44,19 @@ An axum service in a handful of modules:
   payload column type in the DDL, and the placeholder style,
   including the load-bearing detail that PostgreSQL payload
   writes bind as `$n::jsonb` (a text bind is not implicitly
-  converted).
+  converted). The SQLite form is the standalone deployment:
+  connecting creates a missing database file and selects WAL
+  journalling (BE-05), so first boot needs no pre-created
+  file and the user guide's online-backup procedure can take
+  a consistent `VACUUM INTO` copy while the backend runs.
+  `examples/load_harness.rs` is the rerunnable fleet-size
+  measurement behind `docs/sqlite-standalone.md` (compiled
+  under `--all-targets`, never run by the test gate); it
+  seeds each device's statistics document to the retention
+  cap, because a statistics poll rewrites that whole
+  document, and parks the periodic poll through the
+  `statsPollPeriod` config key (the fork's key, 30 s
+  default) so rounds are deterministic.
 - `config.rs` — a `configs.js`-compatible loader: the Node
   key names, a JSON overlay (`REFLEXION_CONFIG`, profiles
   selected by `NODE_ENV`), and environment overrides via the

@@ -330,9 +330,10 @@ pub async fn device_channel(
         return Err(reject());
     }
     // The fork polls connected devices for statistics on
-    // its statsPollPeriod (30s) and stores the answers in
-    // its analytics database; the statistics reads serve
-    // that store. One poll task per channel session.
+    // its statsPollPeriod (30s by default) and stores the
+    // answers in its analytics database; the statistics
+    // reads serve that store. One poll task per channel
+    // session.
     {
         let poll_state = state.clone();
         let poll_device = device.clone();
@@ -343,7 +344,12 @@ pub async fn device_channel(
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string();
-            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
+            let mut ticker = tokio::time::interval(poll_state.config.stats_poll_period());
+            // A poll that overruns its period (a large fleet
+            // draining through the bounded statistics store)
+            // must not burst catch-up polls afterwards; the
+            // next regular tick is soon enough.
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             ticker.tick().await;
             loop {
                 ticker.tick().await;

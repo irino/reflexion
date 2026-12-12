@@ -15,7 +15,9 @@
 //! type in the DDL, and the placeholder style (`?` vs `$n`).
 
 use serde_json::Value;
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::{PgPool, Row, SqlitePool};
+use std::str::FromStr;
 
 /// A user document as the auth flows need it.
 #[derive(Debug, Clone)]
@@ -58,11 +60,33 @@ impl Store {
     /// Connects from a database URL: `postgres://…` selects
     /// PostgreSQL, anything else is treated as a SQLite URL
     /// (`sqlite://file.db`, `sqlite::memory:`).
+    ///
+    /// The SQLite form is the standalone deployment (BE-05), so
+    /// connecting creates the database file when it is missing
+    /// (a fresh install must not need a pre-created empty file)
+    /// and selects WAL journalling: readers then do not block
+    /// the single writer, and the online-backup procedure in
+    /// the user guide (section 5.5) can take a consistent copy
+    /// with `VACUUM INTO` while the backend is running. The
+    /// synchronous level stays at SQLite's FULL default.
     pub async fn connect(url: &str) -> Result<Store, sqlx::Error> {
         if url.starts_with("postgres://") || url.starts_with("postgresql://") {
             Ok(Store::Postgres(PgPool::connect(url).await?))
         } else {
-            Ok(Store::Sqlite(SqlitePool::connect(url).await?))
+            let options = SqliteConnectOptions::from_str(url)?
+                .create_if_missing(true)
+                .journal_mode(SqliteJournalMode::Wal)
+                // Statistics rewrites queue on the single
+                // writer at fleet scale; the sqlx default
+                // 5 s busy timeout drops entries under a
+                // synchronized poll burst (measured, see
+                // docs/sqlite-standalone.md). Thirty seconds
+                // matches the poll period the queue drains
+                // within.
+                .busy_timeout(std::time::Duration::from_secs(30));
+            Ok(Store::Sqlite(
+                SqlitePoolOptions::new().connect_with(options).await?,
+            ))
         }
     }
 
@@ -1479,5 +1503,30 @@ impl Store {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn sqlite_connect_creates_a_missing_file_in_wal_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fresh.db");
+        assert!(!path.exists());
+        let store = Store::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        store.init_schema().await.unwrap();
+        assert!(path.exists(), "connect created the database file");
+        let Store::Sqlite(pool) = &store else {
+            panic!("sqlite store expected");
+        };
+        let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(mode, "wal");
     }
 }

@@ -102,7 +102,17 @@ The two settings every install must make:
 - **Store** — `DATABASE_URL` (key `databaseUrl`): a
   `postgres://…` URL selects PostgreSQL + JSONB; a `sqlite:`
   URL (default `sqlite://reflexion.db`) selects the embedded
-  SQLite form.
+  SQLite form. The SQLite file is created on first boot when
+  missing and runs in WAL mode, so a standalone install needs
+  no pre-created database; use an absolute path under systemd
+  (the default is relative to the working directory). Which
+  form fits which fleet size is measured, with conditions, in
+  [sqlite-standalone.md](sqlite-standalone.md); backup and
+  restore for the SQLite form are section 5.5. Connected
+  devices are polled for statistics every `statsPollPeriod`
+  milliseconds (key `statsPollPeriod`, env
+  `STATS_POLL_PERIOD`, default 30000, the original's value;
+  values under one second are clamped to one second).
 - **Secrets** — `USER_SECRET_KEY` and `DEVICE_SECRET_KEY` sign
   the user and device tokens. Either set real values, or leave
   them unset and the backend generates strong ones on first
@@ -983,3 +993,94 @@ Upgrade order across a fleet follows the compatibility window in
 minor apart during a migration (backend first, then agents),
 never more. No live device upgrade has run yet; the first one,
 and a forced-rollback drill, belong to Phase 6 validation.
+
+### 5.5 Backing up and restoring the SQLite store
+
+This section is for the embedded SQLite form. (The PostgreSQL
+form uses PostgreSQL's own backup tooling; the secrets scope
+below applies to both.)
+
+**Scope.** A backup is the database **plus the token
+secrets**. On the generated-secrets route that is
+`reflexion-secrets.json` next to the database file (mode
+0600 — see section 1.1): restore the database without it and
+the backend generates fresh secrets, so every outstanding
+user session and unused device registration token stops
+verifying. On the Ansible/environment route the secrets live
+in the mode-0600 EnvironmentFile (or your vault) instead —
+back that up with the same care. The database itself holds
+device tokens and password hashes, so treat the whole backup
+set as secret material: a mode-0700 directory, checksums, and
+the same handling as the secrets file.
+
+**Online backup.** The database runs in WAL mode, so recent
+commits may live in `reflexion.db-wal` beside the main file.
+Never copy a live database with plain `cp`: the copy can miss
+the WAL or catch a half-written page. Take a consistent copy
+through SQLite itself while the backend keeps running:
+
+```sh
+DB=/var/lib/reflexion/reflexion.db
+BACKUP=/var/backups/reflexion/reflexion-$(date +%Y%m%d%H%M%S).db
+install -d -m 0700 "$(dirname "$BACKUP")"
+sqlite3 "$DB" ".timeout 30000" "VACUUM INTO '$BACKUP';"
+chmod 600 "$BACKUP"
+sqlite3 "$BACKUP" "PRAGMA integrity_check;"   # must print: ok
+cp -p /var/lib/reflexion/reflexion-secrets.json "$(dirname "$BACKUP")/"
+sha256sum "$BACKUP" > "$BACKUP.sha256"
+```
+
+`VACUUM INTO` writes a transactionally consistent snapshot
+(WAL contents included) without stopping the backend; the
+destination must not already exist. The `sqlite3` CLI is
+installed by the management Ansible on the SQLite branch;
+on a manual install, install your distribution's `sqlite3`
+package. Run the backup as the service user (or root) so the
+owner-only database and secrets files are readable, and keep
+the backup directory's permissions at 0700.
+
+**Integrity check.** `PRAGMA integrity_check;` on the backup
+(as above) and periodically on the live database:
+
+```sh
+sqlite3 "$DB" ".timeout 30000" "PRAGMA integrity_check;"
+sqlite3 "$DB" ".timeout 30000" "PRAGMA foreign_key_check;"
+```
+
+The first must print exactly `ok`; the second must print
+nothing. Anything else means the file is damaged — restore
+from the newest backup that passes, and keep the damaged
+file for diagnosis instead of overwriting it.
+
+**Restore drill.** Practise this before you need it; the
+steps are the same for a real restore:
+
+1. Verify the backup first: `sha256sum -c`, then
+   `PRAGMA integrity_check;` on the backup file.
+2. Stop the backend (`systemctl stop reflexion-backend`).
+   Nothing may hold the database open during the swap.
+3. Move the current database **and its side files** aside,
+   do not delete them yet:
+   `mv reflexion.db reflexion.db.pre-restore` and likewise
+   for `reflexion.db-wal` / `reflexion.db-shm` when present.
+   A leftover `-wal` from the old database must never be
+   paired with the restored file — and after a crash, never
+   delete a `-wal` before opening the database, or committed
+   transactions in it are lost.
+4. Install the backup as the database with the service
+   user's ownership and mode 0600, and restore
+   `reflexion-secrets.json` beside it at mode 0600 (a wider
+   mode refuses startup by design). On the
+   Ansible/environment route, confirm the EnvironmentFile
+   still carries the secrets that match the backup's era.
+5. Start the backend and verify: it binds, an operator login
+   succeeds, the device list loads, and a connected device
+   reports statistics again. Only then delete the
+   `.pre-restore` files.
+
+Restoring an older backup also restores older device tokens
+and configuration versions: devices registered after the
+backup must register again, and configuration applied after
+it will be re-pushed from the restored state on the next
+apply. That is the expected semantics of a point-in-time
+restore, not corruption.

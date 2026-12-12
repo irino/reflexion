@@ -22,6 +22,10 @@ EnvironmentFile={{ reflexion_config_dir }}/backend.env
 # relative to its CWD can land anywhere unexpected.
 StateDirectory=reflexion
 WorkingDirectory={{ reflexion_state_dir }}
+# The SQLite database and its WAL hold device tokens and
+# password hashes; files the backend creates in the state
+# directory are owner-only regardless of the directory mode.
+UMask=0077
 
 [Install]
 WantedBy=multi-user.target

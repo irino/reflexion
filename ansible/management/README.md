@@ -73,6 +73,12 @@ via `DATABASE_URL`:
   (`sqlite:///var/lib/reflexion/reflexion.db`): the backend's
   own default is relative to the process working directory,
   which under systemd is a trap this playbook does not repeat.
+  The backend creates the file on first boot and runs it in
+  WAL mode; the unit's `UMask=0077` keeps the database and
+  its WAL owner-only. The playbook also installs the `sqlite3`
+  CLI, which the online-backup and integrity-check procedure
+  in the user guide (section 5.5) drives. Fleet-size guidance
+  for this form is measured in `docs/sqlite-standalone.md`.
 - `postgres` — PostgreSQL + JSONB. Set `reflexion_database_url`
   to the full `postgres://…` URL. With
   `reflexion_postgres_install: true` the playbook also installs

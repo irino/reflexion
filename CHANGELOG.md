@@ -77,8 +77,28 @@ this state and `docs/open-items.md` for everything still open.
 - **Store**: PostgreSQL with JSONB payloads, or a single-binary form
   with embedded SQLite (bundled libsqlite3, no host dependency); one
   `Store` type serves both, and the contract and end-to-end suites
-  pass on both. Operational validation of the SQLite standalone form
-  is still open (BE-05).
+  pass on both. The SQLite form creates its file on first boot,
+  runs in WAL mode, and is load-measured with a stated ceiling
+  (next bullet).
+- **SQLite standalone validation** (backend + management Ansible,
+  BE-05): a rerunnable load harness
+  (`backend/examples/load_harness.rs`) measured the embedded form
+  at the original 30-second statistics cadence with steady-state
+  history documents — 250 devices comfortable, 500 ingest-only,
+  mixed operator-read load saturating between them, beyond 500
+  unmeasured with PostgreSQL as the stated route
+  (`docs/sqlite-standalone.md`). The measurement's findings are
+  fixed in the same change: statistics-document rewrites are
+  bounded to four concurrent with a 30-second busy timeout (the
+  unbounded form lost entries at a synchronized 100-device round
+  and exhausted memory at 500), a missing database file is
+  created on first boot, and the fork's `statsPollPeriod` key is
+  honoured. Online backup/restore for the SQLite form is
+  documented and drilled (user guide section 5.5); the
+  management Ansible installs the `sqlite3` CLI on the SQLite
+  branch and the unit sets `UMask=0077`. No PostgreSQL comparison
+  was run (none available in the measuring VM; the harness
+  supports it).
 - **Backend TLS**: native HTTPS (axum-server + rustls) with the
   original's certificate configuration keys; HTTP redirects to HTTPS
   when certificates are configured, and unreadable certificates fail
@@ -265,7 +285,7 @@ this state and `docs/open-items.md` for everything still open.
 
 The user-facing subset is summarised in
 [docs/compatibility.md](docs/compatibility.md#known-limitations);
-the full register is `docs/open-items.md` (22 open entries after
+the full register is `docs/open-items.md` (21 open entries after
 this change). The load-bearing one: **edge forwarding has never
 carried real traffic** — do not treat the data plane as
 production-verified until Phase 6 (ED-02) closes.

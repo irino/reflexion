@@ -107,7 +107,7 @@ corrected against its measured behaviour
 | Component | Platform | Notes |
 |---|---|---|
 | Edge host | **Ubuntu 26.04** | A requirement, not a preference (PP-02): the Edge Ansible asserts it, and the VPP/FRR packaging below is the 26.04 packaging. The first live run was on a VirtualBox VM (2026-12-05) and the VM shape is the validated one; baremetal is an explicit opt-in (`edge_target: baremetal`) with management-interface protection checks and an install guide, supported by design with validation pending the first real host (OP-08, narrowed). |
-| Management backend | Linux; PostgreSQL or embedded SQLite | Runs from the management Ansible or as a single binary with the SQLite store. No PostgreSQL major-version floor is declared yet — the playbook installs the distribution's `postgresql` package, or takes an external database URL. SQLite standalone operation is implemented and test-covered but not operationally validated (BE-05). |
+| Management backend | Linux; PostgreSQL or embedded SQLite | Runs from the management Ansible or as a single binary with the SQLite store. No PostgreSQL major-version floor is declared yet — the playbook installs the distribution's `postgresql` package, or takes an external database URL. SQLite standalone operation is load-measured with a stated ceiling (250 devices comfortable, 500 ingest-only on the measured host; see [sqlite-standalone.md](sqlite-standalone.md) for conditions and the PostgreSQL migration threshold). |
 | Management frontend | Browser (wasm); desktop build compile-verified in CI | The desktop binary has not been packaged or run. Mobile is deferred (FE-01). |
 | Reference environment | Ubuntu 24.04 / 26.04 (aikonlee Node stack) | The Ansible under `ansible/` for the aikonlee stack rebuilds the *reference* system for interop testing; it is not a reflexion support claim. Its 26.04 full run and teardown have not been recorded (OP-03). |
 
@@ -181,7 +181,7 @@ Three levels, kept separate everywhere in this project:
 
 ## Known limitations
 
-The user-facing subset of [open-items.md](open-items.md) (22 open
+The user-facing subset of [open-items.md](open-items.md) (21 open
 entries). Anything not listed here but open there is process or
 proposal bookkeeping.
 
@@ -218,8 +218,12 @@ proposal bookkeeping.
   does not retain it; organisation creation does not reproduce the
   fork's notifications seed; IPv6 multilink and per-policy quality
   overrides are extensions the original does not have.
+- **SQLite standalone ceiling**: measured to 500 devices for
+  statistics ingest on the development VM, with mixed
+  operator-read load saturating between 250 and 500; beyond
+  500 is unmeasured and PostgreSQL is the stated route
+  ([sqlite-standalone.md](sqlite-standalone.md)).
 - **Unverified operational corners**: live captcha with real keys
-  (BE-01), SQLite standalone operation at scale (BE-05), Edge
-  Ansible teardown live run (OP-04), aikonlee reference Ansible
-  26.04 full run (OP-03), live device-read verbs for VPP packet
-  traces and zebra-rs BGP (AG-09).
+  (BE-01), Edge Ansible teardown live run (OP-04), aikonlee
+  reference Ansible 26.04 full run (OP-03), live device-read
+  verbs for VPP packet traces and zebra-rs BGP (AG-09).

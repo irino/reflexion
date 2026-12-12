@@ -108,6 +108,7 @@ Python のエージェントはそれぞれ大きな依存ツリーのセキュ�
 | `docs/auth-verification.md` | 原典バックエンドの認証挙動の実測 |
 | クレートごとの `README.md` | コンポーネント単位の使い方と検証ノート |
 | `docs/compatibility.md` | バージョニング、flexiWAN ベースライン、ピン留め版数、プレーン対応表、既知の制限 |
+| `docs/sqlite-standalone.md` | SQLite 組み込みストア形態の実測フリート規模上限と、PostgreSQL へ移行すべき時点 |
 | `CHANGELOG.md` | リリースノートと項目規律。初回タグまではプレリリース状態 |
 | `docs/open-items.md` | 先送り・未決・未検証の全登録簿 |
 | `LICENSING.md`、`reference/README.md` | ライセンス配置と参照素材の出所 |

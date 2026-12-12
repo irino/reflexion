@@ -32,9 +32,9 @@ How to read an entry:
   ambiguous or split between sources; those entries say what to
   check. Do not act on them blindly.
 
-Counts (2026-12-05; updated 2026-12-12): Backend 2, Frontend 1,
+Counts (2026-12-05; updated 2026-12-12): Backend 1, Frontend 1,
 Agent 2, Edge and dataplane 7, Multilink 3, Deployment and
-operations 7, Project/process and licensing 0 — 22 open entries,
+operations 7, Project/process and licensing 0 — 21 open entries,
 plus a resolved appendix. Patch 45 (2026-12-07) narrowed ED-03 to
 the QoS decision only (its LAN-NAT half is resolved — see the
 appendix); the entry count was unchanged because ED-03 stayed open
@@ -192,7 +192,14 @@ agent self-upgrade (backend-pinned checksum over the device
 channel, launcher health gate with automatic rollback,
 compatibility window documented) and narrowed OP-09 to
 host-OS upgrade plus the first live upgrade, count unchanged
-at 22.
+at 22. Patch 80 (2026-12-12) resolved BE-05: the SQLite
+standalone form was load-measured to a stated ceiling
+(250 devices comfortable, 500 ingest-only, mixed-load
+saturation onset between them — docs/sqlite-standalone.md),
+the defects the measurement found were bounded, and the
+online-backup/restore procedure was drilled, so Backend
+drops to 1 and the total to 21. The management Ansible's
+first live run remains OP-03's remainder, not BE-05's.
 The item that gates almost everything else on the
 edge side was **ED-01** (no generic real PlanTarget), resolved by
 patch 39 — what remains on the edge side is its live execution on
@@ -210,21 +217,7 @@ the VM, **ED-02**.
 - Unblocks: A backend instance configured with a Turnstile key pair + one login/register run.
 - Confidence: high.
 
-### BE-05 — SQLite standalone form: IMPLEMENTED, but no packaged/operational deployment for it
-- Missing: Not the code — the store is dual-backend (`PgPool`/`SqlitePool`, default
-  `sqlite://reflexion.db`, bundled libsqlite3) and contract+E2E tests pass on both.
-  What is missing is any operational validation of the standalone form (the deployment
-  packaging half was OP-02, resolved by patch 41 — the playbook exists but has no live
-  run yet) and any scale/statistics-ingest validation under the
-  single-writer constraint noted in PLAN §5.1.
-- Evidence: PLAN §5.1 design constraints + §5.17/§5.28 (SQLite tests all passing);
-  `docs/user-guide.md` §1.1 store selection; `backend/src/store.rs`.
-- Why deferred: Design constraints were applied from Phase 1; operational proof was never a Phase gate.
-- Unblocks: A standalone install actually being deployed/operated.
-- Confidence: high on implementation status; needs coordinator check on whether operational validation is wanted.
-
 ---
-
 
 ## Frontend
 
@@ -469,7 +462,7 @@ Do not re-add these. Each was closed by a later PLAN section / verify-full evide
 | aikonlee fork as base — undecided | PLAN §5.5 update (2026-11-29 user decision; superset verified 91→96 paths) |
 | Registration validation strictness (item 21) + captcha timing (item 20) | PLAN §5.16 (strict validation adopted; captcha brought forward and implemented in frontend+backend — only the *live key test* remains, BE-01) |
 | `numSites` vs `numberSites` wire name | PLAN §5.53 (golden master corrected to `numberSites`; backend accepts legacy alias) |
-| DB query strategy + SQLite embedding choice (Phase 1c) | PLAN §5.1 items 5/7 decisions (sqlx runtime queries + typed pools, no AnyPool; bundled libsqlite3) — implemented, see BE-05 |
+| DB query strategy + SQLite embedding choice (Phase 1c) | PLAN §5.1 items 5/7 decisions (sqlx runtime queries + typed pools, no AnyPool; bundled libsqlite3) — implemented; standalone operation validated by patch 80 — see the BE-05 appendix row |
 | Phase 1b (api-client crate) / 1c (DB spike) "not started" | PLAN §5.17 (both completed; generators rejected on evidence) |
 | Phase 2 frontend scope; Phase 2.5 design | PLAN §5.13, §5.15 (completed, pushed) |
 | Phase 3 remaining resources (147→155 ops), runtime reads (8 ops), SMTP, CORS defaults, PostgreSQL live check | PLAN §5.23, §5.25, §5.26, §5.27, §5.28 ("Phase 3 has zero remaining items") |
@@ -538,9 +531,10 @@ Do not re-add these. Each was closed by a later PLAN section / verify-full evide
 | Agent local web UI "queued, not started" (2026-12-05 queue note) | PLAN patches 17+18 (implemented: checker/interfaces/settings, then full flexiEdge-style UI with form login, Home/Troubleshoot/Advanced — residuals are AG-03/AG-04/AG-01 only) |
 | fwagent CLI parity | PLAN patch 19 (implemented incl. fwkill); the `configure` tree followed in patch 55 (AG-05, see above), the applications subsystem in patch 56 (AG-06, see above), live injection / daemon config files / dump breadth in patch 57 (AG-07, see above) and the connection-recovery watchdog in patch 59 (AG-10, see above) — no documented deviation remains on this surface |
 | Edge Ansible playbook bugs found on first VM run | PLAN patches 15 (fdio keyring) + 16 (agent-unit Jinja newline) — fixed and formalised |
-| SQLite standalone "option to keep" (§0 item 5) as a *design-only* item | Implemented (BE-05) — only its deployment/operations side remains |
+| SQLite standalone "option to keep" (§0 item 5) as a *design-only* item | Implemented and operationally validated (patch 80) — see the BE-05 appendix row |
 
 | OP-07 download-distribution half: no download page/checksum distribution | Patch 77 (2026-12-12), on the maintainer's decision to implement the distribution half and leave media/images open: `scripts/package-release.sh` builds the deployables in release mode (`--locked`, `x86_64-unknown-linux-gnu`) and assembles two versioned tarballs grouped by deployment shape — management (`bin/reflexion-backend` + the frontend static bundle, the two pieces the management host runs) and edge (`bin/reflexion-agent`; the rest of the edge stack is Ansible-installed distribution/project packaging) — each with licence files, `LICENSING.md`, `CHANGELOG.md` and a README/install note stating the glibc floor the build produced, plus a `SHA256SUMS`. The frontend bundle is cargo + wasm-bindgen directly (CLI version checked against `frontend/Cargo.lock`), not the Dioxus CLI, whose build-time esbuild download a release pipeline should not depend on. The script refuses a version the lockstep crates do not carry. `.github/workflows/release.yml` runs it on `v*.*.*` tags (runner pinned to ubuntu-24.04, so the glibc floor is 2.39), verifies checksums, attests build provenance (`actions/attest-build-provenance`), and publishes a GitHub Release with notes extracted from the CHANGELOG section for the version (failing the run if that section does not exist); `workflow_dispatch` is a dry run that uploads workflow artifacts and publishes nothing. `reflexion-backend --version`/`--help` were added (the agent already answered `--version`); both report the lockstep crate version. Verified locally end to end: script run, tarball listings, `sha256sum -c` OK, extracted binaries' `--version`, backend starting against a temp SQLite store and answering (401 without auth, as expected), version-mismatch refusal. NOT yet proven: the workflow on GitHub — the first tag or dispatch run is the maintainer's act. OP-07 itself stays open, narrowed to ISO/virtual-appliance images |
 | OP-09 agent self-upgrade half: no component downloads, applies, or verifies an agent upgrade, and no version-compatibility policy | Patch 79 (2026-12-12), on the maintainer's decision to design and implement the agent half and split host-OS upgrade off: the trigger is the original's own job verb (`agent/upgrade-device-sw`, `params.version`, as the fork backend queues it), extended with `sha256`/`force`/`scheduleTime`/`releaseBase` as a recorded reflexion protocol extension. The backend queues that job from an `upgdSched` schedule carrying `version` + `sha256` (bare-date schedules keep the stored-document behaviour); the checksum over the authenticated device channel is the trust anchor, never the download source. The agent executes at the scheduled time with per-device jitter (immediate otherwise; offline devices upgrade on reconnect), refuses checksum mismatches and unforced downgrades, sanity-runs the staged binary, and atomically swaps the versioned install layout (`versions/<v>`, `current`/`previous` symlinks, Edge Ansible). The rollback watcher is a launcher copy upgrades never replace: systemd starts the agent through it, it health-gates the swapped-in binary on answering the backend's post-connect poll within the window (default 300s), and crash-on-start or reconnect timeout restores `previous` automatically. Audit: `upgrade.json` history, local-UI Home row, stats-reply `upgrade` field mirrored onto the device document. Compatibility window documented in the compatibility doc (same `0.MINOR` freely, one minor apart during migration, never more). Verified with a local fake release server and launcher fixtures (happy swap, both refusals, both rollbacks, scheduling) plus a backend contract test for the queued job. NOT yet proven: a live device upgrade and a forced-rollback drill (Phase 6). OP-09 itself stays open, narrowed to host-OS upgrade plus that live run |
+| BE-05 SQLite standalone form: implemented but no operational/scale validation under the single-writer constraint | Patch 80 (2026-12-12), on the maintainer's decision to run the validation: a rerunnable load harness (`backend/examples/load_harness.rs`, compiled under `--all-targets`, never run by the test gate) seeds each device's statistics document to the 1000-entry retention cap and sweeps synchronized 30 s-cadence poll rounds with stored-entry verification, health/configuration rounds and an operator-reader mixed phase. Measured on the 4-vCPU development VM with the generator co-located (docs/sqlite-standalone.md, EN+JA): 250 devices comfortable (median round 9.7 s, 15.8 s mixed, no errors/lost entries), 500 ingest-only within the period (16.0 s) but 31.1 s mixed — the saturation onset — and beyond 500 unmeasured, with PostgreSQL migration guidance stated at that threshold. The measurement found and the patch bounded three defects: unbounded statistics-document rewrites (lost entries at a synchronized 100-device round and memory exhaustion at 500 before the fix; now four concurrent, 30 s busy timeout, missed poll ticks skipped), a fresh SQLite file not being created on first boot, and the fork's `statsPollPeriod` key not being honoured. The store now creates a missing file and runs WAL; the user guide (section 5.5, EN+JA) documents online backup (`VACUUM INTO`, never a raw copy of the live WAL database), integrity checks, the restore drill and the secrets file as backup scope, and the drill was executed end to end against a seeded store (online backup while running, checksum + integrity check, post-backup mutation, restore, login and organization list verified with the marker absent). The management Ansible installs the `sqlite3` CLI on the SQLite branch and the unit sets `UMask=0077`. NOT claimed: a PostgreSQL comparison (no PostgreSQL server or container runtime in the measuring VM; the harness supports it and the page says so) and the management Ansible's first live run, which remains OP-03's remainder |
 *End of inventory.*
 

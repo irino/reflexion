@@ -2871,6 +2871,24 @@ fn convert_stats_entries(raw: &[Value], previous: Option<&Value>) -> Vec<Value> 
 
 /// Stores raw statistics entries for one device (best
 /// effort; called by the poll task and by reads that fetch).
+/// Bounds concurrent statistics-document rewrites.
+///
+/// A poll rewrites the device's whole stored statistics
+/// document (up to the 1000-entry retention cap), so the
+/// parsed document is the unit of memory. The periodic poll
+/// tasks and the status/statistics reads can all arrive at
+/// once after a fleet-wide reconnect; without a bound, that
+/// burst holds one parsed history document per device in
+/// memory and queues unbounded writers against SQLite's
+/// single writer until the busy timeout drops entries
+/// (measured in docs/sqlite-standalone.md: lost entries at
+/// a synchronized 100-device round, memory exhaustion at
+/// 500). Four permits keep parse parallelism while the
+/// writer queue stays far inside the busy timeout; callers
+/// beyond that wait with only the small raw entry held.
+static STATS_STORE_PERMITS: std::sync::OnceLock<tokio::sync::Semaphore> =
+    std::sync::OnceLock::new();
+
 pub(crate) async fn store_device_stats(
     state: &AppState,
     device: &crate::store::DeviceRecord,
@@ -2879,6 +2897,11 @@ pub(crate) async fn store_device_stats(
     if raw_entries.is_empty() {
         return;
     }
+    let _permit = STATS_STORE_PERMITS
+        .get_or_init(|| tokio::sync::Semaphore::new(4))
+        .acquire()
+        .await
+        .expect("statistics store semaphore is never closed");
     let existing = state
         .store
         .get_doc(STATS_COLLECTION, &device.id)
