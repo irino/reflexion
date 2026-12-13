@@ -903,6 +903,7 @@ systemd の `StateDirectory` を指す `REFLEXION_AGENT_STATE`
 | `plan-current.txt` | ファイルターゲットの場合: 現在適用中のプランテキスト |
 | `ui-interfaces.json` | ローカル Web UI のインタフェース編集セット（`/etc/netplan/60-reflexion-ui.yaml` の生成元） |
 | `ui-password` | 任意: ローカル Web UI の管理パスワード（`REFLEXION_UI_PASSWORD` の代替） |
+| `name-book.json` | エージェントのインタフェース記録: 登録 `dev_id` からインタフェース名（と VPP 名から `sw_if_index`）。カーネル系プレーンは不在レコードだけをライブインベントリからシードし、既存レコードは上書きしない。`REFLEXION_INTERFACE_MAP=dev_id=name,…` は起動時に明示マッピングをシードする（dev_id を導出できないラボ veth ペアの束縛方法。管理インタフェースを名指しするマッピングは拒否） |
 | `upgrade.json` | 自己アップグレードの監査記録（5.4節）：フェーズ、目標版数、試行・拒否・ロールバックの履歴 |
 
 エージェントは stderr にログを出します。エッジのユニットの

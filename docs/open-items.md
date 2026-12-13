@@ -341,6 +341,21 @@ document — though that form also works via patch 91).
 Verified by a syncgen fixture asserting the derived
 values for pre-seeded and generated keys. No sub-entry
 passes; count stays 21 parents.
+Patch 93 (2026-12-13) fixed finding F11 in code:
+inventory auto-seeding fills only absent name-book
+records and never overwrites a manual one, and lab
+veth names bind through the documented
+`REFLEXION_INTERFACE_MAP` environment (seeded as manual
+records at startup, management-interface targets
+refused, malformed values fail startup); the user
+guide state table lists `name-book.json` and the
+runbook preflight names the map as the seeding path.
+Verified by agent tests (manual preservation, veth
+seeding + persistence, management refusal). No
+sub-entry passes; count stays 21 parents. F8/F9/F11
+are fixed in code; F10 (device-token rotation) remains
+a maintainer decision, and the tranche-2 legs await
+the VM.
 
 ---
 

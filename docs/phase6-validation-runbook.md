@@ -1375,7 +1375,13 @@ and record that seeding was required: the name book's
 population path is itself unverified until a run like this
 exercises it, and "seeding was necessary" is a finding, not
 a step to hide. If resolution already works unaided, record
-that instead and do not seed.
+that instead and do not seed. Since patch 93 (finding
+F11) the documented seeding path is
+`REFLEXION_INTERFACE_MAP=<lan-dev-id>=p6-lan1,<wan-a-dev-id>=p6-wan-a,<wan-b-dev-id>=p6-wan-b`
+in the agent unit environment, seeded as manual records
+at startup; inventory auto-seeding never overwrites an
+existing record, so the real NICs being kernel-visible no
+longer clobbers the lab mapping.
 
 ### 12.4 CPU guidance (4 vCPU)
 

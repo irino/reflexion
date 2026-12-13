@@ -55,6 +55,18 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Added
 
+- **Name-book safety + explicit interface map** (patch
+  93, Phase 6 finding F11): kernel-family inventory
+  auto-seeding now only fills absent name-book records
+  and never overwrites a manual one (the lab
+  `pci:… -> p6-…` seed survived only while the real
+  NICs stayed kernel-invisible). Lab veth pairs, whose
+  dev_id cannot be derived from sysfs, bind through the
+  documented `REFLEXION_INTERFACE_MAP=dev_id=name,…`
+  environment, seeded as manual records at agent startup;
+  a mapping naming the management interface is refused,
+  and a malformed value fails startup loudly. The user
+  guide state table now lists `name-book.json`.
 - **Peer + PSK tunnels** (patch 92, Phase 6 finding F9):
   apply generation no longer rejects `encryptionMethod:
   "psk"` peer tunnels. The fork creates peer tunnels only

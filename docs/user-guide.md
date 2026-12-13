@@ -913,6 +913,7 @@ in step even if the directory is renamed):
 | `plan-current.txt` | With the file target: the currently applied plan text |
 | `ui-interfaces.json` | The local web UI's interface edit set (what `/etc/netplan/60-reflexion-ui.yaml` is rendered from) |
 | `ui-password` | Optional: the local web UI's admin password (alternative to `REFLEXION_UI_PASSWORD`) |
+| `name-book.json` | The agent's interface records: registered `dev_id` to interface name (and VPP name to `sw_if_index`). Kernel-family planes seed absent records from the live inventory and never overwrite an existing record; `REFLEXION_INTERFACE_MAP=dev_id=name,…` seeds explicit mappings at startup (the way to bind lab veth pairs, whose dev_id cannot be derived; a mapping naming the management interface is refused) |
 | `upgrade.json` | The self-upgrade audit record (section 5.4): phase, target version, and the history of attempts, refusals and rollbacks |
 
 The agent logs to stderr; under the edge unit that is the

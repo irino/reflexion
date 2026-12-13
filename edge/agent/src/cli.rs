@@ -578,6 +578,14 @@ pub fn build_engine(
         management_interface: std::env::var("REFLEXION_MANAGEMENT_INTERFACE")
             .ok()
             .filter(|value| !value.is_empty()),
+        // F11: explicit dev_id -> interface name mappings
+        // (lab veth pairs); a malformed value fails loudly
+        // at startup instead of silently misresolving.
+        interface_map: match std::env::var("REFLEXION_INTERFACE_MAP") {
+            Ok(text) if !text.trim().is_empty() => crate::realtarget::parse_interface_map(&text)
+                .map_err(crate::applier::ApplyError::Invalid)?,
+            _ => Vec::new(),
+        },
         ..TargetConfig::default()
     };
     let multilink = if dataplane.uses_vpp() {

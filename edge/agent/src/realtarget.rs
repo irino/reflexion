@@ -1907,6 +1907,15 @@ pub struct TargetConfig {
     /// unit passes `edge_mgmt_interface` through
     /// `REFLEXION_MANAGEMENT_INTERFACE` when designated.
     pub management_interface: Option<String>,
+    /// Explicit operator `dev_id -> interface name`
+    /// mappings (finding F11), from
+    /// `REFLEXION_INTERFACE_MAP`. The documented way to
+    /// bind a registered dev_id to an interface the
+    /// inventory cannot derive a dev_id for — lab veth
+    /// pairs (`p6-*`) above all. Seeded into the name
+    /// book at construction as manual records; a mapping
+    /// naming the management interface is refused.
+    pub interface_map: Vec<(String, String)>,
     /// The sysfs net class root kernel counter reads
     /// (F7) and inventory probes use.
     pub sys_class_net: PathBuf,
@@ -1926,6 +1935,7 @@ impl Default for TargetConfig {
             swanctl: PathBuf::from("swanctl"),
             swanctl_config_path: PathBuf::from(SWANCTL_CONF_PATH),
             management_interface: None,
+            interface_map: Vec::new(),
             sys_class_net: PathBuf::from("/sys/class/net"),
         }
     }
@@ -1965,19 +1975,72 @@ impl NameBook {
     /// before the kernel plane could address real NICs).
     /// Kernel-family planes only — on VPP planes the kernel
     /// name is not the VPP name and must never be recorded.
-    /// Returns whether the book changed.
+    /// An existing record is never overwritten (finding
+    /// F11): a manual or explicitly mapped record — the lab
+    /// `pci:… -> p6-…` seed above all — must survive the
+    /// real NICs being kernel-visible under the same
+    /// dev_ids. Returns whether the book changed.
     fn seed_from_inventory(&mut self, inventory: &[(String, String)], dev_ids: &[String]) -> bool {
         let mut changed = false;
         for (dev_id, name) in inventory {
-            if dev_ids.iter().any(|wanted| wanted == dev_id)
-                && self.records.get(dev_id) != Some(name)
-            {
+            if dev_ids.iter().any(|wanted| wanted == dev_id) && !self.records.contains_key(dev_id) {
                 self.records.insert(dev_id.clone(), name.clone());
                 changed = true;
             }
         }
         changed
     }
+
+    /// Seeds explicit operator mappings
+    /// (`REFLEXION_INTERFACE_MAP`, finding F11) as manual
+    /// records. A mapping naming the management interface
+    /// is refused — dataplane configuration must never
+    /// resolve onto it — and reported in the returned
+    /// refusals. Returns whether the book changed.
+    fn seed_explicit_map(
+        &mut self,
+        map: &[(String, String)],
+        management: Option<&str>,
+    ) -> (bool, Vec<String>) {
+        let mut changed = false;
+        let mut refused = Vec::new();
+        for (dev_id, name) in map {
+            if management == Some(name.as_str()) {
+                refused.push(format!(
+                    "interface map {dev_id}={name} refused: {name} is the \
+                     management interface"
+                ));
+                continue;
+            }
+            if self.records.get(dev_id) != Some(name) {
+                self.records.insert(dev_id.clone(), name.clone());
+                changed = true;
+            }
+        }
+        (changed, refused)
+    }
+}
+
+/// Parses `REFLEXION_INTERFACE_MAP`: comma-separated
+/// `dev_id=name` pairs, e.g.
+/// `pci:0000:00:08.00=p6-wan-a,pci:0000:00:09.00=p6-lan1`.
+pub fn parse_interface_map(text: &str) -> Result<Vec<(String, String)>, String> {
+    let mut map = Vec::new();
+    for pair in text
+        .split(',')
+        .map(str::trim)
+        .filter(|pair| !pair.is_empty())
+    {
+        let (dev_id, name) = pair
+            .split_once('=')
+            .ok_or_else(|| format!("interface map entry {pair:?} is not dev_id=name"))?;
+        let (dev_id, name) = (dev_id.trim(), name.trim());
+        if dev_id.is_empty() || name.is_empty() {
+            return Err(format!("interface map entry {pair:?} is not dev_id=name"));
+        }
+        map.push((dev_id.to_string(), name.to_string()));
+    }
+    Ok(map)
 }
 
 /// Writes `content` to `path` with the store discipline
@@ -3130,6 +3193,22 @@ impl RealTarget {
             .ok()
             .map(|text| text.trim().to_string())
             .filter(|text| !text.is_empty());
+        // F11: explicit operator mappings seed the book
+        // as manual records (lab veth names the inventory
+        // cannot derive); the management interface is
+        // refused as a mapping target.
+        let mut names = NameBook::load(state_dir);
+        let management = cfg
+            .management_interface
+            .as_deref()
+            .or(detected_management.as_deref());
+        let (changed, refused) = names.seed_explicit_map(&cfg.interface_map, management);
+        for refusal in &refused {
+            eprintln!("reflexion-agent: {refusal}");
+        }
+        if changed {
+            let _ = names.save(state_dir);
+        }
         Ok(RealTarget {
             runner,
             vpp,
@@ -3137,7 +3216,7 @@ impl RealTarget {
             multilink,
             kernel_ml: None,
             cfg,
-            names: NameBook::load(state_dir),
+            names,
             detected_management,
             plane,
             dataplane,
@@ -6995,6 +7074,86 @@ mod tests {
         );
         assert!(!book.records.contains_key("pci:0000:00:09.00"));
         assert!(!book.seed_from_inventory(&inventory, &wanted), "idempotent");
+    }
+
+    #[test]
+    fn name_book_auto_seed_never_overwrites_manual_records() {
+        // F11: the lab seed pci:… -> p6-… must survive the
+        // real NIC being kernel-visible under the same
+        // dev_id; only absent records are seeded.
+        let mut book = NameBook::default();
+        book.records
+            .insert("pci:0000:00:08.00".to_string(), "p6-wan-a".to_string());
+        let inventory = vec![
+            ("pci:0000:00:08.00".to_string(), "enp0s8".to_string()),
+            ("pci:0000:00:09.00".to_string(), "enp0s9".to_string()),
+        ];
+        let wanted = vec![
+            "pci:0000:00:08.00".to_string(),
+            "pci:0000:00:09.00".to_string(),
+        ];
+        assert!(book.seed_from_inventory(&inventory, &wanted));
+        assert_eq!(
+            book.records.get("pci:0000:00:08.00").map(String::as_str),
+            Some("p6-wan-a"),
+            "manual record preserved"
+        );
+        assert_eq!(
+            book.records.get("pci:0000:00:09.00").map(String::as_str),
+            Some("enp0s9"),
+            "absent record still seeded"
+        );
+    }
+
+    #[test]
+    fn explicit_interface_map_seeds_veth_and_refuses_management() {
+        // F11: lab veth names have no derivable dev_id, so
+        // the explicit map is their documented path; the
+        // management interface can never be a target.
+        let map = parse_interface_map(
+            "pci:0000:00:08.00=p6-wan-a, pci:0000:00:09.00=p6-lan1,\
+             pci:0000:00:0a.00=mgmt0",
+        )
+        .unwrap();
+        assert_eq!(map.len(), 3);
+        assert!(parse_interface_map("p6-wan-a").is_err());
+        assert!(parse_interface_map("=p6-wan-a").is_err());
+        let mut book = NameBook::default();
+        let (changed, refused) = book.seed_explicit_map(&map, Some("mgmt0"));
+        assert!(changed);
+        assert_eq!(refused.len(), 1);
+        assert_eq!(
+            book.records.get("pci:0000:00:08.00").map(String::as_str),
+            Some("p6-wan-a")
+        );
+        assert!(!book.records.contains_key("pci:0000:00:0a.00"));
+
+        // Construction seeds and persists the map, and
+        // resolution returns the veth name on the kernel
+        // plane even with no inventory record.
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = TargetConfig {
+            interface_map: map,
+            management_interface: Some("mgmt0".to_string()),
+            ..cfg_for(dir.path())
+        };
+        let mut target = make_target_with_cfg(
+            dir.path(),
+            boxed(FakeRunner::new()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::Kernel,
+            cfg,
+        );
+        let names = target.interface_names(&["pci:0000:00:08.00".to_string()]);
+        assert_eq!(names["pci:0000:00:08.00"], "p6-wan-a");
+        let persisted = NameBook::load(dir.path());
+        assert_eq!(
+            persisted
+                .records
+                .get("pci:0000:00:09.00")
+                .map(String::as_str),
+            Some("p6-lan1")
+        );
     }
 
     #[test]
