@@ -61,6 +61,14 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
   規律、安全／スナップショット点、結果記録テンプレートを含み、
   実機待ち登録簿項目の全件をカバーします。準備のみで、Phase 6 の
   実行はまだ無く、検証主張は変わりません。
+- **Phase 6 単一 VM 版**（ランブック第12節＋
+  `scripts/phase6-netns.sh`、日英、パッチ82）：同じ P6-01〜P6-21
+  手順を1台の VM に適応——クライアント／対向は veth ペア上の
+  network namespace、`tc netem` 劣化で multilink 品質再選択脚を
+  blocked 解除、テスト毎のそのまま／適応／ハードウェアのみ対応、
+  4 vCPU 向け CPU 指針。DPDK トラフィック脚と性能数値は依然
+  ハードウェアか第2 VM が必要です。準備のみで、検証主張は
+  変わりません。
 - **管理 backend**（`backend/`、Apache-2.0）：golden master
   （`reference/golden-master.yaml`、リビジョン
   `6.5.1-reflexion.1`、155操作・100パス・171スキーマ。

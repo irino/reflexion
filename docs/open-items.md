@@ -269,7 +269,7 @@ the VM, **ED-02**.
     (see Appendix note) and the dataplane-traffic parts above remain undone.
 - Evidence: `README.md` Project status — "What remains is Phase 6: verification on real hardware / a real VM — actual traffic through the multilink node, DPDK on physical NICs, the Edge Ansible run end to end"; `docs/user-guide.md` §5.3; phase5-design §9/§10; PLAN §5.38 "verification on real hardware is Phase 6", §5.52 (FRR vtysh cross-check not performed), multilink D3/D4 notes (traffic injection blocked; "leftovers handed to real hardware: forwarding and counter verification under real traffic, real-NIC/DPDK forwarding, real traffic over tunnel loopbacks, failover on carrier down").
 - Why deferred: Sandbox cannot do tap/DPDK/real-NIC traffic; the user's VM work only started 2026-12-05 and its LAN segment has no peer yet.
-- Unblocks: A LAN peer (second VM/host on the internal network), `vm-nic` PCI passthrough config, and Phase 6 run time. Runbook: [phase6-validation-runbook.md](phase6-validation-runbook.md) P6-01–P6-13 (topology in section 1).
+- Unblocks: A LAN peer (second VM/host on the internal network), `vm-nic` PCI passthrough config, and Phase 6 run time. Runbook: [phase6-validation-runbook.md](phase6-validation-runbook.md) P6-01–P6-13 (topology in section 1). The single-VM netns variant (runbook section 12, patch 82) removes the second-VM requirement for everything except the DPDK traffic legs and performance numbers: clients/peer become namespaces inside the existing VM, impairment is `tc netem`; register effects from variant runs are recorded at the strength the medium supports.
 - Confidence: high for a–g; ED-02h = needs coordinator check (how much of the 2026-12-05 run closes it).
 
 ### ED-04 — zebra-rs targets: only a static route ever verified live (the one-document apply + readback is implemented)
@@ -369,7 +369,7 @@ the VM, **ED-02**.
   against extracted VPP 26.06 and pinned 27.02 in the sandbox — with all counters at 0.
 - Evidence: PLAN D3 note ("traffic injection is blocked in this sandbox… leftovers handed to real hardware"), D4/D5 notes ("all that remains is the real-traffic verification on the user's VM, shared with the main body of D4 (including counter movement and quality-driven re-selection)"); `edge/vpp-plugin-multilink/README.md` (~108–114); multilink design status header (said "D5 open" until patch 22 corrected it).
 - Why deferred: Traffic injection is impossible in the sandbox (see ED-02b).
-- Unblocks: ED-02 VM setup with two interfaces/links and a traffic generator or peer. Runbook: [phase6-validation-runbook.md](phase6-validation-runbook.md) P6-08/P6-09.
+- Unblocks: ED-02 VM setup with two interfaces/links and a traffic generator or peer. Runbook: [phase6-validation-runbook.md](phase6-validation-runbook.md) P6-08/P6-09. The single-VM netns variant (runbook section 12) supplies both links and the peer inside the existing VM and unblocks the quality re-selection leg via `tc netem` (no impairment VM); forwarding/counters/failover/quality can close there on the vpp-af-xdp plane, performance remains ML-04/hardware.
 - Confidence: high.
 
 ### ML-04 — Plugin data path uses a single global mutex (recorded simplification)
@@ -378,7 +378,7 @@ the VM, **ED-02**.
   until ML-01 traffic exists).
 - Evidence: `docs/internal-design.md` §7 — "a recorded simplification of the design's per-worker sharding (design section 4, D3 notes)"; PLAN D3 note (same, with revisit condition "revisit if multicore throughput becomes a problem").
 - Why deferred: Simplicity/safety for D3; revisit only if multicore throughput becomes a problem.
-- Unblocks: ML-01 performance results showing contention. Runbook: [phase6-validation-runbook.md](phase6-validation-runbook.md) P6-10 (observation during ML-01).
+- Unblocks: ML-01 performance results showing contention. Runbook: [phase6-validation-runbook.md](phase6-validation-runbook.md) P6-10 (observation during ML-01). Single-VM netns variant numbers (section 12) do not close this item: veth/CPU bounds arrive before the mutex.
 - Confidence: high.
 
 ### ML-06 — CLI transport cannot create ACLs / reset stats on this VPP build (binary API is the only full path)

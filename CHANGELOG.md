@@ -63,6 +63,15 @@ this state and `docs/open-items.md` for everything still open.
   points, and a results-recording template — covering every
   real-machine-pending register item. Preparation only: no Phase 6
   run has happened yet, and no verification claim changes.
+- **Phase 6 single-VM variant** (runbook section 12 +
+  `scripts/phase6-netns.sh`, EN+JA, patch 82): the same P6-01–P6-21
+  procedures adapted to one VM — clients/peer as network
+  namespaces over veth pairs, `tc netem` impairment unblocking
+  the multilink quality re-selection leg, per-test
+  as-is/adapted/hardware-only mapping, CPU guidance for 4 vCPU.
+  DPDK traffic legs and performance numbers still need hardware
+  or a second VM. Preparation only; no verification claim
+  changes.
 - **Management backend** (`backend/`, Apache-2.0): a Rust
   reimplementation of the flexiManage Northbound REST API against the
   golden master (`reference/golden-master.yaml`, revision

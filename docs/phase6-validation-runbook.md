@@ -20,6 +20,11 @@ Status at this writing: **prepared, not yet run.** No result in
 this document is a claim; the results template in section 9 is
 empty until a run fills it.
 
+Section 12 is the single-VM variant of this runbook: when only
+the existing edge VM is available, the other machines become
+network namespaces inside it and everything except the DPDK
+path (and performance numbers) can still be exercised there.
+
 Two honesty rules govern the whole runbook:
 
 - A test that cannot be executed as designed (a missing peer, an
@@ -423,8 +428,10 @@ committed to this repository.
      time (record it; eligibility flips after 3 consecutive
      evaluations). Remove impairment; record re-selection back
      or its absence.
-     Without the impairment VM this leg is **blocked**, not
-     passed: injecting quality values via the plugin CLI
+     Without the impairment VM this leg is **blocked** in the
+     multi-VM topology, not passed (the single-VM variant,
+     section 12, unblocks it with `tc netem` on the peer
+     namespace): injecting quality values via the plugin CLI
      (`fwabf quality …`) exercises the selector but not the
      measurement path, and is recorded as a partial substitute
      only if explicitly labelled as such.
@@ -878,3 +885,231 @@ itself can be smoke-run inside P6-12's slot
 first live behaviour, but no register item closes on it beyond
 narrowing ED-02's plane coverage — record it as an extra row if
 run.
+
+## 12. Single-VM variant (network namespaces)
+
+The multi-VM topology of section 1 assumes `client1`, `edge2`
+and `client2` exist as VirtualBox machines. When only the
+existing edge VM is available, everything except the DPDK path
+can still be exercised inside that one VM: the other machines
+become network namespaces joined to the host namespace by veth
+pairs, and link impairment becomes `tc netem` on the peer side
+instead of a separate bridge VM. This section is that variant.
+It extends the procedures above; it does not fork them. The
+addressing plan (section 1.3), the evidence discipline
+(section 3), the results template (section 9) and the pass
+criteria stand unless the mapping table in section 12.5 says
+the medium changes what a number means.
+
+Record variant runs as such in the results template (VM shapes
+row: "single-VM netns variant, section 12"), because several
+register effects below are "narrowed", not "closed", precisely
+because of the medium.
+
+### 12.1 What the variant can and cannot prove
+
+- **Functional behaviour: yes.** Forwarding, NAT, firewall,
+  QoS marking/policing, tunnel encapsulation, multilink
+  selection/failover/quality re-selection, routing-daemon
+  adjacency and readback, IKEv2 negotiation, addon lifecycle
+  and the upgrade drill all run over veth pairs exactly as
+  over virtual NICs; the code paths under test do not know
+  the difference.
+- **Performance numbers: no.** veth throughput, namespace
+  scheduling and a shared 4-vCPU budget bound every rate long
+  before a NIC or the multilink plugin's mutex does. Failover
+  *interruption timing* is meaningful (it measures detection
+  and re-selection, not bandwidth); throughput, pps and
+  mutex-contention numbers are not, and must not be recorded
+  as if they were (P6-10 stays a hardware/second-VM item).
+- **DPDK: no.** A DPDK-bound NIC has no kernel netdev to
+  bridge or veth into a namespace. P6-02 (PMD binding itself)
+  still runs as-is on the VM's virtio NICs; every traffic leg
+  that wants the DPDK data plane needs the multi-VM topology
+  or real hardware. The VPP-plane legs below therefore run on
+  the `vpp-af-xdp` plane over the veth host ends, subject to
+  the preflight in section 12.3 — if AF_XDP on veth does not
+  come up on the pinned build, those legs are **blocked** in
+  this variant, recorded as such, not silently converted to
+  kernel-plane passes.
+
+### 12.2 Topology
+
+The host namespace is `edge1`, unchanged: backend, registered
+agent, management NAT NIC (kernel-owned, never in any lab
+list — the script below cannot touch it by construction).
+Three namespaces play the other machines:
+
+| Namespace | Plays | Interfaces |
+|---|---|---|
+| `p6-client1` | `client1` | `eth0` ↔ host `p6-lan1` |
+| `p6-edge2` | `edge2` (plain Linux, see below) | `wan-a` ↔ host `p6-wan-a`, `wan-b` ↔ host `p6-wan-b`, `lan2` ↔ `p6-client2:eth0` |
+| `p6-client2` | `client2` | `eth0` ↔ `p6-edge2:lan2` |
+
+Addressing is section 1.3 verbatim: `client1`
+`192.168.50.10/24` + `fd00:50::10/64` via edge `.1`/`::1`;
+peer `wan-a` `10.10.1.2/30` + `fd00:a::2/64`, `wan-b`
+`10.10.2.2/30` + `fd00:b::2/64`, `lan2` `192.168.60.1/24` +
+`fd00:60::1/64`; `client2` `192.168.60.10/24` +
+`fd00:60::10/64`. The peer namespace forwards between its LAN
+and both WANs, with return routes to `lan1` on both WANs
+(`wan-b` at a higher metric — path selection under test is
+edge1's egress policy, the peer side is plain routing).
+
+**The peer is not a second registered device.** A veth
+interface has no PCI/USB sysfs path, so it derives no `devId`
+and the agent skips it at registration (the same rule the
+original agent applies to virtual interfaces); there is no
+interface-override configuration to invent one. `p6-edge2`
+therefore terminates tunnels, routing adjacencies and IKEv2
+as plain Linux (kernel VXLAN/GRE, FRR or zebra-rs, strongSwan
+in the namespace), configured by hand as the far end. What
+this variant cannot prove is the *managed-both-ends* shape:
+two reflexion devices applying mirrored configuration from
+one backend. Tests whose pass criteria mention both edges'
+policies are adapted in section 12.5 and their register
+effect is recorded as narrowed accordingly.
+
+Traffic tools (section 1.4) run inside the namespaces:
+`iperf3 -s` in `p6-client2`, `iperf3 -c` and the timestamped
+failover `ping` in `p6-client1`, `tcpdump` on the namespace
+interfaces and on the host veth ends. All namespaces share
+the host clock, so the failover timing discipline of
+section 1.4 is easier here, not weaker.
+
+### 12.3 Bring-up, plane choice, teardown
+
+```sh
+sudo sh scripts/phase6-netns.sh setup     # idempotent
+sh scripts/phase6-netns.sh status
+sudo sh scripts/phase6-netns.sh teardown  # deletes exactly what setup recorded
+```
+
+The helper ([../scripts/phase6-netns.sh](../scripts/phase6-netns.sh))
+creates the namespaces and veth pairs, sets peer-side
+addressing/routes/forwarding, and leaves the host veth ends
+(`p6-lan1`, `p6-wan-a`, `p6-wan-b`) up but **unaddressed**:
+addressing edge interfaces is the management workflow's job,
+as in section 1.3. It records every object it creates in
+`/run/phase6-netns.state`; teardown deletes exactly the
+recorded objects and restores the prior state. It refuses to
+adopt pre-existing `p6-` objects it did not record, and it
+never operates on any interface outside its fixed `p6-`
+names — set `P6_MGMT_IF=<management-if>` if you want the
+refusal checked explicitly. Impairment and carrier control:
+
+```sh
+sudo sh scripts/phase6-netns.sh netem wan-a delay400   # 400ms + 5% loss, peer egress
+sudo sh scripts/phase6-netns.sh netem wan-a clear
+sudo sh scripts/phase6-netns.sh carrier wan-a down     # cable-pull simulation
+sudo sh scripts/phase6-netns.sh carrier wan-a up
+sudo sh scripts/phase6-netns.sh exec client1 ping -D -i 0.2 192.168.60.10
+```
+
+Netem profiles: `mild` (50ms±10ms, 0.5% loss), `delay400`
+(400ms, 5% loss — above the default quality ceilings, the
+P6-09 leg), `jitter` (100ms±50ms), `loss` (10%). Impairment
+applies on the peer namespace's egress toward edge1 by
+default, which is what the quality monitor measures and
+leaves edge1's own tc tree (P6-12's HTB leg) untouched;
+`--both` also impairs edge1's egress and replaces any qdisc
+on the host veth end, so never combine `--both` with the
+HTB leg.
+
+**Plane choice and ordering.** Run P6-02 first, while the
+virtio NICs are still DPDK-bound as installed. Then, before
+the traffic legs, move the VM to the plane under test with
+the Edge Ansible as in section 6 (`edge_dataplane: kernel`
+for the kernel block; `edge_dataplane: vpp-af-xdp` with
+`edge_af_xdp_interfaces: [p6-lan1, p6-wan-a, p6-wan-b]` for
+the VPP-plane legs), unbinding the DPDK NICs via teardown
+with the same `vpp_pci_devices` list if the playbook run
+does not. Snapshot before each plane switch (section 2);
+the namespace lab itself is recreated by `setup` after any
+reboot and needs no snapshot.
+
+**Interface-name resolution preflight.** Management
+configuration references the registered PCI `dev_id`s; the
+agent resolves them to interface names through its persisted
+name book (`name-book.json` in the agent state directory,
+`/var/lib/reflexion-agent`) over placeholder names. Before
+the first apply in this variant, confirm from the applied
+plan / agent journal that the names resolve to the lab
+interfaces (`p6-lan1` etc. on the kernel plane; the VPP
+interface names `vppctl show interface` reports for the
+AF_XDP attachments on the VPP plane). If placeholder names
+(`pci-0000-…`) appear instead, seed the records as a lab
+step — stop the agent, back up any existing `name-book.json`,
+write `{"records": {"<lan-dev-id>": "p6-lan1", "<wan-a-dev-id>": "p6-wan-a", "<wan-b-dev-id>": "p6-wan-b"}, "indexes": {}}`
+with the device's real `dev_id`s from the frontend, restart —
+and record that seeding was required: the name book's
+population path is itself unverified until a run like this
+exercises it, and "seeding was necessary" is a finding, not
+a step to hide. If resolution already works unaided, record
+that instead and do not seed.
+
+### 12.4 CPU guidance (4 vCPU)
+
+- **One VPP instance at a time.** The variant never runs a
+  second VPP (the peer is plain Linux), which is what makes
+  it viable on 4 vCPU at all. Keep the playbook's CPU shape
+  (`vpp_main_core: 0`, `vpp_workers` empty = main core only)
+  for functional legs; adding a worker (`vpp_workers: "1"`)
+  is for the P6-10 observation only and starves the
+  namespaces that generate the traffic, which is one more
+  reason its numbers do not close ML-04 here.
+- Kernel-plane legs are light: the forwarding, namespaces
+  and traffic generators share the 4 vCPUs without polling
+  threads. Expect iperf3 to saturate CPU before any
+  configured cap above a few hundred Mbit/s; set QoS caps
+  (P6-07/P6-12) well below the observed unshaped rate or the
+  cap test measures the VM, not the policer.
+- Backend, agent and frontend share the VM throughout, as
+  they already do; do not run the BE-05 load harness or
+  package builds during timed legs.
+
+### 12.5 Per-test mapping (P6-01–P6-21)
+
+Categories: **as-is** (procedure unchanged), **adapted**
+(same test, medium changed as stated), **hardware** (still
+needs real hardware or a second VM to close; a variant run
+may still record an observation).
+
+| Test | Category | Adaptation / criteria meaning in this variant |
+|---|---|---|
+| P6-01 bring-up | adapted | `phase6-netns.sh setup` replaces building client/edge2 VMs; one registered device, peer is plain Linux (12.2). Baseline pings from `p6-client1`. Idempotence leg: re-run `setup`, no duplicates. |
+| P6-02 DPDK PMD | as-is | Runs on the VM's virtio NICs before plane switch; no peer needed. Binding/reboot criteria unchanged. |
+| P6-03 forwarding/NAT/firewall | adapted | Kernel plane over veth (or VPP-af-xdp, 12.1); peer namespace is the far side, tcpdump there proves NAT source rewriting. iperf3 rates are functional only. DPDK form: hardware. |
+| P6-04 IPv6 forwarding | adapted | As P6-03 over `fd00:50::/64` → `fd00:60::/64`. |
+| P6-05 tunnels | adapted | Tunnel terminates on plain Linux in `p6-edge2` (kernel VXLAN/GRE or IPsec); wire-format tcpdump on host veth end is available here, unlike DPDK. Managed-both-ends shape not proven; register effect narrowed. |
+| P6-06 LAN-NAT 1:1 | adapted, conditional | Needs the VPP plane: `vpp-af-xdp` over veth. If AF_XDP on veth fails on the pinned build, blocked in this variant; DPDK form is hardware. |
+| P6-07 VPP QoS subset | adapted, conditional | As P6-06; policer cap set below observed unshaped veth rate (12.4) or the leg measures the VM. |
+| P6-08 multilink forwarding | adapted, conditional | VPP-af-xdp over `p6-wan-a`/`p6-wan-b`; counters and egress-follows-policy criteria unchanged; load-balancing split is functional evidence only. Reverse-direction independence leg reduces to peer plain routing — record as narrowed. |
+| P6-09 failover/quality | adapted | Carrier-down = `carrier wan-a down`; quality re-selection via `netem wan-a delay400` — **no longer blocked** on an impairment VM. Interruption timing is meaningful; IPv6 and per-policy override legs as written. |
+| P6-10 throughput/mutex | hardware | Observation may be recorded, but veth/CPU bounds arrive first; ML-04 does not close on variant numbers. |
+| P6-11 FRR live | adapted | FRR on edge1, peer FRR in `p6-edge2` for OSPF/BGP adjacency; readback and name-prefix legs unchanged. The linux-cp-into-VPP leg needs the VPP plane (conditional as P6-06); kernel-FIB leg stands alone. |
+| P6-12 kernel plane | adapted | Native to the variant: tunnels/NAT/nft/tc HTB/`ip rule` steering over veth; re-steering timed with `carrier`. Procedures otherwise as written. |
+| P6-13 strongSwan IKEv2 | adapted | Peer strongSwan in `p6-edge2`; ESP tcpdump on host veth end. VPP ikev2 leg conditional as P6-06. |
+| P6-14 zebra-rs apt | as-is | On the VM itself, snapshot first; no peer involved. |
+| P6-15 zebra-rs readback | adapted | zebra-rs on edge1, peer daemon in `p6-edge2`; readback/notes/BGP-surface legs unchanged. AG-09 still surface-only. |
+| P6-16 VPP traces | adapted, conditional | Trace sequence on the af-xdp VPP with veth traffic; still surface capture only, AG-09 does not close. |
+| P6-17 Docker addon | as-is | Docker on the VM; functional smoke reaches `p6-client1`'s LAN address. |
+| P6-18 ntopng addon | adapted | Host-resident form as written; tap observes the `p6-lan1` segment. Backend-half blocker unchanged. |
+| P6-19 upgrade drill | as-is | On the VM; ping interruption measured from `p6-client1`. |
+| P6-20 Ansible live runs | adapted, conditional | No fresh VM: run in a systemd container if available, else sequentially on this VM between snapshots. A container without systemd cannot prove unit behaviour — record which form ran; the fresh-host aspect stays open if only the sequential form was possible. |
+| P6-21 Edge teardown | as-is | On the VM, last, snapshot first; also tear the namespace lab down and record both. |
+
+### 12.6 Recording variant results
+
+Use the section 9 template with the variant noted in the run
+header, and write register effects at the strength the
+medium supports, for example: "ED-02a kernel-plane legs
+closed (single-VM netns variant); DPDK legs remain",
+"ML-01 forwarding/counters/failover/quality closed on
+vpp-af-xdp over veth; performance remains ML-04/hardware",
+"P6-09 quality re-selection unblocked and passed via netem".
+A variant pass never upgrades a throughput, PMD or
+baremetal claim, and the compatibility doc's
+verification-boundary wording must keep the medium attached
+to the claim ("verified over veth in a single VM", not
+"verified on hardware").
