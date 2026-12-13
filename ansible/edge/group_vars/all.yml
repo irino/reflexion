@@ -38,7 +38,15 @@ vpp_packages:
 #   no-pci -- VPP grabs no PCI device (tap/af_packet only). This is
 #             the variant usable in restricted VMs and containers.
 #   vm-nic -- VPP binds the PCI addresses in vpp_pci_devices
-#             (virtio NICs of the VM) through vpp_uio_driver.
+#             (virtio NICs of the VM; real NICs on baremetal)
+#             through vpp_uio_driver. Binding is persistent
+#             across reboot (F2): modules-load.d loads vfio-pci,
+#             the reflexion-vfio-bind oneshot binds convergently
+#             before VPP (vpp.service Requires it via drop-in),
+#             and a missing/refused device fails VPP with the
+#             device named. vpp_pci_devices must be non-empty.
+#             Setting edge_mgmt_interface on a VM too gives the
+#             bind script its boot-time management exclusion.
 dpdk_mode: no-pci
 vpp_uio_driver: vfio-pci
 

@@ -19,6 +19,62 @@
       "no-pci" or "vm-nic" (got edge_target={{ edge_target }},
       dpdk_mode={{ dpdk_mode }}).
 
+# vm-nic with no devices would bind nothing and start VPP
+# interface-less (the tranche-1 reboot shape, F2); refuse
+# it up front on either target.
+- name: Require DPDK devices for the vm-nic variant
+  ansible.builtin.assert:
+    that:
+      - vpp_pci_devices | length > 0
+    fail_msg: >-
+      dpdk_mode=vm-nic requires vpp_pci_devices naming at least
+      one PCI address (e.g. "0000:00:05.0"); with none, VPP
+      would start without data interfaces. Use dpdk_mode=no-pci
+      for a tap/af_packet-only edge.
+  when:
+    - dpdk_mode == 'vm-nic'
+    - edge_dataplane == 'vpp-dpdk'
+
+# Whenever a management interface is designated -- required
+# on baremetal, optional but recommended on a VM -- it must
+# not be among the DPDK devices by PCI address either. The
+# boot-time bind script enforces the same exclusion; this
+# check fails the playbook before anything is installed.
+- name: Probe the kernel interface behind each DPDK PCI device (management designated)
+  ansible.builtin.shell: |
+    for dev in {{ vpp_pci_devices | join(' ') }}; do
+      if [ ! -d "/sys/bus/pci/devices/$dev" ]; then
+        echo "$dev|MISSING|"
+        continue
+      fi
+      ifname=$(ls "/sys/bus/pci/devices/$dev/net" 2>/dev/null | head -n 1)
+      echo "$dev|$ifname|"
+    done
+  args:
+    executable: /bin/bash
+  register: reflexion_pci_probe_mgmt
+  changed_when: false
+  when:
+    - edge_target == 'vm'
+    - edge_mgmt_interface | length > 0
+    - vpp_pci_devices | length > 0
+
+- name: Refuse DPDK binding of the designated management interface (VM)
+  ansible.builtin.assert:
+    that:
+      - reflexion_pci_probe_mgmt.stdout is not search('\\|MISSING\\|')
+      - reflexion_pci_probe_mgmt.stdout is not search('\\|' ~ edge_mgmt_interface ~ '\\|')
+    fail_msg: >-
+      vpp_pci_devices {{ vpp_pci_devices }} must all exist and
+      none may be the designated management interface
+      ({{ edge_mgmt_interface }}); probe result:
+      {{ reflexion_pci_probe_mgmt.stdout_lines | join('; ') }}.
+      Binding it to vfio-pci would cut off management access.
+  when:
+    - edge_target == 'vm'
+    - edge_mgmt_interface | length > 0
+    - vpp_pci_devices | length > 0
+
 - name: Baremetal target checks
   when: edge_target == 'baremetal'
   block:

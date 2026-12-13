@@ -165,8 +165,25 @@ agent generated the dpdk section at router start):
   runs in noiommu mode, for VMs without a vIOMMU; baremetal
   mode refuses that default (see below).
 
+Binding is persistent across reboot: `/etc/modules-load.d/`
+loads `vfio-pci` at boot, the `reflexion-vfio-bind` oneshot
+(`/usr/local/sbin/reflexion-vfio-bind`, rendered with the device
+list) binds the configured devices convergently -- devices an
+earlier run bound but the configuration no longer lists return
+to their kernel driver -- and a `vpp.service` drop-in makes VPP
+`Require` that unit, so VPP starts only after binding and a
+missing or refused device fails VPP with the device named in
+the bind unit's journal instead of VPP coming up
+interface-less. The bind script never binds the management
+interface: a configured device that is `edge_mgmt_interface`
+(required on baremetal, recommended on a VM) or that carries a
+default route is refused by name. Changing `vpp_pci_devices`
+and re-running re-binds and restarts VPP onto the new binding.
+`teardown.yml` removes the unit, drop-in, module load and
+script, then unbinds the NICs back to their kernel drivers.
+
 Hugepages default to the original flexiEdge's 1024 x 2MB
-(`vpp_nr_hugepages`).
+(`vpp_nr_hugepages`), persisted via `/etc/sysctl.d/`.
 
 ## Usage
 

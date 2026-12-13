@@ -289,34 +289,102 @@
         - vpp_vfio_noiommu | bool
         - edge_dataplane == 'vpp-dpdk'
 
-    - name: Load the vfio-pci module
-      ansible.builtin.modprobe:
-        name: vfio-pci
-        state: present
+    # Persistent DPDK binding (F2): the tranche-1 VM lost
+    # its vfio-pci binding at reboot because module loading
+    # and driver_override binding existed only as playbook
+    # runtime actions, and VPP then started interface-less.
+    # Now: modules-load.d loads vfio-pci at boot, the
+    # reflexion-vfio-bind oneshot binds the configured
+    # devices convergently (management interface refused,
+    # absent device named), and a vpp.service drop-in makes
+    # VPP Require that unit, so boot ordering is binding
+    # first and a bind failure fails VPP loudly. Hugepages
+    # were already persistent (sysctl.d above). The same
+    # mechanism serves VM (virtio) and baremetal NICs;
+    # baremetal differs only in the noiommu refusal in
+    # target-checks.yml.
+    - name: Load vfio-pci at boot
+      ansible.builtin.copy:
+        dest: /etc/modules-load.d/reflexion-vfio.conf
+        mode: "0644"
+        content: |
+          # reflexion edge: DPDK device binding (dpdk_mode=vm-nic)
+          vfio-pci
       when:
         - dpdk_mode == 'vm-nic'
         - edge_dataplane == 'vpp-dpdk'
 
-    - name: Bind the VM NICs to vfio-pci via driver_override
-      ansible.builtin.shell: |
-        set -e
-        dev={{ item }}
-        if [ "$(cat /sys/bus/pci/devices/$dev/driver_override 2>/dev/null)" != "vfio-pci" ]; then
-          echo vfio-pci > /sys/bus/pci/devices/$dev/driver_override
-          if [ -L /sys/bus/pci/devices/$dev/driver ]; then
-            echo $dev > /sys/bus/pci/devices/$dev/driver/unbind
-          fi
-          echo $dev > /sys/bus/pci/drivers/vfio-pci/bind || true
-          echo "changed"
-        fi
-      args:
-        executable: /bin/bash
-      loop: "{{ vpp_pci_devices }}"
+    - name: Install the DPDK vfio bind script
+      ansible.builtin.template:
+        src: reflexion-vfio-bind.sh.j2
+        dest: /usr/local/sbin/reflexion-vfio-bind
+        mode: "0755"
+      notify: Restart vfio bind
       when:
         - dpdk_mode == 'vm-nic'
         - edge_dataplane == 'vpp-dpdk'
-      register: reflexion_vfio_bind
-      changed_when: "'changed' in reflexion_vfio_bind.stdout"
+
+    - name: Install the DPDK vfio bind unit
+      ansible.builtin.template:
+        src: reflexion-vfio-bind.service.j2
+        dest: /etc/systemd/system/reflexion-vfio-bind.service
+        mode: "0644"
+      notify: Restart vfio bind
+      when:
+        - dpdk_mode == 'vm-nic'
+        - edge_dataplane == 'vpp-dpdk'
+
+    - name: Ensure the vpp.service drop-in directory exists
+      ansible.builtin.file:
+        path: /etc/systemd/system/vpp.service.d
+        state: directory
+        mode: "0755"
+      when:
+        - dpdk_mode == 'vm-nic'
+        - edge_dataplane == 'vpp-dpdk'
+
+    - name: Make VPP require the DPDK vfio bind unit
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/vpp.service.d/10-reflexion-vfio-bind.conf
+        mode: "0644"
+        content: |
+          # reflexion edge: bind DPDK NICs to vfio-pci before
+          # VPP starts; a bind failure fails VPP with the
+          # device named (reflexion-vfio-bind journal).
+          [Unit]
+          Requires=reflexion-vfio-bind.service
+          After=reflexion-vfio-bind.service
+      notify: Restart vpp
+      when:
+        - dpdk_mode == 'vm-nic'
+        - edge_dataplane == 'vpp-dpdk'
+
+    # Starting the oneshot performs the bind now, with the
+    # same convergence and refusals as at boot; a failure
+    # fails the playbook here, before VPP is touched.
+    - name: Enable and start the DPDK vfio bind unit
+      ansible.builtin.systemd:
+        name: reflexion-vfio-bind
+        enabled: true
+        state: started
+        daemon_reload: true
+      when:
+        - dpdk_mode == 'vm-nic'
+        - edge_dataplane == 'vpp-dpdk'
+
+    - name: Verify every DPDK device is bound to vfio-pci
+      ansible.builtin.shell: |
+        for dev in {{ vpp_pci_devices | join(' ') }}; do
+          driver=$(basename "$(readlink /sys/bus/pci/devices/$dev/driver 2>/dev/null)" 2>/dev/null)
+          echo "$dev $driver"
+          [ "$driver" = "vfio-pci" ] || exit 1
+        done
+      args:
+        executable: /bin/bash
+      changed_when: false
+      when:
+        - dpdk_mode == 'vm-nic'
+        - edge_dataplane == 'vpp-dpdk'
 
     - name: Enable and start VPP
       ansible.builtin.systemd:
@@ -698,6 +766,15 @@
     - name: Apply sysctl settings
       ansible.builtin.command: sysctl --system
       changed_when: true
+
+    # Defined before Restart vpp so a handler flush after a
+    # device-list change re-binds first, then restarts VPP
+    # onto the new binding.
+    - name: Restart vfio bind
+      ansible.builtin.systemd:
+        name: reflexion-vfio-bind
+        state: restarted
+        daemon_reload: true
 
     - name: Restart vpp
       ansible.builtin.systemd:

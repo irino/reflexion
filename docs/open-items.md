@@ -280,6 +280,17 @@ verifies they loaded, and removes them on teardown, and
 the agent touches each plugin only when the configuration
 uses it, preflighting presence before programming
 anything. No sub-entry passes; count stays 21 parents.
+Patch 88 (2026-12-13) then fixed finding F2 in code:
+DPDK vfio-pci binding is persistent across reboot
+(modules-load.d, a convergent reflexion-vfio-bind
+oneshot ordered before VPP and Required by it via
+drop-in, management-interface and absent-device
+refusals naming the device, teardown removing the
+persistence before unbinding). That completes the
+F1–F6 fix queue; F7 (tunnel statistics) remains.
+No sub-entry passes; count stays 21 parents — live
+re-validation including the P6-02a reboot leg is the
+next tranche.
 
 ---
 
@@ -484,11 +495,26 @@ anything. No sub-entry passes; count stays 21 parents.
   preflight refusal with nothing programmed, marker
   convergence), packaging fixture tests including a real
   build against the pinned tree, and Ansible
-  syntax/render/manifest-refusal checks. Findings F2 (DPDK
-  bind persistence) and F7 (tunnel statistics) still gate
-  their sub-entries, so ED-02 remains open with every
-  dotted sub-entry unpassed; live re-validation of
-  F1/F3/F4/F5/F6 is the next tranche.
+  syntax/render/manifest-refusal checks. Finding F2 (DPDK
+  vfio-pci binding did not survive reboot: module load and
+  driver_override binding were playbook-runtime only, and
+  VPP started interface-less) is fixed in code by patch 88
+  — modules-load.d for vfio-pci, a reflexion-vfio-bind
+  oneshot binding the configured devices convergently and
+  idempotently before VPP (management interface refused by
+  designation or default-route carriage, absent device
+  named), a vpp.service drop-in requiring that unit so a
+  bind failure fails VPP loudly, vm-nic-with-no-devices
+  refused up front, and teardown removing the persistence
+  before unbinding to kernel drivers; hugepages were
+  already persistent via sysctl.d. Verified by Ansible
+  syntax/render checks and a fake-sysfs script test
+  (bind, idempotent re-run, absent/management/default-route
+  refusals, convergence removal). Finding F7 (tunnel
+  statistics) still gates its sub-entries, so ED-02
+  remains open with every dotted sub-entry unpassed; live
+  re-validation of F1–F6 (P6-02a reboot leg included) is
+  the next tranche.
 - Confidence: high for a–g; ED-02h = needs coordinator check (how much of the 2026-12-05 run closes it).
 
 ### ED-04 — zebra-rs targets: only a static route ever verified live (the one-document apply + readback is implemented)

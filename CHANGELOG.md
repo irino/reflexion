@@ -280,6 +280,29 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **DPDK vfio-pci binding persists across reboot** (Edge
+  Ansible, patch 88, Phase 6 finding F2): `dpdk_mode=vm-nic`
+  binding existed only as playbook runtime actions (modprobe
+  + driver_override), so after reboot the data NICs had no
+  driver and VPP started with only `local0`. Now
+  `modules-load.d` loads `vfio-pci` at boot, the
+  `reflexion-vfio-bind` oneshot binds the configured
+  `vpp_pci_devices` convergently and idempotently before VPP
+  (devices an earlier run bound but the configuration no
+  longer lists return to their kernel driver; the management
+  interface — by `edge_mgmt_interface` designation or by
+  carrying a default route — is refused by name), and a
+  `vpp.service` drop-in makes VPP `Require` that unit, so a
+  missing device fails VPP with the device named instead of
+  VPP running interface-less. `vm-nic` with no devices is
+  refused up front. Hugepages were already persistent
+  (`sysctl.d`). Teardown removes the unit, drop-in, module
+  load and script before unbinding to the kernel drivers.
+  Same mechanism for VM (virtio) and baremetal NICs;
+  baremetal keeps its noiommu refusal. Ansible
+  syntax/render and fake-sysfs script checks only: live
+  reboot re-validation (P6-02a) is the next Phase 6 tranche,
+  and no register item closes.
 - **The reflexion VPP plugins ship, deploy, and are
   only touched when used** (packaging + Edge Ansible +
   agent, patch 87, Phase 6 finding F6): the LAN NAT

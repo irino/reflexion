@@ -1,0 +1,126 @@
+#!/bin/bash
+# reflexion-vfio-bind -- bind the configured DPDK NICs to
+# vfio-pci, convergently and idempotently. Rendered by the
+# Edge Ansible (dpdk_mode=vm-nic, edge_dataplane=vpp-dpdk)
+# and run at boot by reflexion-vfio-bind.service, which
+# vpp.service Requires (drop-in), so VPP never starts
+# against unbound devices and a missing device fails the
+# boot chain with the device named instead of VPP coming
+# up interface-less (Phase 6 tranche-1 finding F2: the
+# playbook-time bind did not survive reboot).
+#
+# Convergence: devices bound by an earlier run (recorded
+# in the state file) but no longer configured are returned
+# to their kernel driver. The management interface is
+# never bound: a configured device that currently is
+# edge_mgmt_interface, or that carries a default route, is
+# refused by name. (At boot the default route may not
+# exist yet; edge_mgmt_interface is the boot-time guard,
+# the route check guards playbook re-runs.)
+#
+# Test hooks: REFLEXION_SYSFS, REFLEXION_STATE_FILE,
+# REFLEXION_MODPROBE and REFLEXION_IP override the sysfs
+# root, state file and helper commands.
+set -u
+
+DEVICES=({{ vpp_pci_devices | join(' ') }})
+MGMT_IF="{{ edge_mgmt_interface }}"
+SYS="${REFLEXION_SYSFS:-/sys}"
+STATE_FILE="${REFLEXION_STATE_FILE:-/var/lib/reflexion/vfio-bound}"
+MODPROBE="${REFLEXION_MODPROBE:-modprobe}"
+IP="${REFLEXION_IP:-ip}"
+DRIVER="vfio-pci"
+
+errors=0
+err() { echo "reflexion-vfio-bind: $*" >&2; errors=$((errors + 1)); }
+
+driver_of() {
+  local target
+  target=$(readlink "$SYS/bus/pci/devices/$1/driver" 2>/dev/null) || return 1
+  basename "$target"
+}
+
+# The module must exist before any sysfs bind can work.
+# modules-load.d loads it at boot; modprobe here covers a
+# playbook run on a host where it was never loaded.
+if [ ! -d "$SYS/bus/pci/drivers/$DRIVER" ]; then
+  if ! "$MODPROBE" "$DRIVER" 2>/dev/null \
+      || [ ! -d "$SYS/bus/pci/drivers/$DRIVER" ]; then
+    err "kernel module $DRIVER could not be loaded; DPDK devices ${DEVICES[*]} cannot be bound"
+    exit 1
+  fi
+fi
+
+# Return devices an earlier run bound but the current
+# configuration no longer lists to their kernel driver.
+if [ -f "$STATE_FILE" ]; then
+  while read -r prev; do
+    [ -n "$prev" ] || continue
+    case " ${DEVICES[*]} " in
+      *" $prev "*) continue ;;
+    esac
+    if [ -d "$SYS/bus/pci/devices/$prev" ]; then
+      echo "" > "$SYS/bus/pci/devices/$prev/driver_override" 2>/dev/null || true
+      if [ "$(driver_of "$prev" || true)" = "$DRIVER" ]; then
+        echo "$prev" > "$SYS/bus/pci/devices/$prev/driver/unbind" 2>/dev/null || true
+      fi
+      echo "$prev" > "$SYS/bus/pci/drivers_probe" 2>/dev/null || true
+      echo "reflexion-vfio-bind: $prev no longer configured; returned to its kernel driver"
+    fi
+  done < "$STATE_FILE"
+fi
+
+bound=()
+for dev in "${DEVICES[@]}"; do
+  base="$SYS/bus/pci/devices/$dev"
+  if [ ! -d "$base" ]; then
+    err "configured DPDK device $dev is absent; refusing to start VPP without it (check vpp_pci_devices against lspci)"
+    continue
+  fi
+  # Management-interface exclusion, by designated name...
+  if [ -n "$MGMT_IF" ] && [ -e "$SYS/class/net/$MGMT_IF/device" ]; then
+    mgmt_dev=$(basename "$(readlink -f "$SYS/class/net/$MGMT_IF/device")")
+    if [ "$mgmt_dev" = "$dev" ]; then
+      err "configured DPDK device $dev is the management interface $MGMT_IF; refusing to bind it to $DRIVER"
+      continue
+    fi
+  fi
+  # ...and by carrying a default route (management path).
+  refused=0
+  for netdir in "$base"/net/*; do
+    [ -e "$netdir" ] || continue
+    ifname=$(basename "$netdir")
+    if [ -n "$("$IP" route show default dev "$ifname" 2>/dev/null)" ]; then
+      err "configured DPDK device $dev is interface $ifname, which carries a default route; refusing to bind the management path to $DRIVER"
+      refused=1
+    fi
+  done
+  [ "$refused" -eq 0 ] || continue
+
+  if [ "$(driver_of "$dev" || true)" = "$DRIVER" ] \
+      && [ "$(cat "$base/driver_override" 2>/dev/null)" = "$DRIVER" ]; then
+    bound+=("$dev")
+    continue
+  fi
+  echo "$DRIVER" > "$base/driver_override" 2>/dev/null \
+    || { err "cannot set driver_override on $dev"; continue; }
+  if [ -L "$base/driver" ] && [ "$(driver_of "$dev" || true)" != "$DRIVER" ]; then
+    echo "$dev" > "$base/driver/unbind" 2>/dev/null || true
+  fi
+  echo "$dev" > "$SYS/bus/pci/drivers/$DRIVER/bind" 2>/dev/null || true
+  if [ "$(driver_of "$dev" || true)" = "$DRIVER" ]; then
+    echo "reflexion-vfio-bind: bound $dev to $DRIVER"
+    bound+=("$dev")
+  else
+    err "failed to bind $dev to $DRIVER (driver is now '$(driver_of "$dev" || echo none)'); check IOMMU grouping / noiommu mode and dmesg"
+  fi
+done
+
+mkdir -p "$(dirname "$STATE_FILE")"
+printf '%s\n' "${bound[@]}" > "$STATE_FILE"
+
+if [ "$errors" -gt 0 ]; then
+  err "$errors error(s); VPP must not start until the DPDK devices above are resolved"
+  exit 1
+fi
+exit 0

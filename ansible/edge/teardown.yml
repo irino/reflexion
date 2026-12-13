@@ -47,6 +47,33 @@
         - zebra-rs
       failed_when: false
 
+    # Remove the persistent DPDK binding (F2) before
+    # unbinding, so neither the next boot nor a VPP restart
+    # re-binds the devices: stop/disable the oneshot, drop
+    # the vpp.service requirement, the boot module load,
+    # the script and its bound-device state file.
+    - name: Stop and disable the DPDK vfio bind unit
+      ansible.builtin.systemd:
+        name: reflexion-vfio-bind
+        state: stopped
+        enabled: false
+      failed_when: false
+
+    - name: Remove the DPDK vfio binding persistence files
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/systemd/system/reflexion-vfio-bind.service
+        - /etc/systemd/system/vpp.service.d/10-reflexion-vfio-bind.conf
+        - /etc/modules-load.d/reflexion-vfio.conf
+        - /usr/local/sbin/reflexion-vfio-bind
+        - /var/lib/reflexion/vfio-bound
+
+    - name: Reload systemd after removing the bind unit
+      ansible.builtin.systemd:
+        daemon_reload: true
+
     # Return DPDK-bound NICs to their kernel drivers. On
     # baremetal this is the recovery path if a WAN/LAN device
     # must become a plain kernel interface again; it is a no-op

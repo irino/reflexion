@@ -264,6 +264,31 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Fixed
 
+- **DPDK の vfio-pci バインドが再起動を跨いで永続化**
+  （Edge Ansible、パッチ88、Phase 6 発見事項 F2）：
+  `dpdk_mode=vm-nic` のバインドは playbook 実行時の
+  操作（modprobe＋driver_override）だけだったため、
+  再起動後にデータ NIC はドライバ無しになり、VPP は
+  `local0` のみで起動しました。現在は
+  `modules-load.d` が起動時に `vfio-pci` をロードし、
+  `reflexion-vfio-bind` oneshot が設定済み
+  `vpp_pci_devices` を VPP の前に収束的・冪等に
+  バインドします（以前の実行がバインドしたが設定から
+  外れたデバイスはカーネルドライバへ戻り、管理
+  インタフェースは `edge_mgmt_interface` 指定または
+  デフォルト経路保持により名指しで拒否）。
+  `vpp.service` の drop-in が VPP に同ユニットを
+  `Require` させるため、デバイス欠落時は VPP が
+  インタフェース無しで走らず、デバイスを名指しして
+  失敗します。デバイス無しの `vm-nic` は事前に拒否。
+  hugepages は既に永続化済み（`sysctl.d`）。
+  teardown はユニット・drop-in・モジュールロード・
+  スクリプトを除去してからカーネルドライバへ戻します。
+  VM（virtio）と baremetal で同じ機構。baremetal の
+  noiommu 拒否は維持。Ansible 構文／描画と
+  fake-sysfs スクリプトチェックまでで、実再起動での
+  再検証（P6-02a）は次トランシェ。登録簿の項目は
+  閉じません。
 - **reflexion VPP プラグインが出荷・配備され、使用時
   のみ触れられる**（パッケージング＋Edge Ansible＋
   agent、パッチ87、Phase 6 発見事項 F6）：LAN NAT
