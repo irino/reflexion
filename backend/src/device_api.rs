@@ -119,6 +119,8 @@ pub struct ConnectBody {
     pub machine_name: Option<String>,
     /// Interfaces as a JSON *string* (the fork parses it).
     pub interfaces: String,
+    /// The device's address list (`ip_list`), when sent.
+    pub ip_list: Option<String>,
     /// Reported software versions, when sent.
     pub versions: Option<Value>,
     /// The agent's protocol version (newer field name; the
@@ -211,11 +213,21 @@ pub async fn connect_device(
         .await
         .map_err(internal_error)?
         .ok_or_else(|| api_error(StatusCode::UNAUTHORIZED, "Invalid token"))?;
-    let interfaces: Value = serde_json::from_str(&body.interfaces).unwrap_or(Value::Null);
-    if interfaces.as_array().is_none_or(|list| list.is_empty()) {
+    let reported: Value = serde_json::from_str(&body.interfaces).unwrap_or(Value::Null);
+    if reported.as_array().is_none_or(|list| list.is_empty()) {
         return Err(api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Device without interfaces is not allowed",
+        ));
+    }
+    // F1: the stored record carries the fork-normalised real
+    // inventory (management defaults, WAN/LAN classification,
+    // auto metrics), not the raw report.
+    let interfaces = normalize_interfaces(&reported);
+    if interfaces.is_empty() {
+        return Err(api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "The interfaces are not supported",
         ));
     }
     if state
@@ -252,7 +264,12 @@ pub async fn connect_device(
             "isApproved": false,
             "isConnected": false,
             "interfaces": interfaces,
-            "versions": body.versions.unwrap_or(Value::Null),
+            "ipList": body.ip_list.clone().unwrap_or_default(),
+            "versions": body.versions.clone().unwrap_or_else(|| json!({
+                "agent": body.agent_version.clone()
+                    .or_else(|| body.fwagent_version.clone())
+                    .unwrap_or_default(),
+            })),
             "configVersion": 0,
         }),
     };
@@ -456,6 +473,22 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, device: DeviceRe
             dispatch_queued_jobs(&queue_state, &queue_device).await;
         });
     }
+    // F1: pull the live inventory right after the channel
+    // opens (the fork's get-device-info on connect) and merge
+    // it into the stored record, so a placeholder registration
+    // is replaced by the real NICs without operator action.
+    {
+        let refresh_state = state.clone();
+        let refresh_device = device.clone();
+        tokio::spawn(async move {
+            if let Err(err) = refresh_device_interfaces(&refresh_state, &refresh_device).await {
+                eprintln!(
+                    "[device] interface refresh for {} failed: {err}",
+                    refresh_device.id
+                );
+            }
+        });
+    }
     let (mut sink, mut stream) = socket.split();
     let mut ping = tokio::time::interval(Duration::from_secs(30));
     loop {
@@ -586,6 +619,358 @@ fn resolve_response(handle: &ConnectionHandle, text: &str) {
     }
 }
 
+/// Whether a reported `devId` has a supported form (the fork's
+/// `validateDevId`: PCI, USB or VLAN-over-PCI, hex groups
+/// zero-padded as the agent derives them).
+fn valid_dev_id(dev_id: &str) -> bool {
+    fn pci(text: &str) -> bool {
+        let Some(rest) = text.strip_prefix("pci:") else {
+            return false;
+        };
+        let parts: Vec<&str> = rest.split(':').collect();
+        let hex = |part: &str, lens: &[usize]| {
+            lens.contains(&part.len()) && part.chars().all(|c| c.is_ascii_hexdigit())
+        };
+        match parts.as_slice() {
+            [bus, slot_fn] => {
+                hex(bus, &[2, 4])
+                    && slot_fn
+                        .split_once('.')
+                        .map(|(slot, function)| hex(slot, &[2]) && hex(function, &[2]))
+                        .unwrap_or(false)
+            }
+            [domain, bus, slot_fn] => {
+                hex(domain, &[2, 4])
+                    && hex(bus, &[2, 4])
+                    && slot_fn
+                        .split_once('.')
+                        .map(|(slot, function)| hex(slot, &[2]) && hex(function, &[2]))
+                        .unwrap_or(false)
+            }
+            _ => false,
+        }
+    }
+    if pci(dev_id) {
+        return true;
+    }
+    if let Some(rest) = dev_id.strip_prefix("vlan.") {
+        if let Some((tag, parent)) = rest.split_once('.') {
+            return tag
+                .parse::<u32>()
+                .map(|tag| (1..=4094).contains(&tag))
+                .unwrap_or(false)
+                && pci(parent);
+        }
+        return false;
+    }
+    dev_id.starts_with("usb:usb")
+}
+
+/// The placeholder pair the agent registers with when the host
+/// has no usable interface (and the load simulator always
+/// uses). A real inventory report must replace these, never
+/// sit beside them (Phase 6 finding F1).
+fn is_placeholder(iface: &Value) -> bool {
+    matches!(
+        iface.get("devId").and_then(Value::as_str),
+        Some("pci:0000:00:00.00" | "pci:0000:00:01.00")
+    ) && matches!(
+        iface.get("name").and_then(Value::as_str),
+        Some("dummy0" | "dummy1")
+    )
+}
+
+/// Normalises one reported interface the way the fork's
+/// registration does: management defaults (`locked`,
+/// unassigned, STUN on, link/internet state, MTU), WAN when a
+/// gateway (or LTE/PPPoE) is present, LAN otherwise, VLAN
+/// tag/parent decomposition. Returns `None` for an unsupported
+/// devId (the fork filters those out).
+fn normalize_reported(iface: &Value) -> Option<Value> {
+    let dev_id = iface.get("devId").and_then(Value::as_str)?;
+    if !valid_dev_id(dev_id) {
+        return None;
+    }
+    let mut entry = iface.clone();
+    let obj = entry.as_object_mut()?;
+    if let Some(rest) = dev_id.strip_prefix("vlan.") {
+        if let Some((tag, parent)) = rest.split_once('.') {
+            obj.insert("vlanTag".into(), json!(tag));
+            obj.insert("parentDevId".into(), json!(parent));
+        }
+    }
+    obj.insert("locked".into(), json!(true));
+    obj.entry("isAssigned").or_insert(json!(false));
+    obj.insert("useStun".into(), json!(true));
+    obj.entry("useFixedPublicPort").or_insert(json!(false));
+    let link = obj
+        .get("link")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_string();
+    obj.insert("linkStatus".into(), json!(link));
+    let internet = match obj.get("internetAccess") {
+        None | Some(Value::Null) => "",
+        Some(Value::Bool(true)) if link != "down" => "yes",
+        Some(Value::String(text)) if text == "yes" && link != "down" => "yes",
+        Some(_) => "no",
+    };
+    obj.insert("internetAccess".into(), json!(internet));
+    let mtu = obj
+        .get("mtu")
+        .and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_str().and_then(|t| t.parse().ok()))
+        })
+        .unwrap_or(1500);
+    obj.insert("mtu".into(), json!(mtu));
+    let device_type = obj
+        .get("deviceType")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let gateway = obj
+        .get("gateway")
+        .and_then(Value::as_str)
+        .filter(|g| !g.is_empty())
+        .map(str::to_string);
+    if gateway.is_some() || device_type == "lte" || device_type == "pppoe" {
+        obj.insert("type".into(), json!("WAN"));
+        obj.entry("dhcp").or_insert(json!("no"));
+        if device_type == "pppoe" {
+            obj.insert("dhcp".into(), json!("yes"));
+        }
+    } else {
+        obj.insert("type".into(), json!("LAN"));
+        let dhcp_yes = obj.get("dhcp").and_then(Value::as_str) == Some("yes")
+            && obj
+                .get("IPv4")
+                .and_then(Value::as_str)
+                .map(|ip| !ip.is_empty())
+                .unwrap_or(false);
+        obj.insert("dhcp".into(), json!(if dhcp_yes { "yes" } else { "no" }));
+        obj.entry("routing").or_insert(json!("NONE"));
+        obj.insert("gateway".into(), json!(""));
+        obj.insert("metric".into(), json!(""));
+    }
+    Some(entry)
+}
+
+/// Assigns fork-style auto metrics (+100 steps above the
+/// highest configured) to WAN interfaces without one.
+fn assign_auto_metrics(interfaces: &mut [Value]) {
+    let metric_of = |iface: &Value| -> Option<i64> {
+        iface.get("metric").and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_str().and_then(|t| t.trim().parse().ok()))
+        })
+    };
+    let mut highest = interfaces.iter().filter_map(metric_of).max().unwrap_or(0);
+    for iface in interfaces.iter_mut() {
+        let is_wan = iface.get("type").and_then(Value::as_str) == Some("WAN");
+        if is_wan && metric_of(iface).is_none() {
+            highest += 100;
+            if let Some(obj) = iface.as_object_mut() {
+                obj.insert("metric".into(), json!(highest));
+            }
+        }
+    }
+}
+
+/// Registration-time normalisation of the reported inventory.
+pub(crate) fn normalize_interfaces(reported: &Value) -> Vec<Value> {
+    let mut interfaces: Vec<Value> = reported
+        .as_array()
+        .map(|list| list.iter().filter_map(normalize_reported).collect())
+        .unwrap_or_default();
+    assign_auto_metrics(&mut interfaces);
+    interfaces
+}
+
+/// Merges a live inventory report (`get-device-info`) into the
+/// stored interface list. Matching is by devId, then MAC.
+/// Operator configuration (assignment, type, addressing,
+/// labels, QoS, …) survives on matched interfaces; inventory
+/// facts (name, driver, MAC, MTU, link, reported addresses)
+/// refresh. New real interfaces are added. Placeholder
+/// entries are dropped once a real inventory arrives — unless
+/// one carries operator configuration that matches nothing
+/// real, which fails loudly instead of silently discarding
+/// the operator's work. Stored real interfaces absent from
+/// the report are kept (hardware can be down or removed
+/// temporarily; the fork's reconfig merge never deletes).
+pub(crate) fn merge_reported_interfaces(
+    stored: &Value,
+    reported: &[Value],
+) -> Result<Value, String> {
+    let reported: Vec<Value> = reported.iter().filter_map(normalize_reported).collect();
+    if reported.is_empty() {
+        return Err("device reported no supported interfaces".into());
+    }
+    let has_real = reported.iter().any(|iface| !is_placeholder(iface));
+    let stored_list: Vec<Value> = stored.as_array().cloned().unwrap_or_default();
+    let mut merged: Vec<Value> = Vec::new();
+    let mut matched_reported = vec![false; reported.len()];
+
+    let operator_configured = |iface: &Value| {
+        iface.get("isAssigned").and_then(Value::as_bool) == Some(true)
+            || iface
+                .get("pathlabels")
+                .and_then(Value::as_array)
+                .map(|a| !a.is_empty())
+                .unwrap_or(false)
+            || iface
+                .get("qosPolicy")
+                .map(|v| !v.is_null())
+                .unwrap_or(false)
+    };
+
+    for entry in &stored_list {
+        let dev_id = entry.get("devId").and_then(Value::as_str).unwrap_or("");
+        let mac = entry
+            .get("MAC")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let found = reported
+            .iter()
+            .position(|candidate| candidate.get("devId").and_then(Value::as_str) == Some(dev_id));
+        let found = found.or_else(|| {
+            if mac.is_empty() {
+                None
+            } else {
+                reported.iter().position(|candidate| {
+                    candidate
+                        .get("MAC")
+                        .and_then(Value::as_str)
+                        .map(|m| m.to_ascii_lowercase() == mac)
+                        .unwrap_or(false)
+                })
+            }
+        });
+        match found {
+            Some(index) => {
+                matched_reported[index] = true;
+                let fresh = &reported[index];
+                let mut out = entry.clone();
+                if let (Some(obj), Some(fresh_obj)) = (out.as_object_mut(), fresh.as_object()) {
+                    // Inventory facts refresh when reported.
+                    for key in [
+                        "devId",
+                        "name",
+                        "driver",
+                        "MAC",
+                        "mtu",
+                        "link",
+                        "linkStatus",
+                        "internetAccess",
+                        "deviceType",
+                        "vlanTag",
+                        "parentDevId",
+                    ] {
+                        if let Some(value) = fresh_obj.get(key) {
+                            obj.insert(key.into(), value.clone());
+                        }
+                    }
+                    // Reported addressing refreshes only an
+                    // unassigned interface; an assigned one's
+                    // addressing is operator configuration.
+                    let assigned = obj.get("isAssigned").and_then(Value::as_bool) == Some(true);
+                    if !assigned {
+                        for key in ["IPv4", "IPv4Mask", "IPv6", "IPv6Mask", "gateway", "type"] {
+                            if let Some(value) = fresh_obj.get(key) {
+                                obj.insert(key.into(), value.clone());
+                            }
+                        }
+                    }
+                    obj.insert("locked".into(), json!(true));
+                }
+                merged.push(out);
+            }
+            None => {
+                if is_placeholder(entry) && has_real {
+                    if operator_configured(entry) {
+                        return Err(format!(
+                            "placeholder interface {dev_id} carries operator configuration \
+                             that matches no reported interface; reassign it to a real \
+                             interface before applying"
+                        ));
+                    }
+                    // Unconfigured placeholder: replaced by the
+                    // real inventory below.
+                    continue;
+                }
+                merged.push(entry.clone());
+            }
+        }
+    }
+    for (index, fresh) in reported.into_iter().enumerate() {
+        if !(matched_reported[index] || has_real && is_placeholder(&fresh)) {
+            merged.push(fresh);
+        }
+    }
+    assign_auto_metrics(&mut merged);
+    Ok(Value::Array(merged))
+}
+
+/// Asks the connected device for its current inventory
+/// (`get-device-info`, which the fork sends right after the
+/// channel opens) and merges it into the stored record,
+/// returning the refreshed device. This is what stops a
+/// placeholder registration from surviving contact with the
+/// real hardware (F1).
+pub(crate) async fn refresh_device_interfaces(
+    state: &AppState,
+    device: &DeviceRecord,
+) -> Result<DeviceRecord, String> {
+    let machine_id = device
+        .payload
+        .get("machineId")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if machine_id.is_empty() || !state.channels.is_connected(&machine_id) {
+        return Ok(device.clone());
+    }
+    let response = state
+        .channels
+        .send_job(
+            &machine_id,
+            json!({ "entity": "agent", "message": "get-device-info", "params": {} }),
+            Duration::from_secs(10),
+        )
+        .await?;
+    let reported = response
+        .get("message")
+        .and_then(|message| message.get("network"))
+        .and_then(|network| network.get("interfaces"))
+        .and_then(Value::as_array)
+        .cloned()
+        .ok_or("device answered get-device-info without network.interfaces")?;
+    // Reload so the merge lands on the freshest record.
+    let mut fresh = state
+        .store
+        .get_device(&device.id)
+        .await
+        .map_err(|err| err.to_string())?
+        .unwrap_or_else(|| device.clone());
+    let stored = fresh
+        .payload
+        .get("interfaces")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    let merged = merge_reported_interfaces(&stored, &reported)?;
+    if let Some(obj) = fresh.payload.as_object_mut() {
+        obj.insert("interfaces".into(), merged);
+    }
+    state
+        .store
+        .update_device(&fresh)
+        .await
+        .map_err(|err| err.to_string())?;
+    Ok(fresh)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -645,5 +1030,85 @@ mod tests {
         assert!(rx.try_recv().is_err(), "not resolved before the last chunk");
         resolve_response(&handle, &second);
         assert_eq!(rx.try_recv().expect("waiter resolved"), body);
+    }
+
+    #[test]
+    fn registration_normalises_real_inventory() {
+        let reported = json!([
+            {"devId": "pci:0000:00:08.00", "name": "enp0s8", "driver": "virtio_net",
+             "MAC": "52:54:00:12:34:56", "mtu": 1500, "link": "up",
+             "IPv4": "192.168.1.78", "IPv4Mask": "24",
+             "gateway": "192.168.1.1", "deviceType": "dpdk"},
+            {"devId": "pci:0000:00:09.00", "name": "enp0s9", "driver": "virtio_net",
+             "MAC": "52:54:00:12:34:57", "mtu": 1500, "link": "down",
+             "deviceType": "dpdk"},
+            {"devId": "not-a-devid", "name": "bogus"},
+        ]);
+        let interfaces = normalize_interfaces(&reported);
+        assert_eq!(interfaces.len(), 2, "unsupported devId filtered");
+        assert_eq!(interfaces[0]["type"], "WAN");
+        assert_eq!(interfaces[0]["isAssigned"], false);
+        assert_eq!(interfaces[0]["locked"], true);
+        assert_eq!(interfaces[0]["metric"], 100, "auto metric assigned");
+        assert_eq!(interfaces[1]["type"], "LAN");
+        assert_eq!(interfaces[1]["linkStatus"], "down");
+    }
+
+    #[test]
+    fn merge_replaces_placeholders_and_keeps_operator_config() {
+        let stored = json!([
+            {"devId": "pci:0000:00:00.00", "name": "dummy0", "driver": "dummy"},
+            {"devId": "pci:0000:00:01.00", "name": "dummy1", "driver": "dummy"},
+            {"devId": "pci:0000:00:08.00", "name": "old-name", "type": "WAN",
+             "isAssigned": true, "IPv4": "192.168.1.78", "IPv4Mask": "24",
+             "gateway": "192.168.1.1", "pathlabels": ["label1"]},
+        ]);
+        let reported = vec![
+            json!({"devId": "pci:0000:00:08.00", "name": "enp0s8",
+                   "MAC": "52:54:00:12:34:56", "mtu": 1500, "link": "up",
+                   "IPv4": "192.168.1.99", "IPv4Mask": "24",
+                   "gateway": "192.168.1.1", "deviceType": "dpdk"}),
+            json!({"devId": "pci:0000:00:09.00", "name": "enp0s9",
+                   "MAC": "52:54:00:12:34:57", "mtu": 1500, "link": "up",
+                   "deviceType": "dpdk"}),
+        ];
+        let merged = merge_reported_interfaces(&stored, &reported).unwrap();
+        let list = merged.as_array().unwrap();
+        assert_eq!(list.len(), 2, "placeholders replaced: {merged}");
+        assert_eq!(list[0]["name"], "enp0s8", "inventory name refreshed");
+        assert_eq!(list[0]["isAssigned"], true, "operator config kept");
+        assert_eq!(list[0]["IPv4"], "192.168.1.78", "assigned addressing kept");
+        assert_eq!(list[0]["pathlabels"][0], "label1");
+        assert_eq!(list[1]["devId"], "pci:0000:00:09.00");
+    }
+
+    #[test]
+    fn merge_drops_reported_placeholder_only_beside_real_interfaces() {
+        let placeholder = json!({"devId": "pci:0000:00:00.00", "name": "dummy0",
+                                 "driver": "dummy"});
+        let real = json!({"devId": "pci:0000:00:08.00", "name": "enp0s8",
+                          "link": "up", "deviceType": "dpdk"});
+        // A placeholder reported beside a real interface is
+        // not added; a placeholder-only report is kept as-is.
+        let merged = merge_reported_interfaces(&json!([]), &[real, placeholder.clone()]).unwrap();
+        let list = merged.as_array().unwrap();
+        assert_eq!(list.len(), 1, "placeholder beside real dropped: {merged}");
+        assert_eq!(list[0]["devId"], "pci:0000:00:08.00");
+        let merged = merge_reported_interfaces(&json!([]), &[placeholder]).unwrap();
+        assert_eq!(merged.as_array().unwrap().len(), 1, "placeholder-only kept");
+    }
+
+    #[test]
+    fn merge_refuses_to_drop_configured_placeholder() {
+        let stored = json!([
+            {"devId": "pci:0000:00:00.00", "name": "dummy0", "isAssigned": true,
+             "type": "WAN", "IPv4": "192.0.2.1", "IPv4Mask": "24"},
+        ]);
+        let reported = vec![json!({
+            "devId": "pci:0000:00:08.00", "name": "enp0s8", "link": "up",
+            "deviceType": "dpdk",
+        })];
+        let err = merge_reported_interfaces(&stored, &reported).unwrap_err();
+        assert!(err.contains("placeholder"), "{err}");
     }
 }

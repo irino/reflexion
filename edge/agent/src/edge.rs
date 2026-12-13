@@ -1628,17 +1628,14 @@ impl Translator {
         self.vxlan_seq += 1;
         let name = format!("vxlan_tunnel{idx}");
         let mut cmd = format!("create vxlan tunnel src {src} dst {dst}");
-        if let Some(port) = params.get("srcPort").and_then(Value::as_u64) {
+        if let Some(port) = port_field(params, "srcPort") {
             cmd.push_str(&format!(" src-port {port}"));
         }
         // The destination port falls back to the
         // org-wide VXLAN port from add-vxlan-config when
         // the tunnel request does not carry one (and that
         // request preceded the tunnel in the set).
-        let dst_port = params
-            .get("dstPort")
-            .and_then(Value::as_u64)
-            .or(self.vxlan_port);
+        let dst_port = port_field(params, "dstPort").or(self.vxlan_port);
         if let Some(port) = dst_port {
             cmd.push_str(&format!(" dst-port {port}"));
         }
@@ -2396,9 +2393,7 @@ impl Translator {
         let dst = str_field(params, "dst")?;
         match mode {
             "none" => {
-                let port = params
-                    .get("dstPort")
-                    .and_then(Value::as_u64)
+                let port = port_field(params, "dstPort")
                     .or(self.vxlan_port)
                     .unwrap_or(4789);
                 let dev = format!("fwvx{tunnel_id}");
@@ -5029,9 +5024,7 @@ impl Translator {
     /// UDP port, used for tunnels whose request does
     /// not carry explicit ports.
     fn add_vxlan_config(&mut self, params: &Value) -> Result<(), EdgeError> {
-        let port = params
-            .get("port")
-            .and_then(Value::as_u64)
+        let port = port_field(params, "port")
             .ok_or_else(|| EdgeError::Invalid("add-vxlan-config without a port".into()))?;
         self.vxlan_port = Some(port);
         self.notes.push(format!(
@@ -7176,6 +7169,18 @@ fn str_field<'a>(params: &'a Value, key: &str) -> Result<&'a str, EdgeError> {
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| EdgeError::Invalid(format!("missing or empty field {key}")))
+}
+
+/// A port field in either wire form: the fork backend
+/// stores ports as strings (`vxlanPort`, tunnel
+/// `srcPort`/`dstPort`), while hand-written request sets
+/// carry numbers. Both must translate (F1).
+fn port_field(params: &Value, key: &str) -> Option<u64> {
+    params.get(key).and_then(|value| {
+        value
+            .as_u64()
+            .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
+    })
 }
 
 /// Translates one sync request set into an [`EdgePlan`].

@@ -1073,12 +1073,15 @@ pub async fn delete_device(
     Ok(StatusCode::OK.into_response())
 }
 
-/// `POST /api/devices/{id}/apply` — pushes the device's
-/// configuration over its channel and waits for the agent's
-/// answer. The configuration version is bumped on every
-/// successful apply and persisted on the device. While the
-/// device is offline the document is returned unchanged (the
-/// fork queues the job; queueing lands with the job store).
+/// `POST /api/devices/{id}/apply` — generates the full
+/// sync-device request set from the stored configuration
+/// (`crate::syncgen`, Phase 6 finding F1), pushes it over the
+/// device channel and waits for the agent's answer. The
+/// configuration version is bumped on every successful apply
+/// and persisted on the device. While the device is offline
+/// the document is returned unchanged and a pending job is
+/// recorded (the fork queues the job itself; queueing the
+/// generated set lands with the job store).
 /// The apply core shared by the single-device and bulk
 /// handlers: forwards the sync job when the device is
 /// connected, bumps the stored configuration version,
@@ -1089,7 +1092,7 @@ pub async fn delete_device(
 pub(crate) async fn apply_device_core(
     state: &AppState,
     user: &UserRecord,
-    mut device: crate::store::DeviceRecord,
+    device: crate::store::DeviceRecord,
 ) -> ApiResult<(String, crate::store::DeviceRecord)> {
     let machine_id = device
         .payload
@@ -1097,6 +1100,54 @@ pub(crate) async fn apply_device_core(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
+    // F1: refresh the stored inventory from the live device
+    // first, so apply generates against the real interfaces
+    // even when the registration record still carries
+    // placeholders. A refresh failure fails the apply loudly
+    // rather than configuring placeholder devIds.
+    let mut device = if !machine_id.is_empty() && state.channels.is_connected(&machine_id) {
+        match crate::device_api::refresh_device_interfaces(state, &device).await {
+            Ok(device) => device,
+            Err(message) => {
+                crate::generic::record_job(
+                    state,
+                    user,
+                    &device.org_id,
+                    &device.id,
+                    "sync",
+                    "failed",
+                )
+                .await;
+                return Err(api_error(StatusCode::BAD_GATEWAY, &message));
+            }
+        }
+    } else {
+        device
+    };
+    // F1: a management apply generates the full sync-device
+    // request set from the stored configuration (the fork's
+    // deviceLogic sync handlers). Generation runs before the
+    // connectivity check so untranslatable stored configuration
+    // fails loudly even while the device is offline, instead of
+    // queueing a job that can never succeed.
+    let generated = match crate::syncgen::generate(&state.store, &device).await {
+        Ok(generated) => generated,
+        Err(message) => {
+            crate::generic::record_job(state, user, &device.org_id, &device.id, "sync", "failed")
+                .await;
+            return Err(api_error(StatusCode::BAD_REQUEST, &message));
+        }
+    };
+    // Persist tunnel keys generated during this apply so the
+    // other end derives the same SAs (fork write-back).
+    for (tunnel_id, payload) in &generated.tunnel_key_updates {
+        if let Ok(Some(mut doc)) = state.store.get_doc("tunnels", tunnel_id).await {
+            doc.payload = payload.clone();
+            if let Err(err) = state.store.replace_doc(&doc).await {
+                return Err(internal_error(err));
+            }
+        }
+    }
     if machine_id.is_empty() || !state.channels.is_connected(&machine_id) {
         let job_id =
             crate::generic::record_job(state, user, &device.org_id, &device.id, "sync", "pending")
@@ -1113,6 +1164,9 @@ pub(crate) async fn apply_device_core(
         "version": new_version,
         "device": device.name,
         "interfaces": device.payload.get("interfaces").cloned().unwrap_or(Value::Null),
+        "type": "full-sync",
+        "requests": generated.requests,
+        "notes": generated.notes,
     });
     // The real dispatcher shape: {entity, message, params}.
     let job = json!({ "entity": "agent", "message": "sync-device", "params": config.clone() });

@@ -280,6 +280,29 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **Management apply generates the data-plane request set**
+  (backend + agent, patch 84, Phase 6 finding F1): apply
+  previously sent only `{version, device, interfaces}`, which
+  the agent stored without configuring anything, so no
+  management workflow could program an edge. The backend now
+  builds the full `sync-device` request set from the stored
+  configuration in the fork's handler order (interfaces and
+  edge loopbacks, link monitors, tunnels with generated PSK
+  keys persisted, multilink/firewall/LAN-NAT/QoS policies,
+  traffic map, application identification, applications,
+  VRRP, healing), failing loudly on untranslatable stored
+  configuration and disclosing counted degradations (e.g.
+  notification rules, which the agent has no verb for) in the
+  sync notes instead of dropping them. Registration stores
+  the fork-normalised real inventory (WAN/LAN classification,
+  management defaults, auto metrics); the agent reports its
+  full inventory (including default-route gateways) in
+  `get-device-info`, and the backend merges it on connect and
+  before apply, replacing placeholder interfaces with the
+  real NICs while preserving operator configuration. The
+  kernel-family name book seeds itself from the live
+  inventory. Code and tests only: live re-validation is the
+  next Phase 6 tranche, and no register item closes.
 - **Backend e2e test build** (`backend/tests/agent_e2e.rs`): the two
   `AgentConfig` constructions now pass `machine_id_override: None`.
   The field was added in patch 57 (AG-07) and the backend gate did

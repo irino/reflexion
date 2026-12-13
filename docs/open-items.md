@@ -241,6 +241,18 @@ closed nothing: it audited this register and the Phase 6 runbook
 for places where one variant's pass could close or narrow an
 item that requires several, and added the closure rule and
 per-variant sub-entries below. The count stays 21 parents.
+Patch 84 (2026-12-13) fixed Phase 6 tranche-1 finding F1 in
+code: management apply now generates the full sync-device
+request set from the stored configuration, registration
+stores the normalised real inventory, the backend merges the
+live `get-device-info` inventory on connect and before apply
+(placeholders replaced by the real NICs, operator
+configuration preserved), and the kernel-family name book
+seeds from the live inventory. Recorded under ED-02 below;
+no sub-entry passes and the count stays 21 parents — the
+management-workflow legs of P6-01a/b/c, P6-03b/c, P6-04b/c
+and P6-05b/c/d are re-runnable in the next tranche, subject
+to the remaining findings (F2–F7).
 
 ---
 
@@ -389,6 +401,24 @@ per-variant sub-entries below. The count stays 21 parents.
 - Evidence: `README.md` Project status — "What remains is Phase 6: verification on real hardware / a real VM — actual traffic through the multilink node, DPDK on physical NICs, the Edge Ansible run end to end"; `docs/user-guide.md` §5.3; phase5-design §9/§10; PLAN §5.38 "verification on real hardware is Phase 6", §5.52 (FRR vtysh cross-check not performed), multilink D3/D4 notes (traffic injection blocked; "leftovers handed to real hardware: forwarding and counter verification under real traffic, real-NIC/DPDK forwarding, real traffic over tunnel loopbacks, failover on carrier down").
 - Why deferred: Sandbox cannot do tap/DPDK/real-NIC traffic; the user's VM work only started 2026-12-05 and its LAN segment has no peer yet.
 - Unblocks: A LAN peer (second VM/host on the internal network), `vm-nic` PCI passthrough config, and Phase 6 run time. Runbook: [phase6-validation-runbook.md](phase6-validation-runbook.md) P6-01–P6-21 with per-variant sub-entries (topology in section 1, coverage map in section 11). The single-VM netns variant (runbook section 12, patch 82) removes the second-VM requirement for the kernel and VPP+AF-XDP sub-entries only: clients/peer become namespaces inside the existing VM, impairment is `tc netem`; the DPDK sub-entries (.3), ED-02a.5, ED-02c.2 and performance numbers still need the multi-VM topology or hardware, and ED-02 stays open until they pass.
+- Phase 6 tranche 1 (2026-12-13, single-VM netns variant) ran
+  P6-01a/b/c, P6-02a, P6-03b/c, P6-04c and P6-05c/d: no
+  sub-entry passed. Finding F1 (management apply generated no
+  data-plane requests; registered interfaces were placeholders;
+  manual name-book seeding was required) is fixed in code by
+  patch 84 — backend request generation in the fork handler
+  order with loud failure / counted notes, fork-normalised
+  registration, live-inventory merge on connect and before
+  apply, agent full-inventory reporting with gateways, and
+  kernel-family name-book auto-seeding — verified by backend
+  generation tests, registration/merge tests and an
+  agent-acceptance test of the generated set. That unblocks
+  re-running the management-workflow legs above; findings
+  F2 (DPDK bind persistence), F3/F4 (kernel forwarding/addr6/
+  masquerade), F5 (sync retraction idempotence), F6 (VPP
+  plugin deployment) and F7 (tunnel statistics) still gate
+  their sub-entries, so ED-02 remains open with every dotted
+  sub-entry unpassed.
 - Confidence: high for a–g; ED-02h = needs coordinator check (how much of the 2026-12-05 run closes it).
 
 ### ED-04 — zebra-rs targets: only a static route ever verified live (the one-document apply + readback is implemented)

@@ -360,7 +360,7 @@ async fn device_channel_runs_over_wss() {
             "token": registration_token,
             "machine_id": machine_id,
             "machine_name": "tls-e2e",
-            "interfaces": "[{\"devId\":\"eth0\",\"name\":\"eth0\"}]",
+            "interfaces": "[{\"devId\":\"pci:0000:00:08.00\",\"name\":\"eth0\"}]",
             "agent_version": "6.5.1",
         }))
         .send()

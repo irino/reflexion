@@ -448,3 +448,141 @@ async fn queued_lte_reset_is_delivered_on_connect() {
     );
     agent_task.abort();
 }
+
+/// F1 acceptance: the request set the backend generates for a
+/// representative stored configuration (interface addressing,
+/// a PSK tunnel, a firewall policy) is accepted by the real
+/// agent's sync handling and translation layer.
+#[tokio::test]
+async fn generated_apply_set_is_accepted_by_the_agent() {
+    use reflexion_backend::store::{DeviceRecord, DocRecord, OrganizationRecord};
+
+    let store = test_store().await;
+    store.init_schema().await.unwrap();
+    store.init_resource_schema().await.unwrap();
+    store.init_device_schema().await.unwrap();
+    store.init_doc_schema().await.unwrap();
+    store
+        .insert_organization(&OrganizationRecord {
+            id: "org1".into(),
+            account_id: "acct1".into(),
+            name: "Fleet".into(),
+            payload: serde_json::json!({
+                "name": "Fleet", "vxlanPort": "4789",
+                "tunnelRange": "10.100.0.0", "encryptionMethod": "psk",
+            }),
+        })
+        .await
+        .unwrap();
+    let device = DeviceRecord {
+        id: "dev-a".into(),
+        org_id: "org1".into(),
+        name: "edge-a".into(),
+        payload: serde_json::json!({
+            "name": "edge-a", "machineId": "machine-a",
+            "interfaces": [
+                {"_id": "if-wan-a", "devId": "pci:0000:00:08.00",
+                 "name": "enp0s8", "type": "WAN", "isAssigned": true,
+                 "IPv4": "192.168.1.78", "IPv4Mask": "24",
+                 "gateway": "192.168.1.1", "metric": 100,
+                 "deviceType": "dpdk", "mtu": 1500},
+                {"_id": "if-lan-a", "devId": "pci:0000:00:09.00",
+                 "name": "enp0s9", "type": "LAN", "isAssigned": true,
+                 "IPv4": "192.168.50.1", "IPv4Mask": "24",
+                 "deviceType": "dpdk", "mtu": 1500},
+            ],
+            "policies": {"firewall": {"policy": "fw1", "status": "installed"}},
+        }),
+    };
+    store.insert_device(&device).await.unwrap();
+    store
+        .insert_device(&DeviceRecord {
+            id: "dev-b".into(),
+            org_id: "org1".into(),
+            name: "edge-b".into(),
+            payload: serde_json::json!({
+                "name": "edge-b", "machineId": "machine-b",
+                "interfaces": [
+                    {"_id": "if-wan-b", "devId": "pci:0000:00:08.00",
+                     "name": "enp0s8", "type": "WAN", "isAssigned": true,
+                     "IPv4": "198.51.100.2", "IPv4Mask": "24",
+                     "gateway": "198.51.100.1", "deviceType": "dpdk"},
+                ],
+            }),
+        })
+        .await
+        .unwrap();
+    for (collection, id, payload) in [
+        (
+            "tunnels",
+            "tun1",
+            serde_json::json!({
+                "num": 1, "isActive": true, "isPending": false,
+                "deviceA": "dev-a", "deviceB": "dev-b",
+                "interfaceA": "if-wan-a", "interfaceB": "if-wan-b",
+                "encryptionMethod": "psk",
+                "advancedOptions": {"routing": "ospf"},
+            }),
+        ),
+        (
+            "firewallpolicies",
+            "fw1",
+            serde_json::json!({
+                "name": "fw",
+                "rules": [{
+                    "_id": "r1", "priority": 1, "enabled": true,
+                    "direction": "outbound", "action": "deny",
+                    "classification": {"destination":
+                        {"ipProtoPort": {"ip": "203.0.113.0/24"}}},
+                }],
+            }),
+        ),
+    ] {
+        store
+            .insert_doc(&DocRecord {
+                collection: collection.into(),
+                id: id.into(),
+                org_id: "org1".into(),
+                account_id: String::new(),
+                payload,
+            })
+            .await
+            .unwrap();
+    }
+
+    let generated = reflexion_backend::syncgen::generate(&store, &device)
+        .await
+        .unwrap();
+    let verbs: Vec<&str> = generated
+        .requests
+        .iter()
+        .map(|r| r["message"].as_str().unwrap())
+        .collect();
+    for expected in ["add-interface", "add-tunnel", "add-firewall-policy"] {
+        assert!(verbs.contains(&expected), "missing {expected} in {verbs:?}");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let engine = SyncEngine::new(dir.path()).unwrap();
+    let request = reflexion_agent::protocol::Request {
+        seq: serde_json::json!(1),
+        msg: serde_json::json!({
+            "entity": "agent",
+            "message": "sync-device",
+            "params": {
+                "version": 1,
+                "type": "full-sync",
+                "requests": generated.requests,
+                "notes": generated.notes,
+            },
+        }),
+        host_id: None,
+        jobid: None,
+    };
+    let response = reflexion_agent::client::handle_request(&request, &engine, 30);
+    assert_eq!(
+        response.msg.ok, 1,
+        "agent rejected the generated set: {:?}",
+        response.msg.message
+    );
+}

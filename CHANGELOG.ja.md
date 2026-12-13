@@ -264,6 +264,29 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Fixed
 
+- **管理 apply がデータプレーンの request set を生成**
+  （backend＋agent、パッチ84、Phase 6 発見事項 F1）：
+  従来の apply は `{version, device, interfaces}` だけを
+  送り、agent はそれを保存するだけで何も設定しなかった
+  ため、管理ワークフローではエッジを設定できません
+  でした。backend は保存済み設定から、fork のハンドラ
+  順序で完全な `sync-device` request set を生成します
+  （インタフェースと edge loopback、リンクモニタ、
+  生成した PSK 鍵を永続化するトンネル、multilink／
+  firewall／LAN-NAT／QoS ポリシー、traffic map、
+  アプリケーション識別、applications、VRRP、healing）。
+  変換できない保存設定は明示的に失敗し、agent に対応
+  verb が無い通知ルール等は黙って落とさず件数を sync
+  notes に開示します。登録時は fork 準拠で正規化した
+  実インベントリ（WAN/LAN 判定、管理側既定値、metric
+  自動採番）を保存し、agent は `get-device-info` で
+  デフォルト経路 gateway を含むフルインベントリを
+  報告、backend は接続時と apply 前にマージして
+  placeholder インタフェースを実 NIC へ置換しつつ
+  運用者設定を保持します。カーネル系 name-book は
+  ライブインベントリから自動シードされます。コードと
+  テストのみで、実機再検証は Phase 6 次トランシェ、
+  登録簿の項目は閉じていません。
 - **backend e2e テストのビルド**（`backend/tests/agent_e2e.rs`）：
   2か所の `AgentConfig` 構築に `machine_id_override: None` を
   渡すようになりました。このフィールドはパッチ57（AG-07）で

@@ -1711,6 +1711,26 @@ impl NameBook {
             .map_err(|err| format!("cannot serialize the name book: {err}"))?;
         staged_write(&state_dir.join("name-book.json"), text.as_bytes())
     }
+
+    /// Seeds `dev_id -> kernel name` records from the live
+    /// host inventory for the requested dev_ids (Phase 6
+    /// finding F1: tranche 1 needed manual name-book seeding
+    /// before the kernel plane could address real NICs).
+    /// Kernel-family planes only — on VPP planes the kernel
+    /// name is not the VPP name and must never be recorded.
+    /// Returns whether the book changed.
+    fn seed_from_inventory(&mut self, inventory: &[(String, String)], dev_ids: &[String]) -> bool {
+        let mut changed = false;
+        for (dev_id, name) in inventory {
+            if dev_ids.iter().any(|wanted| wanted == dev_id)
+                && self.records.get(dev_id) != Some(name)
+            {
+                self.records.insert(dev_id.clone(), name.clone());
+                changed = true;
+            }
+        }
+        changed
+    }
 }
 
 /// Writes `content` to `path` with the store discipline
@@ -3538,6 +3558,22 @@ impl RealTarget {
 
 impl PlanTarget for RealTarget {
     fn interface_names(&mut self, dev_ids: &[String]) -> HashMap<String, String> {
+        // Kernel-family planes address interfaces by kernel
+        // name: seed the book from the live inventory so a
+        // real NIC resolves without manual seeding (F1).
+        // VPP planes must not record kernel names — there
+        // the dump/records below stay authoritative.
+        if !self.dataplane.uses_vpp() {
+            let ip_json = crate::sysinfo::ip_addr_json();
+            let inventory: Vec<(String, String)> =
+                crate::sysinfo::gather_interfaces(Path::new("/sys/class/net"), ip_json.as_ref())
+                    .into_iter()
+                    .filter_map(|iface| iface.dev_id.map(|dev_id| (dev_id, iface.name)))
+                    .collect();
+            if self.names.seed_from_inventory(&inventory, dev_ids) {
+                let _ = self.names.save(&self.cfg.state_dir);
+            }
+        }
         // Precedence: placeholder < persisted records <
         // live dump. The trait is infallible: a failed
         // dump falls through silently to the records.
@@ -5691,6 +5727,26 @@ mod tests {
     }
 
     // -- interface names ------------------------------------
+
+    #[test]
+    fn name_book_seeds_from_kernel_inventory() {
+        // F1: a real NIC resolves by kernel name without
+        // manual name-book seeding; unrelated inventory and
+        // unrequested dev_ids stay out.
+        let mut book = NameBook::default();
+        let inventory = vec![
+            ("pci:0000:00:08.00".to_string(), "enp0s8".to_string()),
+            ("pci:0000:00:09.00".to_string(), "enp0s9".to_string()),
+        ];
+        let wanted = vec!["pci:0000:00:08.00".to_string()];
+        assert!(book.seed_from_inventory(&inventory, &wanted));
+        assert_eq!(
+            book.records.get("pci:0000:00:08.00").map(String::as_str),
+            Some("enp0s8")
+        );
+        assert!(!book.records.contains_key("pci:0000:00:09.00"));
+        assert!(!book.seed_from_inventory(&inventory, &wanted), "idempotent");
+    }
 
     #[test]
     fn interface_names_precedence_records_then_dump_then_placeholder() {

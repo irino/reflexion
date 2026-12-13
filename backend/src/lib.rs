@@ -14,4 +14,5 @@ pub mod openapi;
 pub mod resources;
 pub mod secrets;
 pub mod store;
+pub mod syncgen;
 pub mod tls;

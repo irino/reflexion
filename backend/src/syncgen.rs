@@ -1,0 +1,2153 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Management-apply request generation (Phase 6 finding F1).
+//!
+//! The fork backend builds a full `sync-device` request set from the
+//! stored device configuration (`deviceLogic/sync.js` queueing the
+//! per-topic `sync` handlers in a fixed order). reflexion's apply
+//! path originally sent only `{version, device, interfaces}`, which
+//! the agent stored as an apply record without touching the data
+//! plane, so no management workflow could configure an edge. This
+//! module is the missing generation step: a pure translation from
+//! the stored shapes (device payload + organization payload + the
+//! generic collections) into the request verbs the agent's
+//! translation layer consumes, in the fork's handler order:
+//! deviceConf, tunnels, mlPolicies, firewallPolicies,
+//! lanNatPolicies, qosPolicies, qosTrafficMap, appIdentification,
+//! applications, deviceNotifications, vrrp — plus the reflexion
+//! extensions whose management bridges were missing (ED-15 link
+//! monitors, ED-16 edge loopbacks, ED-17 healing policies).
+//!
+//! Degradation discipline: a stored shape with no agent translation
+//! is never dropped silently. It either fails generation loudly
+//! (the apply returns an error and no job is queued) or is counted
+//! in `notes`, which ride along in the sync params and are stored
+//! by the agent with the applied configuration.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
+
+use serde_json::{json, Map, Value};
+
+use crate::store::{DeviceRecord, DocRecord, OrganizationRecord, Store};
+
+/// One generated full-sync request set.
+pub struct GeneratedSync {
+    pub requests: Vec<Value>,
+    /// Counted degradations (stored configuration the agent has no
+    /// translation for, disclosed instead of dropped).
+    pub notes: Vec<String>,
+    /// Tunnel documents whose PSK keys were generated during this
+    /// generation and must be persisted, so the other end's apply
+    /// derives the same SAs (the fork writes them back the same
+    /// way). `(tunnel doc id, new payload)`.
+    pub tunnel_key_updates: Vec<(String, Value)>,
+}
+
+struct Ctx {
+    org: OrganizationRecord,
+    device: DeviceRecord,
+    devices: Vec<DeviceRecord>,
+    collections: BTreeMap<&'static str, Vec<DocRecord>>,
+    notes: Vec<String>,
+    tunnel_key_updates: Vec<(String, Value)>,
+}
+
+const COLLECTIONS: &[&str] = &[
+    "pathlabels",
+    "peers",
+    "linkmonitors",
+    "vrrp",
+    "firewallpolicies",
+    "mlpolicies",
+    "qospolicies",
+    "qosTrafficMap",
+    "tunnels",
+    "appidentifications",
+    "notificationsConf",
+    "appstorePurchased",
+];
+
+/// Load the generation context and build the full request set for
+/// one device. Fails loudly on stored configuration that cannot be
+/// translated; the caller must not queue a partial set.
+pub async fn generate(store: &Store, device: &DeviceRecord) -> Result<GeneratedSync, String> {
+    let org = store
+        .get_organization(&device.org_id)
+        .await
+        .map_err(|e| format!("apply: load organization: {e}"))?
+        .ok_or_else(|| format!("apply: organization {} not found", device.org_id))?;
+    let devices = store
+        .list_devices(&device.org_id)
+        .await
+        .map_err(|e| format!("apply: list devices: {e}"))?;
+    let mut collections = BTreeMap::new();
+    for name in COLLECTIONS {
+        let docs = store
+            .list_docs(name, &device.org_id, "")
+            .await
+            .map_err(|e| format!("apply: list {name}: {e}"))?;
+        collections.insert(*name, docs);
+    }
+    let mut ctx = Ctx {
+        org,
+        device: device.clone(),
+        devices,
+        collections,
+        notes: Vec::new(),
+        tunnel_key_updates: Vec::new(),
+    };
+    let requests = ctx.build()?;
+    Ok(GeneratedSync {
+        requests,
+        notes: ctx.notes,
+        tunnel_key_updates: ctx.tunnel_key_updates,
+    })
+}
+
+// ---- small JSON helpers ----
+
+fn obj(v: &Value) -> Option<&Map<String, Value>> {
+    v.as_object()
+}
+
+fn get<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
+    v.get(key).filter(|x| !x.is_null())
+}
+
+fn s(v: &Value, key: &str) -> Option<String> {
+    get(v, key).and_then(Value::as_str).map(str::to_string)
+}
+
+fn b(v: &Value, key: &str) -> Option<bool> {
+    get(v, key).and_then(Value::as_bool)
+}
+
+fn i(v: &Value, key: &str) -> Option<i64> {
+    get(v, key).and_then(|x| {
+        x.as_i64()
+            .or_else(|| x.as_f64().map(|f| f as i64))
+            .or_else(|| x.as_str().and_then(|t| t.trim().parse().ok()))
+    })
+}
+
+fn f(v: &Value, key: &str) -> Option<f64> {
+    get(v, key).and_then(|x| {
+        x.as_f64()
+            .or_else(|| x.as_str().and_then(|t| t.trim().parse().ok()))
+    })
+}
+
+fn arr<'a>(v: &'a Value, key: &str) -> Vec<&'a Value> {
+    get(v, key)
+        .and_then(Value::as_array)
+        .map(|a| a.iter().collect())
+        .unwrap_or_default()
+}
+
+/// A stored reference: a bare id string, or a populated object
+/// carrying `_id`/`id`.
+fn ref_id(v: &Value) -> Option<String> {
+    match v {
+        Value::String(t) if !t.is_empty() => Some(t.clone()),
+        Value::Object(_) => s(v, "_id").or_else(|| s(v, "id")),
+        _ => None,
+    }
+}
+
+fn request(verb: &str, params: Value) -> Value {
+    json!({"entity": "agent", "message": verb, "params": params})
+}
+
+/// `addr`/`addr6` in the stored interface shape is either a CIDR
+/// string or split `IPv4`+`IPv4Mask` fields (the registration
+/// shape). Returns the CIDR string when both halves exist.
+fn cidr_of(iface: &Value, cidr_key: &str, ip_key: &str, mask_key: &str) -> Option<String> {
+    if let Some(c) = s(iface, cidr_key).filter(|c| c.contains('/')) {
+        return Some(c);
+    }
+    match (s(iface, ip_key), get(iface, mask_key)) {
+        (Some(ip), Some(mask)) => {
+            let mask = match mask {
+                Value::String(t) => t.clone(),
+                Value::Number(n) => n.to_string(),
+                _ => return None,
+            };
+            Some(format!("{ip}/{mask}"))
+        }
+        _ => None,
+    }
+}
+
+fn valid_cidr(c: &str) -> bool {
+    match c.split_once('/') {
+        Some((ip, prefix)) => {
+            ip.parse::<IpAddr>().is_ok()
+                && prefix
+                    .parse::<u32>()
+                    .map(|p| p <= if ip.contains(':') { 128 } else { 32 })
+                    .unwrap_or(false)
+        }
+        None => false,
+    }
+}
+
+fn ip_part(cidr: &str) -> &str {
+    cidr.split('/').next().unwrap_or(cidr)
+}
+
+/// Custom routing lines: a newline-joined string (the stored
+/// shape) or an array of strings / `{command}` objects.
+fn custom_lines(v: Option<&Value>) -> Vec<String> {
+    match v {
+        Some(Value::String(t)) => t
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect(),
+        Some(Value::Array(a)) => a
+            .iter()
+            .filter_map(|x| match x {
+                Value::String(t) => Some(t.clone()),
+                _ => s(x, "command"),
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+impl Ctx {
+    fn docs(&self, collection: &str) -> &[DocRecord] {
+        self.collections
+            .get(collection)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    fn find_doc(&self, collection: &str, id: &str) -> Option<&DocRecord> {
+        self.docs(collection).iter().find(|d| d.id == id)
+    }
+
+    fn find_device(&self, id: &str) -> Option<&DeviceRecord> {
+        self.devices.iter().find(|d| {
+            d.id == id
+                || s(&d.payload, "machineId").as_deref() == Some(id)
+                || s(&d.payload, "_id").as_deref() == Some(id)
+        })
+    }
+
+    fn interfaces_of<'a>(&self, device: &'a DeviceRecord) -> Vec<&'a Value> {
+        arr(&device.payload, "interfaces")
+    }
+
+    /// Resolve a path-label reference to `(name, type)`. A bare
+    /// string that is not a known document id is taken as the
+    /// label name itself (the shape some stored configurations
+    /// carry); a 24-hex string that resolves to nothing is a
+    /// dangling reference and fails loudly.
+    fn pathlabel(&self, v: &Value) -> Result<(String, Option<String>), String> {
+        if let Value::Object(_) = v {
+            if let Some(name) = s(v, "name") {
+                return Ok((name, s(v, "type")));
+            }
+        }
+        let id = ref_id(v).ok_or("apply: pathlabel reference without id or name")?;
+        if let Some(doc) = self.find_doc("pathlabels", &id) {
+            let name = s(&doc.payload, "name").unwrap_or_else(|| id.clone());
+            return Ok((name, s(&doc.payload, "type")));
+        }
+        if id.len() == 24 && id.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(format!("apply: pathlabel {id} not found"));
+        }
+        Ok((id, None))
+    }
+
+    fn build(&mut self) -> Result<Vec<Value>, String> {
+        let mut requests = Vec::new();
+        // Fork handler order (deviceLogic/sync.js), with the
+        // reflexion extensions slotted where their dependencies
+        // sit: link monitors after deviceConf (interfaces carry
+        // the monitor reference), healing last.
+        self.device_conf(&mut requests)?;
+        self.link_monitors(&mut requests)?;
+        self.tunnels(&mut requests)?;
+        self.ml_policy(&mut requests)?;
+        self.firewall_policy(&mut requests)?;
+        self.lan_nat_policy(&mut requests)?;
+        self.qos_policy(&mut requests)?;
+        self.qos_traffic_map(&mut requests);
+        self.app_identification(&mut requests)?;
+        self.applications(&mut requests)?;
+        self.notifications(&mut requests);
+        self.vrrp(&mut requests)?;
+        self.healing(&mut requests)?;
+        Ok(requests)
+    }
+}
+
+impl Ctx {
+    /// deviceConf: vxlan-config, switch (bridge) groups,
+    /// interfaces (incl. edge loopbacks), LTE, OSPF, routing
+    /// general/filters/BGP, static routes, DHCP.
+    fn device_conf(&mut self, requests: &mut Vec<Value>) -> Result<(), String> {
+        let device = self.device.clone();
+        let payload = &device.payload;
+
+        // add-vxlan-config: org port, fork default 4789.
+        let vxlan_port = i(&self.org.payload, "vxlanPort")
+            .or_else(|| s(&self.org.payload, "vxlanPort").and_then(|t| t.parse().ok()))
+            .unwrap_or(4789);
+        if !(1..=65535).contains(&vxlan_port) {
+            return Err(format!("apply: vxlanPort {vxlan_port} out of range"));
+        }
+        requests.push(request(
+            "add-vxlan-config",
+            json!({"port": vxlan_port.to_string()}),
+        ));
+
+        let interfaces = self.interfaces_of(&device);
+        let assigned: Vec<&Value> = interfaces
+            .iter()
+            .copied()
+            .filter(|x| b(x, "isAssigned") == Some(true))
+            .collect();
+
+        // add-switch: assigned LAN interfaces sharing one IPv4
+        // CIDR form a bridge group (fork getBridges).
+        let mut bridge_addr: BTreeMap<String, String> = BTreeMap::new();
+        {
+            let mut by_addr: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for iface in &assigned {
+                if s(iface, "type").as_deref() == Some("LAN") {
+                    if let (Some(dev), Some(addr)) = (
+                        s(iface, "devId"),
+                        cidr_of(iface, "addr", "IPv4", "IPv4Mask"),
+                    ) {
+                        by_addr.entry(addr).or_default().push(dev);
+                    }
+                }
+            }
+            for (addr, devs) in by_addr {
+                if devs.len() > 1 {
+                    for dev in devs {
+                        bridge_addr.insert(dev, addr.clone());
+                    }
+                    requests.push(request("add-switch", json!({"addr": addr})));
+                }
+            }
+        }
+
+        // add-interface.
+        let mut built = Vec::new();
+        let mut inferred_type = 0usize;
+        for iface in &assigned {
+            let dev_id = s(iface, "devId").ok_or("apply: assigned interface without devId")?;
+            let mut ty = s(iface, "type").unwrap_or_default();
+            if ty == "NONE" {
+                continue;
+            }
+            if ty.is_empty() {
+                ty = if s(iface, "gateway").is_some() {
+                    "WAN".into()
+                } else {
+                    "LAN".into()
+                };
+                inferred_type += 1;
+            }
+            let dhcp = match get(iface, "dhcp") {
+                Some(Value::Bool(x)) => *x,
+                Some(Value::String(t)) => t == "yes" || t == "true",
+                _ => false,
+            };
+            let addr = cidr_of(iface, "addr", "IPv4", "IPv4Mask");
+            if !dhcp && ty != "TRUNK" {
+                match &addr {
+                    Some(a) if valid_cidr(a) => {}
+                    _ => {
+                        return Err(format!(
+                            "apply: assigned interface {dev_id} has no valid IPv4 CIDR \
+                             (addr/IPv4+IPv4Mask) and is not DHCP"
+                        ))
+                    }
+                }
+            }
+            let addr6 = cidr_of(iface, "addr6", "IPv6", "IPv6Mask");
+            if let Some(a6) = &addr6 {
+                if !valid_cidr(a6) {
+                    return Err(format!(
+                        "apply: interface {dev_id} addr6 {a6} is not a valid CIDR"
+                    ));
+                }
+            }
+            // DIA path labels only (fork buildInterfaces).
+            let mut labels = Vec::new();
+            for pl in arr(iface, "pathlabels") {
+                let (name, kind) = self.pathlabel(pl)?;
+                if kind.as_deref().map(|k| k.eq_ignore_ascii_case("DIA")) != Some(false) {
+                    labels.push(name);
+                }
+            }
+            let mut routing: Vec<Value> = arr(iface, "routing").into_iter().cloned().collect();
+            if routing.is_empty() {
+                if let Some(ospf) = get(iface, "ospf").filter(|o| b(o, "enabled") == Some(true)) {
+                    let mut entry = json!({"protocol": "ospf"});
+                    if let Some(area) = get(ospf, "area") {
+                        entry["area"] = area.clone();
+                    }
+                    if let Some(cost) = get(ospf, "cost") {
+                        entry["cost"] = cost.clone();
+                    }
+                    routing.push(entry);
+                }
+            }
+            let mut entry = json!({
+                "dev_id": dev_id,
+                "dhcp": if dhcp { "yes" } else { "no" },
+                "addr": addr.unwrap_or_default(),
+                "addr6": addr6.unwrap_or_default(),
+                "type": ty,
+                "multilink": {"labels": labels},
+                "deviceType": s(iface, "deviceType").unwrap_or_else(|| "dpdk".into()),
+                "configuration": get(iface, "configuration").cloned().unwrap_or_else(|| json!({})),
+                "routing": routing,
+            });
+            if let Some(ba) = bridge_addr.get(&dev_id) {
+                entry["bridge_addr"] = json!(ba);
+            }
+            if let Some(mtu) = i(iface, "mtu") {
+                entry["mtu"] = json!(mtu);
+            }
+            if let Some(ospf) = get(iface, "ospf") {
+                entry["ospf"] = ospf.clone();
+            }
+            if ty == "WAN" {
+                if let Some(gw) = s(iface, "gateway") {
+                    if gw.parse::<IpAddr>().is_err() {
+                        return Err(format!(
+                            "apply: interface {dev_id} gateway {gw} is not an IP address"
+                        ));
+                    }
+                    entry["gateway"] = json!(gw);
+                }
+                if let Some(metric) = i(iface, "metric") {
+                    entry["metric"] = json!(metric);
+                }
+                entry["useStun"] = json!(b(iface, "useStun").unwrap_or(true));
+                if let Some(mon) = get(iface, "monitorInternet") {
+                    entry["monitorInternet"] = mon.clone();
+                }
+                let dns: Vec<Value> = arr(iface, "dns").into_iter().cloned().collect();
+                if !dns.is_empty() {
+                    entry["dns"] = json!(dns);
+                }
+            }
+            built.push(entry);
+        }
+        if inferred_type > 0 {
+            self.notes.push(format!(
+                "apply: {inferred_type} assigned interface(s) had no stored type; \
+                 inferred WAN (gateway present) or LAN"
+            ));
+        }
+
+        // ED-16 edge loopbacks ride the same add-interface set.
+        let loopbacks = arr(payload, "edgeLoopbacks");
+        if loopbacks.len() > 10 {
+            return Err(format!(
+                "apply: {} edge loopbacks stored, at most 10 exist",
+                loopbacks.len()
+            ));
+        }
+        for (idx, lb) in loopbacks.iter().enumerate() {
+            let ip = s(lb, "ip")
+                .or_else(|| s(lb, "addr"))
+                .ok_or_else(|| format!("apply: edge loopback {idx} without ip"))?;
+            if !valid_cidr(&ip) {
+                return Err(format!(
+                    "apply: edge loopback {idx} ip {ip} is not a valid CIDR"
+                ));
+            }
+            built.push(json!({
+                "dev_id": format!("loopback:{idx}"),
+                "dhcp": "no",
+                "addr": ip,
+                "addr6": "",
+                "type": "LAN",
+                "multilink": {"labels": []},
+                "deviceType": "dpdk",
+                "configuration": {},
+                "routing": arr(lb, "routing").into_iter().cloned().collect::<Vec<_>>(),
+            }));
+        }
+        // One add-interface request per interface (the fork
+        // shape; the agent verb takes a single params object).
+        for entry in built {
+            requests.push(request("add-interface", entry));
+        }
+
+        // add-lte: stored LTE configuration, when present.
+        if let Some(lte) =
+            get(payload, "lte").filter(|v| obj(v).map(|o| !o.is_empty()) == Some(true))
+        {
+            requests.push(request("add-lte", lte.clone()));
+        }
+
+        // add-ospf: `ospf` (fork shape) or `routing.ospf`
+        // (reflexion subresource shape).
+        let ospf_src = get(payload, "ospf").cloned().or_else(|| {
+            get(payload, "routing")
+                .and_then(|r| get(r, "ospf"))
+                .cloned()
+        });
+        if let Some(ospf) = ospf_src {
+            if b(&ospf, "enabled") != Some(false) {
+                requests.push(request(
+                    "add-ospf",
+                    json!({
+                        "routerId": s(&ospf, "routerId").unwrap_or_default(),
+                        "custom": custom_lines(get(&ospf, "custom")),
+                        "redistributeBgp": b(&ospf, "redistributeBgp").unwrap_or(false)
+                            && get(payload, "bgp")
+                                .map(|bgp| {
+                                    b(bgp, "enable") != Some(false)
+                                        && b(bgp, "enabled") != Some(false)
+                                })
+                                .unwrap_or(false),
+                    }),
+                ));
+            }
+        }
+
+        // add-routing-general: advancedRouting custom lines.
+        if let Some(adv) = get(payload, "advancedRouting") {
+            let lines = custom_lines(get(adv, "custom"));
+            if !lines.is_empty() {
+                requests.push(request("add-routing-general", json!({"custom": lines})));
+            }
+        }
+
+        // add-routing-filter: stored routingFilters verbatim
+        // (the agent consumes the stored shape).
+        for filter in arr(payload, "routingFilters") {
+            let rules: Vec<Value> = arr(filter, "rules")
+                .into_iter()
+                .map(|rule| {
+                    json!({
+                        "route": s(rule, "route").unwrap_or_default(),
+                        "action": s(rule, "action").unwrap_or_default(),
+                        "nextHop": s(rule, "nextHop").unwrap_or_default(),
+                        "priority": i(rule, "priority").unwrap_or_default(),
+                        "custom": custom_lines(get(rule, "custom")),
+                    })
+                })
+                .collect();
+            requests.push(request(
+                "add-routing-filter",
+                json!({
+                    "name": s(filter, "name").unwrap_or_default(),
+                    "description": s(filter, "description").unwrap_or_default(),
+                    "rules": rules,
+                }),
+            ));
+        }
+
+        // add-routing-bgp.
+        if let Some(bgp) = get(payload, "bgp")
+            .filter(|v| b(v, "enabled") != Some(false) && b(v, "enable") != Some(false))
+        {
+            let mut neighbors = Vec::new();
+            for n in arr(bgp, "neighbors") {
+                neighbors.push(json!({
+                    "ip": s(n, "ip").unwrap_or_default(),
+                    "remoteAsn": i(n, "remoteASN")
+                        .or_else(|| i(n, "remoteAsn"))
+                        .unwrap_or_default(),
+                    "password": s(n, "password").unwrap_or_default(),
+                    "inboundFilter": s(n, "inboundFilter").unwrap_or_default(),
+                    "outboundFilter": s(n, "outboundFilter").unwrap_or_default(),
+                    "holdInterval": i(bgp, "holdInterval")
+                        .or_else(|| i(n, "holdInterval"))
+                        .unwrap_or_default(),
+                    "keepaliveInterval": i(bgp, "keepaliveInterval")
+                        .or_else(|| i(n, "keepaliveInterval"))
+                        .unwrap_or_default(),
+                    "custom": custom_lines(get(n, "custom")),
+                    "sendCommunity": b(n, "sendCommunity").unwrap_or(false),
+                    "multiHop": i(n, "multiHop").unwrap_or_default(),
+                }));
+            }
+            // Tunnel BGP neighbors (fork addBgpNeighborsIfNeeded,
+            // folded into the sync set): active tunnels whose
+            // advancedOptions routing is bgp.
+            for tunnel in self.active_tunnels() {
+                let adv = get(&tunnel.payload, "advancedOptions");
+                if adv.and_then(|a| s(a, "routing")).as_deref() != Some("bgp") {
+                    continue;
+                }
+                let (remote_ip, remote_asn) = self.tunnel_bgp_neighbor(&tunnel)?;
+                if !neighbors
+                    .iter()
+                    .any(|n: &Value| s(n, "ip").as_deref() == Some(remote_ip.as_str()))
+                {
+                    neighbors.push(json!({
+                        "ip": remote_ip,
+                        "remoteAsn": remote_asn,
+                        "password": "",
+                        "inboundFilter": "",
+                        "outboundFilter": "",
+                        "holdInterval": i(bgp, "holdInterval").unwrap_or_default(),
+                        "keepaliveInterval": i(bgp, "keepaliveInterval").unwrap_or_default(),
+                        "custom": [],
+                        "sendCommunity": false,
+                        "multiHop": 0,
+                    }));
+                }
+            }
+            let mut networks = Vec::new();
+            for iface in &assigned {
+                let routing_bgp = arr(iface, "routing").iter().any(|entry| {
+                    entry.as_str() == Some("BGP") || s(entry, "protocol").as_deref() == Some("bgp")
+                });
+                if routing_bgp
+                    || b(iface, "bgp") == Some(true)
+                    || get(iface, "bgp").map(|v| b(v, "enabled") == Some(true)) == Some(true)
+                {
+                    if let Some(addr) = cidr_of(iface, "addr", "IPv4", "IPv4Mask") {
+                        networks.push(json!({"ipv4": addr}));
+                    }
+                }
+            }
+            requests.push(request(
+                "add-routing-bgp",
+                json!({
+                    "neighbors": neighbors,
+                    "networks": networks,
+                    "routerId": s(bgp, "routerId").unwrap_or_default(),
+                    "localAsn": i(bgp, "localASN")
+                        .or_else(|| i(bgp, "localAsn"))
+                        .unwrap_or_default(),
+                    "redistributeOspf": b(bgp, "redistributeOspf").unwrap_or(false),
+                    "bestPathMultipathRelax": b(bgp, "bestPathMultipathRelax")
+                        .unwrap_or(false),
+                }),
+            ));
+        }
+
+        // add-route: `staticRoutes` (reflexion subresource) or
+        // `staticroutes` (fork shape). Pending routes are
+        // skipped by design in the fork; count them.
+        let mut routes = Vec::new();
+        let mut pending = 0usize;
+        for key in ["staticRoutes", "staticroutes"] {
+            for route in arr(payload, key) {
+                if b(route, "isPending") == Some(true) || b(route, "pending") == Some(true) {
+                    pending += 1;
+                    continue;
+                }
+                let destination = s(route, "destination")
+                    .or_else(|| s(route, "addr"))
+                    .ok_or("apply: static route without destination")?;
+                let gateway = s(route, "gateway")
+                    .or_else(|| s(route, "via"))
+                    .unwrap_or_default();
+                let dev = s(route, "ifname")
+                    .or_else(|| s(route, "dev_id"))
+                    .or_else(|| s(route, "interface"))
+                    .unwrap_or_default();
+                let mut entry = json!({
+                    "addr": destination,
+                    "via": gateway,
+                    "dev_id": dev,
+                    "metric": i(route, "metric").unwrap_or_default(),
+                    "redistributeViaOSPF": b(route, "redistributeViaOSPF").unwrap_or(false),
+                    "redistributeViaBGP": b(route, "redistributeViaBGP").unwrap_or(false),
+                    "onLink": b(route, "onLink").unwrap_or(false),
+                });
+                if let Some(cond) = get(route, "condition") {
+                    entry["condition"] = cond.clone();
+                }
+                routes.push(entry);
+            }
+        }
+        if pending > 0 {
+            self.notes.push(format!(
+                "apply: {pending} pending static route(s) not generated (fork sync skips pending routes)"
+            ));
+        }
+        for route in routes {
+            requests.push(request("add-route", route));
+        }
+
+        // add-dhcp-config.
+        let dhcp_list: Vec<Value> = match get(payload, "dhcp") {
+            Some(Value::Array(a)) => a.clone(),
+            Some(v @ Value::Object(_)) => vec![v.clone()],
+            _ => Vec::new(),
+        };
+        for dhcp in &dhcp_list {
+            if b(dhcp, "enabled") == Some(false) {
+                continue;
+            }
+            let interface = s(dhcp, "interface")
+                .or_else(|| s(dhcp, "devId"))
+                .ok_or("apply: dhcp configuration without interface")?;
+            let mut options: Vec<Value> = arr(dhcp, "options")
+                .into_iter()
+                .map(|o| {
+                    json!({
+                        "option": s(o, "option").unwrap_or_default(),
+                        "value": s(o, "value").unwrap_or_default(),
+                    })
+                })
+                .collect();
+            // Fork: a missing routers option is filled from the
+            // VRRP virtual IP on this interface, when one exists.
+            if !options
+                .iter()
+                .any(|o| s(o, "option").as_deref() == Some("routers"))
+            {
+                if let Some(vip) = self.vrrp_virtual_ip_for(&interface) {
+                    options.push(json!({"option": "routers", "value": vip}));
+                }
+            }
+            let mut entry = json!({
+                "interface": interface,
+                "range_start": s(dhcp, "range_start")
+                    .or_else(|| s(dhcp, "rangeStart"))
+                    .unwrap_or_default(),
+                "range_end": s(dhcp, "range_end")
+                    .or_else(|| s(dhcp, "rangeEnd"))
+                    .unwrap_or_default(),
+                "dns": s(dhcp, "dns").unwrap_or_default(),
+                "options": options,
+                "mac_assign": arr(dhcp, "macAssign")
+                    .into_iter()
+                    .chain(arr(dhcp, "mac_assign"))
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            });
+            if let Some(v) = i(dhcp, "defaultLeaseTime") {
+                entry["defaultLeaseTime"] = json!(v);
+            }
+            if let Some(v) = i(dhcp, "maxLeaseTime") {
+                entry["maxLeaseTime"] = json!(v);
+            }
+            requests.push(request("add-dhcp-config", entry));
+        }
+        Ok(())
+    }
+
+    fn vrrp_virtual_ip_for(&self, dev_id: &str) -> Option<String> {
+        for group in self.docs("vrrp") {
+            for member in arr(&group.payload, "devices") {
+                let dev = get(member, "device").and_then(ref_id);
+                let iface = s(member, "interface").unwrap_or_default();
+                if dev.as_deref() == Some(self.device.id.as_str()) && iface == dev_id {
+                    return s(&group.payload, "virtualIp");
+                }
+            }
+        }
+        None
+    }
+
+    /// ED-15 link monitors: stored definitions referenced by an
+    /// assigned interface's `monitorInternet` string. The stored
+    /// threshold is a success percentage; the agent verb takes a
+    /// required success count out of `attempts`.
+    fn link_monitors(&mut self, requests: &mut Vec<Value>) -> Result<(), String> {
+        let mut wanted: BTreeSet<String> = BTreeSet::new();
+        for iface in self.interfaces_of(&self.device.clone()) {
+            if let Some(id) = s(iface, "monitorInternet") {
+                wanted.insert(id);
+            }
+        }
+        for id in wanted {
+            let doc = self
+                .find_doc("linkmonitors", &id)
+                .ok_or_else(|| format!("apply: link monitor {id} not found"))?
+                .clone();
+            let p = &doc.payload;
+            let attempts = i(p, "attempts").unwrap_or(3).max(1);
+            let percent = f(p, "threshold").unwrap_or(100.0);
+            let required = ((percent / 100.0) * attempts as f64).ceil() as i64;
+            let required = required.clamp(1, attempts);
+            let timeout = i(p, "timeout").unwrap_or(1000);
+            let kind = s(p, "type").unwrap_or_else(|| "icmp".into());
+            let params = match kind.as_str() {
+                "icmp" => {
+                    let servers: Vec<Value> = arr(p, "servers").into_iter().cloned().collect();
+                    if servers.is_empty() {
+                        return Err(format!("apply: link monitor {id} has no servers"));
+                    }
+                    json!({"id": id, "icmp": {
+                        "servers": servers, "timeout": timeout,
+                        "attempts": attempts, "threshold": required,
+                    }})
+                }
+                "http" => {
+                    let urls: Vec<Value> = arr(p, "urls").into_iter().cloned().collect();
+                    if urls.is_empty() {
+                        return Err(format!("apply: link monitor {id} has no urls"));
+                    }
+                    json!({"id": id, "http": {
+                        "urls": urls, "timeout": timeout,
+                        "attempts": attempts, "threshold": required,
+                    }})
+                }
+                other => {
+                    return Err(format!(
+                        "apply: link monitor {id} type {other} has no agent translation"
+                    ))
+                }
+            };
+            requests.push(request("add-link-monitor", params));
+        }
+        Ok(())
+    }
+}
+
+/// Fork `generateTunnelParams(num, tunnelRange)`: the /31
+/// loopback pair, MACs and SA SPIs derived from the tunnel
+/// number.
+fn tunnel_params(
+    num: i64,
+    range: &str,
+) -> Result<(String, String, String, String, i64, i64), String> {
+    if num < 0 {
+        return Err(format!("apply: tunnel num {num} is negative"));
+    }
+    let octets: Vec<&str> = range.split('.').collect();
+    if octets.len() != 4 || octets.iter().any(|o| o.parse::<u8>().is_err()) {
+        return Err(format!("apply: tunnelRange {range} is not an IPv4 address"));
+    }
+    let h = (num % 127 + 1) * 2;
+    let l = num / 127;
+    if l > 255 {
+        return Err(format!(
+            "apply: tunnel num {num} exceeds the tunnelRange space"
+        ));
+    }
+    let ip1 = format!("{}.{}.{l}.{h}", octets[0], octets[1]);
+    let ip2 = format!("{}.{}.{l}.{}", octets[0], octets[1], h + 1);
+    let mac1 = format!("02:00:27:fd:{l:02x}:{h:02x}");
+    let mac2 = format!("02:00:27:fd:{l:02x}:{:02x}", h + 1);
+    Ok((ip1, ip2, mac1, mac2, l * 256 + h, l * 256 + h + 1))
+}
+
+fn random_hex(bytes: usize) -> String {
+    use rand::RngCore;
+    let mut buf = vec![0u8; bytes];
+    rand::thread_rng().fill_bytes(&mut buf);
+    buf.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+impl Ctx {
+    fn active_tunnels(&self) -> Vec<DocRecord> {
+        self.docs("tunnels")
+            .iter()
+            .filter(|t| {
+                b(&t.payload, "isActive") == Some(true)
+                    && b(&t.payload, "isPending") != Some(true)
+                    && (self.tunnel_side(&t.payload) == Some(true)
+                        || self.tunnel_side(&t.payload) == Some(false))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// `Some(true)` when this device is deviceA, `Some(false)`
+    /// for deviceB, `None` when the tunnel does not involve it.
+    fn tunnel_side(&self, tunnel: &Value) -> Option<bool> {
+        let me = |v: Option<&Value>| {
+            v.and_then(ref_id).map(|id| {
+                id == self.device.id
+                    || s(&self.device.payload, "machineId").as_deref() == Some(id.as_str())
+            }) == Some(true)
+        };
+        if me(get(tunnel, "deviceA")) {
+            Some(true)
+        } else if me(get(tunnel, "deviceB")) {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    /// The interface a tunnel end refers to: populated details,
+    /// a populated object, or an id/devId/name into the device's
+    /// stored interfaces.
+    fn tunnel_interface(
+        &self,
+        device: &DeviceRecord,
+        tunnel: &Value,
+        side_a: bool,
+    ) -> Result<Value, String> {
+        let (details_key, ref_key) = if side_a {
+            ("interfaceADetails", "interfaceA")
+        } else {
+            ("interfaceBDetails", "interfaceB")
+        };
+        if let Some(details) = get(tunnel, details_key).filter(|v| v.is_object()) {
+            if s(details, "devId").is_some() {
+                return Ok(details.clone());
+            }
+        }
+        let reference =
+            get(tunnel, ref_key).ok_or_else(|| format!("apply: tunnel without {ref_key}"))?;
+        if reference.is_object() && s(reference, "devId").is_some() {
+            return Ok(reference.clone());
+        }
+        let id = ref_id(reference).ok_or_else(|| format!("apply: tunnel {ref_key} without id"))?;
+        for iface in self.interfaces_of(device) {
+            if s(iface, "_id").as_deref() == Some(id.as_str())
+                || s(iface, "id").as_deref() == Some(id.as_str())
+                || s(iface, "devId").as_deref() == Some(id.as_str())
+                || s(iface, "name").as_deref() == Some(id.as_str())
+            {
+                return Ok(iface.clone());
+            }
+        }
+        Err(format!(
+            "apply: tunnel interface {id} not found on device {}",
+            device.id
+        ))
+    }
+
+    fn tunnel_bgp_neighbor(&self, tunnel: &DocRecord) -> Result<(String, i64), String> {
+        let side_a = self.tunnel_side(&tunnel.payload) == Some(true);
+        let num = i(&tunnel.payload, "num").unwrap_or_default();
+        let range = s(&self.org.payload, "tunnelRange").unwrap_or_else(|| "10.100.0.0".into());
+        let (ip1, ip2, ..) = tunnel_params(num, &range)?;
+        let other_ref = if side_a {
+            get(&tunnel.payload, "deviceB")
+        } else {
+            get(&tunnel.payload, "deviceA")
+        };
+        let other_id = other_ref
+            .and_then(ref_id)
+            .ok_or("apply: bgp tunnel without a remote device")?;
+        let other = self
+            .find_device(&other_id)
+            .ok_or_else(|| format!("apply: tunnel remote device {other_id} not found"))?;
+        let asn = get(&other.payload, "bgp")
+            .and_then(|bgp| i(bgp, "localASN").or_else(|| i(bgp, "localAsn")))
+            .unwrap_or_default();
+        Ok((if side_a { ip2 } else { ip1 }, asn))
+    }
+
+    fn tunnels(&mut self, requests: &mut Vec<Value>) -> Result<(), String> {
+        for tunnel in self.active_tunnels() {
+            requests.push(self.tunnel_request(&tunnel)?);
+        }
+        Ok(())
+    }
+
+    fn tunnel_request(&mut self, tunnel: &DocRecord) -> Result<Value, String> {
+        let p = &tunnel.payload;
+        let side_a = self.tunnel_side(p) == Some(true);
+        let num = i(p, "num").ok_or("apply: active tunnel without num")?;
+        let range = s(&self.org.payload, "tunnelRange").unwrap_or_else(|| "10.100.0.0".into());
+        let (ip1, ip2, mac1, mac2, sa1, sa2) = tunnel_params(num, &range)?;
+        let encryption = s(p, "encryptionMethod")
+            .or_else(|| s(&self.org.payload, "encryptionMethod"))
+            .unwrap_or_else(|| "psk".into());
+        if !["none", "psk", "ikev2"].contains(&encryption.as_str()) {
+            return Err(format!(
+                "apply: tunnel {num} encryptionMethod {encryption} is not supported"
+            ));
+        }
+        let adv = get(p, "advancedOptions")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let routing = s(&adv, "routing").unwrap_or_else(|| "ospf".into());
+        let pathlabel = match get(p, "pathlabel") {
+            Some(v) => Some(self.pathlabel(v)?.0),
+            None => None,
+        };
+        let labels: Vec<Value> = pathlabel
+            .as_ref()
+            .map(|n| vec![json!(n)])
+            .unwrap_or_default();
+        let vxlan_port = i(&self.org.payload, "vxlanPort")
+            .or_else(|| s(&self.org.payload, "vxlanPort").and_then(|t| t.parse().ok()))
+            .unwrap_or(4789);
+
+        let my_iface = self.tunnel_interface(&self.device.clone(), p, side_a)?;
+        let my_dev = s(&my_iface, "devId")
+            .ok_or_else(|| format!("apply: tunnel {num} local interface without devId"))?;
+        let my_ip = s(&my_iface, "IPv4")
+            .or_else(|| {
+                cidr_of(&my_iface, "addr", "IPv4", "IPv4Mask").map(|c| ip_part(&c).to_string())
+            })
+            .ok_or_else(|| format!("apply: tunnel {num} local interface has no IPv4"))?;
+
+        let peer_ref = get(p, "peer").and_then(ref_id);
+        let (dst, dst_port, loopback, remote_bandwidth) = if let Some(peer_id) = peer_ref {
+            if !side_a {
+                return Err(format!(
+                    "apply: peer tunnel {num} names this device as deviceB"
+                ));
+            }
+            let peer = self
+                .find_doc("peers", &peer_id)
+                .ok_or_else(|| format!("apply: tunnel {num} peer {peer_id} not found"))?
+                .clone();
+            let (mtu, mss_base) = tunnel_mtu(&adv, &my_iface, None, &encryption);
+            let mut lb = json!({
+                "addr": format!("{ip1}/31"),
+                "routing": routing,
+                "mtu": mtu,
+                "multilink": {"labels": labels},
+                "urls": arr(&peer.payload, "urls").into_iter().cloned().collect::<Vec<_>>(),
+                "ips": arr(&peer.payload, "ips").into_iter().cloned().collect::<Vec<_>>(),
+            });
+            if s(&adv, "mssClamp").as_deref() != Some("no") {
+                lb["tcp-mss-clamp"] = json!(mss_base - 40);
+            }
+            if let Some(cost) = i(&adv, "ospfCost") {
+                lb["ospf-cost"] = json!(cost);
+            }
+            if let Some(area) = get(&adv, "ospfArea") {
+                lb["ospf-area"] = area.clone();
+            }
+            let dst = s(&peer.payload, "remoteIP")
+                .ok_or_else(|| format!("apply: tunnel {num} peer without remoteIP"))?;
+            (dst, None, ("peer", lb), None)
+        } else {
+            let other_ref = if side_a {
+                get(p, "deviceB")
+            } else {
+                get(p, "deviceA")
+            };
+            let other_id = other_ref
+                .and_then(ref_id)
+                .ok_or_else(|| format!("apply: tunnel {num} without a remote device"))?;
+            let other = self
+                .find_device(&other_id)
+                .ok_or_else(|| format!("apply: tunnel {num} remote device {other_id} not found"))?
+                .clone();
+            let other_iface = self.tunnel_interface(&other, p, !side_a)?;
+            let other_ip = s(&other_iface, "IPv4")
+                .or_else(|| {
+                    cidr_of(&other_iface, "addr", "IPv4", "IPv4Mask")
+                        .map(|c| ip_part(&c).to_string())
+                })
+                .ok_or_else(|| format!("apply: tunnel {num} remote interface has no IPv4"))?;
+            // Fork destination choice: public IPs when both are
+            // present and differ, private otherwise; the STUN
+            // port only when the remote side is not fixed and
+            // the private form is not in use.
+            let my_public = s(&my_iface, "PublicIP");
+            let other_public = s(&other_iface, "PublicIP");
+            let use_private = match (&my_public, &other_public) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            };
+            let dst = if use_private {
+                other_ip
+            } else {
+                other_public.clone().unwrap()
+            };
+            let dst_port = if use_private
+                || b(&other_iface, "useFixedPublicPort") == Some(true)
+                || i(&other_iface, "PublicPort").is_none()
+            {
+                vxlan_port
+            } else {
+                i(&other_iface, "PublicPort").unwrap()
+            };
+            let (mtu, mss_base) = tunnel_mtu(&adv, &my_iface, Some(&other_iface), &encryption);
+            let (my_loop_ip, my_mac) = if side_a { (&ip1, &mac1) } else { (&ip2, &mac2) };
+            let mut lb = json!({
+                "addr": format!("{my_loop_ip}/31"),
+                "mac": my_mac,
+                "mtu": mtu,
+                "routing": routing,
+                "multilink": {"labels": labels},
+            });
+            if s(&adv, "mssClamp").as_deref() != Some("no") {
+                lb["tcp-mss-clamp"] = json!(mss_base - 40);
+            }
+            if let Some(cost) = i(&adv, "ospfCost") {
+                lb["ospf-cost"] = json!(cost);
+            }
+            if let Some(area) = get(&adv, "ospfArea") {
+                lb["ospf-area"] = area.clone();
+            }
+            if routing == "bgp" {
+                let asn = get(&other.payload, "bgp")
+                    .and_then(|bgp| i(bgp, "localASN").or_else(|| i(bgp, "localAsn")));
+                if let Some(asn) = asn {
+                    lb["bgp-remote-asn"] = json!(asn);
+                }
+            }
+            let bandwidth = get(&other_iface, "bandwidthMbps").map(|bw| {
+                json!({
+                    "tx": f(bw, "tx").unwrap_or(100.0),
+                    "rx": f(bw, "rx").unwrap_or(100.0),
+                })
+            });
+            (
+                dst,
+                Some(dst_port),
+                ("loopback-iface", lb),
+                Some(bandwidth.unwrap_or_else(|| json!({"tx": 100, "rx": 100}))),
+            )
+        };
+
+        let mut params = json!({
+            "encryption-mode": encryption,
+            "dev_id": my_dev,
+            "tunnel-id": num,
+            "src": my_ip,
+            "srcPort": vxlan_port.to_string(),
+            "dst": dst,
+        });
+        if let Some(port) = dst_port {
+            params["dstPort"] = json!(port.to_string());
+        }
+        params[loopback.0] = loopback.1;
+        if let Some(bw) = remote_bandwidth {
+            params["remoteBandwidthMbps"] = bw;
+        }
+        if let Some(ns) =
+            get(p, "notificationsSettings").filter(|v| obj(v).map(|o| !o.is_empty()) == Some(true))
+        {
+            params["notificationsSettings"] = ns.clone();
+        }
+
+        match encryption.as_str() {
+            "none" => {}
+            "psk" => {
+                if peer_ref_present(p) {
+                    // Peer PSK tunnels carry their keys on the
+                    // peer document in the fork shape; without
+                    // them there is nothing to translate.
+                    return Err(format!(
+                        "apply: peer tunnel {num} with psk encryption has no stored keys"
+                    ));
+                }
+                let keys = match get(p, "tunnelKeys") {
+                    Some(k)
+                        if ["key1", "key2", "key3", "key4"]
+                            .iter()
+                            .all(|key| s(k, key).is_some()) =>
+                    {
+                        k.clone()
+                    }
+                    _ => {
+                        let keys = json!({
+                            "key1": random_hex(16),
+                            "key2": random_hex(16),
+                            "key3": random_hex(16),
+                            "key4": random_hex(16),
+                        });
+                        let mut payload = p.clone();
+                        payload["tunnelKeys"] = keys.clone();
+                        self.tunnel_key_updates.push((tunnel.id.clone(), payload));
+                        keys
+                    }
+                };
+                let sa_ab = json!({
+                    "spi": sa1,
+                    "crypto-key": s(&keys, "key1").unwrap(),
+                    "integr-key": s(&keys, "key2").unwrap(),
+                    "crypto-alg": "aes-cbc-128",
+                    "integr-alg": "sha-256-128",
+                });
+                let sa_ba = json!({
+                    "spi": sa2,
+                    "crypto-key": s(&keys, "key3").unwrap(),
+                    "integr-key": s(&keys, "key4").unwrap(),
+                    "crypto-alg": "aes-cbc-128",
+                    "integr-alg": "sha-256-128",
+                });
+                params["ipsec"] = if side_a {
+                    json!({"local-sa": sa_ab, "remote-sa": sa_ba})
+                } else {
+                    json!({"local-sa": sa_ba, "remote-sa": sa_ab})
+                };
+            }
+            "ikev2" => {
+                params["ikev2"] = self.ikev2_params(tunnel, side_a, &my_iface)?;
+            }
+            _ => unreachable!(),
+        }
+        Ok(request("add-tunnel", params))
+    }
+
+    fn ikev2_params(
+        &self,
+        tunnel: &DocRecord,
+        side_a: bool,
+        my_iface: &Value,
+    ) -> Result<Value, String> {
+        let p = &tunnel.payload;
+        if let Some(peer_id) = get(p, "peer").and_then(ref_id) {
+            let peer = self
+                .find_doc("peers", &peer_id)
+                .ok_or_else(|| format!("apply: peer {peer_id} not found"))?;
+            let pp = &peer.payload;
+            let mut local_id = s(pp, "localId").unwrap_or_default();
+            if local_id == "Automatic" && s(pp, "idType").as_deref() == Some("ip4-addr") {
+                local_id = s(my_iface, "PublicIP")
+                    .or_else(|| s(my_iface, "IPv4"))
+                    .ok_or("apply: no IP on interface to use as peer local ID")?;
+            }
+            let id_type = |key: &str| match s(pp, key).as_deref() {
+                Some("email") => "rfc822".to_string(),
+                Some(other) => other.to_string(),
+                None => String::new(),
+            };
+            return Ok(json!({
+                "role": "initiator",
+                "mode": "psk",
+                "psk": s(pp, "psk").unwrap_or_default(),
+                "local-device-id-type": id_type("idType"),
+                "local-device-id": local_id,
+                "remote-device-id-type": id_type("remoteIdType"),
+                "remote-device-id": s(pp, "remoteId").unwrap_or_default(),
+                "lifetime": i(pp, "sessionLifeTime").unwrap_or_default(),
+                "ike_lifetime": i(pp, "ikeLifeTime").unwrap_or_default(),
+                "pfs": b(pp, "pfs").unwrap_or(false),
+                "ike": {
+                    "crypto-alg": s(pp, "ikeCryptoAlg").unwrap_or_default(),
+                    "integ-alg": s(pp, "ikeIntegAlg").unwrap_or_default(),
+                    "dh-group": s(pp, "ikeDhGroup").unwrap_or_default(),
+                    "key-size": i(pp, "ikeKeySize").unwrap_or_default(),
+                },
+                "esp": {
+                    "crypto-alg": s(pp, "espCryptoAlg").unwrap_or_default(),
+                    "integ-alg": s(pp, "espIntegAlg").unwrap_or_default(),
+                    "dh-group": "",
+                    "key-size": i(pp, "espKeySize").unwrap_or_default(),
+                },
+                "local-ts": {
+                    "protocol": s(pp, "localProtocol").unwrap_or_default(),
+                    "start-port": s(pp, "localPortRangeStart").unwrap_or_default(),
+                    "end-port": s(pp, "localPortRangeEnd").unwrap_or_default(),
+                    "start-addr": s(pp, "localIpRangeStart").unwrap_or_default(),
+                    "end-addr": s(pp, "localIpRangeEnd").unwrap_or_default(),
+                },
+                "remote-ts": {
+                    "protocol": s(pp, "remoteProtocol").unwrap_or_default(),
+                    "start-port": s(pp, "remotePortRangeStart").unwrap_or_default(),
+                    "end-port": s(pp, "remotePortRangeEnd").unwrap_or_default(),
+                    "start-addr": s(pp, "remoteIpRangeStart").unwrap_or_default(),
+                    "end-addr": s(pp, "remoteIpRangeEnd").unwrap_or_default(),
+                },
+            }));
+        }
+        let other_ref = if side_a {
+            get(p, "deviceB")
+        } else {
+            get(p, "deviceA")
+        };
+        let other_id = other_ref
+            .and_then(ref_id)
+            .ok_or("apply: ikev2 tunnel without a remote device")?;
+        let other = self
+            .find_device(&other_id)
+            .ok_or_else(|| format!("apply: ikev2 remote device {other_id} not found"))?;
+        let remote_machine = s(&other.payload, "machineId").unwrap_or_else(|| other_id.clone());
+        let certificate = get(&other.payload, "IKEv2")
+            .and_then(|v| s(v, "certificate"))
+            .unwrap_or_default();
+        if side_a {
+            Ok(json!({
+                "role": "initiator",
+                "remote-device-id": remote_machine,
+                "lifetime": 3600,
+                "ike_lifetime": 28800,
+                "pfs": true,
+                "ike": {
+                    "crypto-alg": "aes-cbc",
+                    "integ-alg": "hmac-sha2-256-128",
+                    "dh-group": "modp-2048",
+                    "key-size": 256,
+                },
+                "esp": {
+                    "crypto-alg": "aes-cbc",
+                    "integ-alg": "hmac-sha2-256-128",
+                    "dh-group": "ecp-256",
+                    "key-size": 256,
+                },
+                "certificate": certificate,
+            }))
+        } else {
+            Ok(json!({
+                "role": "responder",
+                "remote-device-id": remote_machine,
+                "certificate": certificate,
+            }))
+        }
+    }
+}
+
+fn peer_ref_present(tunnel: &Value) -> bool {
+    get(tunnel, "peer").and_then(ref_id).is_some()
+}
+
+/// Fork tunnel MTU: advancedOptions.mtu, else the smaller
+/// interface MTU minus the encapsulation header (150 encrypted,
+/// 0 for none), clamped to 500..=1500.
+fn tunnel_mtu(adv: &Value, my: &Value, other: Option<&Value>, encryption: &str) -> (i64, i64) {
+    let header = if encryption == "none" { 0 } else { 150 };
+    let min_iface = i(my, "mtu")
+        .unwrap_or(1500)
+        .min(other.and_then(|o| i(o, "mtu")).unwrap_or(1500))
+        - header;
+    // Fork config globalTunnelMtu defaults to 1500.
+    let mtu = i(adv, "mtu").unwrap_or(1500).clamp(500, 1500);
+    (mtu, mtu.min(min_iface))
+}
+
+impl Ctx {
+    /// The device's policy slot (`policies.<kind>` =
+    /// `{policy, status}`); install states generate, anything
+    /// else means the full sync's opening removal stands.
+    fn policy_slot(&self, kind: &str) -> Option<String> {
+        let slot = get(&self.device.payload, "policies").and_then(|p| get(p, kind))?;
+        let status = s(slot, "status").unwrap_or_default();
+        if !status.starts_with("install") {
+            return None;
+        }
+        get(slot, "policy").and_then(ref_id)
+    }
+
+    fn ml_policy(&mut self, requests: &mut Vec<Value>) -> Result<(), String> {
+        let Some(id) = self.policy_slot("multilink") else {
+            return Ok(());
+        };
+        let doc = self
+            .find_doc("mlpolicies", &id)
+            .ok_or_else(|| format!("apply: multilink policy {id} not found"))?
+            .clone();
+        let mut rules = Vec::new();
+        for rule in arr(&doc.payload, "rules") {
+            if b(rule, "enabled") != Some(true) {
+                continue;
+            }
+            rules.push(json!({
+                "id": s(rule, "_id").or_else(|| s(rule, "id")).unwrap_or_default(),
+                "priority": i(rule, "priority").unwrap_or_default(),
+                "classification": get(rule, "classification").cloned().unwrap_or_else(|| json!({})),
+                "apply-on-wan-rx": b(&doc.payload, "applyOnWan").unwrap_or(false),
+                "override-default-route": b(&doc.payload, "overrideDefaultRoute")
+                    .unwrap_or(false),
+                "action": get(rule, "action").cloned().unwrap_or_else(|| json!({})),
+            }));
+        }
+        requests.push(request(
+            "add-multilink-policy",
+            json!({"id": id, "rules": rules}),
+        ));
+        Ok(())
+    }
+
+    /// Device-specific firewall rules in either stored shape:
+    /// `firewallRules` (reflexion) or `firewall.rules` (fork).
+    fn device_firewall_rules(&self) -> Vec<Value> {
+        let mut rules: Vec<Value> = arr(&self.device.payload, "firewallRules")
+            .into_iter()
+            .cloned()
+            .collect();
+        if let Some(fw) = get(&self.device.payload, "firewall") {
+            rules.extend(arr(fw, "rules").into_iter().cloned());
+        }
+        rules
+    }
+
+    fn firewall_policy(&mut self, requests: &mut Vec<Value>) -> Result<(), String> {
+        // Global policy rules shift by +10000 so device-specific
+        // rules evaluate first (fork getFirewallParameters).
+        let mut combined: Vec<(i64, Value, bool)> = Vec::new();
+        let mut policy_id: Option<String> = None;
+        if let Some(id) = self.policy_slot("firewall") {
+            let doc = self
+                .find_doc("firewallpolicies", &id)
+                .ok_or_else(|| format!("apply: firewall policy {id} not found"))?
+                .clone();
+            policy_id = Some(id);
+            for rule in arr(&doc.payload, "rules") {
+                if b(rule, "enabled") == Some(true)
+                    && matches!(
+                        s(rule, "direction").as_deref(),
+                        Some("inbound" | "outbound")
+                    )
+                {
+                    combined.push((
+                        i(rule, "priority").unwrap_or_default() + 10000,
+                        rule.clone(),
+                        false,
+                    ));
+                }
+            }
+        }
+        if b(&self.device.payload, "deviceSpecificRulesEnabled") == Some(true) {
+            for rule in self.device_firewall_rules() {
+                if b(&rule, "enabled") == Some(true)
+                    && matches!(
+                        s(&rule, "direction").as_deref(),
+                        Some("inbound" | "outbound")
+                    )
+                {
+                    combined.push((i(&rule, "priority").unwrap_or_default(), rule, true));
+                }
+            }
+        }
+        if combined.is_empty() {
+            return Ok(());
+        }
+        combined.sort_by_key(|(priority, _, _)| *priority);
+
+        let keep = |src: Option<&Value>, keys: &[&str]| -> Value {
+            let mut out = Map::new();
+            if let Some(src) = src {
+                for key in keys {
+                    if let Some(v) = get(src, key).filter(|v| {
+                        !(v.is_string() && v.as_str() == Some("")
+                            || v.is_array() && v.as_array().map(Vec::is_empty) == Some(true)
+                            || v.is_object() && v.as_object().map(Map::is_empty) == Some(true))
+                    }) {
+                        out.insert(key.to_string(), v.clone());
+                    }
+                }
+            }
+            Value::Object(out)
+        };
+
+        let mut outbound = Vec::new();
+        let mut inbound: Map<String, Value> = Map::new();
+        for (priority, rule, device_specific) in &combined {
+            let classification = get(rule, "classification")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let id = s(rule, "_id").or_else(|| s(rule, "id")).unwrap_or_default();
+            match s(rule, "direction").as_deref() {
+                Some("outbound") => {
+                    let mut class = Map::new();
+                    let source = keep(get(&classification, "source"), &["trafficId", "ipPort"]);
+                    if !source.as_object().map(Map::is_empty).unwrap_or(true) {
+                        class.insert("source".into(), source);
+                    }
+                    let dest = keep(
+                        get(&classification, "destination"),
+                        &["trafficId", "trafficTags", "ipProtoPort"],
+                    );
+                    if !dest.as_object().map(Map::is_empty).unwrap_or(true) {
+                        class.insert("destination".into(), dest);
+                    }
+                    let mut action =
+                        json!({"permit": s(rule, "action").as_deref() == Some("allow")});
+                    let ifaces: Vec<Value> = arr(rule, "interfaces").into_iter().cloned().collect();
+                    if *device_specific && !ifaces.is_empty() {
+                        action["interfaces"] = json!(ifaces);
+                    }
+                    outbound.push(json!({
+                        "id": id,
+                        "priority": priority,
+                        "classification": Value::Object(class),
+                        "action": action,
+                    }));
+                }
+                Some("inbound") => {
+                    let kind = s(rule, "inbound").unwrap_or_else(|| "edgeAccess".into());
+                    let mut class = Map::new();
+                    if kind != "nat1to1" {
+                        let source = keep(get(&classification, "source"), &["trafficId", "ipPort"]);
+                        if !source.as_object().map(Map::is_empty).unwrap_or(true) {
+                            class.insert("source".into(), source);
+                        }
+                    }
+                    let dest_src =
+                        get(&classification, "destination").and_then(|d| get(d, "ipProtoPort"));
+                    let dest_keys: &[&str] = if kind == "nat1to1" {
+                        &["interface"]
+                    } else {
+                        &["interface", "ports", "protocols"]
+                    };
+                    let dest = keep(dest_src, dest_keys);
+                    if !dest.as_object().map(Map::is_empty).unwrap_or(true) {
+                        class.insert("destination".into(), dest);
+                    }
+                    let action = match kind.as_str() {
+                        "nat1to1" => json!({
+                            "internalIP": s(rule, "internalIP").unwrap_or_default(),
+                        }),
+                        "portForward" => json!({
+                            "internalIP": s(rule, "internalIP").unwrap_or_default(),
+                            "internalPortStart": i(rule, "internalPortStart")
+                                .unwrap_or_default(),
+                        }),
+                        _ => json!({
+                            "permit": s(rule, "action").as_deref() == Some("allow"),
+                        }),
+                    };
+                    let bucket = inbound.entry(kind).or_insert_with(|| json!({"rules": []}));
+                    bucket["rules"]
+                        .as_array_mut()
+                        .expect("rules array")
+                        .push(json!({
+                            "id": id,
+                            "priority": priority,
+                            "classification": Value::Object(class),
+                            "action": action,
+                        }));
+                }
+                _ => unreachable!(),
+            }
+        }
+        requests.push(request(
+            "add-firewall-policy",
+            json!({
+                "id": policy_id.unwrap_or_else(|| "device-specific".into()),
+                "outbound": {"rules": outbound},
+                "inbound": Value::Object(inbound),
+            }),
+        ));
+        Ok(())
+    }
+
+    fn lan_nat_policy(&mut self, requests: &mut Vec<Value>) -> Result<(), String> {
+        let mut rules: Vec<Value> = self
+            .device_firewall_rules()
+            .into_iter()
+            .filter(|r| {
+                b(r, "enabled") == Some(true) && s(r, "direction").as_deref() == Some("lanNat")
+            })
+            .collect();
+        rules.sort_by_key(|r| i(r, "priority").unwrap_or_default());
+        if rules.is_empty() {
+            return Ok(());
+        }
+        let mut entries = Vec::new();
+        for rule in &rules {
+            let classification = get(rule, "classification");
+            let source = classification
+                .and_then(|c| get(c, "source"))
+                .and_then(|src| get(src, "lanNat"))
+                .cloned();
+            let destination = classification
+                .and_then(|c| get(c, "destination"))
+                .and_then(|dst| get(dst, "lanNat"))
+                .cloned();
+            match (source, destination) {
+                (Some(source), Some(destination)) => {
+                    entries.push(json!({"source": source, "destination": destination}))
+                }
+                _ => {
+                    return Err(
+                        "apply: lanNat rule without classification source/destination lanNat"
+                            .into(),
+                    )
+                }
+            }
+        }
+        requests.push(request(
+            "add-lan-nat-policy",
+            json!({"nat44-1to1": entries}),
+        ));
+        Ok(())
+    }
+
+    fn qos_policy(&mut self, requests: &mut Vec<Value>) -> Result<(), String> {
+        // Interface-specific policies on assigned WAN interfaces
+        // (fork getQOSParameters collects exactly those).
+        let mut by_policy: BTreeMap<String, Value> = BTreeMap::new();
+        for iface in self.interfaces_of(&self.device.clone()) {
+            if b(iface, "isAssigned") != Some(true) || s(iface, "type").as_deref() != Some("WAN") {
+                continue;
+            }
+            let Some(policy_ref) = get(iface, "qosPolicy") else {
+                continue;
+            };
+            let policy_id = ref_id(policy_ref).ok_or("apply: interface qosPolicy without id")?;
+            let dev_id = s(iface, "devId").unwrap_or_default();
+            if !by_policy.contains_key(&policy_id) {
+                let doc = self
+                    .find_doc("qospolicies", &policy_id)
+                    .ok_or_else(|| format!("apply: qos policy {policy_id} not found"))?
+                    .clone();
+                by_policy.insert(policy_id.clone(), convert_qos(&doc.payload));
+            }
+            by_policy.get_mut(&policy_id).expect("inserted")["interfaces"]
+                .as_array_mut()
+                .expect("interfaces array")
+                .push(json!(dev_id));
+        }
+        if by_policy.is_empty() {
+            if self.policy_slot("qos").is_some() {
+                self.notes.push(
+                    "apply: a device-level qos policy is installed but no assigned WAN \
+                     interface carries a qosPolicy; the fork generation sends interface \
+                     policies only, so nothing was generated"
+                        .into(),
+                );
+            }
+            return Ok(());
+        }
+        let policies: Vec<Value> = by_policy.into_values().collect();
+        requests.push(request("add-qos-policy", json!({"policies": policies})));
+        Ok(())
+    }
+
+    fn qos_traffic_map(&mut self, requests: &mut Vec<Value>) {
+        // Fork getFullTrafficMap: predefined classes with default
+        // queue mapping, stored overrides converted to the agent
+        // queue names. Sent on every full sync.
+        const CLASSES: &[&str] = &[
+            "default",
+            "real-time",
+            "signaling",
+            "telephony",
+            "broadcast-video",
+            "network-control",
+            "oam",
+            "high-throughput",
+            "multimedia-conferencing",
+            "multimedia-streaming",
+            "low-latency",
+        ];
+        let mut map = Map::new();
+        for class in CLASSES {
+            let high = match *class {
+                "real-time" | "telephony" | "low-latency" | "multimedia-conferencing" => {
+                    "realtimeQueue"
+                }
+                "network-control" | "signaling" | "oam" => "controlSignalingQueue",
+                _ => "primeSelectQueue",
+            };
+            map.insert(
+                class.to_string(),
+                json!({
+                    "low": "bestEffortQueue",
+                    "medium": "standardSelectQueue",
+                    "high": high,
+                }),
+            );
+        }
+        if let Some(doc) = self.docs("qosTrafficMap").first() {
+            if let Some(stored) = get(&doc.payload, "trafficMap").and_then(Value::as_object) {
+                for (class, importances) in stored {
+                    let Some(entry) = map.get_mut(class) else {
+                        continue;
+                    };
+                    if let Some(importances) = importances.as_object() {
+                        for (importance, queue) in importances {
+                            if let Some(queue) = queue.as_str() {
+                                entry[importance] = json!(format!("{}Queue", camel(queue)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        requests.push(request("add-qos-traffic-map", Value::Object(map)));
+    }
+
+    fn app_identification(&mut self, requests: &mut Vec<Value>) -> Result<(), String> {
+        let clients = get(&self.device.payload, "appIdentification")
+            .map(|a| arr(a, "clients").len())
+            .unwrap_or(0);
+        if clients == 0 {
+            return Ok(());
+        }
+        let mut applications = Vec::new();
+        for doc in self.docs("appidentifications") {
+            let p = &doc.payload;
+            applications.push(json!({
+                "id": s(p, "id").unwrap_or_else(|| doc.id.clone()),
+                "name": s(p, "name").unwrap_or_default(),
+                "category": s(p, "category").unwrap_or_default(),
+                "serviceClass": s(p, "serviceClass").unwrap_or_default(),
+                "importance": s(p, "importance").unwrap_or_default(),
+                "rules": arr(p, "rules").into_iter().cloned().collect::<Vec<_>>(),
+            }));
+        }
+        requests.push(request(
+            "add-application",
+            json!({"applications": applications}),
+        ));
+        Ok(())
+    }
+
+    fn applications(&mut self, requests: &mut Vec<Value>) -> Result<(), String> {
+        // Stored applications in a sync status become install
+        // tasks. The agent verb params are identifier/name/
+        // applicationParams; a stored entry that cannot supply
+        // an identifier fails loudly instead of vanishing.
+        const SYNC_STATUSES: &[&str] = &[
+            "installed",
+            "installing",
+            "installation failed",
+            "configuration failed",
+        ];
+        for app in arr(&self.device.payload, "applications") {
+            let status = s(app, "status").unwrap_or_default();
+            if !SYNC_STATUSES.contains(&status.as_str()) {
+                continue;
+            }
+            let identifier = s(app, "identifier")
+                .or_else(|| get(app, "app").and_then(|a| s(a, "identifier")))
+                .or_else(|| get(app, "app").and_then(ref_id))
+                .ok_or_else(|| {
+                    format!("apply: application in status {status} without identifier")
+                })?;
+            let name = s(app, "name")
+                .or_else(|| get(app, "app").and_then(|a| s(a, "name")))
+                .unwrap_or_else(|| identifier.clone());
+            let params = get(app, "applicationParams")
+                .or_else(|| get(app, "params"))
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            requests.push(request(
+                "add-app-install",
+                json!({
+                    "identifier": identifier,
+                    "name": name,
+                    "applicationParams": params,
+                }),
+            ));
+        }
+        Ok(())
+    }
+
+    fn notifications(&mut self, requests: &mut Vec<Value>) {
+        // The agent translation layer has no
+        // add-notifications-config verb (sending it fails the
+        // whole set), so stored rules are disclosed by count.
+        let _ = requests;
+        let rules = self
+            .docs("notificationsConf")
+            .first()
+            .map(|doc| arr(&doc.payload, "rules").len())
+            .unwrap_or(0);
+        if rules > 0 {
+            self.notes.push(format!(
+                "apply: {rules} notification rule(s) stored; the agent has no \
+                 add-notifications-config translation, so they were not generated"
+            ));
+        }
+    }
+
+    fn vrrp(&mut self, requests: &mut Vec<Value>) -> Result<(), String> {
+        for group in self.docs("vrrp").to_vec() {
+            for member in arr(&group.payload, "devices") {
+                let dev = get(member, "device").and_then(ref_id);
+                if dev.as_deref() != Some(self.device.id.as_str())
+                    && dev.as_deref() != s(&self.device.payload, "machineId").as_deref()
+                {
+                    continue;
+                }
+                let mut track = Vec::new();
+                for t in arr(member, "trackInterfacesOptional") {
+                    if let Some(dev_id) = t.as_str() {
+                        track.push(json!({"devId": dev_id, "isMandatory": false}));
+                    }
+                }
+                for t in arr(member, "trackInterfacesMandatory") {
+                    if let Some(dev_id) = t.as_str() {
+                        track.push(json!({"devId": dev_id, "isMandatory": true}));
+                    }
+                }
+                requests.push(request(
+                    "add-vrrp-group",
+                    json!({
+                        "virtualRouterId": i(&group.payload, "virtualRouterId")
+                            .unwrap_or_default(),
+                        "virtualIp": s(&group.payload, "virtualIp").unwrap_or_default(),
+                        "preemption": b(&group.payload, "preemption").unwrap_or(false),
+                        "acceptMode": b(&group.payload, "acceptMode").unwrap_or(false),
+                        "priority": i(member, "priority").unwrap_or_default(),
+                        "trackInterfaces": track,
+                        "devId": s(member, "interface").unwrap_or_default(),
+                    }),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// ED-17 healing policies: no stored resource exists yet;
+    /// a device-payload array passes through verbatim.
+    fn healing(&mut self, requests: &mut Vec<Value>) -> Result<(), String> {
+        for policy in arr(&self.device.payload, "healingPolicies") {
+            if !policy.is_object() {
+                return Err("apply: healingPolicies entry is not an object".into());
+            }
+            requests.push(request("add-healing-policy", policy.clone()));
+        }
+        Ok(())
+    }
+}
+
+/// Fork convertParameters: stored QoS policy -> agent shape.
+fn convert_qos(policy: &Value) -> Value {
+    let advanced = b(policy, "advanced").unwrap_or(false);
+    let outbound = get(policy, "outbound")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let dscp = |queue: &Value| -> String {
+        if advanced {
+            s(queue, "dscpRewrite").unwrap_or_else(|| "CS0".into())
+        } else {
+            "CS0".into()
+        }
+    };
+    let realtime = get(&outbound, "realtime")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let mut scheduling = Map::new();
+    scheduling.insert(
+        "realtimeQueue".into(),
+        json!({
+            "bandwidthLimitPercent": f(&realtime, "bandwidthLimitPercent").unwrap_or(0.0),
+            "dscpRewrite": dscp(&realtime),
+        }),
+    );
+    for queue in [
+        "control-signaling",
+        "prime-select",
+        "standard-select",
+        "best-effort",
+    ] {
+        if let Some(stored) = get(&outbound, queue) {
+            scheduling.insert(
+                format!("{}Queue", camel(queue)),
+                json!({
+                    "weight": f(stored, "weight").unwrap_or(0.0),
+                    "dscpRewrite": dscp(stored),
+                }),
+            );
+        }
+    }
+    let policer = get(policy, "inbound")
+        .and_then(|inbound| get(inbound, "policerBandwidthLimitPercent"))
+        .cloned()
+        .unwrap_or_else(|| json!({"high": 100, "medium": 80, "low": 65}));
+    json!({
+        "name": s(policy, "name").unwrap_or_default(),
+        "interfaces": [],
+        "inbound": {"policerBandwidthLimitPercent": {
+            "high": f(&policer, "high").unwrap_or(100.0),
+            "medium": f(&policer, "medium").unwrap_or(80.0),
+            "low": f(&policer, "low").unwrap_or(65.0),
+        }},
+        "outbound": {"scheduling": Value::Object(scheduling)},
+    })
+}
+
+fn camel(kebab: &str) -> String {
+    let mut out = String::new();
+    let mut upper = false;
+    for c in kebab.chars() {
+        if c == '-' {
+            upper = true;
+        } else if upper {
+            out.extend(c.to_uppercase());
+            upper = false;
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::DocRecord;
+
+    async fn seeded_store() -> (Store, DeviceRecord) {
+        let store = Store::connect("sqlite::memory:").await.unwrap();
+        store.init_schema().await.unwrap();
+        store.init_resource_schema().await.unwrap();
+        store.init_device_schema().await.unwrap();
+        store.init_doc_schema().await.unwrap();
+        store
+            .insert_organization(&OrganizationRecord {
+                id: "org1".into(),
+                account_id: "acct1".into(),
+                name: "Fleet".into(),
+                payload: json!({
+                    "name": "Fleet",
+                    "vxlanPort": "4789",
+                    "tunnelRange": "10.100.0.0",
+                    "encryptionMethod": "psk",
+                }),
+            })
+            .await
+            .unwrap();
+        let wan = json!({
+            "_id": "if-wan-a", "devId": "pci:0000:00:08.00", "name": "enp0s8",
+            "type": "WAN", "isAssigned": true, "IPv4": "192.168.1.78",
+            "IPv4Mask": "24", "gateway": "192.168.1.1", "metric": 100,
+            "pathlabels": ["label1"], "qosPolicy": "qos1",
+            "monitorInternet": "mon1", "deviceType": "dpdk", "mtu": 1500,
+        });
+        let lan = json!({
+            "_id": "if-lan-a", "devId": "pci:0000:00:09.00", "name": "enp0s9",
+            "type": "LAN", "isAssigned": true, "IPv4": "192.168.50.1",
+            "IPv4Mask": "24", "addr6": "fd00:50::1/64",
+            "deviceType": "dpdk", "mtu": 1500,
+        });
+        let device = DeviceRecord {
+            id: "dev-a".into(),
+            org_id: "org1".into(),
+            name: "edge-a".into(),
+            payload: json!({
+                "name": "edge-a", "machineId": "machine-a",
+                "interfaces": [wan, lan],
+                "staticRoutes": [{
+                    "destination": "10.20.0.0/16", "gateway": "192.168.50.254",
+                    "ifname": "pci:0000:00:09.00", "metric": 10,
+                }],
+                "ospf": {"routerId": "1.1.1.1", "custom": "redistribute connected"},
+                "dhcp": [{
+                    "interface": "pci:0000:00:09.00",
+                    "range_start": "192.168.50.100", "range_end": "192.168.50.200",
+                    "dns": "192.168.50.1", "options": [],
+                }],
+                "policies": {
+                    "multilink": {"policy": "ml1", "status": "installed"},
+                    "firewall": {"policy": "fw1", "status": "installed"},
+                },
+                "deviceSpecificRulesEnabled": true,
+                "firewallRules": [{
+                    "_id": "r-local", "priority": 5, "enabled": true,
+                    "direction": "outbound", "action": "deny",
+                    "classification": {
+                        "source": {"trafficId": "", "ipPort": {}},
+                        "destination": {"trafficTags": [],
+                                        "ipProtoPort": {"ip": "203.0.113.0/24"}},
+                    },
+                }, {
+                    "_id": "r-lannat", "priority": 6, "enabled": true,
+                    "direction": "lanNat", "action": "allow",
+                    "classification": {
+                        "source": {"lanNat": "192.168.50.0/24"},
+                        "destination": {"lanNat": "10.50.0.0/24"},
+                    },
+                }],
+                "appIdentification": {"clients": ["firewall"]},
+                "edgeLoopbacks": [{"name": "lb0", "ip": "10.99.0.1/32"}],
+            }),
+        };
+        store.insert_device(&device).await.unwrap();
+        store
+            .insert_device(&DeviceRecord {
+                id: "dev-b".into(),
+                org_id: "org1".into(),
+                name: "edge-b".into(),
+                payload: json!({
+                    "name": "edge-b", "machineId": "machine-b",
+                    "interfaces": [{
+                        "_id": "if-wan-b", "devId": "pci:0000:00:08.00",
+                        "name": "enp0s8", "type": "WAN", "isAssigned": true,
+                        "IPv4": "198.51.100.2", "IPv4Mask": "24",
+                        "gateway": "198.51.100.1", "deviceType": "dpdk",
+                    }],
+                }),
+            })
+            .await
+            .unwrap();
+        let docs: Vec<(&str, &str, Value)> = vec![
+            (
+                "pathlabels",
+                "label1",
+                json!({"name": "dia-a", "type": "DIA"}),
+            ),
+            (
+                "linkmonitors",
+                "mon1",
+                json!({"name": "m", "type": "icmp", "servers": ["8.8.8.8"],
+                       "timeout": 1000, "attempts": 4, "threshold": 50}),
+            ),
+            (
+                "tunnels",
+                "tun1",
+                json!({
+                    "num": 1, "isActive": true, "isPending": false,
+                    "deviceA": "dev-a", "deviceB": "dev-b",
+                    "interfaceA": "if-wan-a", "interfaceB": "if-wan-b",
+                    "encryptionMethod": "psk", "pathlabel": "label1",
+                    "advancedOptions": {"routing": "ospf"},
+                }),
+            ),
+            (
+                "mlpolicies",
+                "ml1",
+                json!({
+                    "name": "ml", "applyOnWan": false,
+                    "overrideDefaultRoute": true,
+                    "rules": [{
+                        "_id": "mlr1", "priority": 1, "enabled": true,
+                        "classification": {"prefix": "0.0.0.0/0"},
+                        "action": {"links": [{"labels": ["dia-a"]}],
+                                   "order": "priority", "fallback": "drop"},
+                    }],
+                }),
+            ),
+            (
+                "firewallpolicies",
+                "fw1",
+                json!({
+                    "name": "fw",
+                    "rules": [{
+                        "_id": "r-global", "priority": 1, "enabled": true,
+                        "direction": "outbound", "action": "allow",
+                        "classification": {},
+                    }],
+                }),
+            ),
+            (
+                "qospolicies",
+                "qos1",
+                json!({
+                    "name": "qos", "advanced": false,
+                    "outbound": {
+                        "realtime": {"bandwidthLimitPercent": 30},
+                        "best-effort": {"weight": 10},
+                    },
+                    "inbound": {"policerBandwidthLimitPercent":
+                        {"high": 100, "medium": 80, "low": 65}},
+                    "rules": [],
+                }),
+            ),
+            (
+                "appidentifications",
+                "app1",
+                json!({
+                    "name": "dns", "category": "network",
+                    "serviceClass": "network-control", "importance": "high",
+                    "rules": [{"ip": "8.8.8.8/32", "ports": "53", "protocol": "udp"}],
+                }),
+            ),
+            (
+                "notificationsConf",
+                "notif1",
+                json!({"rules": [{"event": "device-down"}]}),
+            ),
+            (
+                "vrrp",
+                "vrrp1",
+                json!({
+                    "name": "gw", "virtualRouterId": 7,
+                    "virtualIp": "192.168.50.254", "preemption": true,
+                    "acceptMode": false,
+                    "devices": [{
+                        "device": "dev-a", "interface": "pci:0000:00:09.00",
+                        "priority": 200,
+                        "trackInterfacesMandatory": ["pci:0000:00:08.00"],
+                    }],
+                }),
+            ),
+        ];
+        for (collection, id, payload) in docs {
+            store
+                .insert_doc(&DocRecord {
+                    collection: collection.into(),
+                    id: id.into(),
+                    org_id: "org1".into(),
+                    account_id: String::new(),
+                    payload,
+                })
+                .await
+                .unwrap();
+        }
+        (store, device)
+    }
+
+    fn verb<'a>(requests: &'a [Value], name: &str) -> Option<&'a Value> {
+        requests
+            .iter()
+            .find(|r| r["message"].as_str() == Some(name))
+            .map(|r| &r["params"])
+    }
+
+    #[tokio::test]
+    async fn representative_configuration_generates_the_full_set() {
+        let (store, device) = seeded_store().await;
+        let generated = generate(&store, &device).await.unwrap();
+        let verbs: Vec<&str> = generated
+            .requests
+            .iter()
+            .map(|r| r["message"].as_str().unwrap())
+            .collect();
+        for expected in [
+            "add-vxlan-config",
+            "add-interface",
+            "add-link-monitor",
+            "add-tunnel",
+            "add-multilink-policy",
+            "add-firewall-policy",
+            "add-lan-nat-policy",
+            "add-qos-policy",
+            "add-qos-traffic-map",
+            "add-application",
+            "add-vrrp-group",
+            "add-ospf",
+            "add-route",
+            "add-dhcp-config",
+        ] {
+            assert!(verbs.contains(&expected), "missing {expected} in {verbs:?}");
+        }
+        // Interface addressing from the split registration shape.
+        let interfaces: Vec<&Value> = generated
+            .requests
+            .iter()
+            .filter(|r| r["message"].as_str() == Some("add-interface"))
+            .map(|r| &r["params"])
+            .collect();
+        assert_eq!(interfaces.len(), 3);
+        let wan = interfaces[0];
+        assert_eq!(wan["dev_id"], "pci:0000:00:08.00");
+        assert_eq!(wan["addr"], "192.168.1.78/24");
+        assert_eq!(wan["gateway"], "192.168.1.1");
+        assert_eq!(wan["multilink"]["labels"][0], "dia-a");
+        assert_eq!(interfaces[1]["addr6"], "fd00:50::1/64");
+        assert_eq!(interfaces[2]["dev_id"], "loopback:0");
+        // Tunnel: derived /31 pair, PSK SAs, keys to persist.
+        let tunnel = verb(&generated.requests, "add-tunnel").unwrap();
+        assert_eq!(tunnel["tunnel-id"], 1);
+        assert_eq!(tunnel["src"], "192.168.1.78");
+        assert_eq!(tunnel["dst"], "198.51.100.2");
+        assert_eq!(tunnel["loopback-iface"]["addr"], "10.100.0.4/31");
+        assert_eq!(tunnel["ipsec"]["local-sa"]["spi"], 4);
+        assert_eq!(generated.tunnel_key_updates.len(), 1);
+        // Firewall: device rule first, global shifted +10000.
+        let firewall = verb(&generated.requests, "add-firewall-policy").unwrap();
+        let outbound = firewall["outbound"]["rules"].as_array().unwrap();
+        assert_eq!(outbound[0]["id"], "r-local");
+        assert_eq!(outbound[0]["action"]["permit"], false);
+        // Empty string/array/object classification values are
+        // filtered out; the non-empty destination survives.
+        assert_eq!(
+            outbound[0]["classification"],
+            json!({"destination": {"ipProtoPort": {"ip": "203.0.113.0/24"}}})
+        );
+        assert_eq!(outbound[1]["priority"], 10001);
+        // Link monitor threshold: 50% of 4 attempts = 2.
+        let monitor = verb(&generated.requests, "add-link-monitor").unwrap();
+        assert_eq!(monitor["icmp"]["threshold"], 2);
+        // Notifications are disclosed, not dropped or sent.
+        assert!(generated
+            .notes
+            .iter()
+            .any(|note| note.contains("notification rule")));
+        assert!(!verbs.contains(&"add-notifications-config"));
+    }
+
+    #[tokio::test]
+    async fn untranslatable_configuration_fails_loudly() {
+        let (store, mut device) = seeded_store().await;
+        // Assigned interface with no addressing and no DHCP.
+        device.payload["interfaces"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("IPv4");
+        let err = generate(&store, &device).await.err().unwrap();
+        assert!(err.contains("no valid IPv4 CIDR"), "{err}");
+    }
+}

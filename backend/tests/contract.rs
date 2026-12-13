@@ -577,7 +577,9 @@ async fn registration_tokens_are_jwts_and_connect_registers_a_device() {
     assert_eq!(status, reqwest::StatusCode::INTERNAL_SERVER_ERROR);
 
     // The happy path issues a device token and creates an
-    // unapproved device.
+    // unapproved device carrying the normalised real
+    // inventory (F1: management defaults, WAN classification
+    // from the gateway, auto metric).
     let connected: serde_json::Value = http
         .post(format!("{base_url}/api/connect/register"))
         .json(&serde_json::json!({
@@ -585,7 +587,17 @@ async fn registration_tokens_are_jwts_and_connect_registers_a_device() {
             "agent_version": "6.5.1",
             "machine_id": "m-1",
             "machine_name": "edge-x",
-            "interfaces": "[{\"devId\":\"0000:00:00.0\"}]",
+            "ip_list": "192.168.1.78",
+            "interfaces": serde_json::json!([
+                {"devId": "pci:0000:00:08.00", "name": "enp0s8",
+                 "driver": "virtio_net", "MAC": "52:54:00:12:34:56",
+                 "mtu": 1500, "link": "up", "IPv4": "192.168.1.78",
+                 "IPv4Mask": "24", "gateway": "192.168.1.1",
+                 "deviceType": "dpdk"},
+                {"devId": "pci:0000:00:09.00", "name": "enp0s9",
+                 "driver": "virtio_net", "MAC": "52:54:00:12:34:57",
+                 "mtu": 1500, "link": "down", "deviceType": "dpdk"},
+            ]).to_string(),
         }))
         .send()
         .await
@@ -614,6 +626,13 @@ async fn registration_tokens_are_jwts_and_connect_registers_a_device() {
     assert_eq!(devices[0]["name"], "edge-x");
     assert_eq!(devices[0]["isApproved"], false);
     assert_eq!(devices[0]["machineId"], "m-1");
+    let interfaces = devices[0]["interfaces"].as_array().unwrap();
+    assert_eq!(interfaces.len(), 2);
+    assert_eq!(interfaces[0]["name"], "enp0s8");
+    assert_eq!(interfaces[0]["type"], "WAN");
+    assert_eq!(interfaces[0]["isAssigned"], false);
+    assert_eq!(interfaces[0]["metric"], 100);
+    assert_eq!(interfaces[1]["type"], "LAN");
 
     // The version window (agentApiVersion 6.0.0): major 5 or 6
     // passes the gate, 0.1.0 is too low (403), 7.0.0 too high
@@ -1385,7 +1404,7 @@ async fn device_runtime_endpoints_offline() {
             "agent_version": "6.5.1",
             "machine_id": "m-runtime",
             "machine_name": "edge-runtime",
-            "interfaces": "[{\"devId\":\"0000:00:00.0\"},{\"devId\":\"0000:00:01.0\",\"deviceType\":\"lte\"}]",
+            "interfaces": "[{\"devId\":\"pci:0000:00:08.00\"},{\"devId\":\"pci:0000:00:09.00\",\"deviceType\":\"lte\"}]",
         }))
         .send()
         .await
@@ -1468,7 +1487,7 @@ async fn device_runtime_endpoints_offline() {
         .status();
     assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
     let plain: serde_json::Value = get(&format!(
-        "/api/devices/{device_id}/interfaces/0000:00:00.0/status"
+        "/api/devices/{device_id}/interfaces/pci:0000:00:08.00/status"
     ))
     .await
     .unwrap()
@@ -1480,7 +1499,7 @@ async fn device_runtime_endpoints_offline() {
         "Status request is supported for WiFi or LTE interfaces"
     );
     let lte: serde_json::Value = get(&format!(
-        "/api/devices/{device_id}/interfaces/0000:00:01.0/status?getEdgeData=true"
+        "/api/devices/{device_id}/interfaces/pci:0000:00:09.00/status?getEdgeData=true"
     ))
     .await
     .unwrap()
@@ -1506,18 +1525,19 @@ async fn device_runtime_endpoints_offline() {
         .unwrap()
         .status();
     assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
-    let refused: serde_json::Value = action("0000:00:00.0", serde_json::json!({ "op": "reset" }))
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let refused: serde_json::Value =
+        action("pci:0000:00:08.00", serde_json::json!({ "op": "reset" }))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
     assert_eq!(
         refused["error"],
         "You can't perform requested operation for this interface"
     );
     let pin: serde_json::Value = action(
-        "0000:00:01.0",
+        "pci:0000:00:09.00",
         serde_json::json!({ "op": "pin", "params": {} }),
     )
     .await
@@ -1532,7 +1552,7 @@ async fn device_runtime_endpoints_offline() {
     // and the job record waits, task and all, for the
     // device's next connection.
     let reset_response = action(
-        "0000:00:01.0",
+        "pci:0000:00:09.00",
         serde_json::json!({ "op": "reset", "params": {} }),
     )
     .await
@@ -1552,7 +1572,7 @@ async fn device_runtime_endpoints_offline() {
     assert_eq!(job["status"], "pending");
     assert_eq!(job["task"]["entity"], "agent");
     assert_eq!(job["task"]["message"], "reset-lte");
-    assert_eq!(job["task"]["params"]["dev_id"], "0000:00:01.0");
+    assert_eq!(job["task"]["params"]["dev_id"], "pci:0000:00:09.00");
 }
 
 /// The BE-04 parity closures: policy `/meta` install counts

@@ -63,32 +63,56 @@ fn split_cidr(cidr: &str) -> Option<(&str, &str)> {
     cidr.split_once('/')
 }
 
-/// Builds the registration payload's `interfaces` JSON
-/// string and `ip_list` from an interface inventory.
-/// Returns `(interfaces, ip_list, used_fallback)`.
-///
-/// Per usable interface the entry carries `devId`, `name`,
-/// `driver`, `MAC`, `mtu`, `link`, the first IPv4 and IPv6
-/// CIDRs split into address/mask fields, and a `deviceType`
-/// of `vlan` for VLAN devIds, `dpdk` otherwise. No gateway
-/// or metric is sent. `ip_list` is the surviving interfaces'
-/// distinct IPv4 addresses in order (at most four), falling
-/// back to their IPv6 addresses, then to `127.0.0.1`. When
-/// no interface is usable the placeholder pair is returned
-/// with `used_fallback` set; the list is never padded.
-fn registration_interfaces(interfaces: &[sysinfo::InterfaceInfo]) -> (String, String, bool) {
-    let usable = usable_interfaces(interfaces);
-    if usable.is_empty() {
-        return (
-            Value::Array(placeholder_interfaces()).to_string(),
-            "127.0.0.1".to_string(),
-            true,
-        );
+/// Default-route gateways by interface name, parsed from
+/// `/proc/net/route` content (the kernel's IPv4 table; the
+/// gateway column is little-endian hex). The lowest-metric
+/// default route per interface wins. The backend classifies
+/// an interface with a gateway as WAN at registration, as
+/// the fork does, so the report must carry it.
+fn default_gateways(route_table: &str) -> std::collections::HashMap<String, String> {
+    let mut best: std::collections::HashMap<String, (u64, String)> =
+        std::collections::HashMap::new();
+    for line in route_table.lines().skip(1) {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 8 || fields[1] != "00000000" || fields[2] == "00000000" {
+            continue;
+        }
+        let Ok(raw) = u32::from_str_radix(fields[2], 16) else {
+            continue;
+        };
+        let gateway = std::net::Ipv4Addr::from(raw.to_le_bytes()).to_string();
+        let metric: u64 = fields[6].parse().unwrap_or(u64::MAX);
+        let entry = best
+            .entry(fields[0].to_string())
+            .or_insert((u64::MAX, String::new()));
+        if metric < entry.0 {
+            *entry = (metric, gateway);
+        }
     }
+    best.into_iter().map(|(name, (_, gw))| (name, gw)).collect()
+}
+
+fn probe_default_gateways() -> std::collections::HashMap<String, String> {
+    std::fs::read_to_string("/proc/net/route")
+        .map(|table| default_gateways(&table))
+        .unwrap_or_default()
+}
+
+/// One inventory entry per usable interface, in the
+/// registration shape: `devId`, `name`, `driver`, `MAC`,
+/// `mtu`, `link`, the first IPv4 and IPv6 CIDRs split into
+/// address/mask fields, a `deviceType` of `vlan` for VLAN
+/// devIds (`dpdk` otherwise), and the default-route
+/// `gateway` when the interface carries one. Shared by
+/// registration and the `get-device-info` report so the
+/// backend's stored record and the live inventory cannot
+/// diverge in shape (Phase 6 finding F1).
+fn inventory_entries(
+    interfaces: &[sysinfo::InterfaceInfo],
+    gateways: &std::collections::HashMap<String, String>,
+) -> Vec<Value> {
     let mut entries = Vec::new();
-    let mut ipv4_list: Vec<String> = Vec::new();
-    let mut ipv6_list: Vec<String> = Vec::new();
-    for iface in &usable {
+    for iface in usable_interfaces(interfaces) {
         let dev_id = iface.dev_id.as_deref().unwrap_or_default();
         let mut entry = json!({
             "devId": dev_id,
@@ -99,6 +123,9 @@ fn registration_interfaces(interfaces: &[sysinfo::InterfaceInfo]) -> (String, St
             "link": link_of(iface),
             "deviceType": if dev_id.starts_with("vlan.") { "vlan" } else { "dpdk" },
         });
+        if let Some(gateway) = gateways.get(&iface.name) {
+            entry["gateway"] = json!(gateway);
+        }
         let mut ipv4: Option<(&str, &str)> = None;
         let mut ipv6: Option<(&str, &str)> = None;
         for cidr in &iface.addresses {
@@ -112,16 +139,8 @@ fn registration_interfaces(interfaces: &[sysinfo::InterfaceInfo]) -> (String, St
                 if ipv4.is_none() {
                     ipv4 = Some((address, prefix));
                 }
-                if ipv4_list.len() < 4 && !ipv4_list.iter().any(|a| a == address) {
-                    ipv4_list.push(address.to_string());
-                }
-            } else {
-                if ipv6.is_none() {
-                    ipv6 = Some((address, prefix));
-                }
-                if ipv6_list.len() < 4 && !ipv6_list.iter().any(|a| a == address) {
-                    ipv6_list.push(address.to_string());
-                }
+            } else if ipv6.is_none() {
+                ipv6 = Some((address, prefix));
             }
         }
         if let Some((address, prefix)) = ipv4 {
@@ -133,6 +152,56 @@ fn registration_interfaces(interfaces: &[sysinfo::InterfaceInfo]) -> (String, St
             entry["IPv6Mask"] = json!(prefix);
         }
         entries.push(entry);
+    }
+    entries
+}
+
+/// Builds the registration payload's `interfaces` JSON
+/// string and `ip_list` from an interface inventory.
+/// Returns `(interfaces, ip_list, used_fallback)`.
+///
+/// `ip_list` is the surviving interfaces' distinct IPv4
+/// addresses in order (at most four), falling back to their
+/// IPv6 addresses, then to `127.0.0.1`. When no interface
+/// is usable the placeholder pair is returned with
+/// `used_fallback` set; the list is never padded.
+#[cfg(test)]
+fn registration_interfaces(interfaces: &[sysinfo::InterfaceInfo]) -> (String, String, bool) {
+    registration_interfaces_with_gateways(interfaces, &std::collections::HashMap::new())
+}
+
+fn registration_interfaces_with_gateways(
+    interfaces: &[sysinfo::InterfaceInfo],
+    gateways: &std::collections::HashMap<String, String>,
+) -> (String, String, bool) {
+    let usable = usable_interfaces(interfaces);
+    if usable.is_empty() {
+        return (
+            Value::Array(placeholder_interfaces()).to_string(),
+            "127.0.0.1".to_string(),
+            true,
+        );
+    }
+    let entries = inventory_entries(interfaces, gateways);
+    let mut ipv4_list: Vec<String> = Vec::new();
+    let mut ipv6_list: Vec<String> = Vec::new();
+    for iface in &usable {
+        for cidr in &iface.addresses {
+            let Some((address, _prefix)) = split_cidr(cidr) else {
+                continue;
+            };
+            let Ok(parsed) = address.parse::<std::net::IpAddr>() else {
+                continue;
+            };
+            let list = if parsed.is_ipv4() {
+                &mut ipv4_list
+            } else {
+                &mut ipv6_list
+            };
+            if list.len() < 4 && !list.iter().any(|a| a == address) {
+                list.push(address.to_string());
+            }
+        }
     }
     let ip_list = if !ipv4_list.is_empty() {
         ipv4_list.join(", ")
@@ -151,11 +220,25 @@ fn probe_interfaces() -> Vec<sysinfo::InterfaceInfo> {
     sysinfo::gather_interfaces(Path::new("/sys/class/net"), ip_json.as_ref())
 }
 
-/// The interfaces the channel reports for this device
-/// (`get-device-info` / `get-device-stats`): the usable
-/// probed inventory as `(devId, name, link)` triples, or
-/// the placeholder pair when the fallback applies, so the
-/// channel never contradicts the registration payload.
+/// The full inventory the channel reports for this device
+/// (`get-device-info`): the usable probed inventory in the
+/// registration entry shape, or the placeholder pair when
+/// the fallback applies. The backend merges this into the
+/// stored device record, replacing placeholder interfaces
+/// with the real NICs (Phase 6 finding F1).
+fn channel_inventory() -> Vec<Value> {
+    let inventory = probe_interfaces();
+    if usable_interfaces(&inventory).is_empty() {
+        return placeholder_interfaces();
+    }
+    inventory_entries(&inventory, &probe_default_gateways())
+}
+
+/// The interfaces the channel reports for statistics
+/// (`get-device-stats`): the usable probed inventory as
+/// `(devId, name, link)` triples, or the placeholder pair
+/// when the fallback applies, so the channel never
+/// contradicts the registration payload.
 fn channel_interfaces() -> Vec<(String, String, String)> {
     let inventory = probe_interfaces();
     let usable = usable_interfaces(&inventory);
@@ -254,7 +337,8 @@ async fn register_with_inventory(
         Some(id) => id.to_string(),
         None => config.machine_id()?,
     };
-    let (interfaces, ip_list, used_fallback) = registration_interfaces(&inventory);
+    let (interfaces, ip_list, used_fallback) =
+        registration_interfaces_with_gateways(&inventory, &probe_default_gateways());
     if used_fallback && warn_on_fallback {
         eprintln!(
             "warning: no interfaces with a usable devId found; \
@@ -615,11 +699,12 @@ fn sync_report_json(report: &SyncReport) -> Value {
 ///   the sync engine converges the dataplane to it and the
 ///   configuration record advances under a local version
 ///   counter (the Node flow identifies configurations by hash,
-///   the applier by version). A params object without
-///   `requests` is the management backend's apply record
-///   (`{version, device, interfaces}`): it is stored as the
-///   last-pushed configuration, as the Phase 4 applier did,
-///   and interface-level changes arrive as their own jobs.
+///   the applier by version). Since patch 84 a management
+///   apply carries the generated request set (Phase 6
+///   finding F1); a params object without `requests` is a
+///   legacy apply record (`{version, device, interfaces}`),
+///   stored as the last-pushed configuration without touching
+///   the data plane.
 /// - `agent/start-router` / `agent/stop-router` — toggles the
 ///   dummy router state (and fires the applications'
 ///   router hooks).
@@ -703,10 +788,14 @@ fn handle_request_with_apps(
             // the interfaces the device knows about. An empty
             // `reconfig` hash means "no local config change".
             let link_state = crate::linkmonitor::load_link_state(applier.state_dir());
-            let reported: Vec<Value> = channel_interfaces()
-                .iter()
-                .map(|(dev_id, name, link)| {
-                    let mut iface = json!({ "devId": dev_id, "name": name, "link": link });
+            let reported: Vec<Value> = channel_inventory()
+                .into_iter()
+                .map(|mut iface| {
+                    let dev_id = iface
+                        .get("devId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
                     // Link monitoring (ED-15): the
                     // per-interface `internetAccess` the
                     // fork backend normalises to yes/no
@@ -1298,6 +1387,22 @@ mod handler_tests {
         assert_eq!(parsed.as_array().unwrap().len(), 1);
         assert_eq!(parsed[0]["name"], "eth0");
         assert_eq!(ip_list, "10.0.0.2");
+    }
+
+    #[test]
+    fn default_gateways_parse_the_kernel_route_table() {
+        // /proc/net/route: gateway is little-endian hex
+        // (0101A8C0 = 192.168.1.1); lowest metric wins.
+        let table = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n\
+                     enp0s8\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\n\
+                     enp0s8\t00000000\tFE01A8C0\t0003\t0\t0\t200\t00000000\n\
+                     enp0s9\t0032A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\n";
+        let gateways = default_gateways(table);
+        assert_eq!(
+            gateways.get("enp0s8").map(String::as_str),
+            Some("192.168.1.1")
+        );
+        assert!(!gateways.contains_key("enp0s9"));
     }
 
     #[test]
