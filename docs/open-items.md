@@ -352,10 +352,39 @@ guide state table lists `name-book.json` and the
 runbook preflight names the map as the seeding path.
 Verified by agent tests (manual preservation, veth
 seeding + persistence, management refusal). No
-sub-entry passes; count stays 21 parents. F8/F9/F11
-are fixed in code; F10 (device-token rotation) remains
-a maintainer decision, and the tranche-2 legs await
-the VM.
+sub-entry passes; count stays 21 parents.
+Patch 94 (2026-12-13) fixed finding F10 in code, on the
+maintainer's instruction: device-token rotation
+(`POST /api/devices/{id}/rotate-token`, a deliberate
+extra route — the fork has no rotation shape) with
+overlap-until-confirmation semantics. The backend
+generates a pending token (jti-bearing, so rotations
+actually differ), delivers it only over the authenticated
+device channel (immediately when connected, on the next
+connection when offline), and promotes it when the agent
+reconnects with it — that is when the old token stops
+working; old-token connections are refused once delivery
+is acknowledged, a repeat request reuses the pending
+rotation, a delivered-but-unconfirmed rotation re-arms
+while offline, and delivery failure leaves the old token
+working. The agent persists the new identity atomically
+(0600, staged + fsync + rename) before acknowledging and
+reconnects with it; the daemon reloads the identity
+before every attempt. Device documents no longer carry
+`deviceToken`, the generic device update cannot set
+credential fields, and the rotation response carries
+metadata only. Frontend gains a confirm-first rotate
+action; user guide section 5.6 and the runbook evidence
+section document the procedure and the explicit overlap
+price (a leaked old token stays usable until completion;
+unapprove/delete to cut it off at once). Verified by
+backend contract tests (offline pending, idempotence,
+auth, no token leakage, PUT cannot set credentials),
+agent handler/config tests, and an agent e2e covering
+connected and offline rotation with old-token refusal.
+No sub-entry passes; count stays 21 parents. F8–F11 are
+fixed in code; actually rotating the tranche-1-exposed
+VM token and the tranche-2 legs await the VM.
 
 ---
 

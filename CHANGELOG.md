@@ -55,6 +55,26 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Added
 
+- **Device-token rotation** (patch 94, Phase 6 finding
+  F10): `POST /api/devices/{id}/rotate-token` (a
+  reflexion-native operation; the fork has none) rotates
+  a device's channel token without deleting the device.
+  The backend generates a pending token and delivers it
+  only over the authenticated device channel —
+  immediately when connected, on the next connection
+  when offline — the agent persists it atomically and
+  reconnects with it, and that reconnect is when the old
+  token stops working. Until completion the old token
+  remains usable (the documented overlap; unapprove or
+  delete to cut it off at once). Device documents no
+  longer carry `deviceToken`, the generic device update
+  cannot set credential fields, and the rotation
+  response carries metadata only. The frontend device
+  screen gains a confirm-first rotate action; see user
+  guide section 5.6. Verified by contract, agent, and
+  end-to-end tests (connected and offline rotation,
+  old-token refusal); rotating the live VM device is
+  tranche-2 work.
 - **Name-book safety + explicit interface map** (patch
   93, Phase 6 finding F11): kernel-family inventory
   auto-seeding now only fills absent name-book records

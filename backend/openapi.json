@@ -2914,6 +2914,49 @@
         ]
       }
     },
+    "/devices/{id}/rotate-token": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Free-form JSON document (see src/openapi.rs)"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "No or invalid auth token"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Free-form document operation (see src/openapi.rs)",
+        "tags": [
+          "devices"
+        ]
+      }
+    },
     "/devices/{id}/routes": {
       "get": {
         "parameters": [

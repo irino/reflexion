@@ -318,6 +318,186 @@ async fn agent_registers_connects_and_applies() {
     wait_for_device_flag(&http, &base_url, &jwt, &device_id, "isConnected", false).await;
 }
 
+/// F10 end to end: rotation while connected (delivery over
+/// the live channel, agent persists + reconnects, old token
+/// refused afterwards) and rotation while offline (pending
+/// until the next connection, then delivered the same way).
+#[tokio::test]
+async fn device_token_rotation_connected_and_offline() {
+    let (base_url, mailer, _state) = start().await;
+    let http = reqwest::Client::new();
+    let (jwt, org_id) = user_and_org(&http, &base_url, &mailer).await;
+    let created: serde_json::Value = http
+        .post(format!("{base_url}/api/tokens"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({ "name": "fleet", "org": org_id }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let registration_token = created["token"].as_str().unwrap().to_string();
+    let state_dir = tempfile::tempdir().unwrap();
+    let agent_config = AgentConfig {
+        server: base_url.clone(),
+        machine_name: "e2e-rotate".to_string(),
+        state_dir: state_dir.path().to_path_buf(),
+        machine_id_override: None,
+    };
+    let identity = reflexion_agent::client::register(&agent_config, &registration_token)
+        .await
+        .expect("agent registration succeeds");
+    let old_token = identity.device_token.clone();
+    let devices: serde_json::Value = http
+        .get(format!("{base_url}/api/devices"))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let device_id = devices[0]["_id"].as_str().unwrap().to_string();
+    assert!(
+        devices[0].get("deviceToken").is_none(),
+        "credential scrubbed"
+    );
+    http.put(format!("{base_url}/api/devices/{device_id}"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({ "isApproved": true }))
+        .send()
+        .await
+        .unwrap();
+
+    // The daemon loop in miniature: reconnect, reloading
+    // the identity from disk after a rotation.
+    fn spawn_agent(
+        config: AgentConfig,
+        mut identity: reflexion_agent::config::Identity,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let engine = SyncEngine::new(&config.state_dir).unwrap();
+            loop {
+                match reflexion_agent::client::run(&config, &identity, &engine, None, None).await {
+                    Err(err) if err.to_string() == reflexion_agent::client::TOKEN_ROTATED => {
+                        identity = reflexion_agent::config::Identity::load(&config.state_dir)
+                            .unwrap()
+                            .expect("rotated identity persisted");
+                    }
+                    _ => break,
+                }
+            }
+        })
+    }
+    async fn wait_rotation_completed(
+        http: &reqwest::Client,
+        base_url: &str,
+        jwt: &str,
+        device_id: &str,
+        rotation_id: &str,
+    ) {
+        let mut last = serde_json::Value::Null;
+        for _ in 0..50 {
+            let device: serde_json::Value = http
+                .get(format!("{base_url}/api/devices/{device_id}"))
+                .bearer_auth(jwt)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            last = device.clone();
+            if device["tokenRotationLast"]["id"] == rotation_id
+                && device["tokenRotationLast"]["status"] == "completed"
+                && device["isConnected"] == true
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        panic!("rotation {rotation_id} did not complete: {last}");
+    }
+
+    let agent_task = spawn_agent(agent_config.clone(), identity.clone());
+    wait_for_device_flag(&http, &base_url, &jwt, &device_id, "isConnected", true).await;
+
+    // Rotate while connected.
+    let response = http
+        .post(format!("{base_url}/api/devices/{device_id}/rotate-token"))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::ACCEPTED);
+    let body = response.text().await.unwrap();
+    let outcome: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(
+        matches!(outcome["status"].as_str(), Some("delivered" | "completed")),
+        "{outcome}"
+    );
+    let rotation_id = outcome["rotationId"].as_str().unwrap().to_string();
+    wait_rotation_completed(&http, &base_url, &jwt, &device_id, &rotation_id).await;
+    let rotated = reflexion_agent::config::Identity::load(state_dir.path())
+        .unwrap()
+        .unwrap();
+    assert_ne!(rotated.device_token, old_token);
+    assert!(!body.contains(&old_token), "old token leaked");
+    assert!(!body.contains(&rotated.device_token), "new token leaked");
+
+    // The old token no longer opens the channel.
+    let engine = SyncEngine::new(state_dir.path()).unwrap();
+    let refused = reflexion_agent::client::run(&agent_config, &identity, &engine, None, None).await;
+    assert!(refused.is_err(), "old token must be refused after rotation");
+
+    // The channel still works for management operations.
+    let applied: serde_json::Value = http
+        .post(format!("{base_url}/api/devices/{device_id}/apply"))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(applied["configVersion"], 1);
+
+    // Rotate while offline: pending, old (current) token
+    // untouched until the device reconnects.
+    agent_task.abort();
+    wait_for_device_flag(&http, &base_url, &jwt, &device_id, "isConnected", false).await;
+    let outcome: serde_json::Value = http
+        .post(format!("{base_url}/api/devices/{device_id}/rotate-token"))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(outcome["status"], "pending");
+    assert_eq!(outcome["connected"], false);
+    let rotation_id = outcome["rotationId"].as_str().unwrap().to_string();
+    let before = reflexion_agent::config::Identity::load(state_dir.path())
+        .unwrap()
+        .unwrap();
+    assert_eq!(before.device_token, rotated.device_token);
+
+    // Reconnecting with the current token delivers the
+    // pending rotation; the agent reconnects with the new
+    // token and the previous one is refused from then on.
+    let agent_task = spawn_agent(agent_config.clone(), before.clone());
+    wait_rotation_completed(&http, &base_url, &jwt, &device_id, &rotation_id).await;
+    let rotated_again = reflexion_agent::config::Identity::load(state_dir.path())
+        .unwrap()
+        .unwrap();
+    assert_ne!(rotated_again.device_token, before.device_token);
+    let refused = reflexion_agent::client::run(&agent_config, &before, &engine, None, None).await;
+    assert!(refused.is_err(), "superseded token must be refused");
+    agent_task.abort();
+}
+
 /// A reset queued while the device is disconnected is
 /// delivered when the agent connects (BE-04 (f): the fork's
 /// broker-queued LTE reset).

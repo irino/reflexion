@@ -1132,9 +1132,28 @@ pub async fn delete_token(
     Ok(StatusCode::OK.into_response())
 }
 
+/// Removes credential material from a device payload
+/// before it leaves through the management API (F10): the
+/// current `deviceToken` and any pending rotation token.
+/// The fork returns `deviceToken` in device documents;
+/// reflexion deliberately does not — the token's only
+/// management-side appearance is the explicit
+/// `recoveryInfo` endpoint, and a rotation's new token
+/// travels only over the device channel. Rotation
+/// metadata (id, status, timestamps) stays visible.
+pub(crate) fn scrub_device_credentials(doc: &mut Value) {
+    if let Some(obj) = doc.as_object_mut() {
+        obj.remove("deviceToken");
+        if let Some(rotation) = obj.get_mut("tokenRotation").and_then(Value::as_object_mut) {
+            rotation.remove("pendingToken");
+        }
+    }
+}
+
 /// Renders a device document (`_id`, `name`, `org`, payload).
 fn device_doc(device: &crate::store::DeviceRecord) -> Value {
     let mut doc = device.payload.clone();
+    scrub_device_credentials(&mut doc);
     if let Some(obj) = doc.as_object_mut() {
         obj.insert("_id".to_string(), json!(device.id));
         obj.insert("name".to_string(), json!(device.name));
@@ -1211,6 +1230,17 @@ pub async fn update_device(
     let mut device = visible_device(&state, &user, &id).await?;
     if let (Some(doc), Some(patch)) = (device.payload.as_object_mut(), body.as_object()) {
         for (key, value) in patch {
+            // Credential fields are server-owned (the fork
+            // deletes `deviceToken` from PUT bodies too):
+            // rotation goes through
+            // `POST /api/devices/{id}/rotate-token`, never a
+            // generic merge (F10).
+            if matches!(
+                key.as_str(),
+                "deviceToken" | "tokenRotation" | "tokenRotationLast"
+            ) {
+                continue;
+            }
             doc.insert(key.clone(), value.clone());
         }
     }
@@ -1386,8 +1416,61 @@ pub async fn apply_device(
     Ok(Json(device_doc(&device)).into_response())
 }
 
+/// `POST /api/devices/{id}/rotate-token` — rotates the
+/// device's channel token (F10; a reflexion-native
+/// operation, the fork has none). The new token is
+/// generated server-side and delivered only over the
+/// authenticated device channel; this response carries
+/// rotation metadata, never a token value. Answers 202:
+/// `pending` while the device has not acknowledged (an
+/// offline device keeps its old token until it reconnects
+/// and receives the rotation), `delivered` once the agent
+/// persisted the new token and is reconnecting with it,
+/// `completed` when that reconnect already landed. See
+/// `crate::device_api::request_token_rotation` for the
+/// full semantics.
+pub async fn rotate_device_token(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let user = current_user(&state, &headers).await?;
+    let device = visible_device(&state, &user, &id).await?;
+    let outcome = crate::device_api::request_token_rotation(&state, &user, &device)
+        .await
+        .map_err(|message| api_error(StatusCode::CONFLICT, &message))?;
+    let message = match outcome.status.as_str() {
+        "completed" => "Device token rotated; the old token no longer works.",
+        "delivered" => {
+            "New device token delivered; the agent is reconnecting with it, \
+             after which the old token stops working."
+        }
+        _ if outcome.connected => {
+            "Token rotation is pending; delivery did not complete and will \
+             retry on the next connection. The old token still works."
+        }
+        _ => {
+            "Token rotation is pending until the device next connects. \
+             The old token still works until then; unapprove or delete \
+             the device to cut it off immediately."
+        }
+    };
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "deviceId": device.id,
+            "rotationId": outcome.id,
+            "status": outcome.status,
+            "connected": outcome.connected,
+            "deliveryError": outcome.delivery_error,
+            "message": message,
+        })),
+    )
+        .into_response())
+}
+
 /// Current UTC time as an ISO-8601 string (seconds precision).
-fn iso_now() -> String {
+pub(crate) fn iso_now() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())

@@ -46,15 +46,17 @@ spec without revisiting this document fails the suite.
 | Set | Operations | Paths |
 |---|---|---|
 | Golden master | 155 | 100 |
-| Rust backend | 157 | 102 (102 `.route()` calls) |
+| Rust backend | 158 | 103 (103 `.route()` calls) |
 
 **Golden-master operations with no backend route: none.** All
 155 spec operations are served, with matching method coverage.
 
-**Backend operations outside the golden master: two**, both
+**Backend operations outside the golden master: three**, all
 deliberate (see below). The BE-07 entry's earlier estimate of
 "four non-golden routes" resolves, under mechanical counting, to
-these two operations on two paths.
+the two agent-facing operations; the third is the
+reflexion-native device-token rotation added by patch 94
+(Phase 6 finding F10), which has no fork equivalent.
 
 ## Delta table
 
@@ -63,8 +65,9 @@ these two operations on two paths.
 | *(none)* | in the golden master, not served | — |
 | `POST /api/connect/register` | served, not in the golden master | **Deliberate extra — kept.** Device registration (Phase 4): the agent presents its organization token here and receives its device identity. The golden master derives from the fork's user-facing fleximanage OpenAPI; the connect surface is agent-facing and was never part of it. The endpoint's behaviour was source- and live-verified in Phase 4 (see the resolved appendix of `docs/open-items.md`). |
 | `GET /{machine_id}` | served, not in the golden master | **Deliberate extra — kept.** The device WebSocket channel the agent connects to after registration. Agent-facing for the same reason as above; declared outside `/api` because the channel URL is issued per device at registration time. |
+| `POST /api/devices/{id}/rotate-token` | served, not in the golden master | **Deliberate extra — kept.** Device-token rotation (patch 94, Phase 6 finding F10): the fork has no rotation path at all, so a leaked device token stayed valid until the device was deleted. The response carries rotation metadata only; the new token travels over the device channel. |
 
-Both extras are allowlisted in the audit test
+All three extras are allowlisted in the audit test
 (`DELIBERATE_EXTRAS`). Serving any further operation outside
 the golden master fails the test until the extra is documented
 here and added to that list; losing any golden-master operation
@@ -74,7 +77,7 @@ fails it immediately.
 
 Set equality is about the route table: that every specified
 operation exists, under the specified method, and nothing
-unspecified is served beyond the two extras above. Response
+unspecified is served beyond the three extras above. Response
 shapes and per-operation behaviour are covered separately — by
 the contract tests (`backend/tests/contract.rs`), the agent
 end-to-end test (`backend/tests/agent_e2e.rs`), and the

@@ -47,6 +47,11 @@ struct ConnectionHandle {
 #[derive(Default)]
 pub struct ChannelRegistry {
     connections: Mutex<HashMap<String, Arc<ConnectionHandle>>>,
+    /// Serializes device-token rotation transitions
+    /// (request, delivery, promotion on reconnect) so two
+    /// concurrent rotations cannot strand an agent with a
+    /// superseded pending token (Phase 6 finding F10).
+    rotation_lock: tokio::sync::Mutex<()>,
 }
 
 impl ChannelRegistry {
@@ -64,9 +69,18 @@ impl ChannelRegistry {
         }
     }
 
-    fn unregister(&self, machine_id: &str) {
+    fn unregister(&self, machine_id: &str, handle: &Arc<ConnectionHandle>) {
         if let Ok(mut map) = self.connections.lock() {
-            map.remove(machine_id);
+            // Only the session that registered this handle may
+            // remove it: after a token rotation the agent
+            // reconnects immediately, and the old socket's
+            // teardown must not unregister the new session.
+            if map
+                .get(machine_id)
+                .is_some_and(|current| Arc::ptr_eq(current, handle))
+            {
+                map.remove(machine_id);
+            }
         }
     }
 
@@ -106,6 +120,344 @@ impl ChannelRegistry {
             }
         }
     }
+}
+
+/// Outcome of a device-token rotation request (F10). Carries
+/// no token value: the new token travels only over the
+/// authenticated device channel.
+pub(crate) struct TokenRotationOutcome {
+    /// Rotation identifier (also sent to the agent).
+    pub id: String,
+    /// `pending` (not yet acknowledged by the agent),
+    /// `delivered` (agent persisted it and is reconnecting),
+    /// or `completed` (agent reconnected with it).
+    pub status: String,
+    /// Whether the device held a channel when answered.
+    pub connected: bool,
+    /// Why an immediate delivery attempt failed, when it did;
+    /// the rotation stays pending for the next connection.
+    pub delivery_error: Option<String>,
+}
+
+/// The pending rotation object on a device payload, if any.
+fn pending_rotation(device: &DeviceRecord) -> Option<&Value> {
+    device.payload.get("tokenRotation").filter(|rotation| {
+        rotation
+            .get("pendingToken")
+            .and_then(Value::as_str)
+            .is_some_and(|token| !token.is_empty())
+    })
+}
+
+/// Constant-time token comparison (lengths are not secret:
+/// both sides are JWTs of a known shape).
+fn token_eq(stored: Option<&str>, presented: &str) -> bool {
+    let Some(stored) = stored else {
+        return false;
+    };
+    stored.len() == presented.len()
+        && stored
+            .bytes()
+            .zip(presented.bytes())
+            .fold(0_u8, |acc, (a, b)| acc | (a ^ b))
+            == 0
+}
+
+/// Requests a device-token rotation (F10; the fork has no
+/// rotation shape, so this is a reflexion-native operation,
+/// recorded as a deliberate extra route).
+///
+/// Semantics — overlap until confirmation, never a brick:
+/// a fresh token is generated server-side and stored as
+/// *pending* beside the current one. The current token
+/// stays valid while the rotation is pending, so an offline
+/// device is not stranded: delivery happens over its
+/// existing authenticated channel when connected, otherwise
+/// on its next connection. The agent persists the new
+/// token atomically, acknowledges, and reconnects with it;
+/// that reconnect *promotes* the pending token and the old
+/// one stops working. Once delivery is acknowledged, new
+/// connections presenting the old token are refused. A
+/// repeated request while a rotation is pending reuses the
+/// same pending token (superseding it could strand an agent
+/// that already persisted it); a delivered-but-unconfirmed
+/// rotation on an offline device is re-armed to pending so
+/// the operator can recover a device that lost the new
+/// identity before reconnecting. The price of the overlap
+/// is explicit: until confirmation, a leaked old token
+/// remains usable — an operator who cannot accept that
+/// window unapproves or deletes the device instead.
+pub(crate) async fn request_token_rotation(
+    state: &AppState,
+    user: &crate::store::UserRecord,
+    device: &DeviceRecord,
+) -> Result<TokenRotationOutcome, String> {
+    let _guard = state.channels.rotation_lock.lock().await;
+    // Reload under the lock: the caller's copy may predate a
+    // concurrent transition.
+    let mut device = state
+        .store
+        .get_device(&device.id)
+        .await
+        .map_err(|err| err.to_string())?
+        .ok_or("Device not found")?;
+    let machine_id = device
+        .payload
+        .get("machineId")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if machine_id.is_empty() {
+        return Err("device has no machine id".to_string());
+    }
+    if device
+        .payload
+        .get("deviceToken")
+        .and_then(Value::as_str)
+        .is_none_or(|token| token.is_empty())
+    {
+        return Err("device has no current token to rotate".to_string());
+    }
+    let connected = state.channels.is_connected(&machine_id);
+    if let Some(rotation) = pending_rotation(&device).cloned() {
+        let id = rotation
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let status = rotation
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("pending")
+            .to_string();
+        if status == "delivered" && !connected {
+            // Re-arm: the agent acknowledged but never
+            // reconnected (identity lost, host rebuilt).
+            // The same pending token is delivered again on
+            // the next old-token connection.
+            if let Some(obj) = device
+                .payload
+                .get_mut("tokenRotation")
+                .and_then(Value::as_object_mut)
+            {
+                obj.insert("status".to_string(), json!("pending"));
+            }
+            state
+                .store
+                .update_device(&device)
+                .await
+                .map_err(|err| err.to_string())?;
+            eprintln!(
+                "[device-token] rotation re-armed device={} rotation={id} by={}",
+                device.id, user.username
+            );
+            return Ok(TokenRotationOutcome {
+                id,
+                status: "pending".to_string(),
+                connected,
+                delivery_error: None,
+            });
+        }
+        if status == "pending" && connected {
+            return deliver_pending_rotation(state, &device.id).await;
+        }
+        return Ok(TokenRotationOutcome {
+            id,
+            status,
+            connected,
+            delivery_error: None,
+        });
+    }
+    let rotation_id = auth::new_id();
+    // The jti makes every issued token distinct even though
+    // the fork's claims (machine_id, machine_name) repeat;
+    // the channel compares the stored string, so the extra
+    // claim is invisible to the fork's protocol.
+    let new_token = auth::sign_device_claims(
+        &device_secret(&state.config),
+        &json!({
+            "machine_id": machine_id,
+            "machine_name": device.name,
+            "jti": auth::new_id(),
+        }),
+    )
+    .map_err(|_| "Token signing failed".to_string())?;
+    if let Some(obj) = device.payload.as_object_mut() {
+        obj.insert(
+            "tokenRotation".to_string(),
+            json!({
+                "id": rotation_id,
+                "status": "pending",
+                "pendingToken": new_token,
+                "requestedAt": crate::resources::iso_now(),
+                "requestedBy": user.username,
+            }),
+        );
+    }
+    state
+        .store
+        .update_device(&device)
+        .await
+        .map_err(|err| err.to_string())?;
+    eprintln!(
+        "[device-token] rotation requested device={} rotation={rotation_id} by={} connected={connected}",
+        device.id, user.username
+    );
+    if connected {
+        return deliver_pending_rotation(state, &device.id).await;
+    }
+    Ok(TokenRotationOutcome {
+        id: rotation_id,
+        status: "pending".to_string(),
+        connected,
+        delivery_error: None,
+    })
+}
+
+/// Delivers the pending rotation over the device's live
+/// channel. The caller holds the rotation lock. On the
+/// agent's acknowledgement the rotation becomes `delivered`
+/// (old-token connections refused from then on); on any
+/// failure it stays `pending` with the reason recorded, and
+/// the old token keeps working — a failed delivery never
+/// bricks the device.
+async fn deliver_pending_rotation(
+    state: &AppState,
+    device_id: &str,
+) -> Result<TokenRotationOutcome, String> {
+    let device = state
+        .store
+        .get_device(device_id)
+        .await
+        .map_err(|err| err.to_string())?
+        .ok_or("Device not found")?;
+    let Some(rotation) = pending_rotation(&device).cloned() else {
+        // Promoted between the caller's check and here.
+        let id = device
+            .payload
+            .get("tokenRotationLast")
+            .and_then(|last| last.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        return Ok(TokenRotationOutcome {
+            id,
+            status: "completed".to_string(),
+            connected: true,
+            delivery_error: None,
+        });
+    };
+    let rotation_id = rotation
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let machine_id = device
+        .payload
+        .get("machineId")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let job = json!({
+        "entity": "agent",
+        "message": "rotate-device-token",
+        "params": {
+            "rotationId": rotation_id,
+            "deviceToken": rotation.get("pendingToken").cloned().unwrap_or(Value::Null),
+            "server": broker_entry(&state.config),
+        },
+    });
+    let result = state
+        .channels
+        .send_job(&machine_id, job, Duration::from_secs(10))
+        .await;
+    let delivery_error = match &result {
+        Ok(response) => {
+            let ok = match response.get("ok") {
+                Some(Value::Bool(value)) => *value,
+                Some(Value::Number(number)) => number.as_i64() == Some(1),
+                _ => false,
+            };
+            if ok {
+                None
+            } else {
+                Some(
+                    response
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("device rejected the token rotation")
+                        .to_string(),
+                )
+            }
+        }
+        Err(err) => Some(err.clone()),
+    };
+    // Reload before transitioning: the agent may already
+    // have reconnected with the new token (promotion needs
+    // the rotation lock, so it cannot have completed while
+    // we hold it — but other writers may have touched the
+    // record).
+    let mut fresh = state
+        .store
+        .get_device(device_id)
+        .await
+        .map_err(|err| err.to_string())?
+        .ok_or("Device not found")?;
+    let still_pending = pending_rotation(&fresh)
+        .and_then(|rotation| rotation.get("id"))
+        .and_then(Value::as_str)
+        == Some(rotation_id.as_str());
+    if !still_pending {
+        return Ok(TokenRotationOutcome {
+            id: rotation_id,
+            status: "completed".to_string(),
+            connected: true,
+            delivery_error: None,
+        });
+    }
+    if let Some(obj) = fresh
+        .payload
+        .get_mut("tokenRotation")
+        .and_then(Value::as_object_mut)
+    {
+        match &delivery_error {
+            None => {
+                obj.insert("status".to_string(), json!("delivered"));
+                obj.insert(
+                    "deliveredAt".to_string(),
+                    json!(crate::resources::iso_now()),
+                );
+                obj.remove("lastDeliveryError");
+            }
+            Some(err) => {
+                obj.insert("status".to_string(), json!("pending"));
+                obj.insert("lastDeliveryError".to_string(), json!(err));
+            }
+        }
+    }
+    state
+        .store
+        .update_device(&fresh)
+        .await
+        .map_err(|err| err.to_string())?;
+    match &delivery_error {
+        None => eprintln!(
+            "[device-token] rotation delivered device={device_id} rotation={rotation_id}"
+        ),
+        Some(err) => eprintln!(
+            "[device-token] rotation delivery failed device={device_id} rotation={rotation_id}: {err}"
+        ),
+    }
+    Ok(TokenRotationOutcome {
+        id: rotation_id,
+        status: if delivery_error.is_none() {
+            "delivered".to_string()
+        } else {
+            "pending".to_string()
+        },
+        connected: true,
+        delivery_error,
+    })
 }
 
 /// Device registration payload (`POST /api/connect/register`).
@@ -250,7 +602,11 @@ pub async fn connect_device(
         .unwrap_or_else(|| body.machine_id.clone());
     let device_token = auth::sign_device_claims(
         &secret,
-        &json!({ "machine_id": body.machine_id, "machine_name": machine_name }),
+        &json!({
+            "machine_id": body.machine_id,
+            "machine_name": machine_name,
+            "jti": auth::new_id(),
+        }),
     )
     .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Token signing failed"))?;
     let device = DeviceRecord {
@@ -331,21 +687,89 @@ pub async fn device_channel(
         .ok_or_else(reject)?;
     let version = user_agent.split('/').nth(1);
     verify_agent_version(&state.config, version)?;
-    let device = state
-        .store
-        .find_device_by_machine_id(&machine_id)
-        .await
-        .map_err(internal_error)?
-        .ok_or_else(reject)?;
-    let stored_token = device.payload.get("deviceToken").and_then(Value::as_str);
-    let approved = device
-        .payload
-        .get("isApproved")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    if stored_token != Some(token.as_str()) || !approved {
-        return Err(reject());
-    }
+    // Token rotation (F10) transitions run under the
+    // rotation lock, shared with the management request and
+    // delivery paths. The pending token is accepted here —
+    // presenting it is the agent's confirmation, and it is
+    // promoted to current before the upgrade, which is the
+    // moment the old token stops working. The old token is
+    // accepted while a rotation is merely pending (delivery
+    // then happens over this channel) and refused once
+    // delivery was acknowledged.
+    let device = {
+        let _guard = state.channels.rotation_lock.lock().await;
+        let mut device = state
+            .store
+            .find_device_by_machine_id(&machine_id)
+            .await
+            .map_err(internal_error)?
+            .ok_or_else(reject)?;
+        let approved = device
+            .payload
+            .get("isApproved")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !approved {
+            return Err(reject());
+        }
+        let current = device
+            .payload
+            .get("deviceToken")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let rotation = pending_rotation(&device).cloned();
+        let pending_token = rotation
+            .as_ref()
+            .and_then(|rotation| rotation.get("pendingToken"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if token_eq(pending_token.as_deref(), token) {
+            let rotation = rotation.unwrap_or(Value::Null);
+            let rotation_id = rotation
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            if let Some(obj) = device.payload.as_object_mut() {
+                obj.insert(
+                    "deviceToken".to_string(),
+                    json!(pending_token.unwrap_or_default()),
+                );
+                obj.remove("tokenRotation");
+                obj.insert(
+                    "tokenRotationLast".to_string(),
+                    json!({
+                        "id": rotation_id,
+                        "status": "completed",
+                        "requestedAt": rotation.get("requestedAt").cloned().unwrap_or(Value::Null),
+                        "requestedBy": rotation.get("requestedBy").cloned().unwrap_or(Value::Null),
+                        "completedAt": crate::resources::iso_now(),
+                    }),
+                );
+            }
+            state
+                .store
+                .update_device(&device)
+                .await
+                .map_err(internal_error)?;
+            eprintln!(
+                "[device-token] rotation completed device={} rotation={rotation_id}",
+                device.id
+            );
+        } else if token_eq(current.as_deref(), token) {
+            let delivered = rotation
+                .as_ref()
+                .and_then(|rotation| rotation.get("status"))
+                .and_then(Value::as_str)
+                == Some("delivered");
+            if delivered {
+                return Err(reject());
+            }
+        } else {
+            return Err(reject());
+        }
+        device
+    };
     // The fork polls connected devices for statistics on
     // its statsPollPeriod (30s by default) and stores the
     // answers in its analytics database; the statistics
@@ -454,7 +878,6 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, device: DeviceRe
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    set_connected(&state, &device, true).await;
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
     let handle = Arc::new(ConnectionHandle {
         sender: tx,
@@ -462,7 +885,12 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, device: DeviceRe
         seq: Arc::new(AtomicU64::new(0)),
         chunks: Arc::new(Mutex::new(HashMap::new())),
     });
+    // Register before marking connected: a predecessor
+    // session tearing down concurrently (the rotation
+    // reconnect) must see this session in the registry and
+    // leave both the handle and the flag alone.
     state.channels.register(&machine_id, handle.clone());
+    set_connected(&state, &device, true).await;
     // Jobs queued while the device was away are delivered
     // now that it connected (the fork's broker starts the
     // device's queue on connection).
@@ -471,6 +899,37 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, device: DeviceRe
         let queue_device = device.clone();
         tokio::spawn(async move {
             dispatch_queued_jobs(&queue_state, &queue_device).await;
+        });
+    }
+    // F10: a rotation requested while the device was
+    // offline is delivered over this channel (the old token
+    // authenticated it; that overlap is the documented
+    // semantics). The agent persists, acknowledges, and
+    // reconnects with the new token, which promotes it.
+    {
+        let rotation_state = state.clone();
+        let rotation_device = device.clone();
+        tokio::spawn(async move {
+            let _guard = rotation_state.channels.rotation_lock.lock().await;
+            let pending = match rotation_state.store.get_device(&rotation_device.id).await {
+                Ok(Some(fresh)) => {
+                    pending_rotation(&fresh)
+                        .and_then(|rotation| rotation.get("status"))
+                        .and_then(Value::as_str)
+                        == Some("pending")
+                }
+                _ => false,
+            };
+            if pending {
+                if let Err(err) =
+                    deliver_pending_rotation(&rotation_state, &rotation_device.id).await
+                {
+                    eprintln!(
+                        "[device-token] rotation delivery for {} failed: {err}",
+                        rotation_device.id
+                    );
+                }
+            }
         });
     }
     // F1: pull the live inventory right after the channel
@@ -520,15 +979,26 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, device: DeviceRe
             }
         }
     }
-    state.channels.unregister(&machine_id);
-    if let Ok(Some(device)) = state.store.find_device_by_machine_id(&machine_id).await {
-        set_connected(&state, &device, false).await;
+    state.channels.unregister(&machine_id, &handle);
+    // A successor session may already be registered (the
+    // token-rotation reconnect): only the last session out
+    // marks the device disconnected.
+    if !state.channels.is_connected(&machine_id) {
+        if let Ok(Some(device)) = state.store.find_device_by_machine_id(&machine_id).await {
+            set_connected(&state, &device, false).await;
+        }
     }
 }
 
-/// Sets the `isConnected` flag on a device document.
+/// Sets the `isConnected` flag on a device document,
+/// reloading first so a stale session snapshot cannot
+/// resurrect superseded fields (above all a rotated
+/// `deviceToken` / `tokenRotation`).
 async fn set_connected(state: &AppState, device: &DeviceRecord, connected: bool) {
-    let mut device = device.clone();
+    let mut device = match state.store.get_device(&device.id).await {
+        Ok(Some(fresh)) => fresh,
+        _ => device.clone(),
+    };
     if let Some(obj) = device.payload.as_object_mut() {
         obj.insert("isConnected".to_string(), json!(connected));
     }

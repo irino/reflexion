@@ -76,15 +76,49 @@ impl Identity {
         }
     }
 
-    /// Persists the identity (0600: it carries a credential).
+    /// Persists the identity (0600: it carries a credential)
+    /// atomically — staged to a same-directory temporary,
+    /// fsynced, renamed over `identity.json`, and the
+    /// directory fsynced — so a crash or power loss during
+    /// a token rotation (F10) leaves either the old or the
+    /// new identity whole, never a torn file that strands
+    /// the device.
     pub fn store(&self, state_dir: &Path) -> std::io::Result<()> {
         fs::create_dir_all(state_dir)?;
         let path = state_dir.join("identity.json");
-        fs::write(&path, serde_json::to_string_pretty(self)?)?;
+        let staged = state_dir.join(format!(".identity.json.tmp-{}", std::process::id()));
+        let write_staged = |staged: &Path| -> std::io::Result<()> {
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(staged)?;
+            use std::io::Write;
+            file.write_all(serde_json::to_string_pretty(self)?.as_bytes())?;
+            file.sync_all()?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                // The staged file may predate this call with
+                // looser bits (a crashed earlier attempt).
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
+            Ok(())
+        };
+        if let Err(err) = write_staged(&staged) {
+            let _ = fs::remove_file(&staged);
+            return Err(err);
+        }
+        fs::rename(&staged, &path)?;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+            // Make the rename itself durable.
+            if let Ok(dir) = fs::File::open(state_dir) {
+                let _ = dir.sync_all();
+            }
         }
         Ok(())
     }
@@ -126,6 +160,39 @@ mod tests {
         };
         identity.store(dir.path()).unwrap();
         assert_eq!(Identity::load(dir.path()).unwrap(), Some(identity));
+    }
+
+    #[test]
+    fn identity_store_replaces_atomically_at_0600() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = Identity {
+            device_token: "old-token".to_string(),
+            server: "manage:3443".to_string(),
+        };
+        old.store(dir.path()).unwrap();
+        let new = Identity {
+            device_token: "new-token".to_string(),
+            server: "manage:3443".to_string(),
+        };
+        new.store(dir.path()).unwrap();
+        assert_eq!(Identity::load(dir.path()).unwrap(), Some(new));
+        // No staged temporary survives a successful store.
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains("tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "staged files left: {leftovers:?}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.path().join("identity.json"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
     }
 
     #[test]

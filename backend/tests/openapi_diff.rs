@@ -8,7 +8,7 @@
 //!    matches fresh generation from the handlers — regenerate
 //!    with `cargo run --bin gen-openapi -- openapi.json`.
 //! 2. The generated document's operation set equals the
-//!    golden master's, modulo the two deliberate device-side
+//!    golden master's, modulo the three deliberate
 //!    extras (the same set `route_audit.rs` allows).
 //! 3. The generated operation set equals the literal router
 //!    in `src/app.rs` (parsed the same way `route_audit.rs`
@@ -46,8 +46,13 @@ type Operation = (String, String);
 
 /// Operations the backend serves deliberately outside the
 /// golden master (kept in sync with `route_audit.rs`): the
-/// agent-facing device surface.
-const DELIBERATE_EXTRAS: [(&str, &str); 2] = [("POST", "/api/connect/register"), ("GET", "/{}")];
+/// agent-facing device surface plus device-token rotation
+/// (F10).
+const DELIBERATE_EXTRAS: [(&str, &str); 3] = [
+    ("POST", "/api/connect/register"),
+    ("GET", "/{}"),
+    ("POST", "/api/devices/{}/rotate-token"),
+];
 
 const HTTP_METHODS: [&str; 5] = ["get", "post", "put", "delete", "patch"];
 

@@ -3109,6 +3109,7 @@ fn DeviceSections(session: Signal<Option<Session>>, active: Session, id: String)
     let mut metric = use_signal(String::new);
     let mut lb_name = use_signal(String::new);
     let mut lb_ip = use_signal(String::new);
+    let mut confirming_rotation = use_signal(|| false);
     let client = client_for(&active);
     let routes_client = client.clone();
     let device_id = id.clone();
@@ -3176,6 +3177,55 @@ fn DeviceSections(session: Signal<Option<Session>>, active: Session, id: String)
             spawn(async move {
                 match client.delete_device(&id, None, None).await {
                     Ok(()) => view.set(View::Devices),
+                    Err(problem) => message.set(Some(problem.to_string())),
+                }
+            });
+        }
+    };
+
+    // Device-token rotation (F10): two-step confirmation,
+    // because the semantics matter — a connected agent
+    // reconnects with the new token and the old one stops
+    // working, while an offline device keeps the old token
+    // until it next connects and receives the rotation.
+    let rotate_token = {
+        let active = active.clone();
+        let id = id.clone();
+        move |_| {
+            if !*confirming_rotation.read() {
+                confirming_rotation.set(true);
+                message.set(Some(
+                    "Rotate this device's token? A connected agent reconnects \
+                     with the new token and the old one stops working. An \
+                     offline device keeps the old token until it next \
+                     connects. Click \"Confirm token rotation\" to proceed."
+                        .to_string(),
+                ));
+                return;
+            }
+            confirming_rotation.set(false);
+            let mut client = client_for(&active);
+            let id = id.clone();
+            message.set(None);
+            spawn(async move {
+                match client
+                    .create_value(
+                        &format!("/api/devices/{id}/rotate-token"),
+                        &serde_json::json!({}),
+                    )
+                    .await
+                {
+                    Ok(outcome) => {
+                        let status = outcome
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("pending");
+                        let detail = outcome
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        message.set(Some(format!("Token rotation {status}. {detail}")));
+                    }
                     Err(problem) => message.set(Some(problem.to_string())),
                 }
             });
@@ -3258,6 +3308,9 @@ fn DeviceSections(session: Signal<Option<Session>>, active: Session, id: String)
     rsx! {
         div { class: "bar",
             button { onclick: apply, "Apply configuration" }
+            button { onclick: rotate_token,
+                if *confirming_rotation.read() { "Confirm token rotation" } else { "Rotate device token" }
+            }
             button { class: "danger", onclick: delete, "Delete device" }
         }
         if let Some(text) = message.read().clone() {

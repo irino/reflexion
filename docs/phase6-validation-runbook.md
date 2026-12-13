@@ -220,6 +220,19 @@ tars it. It captures no secrets by construction (no
 sharing regardless, because addresses and hostnames are in there
 by design.
 
+**Exposed device token.** If a device token appears in tool
+output, a log, or an evidence bundle despite the discipline
+above, treat it as compromised and rotate it before the next
+tranche (user guide section 5.6): with the device connected,
+`POST /api/devices/{id}/rotate-token` delivers the new token
+over the channel and the old one is refused once the agent
+reconnects with it. Record the rotation id and completion in
+the run record — never either token value. While a rotation
+is still pending the old token remains usable by design, so
+an offline device's exposed token is only retired when it
+next connects; unapprove the device if that window is not
+acceptable.
+
 In addition to the bundle, each test below lists its specific
 captures (iperf3 JSON output with `-J`, timestamped ping logs,
 counter before/after pairs). Counter evidence is always a

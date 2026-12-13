@@ -658,6 +658,27 @@ async fn run_channel(config: &AgentConfig, args: &ParsedArgs) -> ExitCode {
             backoff = Duration::from_secs(1);
             continue;
         }
+        // Adopt the identity on disk before every attempt:
+        // a token rotation (F10) persists the new identity
+        // and drops the channel, and a re-registration may
+        // have replaced it while disconnected. Without this
+        // the daemon would reconnect with the superseded
+        // token forever.
+        match Identity::load(&config.state_dir) {
+            Ok(Some(current)) => {
+                if current != identity {
+                    identity = current;
+                    backoff = Duration::from_secs(1);
+                }
+            }
+            Ok(None) => {
+                eprintln!("identity removed (device was reset); exiting");
+                return ExitCode::SUCCESS;
+            }
+            Err(err) => {
+                eprintln!("cannot read identity: {err}");
+            }
+        }
         match client::run_with_settings(
             config,
             &identity,
@@ -671,6 +692,14 @@ async fn run_channel(config: &AgentConfig, args: &ParsedArgs) -> ExitCode {
             Ok(()) => {}
             Err(err) => {
                 if err.to_string() == client::STOPPED_BY_CONTROL {
+                    continue;
+                }
+                if err.to_string() == client::TOKEN_ROTATED {
+                    // Reconnect at once with the new
+                    // identity (reloaded at the loop top);
+                    // that reconnect confirms the rotation
+                    // to the backend.
+                    backoff = Duration::from_secs(1);
                     continue;
                 }
                 eprintln!("channel error: {err}");

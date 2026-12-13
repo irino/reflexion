@@ -1728,6 +1728,7 @@ use crate::resources::visible_device;
 /// Answers the device document after a sub-resource write.
 fn device_response(device: &crate::store::DeviceRecord) -> Response {
     let mut out = device.payload.clone();
+    crate::resources::scrub_device_credentials(&mut out);
     if let Some(obj) = out.as_object_mut() {
         obj.insert("_id".to_string(), json!(device.id));
         obj.insert("name".to_string(), json!(device.name));

@@ -201,6 +201,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/devices/{id}/apply",
             post(crate::resources::apply_device),
         )
+        .route(
+            "/api/devices/{id}/rotate-token",
+            post(crate::resources::rotate_device_token),
+        )
         // Phase 3 completion: the golden master's remaining
         // resources (crate::generic).
         .route(

@@ -224,7 +224,7 @@ async fn hold(targets: Vec<(AgentConfig, Identity)>) -> i32 {
         targets.len()
     );
     let mut tasks = Vec::new();
-    for (config, identity) in targets {
+    for (config, mut identity) in targets {
         tasks.push(tokio::spawn(async move {
             let engine = match SyncEngine::new(&config.state_dir) {
                 Ok(engine) => engine,
@@ -238,8 +238,17 @@ async fn hold(targets: Vec<(AgentConfig, Identity)>) -> i32 {
             };
             let mut backoff = Duration::from_secs(1);
             loop {
+                // Adopt a rotated identity from disk (F10),
+                // as the daemon loop does.
+                if let Ok(Some(current)) = Identity::load(&config.state_dir) {
+                    identity = current;
+                }
                 match client::run(&config, &identity, &engine, None, None).await {
                     Ok(()) => {}
+                    Err(err) if err.to_string() == client::TOKEN_ROTATED => {
+                        backoff = Duration::from_secs(1);
+                        continue;
+                    }
                     Err(err) => {
                         eprintln!("simulate: {}: channel error: {err}", config.machine_name)
                     }

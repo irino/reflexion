@@ -38,9 +38,11 @@ use std::path::PathBuf;
 type Operation = (String, String);
 
 /// Operations the backend serves deliberately outside the
-/// golden master. Both belong to the agent-facing device
+/// golden master. Two belong to the agent-facing device
 /// surface (Phase 4), which is not part of the user API the
-/// golden master derives from:
+/// golden master derives from; the third is the
+/// reflexion-native device-token rotation (F10), which the
+/// fork does not have:
 ///
 /// - `POST /api/connect/register` — device registration; the
 ///   agent presents its organization token here and receives
@@ -48,7 +50,13 @@ type Operation = (String, String);
 /// - `GET /{machine_id}` — the device WebSocket channel the
 ///   agent connects to after registration (normalized form;
 ///   the declared path is `/{machine_id}`).
-const DELIBERATE_EXTRAS: [(&str, &str); 2] = [("POST", "/api/connect/register"), ("GET", "/{}")];
+/// - `POST /api/devices/{id}/rotate-token` — device-token
+///   rotation (Phase 6 finding F10); no fork equivalent.
+const DELIBERATE_EXTRAS: [(&str, &str); 3] = [
+    ("POST", "/api/connect/register"),
+    ("GET", "/{}"),
+    ("POST", "/api/devices/{}/rotate-token"),
+];
 
 const HTTP_METHODS: [&str; 8] = [
     "get", "put", "post", "delete", "options", "head", "patch", "trace",

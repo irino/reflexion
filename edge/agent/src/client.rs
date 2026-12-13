@@ -383,6 +383,13 @@ async fn register_with_inventory(
 /// idle instead of reconnecting.
 pub const STOPPED_BY_CONTROL: &str = "connection stopped by local control";
 
+/// The error [`run`] returns after a device-token rotation
+/// (F10) was persisted: the channel authenticated with the
+/// old token must drop so the caller reconnects with the
+/// new identity from disk. Callers compare against this to
+/// reload the identity and reconnect without backoff.
+pub const TOKEN_ROTATED: &str = "device token rotated; reconnect with the new identity";
+
 /// The daemon-configuration knobs that reach the channel
 /// (AG-07, from [`crate::daemonconf`]): the pacing between
 /// the chunk frames of a large response
@@ -560,11 +567,21 @@ pub async fn run_with_settings(
                     // retry; this agent keeps no signature —
                     // its version record only advances when
                     // a sync actually runs).
-                    let response = if settings.is_ignored(&request) {
+                    let ignored = settings.is_ignored(&request);
+                    let response = if ignored {
                         request.ok(json!({}))
                     } else {
                         handle_request_with_apps(&request, engine, period, &apps)
                     };
+                    // F10: a persisted token rotation ends
+                    // this channel once the acknowledgement
+                    // is on the wire; the caller reloads
+                    // the identity and reconnects with the
+                    // new token, which is the backend's
+                    // promotion signal.
+                    let rotated = !ignored
+                        && request.message() == Some("rotate-device-token")
+                        && response.msg.ok == 1;
                     let frames = package_response(&response);
                     let paced = frames.len() > 1 && !settings.chunk_delay.is_zero();
                     for (index, frame) in frames.into_iter().enumerate() {
@@ -572,6 +589,9 @@ pub async fn run_with_settings(
                             tokio::time::sleep(settings.chunk_delay).await;
                         }
                         socket.send(Message::Text(frame.into())).await?;
+                    }
+                    if rotated {
+                        return Err(TOKEN_ROTATED.into());
                     }
                 }
             }
@@ -1104,6 +1124,57 @@ fn handle_request_with_apps(
         (Some("agent"), Some("modify-lte-pin")) => request.err(
             "modem control is delegated to the kernel by design; this agent does not manage modems",
         ),
+        // Device-token rotation (F10, reflexion-native; the
+        // original has no such verb): the backend delivers
+        // the new token over this authenticated channel. It
+        // is persisted atomically (see Identity::store)
+        // before the acknowledgement, so an `ok` answer
+        // means the new identity is durable; the channel
+        // loop then drops the connection and the daemon
+        // reconnects with it. Any failure answers `ok: 0`
+        // with the old identity untouched, and the backend
+        // keeps the rotation pending.
+        (Some("agent"), Some("rotate-device-token")) => {
+            let params = request.params().cloned().unwrap_or(Value::Null);
+            let rotation_id = params
+                .get("rotationId")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let new_token = params
+                .get("deviceToken")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if rotation_id.is_empty() || new_token.is_empty() {
+                return request.err("rotate-device-token without rotationId/deviceToken");
+            }
+            let state_dir = applier.state_dir();
+            let current = match Identity::load(state_dir) {
+                Ok(Some(identity)) => identity,
+                Ok(None) => {
+                    return request.err("not registered; cannot rotate the device token");
+                }
+                Err(err) => {
+                    return request.err(format!("cannot read identity: {err}"));
+                }
+            };
+            let server = params
+                .get("server")
+                .and_then(Value::as_str)
+                .filter(|server| !server.is_empty())
+                .unwrap_or(&current.server)
+                .to_string();
+            let next = Identity {
+                device_token: new_token.to_string(),
+                server,
+            };
+            if next != current {
+                if let Err(err) = next.store(state_dir) {
+                    return request.err(format!("cannot persist rotated identity: {err}"));
+                }
+            }
+            eprintln!("device token rotated (rotation {rotation_id}); reconnecting");
+            request.ok(json!({ "rotated": true, "rotationId": rotation_id }))
+        }
         // Self-upgrade (OP-09): the original's job verb.
         // The instruction is validated and recorded here;
         // download/verify/swap runs on the executor thread
@@ -2213,6 +2284,82 @@ mod handler_tests {
             response.msg.message[0]["application_stats"][REMOTEVPN_ID].is_object(),
             "{}",
             response.msg.message
+        );
+    }
+
+    #[test]
+    fn rotate_device_token_persists_the_new_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        Identity {
+            device_token: "old-token".to_string(),
+            server: "manage:3443".to_string(),
+        }
+        .store(dir.path())
+        .unwrap();
+        let engine = SyncEngine::new(dir.path()).unwrap();
+        let response = handle_request(
+            &request(json!({
+                "entity": "agent", "message": "rotate-device-token",
+                "params": { "rotationId": "rot-1", "deviceToken": "new-token",
+                            "server": "manage2:3443" },
+            })),
+            &engine,
+            0,
+        );
+        assert_eq!(response.msg.ok, 1, "{}", response.msg.message);
+        assert_eq!(response.msg.message["rotationId"], "rot-1");
+        // The acknowledgement carries no token value.
+        assert!(!response.msg.message.to_string().contains("new-token"));
+        let identity = Identity::load(dir.path()).unwrap().unwrap();
+        assert_eq!(identity.device_token, "new-token");
+        assert_eq!(identity.server, "manage2:3443");
+        // Redelivery of the same rotation is idempotent.
+        let response = handle_request(
+            &request(json!({
+                "entity": "agent", "message": "rotate-device-token",
+                "params": { "rotationId": "rot-1", "deviceToken": "new-token",
+                            "server": "manage2:3443" },
+            })),
+            &engine,
+            0,
+        );
+        assert_eq!(response.msg.ok, 1);
+    }
+
+    #[test]
+    fn rotate_device_token_failure_keeps_the_old_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = SyncEngine::new(dir.path()).unwrap();
+        // No identity on disk: refused, nothing written.
+        let response = handle_request(
+            &request(json!({
+                "entity": "agent", "message": "rotate-device-token",
+                "params": { "rotationId": "rot-1", "deviceToken": "new-token" },
+            })),
+            &engine,
+            0,
+        );
+        assert_eq!(response.msg.ok, 0);
+        assert!(Identity::load(dir.path()).unwrap().is_none());
+        // Malformed params: refused, old identity intact.
+        Identity {
+            device_token: "old-token".to_string(),
+            server: "manage:3443".to_string(),
+        }
+        .store(dir.path())
+        .unwrap();
+        let response = handle_request(
+            &request(json!({
+                "entity": "agent", "message": "rotate-device-token",
+                "params": { "rotationId": "rot-1" },
+            })),
+            &engine,
+            0,
+        );
+        assert_eq!(response.msg.ok, 0);
+        assert_eq!(
+            Identity::load(dir.path()).unwrap().unwrap().device_token,
+            "old-token"
         );
     }
 

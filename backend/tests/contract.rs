@@ -770,6 +770,166 @@ async fn registration_tokens_are_jwts_and_connect_registers_a_device() {
     assert_eq!(status, reqwest::StatusCode::BAD_REQUEST);
 }
 
+/// F10: device-token rotation requested while the device is
+/// offline stays pending, leaks no token value, is
+/// idempotent, and cannot be bypassed through the generic
+/// device update.
+#[tokio::test]
+async fn device_token_rotation_offline_pending_and_auth() {
+    let (base_url, mailer, state) = start().await;
+    let mut client = Client::new(base_url.clone());
+    client
+        .register(&registration("rotate@example.com"))
+        .await
+        .unwrap();
+    let (id, token) = verification_link_params(&mailer);
+    client
+        .verify_account(&VerifyAccountRequest { id, token })
+        .await
+        .unwrap();
+    client
+        .login(&LoginRequest {
+            username: "rotate@example.com".to_string(),
+            password: "correct horse battery staple".to_string(),
+            captcha: None,
+        })
+        .await
+        .unwrap();
+    let jwt = client.token().unwrap().to_string();
+    let http = reqwest::Client::new();
+    let org: serde_json::Value = http
+        .post(format!("{base_url}/api/organizations"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({ "name": "Fleet", "group": "default" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let created: serde_json::Value = http
+        .post(format!("{base_url}/api/tokens"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({ "name": "fleet", "org": org["_id"] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let connected: serde_json::Value = http
+        .post(format!("{base_url}/api/connect/register"))
+        .json(&serde_json::json!({
+            "token": created["token"],
+            "agent_version": "6.5.1",
+            "machine_id": "m-rotate",
+            "machine_name": "edge-rotate",
+            "interfaces": "[{\"devId\":\"pci:0000:00:08.00\",\"name\":\"enp0s8\"}]",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let old_token = connected["deviceToken"].as_str().unwrap().to_string();
+    let devices: serde_json::Value = http
+        .get(format!("{base_url}/api/devices"))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let device_id = devices[0]["_id"].as_str().unwrap().to_string();
+    // Device documents no longer carry the credential.
+    assert!(devices[0].get("deviceToken").is_none(), "{devices}");
+
+    // Unauthenticated rotation is refused.
+    let status = http
+        .post(format!("{base_url}/api/devices/{device_id}/rotate-token"))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(status, reqwest::StatusCode::UNAUTHORIZED);
+    // Unknown device is a 404, not a rotation.
+    let status = http
+        .post(format!("{base_url}/api/devices/nope/rotate-token"))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
+
+    // Offline: 202 pending, and neither token value appears.
+    let response = http
+        .post(format!("{base_url}/api/devices/{device_id}/rotate-token"))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::ACCEPTED);
+    let body = response.text().await.unwrap();
+    let outcome: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(outcome["status"], "pending");
+    assert_eq!(outcome["connected"], false);
+    let stored = state.store.get_device(&device_id).await.unwrap().unwrap();
+    let pending_token = stored.payload["tokenRotation"]["pendingToken"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(pending_token, old_token);
+    assert!(!body.contains(&old_token), "old token leaked: {body}");
+    assert!(!body.contains(&pending_token), "new token leaked: {body}");
+    // The current token is untouched while pending.
+    assert_eq!(stored.payload["deviceToken"], old_token);
+
+    // A repeat request reuses the same pending rotation.
+    let again: serde_json::Value = http
+        .post(format!("{base_url}/api/devices/{device_id}/rotate-token"))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(again["rotationId"], outcome["rotationId"]);
+    assert_eq!(again["status"], "pending");
+
+    // The device document shows rotation metadata only.
+    let device: serde_json::Value = http
+        .get(format!("{base_url}/api/devices/{device_id}"))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(device.get("deviceToken").is_none(), "{device}");
+    assert_eq!(device["tokenRotation"]["status"], "pending");
+    assert!(device["tokenRotation"].get("pendingToken").is_none());
+
+    // The generic update cannot set credential fields (the
+    // old undocumented PUT rotation is closed).
+    http.put(format!("{base_url}/api/devices/{device_id}"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({ "deviceToken": "attacker-chosen" }))
+        .send()
+        .await
+        .unwrap();
+    let stored = state.store.get_device(&device_id).await.unwrap().unwrap();
+    assert_eq!(stored.payload["deviceToken"], old_token);
+    assert_eq!(
+        stored.payload["tokenRotation"]["pendingToken"], pending_token,
+        "pending rotation survives a generic update"
+    );
+}
+
 #[tokio::test]
 async fn remaining_resources_flow() {
     let (base_url, mailer, _state) = start().await;

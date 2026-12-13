@@ -242,6 +242,7 @@ static FREE_FORM_OPERATIONS: &[FreeFormOp] = &[
     op("PUT", "/devices/{id}", true, 200),
     op("DELETE", "/devices/{id}", false, 200),
     op("POST", "/devices/{id}/apply", false, 200),
+    op("POST", "/devices/{id}/rotate-token", false, 202),
     op("GET", "/accounts/{id}", false, 200),
     op("PUT", "/accounts/{id}", true, 200),
     op("GET", "/accounts/{id}/subscription-status", false, 200),
