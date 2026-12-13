@@ -250,6 +250,23 @@ impl VppApiClient {
         self.ids.get(name).copied()
     }
 
+    /// Whether the server's message table carries the
+    /// base name `name` — the plugin-presence probe
+    /// (F6): a reflexion plugin that is not loaded
+    /// registers none of its messages, so presence is
+    /// decidable from the table the connect handshake
+    /// already fetched, without sending the plugin a
+    /// message. Connecting is the only side effect; a
+    /// connection failure is an error, not absence.
+    pub fn has_message(&mut self, name: &str) -> Result<bool, VppApiError> {
+        let result = self.ensure_connected();
+        if result.is_err() {
+            self.drop_connection();
+        }
+        result?;
+        Ok(self.ids.contains_key(name))
+    }
+
     fn id(&self, name: &str) -> Result<u16, VppApiError> {
         self.ids.get(name).copied().ok_or_else(|| {
             VppApiError::Protocol(format!("message {name} not in the server's table"))

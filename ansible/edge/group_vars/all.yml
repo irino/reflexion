@@ -41,6 +41,36 @@ vpp_packages:
 #             (virtio NICs of the VM) through vpp_uio_driver.
 dpdk_mode: no-pci
 vpp_uio_driver: vfio-pci
+
+# The reflexion VPP plugins (F6): reflexion_lannat_plugin.so
+# (LAN NAT 1:1) and reflexion_fwabf_plugin.so (multilink)
+# are reflexion's own, not distribution packages, and a
+# plugin only loads into the exact VPP build it was
+# compiled against. They ship in the edge tarball's
+# vpp-plugins/ directory with a manifest.json recording
+# that build and each plugin's sha256 (built by
+# scripts/build-vpp-plugins.sh against the pinned VPP
+# tree). On the VPP data planes the playbook installs
+# them into VPP's plugin directory, enables them in
+# startup.conf, and verifies they loaded — refusing,
+# before any restart, a manifest that is missing,
+# declares the plugins skipped, or records a VPP version
+# other than vpp_version above. Point
+# reflexion_vpp_plugins_src at the extracted tarball's
+# vpp-plugins/ directory (the default derives it from
+# reflexion_agent_src's location, which is where the
+# tarball layout puts it). Set
+# reflexion_vpp_plugins_required to false only to deploy
+# a VPP plane knowingly without the plugins: the agent
+# then applies configurations that do not use LAN NAT /
+# multilink and refuses ones that do, naming the missing
+# plugin.
+reflexion_vpp_plugins_src: "{{ (reflexion_agent_src | dirname) }}/../vpp-plugins"
+reflexion_vpp_plugins_required: true
+reflexion_vpp_plugin_dir: /usr/lib/x86_64-linux-gnu/vpp_plugins
+reflexion_vpp_plugins:
+  - reflexion_lannat_plugin.so
+  - reflexion_fwabf_plugin.so
 # A VM without a vIOMMU needs vfio in noiommu mode to bind devices.
 vpp_vfio_noiommu: true
 vpp_pci_devices: []

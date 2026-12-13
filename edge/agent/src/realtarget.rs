@@ -101,6 +101,18 @@
 //! via, the management interface (configured, or
 //! detected from the default route and persisted).
 //!
+//! Plugin discipline (F6, Phase 6 tranche 1): the two
+//! reflexion VPP plugins (LAN NAT, multilink) are
+//! touched only when the configuration uses them —
+//! rules/links/policies in the resulting or retracted
+//! plan, recorded multilink state, or the LAN NAT
+//! applied-state marker. Before anything is
+//! programmed, a preflight probes the server's message
+//! table for each needed plugin and fails the apply
+//! cleanly, naming the missing `.so`, instead of
+//! stopping mid-apply; a plan using neither applies
+//! cleanly on a VPP that loads neither.
+//!
 //! Everything external goes through two seams —
 //! [`CommandRunner`] for processes and [`VppApiOps`] for
 //! the VPP binary API — so the whole target is testable
@@ -431,6 +443,15 @@ pub trait VppApiOps: Send {
         rules: &[LanNatRule],
         loopback: Option<&str>,
     ) -> Result<(), String>;
+    /// Whether the reflexion-lannat plugin
+    /// (`reflexion_lannat_plugin.so`) is loaded in the
+    /// dataplane (F6 preflight). The default assumes
+    /// presence (test ops); the production ops decide
+    /// from the server's message table without sending
+    /// the plugin a message.
+    fn lan_nat_plugin_present(&mut self) -> Result<bool, String> {
+        Ok(true)
+    }
     /// Converges the dataplane's QoS state to the
     /// plan's (traffic map, per-interface policies) in
     /// the degraded form of design 11.8: DSCP marking
@@ -1288,6 +1309,16 @@ impl VppApiOps for ProdVppApiOps {
         Ok(())
     }
 
+    fn lan_nat_plugin_present(&mut self) -> Result<bool, String> {
+        // The plugin registers its whole message family
+        // at load; one representative message decides,
+        // read from the connect handshake's table — no
+        // plugin message is sent (F6).
+        self.client
+            .has_message("reflexion_lannat_action_dump")
+            .map_err(|err| err.to_string())
+    }
+
     fn qos_converge(
         &mut self,
         traffic_map: &[(String, String, String)],
@@ -1654,6 +1685,10 @@ pub struct FakeVppApiOps {
     pub calls: Vec<String>,
     /// The canned `sw_interface_dump` result.
     pub dump_result: Result<Vec<(u32, String)>, String>,
+    /// Whether the LAN-NAT plugin reports as loaded
+    /// (F6 preflight); not recorded in `calls`, like the
+    /// production probe sends no plugin message.
+    pub lan_nat_present: bool,
     fail_on: Option<String>,
     next_acl: u32,
 }
@@ -1663,6 +1698,7 @@ impl Default for FakeVppApiOps {
         FakeVppApiOps {
             calls: Vec::new(),
             dump_result: Ok(Vec::new()),
+            lan_nat_present: true,
             fail_on: None,
             next_acl: 0,
         }
@@ -1674,6 +1710,13 @@ impl FakeVppApiOps {
     /// description (builder form).
     pub fn failing(mut self, needle: &str) -> Self {
         self.fail_on = Some(needle.to_string());
+        self
+    }
+
+    /// Ops reporting the LAN-NAT plugin as not loaded
+    /// (builder form, F6).
+    pub fn without_lan_nat_plugin(mut self) -> Self {
+        self.lan_nat_present = false;
         self
     }
 
@@ -1772,6 +1815,10 @@ impl VppApiOps for FakeVppApiOps {
             rules.len(),
             loopback.unwrap_or("-")
         ))
+    }
+
+    fn lan_nat_plugin_present(&mut self) -> Result<bool, String> {
+        Ok(self.lan_nat_present)
     }
 
     fn qos_converge(
@@ -3446,7 +3493,7 @@ impl RealTarget {
         }
     }
 
-    fn exec_vpp_api(&mut self, plan: &EdgePlan) -> Result<(), String> {
+    fn exec_vpp_api(&mut self, plan: &EdgePlan, lan_nat_needed: bool) -> Result<(), String> {
         let lines = &plan.vpp_api;
         // LAN NAT lines are paired into rules first and
         // converged once, at section level (the pairing
@@ -3554,14 +3601,23 @@ impl RealTarget {
                 ApiOp::Vrrp(vr) => self.vpp.vrrp_vr(&vr)?,
             }
         }
-        // The LAN NAT convergence runs on every apply on
-        // a VPP plane (the MultilinkTarget's discipline):
-        // with no rules in the resulting plan it converges
-        // the plugin to empty, which is what removes a
-        // deleted policy from the dataplane.
+        // The LAN NAT convergence runs only when the
+        // configuration actually uses the plugin (F6):
+        // rules in the resulting plan, rules being
+        // retracted, or the applied-state marker saying
+        // a previous apply programmed some. With no
+        // rules in the resulting plan it converges the
+        // plugin to empty, which is what removes a
+        // deleted policy from the dataplane; with no
+        // use at all the plugin is not touched — its
+        // dumps were the tranche-1 failure on a VPP
+        // that does not load it.
         if self.dataplane.uses_vpp() {
-            let loopback = lan_nat_loopback_name(&plan.vpp_cli);
-            self.vpp.lan_nat_converge(&lan_rules, loopback.as_deref())?;
+            if lan_nat_needed {
+                let loopback = lan_nat_loopback_name(&plan.vpp_cli);
+                self.vpp.lan_nat_converge(&lan_rules, loopback.as_deref())?;
+                self.record_lan_nat_applied(!lan_rules.is_empty());
+            }
             // The QoS convergence follows the same
             // discipline: a plan with no qos lines
             // converges the recorded QoS state away.
@@ -4340,6 +4396,85 @@ impl RealTarget {
         Ok(())
     }
 
+    /// The marker recording that a previous apply
+    /// programmed LAN NAT rules into the plugin (F6):
+    /// its presence makes an otherwise rule-free apply
+    /// converge the plugin to empty (a deleted policy
+    /// leaves the dataplane), and its absence lets a
+    /// rule-free apply skip the plugin entirely. The
+    /// plugin's own dumps remain the ground truth
+    /// whenever convergence does run.
+    fn lan_nat_marker(&self) -> PathBuf {
+        self.cfg.state_dir.join("lan-nat-applied")
+    }
+
+    /// Records whether the plugin now holds rules,
+    /// after a successful convergence. Best-effort with
+    /// a loud log: a lost marker can only make a later
+    /// rule-free apply skip an empty-convergence, which
+    /// the next rule-carrying apply re-converges from
+    /// the plugin's dumps.
+    fn record_lan_nat_applied(&self, applied: bool) {
+        let marker = self.lan_nat_marker();
+        let result = if applied {
+            fs::write(&marker, "1\n")
+        } else {
+            match fs::remove_file(&marker) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(err),
+            }
+        };
+        if let Err(err) = result {
+            eprintln!(
+                "reflexion-agent: cannot update the LAN NAT applied marker {}: {err}",
+                marker.display()
+            );
+        }
+    }
+
+    /// The reflexion-plugin preflight (F6), run before
+    /// any state is programmed or retracted: a plan
+    /// that uses a reflexion VPP plugin — LAN NAT rules
+    /// in the resulting or retracted plan, the
+    /// applied-state marker, multilink links/policies
+    /// desired or recorded — fails cleanly here when
+    /// the plugin is not loaded, naming it, instead of
+    /// stopping mid-apply with partial state (the
+    /// tranche-1 AF-XDP failure). A plan that uses
+    /// neither plugin never touches their messages, so
+    /// a plugin-less VPP is a valid dataplane for it.
+    /// Returns whether LAN NAT convergence must run.
+    fn plugin_preflight(&mut self, plan: &EdgePlan, retract: &EdgePlan) -> Result<bool, String> {
+        if !self.dataplane.uses_vpp() {
+            return Ok(false);
+        }
+        let lan_nat_needed = plan.vpp_api.iter().any(|line| is_lan_nat_line(line))
+            || retract.vpp_api.iter().any(|line| is_lan_nat_line(line))
+            || self.lan_nat_marker().exists();
+        if lan_nat_needed && !self.vpp.lan_nat_plugin_present()? {
+            return Err(
+                "the configuration uses LAN NAT 1:1, but the reflexion-lannat \
+                 VPP plugin (reflexion_lannat_plugin.so) is not loaded in VPP; \
+                 deploy it from the edge tarball's vpp-plugins/ directory \
+                 (the Edge Ansible installs and verifies it), or remove the \
+                 LAN NAT policy — nothing was applied"
+                    .to_string(),
+            );
+        }
+        if let Some(multilink) = &mut self.multilink {
+            if multilink.needs_plugin(plan) && !multilink.plugin_present()? {
+                return Err("the configuration uses multilink, but the reflexion-fwabf \
+                     VPP plugin (reflexion_fwabf_plugin.so) is not loaded in \
+                     VPP; deploy it from the edge tarball's vpp-plugins/ \
+                     directory (the Edge Ansible installs and verifies it), \
+                     or remove the multilink policy — nothing was applied"
+                    .to_string());
+            }
+        }
+        Ok(lan_nat_needed)
+    }
+
     fn apply_inner(&mut self, plan: &EdgePlan, mode: ApplyMode) -> Result<(), String> {
         // The displaced state this apply retracts (F5):
         // a delta's retract half, or — for a full
@@ -4359,6 +4494,10 @@ impl RealTarget {
                 !retract.routing_yaml.is_empty() || !retract.system_config.is_empty(),
             ),
         };
+        // Plugin preflight before anything moves (F6):
+        // a plan needing a reflexion plugin the VPP does
+        // not load fails here, with no partial state.
+        let lan_nat_needed = self.plugin_preflight(plan, &retract)?;
         // Retraction first, routing before devices (F5):
         // a route whose nexthop device is about to be
         // deleted must leave the RIB first, or it
@@ -4413,7 +4552,7 @@ impl RealTarget {
             }
         }
         self.exec_vpp_cli(&immediate_cli)?;
-        self.exec_vpp_api(plan)?;
+        self.exec_vpp_api(plan, lan_nat_needed)?;
         if !deferred_cli.is_empty() {
             self.exec_vpp_cli(&deferred_cli)?;
         }
@@ -6545,6 +6684,145 @@ mod tests {
             calls.contains(&"lan_nat_converge rules=0 loopback=-".to_string()),
             "{calls:?}"
         );
+    }
+
+    #[test]
+    fn lan_nat_plugin_is_conditional_and_preflighted() {
+        // F6: a rule-free plan never touches the plugin
+        // (the tranche-1 DIA set failed on its dumps); a
+        // rule-carrying plan on a plugin-less VPP fails
+        // before anything is programmed, naming the
+        // missing .so; the applied-state marker makes a
+        // later rule-free plan converge to empty exactly
+        // once.
+        struct SharedOps(Arc<Mutex<FakeVppApiOps>>);
+        impl VppApiOps for SharedOps {
+            fn acl_replace(&mut self, tag: &str, rules: &[AclRule]) -> Result<u32, String> {
+                self.0.lock().unwrap().acl_replace(tag, rules)
+            }
+            fn acl_apply(&mut self, interface: &str, tag: &str) -> Result<(), String> {
+                self.0.lock().unwrap().acl_apply(interface, tag)
+            }
+            fn nat44_interface_feature(&mut self, feature: &Nat44Feature) -> Result<(), String> {
+                self.0.lock().unwrap().nat44_interface_feature(feature)
+            }
+            fn nat44_static_mapping(&mut self, mapping: &Nat44Mapping) -> Result<(), String> {
+                self.0.lock().unwrap().nat44_static_mapping(mapping)
+            }
+            fn ikev2(&mut self, op: &Ikev2Op) -> Result<(), String> {
+                self.0.lock().unwrap().ikev2(op)
+            }
+            fn vrrp_vr(&mut self, vr: &VrrpVr) -> Result<(), String> {
+                self.0.lock().unwrap().vrrp_vr(vr)
+            }
+            fn lan_nat_converge(
+                &mut self,
+                rules: &[LanNatRule],
+                loopback: Option<&str>,
+            ) -> Result<(), String> {
+                self.0.lock().unwrap().lan_nat_converge(rules, loopback)
+            }
+            fn lan_nat_plugin_present(&mut self) -> Result<bool, String> {
+                self.0.lock().unwrap().lan_nat_plugin_present()
+            }
+            fn qos_converge(
+                &mut self,
+                traffic_map: &[(String, String, String)],
+                policies: &[QosPolicyIface],
+            ) -> Result<(), String> {
+                self.0.lock().unwrap().qos_converge(traffic_map, policies)
+            }
+            fn appid_converge(
+                &mut self,
+                apps: &[AppIdApp],
+                attaches: &[String],
+                policies: &[QosPolicyIface],
+            ) -> Result<(), String> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .appid_converge(apps, attaches, policies)
+            }
+            fn sw_interface_dump(&mut self) -> Result<Vec<(u32, String)>, String> {
+                self.0.lock().unwrap().sw_interface_dump()
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let ops = Arc::new(Mutex::new(
+            FakeVppApiOps::default().without_lan_nat_plugin(),
+        ));
+        let runner = SharedRunner::default();
+        let mut target = make_target(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(SharedOps(ops.clone())),
+            DataPlane::VppAfXdp,
+        );
+        let rule_plan = EdgePlan {
+            vpp_cli: vec![
+                "create loopback interface instance 0".to_string(),
+                "set interface ip address loop0 169.254.0.1/32".to_string(),
+            ],
+            vpp_api: vec![
+                "lan-nat 1to1 src match 10.0.0.0/24 action 100.64.0.0/24 interface GigabitEthernet0/9/0"
+                    .to_string(),
+            ],
+            ..Default::default()
+        };
+
+        // Rule-free on a plugin-less VPP: applies, and
+        // the plugin is never converged.
+        target.apply_full(&EdgePlan::default()).unwrap();
+        assert!(
+            !ops.lock()
+                .unwrap()
+                .calls
+                .iter()
+                .any(|call| call.contains("lan_nat_converge")),
+            "{:?}",
+            ops.lock().unwrap().calls
+        );
+
+        // Rule-carrying on a plugin-less VPP: clean
+        // preflight failure naming the plugin, with no
+        // VPP call and no host command issued.
+        ops.lock().unwrap().calls.clear();
+        let runner_calls = runner.calls().len();
+        let err = target.apply_full(&rule_plan).unwrap_err();
+        assert!(err.contains("reflexion_lannat_plugin.so"), "{err}");
+        assert!(err.contains("nothing was applied"), "{err}");
+        assert!(ops.lock().unwrap().calls.is_empty());
+        assert_eq!(runner.calls().len(), runner_calls);
+
+        // With the plugin present the rules converge
+        // and the marker is recorded.
+        ops.lock().unwrap().lan_nat_present = true;
+        target.apply_full(&rule_plan).unwrap();
+        assert!(dir.path().join("lan-nat-applied").exists());
+
+        // Plugin gone again: even the rule-free plan
+        // must fail preflight, because the marker says
+        // the plugin holds state to retract.
+        ops.lock().unwrap().lan_nat_present = false;
+        let err = target.apply_full(&EdgePlan::default()).unwrap_err();
+        assert!(err.contains("reflexion_lannat_plugin.so"), "{err}");
+
+        // Present again: the rule-free plan converges
+        // to empty and clears the marker; after that a
+        // plugin-less VPP applies rule-free plans again.
+        ops.lock().unwrap().lan_nat_present = true;
+        target.apply_full(&EdgePlan::default()).unwrap();
+        assert!(
+            ops.lock()
+                .unwrap()
+                .calls
+                .contains(&"lan_nat_converge rules=0 loopback=-".to_string()),
+            "{:?}",
+            ops.lock().unwrap().calls
+        );
+        assert!(!dir.path().join("lan-nat-applied").exists());
+        ops.lock().unwrap().lan_nat_present = false;
+        target.apply_full(&EdgePlan::default()).unwrap();
     }
 
     #[test]

@@ -268,7 +268,18 @@ each NAT-enabled WAN (management-interface NAT refused;
 cradle rendering parity with the disclosed nftables
 fallback; VPP planes gain the general NAT44 feature and
 interface pool address). No sub-entry passes; count stays
-21 parents.
+21 parents. Patch 87 (2026-12-13) then fixed finding F6 in
+code: the reflexion VPP plugins are built into the edge
+tarball against the pinned VPP tree with a manifest
+recording the build and checksums (an explicit, declared
+skip when the packaging environment has no tree — the
+GitHub workflow's case, recorded as OP-07f), the Edge
+Ansible validates the manifest against its pin before any
+install or restart, installs and enables the plugins,
+verifies they loaded, and removes them on teardown, and
+the agent touches each plugin only when the configuration
+uses it, preflighting presence before programming
+anything. No sub-entry passes; count stays 21 parents.
 
 ---
 
@@ -454,11 +465,30 @@ interface pool address). No sub-entry passes; count stays
   rendering parity with the disclosed nftables fallback,
   and the VPP planes' general NAT44 feature + interface
   pool address — verified by translator, real-target and
-  backend generation tests. Findings F2 (DPDK bind
-  persistence), F6 (VPP plugin deployment) and F7 (tunnel
-  statistics) still gate their sub-entries, so ED-02
-  remains open with every dotted sub-entry unpassed; live
-  re-validation of F1/F3/F4/F5 is the next tranche.
+  backend generation tests. Finding F6 (the reflexion VPP
+  plugins were in neither the release tarball nor the Edge
+  Ansible deployment, and the agent dumped LAN-NAT plugin
+  state on every VPP apply, failing a DIA set mid-apply
+  after partial programming) is fixed in code by patch 87
+  — plugins built into the edge tarball against the pinned
+  VPP tree with a manifest recording the build and
+  per-plugin sha256 (explicit declared skip without a
+  tree; CI building them is OP-07f), Edge Ansible manifest
+  validation against its pin before any install/restart,
+  checksum-verified install into VPP's plugin directory,
+  startup enablement, post-restart `show plugins`
+  verification and teardown removal, and agent-side
+  conditional plugin use with a message-table preflight
+  that fails cleanly naming the missing `.so` — verified
+  by agent tests (rule-free apply on a plugin-less VPP,
+  preflight refusal with nothing programmed, marker
+  convergence), packaging fixture tests including a real
+  build against the pinned tree, and Ansible
+  syntax/render/manifest-refusal checks. Findings F2 (DPDK
+  bind persistence) and F7 (tunnel statistics) still gate
+  their sub-entries, so ED-02 remains open with every
+  dotted sub-entry unpassed; live re-validation of
+  F1/F3/F4/F5/F6 is the next tranche.
 - Confidence: high for a–g; ED-02h = needs coordinator check (how much of the 2026-12-05 run closes it).
 
 ### ED-04 — zebra-rs targets: only a static route ever verified live (the one-document apply + readback is implemented)
@@ -733,11 +763,21 @@ interface pool address). No sub-entry passes; count stays
   ISO installer image, validated by installing from it;
   **OP-07c** VirtualBox appliance image, validated by booting
   it; **OP-07d** KVM appliance image likewise; **OP-07e**
-  VMware appliance image likewise. A hypervisor form can
-  leave the list only as N/A by maintainer decision with the
-  compatibility doc's appliance claim narrowed to the forms
-  that exist. Shipping the ISO alone, or one appliance form,
-  narrows OP-07; it does not close it.
+  VMware appliance image likewise; **OP-07f** (patch 87)
+  the reflexion VPP plugins built by the release workflow
+  itself — the runner has no pinned VPP tree, so CI
+  packages with the explicit declared skip
+  (`REFLEXION_SKIP_VPP_PLUGINS=1`) and a release tarball's
+  VPP planes run without LAN NAT / multilink until the
+  operator builds the plugins against the pinned tree
+  (`scripts/build-vpp-plugins.sh`) and deploys them; closing
+  this needs the workflow to fetch the pinned .deb set,
+  extract it, and build both plugins on the runner. A
+  hypervisor form can leave the list only as N/A by
+  maintainer decision with the compatibility doc's
+  appliance claim narrowed to the forms that exist.
+  Shipping the ISO alone, or one appliance form, narrows
+  OP-07; it does not close it.
 - Confidence: high.
 
 ### OP-08 — Baremetal path provided, validation pending (narrowed by patch 78)

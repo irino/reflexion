@@ -73,6 +73,33 @@ to `2702` and drop the pin.
 DPDK is the copy bundled with VPP (`vpp-plugin-dpdk`), not the
 Ubuntu archive's DPDK, to avoid version-combination surprises.
 
+## The reflexion VPP plugins
+
+LAN NAT 1:1 and multilink are reflexion's own VPP plugins
+(`reflexion_lannat_plugin.so`, `reflexion_fwabf_plugin.so`),
+not distribution packages, and a plugin only loads into the
+exact VPP build it was compiled against. They ship in the
+edge tarball's `vpp-plugins/` directory with a
+`manifest.json` recording that build and each plugin's
+sha256 (built by `scripts/build-vpp-plugins.sh` against the
+pinned VPP tree). On the VPP data planes the playbook
+validates the manifest against `vpp_version` before
+installing or restarting anything — a missing manifest, one
+declaring the plugins skipped (a tarball packaged without a
+pinned VPP tree), or a version mismatch fails the run with
+the remedy named — then installs the plugins into
+`/usr/lib/x86_64-linux-gnu/vpp_plugins/` (checksum-verified),
+enables them in `startup.conf`, and verifies `show plugins`
+lists them after the restart. Point
+`reflexion_vpp_plugins_src` at the extracted tarball's
+`vpp-plugins/` (the default derives it from
+`reflexion_agent_src`'s location). Setting
+`reflexion_vpp_plugins_required=false` deploys a VPP plane
+knowingly without them: the agent then applies
+configurations that do not use LAN NAT / multilink and
+refuses ones that do, naming the missing plugin, before
+programming anything. Teardown removes the plugin files.
+
 ## Control plane: FRR or zebra-rs
 
 `edge_control_plane` in `group_vars/all.yml` (or `-e

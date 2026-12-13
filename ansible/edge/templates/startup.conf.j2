@@ -65,6 +65,15 @@ plugins {
 {% if edge_dataplane == 'vpp-af-xdp' %}
   plugin af_xdp_plugin.so { enable }
 {% endif %}
+{% if reflexion_vpp_plugins_required %}
+  ## The reflexion plugins (F6), installed by this playbook
+  ## from the edge tarball's vpp-plugins/ after manifest
+  ## validation against the pinned VPP version: LAN NAT 1:1
+  ## and multilink. The agent refuses configurations using
+  ## them when they are not loaded.
+  plugin reflexion_lannat_plugin.so { enable }
+  plugin reflexion_fwabf_plugin.so { enable }
+{% endif %}
 }
 
 logging {

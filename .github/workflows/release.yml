@@ -50,6 +50,17 @@ jobs:
           # package the version the tree carries.
           REF_NAME: ${{ github.ref_name }}
           REF_TYPE: ${{ github.ref_type }}
+          # The runner has no pinned VPP tree to build the
+          # reflexion VPP plugins against (they only load
+          # into the exact VPP build they were compiled
+          # for), so packaging opts out explicitly: the
+          # edge tarball's vpp-plugins/manifest.json
+          # declares the omission (F6). Building the
+          # plugins in CI is an open OP-07 sub-point;
+          # until then a release tarball's VPP planes run
+          # without LAN NAT / multilink unless the
+          # operator builds and deploys the plugins.
+          REFLEXION_SKIP_VPP_PLUGINS: "1"
         run: |
           if [ "$REF_TYPE" = "tag" ]; then
             scripts/package-release.sh "$REF_NAME" dist/release
@@ -59,6 +70,15 @@ jobs:
       - name: Verify checksums
         working-directory: dist/release
         run: sha256sum -c SHA256SUMS
+      - name: Verify the edge tarball declares the skipped VPP plugins
+        # The skip above must be declared in the tarball,
+        # never silent (F6): the manifest is the contract
+        # the Edge Ansible checks.
+        run: |
+          manifest="$(tar -xzOf dist/release/reflexion-edge-*.tar.gz \
+            --wildcards '*/vpp-plugins/manifest.json')"
+          echo "$manifest"
+          echo "$manifest" | grep -q '"skipped": true'
       - name: Upload workflow artifacts (dry-run evidence)
         uses: actions/upload-artifact@v4
         with:

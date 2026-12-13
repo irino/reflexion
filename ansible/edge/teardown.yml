@@ -70,6 +70,15 @@
       changed_when: "'changed' in reflexion_vfio_unbind.stdout"
       failed_when: false
 
+    # The reflexion plugins (F6) are ours, not the VPP
+    # packages': remove them explicitly so a later VPP
+    # reinstall does not silently load stale builds.
+    - name: Remove the reflexion VPP plugins
+      ansible.builtin.file:
+        path: "{{ reflexion_vpp_plugin_dir }}/{{ item }}"
+        state: absent
+      loop: "{{ reflexion_vpp_plugins }}"
+
     - name: Unhold the VPP packages
       ansible.builtin.dpkg_selections:
         name: "{{ item }}"

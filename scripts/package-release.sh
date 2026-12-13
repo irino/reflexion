@@ -23,10 +23,24 @@
 #       systemd service and places a frontend dist for the
 #       operator's static server, so they ship together.
 #   reflexion-edge-<version>-x86_64-unknown-linux-gnu.tar.gz
-#       bin/reflexion-agent. The edge host runs only the agent;
-#       the rest of the edge stack (VPP, FRR, zebra-rs, ...) is
-#       distribution/project packaging the Edge Ansible installs,
-#       not reflexion release artifacts.
+#       bin/reflexion-agent + vpp-plugins/ (the reflexion
+#       VPP plugins and their manifest.json). The rest of
+#       the edge stack (VPP, FRR, zebra-rs, ...) is
+#       distribution/project packaging the Edge Ansible
+#       installs, not reflexion release artifacts — but
+#       the plugins are reflexion's own and only load
+#       into the exact VPP build they were compiled
+#       against, so they ship here with the build
+#       recorded in the manifest (F6).
+#
+# The plugins are built by scripts/build-vpp-plugins.sh
+# against an extracted pinned VPP tree named by
+# REFLEXION_VPP_PREFIX. A packaging environment without
+# one (the GitHub release workflow) must opt out
+# explicitly with REFLEXION_SKIP_VPP_PLUGINS=1; the
+# manifest then declares the omission instead of the
+# tarball silently lacking the plugins. With neither
+# variable set, packaging fails.
 #
 # The frontend bundle is built with cargo + wasm-bindgen directly,
 # not the Dioxus CLI: the CLI downloads esbuild at build time,
@@ -190,6 +204,36 @@ EOF
 edge="reflexion-edge-$version"
 mkdir -p "$stage/$edge/bin"
 install -m 0755 "$agent_bin" "$stage/$edge/bin/reflexion-agent"
+# The reflexion VPP plugins (F6): built against the
+# pinned VPP tree REFLEXION_VPP_PREFIX names, or
+# explicitly skipped — the manifest in vpp-plugins/
+# records which, with the VPP build and per-plugin
+# sha256 when built.
+scripts/build-vpp-plugins.sh "$stage/$edge/vpp-plugins" "$version"
+plugin_manifest="$stage/$edge/vpp-plugins/manifest.json"
+if grep -q '"skipped": true' "$plugin_manifest"; then
+    plugins_readme="- \`vpp-plugins/manifest.json\` — declares that this
+  tarball was packaged WITHOUT the reflexion VPP plugins
+  (\`reflexion_lannat_plugin.so\`, \`reflexion_fwabf_plugin.so\`):
+  the packaging environment had no pinned VPP tree to build
+  them against. A VPP data plane deployed from this tarball
+  therefore has no LAN NAT 1:1 / multilink plugin; the agent
+  applies configurations that do not use them and refuses
+  ones that do, naming the missing plugin. Build the plugins
+  with \`scripts/build-vpp-plugins.sh\` against the pinned VPP
+  tree and deploy them with the Edge Ansible
+  (\`reflexion_vpp_plugins_src\`) to enable those features."
+else
+    plugins_vpp_version="$(sed -n 's/.*"vpp_version": "\([^"]*\)".*/\1/p' "$plugin_manifest")"
+    plugins_readme="- \`vpp-plugins/\` — the reflexion VPP plugins
+  (\`reflexion_lannat_plugin.so\` for LAN NAT 1:1,
+  \`reflexion_fwabf_plugin.so\` for multilink), built against
+  VPP $plugins_vpp_version, with \`manifest.json\` recording
+  that build and each plugin's sha256. A plugin only loads
+  into the exact VPP build it was compiled against; the
+  Edge Ansible refuses a manifest whose VPP version differs
+  from its pin."
+fi
 cp edge/agent/LICENSE LICENSING.md CHANGELOG.md "$stage/$edge/"
 cat > "$stage/$edge/README.md" <<EOF
 # reflexion edge agent $version
@@ -200,6 +244,7 @@ Contents:
   configuration sync, local web UI), $target, dynamically
   linked against glibc (${glibc_floor:-see the release notes} or
   newer).
+$plugins_readme
 - \`LICENSE\` (AGPL-3.0-or-later), \`LICENSING.md\`,
   \`CHANGELOG.md\`.
 
@@ -207,7 +252,8 @@ The agent alone is not an edge: the data/control planes (VPP,
 FRR or zebra-rs, and the rest of the host stack) are installed
 by the Edge Ansible in \`ansible/edge/\` on an Ubuntu 26.04 host,
 which also installs this binary as a systemd service — point
-\`reflexion_agent_src\` at \`bin/reflexion-agent\`. See
+\`reflexion_agent_src\` at \`bin/reflexion-agent\` and
+\`reflexion_vpp_plugins_src\` at \`vpp-plugins/\`. See
 docs/user-guide.md sections 2-3 in the source repository.
 \`reflexion-agent --version\` identifies the binary.
 

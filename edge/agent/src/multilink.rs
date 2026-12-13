@@ -668,6 +668,28 @@ impl MultilinkTarget {
         self.converge(plan)
     }
 
+    /// Whether converging to `plan` touches the
+    /// multilink plugin at all (F6): the plan wants
+    /// links or policies, or recorded state must be
+    /// retracted. A plan with neither, on a device that
+    /// never programmed any, must not send the plugin a
+    /// single message — a VPP without
+    /// `reflexion_fwabf_plugin.so` loaded is a valid
+    /// dataplane for such a configuration.
+    pub fn needs_plugin(&self, plan: &EdgePlan) -> bool {
+        let desired = parse_desired(plan);
+        !desired.links.is_empty()
+            || !desired.policies.is_empty()
+            || !self.state.links.is_empty()
+            || !self.state.policies.is_empty()
+    }
+
+    /// Whether the multilink plugin is loaded in the
+    /// dataplane (the F6 preflight probe).
+    pub fn plugin_present(&mut self) -> Result<bool, String> {
+        Ok(self.transport.plugin_present()?)
+    }
+
     /// The current multilink state (what the sync
     /// engine persists after a successful apply).
     pub fn state(&self) -> &MultilinkState {
@@ -680,6 +702,13 @@ impl MultilinkTarget {
     /// policy's and label's counters are reset *before*
     /// the dump — the original's order.
     pub fn collect_stats(&mut self, reset: bool) -> Result<MultilinkStats, String> {
+        // Nothing programmed, nothing to count (F6): the
+        // dumps are plugin messages, and a device that
+        // never used multilink must not send them — its
+        // VPP may not load the plugin at all.
+        if self.state.policies.is_empty() && self.state.registry.names().is_empty() {
+            return Ok(MultilinkStats::default());
+        }
         if reset {
             let policy_ids: Vec<u32> = self.state.policies.values().map(|p| p.policy_id).collect();
             for policy_id in policy_ids {
@@ -797,6 +826,17 @@ impl MultilinkTarget {
     fn converge_inner(&mut self, plan: &EdgePlan) -> Result<(), String> {
         let desired = parse_desired(plan);
         update_inventory(plan, &mut self.state.interfaces);
+        // No desired and no recorded multilink state
+        // (F6): convergence is already reached and the
+        // plugin is not touched — not even the interface
+        // dump, so a plugin-less VPP applies cleanly.
+        if desired.links.is_empty()
+            && desired.policies.is_empty()
+            && self.state.links.is_empty()
+            && self.state.policies.is_empty()
+        {
+            return Ok(());
+        }
         let indexes = self.index_map()?;
         let resolve = |name: &str| -> Result<u32, String> {
             indexes
@@ -1392,7 +1432,6 @@ mod tests {
 
     /// A scripted transport: records every call and
     /// serves canned dumps.
-    #[derive(Default)]
     struct FakeTransport {
         calls: Vec<String>,
         interfaces: Vec<(u32, String)>,
@@ -1402,6 +1441,28 @@ mod tests {
         labels6: Vec<LabelCounters>,
         next_acl: u32,
         fail_on: Option<String>,
+        /// Plugin dump invocations (F6: a device that
+        /// never used multilink must send none).
+        dump_calls: usize,
+        /// Whether the plugin reports as loaded (F6).
+        plugin_present: bool,
+    }
+
+    impl Default for FakeTransport {
+        fn default() -> Self {
+            FakeTransport {
+                calls: Vec::new(),
+                interfaces: Vec::new(),
+                policies: Vec::new(),
+                labels: Vec::new(),
+                policies6: Vec::new(),
+                labels6: Vec::new(),
+                next_acl: 0,
+                fail_on: None,
+                dump_calls: 0,
+                plugin_present: true,
+            }
+        }
     }
 
     impl FakeTransport {
@@ -1524,9 +1585,11 @@ mod tests {
         fn dump_policies(
             &mut self,
         ) -> Result<Vec<(u32, PolicyCounters)>, crate::fwabf::FwabfError> {
+            self.dump_calls += 1;
             Ok(self.policies.clone())
         }
         fn dump_labels(&mut self) -> Result<Vec<LabelCounters>, crate::fwabf::FwabfError> {
+            self.dump_calls += 1;
             Ok(self.labels.clone())
         }
         fn reset_policy_stats(&mut self, policy_id: u32) -> Result<(), crate::fwabf::FwabfError> {
@@ -1540,9 +1603,11 @@ mod tests {
         fn dump_policies6(
             &mut self,
         ) -> Result<Vec<(u32, PolicyCounters)>, crate::fwabf::FwabfError> {
+            self.dump_calls += 1;
             Ok(self.policies6.clone())
         }
         fn dump_labels6(&mut self) -> Result<Vec<LabelCounters>, crate::fwabf::FwabfError> {
+            self.dump_calls += 1;
             Ok(self.labels6.clone())
         }
         fn reset_policy_stats6(&mut self, policy_id: u32) -> Result<(), crate::fwabf::FwabfError> {
@@ -1555,6 +1620,9 @@ mod tests {
         }
         fn interfaces(&mut self) -> Result<Vec<(u32, String)>, crate::fwabf::FwabfError> {
             Ok(self.interfaces.clone())
+        }
+        fn plugin_present(&mut self) -> Result<bool, crate::fwabf::FwabfError> {
+            Ok(self.plugin_present)
         }
     }
 
@@ -1691,6 +1759,9 @@ mod tests {
         fn interfaces(&mut self) -> Result<Vec<(u32, String)>, crate::fwabf::FwabfError> {
             delegate!(self, interfaces,)
         }
+        fn plugin_present(&mut self) -> Result<bool, crate::fwabf::FwabfError> {
+            delegate!(self, plugin_present,)
+        }
     }
 
     fn plan_with(vpp_api: Vec<&str>, vpp_cli: Vec<&str>) -> EdgePlan {
@@ -1711,6 +1782,45 @@ mod tests {
             MultilinkTarget::new(Box::new(transport), dir.path(), MultilinkState::default())
                 .unwrap();
         (dir, target)
+    }
+
+    #[test]
+    fn plugin_is_untouched_without_multilink_state() {
+        // F6: no desired and no recorded multilink
+        // state means no plugin message at all — not
+        // from convergence, not from stats collection —
+        // so a VPP without reflexion_fwabf_plugin.so
+        // loaded applies and reports cleanly. Desired
+        // or recorded state is what makes the plugin
+        // required (the preflight's input).
+        let transport = SharedTransport::default();
+        transport.0.lock().unwrap().plugin_present = false;
+        transport.0.lock().unwrap().interfaces = vec![(1, "loop0".into()), (2, "loop1".into())];
+        let shared = transport.clone();
+        let (_dir, mut target) = target(transport);
+
+        let empty = plan_with(vec![], vec![]);
+        assert!(!target.needs_plugin(&empty));
+        assert!(!target.plugin_present().unwrap());
+        target.converge_plan(&empty).unwrap();
+        let stats = target.collect_stats(true).unwrap();
+        assert!(stats.rules.is_empty() && stats.labels.is_empty());
+        assert!(shared.calls().is_empty(), "{:?}", shared.calls());
+        assert_eq!(shared.0.lock().unwrap().dump_calls, 0);
+
+        // A desired link requires the plugin.
+        let with_link = plan_with(vec![LINK_LINE], vec![]);
+        assert!(target.needs_plugin(&with_link));
+
+        // Once programmed, recorded state alone keeps
+        // the requirement (retraction and stats are
+        // plugin operations).
+        shared.0.lock().unwrap().plugin_present = true;
+        target.converge_plan(&with_link).unwrap();
+        assert!(target.needs_plugin(&empty));
+        let dumps_before = shared.0.lock().unwrap().dump_calls;
+        target.collect_stats(false).unwrap();
+        assert!(shared.0.lock().unwrap().dump_calls > dumps_before);
     }
 
     #[test]

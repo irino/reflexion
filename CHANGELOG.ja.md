@@ -264,6 +264,46 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Fixed
 
+- **reflexion VPP プラグインが出荷・配備され、使用時
+  のみ触れられる**（パッケージング＋Edge Ansible＋
+  agent、パッチ87、Phase 6 発見事項 F6）：LAN NAT
+  （`reflexion_lannat_plugin.so`）と multilink
+  （`reflexion_fwabf_plugin.so`）のプラグインは
+  リリース tarball にも Edge Ansible の配備にも無く、
+  VPP 起動テンプレートも有効化しておらず、agent は
+  VPP apply のたびに LAN-NAT プラグイン状態を dump
+  していたため、LAN-NAT ポリシーの無い DIA set が
+  プラグイン無し VPP 上で、インタフェースを部分的に
+  設定した後に apply 途中で失敗していました。今は
+  `scripts/build-vpp-plugins.sh` が両プラグインを
+  抽出済みピン留め VPP ツリー（`REFLEXION_VPP_PREFIX`）
+  に対してビルドし、エッジ tarball の
+  `vpp-plugins/` へ、VPP ビルドと各プラグインの
+  sha256 を記録した `manifest.json` とともに入れます
+  （各 `.so` がそのビルドの版数文字列を持つことも
+  検証）。ツリーの無いパッケージング環境は明示的に
+  オプトアウトしなければならず
+  （`REFLEXION_SKIP_VPP_PLUGINS=1`、GitHub リリース
+  ワークフローがこれを使用）、その場合 manifest が
+  欠落を宣言します。CI でのプラグインビルドは OP-07
+  の未決サブ項目として記録しました。Edge Ansible は
+  何かをインストール／再起動する前に manifest を
+  `vpp_version` ピンと照合し（欠落・skip 宣言・版数
+  不一致は対処法を名指しして失敗）、プラグインを
+  チェックサム検証付きで VPP のプラグインディレクトリ
+  へ入れ、`startup.conf` で有効化し、再起動後に
+  `show plugins` に載ることを検証し、teardown で
+  除去します。`reflexion_vpp_plugins_required=false`
+  はプラグイン無しの VPP プレーンを承知で配備する
+  ためのものです。agent は設定が各プラグインを
+  使う時だけ触れ（結果／撤回 plan の LAN NAT 規則
+  または適用状態 marker、希望／記録済み multilink
+  リンク・ポリシー。統計収集含む）、何かを設定する
+  前にサーバのメッセージ表でプラグインの存在を
+  事前検査し、欠けた `.so` を名指しして綺麗に
+  失敗します。コード・パッケージング・Ansible
+  チェックまでで、実配備と再検証は次トランシェ、
+  登録簿の項目は閉じていません。
 - **カーネルプレーンが転送し、addr6 を設定し、LAN
   トラフィックを WAN へ NAT する**（agent＋backend＋
   Edge Ansible、パッチ86、Phase 6 発見事項 F3+F4）：

@@ -280,6 +280,47 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **The reflexion VPP plugins ship, deploy, and are
+  only touched when used** (packaging + Edge Ansible +
+  agent, patch 87, Phase 6 finding F6): the LAN NAT
+  (`reflexion_lannat_plugin.so`) and multilink
+  (`reflexion_fwabf_plugin.so`) plugins were in neither
+  the release tarball nor the Edge Ansible deployment,
+  the VPP startup template did not enable them, and the
+  agent dumped LAN-NAT plugin state on every VPP apply
+  — so a DIA set with no LAN-NAT policy failed mid-apply
+  on a plugin-less VPP, after partially programming
+  interfaces. Now `scripts/build-vpp-plugins.sh` builds
+  both plugins against an extracted pinned VPP tree
+  (`REFLEXION_VPP_PREFIX`) into the edge tarball's
+  `vpp-plugins/` with a `manifest.json` recording the
+  VPP build and each plugin's sha256 (each `.so` is
+  verified to carry that build's version string); a
+  packaging environment without the tree must opt out
+  explicitly (`REFLEXION_SKIP_VPP_PLUGINS=1`, which the
+  GitHub release workflow does) and the manifest then
+  declares the omission instead of the tarball silently
+  lacking the plugins — building them in CI is recorded
+  as an open OP-07 sub-point. The Edge Ansible validates
+  the manifest against its `vpp_version` pin before
+  installing or restarting anything (missing, skipped,
+  or version-mismatched manifests fail with the remedy
+  named), installs the plugins checksum-verified into
+  VPP's plugin directory, enables them in
+  `startup.conf`, verifies `show plugins` lists them
+  after the restart, and removes them on teardown;
+  `reflexion_vpp_plugins_required=false` deploys a VPP
+  plane knowingly without them. The agent touches each
+  plugin only when the configuration uses it (LAN NAT
+  rules in the resulting or retracted plan or the
+  applied-state marker; multilink links/policies
+  desired or recorded — stats collection included) and
+  preflights plugin presence from the server's message
+  table before programming anything, failing cleanly
+  with the missing `.so` named instead of stopping
+  mid-apply. Code, packaging and Ansible checks only:
+  live deployment and re-validation are the next
+  Phase 6 tranche, and no register item closes.
 - **Kernel plane forwards, programs addr6, and NATs LAN
   traffic out of the WAN** (agent + backend + Edge
   Ansible, patch 86, Phase 6 findings F3+F4): the kernel

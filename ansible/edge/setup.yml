@@ -58,6 +58,100 @@
       when: edge_dataplane == "cradle"
 
     # ---------------------------------------------------------- VPP
+    # The reflexion VPP plugins (F6) are validated before
+    # anything is installed or restarted: a manifest that
+    # is missing, declares the plugins skipped, or was
+    # built against a different VPP than the pin fails
+    # the run here, not at apply time on a half-deployed
+    # edge (the tranche-1 failure).
+    - name: Check the VPP plugin manifest exists (controller)
+      ansible.builtin.stat:
+        path: "{{ reflexion_vpp_plugins_src }}/manifest.json"
+      delegate_to: localhost
+      become: false
+      register: reflexion_vpp_manifest_stat
+      when:
+        - edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp']
+        - reflexion_vpp_plugins_required | bool
+
+    - name: Fail when the VPP plugin manifest is missing
+      ansible.builtin.fail:
+        msg: >-
+          {{ reflexion_vpp_plugins_src }}/manifest.json not found.
+          The VPP data planes need the reflexion plugins
+          ({{ reflexion_vpp_plugins | join(', ') }}): point
+          reflexion_vpp_plugins_src at the edge tarball's
+          vpp-plugins/ directory, or build them with
+          scripts/build-vpp-plugins.sh against the pinned VPP
+          tree. To deploy without them knowingly (no LAN NAT /
+          multilink), set reflexion_vpp_plugins_required=false.
+      when:
+        - edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp']
+        - reflexion_vpp_plugins_required | bool
+        - not reflexion_vpp_manifest_stat.stat.exists
+
+    - name: Read the VPP plugin manifest (controller)
+      ansible.builtin.slurp:
+        src: "{{ reflexion_vpp_plugins_src }}/manifest.json"
+      delegate_to: localhost
+      become: false
+      register: reflexion_vpp_manifest_raw
+      when:
+        - edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp']
+        - reflexion_vpp_plugins_required | bool
+
+    - name: Parse the VPP plugin manifest
+      ansible.builtin.set_fact:
+        reflexion_vpp_manifest: >-
+          {{ reflexion_vpp_manifest_raw.content | b64decode | from_json }}
+      when:
+        - edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp']
+        - reflexion_vpp_plugins_required | bool
+
+    - name: Refuse a manifest that declares the plugins skipped
+      ansible.builtin.fail:
+        msg: >-
+          {{ reflexion_vpp_plugins_src }}/manifest.json declares
+          the reflexion VPP plugins skipped
+          ({{ reflexion_vpp_manifest.skip_reason }}). Build them
+          with scripts/build-vpp-plugins.sh against the pinned
+          VPP tree ({{ vpp_version }}) and point
+          reflexion_vpp_plugins_src at the result, or set
+          reflexion_vpp_plugins_required=false to deploy
+          without LAN NAT / multilink knowingly.
+      when:
+        - edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp']
+        - reflexion_vpp_plugins_required | bool
+        - reflexion_vpp_manifest.skipped | bool
+
+    - name: Refuse plugins built against a different VPP
+      ansible.builtin.fail:
+        msg: >-
+          The reflexion VPP plugins in
+          {{ reflexion_vpp_plugins_src }} were built against VPP
+          {{ reflexion_vpp_manifest.vpp_version }}, but this
+          playbook pins VPP {{ vpp_version }}. A plugin only
+          loads into the exact VPP build it was compiled
+          against; rebuild with scripts/build-vpp-plugins.sh
+          against the pinned tree, or move the pin and the
+          plugins together.
+      when:
+        - edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp']
+        - reflexion_vpp_plugins_required | bool
+        - reflexion_vpp_manifest.vpp_version != vpp_version
+
+    - name: Refuse a manifest missing a required plugin
+      ansible.builtin.fail:
+        msg: >-
+          {{ reflexion_vpp_plugins_src }}/manifest.json does not
+          list {{ item }}; the manifest must carry both
+          reflexion plugins with their sha256 checksums.
+      loop: "{{ reflexion_vpp_plugins }}"
+      when:
+        - edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp']
+        - reflexion_vpp_plugins_required | bool
+        - item not in (reflexion_vpp_manifest.plugins | map(attribute='file') | list)
+
     - name: Ensure the apt keyring directory exists
       ansible.builtin.file:
         path: /etc/apt/keyrings
@@ -105,6 +199,28 @@
         selection: hold
       loop: "{{ vpp_packages }}"
       when: edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp']
+
+    # The reflexion plugins go into VPP's own plugin
+    # directory (root-owned, world-readable like the
+    # packaged plugins), checksum-verified against the
+    # manifest. Installed before startup.conf renders
+    # and VPP starts, so the first start already loads
+    # them; a changed plugin restarts VPP.
+    - name: Install the reflexion VPP plugins
+      ansible.builtin.copy:
+        src: "{{ reflexion_vpp_plugins_src }}/{{ item.file }}"
+        dest: "{{ reflexion_vpp_plugin_dir }}/{{ item.file }}"
+        owner: root
+        group: root
+        mode: "0644"
+        checksum: "sha256:{{ item.sha256 }}"
+      loop: "{{ reflexion_vpp_manifest.plugins }}"
+      loop_control:
+        label: "{{ item.file }}"
+      notify: Restart vpp
+      when:
+        - edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp']
+        - reflexion_vpp_plugins_required | bool
 
     - name: Set the hugepage count (original flexiEdge default)
       ansible.builtin.copy:
@@ -209,6 +325,55 @@
         state: started
         daemon_reload: true
       when: edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp']
+
+    # Flush the VPP restart (startup.conf / plugin
+    # changes) before verifying the plugins loaded, so
+    # the check reads the process that will serve.
+    - name: Apply pending restarts before verifying the plugins
+      ansible.builtin.meta: flush_handlers
+      when:
+        - edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp']
+        - reflexion_vpp_plugins_required | bool
+
+    - name: Verify the reflexion VPP plugins loaded
+      ansible.builtin.shell: |
+        vppctl -s /run/vpp/cli.sock show plugins 2>/dev/null \
+          || vppctl -s /run/vpp/cli.sock show plugin
+      args:
+        executable: /bin/bash
+      register: reflexion_vpp_plugins_loaded
+      changed_when: false
+      # The explicit fail task below carries the message.
+      failed_when: false
+      retries: 15
+      delay: 2
+      until: >-
+        reflexion_vpp_plugins | difference(
+          reflexion_vpp_plugins_loaded.stdout_lines
+          | map('split') | map('first') | list) | length == 0
+      when:
+        - edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp']
+        - reflexion_vpp_plugins_required | bool
+
+    - name: Fail when a reflexion VPP plugin did not load
+      ansible.builtin.fail:
+        msg: >-
+          VPP is running but does not list
+          {{ reflexion_vpp_plugins | difference(
+               reflexion_vpp_plugins_loaded.stdout_lines
+               | map('split') | map('first') | list) | join(', ') }}
+          in `show plugins`. The plugin files are in
+          {{ reflexion_vpp_plugin_dir }} and enabled in
+          /etc/vpp/startup.conf; check /var/log/vpp/vpp.log
+          for the load error (a version mismatch against
+          VPP {{ vpp_version }} is the usual cause).
+      when:
+        - edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp']
+        - reflexion_vpp_plugins_required | bool
+        - >-
+          reflexion_vpp_plugins | difference(
+            reflexion_vpp_plugins_loaded.stdout_lines
+            | map('split') | map('first') | list) | length > 0
 
     # ---------------------------------------------------------- FRR
     - name: Install FRR from the Ubuntu 26.04 archive

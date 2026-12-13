@@ -608,6 +608,19 @@ pub trait FwabfTransport: Send {
     /// The dataplane's interfaces as
     /// `(sw_if_index, name)` pairs.
     fn interfaces(&mut self) -> Result<Vec<(u32, String)>, FwabfError>;
+    /// Whether the multilink plugin
+    /// (`reflexion_fwabf_plugin.so`) is loaded in the
+    /// dataplane (F6 preflight): a configuration that
+    /// uses multilink must fail before any state is
+    /// programmed when it is not, and one that does not
+    /// must never touch the plugin's messages. The
+    /// default assumes presence (test transports, the
+    /// CLI transport whose own errors name the missing
+    /// command); the binary-API transport decides from
+    /// the server's message table.
+    fn plugin_present(&mut self) -> Result<bool, FwabfError> {
+        Ok(true)
+    }
 }
 
 // ----------------------------------------------------------------
@@ -899,6 +912,12 @@ impl FwabfTransport for ApiTransport {
             out.push((sw_if_index, name));
         }
         Ok(out)
+    }
+
+    fn plugin_present(&mut self) -> Result<bool, FwabfError> {
+        // The plugin registers its whole message family
+        // at load; one representative message decides.
+        Ok(self.client.has_message("fwabf_link_add_del")?)
     }
 }
 
