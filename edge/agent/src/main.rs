@@ -43,7 +43,9 @@
 //!   a `{"requests": [...]}` object or a bare array) into the
 //!   edge plan it implies and print it. `--ifname DEV=VPPNAME`
 //!   supplies the dev_id → VPP interface name resolutions the
-//!   translation needs (repeatable).
+//!   translation needs (repeatable); `--physical-ifname
+//!   DEV=NETDEV` supplies the ED-18a af-packet WAN interfaces'
+//!   physical netdev names the HTB rendering targets.
 //! - `ui` — serve the local web UI (see
 //!   [`reflexion_agent::ui`]); with an HTTPS certificate pair
 //!   configured it serves HTTPS on the same port instead.
@@ -383,6 +385,13 @@ async fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+            let physical_names = match cli::physical_ifname_map(&args) {
+                Ok(names) => names,
+                Err(err) => {
+                    eprintln!("{err}");
+                    return ExitCode::FAILURE;
+                }
+            };
             let (plane, dataplane) = match cli::plane_dataplane(&args) {
                 Ok(pair) => pair,
                 Err(err) => {
@@ -390,8 +399,13 @@ async fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            match reflexion_agent::edge::translate_with_options(&requests, &names, plane, dataplane)
-            {
+            match reflexion_agent::edge::translate_with_physical_names(
+                &requests,
+                &names,
+                &physical_names,
+                plane,
+                dataplane,
+            ) {
                 Ok(plan) => {
                     print!("{}", cli::plan_text(&plan));
                     ExitCode::SUCCESS

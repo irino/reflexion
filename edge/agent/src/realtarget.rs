@@ -4792,11 +4792,27 @@ impl RealTarget {
     /// variant must never be blocked by the state it is
     /// leaving. Every failure found is aggregated and
     /// named; the apply then fails with nothing
-    /// applied. The `tc` availability check lands here
-    /// (step 3's HTB rendering extends this same
-    /// pre-flight): a variant whose purpose is kernel
-    /// scheduling must not apply on a host where `tc`
-    /// cannot even answer for the WAN netdev.
+    /// applied. The `tc` availability check lands here:
+    /// a variant whose purpose is kernel scheduling
+    /// must not apply on a host where `tc` cannot even
+    /// answer for the WAN netdev. Step 3 extends the
+    /// same pre-flight to the plan's rendered HTB
+    /// lines: every tc line must target a listed
+    /// physical netdev (never the management
+    /// interface, a linux-cp tap or a VPP name), carry
+    /// no ingress qdisc (inbound policing stays in
+    /// VPP, decision D3) and no `pedit` DSCP assertion
+    /// (VPP's egress map marks; a second assertion
+    /// would mask a broken marking path) — a plan that
+    /// violates any of these refuses here, before
+    /// partial application, instead of failing or
+    /// silently mis-scheduling mid-apply. There is no
+    /// note-counted "QoS applied except scheduling"
+    /// outcome on this variant (design section 5): a
+    /// tc apply failure that still occurs is a hard
+    /// apply failure, and the sync engine's rollback
+    /// (patch 85) restores the previous plan, whose
+    /// tc lines rebuild its tree.
     fn af_packet_preflight(&mut self, plan: &EdgePlan, retract: &EdgePlan) -> Result<(), String> {
         if plan.dataplane != DataPlane::VppDpdkAfPacketWan {
             return Ok(());
@@ -4981,6 +4997,43 @@ impl RealTarget {
                         wan.physical
                     )),
                 }
+            }
+        }
+        // Step 3: the plan's rendered HTB lines are
+        // judged before anything moves (see the
+        // method documentation). Retracted tc lines
+        // are not judged: tearing down a tree the
+        // previous plan rendered must never be blocked
+        // by the shape it was rendered in.
+        for line in plan.host_commands.iter().filter(|line| is_tc_line(line)) {
+            match tc_interface_name(line) {
+                Some(interface) if listed.contains(&interface) => {}
+                Some(interface) => refusals.push(format!(
+                    "tc HTB line targets {interface}, which is not a \
+                     listed af-packet WAN netdev; scheduling renders \
+                     only on the physical WAN netdevs (never the \
+                     management interface, a linux-cp tap or a VPP \
+                     name): `{line}`"
+                )),
+                None => refusals.push(format!(
+                    "tc HTB line names no device; refusing to apply \
+                     an unjudged scheduling line: `{line}`"
+                )),
+            }
+            if line.split_whitespace().any(|tok| tok == "ingress") {
+                refusals.push(format!(
+                    "tc ingress qdisc is not rendered on \
+                     vpp-dpdk-afpacket-wan (inbound policing stays in \
+                     VPP, decision D3): `{line}`"
+                ));
+            }
+            if line.split_whitespace().any(|tok| tok == "pedit") {
+                refusals.push(format!(
+                    "tc pedit DSCP assertion is not rendered on \
+                     vpp-dpdk-afpacket-wan (VPP's qos egress map \
+                     marks; asserting twice would mask a broken \
+                     marking path): `{line}`"
+                ));
             }
         }
         if !refusals.is_empty() {
@@ -5331,6 +5384,33 @@ impl PlanTarget for RealTarget {
                 if changed {
                     let _ = self.names.save(&self.cfg.state_dir);
                 }
+            }
+        }
+        names
+    }
+
+    fn physical_interface_names(&mut self, dev_ids: &[String]) -> HashMap<String, String> {
+        // ED-18a step 3: only the listed af-packet WAN
+        // netdevs, keyed by the requested dev_id
+        // spelling (canonical correspondence, as in
+        // the name resolution). A device the evidence
+        // cannot prove is absent: its QoS rows stay
+        // counted as dropped in the plan and the
+        // apply-time pre-flight refuses by name.
+        let mut names = HashMap::new();
+        if self.dataplane != DataPlane::VppDpdkAfPacketWan
+            || self.cfg.af_packet_wan_interfaces.is_empty()
+        {
+            return names;
+        }
+        let physical = self.physical_by_dev_id();
+        for dev_id in dev_ids {
+            let wanted = crate::afpacket::canonical_dev_id(dev_id);
+            if let Some((_, name)) = physical.iter().find(|(candidate, name)| {
+                crate::afpacket::canonical_dev_id(candidate) == wanted
+                    && self.cfg.af_packet_wan_interfaces.contains(name)
+            }) {
+                names.insert(dev_id.clone(), name.clone());
             }
         }
         names
@@ -8251,6 +8331,104 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
             cfg,
         );
         target.apply_full(&EdgePlan::default()).unwrap();
+    }
+
+    #[test]
+    fn af_packet_physical_names_cover_only_listed_wans() {
+        // Step 3: the translator's physical mapping
+        // carries the listed WAN netdev keyed by the
+        // requested dev_id spelling, and nothing else
+        // (the LAN device in the inventory is not a
+        // scheduling target).
+        let dir = tempfile::tempdir().unwrap();
+        let mut target = make_target_with_cfg(
+            dir.path(),
+            boxed(FakeRunner::new()),
+            Box::new(af_packet_ops()),
+            DataPlane::VppDpdkAfPacketWan,
+            af_packet_cfg(dir.path()),
+        );
+        let names = target.physical_interface_names(&[
+            "pci:0000:00:08.0".to_string(),
+            "pci:0000:00:09.0".to_string(),
+        ]);
+        assert_eq!(
+            names,
+            HashMap::from([("pci:0000:00:08.0".to_string(), "eth1".to_string())])
+        );
+    }
+
+    #[test]
+    fn af_packet_preflight_judges_the_rendered_htb_lines() {
+        // Step 3 hard failure: a plan whose tc lines
+        // target a non-listed device (the management
+        // interface, a tap, a VPP name), carry an
+        // ingress qdisc, or assert DSCP with pedit
+        // refuses in the pre-flight, before anything
+        // is applied — there is no note-counted
+        // unscheduled outcome on this variant.
+        for (line, needle) in [
+            (
+                "tc qdisc add dev mgmt0 root handle 1: htb default 14",
+                "not a listed af-packet WAN netdev",
+            ),
+            (
+                "tc qdisc add dev vpp0 root handle 1: htb default 14",
+                "not a listed af-packet WAN netdev",
+            ),
+            (
+                "tc qdisc add dev host-eth1 root handle 1: htb default 14",
+                "not a listed af-packet WAN netdev",
+            ),
+            (
+                "tc qdisc add dev eth1 handle ffff: ingress",
+                "ingress qdisc is not rendered",
+            ),
+            (
+                "tc filter add dev eth1 parent 1: protocol ip prio 1 u32 match ip dsfield 184 0xfc flowid 1:10 action pedit ex munge ip dsfield set 46 retain 0x3",
+                "pedit DSCP assertion is not rendered",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut target = make_target_with_cfg(
+                dir.path(),
+                boxed(af_packet_runner()),
+                Box::new(af_packet_ops()),
+                DataPlane::VppDpdkAfPacketWan,
+                af_packet_cfg(dir.path()),
+            );
+            let mut plan = af_packet_plan();
+            plan.host_commands = vec![line.to_string()];
+            let err = target.apply_full(&plan).unwrap_err();
+            assert!(err.contains(needle), "{line}: {err}");
+            assert!(err.contains("nothing applied"), "{err}");
+            assert!(!dir.path().join("plan-current.txt").exists());
+        }
+        // The rendered shape itself applies: the tree
+        // lines run through the rebuild-managed tc
+        // convergence on the physical netdev.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner(Arc::new(Mutex::new(af_packet_runner())));
+        let mut target = make_target_with_cfg(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(af_packet_ops()),
+            DataPlane::VppDpdkAfPacketWan,
+            af_packet_cfg(dir.path()),
+        );
+        let mut plan = af_packet_plan();
+        plan.host_commands = vec![
+            "tc qdisc add dev eth1 root handle 1: htb default 14".to_string(),
+            "tc class add dev eth1 parent 1: classid 1:1 htb rate 100000kbit ceil 100000kbit"
+                .to_string(),
+            "tc filter add dev eth1 parent 1: protocol ip prio 1 u32 match ip dsfield 0 0xfc flowid 1:14"
+                .to_string(),
+        ];
+        target.apply_full(&plan).unwrap();
+        assert_eq!(
+            runner.calls_matching("tc qdisc add dev eth1 root handle 1: htb default 14"),
+            1
+        );
     }
 
     // -- engine level ----------------------------------------

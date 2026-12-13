@@ -165,7 +165,7 @@ pub fn spec_for(command: &str) -> ArgSpec {
             shorts: &[],
         },
         "plan" => ArgSpec {
-            value_opts: &["ifname"],
+            value_opts: &["ifname", "physical-ifname"],
             multi_opts: &[],
             flag_opts: &[],
             shorts: &[],
@@ -646,13 +646,31 @@ pub fn build_engine(
 
 /// The `--ifname DEV=VPPNAME` resolutions, as `plan` collects.
 pub fn ifname_map(args: &ParsedArgs) -> Result<HashMap<String, String>, String> {
+    dev_name_map(args, "ifname", "VPPNAME")
+}
+
+/// The `--physical-ifname DEV=NETDEV` resolutions, as
+/// `plan` collects: the ED-18a af-packet WAN
+/// interfaces' physical kernel netdev names by
+/// `dev_id`, which the HTB rendering targets (design
+/// section 3.4). Only listed af-packet WAN interfaces
+/// belong here.
+pub fn physical_ifname_map(args: &ParsedArgs) -> Result<HashMap<String, String>, String> {
+    dev_name_map(args, "physical-ifname", "NETDEV")
+}
+
+fn dev_name_map(
+    args: &ParsedArgs,
+    option: &str,
+    placeholder: &str,
+) -> Result<HashMap<String, String>, String> {
     let mut names = HashMap::new();
-    for value in args.values_all("ifname") {
+    for value in args.values_all(option) {
         match value.split_once('=') {
             Some((dev, name)) => {
                 names.insert(dev.to_string(), name.to_string());
             }
-            None => return Err(format!("--ifname expects DEV=VPPNAME, got {value}")),
+            None => return Err(format!("--{option} expects DEV={placeholder}, got {value}")),
         }
     }
     Ok(names)

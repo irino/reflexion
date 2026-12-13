@@ -55,6 +55,35 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Added
 
+- **ED-18a hybrid data plane, step 3: QoS HTB
+  rendering** (patch 103, open item ED-18): on
+  `vpp-dpdk-afpacket-wan` a QoS policy bound to an
+  af-packet WAN interface now renders patch 60's HTB
+  tree (root class 1:1 at the TX rate, leaf classes
+  1:10-1:14 in fixed queue order, realtime
+  rate=ceil=TX x limit%, data queues rate=TX x
+  weight/sum with ceil=TX, DSCP-keyed u32 filters,
+  bestEffort default class) as host commands on the
+  physical netdev, keyed on the DSCP VPP's qos egress
+  map writes — with no tc `pedit` assertion (a second
+  assertion would mask a broken VPP marking path) and
+  no tc ingress qdisc (inbound policing stays in VPP).
+  Those scheduling rows are applied and no longer
+  counted as dropped; rows bound to non-af-packet
+  interfaces keep the counted disclosure. The
+  apply-time pre-flight additionally judges the plan's
+  tc lines before partial application (listed physical
+  netdev only — never management, a tap or a VPP name
+  — no ingress, no pedit), so there is no note-counted
+  unscheduled outcome on this variant. The
+  quality-monitor probe check found probes unmarked
+  (DSCP 0, queued behind bulk data); the probe socket
+  now marks CS6 at origin on every plane. Translator
+  golden fixtures, note-count assertions and the
+  vpp-dpdk byte-identical regression are verified;
+  live shaping, tunnel outer-header marking and probe
+  mark survival through VPP egress marking are not
+  (ED-18a.3).
 - **ED-18a hybrid data plane, step 2: name resolution +
   pre-flight** (patch 102, open item ED-18): on
   `vpp-dpdk-afpacket-wan` the agent now resolves each WAN

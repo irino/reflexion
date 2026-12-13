@@ -1,13 +1,17 @@
 # ED-18 design: WAN af-packet + tc HTB egress scheduling (LAN stays DPDK)
 
 Status: **design recorded** (2026-12-13, patch 97);
-**implementation steps 1–2 landed** (2026-12-13, patches 101
-and 102) on the maintainer's go-ahead, with the §9 decision
-points settled as recorded at the end of §9. Steps 3–5 (QoS
-rendering, retraction/watchdog, docs/runbook) are later
-patches; until step 3 the variant translates like `vpp-dpdk` and
-QoS scheduling rows are still counted as dropped, disclosed in
-every plan. No live-traffic claim is made by steps 1–2. This document designs variant **ED-18a** (the
+**implementation steps 1–3 landed** (2026-12-13, patches 101,
+102 and 103) on the maintainer's go-ahead, with the §9 decision
+points settled as recorded at the end of §9. Steps 4–5
+(retraction/watchdog, docs/runbook) are later patches. Since
+step 3 a QoS policy bound to an af-packet WAN interface renders
+its HTB tree on the physical netdev and its scheduling rows are
+applied, not counted as dropped; rows bound to a non-af-packet
+interface keep the counted disclosure. No live-traffic claim is
+made by steps 1–3: whether the tree actually schedules under
+traffic (including tunnel outer-header marking and the probe
+mark's survival through VPP egress marking) is ED-18a.3. This document designs variant **ED-18a** (the
 maintainer's leading candidate, 2026-12-08); variant ED-18b
 (AF-XDP receive-only + tap egress) stays recorded as the fallback
 in the register and is not designed here.
@@ -269,7 +273,12 @@ The translator change is deliberately small:
   If some tunnel form does not propagate the mark, that form's
   traffic falls to the default class and the translator must
   count it in a note until fixed — disclosed degradation, per
-  standing discipline.
+  standing discipline. *Step 3 status (patch 103): no tunnel
+  form is known not to propagate the mark, and translation
+  cannot prove propagation either way, so no note is counted
+  yet; per-form outer-header marking is an ED-18a.3 live
+  verification item, and a form found not to propagate gets
+  the counted note then.*
 
 ### 3.5 MTU and offloads
 
@@ -332,6 +341,18 @@ likewise never rendered on the management netdev.
   behind bulk data, or measurement will report the queue, not
   the path. Whether probes already mark that way is an
   implementation check (§7 step 3), not an assumption.
+  *Step 3 finding (patch 103): they did not — the quality
+  monitor's ICMP probe set no TOS/traffic-class, so probes
+  carried DSCP 0 into the best-effort/default class. The
+  probe socket now marks CS6 (48) at origin, for both
+  families and on every plane (the kernel plane's HTB tree
+  has the same interaction). Two bounds are recorded: the
+  control-signaling queue's rewrite is policy-configured, so
+  a policy rewriting it to something other than CS6 does not
+  capture the probes; and whether VPP's qos egress mark
+  preserves a locally-originated probe's DSCP at WAN egress
+  or rewrites it from the packet's QoS metadata is an
+  ED-18a.3 live item.*
 
 ## 4. Configuration surface
 
@@ -492,7 +513,18 @@ the one unacceptable failure. Hence:
    suppression for af-packet WANs, probe DSCP check (§3.8).
    Tests: translator golden fixtures per queue shape,
    note-count assertions, regression that `vpp-dpdk` rendering
-   is byte-identical.
+   is byte-identical. *Landed patch 103 (2026-12-13): the
+   translator takes the `dev_id` -> physical-name mapping
+   from the target (listed WANs only; `plan
+   --physical-ifname` offline), `render_qos_htb` gained the
+   pedit-assertion switch, the pre-flight additionally judges
+   the plan's tc lines (listed physical netdev only, no
+   ingress, no pedit) before partial application, and the
+   probe marking finding is recorded in §3.8. The tc lines
+   are rebuild-managed host commands like the kernel
+   planes', so policy removal already tears the tree down;
+   step 4 formalises retraction/watchdog convergence and
+   its tests. No live claim.*
 4. **Retraction + watchdog.** Rebuild-managed HTB convergence
    on this variant, plane-switch cleanup, watchdog af-packet
    verification. Tests: apply/remove/re-apply idempotence,

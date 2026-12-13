@@ -22,7 +22,10 @@ serde_json = "1"
 serde_yaml = "0.9"
 flate2 = "1"
 base64 = "0.22"
-socket2 = "0.6"
+# `all` for `set_tclass_v6`: the quality monitor marks its
+# ICMPv6 probes with the control-signaling DSCP (ED-18a
+# step 3), which socket2 gates behind that feature.
+socket2 = { version = "0.6", features = ["all"] }
 # OP-09 self-upgrade: tarball checksum verification against
 # the backend-pinned hash.
 sha2 = "0.10"

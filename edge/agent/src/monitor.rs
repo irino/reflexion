@@ -95,6 +95,28 @@ pub const TICK: Duration = Duration::from_secs(1);
 /// `WAN_MONITOR_PROBE_TIMEOUT`, also the tunnel default).
 pub const PROBE_TIMEOUT: Duration = Duration::from_millis(1000);
 
+/// The DSCP the probe socket marks its echo requests
+/// with: CS6 (48), the network-control codepoint —
+/// the control-signaling queue's conventional rewrite.
+/// ED-18a step 3 (design section 3.8) checked this:
+/// the probe previously set no TOS/traffic-class at
+/// all, so on a shaped WAN (the hybrid plane's tc HTB
+/// tree, or the kernel plane's) probes carried DSCP 0
+/// and queued in the best-effort/default class behind
+/// bulk data — measurement reporting the queue, not
+/// the path. The socket now marks CS6 at origin. Two
+/// bounds are recorded, not hidden: the
+/// control-signaling queue's rewrite is
+/// policy-configured, so a policy rewriting it to
+/// something other than CS6 does not capture the
+/// probes (they land in the default class); and
+/// whether VPP's qos egress mark preserves a
+/// locally-originated probe's DSCP at WAN egress, or
+/// rewrites it from the packet's QoS metadata, is a
+/// live question for ED-18a.3 — translation cannot
+/// prove it.
+pub const PROBE_DSCP: u32 = 48;
+
 /// Sliding-window size for tunnel links
 /// (`fwtunnel_stats.WINDOW_SIZE`).
 pub const TUNNEL_WINDOW: usize = 30;
@@ -184,6 +206,14 @@ impl ProbeTransport for IcmpProbe {
                 std::net::SocketAddrV6::new(target, 0, 0, 0).into(),
             ),
         };
+        // Mark the probe with the control-signaling
+        // DSCP (see `PROBE_DSCP`): a shaped WAN must
+        // not queue measurement behind bulk data. A
+        // marking failure reads as a failed probe,
+        // like every other socket error here — never
+        // an unmarked probe pretending to measure the
+        // path.
+        mark_probe_socket(&socket, target).ok()?;
         socket.send_to(&packet, &dest).ok()?;
         let started = Instant::now();
         let deadline = started + timeout;
@@ -211,6 +241,16 @@ impl ProbeTransport for IcmpProbe {
                 Err(_) => return None,
             }
         }
+    }
+}
+
+/// Sets the probe socket's TOS (IPv4) / traffic
+/// class (IPv6) to [`PROBE_DSCP`] in the DSCP field
+/// (ECN bits zero).
+fn mark_probe_socket(socket: &socket2::Socket, target: IpAddr) -> std::io::Result<()> {
+    match target {
+        IpAddr::V4(_) => socket.set_tos_v4(PROBE_DSCP << 2),
+        IpAddr::V6(_) => socket.set_tclass_v6(PROBE_DSCP << 2),
     }
 }
 
@@ -1091,6 +1131,24 @@ mod tests {
         assert_eq!(targets[0].key, "tunnel-6");
         assert_eq!(targets[0].kind, LinkKind::Tunnel);
         assert_eq!(targets[0].address, "2001:db8::1".parse::<IpAddr>().unwrap());
+    }
+
+    #[test]
+    fn probe_socket_marks_the_control_signaling_dscp() {
+        // ED-18a step 3 (design 3.8): probes carry
+        // CS6 at origin so a shaped WAN does not queue
+        // measurement behind bulk data. Exercised on
+        // datagram sockets (raw sockets need
+        // CAP_NET_RAW); the production probe marks
+        // through the same helper.
+        use socket2::{Domain, Protocol, Socket, Type};
+        assert_eq!(PROBE_DSCP, 48);
+        let v4 = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+        mark_probe_socket(&v4, IpAddr::V4(Ipv4Addr::LOCALHOST)).unwrap();
+        assert_eq!(v4.tos_v4().unwrap(), 48 << 2);
+        let v6 = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+        mark_probe_socket(&v6, IpAddr::V6(Ipv6Addr::LOCALHOST)).unwrap();
+        assert_eq!(v6.tclass_v6().unwrap(), 48 << 2);
     }
 
     #[test]

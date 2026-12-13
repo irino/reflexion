@@ -33,7 +33,7 @@
 //! names are resolved through the target as well.
 
 use crate::applier::{AppliedState, Applier, ApplyError};
-use crate::edge::{translate_with_options, ControlPlane, DataPlane, EdgePlan};
+use crate::edge::{translate_with_physical_names, ControlPlane, DataPlane, EdgePlan};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
@@ -50,6 +50,21 @@ pub trait PlanTarget: Send {
     /// dump and the agent's own records — never from host
     /// naming conventions).
     fn interface_names(&mut self, dev_ids: &[String]) -> HashMap<String, String>;
+    /// Resolves the physical kernel netdev name for
+    /// each ED-18a af-packet WAN `dev_id` (design
+    /// section 3.4): the listed WANs only, keyed by
+    /// the requested `dev_id` spelling, so the
+    /// translator can render the QoS HTB tree on the
+    /// physical netdev. Targets without a physical
+    /// dataplane (the file target) and every other
+    /// data plane return the default empty map; a QoS
+    /// policy bound to a device absent from the map
+    /// keeps patch 47's counted degradation and the
+    /// real target's pre-flight refuses the
+    /// disagreement before applying.
+    fn physical_interface_names(&mut self, _dev_ids: &[String]) -> HashMap<String, String> {
+        HashMap::new()
+    }
     /// Replaces whatever the target holds with `plan`.
     fn apply_full(&mut self, plan: &EdgePlan) -> Result<(), String>;
     /// Replaces `previous` with `plan`, retracting state
@@ -477,9 +492,20 @@ impl SyncEngine {
         // Names are resolved by the target side before
         // translation: several verbs cannot render without
         // the VPP name of the interfaces they touch.
-        let names = target.interface_names(&collect_dev_ids(desired));
-        let new_plan = translate_with_options(desired, &names, self.plane, self.dataplane)
-            .map_err(|err| err.to_string())?;
+        let dev_ids = collect_dev_ids(desired);
+        let names = target.interface_names(&dev_ids);
+        // ED-18a step 3: the physical netdev names the
+        // HTB rendering targets, from the same target
+        // evidence as the VPP names.
+        let physical_names = target.physical_interface_names(&dev_ids);
+        let new_plan = translate_with_physical_names(
+            desired,
+            &names,
+            &physical_names,
+            self.plane,
+            self.dataplane,
+        )
+        .map_err(|err| err.to_string())?;
         // A control-plane or data-plane switch re-renders
         // everything; converge with a full apply rather
         // than a cross-plane delta.
