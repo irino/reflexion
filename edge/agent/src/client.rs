@@ -1086,16 +1086,17 @@ fn handle_request_with_apps(
             }
         }
         (Some("agent"), Some("get-device-packet-traces")) => {
-            // A VPP packet trace is stateful (add / wait /
-            // show / clear) and cannot run inside this
-            // synchronous handler; on a VPP dataplane the
-            // honest answer is an error, not an empty trace
-            // list. Non-VPP planes have no tracing facility
-            // and keep the empty answer.
-            if engine.dataplane().uses_vpp() {
-                request.err("packet traces not implemented")
-            } else {
-                request.ok(json!([]))
+            // AG-09a: on a VPP dataplane the trace sequence
+            // (clear / add / bounded wait / show / clear)
+            // runs in the handler, as the original agent ran
+            // it; the wait is clamped inside the backend's
+            // channel timeout. A VPP that cannot trace
+            // answers a named error, not a fake empty list.
+            // Non-VPP planes have no tracing facility and
+            // keep the documented empty answer.
+            match sysinfo::packet_traces(engine.dataplane(), request.params()) {
+                Ok(traces) => request.ok(json!(traces)),
+                Err(err) => request.err(err),
             }
         }
         (Some("agent"), Some("get-bgp-status")) => request.ok(sysinfo::bgp_status(engine.plane())),
@@ -1974,17 +1975,33 @@ mod handler_tests {
         assert_eq!(logs.msg.ok, 1);
         assert!(logs.msg.message.is_array());
 
-        // Packet traces on a VPP dataplane are an honest
-        // error (the trace sequence cannot run in this
-        // synchronous handler); on a non-VPP dataplane the
-        // empty answer stands.
+        // Packet traces on a VPP dataplane run the trace
+        // sequence (AG-09a); the sequence itself is asserted
+        // against a fake runner in sysinfo's tests. Here the
+        // host has no live VPP, so the answer is the named
+        // unavailable error — never the old not-implemented
+        // stub, and never a fake empty list. timeout 0 keeps
+        // the test from waiting if a vppctl does answer.
         let traces = handle_request(
-            &request(json!({ "entity": "agent", "message": "get-device-packet-traces" })),
+            &request(
+                json!({ "entity": "agent", "message": "get-device-packet-traces",
+                "params": { "packets": 1, "timeout": 0 } }),
+            ),
             &engine,
             30,
         );
-        assert_eq!(traces.msg.ok, 0);
-        assert_eq!(traces.msg.message, json!("packet traces not implemented"));
+        if traces.msg.ok == 0 {
+            assert!(
+                traces.msg.message.as_str().is_some_and(|text| {
+                    text.starts_with("packet traces unavailable")
+                        || text.starts_with("packet traces failed")
+                }),
+                "{}",
+                traces.msg.message
+            );
+        } else {
+            assert!(traces.msg.message.is_array());
+        }
         let kernel_dir = tempfile::tempdir().unwrap();
         let kernel_engine =
             SyncEngine::with_options(kernel_dir.path(), ControlPlane::Frr, DataPlane::Kernel)
@@ -1997,8 +2014,10 @@ mod handler_tests {
         assert_eq!(traces.msg.ok, 1);
         assert_eq!(traces.msg.message, json!([]));
 
-        // BGP status on the zebra-rs plane has no verified
-        // show-bgp surface: the answer stays the empty object.
+        // BGP status on the zebra-rs plane reads through
+        // vtyctl (AG-09b); with no zebra-rs on this host the
+        // answer is the empty object. The read itself is
+        // asserted against a fake runner in sysinfo's tests.
         let zebra_dir = tempfile::tempdir().unwrap();
         let zebra_engine =
             SyncEngine::with_options(zebra_dir.path(), ControlPlane::ZebraRs, DataPlane::Kernel)

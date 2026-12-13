@@ -54,6 +54,19 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Added
 
+- **パケットトレースと zebra-rs BGP 状態**（パッチ95、
+  未決事項 AG-09）：agent の `get-device-packet-traces` が
+  VPP データプレーンで原典 agent の vppctl トレース手順を
+  実行するようになった（接続方式毎の入力ノード、
+  `packets`／`timeout` は backend のチャネル待ちの内側に
+  制限、収集後にトレースを clear。トレースできない VPP は
+  名指しエラー、非 VPP 面は空リストのまま）。
+  zebra-rs 面の `get-bgp-status` は常時 `{}` ではなく
+  `vtyctl vtysh` 経由で読む（JSON 形式、テキスト表
+  フォールバック）。検証はフェイク runner の単体テスト
+  までで、各 VPP 接続方式と実 zebra-rs セッションでの
+  実機再テストは Phase 6 の作業として残る
+  （AG-09a.1/a.2/b）。
 - **デバイストークンローテーション**（パッチ94、Phase 6
   発見事項 F10）：`POST /api/devices/{id}/rotate-token`
   （reflexion 独自操作。原典には無い）で、デバイスを

@@ -814,51 +814,52 @@ Snapshot point (c) first.
      multipath-relax, priority, custom lines, route-map
      redistribution) are counted in plan notes — confirm the
      notes name them and nothing else silently vanished.
-  3. **AG-09 surface capture:** with BGP Established, explore
-     the verified read surface: `vtyctl --help`, candidate
-     `vtyctl vtysh -c 'show bgp summary'` (and JSON variants if
-     offered). Record the exact commands and output shapes.
-     The agent's `get-bgp-status` on this plane still returns
-     `{}` — **that is not yet implemented**, so this leg
-     cannot close AG-09; it produces the verified surface the
-     implementation needs. Record it as such.
+  3. **AG-09b verb re-test (implemented in patch 95):** with
+     BGP Established, read the status through the management
+     workflow (`GET /api/devices/{id}/bgp/status?getEdgeData=true`)
+     and confirm the peer shows Established with its prefix
+     count. Also capture the raw surface for the record —
+     `vtyctl vtysh -c 'show bgp summary json'` and
+     `vtyctl vtysh -c 'show bgp summary'` — and record which
+     form zebra-rs 26.12.1 actually answers; if neither
+     matches what the agent parses, that is a defect against
+     AG-09b, not a pass.
 - **Pass:** OSPF/BGP/policy YAML live-applies and reads back;
-  notes account for every dropped knob; BGP read surface
-  captured verbatim.
+  notes account for every dropped knob; the BGP status verb
+  returns the Established peer through the management
+  workflow (AG-09b), with the raw vtyctl surface captured.
 - **Evidence:** readback captures per step, plan-notes capture,
   vtyctl surface transcript.
 
-### P6-16 — VPP packet traces: sequence verification
+### P6-16 — VPP packet traces: verb re-test
 
 - **Items:** AG-09 (trace half — sequence capture only).
-- **Sub-entries (patch 83):** **P6-16a** trace sequence on
-  VPP+AF-XDP; **P6-16b** trace sequence on VPP+DPDK (node
-  names/input arc differ by attachment). Both are surface
-  capture for AG-09a.1/a.2; neither passes its register
-  sub-entry until the verb is implemented and re-tested on
-  that attachment.
-- **Reality check:** `get-device-packet-traces` on a VPP plane
-  currently answers `err("packet traces not implemented")` by
-  design; a real implementation needs a live-verified
-  add/show/clear sequence plus an out-of-band collection design
-  (the trace wait cannot run inside the synchronous channel
-  handler). This test verifies the sequence by hand so the
-  implementation can be built on fact.
+- **Sub-entries (patch 83):** **P6-16a** trace verb on
+  VPP+AF-XDP (AG-09a.1); **P6-16b** trace verb on VPP+DPDK
+  (AG-09a.2 — node names/input arc differ by attachment, so
+  one does not prove the other).
+- **Implemented (patch 95):** `get-device-packet-traces`
+  runs the original agent's sequence through vppctl —
+  `clear trace`, `trace add <input-node> N` per candidate
+  node for the attachment, a bounded wait (`timeout`
+  default 5 s, max 7 s, inside the backend's 10 s channel
+  wait), `show trace max N`, `clear trace` — and returns the
+  capture lines without the header. This test re-tests that
+  verb live; it is no longer surface capture.
 - **Procedure:** On `edge1` (VPP plane, traffic running from
-  P6-03/P6-08 shape): determine the correct trace commands on
-  the pinned build — candidate shape
-  `vppctl trace add <node> <count>`, generate traffic,
-  `vppctl trace show`, `vppctl trace clear` — and record which
-  node names exist on this build (`vppctl show node` /
-  graph), what the output format is, how long collection
-  blocks, and what happens with no traffic. Confirm the
-  frontend trace view currently surfaces the named error.
-- **Pass:** a working, recorded trace sequence with real
-  output, or a recorded finding that the pinned build's trace
-  surface differs (with the transcript). AG-09a.1/a.2 pass
-  only after the verb is implemented on this evidence and
-  re-tested on each attachment — not by this test alone, and
-  AG-09 also needs AG-09b.
+  P6-03/P6-08 shape): request traces through the management
+  workflow (`GET /api/devices/{id}/traces?packets=10&timeout=5`)
+  and confirm real captured packets come back; repeat with
+  no traffic (empty list, not an error); confirm tracing is
+  off afterwards (`vppctl show trace` shows no armed trace
+  collecting new packets). Record which candidate node the
+  running VPP accepted (`vppctl show node` for the record).
+- **Pass:** the verb returns real trace lines for the
+  attachment under test, the no-traffic form is an empty
+  list, and tracing is left off. A named error or a node
+  name the pinned build does not have is a defect against
+  AG-09a.1/a.2, recorded with the transcript. AG-09 also
+  needs AG-09b (P6-15e).
 - **Evidence:** full vppctl transcript, trace output sample,
   frontend error capture.
 

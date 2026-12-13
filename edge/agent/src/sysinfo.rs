@@ -10,7 +10,7 @@
 //! rest of the agent already uses (`std::process::Command`, as
 //! in `fwabf.rs`, plus plain file reads).
 
-use crate::edge::ControlPlane;
+use crate::edge::{ControlPlane, DataPlane};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -1065,26 +1065,288 @@ pub fn parse_bgp_summary_json(text: &str) -> Value {
         .unwrap_or_else(|| json!({}))
 }
 
-/// The BGP status for the engine's control plane. The FRR
-/// plane is read from vtysh; a missing or failing vtysh (or
-/// malformed output) yields `{}`. The zebra-rs plane has no
-/// verified show-bgp surface in this repository, so it answers
-/// `{}` rather than fabricating one (AG-09).
-pub fn bgp_status(plane: ControlPlane) -> Value {
-    match plane {
-        ControlPlane::Frr => {
-            match Command::new("vtysh")
-                .args(["-c", "show bgp summary json"])
-                .output()
-            {
-                Ok(output) if output.status.success() => {
-                    parse_bgp_summary_json(&String::from_utf8_lossy(&output.stdout))
-                }
-                _ => json!({}),
-            }
-        }
-        ControlPlane::ZebraRs => json!({}),
+/// Runs one read command and returns its stdout on success.
+/// The seam every live-read collector shares: tests inject a
+/// fake runner, production passes [`command_runner`].
+pub type CommandRunner<'a> = dyn FnMut(&[&str]) -> Result<String, String> + 'a;
+
+/// The production [`CommandRunner`]: a single bounded
+/// subprocess call, no shell. A spawn failure (binary absent)
+/// and a non-zero exit are both named errors.
+pub fn command_runner(argv: &[&str]) -> Result<String, String> {
+    let (program, args) = argv.split_first().ok_or("empty command")?;
+    let output = Command::new(program)
+        .args(args)
+        .output()
+        .map_err(|err| format!("{program}: {err}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "{program} exited with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
     }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Parses the text form of `show bgp summary` (the FRR/zebra-rs
+/// table) into the object shape the backend passes through:
+/// header facts (`routerId`, `as`) when present, and `peers`
+/// keyed by neighbor address with `remoteAs`, `state` and
+/// `pfxRcd` where the row carries them. Rows that do not parse
+/// are skipped, never guessed at; a table with no recognizable
+/// header or peer row yields `{}`.
+pub fn parse_bgp_summary_text(text: &str) -> Value {
+    let mut router_id: Option<String> = None;
+    let mut local_as: Option<u64> = None;
+    let mut peers = serde_json::Map::new();
+    for line in text.lines() {
+        let line = line.trim();
+        // "BGP router identifier 10.0.0.1, local AS number 65001"
+        if let Some(rest) = line.strip_prefix("BGP router identifier ") {
+            let mut parts = rest.split(", local AS number ");
+            router_id = parts.next().map(|id| id.trim().to_string());
+            local_as = parts
+                .next()
+                .and_then(|asn| asn.split_whitespace().next())
+                .and_then(|asn| asn.parse().ok());
+            continue;
+        }
+        // Peer row: Neighbor V AS MsgRcvd MsgSent TblVer
+        // InQ OutQ Up/Down State/PfxRcd. The state column is
+        // either a count (Established, prefixes received) or a
+        // state word (Idle, Active, ...).
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 10 || fields[0].parse::<std::net::IpAddr>().is_err() {
+            continue;
+        }
+        let Ok(remote_as) = fields[2].parse::<u64>() else {
+            continue;
+        };
+        let last = fields[fields.len() - 1];
+        let (state, pfx_rcd) = match last.parse::<u64>() {
+            Ok(count) => ("Established", count),
+            Err(_) => (last, 0),
+        };
+        peers.insert(
+            fields[0].to_string(),
+            json!({
+                "remoteAs": remote_as,
+                "state": state,
+                "pfxRcd": pfx_rcd,
+                "upDown": fields[fields.len() - 2],
+            }),
+        );
+    }
+    if router_id.is_none() && peers.is_empty() {
+        return json!({});
+    }
+    let mut summary = serde_json::Map::new();
+    if let Some(router_id) = router_id {
+        summary.insert("routerId".to_string(), json!(router_id));
+    }
+    if let Some(local_as) = local_as {
+        summary.insert("as".to_string(), json!(local_as));
+    }
+    summary.insert("totalPeers".to_string(), json!(peers.len()));
+    summary.insert("peers".to_string(), Value::Object(peers));
+    Value::Object(summary)
+}
+
+/// The BGP status for the engine's control plane, read
+/// through `run`. FRR: `vtysh -c "show bgp summary json"`,
+/// passed through. zebra-rs (AG-09b): the same command through
+/// `vtyctl vtysh`, the read surface the apply path already
+/// uses for `show running-config`; if the JSON form is not
+/// answered with a JSON object, the text table is parsed into
+/// the same summary shape. Any failure yields `{}` — the
+/// documented empty answer, never fabricated state.
+pub fn bgp_status_with(plane: ControlPlane, run: &mut CommandRunner<'_>) -> Value {
+    let prefix: &[&str] = match plane {
+        ControlPlane::Frr => &["vtysh"],
+        ControlPlane::ZebraRs => &["vtyctl", "vtysh"],
+    };
+    let mut json_argv: Vec<&str> = prefix.to_vec();
+    json_argv.extend(["-c", "show bgp summary json"]);
+    if let Ok(text) = run(&json_argv) {
+        let parsed = parse_bgp_summary_json(&text);
+        if parsed.as_object().is_some_and(|obj| !obj.is_empty()) {
+            return parsed;
+        }
+        if plane == ControlPlane::Frr {
+            return parsed;
+        }
+        // zebra-rs may not offer the JSON form; fall through
+        // to the text table.
+    } else if plane == ControlPlane::Frr {
+        return json!({});
+    }
+    let mut text_argv: Vec<&str> = prefix.to_vec();
+    text_argv.extend(["-c", "show bgp summary"]);
+    match run(&text_argv) {
+        Ok(text) => parse_bgp_summary_text(&text),
+        Err(_) => json!({}),
+    }
+}
+
+/// The BGP status for the engine's control plane.
+pub fn bgp_status(plane: ControlPlane) -> Value {
+    bgp_status_with(plane, &mut command_runner)
+}
+
+// ----------------------------------------------------------------
+// Packet traces (AG-09a)
+//
+// The original agent's sequence (fwutils.get_device_packet_
+// traces): clear trace, trace add <input-node> N, sleep
+// timeout, show trace max N, return the lines after the
+// header. Two deliberate differences: the wait is clamped so
+// the whole verb fits the backend's 10 s channel wait, and
+// the trace is cleared again after capture so tracing is off
+// unless a request is actively collecting (the original left
+// it armed). Node names are per attachment: af_xdp-input /
+// af-packet-input are present in the pinned VPP build's
+// plugins; dpdk-input / virtio-input / vmxnet3-input are the
+// original's DPDK set. Candidates are tried in order and a
+// node the running VPP does not have is skipped — at least
+// one must accept, otherwise the verb fails naming the nodes
+// tried instead of returning a fake empty trace.
+
+/// The default `get-device-packet-traces` packet count.
+pub const TRACE_PACKETS_DEFAULT: u32 = 100;
+
+/// The most packets one trace request arms.
+pub const TRACE_PACKETS_MAX: u32 = 1000;
+
+/// The default trace collection wait, seconds.
+pub const TRACE_TIMEOUT_DEFAULT_SECS: u64 = 5;
+
+/// The longest trace collection wait, seconds. The backend
+/// waits at most 10 s for a channel answer; the vppctl calls
+/// around the wait need the remainder.
+pub const TRACE_TIMEOUT_MAX_SECS: u64 = 7;
+
+/// Parses the `packets` / `timeout` parameters of
+/// `get-device-packet-traces`, clamped to the bounds above.
+/// Absent or unparsable values fall back to the defaults.
+pub fn parse_trace_params(params: Option<&Value>) -> (u32, u64) {
+    let number = |key: &str| {
+        params
+            .and_then(|params| params.get(key))
+            .and_then(|value| match value {
+                Value::Number(number) => number.as_u64(),
+                Value::String(text) => text.trim().parse().ok(),
+                _ => None,
+            })
+    };
+    let packets = number("packets")
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(TRACE_PACKETS_DEFAULT)
+        .clamp(1, TRACE_PACKETS_MAX);
+    let timeout = number("timeout")
+        .unwrap_or(TRACE_TIMEOUT_DEFAULT_SECS)
+        .min(TRACE_TIMEOUT_MAX_SECS);
+    (packets, timeout)
+}
+
+/// The VPP input nodes a trace arms for `dataplane`, in try
+/// order. Empty for planes with no VPP tracing facility
+/// (kernel, cradle): the verb's documented answer there is
+/// the empty list.
+pub fn trace_nodes(dataplane: DataPlane) -> &'static [&'static str] {
+    match dataplane {
+        DataPlane::VppAfXdp => &["af_xdp-input", "af-packet-input"],
+        DataPlane::VppDpdk => &["dpdk-input", "virtio-input", "vmxnet3-input"],
+        DataPlane::Kernel | DataPlane::Cradle => &[],
+    }
+}
+
+/// Shapes `vppctl show trace` output into the answer lines:
+/// the header line is dropped (the original's shape), and an
+/// empty capture is the empty list.
+pub fn shape_trace_output(text: &str) -> Vec<String> {
+    let mut lines = text.lines();
+    match lines.next() {
+        None => Vec::new(),
+        Some(_) => lines.map(str::to_string).collect(),
+    }
+}
+
+/// Whether one vppctl invocation's output carries a CLI
+/// rejection. vppctl exits 0 even for rejected commands; the
+/// CLI's own error markers decide (the same discipline as the
+/// real target's vpp_cli executor).
+fn vppctl_rejected(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    ["unknown input", "parse error", "incomplete", "no such node"]
+        .iter()
+        .any(|marker| lower.contains(marker))
+}
+
+/// Collects one packet trace on a VPP dataplane through `run`
+/// (vppctl invocations) and `sleep` (the collection wait).
+/// Errors name what failed: vppctl absent/failing, or no
+/// candidate input node accepted by the running VPP. The
+/// trace is cleared before arming and again after capture,
+/// including on the failure paths after arming.
+pub fn packet_traces_with(
+    dataplane: DataPlane,
+    params: Option<&Value>,
+    run: &mut CommandRunner<'_>,
+    sleep: &mut dyn FnMut(std::time::Duration),
+) -> Result<Vec<String>, String> {
+    let nodes = trace_nodes(dataplane);
+    if nodes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (packets, timeout) = parse_trace_params(params);
+    let packets_arg = packets.to_string();
+    let clear = run(&["vppctl", "clear", "trace"])
+        .map_err(|err| format!("packet traces unavailable: {err}"))?;
+    if vppctl_rejected(&clear) {
+        return Err(format!(
+            "packet traces unavailable: vppctl clear trace rejected: {}",
+            clear.trim()
+        ));
+    }
+    let mut armed: Vec<&str> = Vec::new();
+    let mut failures: Vec<String> = Vec::new();
+    for node in nodes {
+        match run(&["vppctl", "trace", "add", node, &packets_arg]) {
+            Ok(text) if !vppctl_rejected(&text) => armed.push(node),
+            Ok(text) => failures.push(format!("{node}: {}", text.trim())),
+            Err(err) => failures.push(format!("{node}: {err}")),
+        }
+    }
+    if armed.is_empty() {
+        let _ = run(&["vppctl", "clear", "trace"]);
+        return Err(format!(
+            "packet traces unavailable: no input node accepted a trace ({})",
+            failures.join("; ")
+        ));
+    }
+    sleep(std::time::Duration::from_secs(timeout));
+    let shown = run(&["vppctl", "show", "trace", "max", &packets_arg]);
+    // Tracing goes back off whatever the capture produced.
+    let _ = run(&["vppctl", "clear", "trace"]);
+    let text = shown.map_err(|err| format!("packet traces failed: {err}"))?;
+    if vppctl_rejected(&text) {
+        return Err(format!(
+            "packet traces failed: vppctl show trace rejected: {}",
+            text.trim()
+        ));
+    }
+    Ok(shape_trace_output(&text))
+}
+
+/// Collects one packet trace on a VPP dataplane.
+pub fn packet_traces(dataplane: DataPlane, params: Option<&Value>) -> Result<Vec<String>, String> {
+    packet_traces_with(
+        dataplane,
+        params,
+        &mut command_runner,
+        &mut std::thread::sleep,
+    )
 }
 
 // ----------------------------------------------------------------
@@ -1901,6 +2163,197 @@ mod tests {
         assert_eq!(parse_bgp_summary_json("not json at all"), json!({}));
         assert_eq!(parse_bgp_summary_json(""), json!({}));
         assert_eq!(parse_bgp_summary_json("[1, 2]"), json!({}));
+    }
+
+    #[test]
+    fn bgp_summary_text_parsing() {
+        // The FRR/zebra-rs table form: an Established row ends
+        // in the prefix count, a down row in the state word.
+        let text = "\
+BGP router identifier 10.0.0.1, local AS number 65001 vrf-id 0
+BGP table version 3
+RIB entries 12, using 1728 bytes of memory
+Peers 2, using 14 KiB of memory
+
+Neighbor        V         AS   MsgRcvd   MsgSent   TblVer  InQ OutQ  Up/Down State/PfxRcd
+10.0.0.2        4      65002       100        90        3    0    0 01:02:03           12
+10.0.0.3        4      65003         0         0        0    0    0    never       Active
+
+Total number of neighbors 2
+";
+        let parsed = parse_bgp_summary_text(text);
+        assert_eq!(parsed["routerId"], "10.0.0.1");
+        assert_eq!(parsed["as"], 65001);
+        assert_eq!(parsed["totalPeers"], 2);
+        assert_eq!(parsed["peers"]["10.0.0.2"]["state"], "Established");
+        assert_eq!(parsed["peers"]["10.0.0.2"]["pfxRcd"], 12);
+        assert_eq!(parsed["peers"]["10.0.0.2"]["remoteAs"], 65002);
+        assert_eq!(parsed["peers"]["10.0.0.3"]["state"], "Active");
+        assert_eq!(parsed["peers"]["10.0.0.3"]["pfxRcd"], 0);
+        // No header and no peer rows: the empty object.
+        assert_eq!(parse_bgp_summary_text(""), json!({}));
+        assert_eq!(parse_bgp_summary_text("% No BGP neighbors"), json!({}));
+    }
+
+    #[test]
+    fn bgp_status_zebra_rs_reads_through_vtyctl() {
+        use std::cell::RefCell;
+        // JSON form answered: passed through, one call.
+        let calls = RefCell::new(Vec::new());
+        let status = bgp_status_with(ControlPlane::ZebraRs, &mut |argv| {
+            calls.borrow_mut().push(argv.join(" "));
+            Ok(r#"{"routerId":"10.0.0.1","peers":{}}"#.to_string())
+        });
+        assert_eq!(status["routerId"], "10.0.0.1");
+        assert_eq!(
+            calls.borrow().as_slice(),
+            ["vtyctl vtysh -c show bgp summary json"]
+        );
+        // JSON form rejected: the text table is parsed.
+        let status = bgp_status_with(ControlPlane::ZebraRs, &mut |argv| {
+            if argv.contains(&"show bgp summary json") {
+                Err("vtyctl exited with exit status: 1".to_string())
+            } else {
+                Ok("BGP router identifier 10.0.0.1, local AS number 65001\n\
+                    10.0.0.2        4      65002       100        90        3    0    0 01:02:03           12\n"
+                    .to_string())
+            }
+        });
+        assert_eq!(status["peers"]["10.0.0.2"]["state"], "Established");
+        // vtyctl absent entirely: the empty object.
+        let status = bgp_status_with(ControlPlane::ZebraRs, &mut |_| {
+            Err("vtyctl: No such file or directory".to_string())
+        });
+        assert_eq!(status, json!({}));
+        // FRR regression: vtysh JSON passthrough, no text
+        // fallback, failure is {}.
+        let status = bgp_status_with(ControlPlane::Frr, &mut |argv| {
+            assert_eq!(argv, ["vtysh", "-c", "show bgp summary json"]);
+            Ok(r#"{"routerId":"10.0.0.9","peers":{}}"#.to_string())
+        });
+        assert_eq!(status["routerId"], "10.0.0.9");
+        let status = bgp_status_with(ControlPlane::Frr, &mut |_| Err("vtysh: absent".into()));
+        assert_eq!(status, json!({}));
+    }
+
+    #[test]
+    fn trace_params_parsing_and_clamping() {
+        assert_eq!(
+            parse_trace_params(None),
+            (TRACE_PACKETS_DEFAULT, TRACE_TIMEOUT_DEFAULT_SECS)
+        );
+        assert_eq!(
+            parse_trace_params(Some(&json!({"packets": 50, "timeout": 3}))),
+            (50, 3)
+        );
+        // Bounds: packets 1..=1000, timeout capped inside the
+        // backend's 10 s channel wait.
+        assert_eq!(
+            parse_trace_params(Some(&json!({"packets": 99999, "timeout": 60}))),
+            (TRACE_PACKETS_MAX, TRACE_TIMEOUT_MAX_SECS)
+        );
+        assert_eq!(parse_trace_params(Some(&json!({"packets": 0}))).0, 1);
+        assert_eq!(
+            parse_trace_params(Some(&json!({"packets": "25", "timeout": "2"}))),
+            (25, 2)
+        );
+        assert_eq!(
+            parse_trace_params(Some(&json!({"packets": "x"}))).0,
+            TRACE_PACKETS_DEFAULT
+        );
+    }
+
+    #[test]
+    fn packet_trace_sequence_and_shaping() {
+        use std::cell::RefCell;
+        // AF-XDP: af_xdp-input accepts, af-packet-input is
+        // rejected by the CLI and skipped; the capture lines
+        // come back without the header, and the trace is
+        // cleared before arming and after capture.
+        let calls = RefCell::new(Vec::new());
+        let slept = RefCell::new(Vec::new());
+        let traces = packet_traces_with(
+            DataPlane::VppAfXdp,
+            Some(&json!({"packets": 10, "timeout": 2})),
+            &mut |argv| {
+                calls.borrow_mut().push(argv.join(" "));
+                Ok(match argv {
+                    ["vppctl", "trace", "add", "af-packet-input", _] => {
+                        "trace add: no such node".to_string()
+                    }
+                    ["vppctl", "show", "trace", "max", _] => {
+                        "Packet 1\n  af_xdp-input: sw_if_index 1\nPacket 2\n".to_string()
+                    }
+                    _ => String::new(),
+                })
+            },
+            &mut |duration| slept.borrow_mut().push(duration),
+        )
+        .unwrap();
+        assert_eq!(traces, ["  af_xdp-input: sw_if_index 1", "Packet 2"]);
+        assert_eq!(
+            calls.borrow().as_slice(),
+            [
+                "vppctl clear trace",
+                "vppctl trace add af_xdp-input 10",
+                "vppctl trace add af-packet-input 10",
+                "vppctl show trace max 10",
+                "vppctl clear trace",
+            ]
+        );
+        assert_eq!(
+            slept.borrow().as_slice(),
+            [std::time::Duration::from_secs(2)]
+        );
+        // Empty capture: header only, empty list.
+        assert!(shape_trace_output("No packets in trace buffer\n").is_empty());
+        assert!(shape_trace_output("").is_empty());
+    }
+
+    #[test]
+    fn packet_trace_failures_are_named() {
+        // vppctl absent: named unavailable error.
+        let err = packet_traces_with(
+            DataPlane::VppDpdk,
+            None,
+            &mut |_| Err("vppctl: No such file or directory".to_string()),
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(err.starts_with("packet traces unavailable"), "{err}");
+        // No candidate node accepted: every node named, trace
+        // still cleared.
+        use std::cell::RefCell;
+        let calls = RefCell::new(Vec::new());
+        let err = packet_traces_with(
+            DataPlane::VppDpdk,
+            Some(&json!({"packets": 5, "timeout": 0})),
+            &mut |argv| {
+                calls.borrow_mut().push(argv.join(" "));
+                Ok(if argv.contains(&"add") {
+                    "unknown input".to_string()
+                } else {
+                    String::new()
+                })
+            },
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(err.contains("dpdk-input"), "{err}");
+        assert!(err.contains("virtio-input"), "{err}");
+        assert_eq!(calls.borrow().last().unwrap(), "vppctl clear trace");
+        // Kernel/cradle: the documented empty answer, no
+        // vppctl call at all.
+        for plane in [DataPlane::Kernel, DataPlane::Cradle] {
+            let traces = packet_traces_with(
+                plane,
+                None,
+                &mut |_| panic!("no command on a non-VPP plane"),
+                &mut |_| panic!("no wait on a non-VPP plane"),
+            )
+            .unwrap();
+            assert!(traces.is_empty());
+        }
     }
 
     #[test]

@@ -55,6 +55,19 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Added
 
+- **Packet traces and zebra-rs BGP status** (patch 95,
+  open item AG-09): the agent's `get-device-packet-traces`
+  now runs the original agent's vppctl trace sequence on
+  VPP dataplanes (per-attachment input nodes, `packets` /
+  `timeout` clamped inside the backend's channel wait,
+  tracing cleared after capture; a VPP that cannot trace
+  answers a named error, non-VPP planes keep the empty
+  list), and `get-bgp-status` on the zebra-rs plane reads
+  through `vtyctl vtysh` (JSON form, text-table fallback)
+  instead of always returning `{}`. Verified by
+  fake-runner unit tests; live re-test on each VPP
+  attachment and against a live zebra-rs session remains
+  Phase 6 work (AG-09a.1/a.2/b).
 - **Device-token rotation** (patch 94, Phase 6 finding
   F10): `POST /api/devices/{id}/rotate-token` (a
   reflexion-native operation; the fork has none) rotates
