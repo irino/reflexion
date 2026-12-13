@@ -350,6 +350,20 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **Device-document writes no longer resurrect concurrent
+  transitions** (backend, patch 106): every writer of a
+  device document loaded the record, edited its payload,
+  and wrote the whole payload back, so a writer that had
+  loaded before a concurrent transition landed its stale
+  snapshot over it. The visible case was token rotation
+  (F10): a session-teardown `isConnected` write could land
+  after the promotion and resurrect the superseded
+  `deviceToken` / `tokenRotation: delivered` state,
+  leaving the rotation stuck uncompleted (and the e2e
+  test flaky). All device writers now go through an
+  atomic store-level read-modify-write
+  (`Store::mutate_device`).
+
 - **Real interface and tunnel statistics end to end**
   (agent + backend + frontend, patch 90, Phase 6 finding
   F7): the agent's `get-device-stats` reply carried zero

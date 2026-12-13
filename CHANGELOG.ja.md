@@ -328,6 +328,19 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Fixed
 
+- **デバイスドキュメント書き込みが並行遷移を復活させない**
+  （backend、パッチ106）：デバイスドキュメントの全 writer が
+  レコードを読み、ペイロードを編集し、全体を書き戻していた
+  ため、並行遷移より前に読んだ writer が古いスナップ
+  ショットを上書きしていました。顕在化したのはトークン
+  ローテーション（F10）で、セッション teardown の
+  `isConnected` 書き込みが promotion の後に着地し、置換済みの
+  `deviceToken`／`tokenRotation: delivered` 状態を復活させて
+  ローテーションが未完了のまま止まる（e2e テストも flaky
+  になる）ことがありました。全 device writer は store 層の
+  原子的 read-modify-write（`Store::mutate_device`）経由に
+  なりました。
+
 - **実インタフェース／トンネル統計が端から端まで通る**
   （agent＋backend＋frontend、パッチ90、Phase 6 発見事項
   F7）：agent の `get-device-stats` 応答は全インタフェース

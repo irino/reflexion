@@ -195,7 +195,7 @@ pub(crate) async fn request_token_rotation(
     let _guard = state.channels.rotation_lock.lock().await;
     // Reload under the lock: the caller's copy may predate a
     // concurrent transition.
-    let mut device = state
+    let device = state
         .store
         .get_device(&device.id)
         .await
@@ -235,16 +235,20 @@ pub(crate) async fn request_token_rotation(
             // reconnected (identity lost, host rebuilt).
             // The same pending token is delivered again on
             // the next old-token connection.
-            if let Some(obj) = device
-                .payload
-                .get_mut("tokenRotation")
-                .and_then(Value::as_object_mut)
-            {
-                obj.insert("status".to_string(), json!("pending"));
-            }
             state
                 .store
-                .update_device(&device)
+                .mutate_device(&device.id, |fresh| {
+                    if let Some(obj) = fresh
+                        .payload
+                        .get_mut("tokenRotation")
+                        .and_then(Value::as_object_mut)
+                    {
+                        obj.insert("status".to_string(), json!("pending"));
+                        true
+                    } else {
+                        false
+                    }
+                })
                 .await
                 .map_err(|err| err.to_string())?;
             eprintln!(
@@ -282,21 +286,23 @@ pub(crate) async fn request_token_rotation(
         }),
     )
     .map_err(|_| "Token signing failed".to_string())?;
-    if let Some(obj) = device.payload.as_object_mut() {
-        obj.insert(
-            "tokenRotation".to_string(),
-            json!({
-                "id": rotation_id,
-                "status": "pending",
-                "pendingToken": new_token,
-                "requestedAt": crate::resources::iso_now(),
-                "requestedBy": user.username,
-            }),
-        );
-    }
+    let rotation = json!({
+        "id": rotation_id,
+        "status": "pending",
+        "pendingToken": new_token,
+        "requestedAt": crate::resources::iso_now(),
+        "requestedBy": user.username,
+    });
     state
         .store
-        .update_device(&device)
+        .mutate_device(&device.id, |fresh| {
+            if let Some(obj) = fresh.payload.as_object_mut() {
+                obj.insert("tokenRotation".to_string(), rotation);
+                true
+            } else {
+                false
+            }
+        })
         .await
         .map_err(|err| err.to_string())?;
     eprintln!(
@@ -392,21 +398,52 @@ async fn deliver_pending_rotation(
         }
         Err(err) => Some(err.clone()),
     };
-    // Reload before transitioning: the agent may already
-    // have reconnected with the new token (promotion needs
-    // the rotation lock, so it cannot have completed while
-    // we hold it — but other writers may have touched the
-    // record).
-    let mut fresh = state
+    // Transition atomically on the freshest record: the
+    // agent may already have reconnected with the new
+    // token (promotion needs the rotation lock, so it
+    // cannot have completed while we hold it — but other
+    // writers may have touched the record, and a stale
+    // whole-payload write would resurrect their fields).
+    let mut still_pending = false;
+    let found = state
         .store
-        .get_device(device_id)
+        .mutate_device(device_id, |fresh| {
+            still_pending = pending_rotation(fresh)
+                .and_then(|rotation| rotation.get("id"))
+                .and_then(Value::as_str)
+                == Some(rotation_id.as_str());
+            if !still_pending {
+                return false;
+            }
+            if let Some(obj) = fresh
+                .payload
+                .get_mut("tokenRotation")
+                .and_then(Value::as_object_mut)
+            {
+                match &delivery_error {
+                    None => {
+                        obj.insert("status".to_string(), json!("delivered"));
+                        obj.insert(
+                            "deliveredAt".to_string(),
+                            json!(crate::resources::iso_now()),
+                        );
+                        obj.remove("lastDeliveryError");
+                    }
+                    Some(err) => {
+                        obj.insert("status".to_string(), json!("pending"));
+                        obj.insert("lastDeliveryError".to_string(), json!(err));
+                    }
+                }
+                true
+            } else {
+                false
+            }
+        })
         .await
-        .map_err(|err| err.to_string())?
-        .ok_or("Device not found")?;
-    let still_pending = pending_rotation(&fresh)
-        .and_then(|rotation| rotation.get("id"))
-        .and_then(Value::as_str)
-        == Some(rotation_id.as_str());
+        .map_err(|err| err.to_string())?;
+    if found.is_none() {
+        return Err("Device not found".to_string());
+    }
     if !still_pending {
         return Ok(TokenRotationOutcome {
             id: rotation_id,
@@ -415,31 +452,6 @@ async fn deliver_pending_rotation(
             delivery_error: None,
         });
     }
-    if let Some(obj) = fresh
-        .payload
-        .get_mut("tokenRotation")
-        .and_then(Value::as_object_mut)
-    {
-        match &delivery_error {
-            None => {
-                obj.insert("status".to_string(), json!("delivered"));
-                obj.insert(
-                    "deliveredAt".to_string(),
-                    json!(crate::resources::iso_now()),
-                );
-                obj.remove("lastDeliveryError");
-            }
-            Some(err) => {
-                obj.insert("status".to_string(), json!("pending"));
-                obj.insert("lastDeliveryError".to_string(), json!(err));
-            }
-        }
-    }
-    state
-        .store
-        .update_device(&fresh)
-        .await
-        .map_err(|err| err.to_string())?;
     match &delivery_error {
         None => eprintln!(
             "[device-token] rotation delivered device={device_id} rotation={rotation_id}"
@@ -730,28 +742,37 @@ pub async fn device_channel(
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string();
-            if let Some(obj) = device.payload.as_object_mut() {
-                obj.insert(
-                    "deviceToken".to_string(),
-                    json!(pending_token.unwrap_or_default()),
-                );
-                obj.remove("tokenRotation");
-                obj.insert(
-                    "tokenRotationLast".to_string(),
-                    json!({
-                        "id": rotation_id,
-                        "status": "completed",
-                        "requestedAt": rotation.get("requestedAt").cloned().unwrap_or(Value::Null),
-                        "requestedBy": rotation.get("requestedBy").cloned().unwrap_or(Value::Null),
-                        "completedAt": crate::resources::iso_now(),
-                    }),
-                );
-            }
-            state
+            // Promote atomically on the freshest record:
+            // writers outside the rotation lock (session
+            // teardown, interface refresh, statistics
+            // mirroring) must neither resurrect the
+            // pre-promotion payload nor lose their fields
+            // to this write (patch 106).
+            let promoted_token = pending_token.clone().unwrap_or_default();
+            let last = json!({
+                "id": rotation_id,
+                "status": "completed",
+                "requestedAt": rotation.get("requestedAt").cloned().unwrap_or(Value::Null),
+                "requestedBy": rotation.get("requestedBy").cloned().unwrap_or(Value::Null),
+                "completedAt": crate::resources::iso_now(),
+            });
+            if let Some(fresh) = state
                 .store
-                .update_device(&device)
+                .mutate_device(&device.id, |fresh| {
+                    if let Some(obj) = fresh.payload.as_object_mut() {
+                        obj.insert("deviceToken".to_string(), json!(promoted_token));
+                        obj.remove("tokenRotation");
+                        obj.insert("tokenRotationLast".to_string(), last);
+                        true
+                    } else {
+                        false
+                    }
+                })
                 .await
-                .map_err(internal_error)?;
+                .map_err(internal_error)?
+            {
+                device = fresh;
+            }
             eprintln!(
                 "[device-token] rotation completed device={} rotation={rotation_id}",
                 device.id
@@ -990,19 +1011,24 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, device: DeviceRe
     }
 }
 
-/// Sets the `isConnected` flag on a device document,
-/// reloading first so a stale session snapshot cannot
-/// resurrect superseded fields (above all a rotated
-/// `deviceToken` / `tokenRotation`).
+/// Sets the `isConnected` flag on a device document.
+/// The write is an atomic read-modify-write: a session
+/// teardown that merely reloads first can still land its
+/// stale payload after a concurrent token-rotation
+/// promotion and resurrect the superseded
+/// `deviceToken` / `tokenRotation` (patch 106).
 async fn set_connected(state: &AppState, device: &DeviceRecord, connected: bool) {
-    let mut device = match state.store.get_device(&device.id).await {
-        Ok(Some(fresh)) => fresh,
-        _ => device.clone(),
-    };
-    if let Some(obj) = device.payload.as_object_mut() {
-        obj.insert("isConnected".to_string(), json!(connected));
-    }
-    let _ = state.store.update_device(&device).await;
+    let _ = state
+        .store
+        .mutate_device(&device.id, |fresh| {
+            if let Some(obj) = fresh.payload.as_object_mut() {
+                obj.insert("isConnected".to_string(), json!(connected));
+                true
+            } else {
+                false
+            }
+        })
+        .await;
 }
 
 /// The seq of a device frame: a number, or its string
@@ -1417,28 +1443,40 @@ pub(crate) async fn refresh_device_interfaces(
         .and_then(Value::as_array)
         .cloned()
         .ok_or("device answered get-device-info without network.interfaces")?;
-    // Reload so the merge lands on the freshest record.
-    let mut fresh = state
+    // Merge atomically onto the freshest record: the
+    // get-device-info round trip above can span a
+    // token-rotation promotion, and a stale whole-payload
+    // write would resurrect it (patch 106).
+    let mut merge_error: Option<String> = None;
+    let fresh = state
         .store
-        .get_device(&device.id)
-        .await
-        .map_err(|err| err.to_string())?
-        .unwrap_or_else(|| device.clone());
-    let stored = fresh
-        .payload
-        .get("interfaces")
-        .cloned()
-        .unwrap_or_else(|| json!([]));
-    let merged = merge_reported_interfaces(&stored, &reported)?;
-    if let Some(obj) = fresh.payload.as_object_mut() {
-        obj.insert("interfaces".into(), merged);
-    }
-    state
-        .store
-        .update_device(&fresh)
+        .mutate_device(&device.id, |fresh| {
+            let stored = fresh
+                .payload
+                .get("interfaces")
+                .cloned()
+                .unwrap_or_else(|| json!([]));
+            match merge_reported_interfaces(&stored, &reported) {
+                Ok(merged) => {
+                    if let Some(obj) = fresh.payload.as_object_mut() {
+                        obj.insert("interfaces".into(), merged);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Err(err) => {
+                    merge_error = Some(err);
+                    false
+                }
+            }
+        })
         .await
         .map_err(|err| err.to_string())?;
-    Ok(fresh)
+    if let Some(err) = merge_error {
+        return Err(err);
+    }
+    Ok(fresh.unwrap_or_else(|| device.clone()))
 }
 
 #[cfg(test)]

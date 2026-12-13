@@ -1737,14 +1737,29 @@ fn device_response(device: &crate::store::DeviceRecord) -> Response {
     Json(out).into_response()
 }
 
-/// Persists a device after mutating its payload.
-async fn save_device(state: &AppState, device: &crate::store::DeviceRecord) -> ApiResult<Response> {
-    state
+/// Mutates a visible device's payload atomically and
+/// answers the resulting document. The mutation runs on
+/// the freshest record inside the store transaction:
+/// loading, editing, and writing the whole payload back
+/// would resurrect fields a concurrent transition changed
+/// (above all a token-rotation promotion, patch 106).
+/// The closure returns whether anything changed; handlers
+/// that can miss their target capture that in a flag and
+/// answer 404 themselves.
+async fn save_device(
+    state: &AppState,
+    user: &UserRecord,
+    id: &str,
+    mutate: impl FnOnce(&mut crate::store::DeviceRecord) -> bool,
+) -> ApiResult<Response> {
+    let device = visible_device(state, user, id).await?;
+    let device = state
         .store
-        .update_device(device)
+        .mutate_device(&device.id, mutate)
         .await
-        .map_err(internal_error)?;
-    Ok(device_response(device))
+        .map_err(internal_error)?
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "Device not found"))?;
+    Ok(device_response(&device))
 }
 
 /// `PUT /api/devices/{id}/coords`.
@@ -1755,12 +1770,16 @@ pub async fn update_device_coords(
     Json(b): Json<Value>,
 ) -> ApiResult<Response> {
     let user = current_user(&s, &h).await?;
-    let mut device = visible_device(&s, &user, &id).await?;
     let coords = b.get("coords").cloned().unwrap_or(b);
-    if let Some(obj) = device.payload.as_object_mut() {
-        obj.insert("coords".to_string(), coords);
-    }
-    save_device(&s, &device).await
+    save_device(&s, &user, &id, |device| {
+        if let Some(obj) = device.payload.as_object_mut() {
+            obj.insert("coords".to_string(), coords);
+            true
+        } else {
+            false
+        }
+    })
+    .await
 }
 
 /// `PUT /api/devices/{id}/hardware`.
@@ -1771,12 +1790,16 @@ pub async fn update_device_hardware(
     Json(b): Json<Value>,
 ) -> ApiResult<Response> {
     let user = current_user(&s, &h).await?;
-    let mut device = visible_device(&s, &user, &id).await?;
-    if let Some(obj) = device.payload.as_object_mut() {
-        let entry = obj.entry("hardware".to_string()).or_insert(json!({}));
-        merge(entry, &b);
-    }
-    save_device(&s, &device).await
+    save_device(&s, &user, &id, |device| {
+        if let Some(obj) = device.payload.as_object_mut() {
+            let entry = obj.entry("hardware".to_string()).or_insert(json!({}));
+            merge(entry, &b);
+            true
+        } else {
+            false
+        }
+    })
+    .await
 }
 
 /// `GET /api/devices/{id}/configuration` — the last
@@ -1860,14 +1883,16 @@ pub async fn create_staticroute(
     Json(mut b): Json<Value>,
 ) -> ApiResult<Response> {
     let user = current_user(&s, &h).await?;
-    let mut device = visible_device(&s, &user, &id).await?;
     if let Some(obj) = b.as_object_mut() {
         obj.entry("id".to_string()).or_insert(json!(auth::new_id()));
     }
-    let mut list = device_list(&device, "staticRoutes");
-    list.push(b);
-    set_device_list(&mut device, "staticRoutes", list);
-    save_device(&s, &device).await
+    save_device(&s, &user, &id, |device| {
+        let mut list = device_list(device, "staticRoutes");
+        list.push(b);
+        set_device_list(device, "staticRoutes", list);
+        true
+    })
+    .await
 }
 
 /// `DELETE /api/devices/{id}/staticroutes/{route}`.
@@ -1877,16 +1902,25 @@ pub async fn delete_staticroute(
     Path((id, route)): Path<(String, String)>,
 ) -> ApiResult<Response> {
     let user = current_user(&s, &h).await?;
-    let mut device = visible_device(&s, &user, &id).await?;
-    let mut list = device_list(&device, "staticRoutes");
-    match entry_index(&list, &route) {
-        Some(index) => {
-            list.remove(index);
+    let mut found = false;
+    let response = save_device(&s, &user, &id, |device| {
+        let mut list = device_list(device, "staticRoutes");
+        match entry_index(&list, &route) {
+            Some(index) => {
+                list.remove(index);
+                found = true;
+                set_device_list(device, "staticRoutes", list);
+                true
+            }
+            None => false,
         }
-        None => return Err(api_error(StatusCode::NOT_FOUND, "Route not found")),
+    })
+    .await?;
+    if found {
+        Ok(response)
+    } else {
+        Err(api_error(StatusCode::NOT_FOUND, "Route not found"))
     }
-    set_device_list(&mut device, "staticRoutes", list);
-    save_device(&s, &device).await
 }
 
 /// `PATCH /api/devices/{id}/staticroutes/{route}`.
@@ -1897,14 +1931,25 @@ pub async fn update_staticroute(
     Json(b): Json<Value>,
 ) -> ApiResult<Response> {
     let user = current_user(&s, &h).await?;
-    let mut device = visible_device(&s, &user, &id).await?;
-    let mut list = device_list(&device, "staticRoutes");
-    match entry_index(&list, &route) {
-        Some(index) => merge(&mut list[index], &b),
-        None => return Err(api_error(StatusCode::NOT_FOUND, "Route not found")),
+    let mut found = false;
+    let response = save_device(&s, &user, &id, |device| {
+        let mut list = device_list(device, "staticRoutes");
+        match entry_index(&list, &route) {
+            Some(index) => {
+                merge(&mut list[index], &b);
+                found = true;
+                set_device_list(device, "staticRoutes", list);
+                true
+            }
+            None => false,
+        }
+    })
+    .await?;
+    if found {
+        Ok(response)
+    } else {
+        Err(api_error(StatusCode::NOT_FOUND, "Route not found"))
     }
-    set_device_list(&mut device, "staticRoutes", list);
-    save_device(&s, &device).await
 }
 
 /// `GET /api/devices/{id}/dhcp`.
@@ -1926,14 +1971,16 @@ pub async fn create_dhcp(
     Json(mut b): Json<Value>,
 ) -> ApiResult<Response> {
     let user = current_user(&s, &h).await?;
-    let mut device = visible_device(&s, &user, &id).await?;
     if let Some(obj) = b.as_object_mut() {
         obj.entry("id".to_string()).or_insert(json!(auth::new_id()));
     }
-    let mut list = device_list(&device, "dhcp");
-    list.push(b);
-    set_device_list(&mut device, "dhcp", list);
-    save_device(&s, &device).await
+    save_device(&s, &user, &id, |device| {
+        let mut list = device_list(device, "dhcp");
+        list.push(b);
+        set_device_list(device, "dhcp", list);
+        true
+    })
+    .await
 }
 
 /// Loads one DHCP entry of a device.
@@ -1969,10 +2016,25 @@ pub async fn update_dhcp(
     Json(b): Json<Value>,
 ) -> ApiResult<Response> {
     let user = current_user(&s, &h).await?;
-    let (mut device, mut list, index) = load_dhcp(&s, &user, &id, &dhcp_id).await?;
-    list[index] = b;
-    set_device_list(&mut device, "dhcp", list);
-    save_device(&s, &device).await
+    let mut found = false;
+    let response = save_device(&s, &user, &id, |device| {
+        let mut list = device_list(device, "dhcp");
+        match entry_index(&list, &dhcp_id) {
+            Some(index) => {
+                list[index] = b;
+                found = true;
+                set_device_list(device, "dhcp", list);
+                true
+            }
+            None => false,
+        }
+    })
+    .await?;
+    if found {
+        Ok(response)
+    } else {
+        Err(api_error(StatusCode::NOT_FOUND, "DHCP server not found"))
+    }
 }
 
 /// `PATCH /api/devices/{id}/dhcp/{dhcpId}`.
@@ -1983,10 +2045,25 @@ pub async fn patch_dhcp(
     Json(b): Json<Value>,
 ) -> ApiResult<Response> {
     let user = current_user(&s, &h).await?;
-    let (mut device, mut list, index) = load_dhcp(&s, &user, &id, &dhcp_id).await?;
-    merge(&mut list[index], &b);
-    set_device_list(&mut device, "dhcp", list);
-    save_device(&s, &device).await
+    let mut found = false;
+    let response = save_device(&s, &user, &id, |device| {
+        let mut list = device_list(device, "dhcp");
+        match entry_index(&list, &dhcp_id) {
+            Some(index) => {
+                merge(&mut list[index], &b);
+                found = true;
+                set_device_list(device, "dhcp", list);
+                true
+            }
+            None => false,
+        }
+    })
+    .await?;
+    if found {
+        Ok(response)
+    } else {
+        Err(api_error(StatusCode::NOT_FOUND, "DHCP server not found"))
+    }
 }
 
 /// `DELETE /api/devices/{id}/dhcp/{dhcpId}`.
@@ -1996,10 +2073,25 @@ pub async fn delete_dhcp(
     Path((id, dhcp_id)): Path<(String, String)>,
 ) -> ApiResult<Response> {
     let user = current_user(&s, &h).await?;
-    let (mut device, mut list, index) = load_dhcp(&s, &user, &id, &dhcp_id).await?;
-    list.remove(index);
-    set_device_list(&mut device, "dhcp", list);
-    save_device(&s, &device).await
+    let mut found = false;
+    let response = save_device(&s, &user, &id, |device| {
+        let mut list = device_list(device, "dhcp");
+        match entry_index(&list, &dhcp_id) {
+            Some(index) => {
+                list.remove(index);
+                found = true;
+                set_device_list(device, "dhcp", list);
+                true
+            }
+            None => false,
+        }
+    })
+    .await?;
+    if found {
+        Ok(response)
+    } else {
+        Err(api_error(StatusCode::NOT_FOUND, "DHCP server not found"))
+    }
 }
 
 /// `GET /api/devices/{id}/routing/ospf`.
@@ -2027,14 +2119,17 @@ pub async fn put_ospf(
     Json(b): Json<Value>,
 ) -> ApiResult<Response> {
     let user = current_user(&s, &h).await?;
-    let mut device = visible_device(&s, &user, &id).await?;
-    if let Some(obj) = device.payload.as_object_mut() {
-        let routing = obj.entry("routing".to_string()).or_insert(json!({}));
-        if let Some(routing_obj) = routing.as_object_mut() {
-            routing_obj.insert("ospf".to_string(), b);
+    save_device(&s, &user, &id, |device| {
+        if let Some(obj) = device.payload.as_object_mut() {
+            let routing = obj.entry("routing".to_string()).or_insert(json!({}));
+            if let Some(routing_obj) = routing.as_object_mut() {
+                routing_obj.insert("ospf".to_string(), b);
+                return true;
+            }
         }
-    }
-    save_device(&s, &device).await
+        false
+    })
+    .await
 }
 
 /// `GET /api/devices/{id}/tunnels` — the organization's
@@ -2224,15 +2319,20 @@ async fn store_upgrade_schedule(
             .unwrap_or_default(),
     };
     for id in &ids {
-        let mut device = visible_device(state, user, id).await?;
-        if let Some(obj) = device.payload.as_object_mut() {
-            obj.insert("upgradeSchedule".to_string(), schedule.clone());
-        }
-        state
+        let device = visible_device(state, user, id).await?;
+        let device = state
             .store
-            .update_device(&device)
+            .mutate_device(&device.id, |device| {
+                if let Some(obj) = device.payload.as_object_mut() {
+                    obj.insert("upgradeSchedule".to_string(), schedule.clone());
+                    true
+                } else {
+                    false
+                }
+            })
             .await
-            .map_err(internal_error)?;
+            .map_err(internal_error)?
+            .unwrap_or(device);
         if let Some(params) = &instruction {
             let job = DocRecord {
                 collection: "jobs".to_string(),
@@ -2918,41 +3018,47 @@ pub(crate) async fn store_device_stats(
     // running state (`deviceStatus.state`, the fork's
     // field the summary counts as running devices).
     if let Some(latest) = raw_entries.last() {
-        if let Ok(Some(mut device)) = state.store.get_device(&device.id).await {
-            let mut changed = false;
-            if let Some(obj) = device.payload.as_object_mut() {
-                for key in ["upgrade", "healing"] {
-                    if let Some(value) = latest.get(key) {
-                        if obj.get(key) != Some(value) {
-                            obj.insert(key.to_string(), value.clone());
+        // Atomic read-modify-write: mirroring onto a loaded
+        // snapshot and writing it back whole would resurrect
+        // concurrent transitions (patch 106).
+        let _ = state
+            .store
+            .mutate_device(&device.id, |device| {
+                let mut changed = false;
+                if let Some(obj) = device.payload.as_object_mut() {
+                    for key in ["upgrade", "healing"] {
+                        if let Some(value) = latest.get(key) {
+                            if obj.get(key) != Some(value) {
+                                obj.insert(key.to_string(), value.clone());
+                                changed = true;
+                            }
+                        }
+                    }
+                    let running = latest
+                        .get("state")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .or_else(|| {
+                            latest
+                                .get("running")
+                                .and_then(Value::as_bool)
+                                .map(|running| {
+                                    if running { "running" } else { "stopped" }.to_string()
+                                })
+                        });
+                    if let Some(running) = running {
+                        let status = obj
+                            .entry("deviceStatus".to_string())
+                            .or_insert_with(|| json!({}));
+                        if status.get("state").and_then(Value::as_str) != Some(running.as_str()) {
+                            status["state"] = json!(running);
                             changed = true;
                         }
                     }
                 }
-                let running = latest
-                    .get("state")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .or_else(|| {
-                        latest
-                            .get("running")
-                            .and_then(Value::as_bool)
-                            .map(|running| if running { "running" } else { "stopped" }.to_string())
-                    });
-                if let Some(running) = running {
-                    let status = obj
-                        .entry("deviceStatus".to_string())
-                        .or_insert_with(|| json!({}));
-                    if status.get("state").and_then(Value::as_str) != Some(running.as_str()) {
-                        status["state"] = json!(running);
-                        changed = true;
-                    }
-                }
-            }
-            if changed {
-                let _ = state.store.update_device(&device).await;
-            }
-        }
+                changed
+            })
+            .await;
         // Tunnel status (F7): the agent's per-tunnel
         // `status` report lands on the tunnel document
         // (the fork keeps it in memory and classifies

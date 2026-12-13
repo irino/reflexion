@@ -1227,31 +1227,38 @@ pub async fn update_device(
     Json(body): Json<Value>,
 ) -> ApiResult<Response> {
     let user = current_user(&state, &headers).await?;
-    let mut device = visible_device(&state, &user, &id).await?;
-    if let (Some(doc), Some(patch)) = (device.payload.as_object_mut(), body.as_object()) {
-        for (key, value) in patch {
-            // Credential fields are server-owned (the fork
-            // deletes `deviceToken` from PUT bodies too):
-            // rotation goes through
-            // `POST /api/devices/{id}/rotate-token`, never a
-            // generic merge (F10).
-            if matches!(
-                key.as_str(),
-                "deviceToken" | "tokenRotation" | "tokenRotationLast"
-            ) {
-                continue;
-            }
-            doc.insert(key.clone(), value.clone());
-        }
-    }
-    if let Some(name) = device.payload.get("name").and_then(Value::as_str) {
-        device.name = name.to_string();
-    }
-    state
+    let device = visible_device(&state, &user, &id).await?;
+    // Atomic read-modify-write: merging onto the snapshot
+    // above and writing it back whole would resurrect
+    // fields a concurrent transition changed (above all a
+    // token-rotation promotion, patch 106).
+    let device = state
         .store
-        .update_device(&device)
+        .mutate_device(&device.id, |device| {
+            if let (Some(doc), Some(patch)) = (device.payload.as_object_mut(), body.as_object()) {
+                for (key, value) in patch {
+                    // Credential fields are server-owned (the fork
+                    // deletes `deviceToken` from PUT bodies too):
+                    // rotation goes through
+                    // `POST /api/devices/{id}/rotate-token`, never a
+                    // generic merge (F10).
+                    if matches!(
+                        key.as_str(),
+                        "deviceToken" | "tokenRotation" | "tokenRotationLast"
+                    ) {
+                        continue;
+                    }
+                    doc.insert(key.clone(), value.clone());
+                }
+            }
+            if let Some(name) = device.payload.get("name").and_then(Value::as_str) {
+                device.name = name.to_string();
+            }
+            true
+        })
         .await
-        .map_err(internal_error)?;
+        .map_err(internal_error)?
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "Device not found"))?;
     Ok(Json(device_doc(&device)).into_response())
 }
 
@@ -1389,15 +1396,26 @@ pub(crate) async fn apply_device_core(
         crate::generic::record_job(state, user, &device.org_id, &device.id, "sync", "failed").await;
         return Err(api_error(StatusCode::BAD_GATEWAY, &message));
     }
-    if let Some(obj) = device.payload.as_object_mut() {
-        obj.insert("configVersion".to_string(), json!(new_version));
-        obj.insert("lastAppliedConfig".to_string(), config);
-    }
-    state
+    // Record the applied version atomically on the
+    // freshest record: `device` predates the channel
+    // round trip, and writing it back whole would
+    // resurrect concurrent transitions (patch 106).
+    if let Some(fresh) = state
         .store
-        .update_device(&device)
+        .mutate_device(&device.id, |fresh| {
+            if let Some(obj) = fresh.payload.as_object_mut() {
+                obj.insert("configVersion".to_string(), json!(new_version));
+                obj.insert("lastAppliedConfig".to_string(), config.clone());
+                true
+            } else {
+                false
+            }
+        })
         .await
-        .map_err(internal_error)?;
+        .map_err(internal_error)?
+    {
+        device = fresh;
+    }
     let job_id =
         crate::generic::record_job(state, user, &device.org_id, &device.id, "sync", "completed")
             .await;

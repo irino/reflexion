@@ -950,7 +950,11 @@ impl Store {
         }
     }
 
-    /// Replaces a device's name and payload.
+    /// Replaces a device's name and payload wholesale.
+    /// Production writers must use
+    /// [`Store::mutate_device`] instead: writing a loaded
+    /// snapshot back resurrects concurrent transitions
+    /// (patch 106). This remains for test seeding.
     pub async fn update_device(&self, device: &DeviceRecord) -> Result<(), sqlx::Error> {
         let sql = format!(
             "UPDATE devices SET name = {}, payload = {} WHERE id = {}",
@@ -978,6 +982,77 @@ impl Store {
             }
         }
         Ok(())
+    }
+
+    /// Atomically read-modify-writes one device: the row is
+    /// loaded, `mutate` edits it (returning whether anything
+    /// changed), and the result is written back, all inside
+    /// one transaction that excludes other writers. Every
+    /// device-document writer must go through here (or hold
+    /// an equivalent serialization): a plain
+    /// load-then-[`Store::update_device`] sequence writes a
+    /// whole stale payload back over concurrent transitions
+    /// — the token-rotation promotion was resurrected to
+    /// `delivered` that way by a session-teardown write that
+    /// had loaded the record before the promotion landed
+    /// (patch 106). Returns the post-mutation record, or
+    /// `None` when the device does not exist.
+    pub async fn mutate_device(
+        &self,
+        id: &str,
+        mutate: impl FnOnce(&mut DeviceRecord) -> bool,
+    ) -> Result<Option<DeviceRecord>, sqlx::Error> {
+        let select = format!(
+            "SELECT id, org_id, name, {} FROM devices WHERE id = {}{}",
+            self.payload_expr(),
+            self.ph(1),
+            // DIALECT: PostgreSQL locks the row for the
+            // transaction; SQLite takes the write lock up
+            // front with BEGIN IMMEDIATE below.
+            if self.is_postgres() {
+                " FOR UPDATE"
+            } else {
+                ""
+            }
+        );
+        let update = format!(
+            "UPDATE devices SET name = {}, payload = {} WHERE id = {}",
+            self.ph(1),
+            self.php(2),
+            self.ph(3)
+        );
+        macro_rules! run {
+            ($tx:expr) => {{
+                let mut tx = $tx;
+                let row = sqlx::query(&select)
+                    .bind(id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                let Some(row) = row else {
+                    return Ok(None);
+                };
+                let mut device = DeviceRecord {
+                    id: row.get("id"),
+                    org_id: row.get("org_id"),
+                    name: row.get("name"),
+                    payload: parse_payload(&row.get::<String, _>("payload")),
+                };
+                if mutate(&mut device) {
+                    sqlx::query(&update)
+                        .bind(&device.name)
+                        .bind(device.payload.to_string())
+                        .bind(&device.id)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+                tx.commit().await?;
+                Ok(Some(device))
+            }};
+        }
+        match self {
+            Store::Sqlite(pool) => run!(pool.begin_with("BEGIN IMMEDIATE").await?),
+            Store::Postgres(pool) => run!(pool.begin().await?),
+        }
     }
 
     /// Deletes one device by id.
@@ -1528,5 +1603,57 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(mode, "wal");
+    }
+
+    /// Regression (patch 106): concurrent device writers
+    /// must not lose each other's fields. Whole-payload
+    /// load-then-write resurrected a superseded
+    /// token-rotation state when a session teardown landed
+    /// after the promotion; `mutate_device` serializes the
+    /// read-modify-write instead.
+    #[tokio::test]
+    async fn concurrent_mutate_device_writers_do_not_lose_fields() {
+        let store = Store::connect("sqlite::memory:").await.unwrap();
+        store.init_device_schema().await.unwrap();
+        store
+            .insert_device(&DeviceRecord {
+                id: "dev1".into(),
+                org_id: "org1".into(),
+                name: "edge".into(),
+                payload: serde_json::json!({ "counter": 0 }),
+            })
+            .await
+            .unwrap();
+        let mut tasks = Vec::new();
+        for n in 0..16 {
+            let store = store.clone();
+            tasks.push(tokio::spawn(async move {
+                store
+                    .mutate_device("dev1", |device| {
+                        let obj = device.payload.as_object_mut().unwrap();
+                        let counter = obj["counter"].as_u64().unwrap();
+                        obj.insert("counter".into(), serde_json::json!(counter + 1));
+                        obj.insert(format!("field{n}"), serde_json::json!(n));
+                        true
+                    })
+                    .await
+                    .unwrap()
+                    .expect("device exists");
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        let device = store.get_device("dev1").await.unwrap().unwrap();
+        assert_eq!(device.payload["counter"], 16);
+        for n in 0..16 {
+            assert_eq!(device.payload[format!("field{n}")], n);
+        }
+        // Missing device: no row, no error.
+        assert!(store
+            .mutate_device("nope", |_| true)
+            .await
+            .unwrap()
+            .is_none());
     }
 }
