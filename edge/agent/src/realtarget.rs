@@ -86,6 +86,21 @@
 //! a tc teardown-and-rebuild (the kernel-family QoS
 //! trees, ED-07 / design 12.3).
 //!
+//! Retraction discipline (F5, Phase 6 tranche 1): a full
+//! apply is a replacement — state present only in the
+//! displaced plan is retracted, routing first (FRR
+//! negations, then VPP API deletes, VPP CLI deletes in
+//! reverse construction order, host devices last), so a
+//! route never outlives the device its nexthop resolves
+//! through and re-resolves via the management default
+//! route. Deleting already-absent state and re-creating
+//! present state are both success; retraction failures
+//! aggregate instead of stopping at the first. Resulting
+//! routes are installed last, after a preflight that
+//! refuses any dataplane route bound to, or resolving
+//! via, the management interface (configured, or
+//! detected from the default route and persisted).
+//!
 //! Everything external goes through two seams —
 //! [`CommandRunner`] for processes and [`VppApiOps`] for
 //! the VPP binary API — so the whole target is testable
@@ -103,7 +118,7 @@ use crate::applier::ApplyError;
 use crate::edge::{ControlPlane, DataPlane, EdgePlan, HostFile, SWANCTL_CONF_PATH};
 use crate::fwabf::{AclRule, ApiTransport, FwabfTransport};
 use crate::multilink::MultilinkTarget;
-use crate::sync::{FileTarget, PlanTarget};
+use crate::sync::{diff_plans, FileTarget, PlanTarget};
 use crate::vppapi::{BeWriter, VppApiClient, VppApiError};
 use crate::vppgen::{self, Ikev2Setting};
 use std::collections::{BTreeMap, HashMap};
@@ -363,14 +378,39 @@ pub trait VppApiOps: Send {
     /// Applies the ACL named `tag` as input ACL on
     /// `interface`.
     fn acl_apply(&mut self, interface: &str, tag: &str) -> Result<(), String>;
+    /// Detaches the input ACL from `interface` (F5
+    /// retraction; already-detached is success).
+    fn acl_detach(&mut self, _interface: &str, _tag: &str) -> Result<(), String> {
+        Ok(())
+    }
+    /// Deletes the ACL created under `tag` (already
+    /// absent is success).
+    fn acl_delete(&mut self, _tag: &str) -> Result<(), String> {
+        Ok(())
+    }
     /// Enables a NAT44 interface feature.
     fn nat44_interface_feature(&mut self, feature: &Nat44Feature) -> Result<(), String>;
     /// Programs a NAT44 static mapping.
     fn nat44_static_mapping(&mut self, mapping: &Nat44Mapping) -> Result<(), String>;
+    /// Removes a NAT44 interface feature (already absent
+    /// is success).
+    fn nat44_interface_feature_delete(&mut self, _feature: &Nat44Feature) -> Result<(), String> {
+        Ok(())
+    }
+    /// Removes a NAT44 static mapping (already absent is
+    /// success).
+    fn nat44_static_mapping_delete(&mut self, _mapping: &Nat44Mapping) -> Result<(), String> {
+        Ok(())
+    }
     /// Applies one IKEv2 profile operation.
     fn ikev2(&mut self, op: &Ikev2Op) -> Result<(), String>;
     /// Programs one VRRP virtual router.
     fn vrrp_vr(&mut self, vr: &VrrpVr) -> Result<(), String>;
+    /// Stops and deletes one VRRP virtual router (already
+    /// absent is success).
+    fn vrrp_vr_delete(&mut self, _vr: &VrrpVr) -> Result<(), String> {
+        Ok(())
+    }
     /// Converges the reflexion-lannat plugin to the
     /// plan's LAN NAT rules (an empty rule set converges
     /// it to empty). `loopback` is the name of the LAN
@@ -936,6 +976,121 @@ impl ProdVppApiOps {
         self.qos_applied.remove(interface);
         Ok(())
     }
+    fn nat44_feature(&mut self, feature: &Nat44Feature, is_add: bool) -> Result<(), String> {
+        let flags = match feature.direction.as_str() {
+            "in" => vppgen::NAT_FLAG_INSIDE,
+            "out" => vppgen::NAT_FLAG_OUTSIDE,
+            other => {
+                return Err(format!(
+                    "nat44 interface feature: unknown direction `{other}`"
+                ))
+            }
+        };
+        let sw_if_index = match self.if_index(&feature.interface) {
+            Ok(index) => index,
+            Err(_) if !is_add => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        let body = vppgen::nat44_interface_feature_body(is_add, flags, sw_if_index);
+        self.call_checked(
+            "nat44_interface_add_del_feature",
+            &body,
+            if is_add {
+                &[RETVAL_ENTRY_ALREADY_EXISTS]
+            } else {
+                &[RETVAL_NO_SUCH_ENTRY]
+            },
+        )
+    }
+
+    fn nat44_mapping(&mut self, mapping: &Nat44Mapping, is_add: bool) -> Result<(), String> {
+        let (external_ip, external_port) = vppgen::split_host_port(&mapping.external)?;
+        let (local_ip, local_port) = vppgen::split_host_port(&mapping.local)?;
+        let external = vppgen::ip4_bytes(&external_ip)?;
+        let local = vppgen::ip4_bytes(&local_ip)?;
+        let address_only =
+            mapping.proto.is_none() && external_port.is_none() && local_port.is_none();
+        let flags = if address_only {
+            vppgen::NAT_FLAG_STATIC | vppgen::NAT_FLAG_ADDR_ONLY
+        } else {
+            vppgen::NAT_FLAG_STATIC
+        };
+        let body = vppgen::nat44_static_mapping_body(
+            is_add,
+            flags,
+            local,
+            external,
+            mapping.proto.unwrap_or(0),
+            local_port.unwrap_or(0),
+            external_port.unwrap_or(0),
+        );
+        self.call_checked(
+            "nat44_add_del_static_mapping",
+            &body,
+            if is_add {
+                &[RETVAL_ENTRY_ALREADY_EXISTS]
+            } else {
+                &[RETVAL_NO_SUCH_ENTRY]
+            },
+        )
+    }
+
+    fn vrrp(&mut self, vr: &VrrpVr, is_add: bool) -> Result<(), String> {
+        fn parse<T: std::str::FromStr>(what: &str, text: &str) -> Result<T, String> {
+            text.parse()
+                .map_err(|_| format!("vrrp vr: unparseable {what} `{text}`"))
+        }
+        let vr_id: u8 = parse("vr-id", &vr.vr_id)?;
+        let priority: u8 = parse("priority", &vr.priority)?;
+        let interval: u16 = parse("interval", &vr.interval)?;
+        let flag = |what: &str, text: &str, bit: u32| -> Result<u32, String> {
+            match text {
+                "true" => Ok(bit),
+                "false" => Ok(0),
+                _ => Err(format!("vrrp vr: unparseable {what} `{text}`")),
+            }
+        };
+        let mut flags = flag("preempt", &vr.preempt, vppgen::VRRP_FLAG_PREEMPT)?
+            | flag("accept", &vr.accept, vppgen::VRRP_FLAG_ACCEPT)?;
+        let (addr, is_v6) = vppgen::address_bytes(&vr.virtual_ip)?;
+        if is_v6 {
+            flags |= vppgen::VRRP_FLAG_IPV6;
+        }
+        let sw_if_index = match self.if_index(&vr.interface) {
+            Ok(index) => index,
+            Err(_) if !is_add => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        if is_add {
+            // The original's sequence: create the VR, then
+            // start it (fwtranslate_add_vrrp_group.py).
+            let body = vppgen::vrrp_vr_add_del_body(
+                true,
+                sw_if_index,
+                vr_id,
+                priority,
+                interval,
+                flags,
+                std::slice::from_ref(&addr),
+            );
+            self.call_checked("vrrp_vr_add_del", &body, &[RETVAL_ENTRY_ALREADY_EXISTS])?;
+            let body = vppgen::vrrp_vr_start_stop_body(sw_if_index, vr_id, is_v6, true);
+            self.call_checked("vrrp_vr_start_stop", &body, &[])
+        } else {
+            let body = vppgen::vrrp_vr_start_stop_body(sw_if_index, vr_id, is_v6, false);
+            self.call_checked("vrrp_vr_start_stop", &body, &[RETVAL_NO_SUCH_ENTRY])?;
+            let body = vppgen::vrrp_vr_add_del_body(
+                false,
+                sw_if_index,
+                vr_id,
+                priority,
+                interval,
+                flags,
+                std::slice::from_ref(&addr),
+            );
+            self.call_checked("vrrp_vr_add_del", &body, &[RETVAL_NO_SUCH_ENTRY])
+        }
+    }
 }
 
 impl VppApiOps for ProdVppApiOps {
@@ -981,55 +1136,53 @@ impl VppApiOps for ProdVppApiOps {
         Ok(())
     }
 
-    fn nat44_interface_feature(&mut self, feature: &Nat44Feature) -> Result<(), String> {
-        let flags = match feature.direction.as_str() {
-            "in" => vppgen::NAT_FLAG_INSIDE,
-            "out" => vppgen::NAT_FLAG_OUTSIDE,
-            other => {
-                return Err(format!(
-                    "nat44 interface feature: unknown direction `{other}`"
-                ))
-            }
+    fn acl_detach(&mut self, interface: &str, _tag: &str) -> Result<(), String> {
+        let sw_if_index = match self.if_index(interface) {
+            Ok(index) => index,
+            // The interface itself is gone: nothing stays
+            // attached to it.
+            Err(_) => return Ok(()),
         };
-        let sw_if_index = self.if_index(&feature.interface)?;
-        let body = vppgen::nat44_interface_feature_body(true, flags, sw_if_index);
-        self.call_checked(
-            "nat44_interface_add_del_feature",
-            &body,
-            &[RETVAL_ENTRY_ALREADY_EXISTS],
-        )
+        let mut body = BeWriter::default();
+        body.u32(sw_if_index);
+        body.u8(0);
+        let reply = self
+            .client
+            .call("acl_interface_set_acl_list", &body.0)
+            .map_err(|err| err.to_string())?;
+        crate::vppapi::check_retval(&reply, 6).map_err(|err| err.to_string())?;
+        Ok(())
+    }
+
+    fn acl_delete(&mut self, tag: &str) -> Result<(), String> {
+        match self.tags.remove(tag) {
+            Some(index) => self.transport.delete_acl(index).map_err(String::from),
+            None => Ok(()),
+        }
+    }
+
+    fn nat44_interface_feature(&mut self, feature: &Nat44Feature) -> Result<(), String> {
+        self.nat44_feature(feature, true)
+    }
+
+    fn nat44_interface_feature_delete(&mut self, feature: &Nat44Feature) -> Result<(), String> {
+        self.nat44_feature(feature, false)
     }
 
     fn nat44_static_mapping(&mut self, mapping: &Nat44Mapping) -> Result<(), String> {
-        let (external_ip, external_port) = vppgen::split_host_port(&mapping.external)?;
-        let (local_ip, local_port) = vppgen::split_host_port(&mapping.local)?;
-        let external = vppgen::ip4_bytes(&external_ip)?;
-        let local = vppgen::ip4_bytes(&local_ip)?;
-        // The address-only plan form (no protocol, no
-        // ports) is the 1:1 NAT entry: STATIC|ADDR_ONLY.
-        // The port-forward form carries protocol and
-        // ports and is STATIC only.
-        let address_only =
-            mapping.proto.is_none() && external_port.is_none() && local_port.is_none();
-        let flags = if address_only {
-            vppgen::NAT_FLAG_STATIC | vppgen::NAT_FLAG_ADDR_ONLY
-        } else {
-            vppgen::NAT_FLAG_STATIC
-        };
-        let body = vppgen::nat44_static_mapping_body(
-            true,
-            flags,
-            local,
-            external,
-            mapping.proto.unwrap_or(0),
-            local_port.unwrap_or(0),
-            external_port.unwrap_or(0),
-        );
-        self.call_checked(
-            "nat44_add_del_static_mapping",
-            &body,
-            &[RETVAL_ENTRY_ALREADY_EXISTS],
-        )
+        self.nat44_mapping(mapping, true)
+    }
+
+    fn nat44_static_mapping_delete(&mut self, mapping: &Nat44Mapping) -> Result<(), String> {
+        self.nat44_mapping(mapping, false)
+    }
+
+    fn vrrp_vr(&mut self, vr: &VrrpVr) -> Result<(), String> {
+        self.vrrp(vr, true)
+    }
+
+    fn vrrp_vr_delete(&mut self, vr: &VrrpVr) -> Result<(), String> {
+        self.vrrp(vr, false)
     }
 
     fn ikev2(&mut self, op: &Ikev2Op) -> Result<(), String> {
@@ -1055,44 +1208,6 @@ impl VppApiOps for ProdVppApiOps {
                 self.ikev2_setting(name, &setting)
             }
         }
-    }
-
-    fn vrrp_vr(&mut self, vr: &VrrpVr) -> Result<(), String> {
-        fn parse<T: std::str::FromStr>(what: &str, text: &str) -> Result<T, String> {
-            text.parse()
-                .map_err(|_| format!("vrrp vr: unparseable {what} `{text}`"))
-        }
-        let vr_id: u8 = parse("vr-id", &vr.vr_id)?;
-        let priority: u8 = parse("priority", &vr.priority)?;
-        let interval: u16 = parse("interval", &vr.interval)?;
-        let flag = |what: &str, text: &str, bit: u32| -> Result<u32, String> {
-            match text {
-                "true" => Ok(bit),
-                "false" => Ok(0),
-                _ => Err(format!("vrrp vr: unparseable {what} `{text}`")),
-            }
-        };
-        let mut flags = flag("preempt", &vr.preempt, vppgen::VRRP_FLAG_PREEMPT)?
-            | flag("accept", &vr.accept, vppgen::VRRP_FLAG_ACCEPT)?;
-        let (addr, is_v6) = vppgen::address_bytes(&vr.virtual_ip)?;
-        if is_v6 {
-            flags |= vppgen::VRRP_FLAG_IPV6;
-        }
-        let sw_if_index = self.if_index(&vr.interface)?;
-        // The original's sequence: create the VR, then
-        // start it (fwtranslate_add_vrrp_group.py).
-        let body = vppgen::vrrp_vr_add_del_body(
-            true,
-            sw_if_index,
-            vr_id,
-            priority,
-            interval,
-            flags,
-            std::slice::from_ref(&addr),
-        );
-        self.call_checked("vrrp_vr_add_del", &body, &[RETVAL_ENTRY_ALREADY_EXISTS])?;
-        let body = vppgen::vrrp_vr_start_stop_body(sw_if_index, vr_id, is_v6, true);
-        self.call_checked("vrrp_vr_start_stop", &body, &[])
     }
 
     fn lan_nat_converge(
@@ -1549,6 +1664,14 @@ impl VppApiOps for FakeVppApiOps {
         self.record(format!("acl_apply {interface} {tag}"))
     }
 
+    fn acl_detach(&mut self, interface: &str, tag: &str) -> Result<(), String> {
+        self.record(format!("acl_detach {interface} {tag}"))
+    }
+
+    fn acl_delete(&mut self, tag: &str) -> Result<(), String> {
+        self.record(format!("acl_delete {tag}"))
+    }
+
     fn nat44_interface_feature(&mut self, feature: &Nat44Feature) -> Result<(), String> {
         self.record(format!(
             "nat44_interface_feature {} {}",
@@ -1563,6 +1686,20 @@ impl VppApiOps for FakeVppApiOps {
         ))
     }
 
+    fn nat44_interface_feature_delete(&mut self, feature: &Nat44Feature) -> Result<(), String> {
+        self.record(format!(
+            "nat44_interface_feature_delete {} {}",
+            feature.interface, feature.direction
+        ))
+    }
+
+    fn nat44_static_mapping_delete(&mut self, mapping: &Nat44Mapping) -> Result<(), String> {
+        self.record(format!(
+            "nat44_static_mapping_delete proto={:?} external={} local={}",
+            mapping.proto, mapping.external, mapping.local
+        ))
+    }
+
     fn ikev2(&mut self, op: &Ikev2Op) -> Result<(), String> {
         self.record(format!("ikev2 {op:?}"))
     }
@@ -1570,6 +1707,13 @@ impl VppApiOps for FakeVppApiOps {
     fn vrrp_vr(&mut self, vr: &VrrpVr) -> Result<(), String> {
         self.record(format!(
             "vrrp_vr {} vr-id={} virtual-ip={}",
+            vr.interface, vr.vr_id, vr.virtual_ip
+        ))
+    }
+
+    fn vrrp_vr_delete(&mut self, vr: &VrrpVr) -> Result<(), String> {
+        self.record(format!(
+            "vrrp_vr_delete {} vr-id={} virtual-ip={}",
             vr.interface, vr.vr_id, vr.virtual_ip
         ))
     }
@@ -1665,6 +1809,13 @@ pub struct TargetConfig {
     /// translator renders it into the plan's
     /// `host_files` under this path (ED-10).
     pub swanctl_config_path: PathBuf,
+    /// The management interface (F5): dataplane routes
+    /// must never resolve via it. `None` detects it from
+    /// the default route before the first apply that
+    /// needs it and persists the detection; the Ansible
+    /// unit passes `edge_mgmt_interface` through
+    /// `REFLEXION_MANAGEMENT_INTERFACE` when designated.
+    pub management_interface: Option<String>,
 }
 
 impl Default for TargetConfig {
@@ -1680,6 +1831,7 @@ impl Default for TargetConfig {
             state_dir: PathBuf::from("/var/lib/reflexion-agent"),
             swanctl: PathBuf::from("swanctl"),
             swanctl_config_path: PathBuf::from(SWANCTL_CONF_PATH),
+            management_interface: None,
         }
     }
 }
@@ -2690,10 +2842,102 @@ pub fn invert_host_command(line: &str) -> Result<Option<Vec<String>>, String> {
 // The target.
 // ----------------------------------------------------------------
 
+/// Host-side interface names a plan names: created host
+/// devices, linux-cp host pairs, FRR interface blocks and
+/// zebra-rs interface entries. Used to keep the
+/// management-interface detection and the nexthop
+/// preflight from mistaking dataplane interfaces for
+/// management (F5).
+fn plan_interface_names(plan: &EdgePlan) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut push = |name: &str| {
+        if !names.iter().any(|seen| seen == name) {
+            names.push(name.to_string());
+        }
+    };
+    for line in &plan.host_commands {
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        match toks.as_slice() {
+            ["ip", "link", "add", name, ..]
+            | ["ip", "tunnel", "add", name, ..]
+            | ["ip", "address", "add", _, "dev", name]
+            | ["ip", "link", "set", "dev", name, ..] => push(name),
+            ["ip", "tuntap", "add", "name", name, ..] => push(name),
+            _ => {}
+        }
+    }
+    for line in &plan.vpp_cli {
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        if let ["lcp", "create", _, "host-if", host] = toks.as_slice() {
+            push(host);
+        }
+    }
+    for line in &plan.frr_config {
+        if let Some(name) = line.trim().strip_prefix("interface ") {
+            push(name.trim());
+        }
+    }
+    for line in plan.system_config.iter().chain(plan.routing_yaml.iter()) {
+        let trimmed = line.trim();
+        if let Some(name) = trimmed
+            .strip_prefix("- if-name: ")
+            .or_else(|| trimmed.strip_prefix("interface: "))
+        {
+            push(name.trim());
+        }
+    }
+    names
+}
+
+/// The static routes a plan installs, as
+/// `(prefix, gateway, bound interface)` — FRR `ip route`
+/// lines and zebra-rs static nexthops (F5 preflight).
+fn plan_static_routes(plan: &EdgePlan) -> Vec<(String, Option<String>, Option<String>)> {
+    let mut routes = Vec::new();
+    for line in &plan.frr_config {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("ip route ") else {
+            continue;
+        };
+        let toks: Vec<&str> = rest.split_whitespace().collect();
+        if let Some((prefix, rest)) = toks.split_first() {
+            let mut via = None;
+            let mut interface = None;
+            for tok in rest {
+                if tok.parse::<std::net::IpAddr>().is_ok() && via.is_none() {
+                    via = Some(tok.to_string());
+                } else if interface.is_none() {
+                    interface = Some(tok.to_string());
+                }
+            }
+            routes.push((prefix.to_string(), via, interface));
+        }
+    }
+    let mut pending_via: Option<String> = None;
+    for line in &plan.routing_yaml {
+        let trimmed = line.trim();
+        if let Some(address) = trimmed.strip_prefix("- address: ") {
+            if let Some(via) = pending_via.take() {
+                routes.push((String::new(), Some(via), None));
+            }
+            pending_via = Some(address.trim().to_string());
+        } else if let Some(interface) = trimmed.strip_prefix("interface: ") {
+            if let Some(via) = pending_via.take() {
+                routes.push((String::new(), Some(via), Some(interface.trim().to_string())));
+            }
+        }
+    }
+    if let Some(via) = pending_via {
+        routes.push((String::new(), Some(via), None));
+    }
+    routes
+}
+
 /// How one apply treats the plan's sections.
 enum ApplyMode<'a> {
-    /// Every section is applied from the plan itself.
-    Full,
+    /// Every section is applied from the plan itself,
+    /// retracting state present only in `previous` (F5).
+    Replace { previous: &'a EdgePlan },
     /// Stateful sections converge to the resulting plan;
     /// `host_commands` move line by line.
     Delta {
@@ -2735,6 +2979,10 @@ pub struct RealTarget {
     kernel_ml: Option<crate::kernelml::KernelMultilinkTarget>,
     cfg: TargetConfig,
     names: NameBook,
+    /// Detected management interface, persisted in the
+    /// state directory so a later dataplane default
+    /// route cannot re-define it (F5).
+    detected_management: Option<String>,
     plane: ControlPlane,
     dataplane: DataPlane,
 }
@@ -2754,6 +3002,10 @@ impl RealTarget {
         multilink: Option<MultilinkTarget>,
     ) -> Result<Self, ApplyError> {
         let state_dir = state_dir.as_ref();
+        let detected_management = fs::read_to_string(state_dir.join("management-interface.txt"))
+            .ok()
+            .map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty());
         Ok(RealTarget {
             runner,
             vpp,
@@ -2762,6 +3014,7 @@ impl RealTarget {
             kernel_ml: None,
             cfg,
             names: NameBook::load(state_dir),
+            detected_management,
             plane,
             dataplane,
         })
@@ -2936,24 +3189,188 @@ impl RealTarget {
     }
 
     fn exec_vpp_cli(&mut self, lines: &[String]) -> Result<(), String> {
+        self.exec_vpp_cli_intent(lines, false)
+    }
+
+    /// Runs VPP CLI lines with an apply or retract intent
+    /// (F5): re-creating what exists is success on apply,
+    /// deleting what is already gone is success on
+    /// retract. Retraction attempts every line and
+    /// aggregates failures, so one stuck object cannot
+    /// leave the rest silently behind.
+    fn exec_vpp_cli_intent(&mut self, lines: &[String], retract: bool) -> Result<(), String> {
         let socket = self.cfg.vpp_cli_socket.display().to_string();
         let vppctl = self.cfg.vppctl.display().to_string();
+        let mut errors: Vec<String> = Vec::new();
         for line in lines {
-            let output = self.run(&[&vppctl, "-s", &socket, line])?;
-            Self::check(&output, &format!("vppctl `{line}`"))?;
-            // vppctl exits 0 even for rejected commands;
-            // the CLI's own error markers decide.
-            let text = format!("{}{}", output.stdout, output.stderr);
-            for marker in ["unknown input", "parse error", "incomplete"] {
-                if text.contains(marker) {
-                    return Err(format!(
-                        "vpp cli line `{line}` rejected ({marker}): {}",
-                        text.trim()
-                    ));
+            let result = (|| -> Result<(), String> {
+                let output = self.run(&[&vppctl, "-s", &socket, line])?;
+                let text = format!("{}{}", output.stdout, output.stderr);
+                let lower = text.to_ascii_lowercase();
+                // vppctl exits 0 even for rejected commands;
+                // the CLI's own error markers decide.
+                for marker in ["unknown input", "parse error", "incomplete"] {
+                    if lower.contains(marker) {
+                        return Err(format!(
+                            "vpp cli line `{line}` rejected ({marker}): {}",
+                            text.trim()
+                        ));
+                    }
+                }
+                if retract {
+                    for marker in [
+                        "no such",
+                        "not found",
+                        "does not exist",
+                        "unknown interface",
+                        "invalid interface",
+                        "no interface",
+                    ] {
+                        if lower.contains(marker) {
+                            return Ok(());
+                        }
+                    }
+                } else {
+                    for marker in ["already exists", "exists already", "duplicate"] {
+                        if lower.contains(marker) {
+                            return Ok(());
+                        }
+                    }
+                }
+                Self::check(&output, &format!("vppctl `{line}`"))
+            })();
+            if let Err(err) = result {
+                if retract {
+                    errors.push(err);
+                } else {
+                    return Err(err);
                 }
             }
         }
-        Ok(())
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "vpp cli retraction incomplete: {}",
+                errors.join("; ")
+            ))
+        }
+    }
+
+    /// Retracts the VPP CLI state present only in the
+    /// displaced plan (F5), in reverse construction
+    /// order. Lines whose effect the resulting plan
+    /// overrides (mtu/mac/state-down/bridge membership)
+    /// or whose object a delete below removes need no
+    /// command; a line with no known inverse is an
+    /// aggregated error, never a silent skip.
+    fn exec_vpp_cli_retract(
+        &mut self,
+        retract: &[String],
+        resulting: &[String],
+    ) -> Result<(), String> {
+        // Tunnel device names are not in their create
+        // lines; the displaced plan's bridge/state lines
+        // name them. Consume one name per create line.
+        let mut vxlan_names: Vec<String> = Vec::new();
+        let mut gre_names: Vec<String> = Vec::new();
+        for line in retract {
+            let toks: Vec<&str> = line.split_whitespace().collect();
+            let name = match toks.as_slice() {
+                ["set", "interface", "l2", "bridge", name, ..] => Some(*name),
+                ["set", "interface", "state", name, _] => Some(*name),
+                _ => None,
+            };
+            if let Some(name) = name {
+                if resulting.iter().any(|line| line.contains(name)) {
+                    continue;
+                }
+                if name.starts_with("vxlan_tunnel") && !vxlan_names.iter().any(|seen| seen == name)
+                {
+                    vxlan_names.push(name.to_string());
+                }
+                if name.starts_with("gre") && !gre_names.iter().any(|seen| seen == name) {
+                    gre_names.push(name.to_string());
+                }
+            }
+        }
+        let mut commands: Vec<String> = Vec::new();
+        let mut errors: Vec<String> = Vec::new();
+        for line in retract.iter().rev() {
+            let toks: Vec<&str> = line.split_whitespace().collect();
+            let command: Option<Option<String>> = match toks.as_slice() {
+                ["create", "loopback", "interface", "instance", instance] => {
+                    Some(Some(format!("delete loopback interface loop{instance}")))
+                }
+                ["create", "vxlan", "tunnel", ..] => Some(
+                    vxlan_names
+                        .pop()
+                        .map(|name| format!("delete vxlan tunnel {name}")),
+                ),
+                ["create", "gre", "tunnel", ..] => Some(
+                    gre_names
+                        .pop()
+                        .map(|name| format!("delete gre tunnel {name}")),
+                ),
+                ["create", "tap", "id", id, ..] => Some(Some(format!("delete tap tap{id}"))),
+                ["lcp", "create", name, "host-if", _] => Some(Some(format!("lcp delete {name}"))),
+                ["set", "interface", "ip", "address", name, cidr] => {
+                    Some(Some(format!("set interface ip address del {name} {cidr}")))
+                }
+                ["set", "interface", "state", name, "up"] => {
+                    Some(Some(format!("set interface state {name} down")))
+                }
+                ["set", "interface", "span", src, "destination", _] => {
+                    Some(Some(format!("set interface span {src} disable")))
+                }
+                ["ipsec", "sa", "add", id, ..] => Some(Some(format!("ipsec sa del {id}"))),
+                ["ipsec", "tunnel", "protect", gre, ..] => {
+                    if resulting
+                        .iter()
+                        .any(|line| line.starts_with(&format!("ipsec tunnel protect {gre} ")))
+                        || gre_names.iter().any(|name| name == gre)
+                    {
+                        Some(None) // re-protected, or the GRE delete below removes it
+                    } else {
+                        None
+                    }
+                }
+                // Overridden by the resulting plan, removed
+                // with their interface, or already a delete
+                // the resulting plan supersedes.
+                ["set", "interface", "ip", "address", "del", ..]
+                | ["set", "interface", "state", _, "down"]
+                | ["set", "interface", "mac", "address", ..]
+                | ["set", "interface", "mtu", ..]
+                | ["set", "interface", "l2", ..]
+                | ["set", "interface", "span", _, "disable"]
+                | ["set", "ikev2", "profile", ..]
+                | ["delete", ..]
+                | ["lcp", "delete", _]
+                | ["ipsec", "sa", "del", _] => Some(None),
+                _ => None,
+            };
+            match command {
+                Some(Some(command)) => {
+                    if !commands.contains(&command) {
+                        commands.push(command);
+                    }
+                }
+                Some(None) => {}
+                None => errors.push(format!("vpp cli line `{line}` has no known retraction")),
+            }
+        }
+        if let Err(err) = self.exec_vpp_cli_intent(&commands, true) {
+            errors.push(err);
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "vpp cli retraction incomplete: {}",
+                errors.join("; ")
+            ))
+        }
     }
 
     fn exec_vpp_api(&mut self, plan: &EdgePlan) -> Result<(), String> {
@@ -3084,6 +3501,71 @@ impl RealTarget {
         Ok(())
     }
 
+    /// Retracts the `vpp_api` state present only in the
+    /// displaced plan (F5): ACL detaches and deletes,
+    /// NAT44 feature/mapping deletes, IKEv2 profile
+    /// deletes, VRRP stop/deletes. The section-converged
+    /// families (multilink, LAN NAT, QoS, appid) converge
+    /// to the resulting plan in `exec_vpp_api` and need
+    /// no line retraction here. Every delete is attempted;
+    /// failures aggregate.
+    fn exec_vpp_api_retract(
+        &mut self,
+        retract: &[String],
+        resulting: &[String],
+    ) -> Result<(), String> {
+        let resulting_tags: Vec<String> = resulting
+            .iter()
+            .filter_map(|line| AclRule::parse_plan_line(line).map(|(tag, _)| tag))
+            .collect();
+        let mut errors: Vec<String> = Vec::new();
+        let mut deleted_tags: Vec<String> = Vec::new();
+        for line in retract {
+            if is_multilink_owned(line)
+                || is_lan_nat_line(line)
+                || is_qos_line(line)
+                || is_appid_line(line)
+            {
+                continue;
+            }
+            if let Some((tag, _)) = AclRule::parse_plan_line(line) {
+                if !resulting_tags.contains(&tag) && !deleted_tags.contains(&tag) {
+                    deleted_tags.push(tag.clone());
+                    if let Err(err) = self.vpp.acl_delete(&tag) {
+                        errors.push(err);
+                    }
+                }
+                continue;
+            }
+            let result = match parse_api_line(line) {
+                Ok(ApiOp::AclApply { interface, tag }) => self.vpp.acl_detach(&interface, &tag),
+                Ok(ApiOp::NatFeature(feature)) => self.vpp.nat44_interface_feature_delete(&feature),
+                Ok(ApiOp::NatMapping(mapping)) => self.vpp.nat44_static_mapping_delete(&mapping),
+                Ok(ApiOp::Ikev2(Ikev2Op::AddProfile(name))) => {
+                    self.vpp.ikev2(&Ikev2Op::DelProfile(name))
+                }
+                // A retracted setting/initiate/delete is
+                // superseded by the resulting plan's own
+                // profile lines (or the profile delete
+                // above when the profile itself left).
+                Ok(ApiOp::Ikev2(_)) => Ok(()),
+                Ok(ApiOp::Vrrp(vr)) => self.vpp.vrrp_vr_delete(&vr),
+                Err(err) => Err(err),
+            };
+            if let Err(err) = result {
+                errors.push(err);
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "vpp api retraction incomplete: {}",
+                errors.join("; ")
+            ))
+        }
+    }
+
     /// Stages `commands` as a vtysh config file and
     /// validates it; the daemon is not touched on failure.
     fn frr_validate(&mut self, commands: &[String]) -> Result<(), String> {
@@ -3117,7 +3599,9 @@ impl RealTarget {
         Self::check(&output, "vtysh write")
     }
 
-    fn exec_frr_full(&mut self, lines: &[String]) -> Result<(), String> {
+    /// Applies the resulting FRR lines (full or delta
+    /// apply half) as one validated vtysh sequence.
+    fn exec_frr_apply(&mut self, lines: &[String]) -> Result<(), String> {
         let commands: Vec<String> = lines
             .iter()
             .map(|line| line.trim().to_string())
@@ -3126,30 +3610,86 @@ impl RealTarget {
         self.frr_apply(&commands)
     }
 
-    fn exec_frr_delta(&mut self, apply: &[String], retract: &[String]) -> Result<(), String> {
-        let mut commands = negate_frr(retract)?;
-        commands.extend(
-            apply
-                .iter()
-                .map(|line| line.trim().to_string())
-                .filter(|line| !line.is_empty() && line != "!"),
-        );
-        self.frr_apply(&commands)
+    /// Retracts FRR lines (F5): each negation runs on
+    /// its own, an already-absent statement is success,
+    /// and failures aggregate — one stuck line must not
+    /// leave the remaining routes installed (the
+    /// tranche-1 residue resolved via the management
+    /// default route). Runs before any interface or
+    /// tunnel teardown, so a route never outlives the
+    /// device its nexthop resolves through.
+    fn exec_frr_retract(&mut self, retract: &[String]) -> Result<(), String> {
+        if retract.is_empty() {
+            return Ok(());
+        }
+        let commands = negate_frr(retract)?;
+        let vtysh = self.cfg.vtysh.display().to_string();
+        let mut errors: Vec<String> = Vec::new();
+        let mut applied_any = false;
+        for command in &commands {
+            let result = (|| -> Result<(), String> {
+                self.frr_validate(std::slice::from_ref(command))?;
+                let output = self.run(&[&vtysh, "-c", "configure terminal", "-c", command])?;
+                if output.success {
+                    return Ok(());
+                }
+                let combined = format!("{}{}", output.stdout, output.stderr).to_ascii_lowercase();
+                for marker in [
+                    "does not exist",
+                    "not found",
+                    "no such",
+                    "unknown",
+                    "cannot find",
+                ] {
+                    if combined.contains(marker) {
+                        return Ok(());
+                    }
+                }
+                Err(format!(
+                    "vtysh retract `{command}` failed: {}",
+                    output.stderr.trim()
+                ))
+            })();
+            match result {
+                Ok(()) => applied_any = true,
+                Err(err) => errors.push(err),
+            }
+        }
+        if applied_any {
+            let output = self.run(&[&vtysh, "-c", "write"])?;
+            if let Err(err) = Self::check(&output, "vtysh write") {
+                errors.push(err);
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("frr retraction incomplete: {}", errors.join("; ")))
+        }
     }
 
     fn zebra_path(&self) -> PathBuf {
         self.cfg.state_dir.join("zebra-config.yaml")
     }
 
-    fn exec_zebra(&mut self, plan: &EdgePlan) -> Result<(), String> {
+    fn exec_zebra(&mut self, plan: &EdgePlan, had_previous: bool) -> Result<(), String> {
         let mut doc: Vec<&str> = Vec::new();
         doc.extend(plan.system_config.iter().map(String::as_str));
         doc.extend(plan.routing_yaml.iter().map(String::as_str));
-        if doc.is_empty() {
+        if doc.is_empty() && !had_previous && !self.zebra_path().exists() {
             return Ok(());
         }
-        let mut text = doc.join("\n");
-        text.push('\n');
+        // An empty resulting document is applied as an
+        // empty mapping (F5): zebra-rs configuration is
+        // declarative, so `{}` retracts the whole prior
+        // document instead of leaving it running.
+        let text = if doc.is_empty() {
+            "{}\n".to_string()
+        } else {
+            let mut text = doc.join("\n");
+            text.push('\n');
+            text
+        };
         let path = self.zebra_path();
         staged_write(&path, text.as_bytes())?;
         let vtyctl = self.cfg.vtyctl.display().to_string();
@@ -3215,11 +3755,28 @@ impl RealTarget {
         if output.success {
             return Ok(());
         }
-        // Re-applying a plan re-creates what already
-        // exists; the kernel's "File exists" is success
-        // for a convergent target.
+        // Idempotence by intent (F5): re-creating what
+        // exists is success for an add; deleting what is
+        // already gone is success for a delete. The
+        // tranche-1 failures were exactly these two
+        // shapes (`Address already assigned` on re-apply,
+        // `Cannot find device` after a tunnel delete).
         let combined = format!("{}{}", output.stdout, output.stderr);
-        if combined.contains("File exists") {
+        let deleting = argv.iter().any(|tok| tok == "del" || tok == "delete")
+            || argv.last().map(String::as_str) == Some("down");
+        let tolerated: &[&str] = if deleting {
+            &[
+                "Cannot find device",
+                "No such device",
+                "Cannot assign requested address",
+                "No such file or directory",
+                "No such process",
+                "does not exist",
+            ]
+        } else {
+            &["File exists", "Address already assigned", "already exists"]
+        };
+        if tolerated.iter().any(|marker| combined.contains(marker)) {
             return Ok(());
         }
         Err(format!(
@@ -3264,37 +3821,55 @@ impl RealTarget {
         Ok(())
     }
 
-    fn exec_host_commands(&mut self, lines: &[String]) -> Result<(), String> {
-        // tc lines are rebuild-managed (see
-        // `is_tc_line`): a full apply first tears the
-        // managed roots down, so the trees below are
-        // built from a clean slate and changed rates
-        // actually take effect.
-        let tc_interfaces: std::collections::BTreeSet<String> = lines
-            .iter()
-            .filter(|line| is_tc_line(line))
-            .filter_map(|line| tc_interface_name(line))
-            .collect();
-        if !tc_interfaces.is_empty() {
-            self.teardown_tc(&tc_interfaces)?;
-        }
-        for line in lines {
-            let argv = split_argv(line)?;
-            self.run_host_argv(&argv, line)?;
-        }
-        Ok(())
-    }
-
+    /// Host-command convergence for both delta and
+    /// full replacement (F5): retracted lines invert in
+    /// reverse construction order (a tunnel's address
+    /// goes before its device), every retraction is
+    /// attempted and failures aggregate, then the apply
+    /// lines run, then the rebuild-managed families
+    /// (nft, tc) rebuild from the resulting plan — after
+    /// the interfaces they name have converged.
     fn exec_host_delta(
         &mut self,
-        apply: &EdgePlan,
+        apply_lines: &[String],
         retract: &EdgePlan,
         resulting: &EdgePlan,
     ) -> Result<(), String> {
-        let nft_retract = retract.host_commands.iter().any(|line| is_nft_line(line));
-        if nft_retract {
-            // Any nft retraction flush-and-rebuilds the
-            // table from the resulting plan.
+        let mut errors: Vec<String> = Vec::new();
+        for line in retract.host_commands.iter().rev() {
+            if is_nft_line(line) || is_tc_line(line) {
+                continue; // rebuild-managed below
+            }
+            // An mtu set has no inverse: the resulting
+            // plan's own set overrides it, or the device
+            // delete below removes it.
+            let toks: Vec<&str> = line.split_whitespace().collect();
+            if matches!(toks.as_slice(), ["ip", "link", "set", "dev", _, "mtu", _]) {
+                continue;
+            }
+            match invert_host_command(line) {
+                Ok(Some(argv)) => {
+                    if let Err(err) = self.run_host_argv(&argv, line) {
+                        errors.push(err);
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => errors.push(err),
+            }
+        }
+        for line in apply_lines {
+            if is_nft_line(line) || is_tc_line(line) {
+                continue; // rebuild-managed below
+            }
+            let argv = split_argv(line)?;
+            self.run_host_argv(&argv, line)?;
+        }
+        let nft_touched = apply_lines.iter().any(|line| is_nft_line(line))
+            || retract.host_commands.iter().any(|line| is_nft_line(line));
+        if nft_touched {
+            // Flush-and-rebuild: re-applying `nft add rule`
+            // would duplicate rules, so any nft change
+            // rebuilds the table from the resulting plan.
             for argv in [
                 vec!["nft", "flush", "table", "ip", "reflexion"],
                 vec!["nft", "delete", "table", "ip", "reflexion"],
@@ -3317,20 +3892,8 @@ impl RealTarget {
                 self.run_host_argv(&argv, line)?;
             }
         }
-        // tc lines are rebuild-managed the same way
-        // (ED-07): any tc line added or retracted tears
-        // the managed roots down — on every interface
-        // the old or the resulting plan names — and
-        // rebuilds them from the resulting plan. A
-        // changed rate therefore takes effect, which a
-        // line-by-line apply could not do (`tc class
-        // add` on an existing class is a tolerated
-        // "File exists" that changes nothing).
-        let tc_touched = apply
-            .host_commands
-            .iter()
-            .chain(retract.host_commands.iter())
-            .any(|line| is_tc_line(line));
+        let tc_touched = apply_lines.iter().any(|line| is_tc_line(line))
+            || retract.host_commands.iter().any(|line| is_tc_line(line));
         if tc_touched {
             let mut interfaces: std::collections::BTreeSet<String> =
                 std::collections::BTreeSet::new();
@@ -3350,26 +3913,14 @@ impl RealTarget {
                 self.run_host_argv(&argv, line)?;
             }
         }
-        for line in &retract.host_commands {
-            if is_nft_line(line) || is_tc_line(line) {
-                continue; // handled by the rebuilds above
-            }
-            match invert_host_command(line)? {
-                Some(argv) => self.run_host_argv(&argv, line)?,
-                None => unreachable!("rebuild-managed lines returned above"),
-            }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "host command retraction incomplete: {}",
+                errors.join("; ")
+            ))
         }
-        for line in &apply.host_commands {
-            if nft_retract && is_nft_line(line) {
-                continue; // already rebuilt from the resulting plan
-            }
-            if tc_touched && is_tc_line(line) {
-                continue; // already rebuilt from the resulting plan
-            }
-            let argv = split_argv(line)?;
-            self.run_host_argv(&argv, line)?;
-        }
-        Ok(())
     }
 
     // -- apply orchestration -------------------------------
@@ -3463,20 +4014,161 @@ impl RealTarget {
         }
     }
 
-    fn apply_inner(&mut self, plan: &EdgePlan, mode: ApplyMode) -> Result<(), String> {
-        // host_commands first on kernel-family planes (and
-        // line-by-line for every delta): they create the
-        // interfaces the other sections talk about.
-        match &mode {
-            ApplyMode::Full => {
-                if !plan.host_commands.is_empty() {
-                    self.exec_host_commands(&plan.host_commands)?;
+    /// The management interface identity (F5): the
+    /// configured designation wins, then the persisted
+    /// detection, then a fresh detection from the
+    /// default route — excluding every interface the
+    /// resulting or displaced plan names, so a dataplane
+    /// WAN default route is never mistaken for
+    /// management. A fresh detection persists, so later
+    /// dataplane state cannot re-define it.
+    fn management_interface(&mut self, plan: &EdgePlan, retract: &EdgePlan) -> Option<String> {
+        if let Some(name) = &self.cfg.management_interface {
+            return Some(name.clone());
+        }
+        if let Some(name) = &self.detected_management {
+            return Some(name.clone());
+        }
+        let mut plan_names = plan_interface_names(plan);
+        plan_names.extend(plan_interface_names(retract));
+        for argv in [
+            vec!["ip", "route", "show", "default"],
+            vec!["ip", "-6", "route", "show", "default"],
+        ] {
+            let Ok(output) = self.run(&argv) else {
+                continue;
+            };
+            if !output.success {
+                continue;
+            }
+            for line in output.stdout.lines() {
+                let toks: Vec<&str> = line.split_whitespace().collect();
+                if let Some(pos) = toks.iter().position(|tok| *tok == "dev") {
+                    if let Some(dev) = toks.get(pos + 1) {
+                        if !plan_names.iter().any(|name| name == dev) {
+                            let dev = dev.to_string();
+                            let _ = staged_write(
+                                &self.cfg.state_dir.join("management-interface.txt"),
+                                format!("{dev}\n").as_bytes(),
+                            );
+                            self.detected_management = Some(dev.clone());
+                            return Some(dev);
+                        }
+                    }
                 }
             }
-            ApplyMode::Delta { apply, retract } => {
-                self.exec_host_delta(apply, retract, plan)?;
+        }
+        None
+    }
+
+    /// Nexthop safety preflight (F5), run after the
+    /// dataplane interfaces exist and before the routing
+    /// daemon is given the resulting routes: a dataplane
+    /// route bound to the management interface is
+    /// refused, and an unbound gateway must currently
+    /// resolve through a non-management interface that
+    /// survives this apply — otherwise installing it
+    /// would let an unresolved lab nexthop fall back to
+    /// the management default route. The translator
+    /// already binds gateways inside the resulting
+    /// set's connected subnets; this catches the rest
+    /// (DHCP-addressed interfaces, recursive routes).
+    /// A refusal fails the sync, which the engine
+    /// records as failed and retryable.
+    fn route_preflight(&mut self, plan: &EdgePlan, retract: &EdgePlan) -> Result<(), String> {
+        let routes = plan_static_routes(plan);
+        if routes.is_empty() {
+            return Ok(());
+        }
+        let Some(management) = self.management_interface(plan, retract) else {
+            // No management default route could be
+            // identified; there is no management path for
+            // a nexthop to leak onto.
+            return Ok(());
+        };
+        let resulting_names = plan_interface_names(plan);
+        let retract_only: Vec<String> = plan_interface_names(retract)
+            .into_iter()
+            .filter(|name| !resulting_names.contains(name))
+            .collect();
+        for (prefix, via, interface) in routes {
+            if let Some(interface) = &interface {
+                if *interface == management {
+                    return Err(format!(
+                        "route {prefix} is bound to the management interface {management}; refusing to install a dataplane route on the management path"
+                    ));
+                }
+                continue;
+            }
+            let Some(via) = via else {
+                continue;
+            };
+            let argv: Vec<&str> = if via.contains(':') {
+                vec!["ip", "-6", "route", "get", &via]
+            } else {
+                vec!["ip", "route", "get", &via]
+            };
+            let output = self.run(&argv)?;
+            let dev = output.stdout.split_whitespace().collect::<Vec<_>>();
+            let dev = dev
+                .windows(2)
+                .find(|pair| pair[0] == "dev")
+                .map(|pair| pair[1].to_string());
+            match dev {
+                Some(dev) if dev == management => {
+                    return Err(format!(
+                        "route {prefix} via {via} resolves via the management interface {management}; refusing to install it (unresolved dataplane nexthop)"
+                    ));
+                }
+                Some(dev) if retract_only.contains(&dev) => {
+                    return Err(format!(
+                        "route {prefix} via {via} resolves via {dev}, which this apply removes; refusing to install it (it would fall back to the management default route)"
+                    ));
+                }
+                Some(_) if output.success => {}
+                _ => {
+                    return Err(format!(
+                        "route {prefix} via {via} does not resolve through a dataplane interface; refusing to install it"
+                    ));
+                }
             }
         }
+        Ok(())
+    }
+
+    fn apply_inner(&mut self, plan: &EdgePlan, mode: ApplyMode) -> Result<(), String> {
+        // The displaced state this apply retracts (F5):
+        // a delta's retract half, or — for a full
+        // replacement — everything the previous plan
+        // carried that the resulting plan does not.
+        let (retract, apply_host, apply_frr, had_previous_zebra) = match &mode {
+            ApplyMode::Replace { previous } => (
+                diff_plans(previous, plan).1,
+                plan.host_commands.clone(),
+                plan.frr_config.clone(),
+                !previous.routing_yaml.is_empty() || !previous.system_config.is_empty(),
+            ),
+            ApplyMode::Delta { apply, retract } => (
+                (*retract).clone(),
+                apply.host_commands.clone(),
+                apply.frr_config.clone(),
+                !retract.routing_yaml.is_empty() || !retract.system_config.is_empty(),
+            ),
+        };
+        // Retraction first, routing before devices (F5):
+        // a route whose nexthop device is about to be
+        // deleted must leave the RIB first, or it
+        // re-resolves via the management default route
+        // (the tranche-1 residue). VPP API objects detach
+        // while their interfaces still exist; CLI objects
+        // delete in reverse construction order; host
+        // devices delete last among the retractions.
+        if plan.plane == ControlPlane::Frr {
+            self.exec_frr_retract(&retract.frr_config)?;
+        }
+        self.exec_vpp_api_retract(&retract.vpp_api, &plan.vpp_api)?;
+        self.exec_vpp_cli_retract(&retract.vpp_cli, &plan.vpp_cli)?;
+        self.exec_host_delta(&apply_host, &retract, plan)?;
         // Host files next (ED-10): the sections below
         // reference them — the VPP IKEv2 profile's auth
         // call names the certificate path, charon reads
@@ -3526,15 +4218,14 @@ impl RealTarget {
         if let Some(kernel_ml) = &mut self.kernel_ml {
             kernel_ml.converge_plan(plan, &mut *self.runner)?;
         }
+        // Routing last (F5): the interfaces exist, the
+        // retracted routes are gone, and the preflight
+        // can judge where each resulting nexthop resolves.
+        self.route_preflight(plan, &retract)?;
         if plan.plane == ControlPlane::ZebraRs {
-            self.exec_zebra(plan)?;
+            self.exec_zebra(plan, had_previous_zebra)?;
         } else {
-            match &mode {
-                ApplyMode::Full => self.exec_frr_full(&plan.frr_config)?,
-                ApplyMode::Delta { apply, retract } => {
-                    self.exec_frr_delta(&apply.frr_config, &retract.frr_config)?
-                }
-            }
+            self.exec_frr_apply(&apply_frr)?;
         }
         self.exec_host_config(&plan.host_config)?;
         self.refresh_names_from_dump();
@@ -3605,7 +4296,17 @@ impl PlanTarget for RealTarget {
     }
 
     fn apply_full(&mut self, plan: &EdgePlan) -> Result<(), String> {
-        self.apply_guarded(plan, ApplyMode::Full)
+        let previous = EdgePlan::default();
+        self.apply_guarded(
+            plan,
+            ApplyMode::Replace {
+                previous: &previous,
+            },
+        )
+    }
+
+    fn apply_full_replacing(&mut self, plan: &EdgePlan, previous: &EdgePlan) -> Result<(), String> {
+        self.apply_guarded(plan, ApplyMode::Replace { previous })
     }
 
     fn apply_delta(
@@ -4251,7 +4952,13 @@ mod tests {
             ..Default::default()
         };
         target.apply_full(&plan).unwrap();
-        let calls = runner.calls();
+        // The nexthop preflight's management detection
+        // runs first (F5); the vtysh sequence follows.
+        let calls: Vec<_> = runner
+            .calls()
+            .into_iter()
+            .filter(|(argv, _)| argv[0] == "vtysh")
+            .collect();
         assert_eq!(calls.len(), 3, "{calls:?}");
         let validate = calls[0].0.join(" ");
         assert!(
@@ -4281,7 +4988,15 @@ mod tests {
             ..Default::default()
         };
         assert!(target.apply_full(&plan).is_err());
-        assert_eq!(runner.calls().len(), 1);
+        assert_eq!(
+            runner
+                .calls()
+                .iter()
+                .filter(|(argv, _)| argv[0] == "vtysh")
+                .count(),
+            1,
+            "only the validation ran; the daemon was never touched"
+        );
     }
 
     #[test]
@@ -5955,7 +6670,7 @@ mod tests {
         let before = runner.calls().len();
         // The new address's commands fail; the old plan's
         // do not.
-        runner.fail_on("10.0.0.2");
+        runner.fail_on("address pci-0000-00-08-0 10.0.0.2");
         let changed = vec![iface("pci:0000:00:08.0", "10.0.0.2/24")];
         let err = engine.sync(&changed, false).unwrap_err();
         assert!(err.contains("previous plan restored"), "{err}");
@@ -5967,7 +6682,10 @@ mod tests {
             "rollback must re-issue the OLD plan's commands: {rollback_calls:?}"
         );
         let state = engine.applier().applied_state().unwrap().unwrap();
-        assert!(!state.failed);
+        assert!(
+            state.failed,
+            "a rolled-back delta is recorded retryable (F5)"
+        );
         assert_eq!(state.requests, set);
     }
 
@@ -5986,5 +6704,214 @@ mod tests {
         assert!(err.contains("full sync"), "{err}");
         let state = engine.applier().applied_state().unwrap().unwrap();
         assert!(state.failed, "a total failure persists failed:true");
+    }
+
+    // -- F5: retraction idempotence + nexthop safety --
+
+    fn tunnel_plan() -> EdgePlan {
+        EdgePlan {
+            host_commands: vec![
+                "ip link add fwvx1 type vxlan id 1 local 203.0.113.2 remote 198.51.100.2 dstport 4789".to_string(),
+                "ip address add 10.100.0.2/31 dev fwvx1".to_string(),
+                "ip link set dev fwvx1 mtu 1420".to_string(),
+                "ip link set dev fwvx1 up".to_string(),
+            ],
+            frr_config: vec!["ip route 10.50.0.0/16 10.100.0.3 fwvx1".to_string()],
+            vpp_cli: vec![
+                "create loopback interface instance 0".to_string(),
+                "set interface ip address loop0 10.100.0.2/31".to_string(),
+                "set interface state loop0 up".to_string(),
+                "lcp create loop0 host-if vpp0".to_string(),
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn full_replacement_retracts_routes_before_devices_in_reverse_order() {
+        // The tranche-1 tunnel-removal scenario: the FRR
+        // route leaves before the tunnel device, and host
+        // retraction runs in reverse construction order
+        // (address before device).
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner::default();
+        let mut target = make_target(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::Kernel,
+        );
+        target
+            .apply_full_replacing(&EdgePlan::default(), &tunnel_plan())
+            .unwrap();
+        let calls: Vec<String> = runner
+            .calls()
+            .iter()
+            .map(|(argv, _)| argv.join(" "))
+            .collect();
+        let pos = |needle: &str| {
+            calls
+                .iter()
+                .position(|call| call.contains(needle))
+                .unwrap_or_else(|| panic!("{needle} not in {calls:?}"))
+        };
+        assert!(
+            pos("no ip route 10.50.0.0/16") < pos("ip link del fwvx1"),
+            "route retracts before device delete: {calls:?}"
+        );
+        assert!(
+            pos("ip address del 10.100.0.2/31 dev fwvx1") < pos("ip link del fwvx1"),
+            "address retracts before device delete: {calls:?}"
+        );
+        assert!(calls.iter().any(|call| call.contains("lcp delete loop0")));
+        assert!(calls
+            .iter()
+            .any(|call| call.contains("delete loopback interface loop0")));
+    }
+
+    #[test]
+    fn removing_absent_state_and_reapplying_present_state_are_success() {
+        // Idempotence by intent: deletes of absent state
+        // and adds of present state both succeed, so a
+        // removal can run twice and a full sync can run
+        // over partial state.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = FakeRunner::new()
+            .respond(
+                "ip address del 10.100",
+                CmdOutput::failed("Cannot assign requested address"),
+            )
+            .respond("ip link del", CmdOutput::failed("Cannot find device"))
+            .respond(
+                "ip link set dev fwvx1 down",
+                CmdOutput::failed("No such device"),
+            )
+            .respond(
+                "ip address add",
+                CmdOutput::failed("RTNETLINK answers: Address already assigned"),
+            )
+            .respond(
+                "ip link add",
+                CmdOutput::failed("RTNETLINK answers: File exists"),
+            );
+        let mut target = make_target(
+            dir.path(),
+            boxed(runner),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::Kernel,
+        );
+        // Remove, then remove again.
+        target
+            .apply_full_replacing(&EdgePlan::default(), &tunnel_plan())
+            .unwrap();
+        target
+            .apply_full_replacing(&EdgePlan::default(), &tunnel_plan())
+            .unwrap();
+        // Re-apply over the (already present) state.
+        target.apply_full(&tunnel_plan()).unwrap();
+    }
+
+    #[test]
+    fn route_resolving_via_management_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = FakeRunner::new().respond(
+            "ip route get 192.0.2.1",
+            CmdOutput {
+                stdout: "192.0.2.1 via 10.0.0.1 dev mgmt0 src 10.0.0.2\n".to_string(),
+                stderr: String::new(),
+                success: true,
+            },
+        );
+        let cfg = TargetConfig {
+            management_interface: Some("mgmt0".to_string()),
+            ..cfg_for(dir.path())
+        };
+        let mut target = RealTarget::new(
+            boxed(runner),
+            Box::new(FakeVppApiOps::default()),
+            dir.path(),
+            cfg,
+            ControlPlane::Frr,
+            DataPlane::Kernel,
+            None,
+        )
+        .unwrap();
+        let plan = EdgePlan {
+            frr_config: vec!["ip route 10.60.0.0/16 192.0.2.1".to_string()],
+            ..Default::default()
+        };
+        let err = target.apply_full(&plan).unwrap_err();
+        assert!(err.contains("management interface mgmt0"), "{err}");
+        // A route bound to the management interface is
+        // refused outright, without a resolution query.
+        let plan = EdgePlan {
+            frr_config: vec!["ip route 10.60.0.0/16 192.0.2.1 mgmt0".to_string()],
+            ..Default::default()
+        };
+        let err = target.apply_full(&plan).unwrap_err();
+        assert!(err.contains("bound to the management interface"), "{err}");
+    }
+
+    #[test]
+    fn management_interface_is_detected_and_persisted() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner(Arc::new(Mutex::new(FakeRunner::new().respond(
+            "ip route show default",
+            CmdOutput {
+                stdout: "default via 203.0.113.1 dev wan0 proto static\ndefault via 10.0.0.1 dev mgmt0 proto dhcp metric 100\n".to_string(),
+                stderr: String::new(),
+                success: true,
+            },
+        ))));
+        let mut target = make_target(
+            dir.path(),
+            Box::new(runner),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::Kernel,
+        );
+        // wan0 is a plan interface; mgmt0 is not.
+        let plan = EdgePlan {
+            host_commands: vec!["ip address add 203.0.113.2/30 dev wan0".to_string()],
+            ..Default::default()
+        };
+        let detected = target.management_interface(&plan, &EdgePlan::default());
+        assert_eq!(detected.as_deref(), Some("mgmt0"));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("management-interface.txt"))
+                .unwrap()
+                .trim(),
+            "mgmt0"
+        );
+    }
+
+    #[test]
+    fn zebra_empty_document_retracts_the_previous_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner::default();
+        let mut target = RealTarget::new(
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            dir.path(),
+            cfg_for(dir.path()),
+            ControlPlane::ZebraRs,
+            DataPlane::Kernel,
+            None,
+        )
+        .unwrap();
+        let previous = EdgePlan {
+            plane: ControlPlane::ZebraRs,
+            routing_yaml: vec!["router:".to_string()],
+            ..Default::default()
+        };
+        let empty = EdgePlan {
+            plane: ControlPlane::ZebraRs,
+            ..Default::default()
+        };
+        target.apply_full_replacing(&empty, &previous).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("zebra-config.yaml")).unwrap(),
+            "{}\n"
+        );
+        assert!(runner.calls_matching("vtyctl apply") >= 1);
     }
 }

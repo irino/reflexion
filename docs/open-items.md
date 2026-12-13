@@ -252,7 +252,13 @@ seeds from the live inventory. Recorded under ED-02 below;
 no sub-entry passes and the count stays 21 parents — the
 management-workflow legs of P6-01a/b/c, P6-03b/c, P6-04b/c
 and P6-05b/c/d are re-runnable in the next tranche, subject
-to the remaining findings (F2–F7).
+to the remaining findings (F2–F7). Patch 85 (2026-12-13)
+then fixed finding F5 in code: full sync is a replacement
+that retracts displaced state routing-first, retraction is
+idempotent with aggregated failures and recorded retryable
+partial state, static-route gateways bind to connected
+interfaces, and routes resolving via the management
+interface are refused. No sub-entry passes; count stays 21.
 
 ---
 
@@ -413,12 +419,24 @@ to the remaining findings (F2–F7).
   kernel-family name-book auto-seeding — verified by backend
   generation tests, registration/merge tests and an
   agent-acceptance test of the generated set. That unblocks
-  re-running the management-workflow legs above; findings
-  F2 (DPDK bind persistence), F3/F4 (kernel forwarding/addr6/
-  masquerade), F5 (sync retraction idempotence), F6 (VPP
-  plugin deployment) and F7 (tunnel statistics) still gate
-  their sub-entries, so ED-02 remains open with every dotted
-  sub-entry unpassed.
+  re-running the management-workflow legs above. Finding F5
+  (sync retraction was not idempotent: tunnel removal failed
+  and left an FRR route resolving via the management default
+  route) is fixed in code by patch 85 — full-sync replacement
+  retracting displaced state routing-first (FRR, VPP API,
+  VPP CLI reverse-order, host last), absent-delete /
+  present-create idempotence with aggregated failures,
+  partial failure recorded failed and retryable,
+  translator binding of connected-subnet gateways, a
+  management-interface resolution preflight, and empty
+  zebra-rs document retraction — verified by sync-engine,
+  translator and real-target tests including the tranche-1
+  tunnel-removal scenario. Findings F2 (DPDK bind
+  persistence), F3/F4 (kernel forwarding/addr6/masquerade),
+  F6 (VPP plugin deployment) and F7 (tunnel statistics) still
+  gate their sub-entries, so ED-02 remains open with every
+  dotted sub-entry unpassed; live re-validation of F1/F5 is
+  the next tranche.
 - Confidence: high for a–g; ED-02h = needs coordinator check (how much of the 2026-12-05 run closes it).
 
 ### ED-04 — zebra-rs targets: only a static route ever verified live (the one-document apply + readback is implemented)

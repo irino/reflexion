@@ -450,6 +450,8 @@ struct Iface {
     addr: Option<String>,
     /// The same address in CIDR form, when present.
     addr_cidr: Option<String>,
+    /// The static IPv6 address in CIDR form, when present.
+    addr6_cidr: Option<String>,
     /// Whether the address was programmed on the
     /// interface itself (false for switch members, whose
     /// address lives on the bridge BVI).
@@ -614,6 +616,8 @@ struct Tunnel {
     sa_ids: Option<(u64, u64)>,
     /// The routing loopback's address (`10.100.0.7/31`).
     loop0_addr: String,
+    /// Host-side routing interface for static-route binding.
+    routing_host: String,
     /// For `routing: bgp` tunnels, the peer's ASN from the
     /// request (`bgp-remote-asn`); the neighbor itself is
     /// emitted by `add-routing-bgp`.
@@ -690,14 +694,25 @@ struct ZebraBgp {
     redistribute_ospf: bool,
 }
 
+/// One static route, rendered in `finish` so an unbound
+/// gateway can be pinned to the resulting set's connected
+/// interface or tunnel before it reaches a routing daemon
+/// (F5: an unresolved dataplane nexthop must not fall back
+/// to the management default route).
+struct StaticRoute {
+    prefix: String,
+    via: String,
+    host: Option<String>,
+    remove: bool,
+}
+
 /// Mutable translation state for one request set.
 struct Translator {
     plane: ControlPlane,
     dataplane: DataPlane,
     ifaces: Vec<Iface>,
-    /// zebra-rs static routes: (prefix, gateway, host
-    /// interface when the route names a device).
-    zebra_static: Vec<(String, String, Option<String>)>,
+    /// zebra-rs static routes.
+    zebra_static: Vec<StaticRoute>,
     /// zebra-rs OSPF router-id.
     zebra_ospf_router_id: Option<String>,
     /// zebra-rs OSPF redistributed protocols, in order.
@@ -733,8 +748,8 @@ struct Translator {
     frr_interfaces: Vec<(String, Vec<String>)>,
     /// Lines for the `router ospf` block.
     frr_ospf: Vec<String>,
-    /// Static route lines (`ip route ...`).
-    frr_routes: Vec<String>,
+    /// FRR static routes, rendered in `finish`.
+    frr_routes: Vec<StaticRoute>,
     /// `ip prefix-list ...` lines from routing filters.
     frr_prefix_lists: Vec<String>,
     /// Route-map blocks (filters, redistribution skeletons),
@@ -1082,6 +1097,11 @@ impl Translator {
             .and_then(Value::as_str)
             .filter(|value| !value.is_empty())
             .map(str::to_string);
+        let addr6_cidr = params
+            .get("addr6")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
         let addr = addr_cidr
             .as_deref()
             .map(|value| strip_prefix(value).to_string());
@@ -1092,6 +1112,7 @@ impl Translator {
             iface_type: iface_type.clone(),
             addr,
             addr_cidr,
+            addr6_cidr,
             addr_programmed,
             resolved_name: vpp_name.clone(),
             ml_labels,
@@ -1212,6 +1233,7 @@ impl Translator {
             iface_type,
             addr: Some(strip_prefix(&addr_cidr).to_string()),
             addr_cidr: Some(addr_cidr.clone()),
+            addr6_cidr: addr6_cidr.clone(),
             addr_programmed,
             resolved_name: name,
             ml_labels: Vec::new(),
@@ -1290,6 +1312,11 @@ impl Translator {
             .and_then(Value::as_str)
             .filter(|value| !value.is_empty())
             .map(str::to_string);
+        let addr6_cidr = params
+            .get("addr6")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
         let addr = addr_cidr
             .as_deref()
             .map(|value| strip_prefix(value).to_string());
@@ -1318,6 +1345,7 @@ impl Translator {
             iface_type: iface_type.clone(),
             addr,
             addr_cidr,
+            addr6_cidr,
             addr_programmed: false,
             resolved_name: name.clone(),
             ml_labels: Vec::new(),
@@ -1553,8 +1581,12 @@ impl Translator {
         {
             self.zebra_redistribute_ospf("static");
         }
-        self.zebra_static
-            .push((addr.to_string(), via.to_string(), host));
+        self.zebra_static.push(StaticRoute {
+            prefix: addr.to_string(),
+            via: via.to_string(),
+            host,
+            remove: false,
+        });
         self.note_route_monitor(params, addr, remove);
         Ok(())
     }
@@ -1565,17 +1597,13 @@ impl Translator {
         }
         let addr = str_field(params, "addr")?;
         let via = params.get("via").and_then(Value::as_str).unwrap_or("");
-        let mut line = format!("{}ip route {addr}", if remove { "no " } else { "" });
-        if !via.is_empty() {
-            line.push_str(&format!(" {via}"));
-        }
+        let mut host = None;
         if let Some(dev_id) = params.get("dev_id").and_then(Value::as_str) {
             if !dev_id.is_empty() {
-                let host_name = self.host_name_for(dev_id)?;
-                line.push_str(&format!(" {host_name}"));
+                host = Some(self.host_name_for(dev_id)?);
             }
         }
-        if via.is_empty() && params.get("dev_id").is_none() {
+        if via.is_empty() && host.is_none() {
             return Err(EdgeError::Invalid(format!(
                 "add-route {addr} has neither a gateway nor an interface"
             )));
@@ -1588,7 +1616,12 @@ impl Translator {
         {
             self.redistribute_static = true;
         }
-        self.frr_routes.push(line);
+        self.frr_routes.push(StaticRoute {
+            prefix: addr.to_string(),
+            via: via.to_string(),
+            host,
+            remove,
+        });
         self.note_route_monitor(params, addr, remove);
         Ok(())
     }
@@ -1734,6 +1767,7 @@ impl Translator {
             iface_type,
             addr: addr.map(|a| strip_prefix(a).to_string()),
             addr_cidr: addr.map(str::to_string),
+            addr6_cidr: None,
             addr_programmed: addr.is_some(),
             resolved_name,
             ml_labels: Vec::new(),
@@ -1993,6 +2027,7 @@ impl Translator {
                     vxlan,
                     sa_ids: None,
                     loop0_addr: addr.to_string(),
+                    routing_host: host.clone(),
                     bgp_remote_asn,
                     ikev2_profile: None,
                     kernel_sa: None,
@@ -2062,6 +2097,7 @@ impl Translator {
                     vxlan,
                     sa_ids: Some((local_id, remote_id)),
                     loop0_addr: addr.to_string(),
+                    routing_host: host.clone(),
                     bgp_remote_asn,
                     ikev2_profile: None,
                     kernel_sa: None,
@@ -2288,6 +2324,7 @@ impl Translator {
                     vxlan,
                     sa_ids: None,
                     loop0_addr: addr.to_string(),
+                    routing_host: host.clone(),
                     bgp_remote_asn,
                     ikev2_profile: Some(profile),
                     kernel_sa: None,
@@ -2422,6 +2459,7 @@ impl Translator {
                     vxlan: dev.clone(),
                     sa_ids: None,
                     loop0_addr: addr.to_string(),
+                    routing_host: dev.clone(),
                     bgp_remote_asn,
                     ikev2_profile: None,
                     kernel_sa: None,
@@ -2507,6 +2545,7 @@ impl Translator {
                     vxlan: dev.clone(),
                     sa_ids: None,
                     loop0_addr: addr.to_string(),
+                    routing_host: dev.clone(),
                     bgp_remote_asn,
                     ikev2_profile: None,
                     kernel_sa: Some((src.to_string(), dst.to_string(), local_spi, remote_spi)),
@@ -2555,6 +2594,7 @@ impl Translator {
                     vxlan: dev.clone(),
                     sa_ids: None,
                     loop0_addr: addr.to_string(),
+                    routing_host: dev.clone(),
                     bgp_remote_asn,
                     ikev2_profile: Some(format!("tunnel-{tunnel_id}")),
                     kernel_sa: None,
@@ -5678,11 +5718,11 @@ impl Translator {
             out.push("  static:".to_string());
             out.push("    ipv4:".to_string());
             out.push("      route:".to_string());
-            for (prefix, via, host) in &self.zebra_static {
-                out.push(format!("      - prefix: {prefix}"));
+            for route in &self.zebra_static {
+                out.push(format!("      - prefix: {}", route.prefix));
                 out.push("        nexthop:".to_string());
-                out.push(format!("        - address: {via}"));
-                if let Some(host) = host {
+                out.push(format!("        - address: {}", route.via));
+                if let Some(host) = &route.host {
                     out.push(format!("          interface: {host}"));
                 }
             }
@@ -5775,7 +5815,46 @@ impl Translator {
         out
     }
 
+    /// Pins every unbound static-route gateway that lies in
+    /// a connected subnet of the resulting set to that
+    /// subnet's host interface. Interface and tunnel verbs
+    /// may arrive after the route verb, so this runs in
+    /// `finish`; gateways outside every connected subnet
+    /// stay unbound for the real target's management-route
+    /// preflight (it refuses a resolution leaving via the
+    /// management interface).
+    fn bind_static_routes(&mut self) {
+        let mut connected: Vec<(String, String)> = Vec::new();
+        for iface in &self.ifaces {
+            if let Some(cidr) = &iface.addr_cidr {
+                connected.push((cidr.clone(), iface.host_name.clone()));
+            }
+            if let Some(cidr) = &iface.addr6_cidr {
+                connected.push((cidr.clone(), iface.host_name.clone()));
+            }
+        }
+        for tunnel in &self.tunnels {
+            connected.push((tunnel.loop0_addr.clone(), tunnel.routing_host.clone()));
+        }
+        for route in self
+            .frr_routes
+            .iter_mut()
+            .chain(self.zebra_static.iter_mut())
+        {
+            if route.host.is_some() || route.via.is_empty() {
+                continue;
+            }
+            let Ok(via) = route.via.parse::<std::net::IpAddr>() else {
+                continue;
+            };
+            if let Some((_, host)) = connected.iter().find(|(cidr, _)| cidr_contains(cidr, via)) {
+                route.host = Some(host.clone());
+            }
+        }
+    }
+
     fn finish(mut self) -> EdgePlan {
+        self.bind_static_routes();
         // Application identification (ED-11) renders
         // here, with the set's QoS state complete (the
         // DSCP derivation reads the traffic map and the
@@ -6041,7 +6120,20 @@ impl Translator {
             frr_config.extend(self.frr_bgp.iter().cloned());
             frr_config.push("!".to_string());
         }
-        frr_config.extend(self.frr_routes.iter().cloned());
+        for route in &self.frr_routes {
+            let mut line = format!(
+                "{}ip route {}",
+                if route.remove { "no " } else { "" },
+                route.prefix
+            );
+            if !route.via.is_empty() {
+                line.push_str(&format!(" {}", route.via));
+            }
+            if let Some(host) = &route.host {
+                line.push_str(&format!(" {host}"));
+            }
+            frr_config.push(line);
+        }
         if !self.frr_routes.is_empty() {
             frr_config.push("!".to_string());
         }
@@ -6803,6 +6895,31 @@ fn ml_labels_of(obj: &Value) -> Vec<String> {
 /// IPv6 loopbacks (the low bit of the 128-bit address
 /// flips — the peer of a /127 pair). `None` when the
 /// address is not an IP CIDR of either family.
+/// Whether `cidr` (address/prefix) contains `addr`.
+fn cidr_contains(cidr: &str, addr: std::net::IpAddr) -> bool {
+    let Some((network, prefix)) = cidr.split_once('/') else {
+        return false;
+    };
+    let (Ok(network), Ok(prefix)) = (network.parse::<std::net::IpAddr>(), prefix.parse::<u32>())
+    else {
+        return false;
+    };
+    match (network, addr) {
+        (std::net::IpAddr::V4(network), std::net::IpAddr::V4(addr)) => {
+            prefix <= 32
+                && (prefix == 0
+                    || (u32::from(network) >> (32 - prefix)) == (u32::from(addr) >> (32 - prefix)))
+        }
+        (std::net::IpAddr::V6(network), std::net::IpAddr::V6(addr)) => {
+            prefix <= 128
+                && (prefix == 0
+                    || (u128::from(network) >> (128 - prefix))
+                        == (u128::from(addr) >> (128 - prefix)))
+        }
+        _ => false,
+    }
+}
+
 fn tunnel_peer(addr: &str) -> Option<String> {
     match strip_prefix(addr).parse::<std::net::IpAddr>().ok()? {
         std::net::IpAddr::V4(ip) => Some(std::net::Ipv4Addr::from(u32::from(ip) ^ 1).to_string()),
@@ -7392,7 +7509,7 @@ mod tests {
                 "router ospf",
                 " redistribute static",
                 "!",
-                "ip route 10.20.0.0/16 203.0.113.1",
+                "ip route 10.20.0.0/16 203.0.113.1 vpp0",
                 "!",
             ]
         );
@@ -7985,6 +8102,7 @@ mod tests {
                 "      - prefix: 10.20.0.0/16",
                 "        nexthop:",
                 "        - address: 203.0.113.1",
+                "          interface: vpp0",
                 "  ospf:",
                 "    redistribute:",
                 "      static: {}",
@@ -9894,6 +10012,55 @@ mod tests {
         assert!(cmds.contains(
             &"nft add rule ip reflexion input iifname \"GigabitEthernet0/8/0\" drop".to_string()
         ));
+    }
+
+    #[test]
+    fn static_route_gateways_bind_to_connected_interfaces_and_tunnels() {
+        // F5: a gateway inside the resulting set's
+        // connected subnet is pinned to that host
+        // interface, even when the route verb arrives
+        // before the tunnel verb — an unresolved
+        // dataplane nexthop must not fall back to the
+        // management default route.
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-route", "params": {
+                "addr": "10.50.0.0/16", "via": "10.100.0.6"
+            }}),
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": "pci:0000:00:08.0", "deviceType": "dpdk", "type": "WAN",
+                "dhcp": "no", "addr": "203.0.113.2/30", "addr6": ""
+            }}),
+            psk_tunnel(),
+        ];
+        let plan = translate(&requests, &names()).unwrap();
+        assert!(
+            plan.frr_config
+                .contains(&"ip route 10.50.0.0/16 10.100.0.6 vpp1".to_string()),
+            "{:?}",
+            plan.frr_config
+        );
+        // Kernel plane: the tunnel device itself is the
+        // binding.
+        let plan =
+            translate_with_options(&requests, &names(), ControlPlane::Frr, DataPlane::Kernel)
+                .unwrap();
+        assert!(
+            plan.frr_config
+                .contains(&"ip route 10.50.0.0/16 10.100.0.6 fwg3".to_string()),
+            "{:?}",
+            plan.frr_config
+        );
+        // A gateway in no connected subnet stays unbound
+        // for the real target's management preflight.
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-route", "params": {
+                "addr": "10.60.0.0/16", "via": "192.0.2.1"
+            }}),
+        ];
+        let plan = translate(&requests, &names()).unwrap();
+        assert!(plan
+            .frr_config
+            .contains(&"ip route 10.60.0.0/16 192.0.2.1".to_string()));
     }
 
     #[test]

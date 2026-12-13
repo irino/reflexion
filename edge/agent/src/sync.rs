@@ -13,6 +13,11 @@
 //! - A failed delta first rolls back by re-applying the
 //!   previous plan in full; only if that also fails does the
 //!   engine escalate to the full sync of the desired set.
+//!   Every full apply is a *replacement*: the target also
+//!   receives the displaced plan, so state present only in
+//!   the old plan is retracted rather than left behind
+//!   (F5). A partial failure is recorded `failed`, forcing
+//!   the next sync to retry the replacement.
 //! - Every successful sync that changes the applied set
 //!   snapshots the displaced state as the *previous*
 //!   applied state (`applied-previous.json`): the
@@ -47,6 +52,19 @@ pub trait PlanTarget: Send {
     fn interface_names(&mut self, dev_ids: &[String]) -> HashMap<String, String>;
     /// Replaces whatever the target holds with `plan`.
     fn apply_full(&mut self, plan: &EdgePlan) -> Result<(), String>;
+    /// Replaces `previous` with `plan`, retracting state
+    /// present only in `previous`. Targets whose full apply
+    /// already converges the whole state (the file target)
+    /// keep the default; physical targets override it so a
+    /// full sync over partial or displaced state leaves no
+    /// residue (F5).
+    fn apply_full_replacing(
+        &mut self,
+        plan: &EdgePlan,
+        _previous: &EdgePlan,
+    ) -> Result<(), String> {
+        self.apply_full(plan)
+    }
     /// Applies the `apply` lines and retracts the `retract`
     /// lines; `resulting` is the plan the target converges to
     /// (targets that track whole plans may simply adopt it).
@@ -428,17 +446,23 @@ impl SyncEngine {
         });
 
         if full_sync || force_full || plane_changed {
-            if let Err(err) = target.apply_full(&new_plan) {
+            if let Err(err) = target.apply_full_replacing(&new_plan, &old_plan) {
                 // Keep the previous state authoritative, marked
                 // failed so the next sync retries a full apply.
-                if state.is_some() {
-                    let _ = self.applier.save_applied(&AppliedState {
-                        requests: old_requests,
-                        plan: old_plan,
-                        failed: true,
-                        multilink: old_multilink.clone(),
-                    });
-                }
+                // With no prior state the desired set itself
+                // is the record: its partial residue is what
+                // the retry must retract or complete.
+                let (requests, plan) = if state.is_some() {
+                    (old_requests, old_plan)
+                } else {
+                    (desired.to_vec(), new_plan.clone())
+                };
+                let _ = self.applier.save_applied(&AppliedState {
+                    requests,
+                    plan,
+                    failed: true,
+                    multilink: old_multilink.clone(),
+                });
                 return Err(format!("full sync failed: {err}"));
             }
             self.save_with_history(
@@ -489,12 +513,23 @@ impl SyncEngine {
                 // Roll back to the previous plan; escalate to a
                 // full sync of the desired set when even that
                 // fails (the original agent's recovery shape).
-                if target.apply_full(&old_plan).is_ok() {
+                if target.apply_full_replacing(&old_plan, &new_plan).is_ok() {
+                    // The delta partially applied before it
+                    // failed; even a successful rollback is
+                    // recorded failed so the next sync
+                    // re-runs the replacement instead of
+                    // trusting possibly-residual state.
+                    let _ = self.applier.save_applied(&AppliedState {
+                        requests: old_requests.clone(),
+                        plan: old_plan.clone(),
+                        failed: true,
+                        multilink: old_multilink.clone(),
+                    });
                     return Err(format!(
                         "smart sync failed ({delta_err}); previous plan restored"
                     ));
                 }
-                match target.apply_full(&new_plan) {
+                match target.apply_full_replacing(&new_plan, &old_plan) {
                     Ok(()) => {
                         self.save_with_history(
                             &state,
@@ -1244,6 +1279,9 @@ mod tests {
     struct MockTarget {
         full_script: std::collections::VecDeque<Result<(), String>>,
         delta_result: Result<(), String>,
+        /// The displaced plans full replacements carried
+        /// (F5), shared with the test.
+        replacements: std::sync::Arc<std::sync::Mutex<Vec<EdgePlan>>>,
     }
 
     impl Default for MockTarget {
@@ -1251,6 +1289,7 @@ mod tests {
             MockTarget {
                 full_script: Default::default(),
                 delta_result: Ok(()),
+                replacements: Default::default(),
             }
         }
     }
@@ -1265,6 +1304,18 @@ mod tests {
 
         fn apply_full(&mut self, _plan: &EdgePlan) -> Result<(), String> {
             self.full_script.pop_front().unwrap_or(Ok(()))
+        }
+
+        fn apply_full_replacing(
+            &mut self,
+            plan: &EdgePlan,
+            previous: &EdgePlan,
+        ) -> Result<(), String> {
+            self.replacements
+                .lock()
+                .expect("replacements lock")
+                .push(previous.clone());
+            self.apply_full(plan)
         }
 
         fn apply_delta(
@@ -1319,7 +1370,10 @@ mod tests {
         // State still holds the old set: the same change is
         // attempted (and fails) again rather than being noop.
         let state = engine.applier().applied_state().unwrap().unwrap();
-        assert!(!state.failed);
+        assert!(
+            state.failed,
+            "a rolled-back delta is recorded retryable (F5)"
+        );
         assert_eq!(state.requests, set);
     }
 
@@ -1333,6 +1387,7 @@ mod tests {
                 .into_iter()
                 .collect(),
             delta_result: Err("delta boom".into()),
+            ..Default::default()
         };
         let (_dir, engine) = engine(target);
         let set = vec![iface("pci:1", "10.0.0.1/24")];
@@ -1355,6 +1410,7 @@ mod tests {
                 .into_iter()
                 .collect(),
             delta_result: Err("delta boom".into()),
+            ..Default::default()
         };
         let (_dir, engine) = engine(target);
         let set = vec![iface("pci:1", "10.0.0.1/24")];
@@ -1369,6 +1425,53 @@ mod tests {
         let report = engine.sync(&changed, false).unwrap();
         assert_eq!(report.mode, SyncMode::Full);
         assert!(!engine.applier().applied_state().unwrap().unwrap().failed);
+    }
+
+    #[test]
+    fn full_sync_removal_carries_the_displaced_plan() {
+        // F5: removing everything by full sync hands the
+        // target the old plan, so its state is retracted
+        // instead of left behind.
+        let replacements: std::sync::Arc<std::sync::Mutex<Vec<EdgePlan>>> = Default::default();
+        let target = MockTarget {
+            replacements: replacements.clone(),
+            ..Default::default()
+        };
+        let (_dir, engine) = engine(target);
+        let set = vec![iface("pci:1", "10.0.0.1/24")];
+        engine.sync(&set, false).unwrap();
+        engine.sync(&[], true).unwrap();
+        let seen = replacements.lock().expect("replacements lock");
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0].vpp_cli.is_empty(), "first sync displaces nothing");
+        assert!(
+            seen[1]
+                .vpp_cli
+                .iter()
+                .any(|line| line.contains("10.0.0.1/24")),
+            "the removal full sync carries the displaced plan: {:?}",
+            seen[1].vpp_cli
+        );
+    }
+
+    #[test]
+    fn first_full_failure_records_the_desired_set_failed() {
+        // F5: with no prior state, a failed first full
+        // sync records the desired set as failed, so the
+        // retry retracts or completes its partial residue
+        // instead of starting from an empty record.
+        let target = MockTarget {
+            full_script: [Err("boom".into())].into_iter().collect(),
+            ..Default::default()
+        };
+        let (_dir, engine) = engine(target);
+        let set = vec![iface("pci:1", "10.0.0.1/24")];
+        assert!(engine.sync(&set, false).is_err());
+        let state = engine.applier().applied_state().unwrap().unwrap();
+        assert!(state.failed);
+        assert_eq!(state.requests, set);
+        let report = engine.sync(&set, false).unwrap();
+        assert_eq!(report.mode, SyncMode::Full);
     }
 
     #[test]

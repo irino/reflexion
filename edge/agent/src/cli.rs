@@ -571,6 +571,13 @@ pub fn build_engine(
     let applier = Applier::new(&config.state_dir)?;
     let cfg = TargetConfig {
         state_dir: config.state_dir.clone(),
+        // F5: the designated management interface, when
+        // the deployment names one (the Ansible unit
+        // passes edge_mgmt_interface); otherwise the
+        // target detects and persists it.
+        management_interface: std::env::var("REFLEXION_MANAGEMENT_INTERFACE")
+            .ok()
+            .filter(|value| !value.is_empty()),
         ..TargetConfig::default()
     };
     let multilink = if dataplane.uses_vpp() {

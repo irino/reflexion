@@ -280,6 +280,25 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **Sync retraction is idempotent and dataplane routes cannot
+  leak onto the management path** (agent, patch 85, Phase 6
+  finding F5): a full sync is now a replacement — state
+  present only in the displaced plan is retracted (FRR
+  negations first, then VPP API deletes, VPP CLI deletes in
+  reverse construction order, host devices last), deleting
+  already-absent state and re-creating present state are
+  success, retraction failures aggregate, and a partial
+  failure is recorded failed and retryable instead of
+  leaving silent residue. Static-route gateways inside the
+  resulting set's connected subnets are pinned to that host
+  interface by the translator, and the real target refuses
+  any dataplane route bound to, or resolving via, the
+  management interface (configured via
+  `REFLEXION_MANAGEMENT_INTERFACE` / `edge_mgmt_interface`,
+  or detected from the default route and persisted). An
+  empty zebra-rs document now retracts the previous one.
+  Code and tests only: live re-validation is the next Phase
+  6 tranche, and no register item closes.
 - **Management apply generates the data-plane request set**
   (backend + agent, patch 84, Phase 6 finding F1): apply
   previously sent only `{version, device, interfaces}`, which
