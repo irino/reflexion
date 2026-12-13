@@ -149,24 +149,24 @@ every required sub-entry in
 N/A cell (FRR × cradle) is not a gap to be closed by evidence:
 cradle requires zebra-rs by construction.
 
-|  | VPP+DPDK (default) | VPP+AF_XDP | kernel | cradle |
-|---|---|---|---|---|
-| **FRR** (default) | The original-compatible base. Edge Ansible live run on the VM (VPP + FRR installed and running, agent registered and applying). **Forwarding under traffic not verified (ED-02).** | Same plan as DPDK; only NIC attachment differs. Rendering verified; no live AF_XDP run recorded. | Rendering + executor tests (VXLAN, GRE+xfrm, nftables, tc HTB, route-level multilink steering). Real route manipulation needs privileges the development environment lacks; live behaviour is ED-02. | Not supported — cradle requires zebra-rs. |
-| **zebra-rs** | Rendering verified; linux-cp carries zebra-rs's kernel routes into VPP as it does FRR's. Whether nexthop-object / seg6 routes survive linux-cp conversion is unverified (ED-09). | Rendering verified; same linux-cp caveat. | Rendering verified. Live zebra-rs verification to date covers a static route applied and read back; OSPF/BGP/policy YAML readback is outstanding (ED-04). | Verb wiring implemented (native bridge via the zebra-rs document; tunnels/firewall/NAT as the disclosed kernel hybrid). Multilink steering has no cradle form (ED-08). No live cradle run recorded. |
+|  | VPP+DPDK (default) | VPP+AF_XDP | VPP+DPDK/af-packet WAN (hybrid, ED-18a) | kernel | cradle |
+|---|---|---|---|---|---|
+| **FRR** (default) | The original-compatible base. Edge Ansible live run on the VM (VPP + FRR installed and running, agent registered and applying). **Forwarding under traffic not verified (ED-02).** | Same plan as DPDK; only NIC attachment differs. Rendering verified; no live AF_XDP run recorded. | Implemented (patches 101-105): LAN DPDK, WAN kernel-owned af-packet, HTB tree on the physical WAN netdev. Plane identity, Ansible rendering/refusals, name resolution, pre-flight, HTB rendering, retraction and watchdog are fixture-verified; **no live run recorded — shaping under traffic, retraction/persistence and performance are not verified (ED-18a.3-a.5, runbook P6-22).** Not an ED-02 variant leg (decision D7); its legs live under ED-18. | Rendering + executor tests (VXLAN, GRE+xfrm, nftables, tc HTB, route-level multilink steering). Real route manipulation needs privileges the development environment lacks; live behaviour is ED-02. | Not supported — cradle requires zebra-rs. |
+| **zebra-rs** | Rendering verified; linux-cp carries zebra-rs's kernel routes into VPP as it does FRR's. Whether nexthop-object / seg6 routes survive linux-cp conversion is unverified (ED-09). | Rendering verified; same linux-cp caveat. | Selectable with zebra-rs by the same plane classification; the hybrid fixture evidence above is the claim, with the same linux-cp caveat and no live run recorded (ED-18a.3-a.5). | Rendering verified. Live zebra-rs verification to date covers a static route applied and read back; OSPF/BGP/policy YAML readback is outstanding (ED-04). | Verb wiring implemented (native bridge via the zebra-rs document; tunnels/firewall/NAT as the disclosed kernel hybrid). Multilink steering has no cradle form (ED-08). No live cradle run recorded. |
 
 Feature form by data plane, where it differs. The "VPP planes"
 column describes the shared VPP form; verification of that form
-is still per attachment (AF-XDP and DPDK are separate register
-sub-entries), so a feature verified on one VPP attachment is
-recorded as such and does not upgrade the other:
+is still per attachment (AF-XDP, DPDK and the hybrid are
+separate claims), so a feature verified on one VPP attachment
+is recorded as such and does not upgrade the others:
 
-| Feature | VPP planes | kernel | cradle |
-|---|---|---|---|
-| Multilink | Full form: `reflexion-fwabf` plugin, per-packet selection, IPv4 + IPv6 (extension), per-policy quality overrides (extension). Control plane verified live; traffic not (ML-01). CLI transport cannot create ACLs or reset stats on the pinned VPP build — the binary API is the full path (ML-06, kept open by maintainer decision). | Route-level steering through agent-owned `ip rule`s/tables, same eligibility engine; load balancing is ECMP flow hashing (disclosed semantic difference); wan-rx attach not expressible, counted in plan notes. | Not applied — cradle's eBPF pipeline does not consult kernel policy rules (ED-08). |
-| QoS | Classification, DSCP marking, inbound policing applied; outbound hierarchical scheduling counted and disclosed, not applied (no upstream HQoS; re-port examined and declined). Egress scheduling via a kernel tc hop is a recorded proposal, not a design (ED-18). | tc HTB egress tree with DSCP classification — the designated HQoS equivalent. | tc HTB, as kernel. |
-| IKEv2 | VPP ikev2 plugin; replay window set to 512 (the original's 448 is not a power of two; upstream replay check is always on). IKE SA lifetime has no upstream concept (peer-driven) and PFS cannot be initiator-enforced — recorded residual limitations. Certificate files are provisioned by the applier. | strongSwan via swanctl rendering. No DPD parameter exists in the model, so strongSwan's default governs; removed connection definitions stay in charon until it restarts (swanctl has no unload). | As kernel. |
-| LAN NAT 1:1 | reflexion's own `vpp-plugin-lannat`, semantics reproduced; traffic unverified. | nftables. | nftables (kernel hybrid, disclosed). |
-| SRv6 | No verb renders SRv6 on any plane (the verb set carries no locator/SID fields); linux-cp conversion range unverified (ED-09). | — | zebra-rs is SRv6-native, but no flexiWAN verb maps to it. |
+| Feature | VPP planes | VPP+DPDK/af-packet WAN (hybrid) | kernel | cradle |
+|---|---|---|---|---|
+| Multilink | Full form: `reflexion-fwabf` plugin, per-packet selection, IPv4 + IPv6 (extension), per-policy quality overrides (extension). Control plane verified live; traffic not (ML-01). CLI transport cannot create ACLs or reset stats on the pinned VPP build — the binary API is the full path (ML-06, kept open by maintainer decision). | As the VPP planes (steering stays in the plugin; HTB queueing delay on a shaped WAN is what the quality monitor observes). Implemented; traffic not verified (ED-18a.3). | Route-level steering through agent-owned `ip rule`s/tables, same eligibility engine; load balancing is ECMP flow hashing (disclosed semantic difference); wan-rx attach not expressible, counted in plan notes. | Not applied — cradle's eBPF pipeline does not consult kernel policy rules (ED-08). |
+| QoS | Classification, DSCP marking, inbound policing applied; outbound hierarchical scheduling counted and disclosed, not applied (no upstream HQoS; re-port examined and declined). Egress scheduling via a kernel tc hop is the hybrid plane in the next column (ED-18a), not this form. | Classification/DSCP marking/inbound policing in VPP as the VPP planes, plus the tc HTB egress tree rendered on the physical WAN netdev keyed on VPP's DSCP marks — scheduling rows applied, not counted as dropped. Implemented and fixture-verified; live shaping (class counters, realtime limit, borrowing, tunnel outer-header marking) not verified (ED-18a.3). Offloads stay on by decision D4, so HTB accounting is distorted under GSO (user guide section 2.1.1). | tc HTB egress tree with DSCP classification — the designated HQoS equivalent. | tc HTB, as kernel. |
+| IKEv2 | VPP ikev2 plugin; replay window set to 512 (the original's 448 is not a power of two; upstream replay check is always on). IKE SA lifetime has no upstream concept (peer-driven) and PFS cannot be initiator-enforced — recorded residual limitations. Certificate files are provisioned by the applier. | As the VPP planes (VPP ikev2 plugin); tunnel outer-header DSCP marking for scheduling is ED-18a.3, unverified per tunnel form. | strongSwan via swanctl rendering. No DPD parameter exists in the model, so strongSwan's default governs; removed connection definitions stay in charon until it restarts (swanctl has no unload). | As kernel. |
+| LAN NAT 1:1 | reflexion's own `vpp-plugin-lannat`, semantics reproduced; traffic unverified. | As the VPP planes; traffic unverified. | nftables. | nftables (kernel hybrid, disclosed). |
+| SRv6 | No verb renders SRv6 on any plane (the verb set carries no locator/SID fields); linux-cp conversion range unverified (ED-09). | As the VPP planes. | — | zebra-rs is SRv6-native, but no flexiWAN verb maps to it. |
 
 ## Verification boundary
 
@@ -193,7 +193,11 @@ Three levels, kept separate everywhere in this project:
   live apply + readback; zebra-rs OSPF/BGP/policy readback and the
   apt-repository install; plugin throughput (the single global
   mutex, ML-04, is unmeasured until traffic exists); real
-  Docker/ntopng and strongSwan negotiation. This is ED-02 and its
+  Docker/ntopng and strongSwan negotiation; and, for the hybrid
+  plane, live HTB shaping, retraction/reboot persistence and
+  target-hardware performance (ED-18a.3-a.5, runbook P6-22 —
+  a VM performance number does not pass the performance leg).
+  This is ED-02 and its
   sub-entries (kernel / VPP+AF-XDP / VPP+DPDK / cradle, per
   topical set), and it gates any production claim for the data
   plane: the claim moves one sub-entry at a time, never by
@@ -222,9 +226,12 @@ listed here but open there is process or proposal bookkeeping.
 - **VPP is a pinned daily build** until 27.02 is released and the
   pin moves to `fdio/2702` (OP-05).
 - **Plane asymmetries** are in the tables above: cradle has no
-  multilink steering (ED-08); VPP-plane outbound QoS scheduling is
-  disclosed, not applied; the multilink CLI transport cannot create
-  ACLs or reset stats on the pinned build (ML-06).
+  multilink steering (ED-08); outbound QoS scheduling on
+  `vpp-dpdk`/`vpp-af-xdp` is disclosed, not applied, and on the
+  hybrid `vpp-dpdk-afpacket-wan` plane it is implemented but not
+  live-verified, with a kernel-path WAN ceiling that is
+  unmeasured (ED-18a.3-a.5); the multilink CLI transport cannot
+  create ACLs or reset stats on the pinned build (ML-06).
 - **LTE/WiFi are kernel-delegated by decision**: the agent carries
   no modem tooling (no ModemManager/QMI/AT, no SIM/APN control);
   `add-lte` is answered with that policy. A NetworkManager channel

@@ -149,23 +149,23 @@ VPP+AF-XDP の合格（単一 VM 版の veth 上を含む）は VPP+DPDK を
 サブ項目全件が合格した時だけです。N/A のセル（FRR × cradle）は
 証拠で閉じる不足ではなく、cradle は構造上 zebra-rs 必須です。
 
-|  | VPP+DPDK（既定） | VPP+AF_XDP | kernel | cradle |
-|---|---|---|---|---|
-| **FRR**（既定） | 原典互換の基本形。VM で Edge Ansible 実地済み（VPP＋FRR 稼働、agent 登録・適用）。**実トラフィック転送は未検証（ED-02）。** | プランは DPDK と同一で NIC 接続方式だけが異なります。描画検証済み、AF_XDP のライブ実行記録なし。 | 描画＋実行器テスト（VXLAN、GRE+xfrm、nftables、tc HTB、経路レベルの multilink 操舵）。実経路操作には開発環境に無い権限が必要で、ライブ挙動は ED-02。 | 非対応——cradle は zebra-rs が必須です。 |
-| **zebra-rs** | 描画検証済み。linux-cp が FRR の場合と同様に zebra-rs のカーネル経路を VPP へ運びます。nexthop オブジェクト／seg6 経路が linux-cp 変換を生き残るかは未検証（ED-09）。 | 描画検証済み。linux-cp の留保は同上。 | 描画検証済み。zebra-rs のライブ検証は静的経路の適用＋読み戻しまでで、OSPF/BGP/ポリシー YAML の読み戻しは未了（ED-04）。 | verb 配線実装済み（zebra-rs ドキュメント経由のネイティブブリッジ。トンネル/firewall/NAT は開示付きカーネルハイブリッド）。multilink 操舵の cradle 形態はありません（ED-08）。cradle のライブ実行記録なし。 |
+|  | VPP+DPDK（既定） | VPP+AF_XDP | VPP+DPDK/af-packet WAN（ハイブリッド、ED-18a） | kernel | cradle |
+|---|---|---|---|---|---|
+| **FRR**（既定） | 原典互換の基本形。VM で Edge Ansible 実地済み（VPP＋FRR 稼働、agent 登録・適用）。**実トラフィック転送は未検証（ED-02）。** | プランは DPDK と同一で NIC 接続方式だけが異なります。描画検証済み、AF_XDP のライブ実行記録なし。 | 実装済み（パッチ101–105）: LAN は DPDK、WAN はカーネル所有 af-packet、HTB ツリーは物理 WAN netdev 上。プレーン同一性、Ansible 描画／拒否、名前解決、事前検査、HTB 描画、撤回、ウォッチドッグは fixture 検証済み。**ライブ実行記録なし——実トラフィック下のシェーピング、撤回／永続化、性能は未検証（ED-18a.3–a.5、ランブック P6-22）。** ED-02 変種脚ではありません（判断 D7）。脚は ED-18 配下にあります。 | 描画＋実行器テスト（VXLAN、GRE+xfrm、nftables、tc HTB、経路レベルの multilink 操舵）。実経路操作には開発環境に無い権限が必要で、ライブ挙動は ED-02。 | 非対応——cradle は zebra-rs が必須です。 |
+| **zebra-rs** | 描画検証済み。linux-cp が FRR の場合と同様に zebra-rs のカーネル経路を VPP へ運びます。nexthop オブジェクト／seg6 経路が linux-cp 変換を生き残るかは未検証（ED-09）。 | 描画検証済み。linux-cp の留保は同上。 | 同じプレーン分類で zebra-rs とも選択可能。主張は上記ハイブリッド fixture 証拠であり、linux-cp の留保は同上で、ライブ実行記録はありません（ED-18a.3–a.5）。 | 描画検証済み。zebra-rs のライブ検証は静的経路の適用＋読み戻しまでで、OSPF/BGP/ポリシー YAML の読み戻しは未了（ED-04）。 | verb 配線実装済み（zebra-rs ドキュメント経由のネイティブブリッジ。トンネル/firewall/NAT は開示付きカーネルハイブリッド）。multilink 操舵の cradle 形態はありません（ED-08）。cradle のライブ実行記録なし。 |
 
 データプレーンで形態が変わる機能。「VPP 系」列は共通の VPP 形態を
-述べますが、その形態の検証は接続方式毎（AF-XDP と DPDK は別々の
-登録簿サブ項目）であり、一方の VPP 接続方式で検証された機能は
-その旨記録され、他方を格上げしません：
+述べますが、その形態の検証は接続方式毎（AF-XDP、DPDK、
+ハイブリッドは別々の主張）であり、一方の VPP 接続方式で
+検証された機能はその旨記録され、他方を格上げしません：
 
-| 機能 | VPP 系 | kernel | cradle |
-|---|---|---|---|
-| multilink | 完全形：`reflexion-fwabf` プラグイン、パケット単位選択、IPv4＋IPv6（拡張）、ポリシー毎品質オーバーライド（拡張）。制御プレーンはライブ確認済み、トラフィックは未（ML-01）。CLI トランスポートはピン版数 VPP ビルドで ACL 作成と統計リセットができず、バイナリ API が完全経路です（ML-06、本人の決定で開いたまま）。 | agent 専有の `ip rule`／テーブルによる経路レベル操舵、適格性エンジンは共通。load balancing は ECMP フローハッシュ（意味差を開示）。wan-rx attach は表現不可でプラン注記に計数。 | 適用しません——cradle の eBPF パイプラインはカーネルのポリシー経路を見ません（ED-08）。 |
-| QoS | 分類・DSCP マーキング・inbound ポリシングを適用。outbound 階層スケジューリングは計数して開示し、適用しません（上流 VPP に HQoS 相当が無く、再移植は検討の上で見送り）。カーネル tc ホップ経由の送出スケジューリングは提案記録のみで未設計（ED-18）。 | tc HTB 送出ツリー＋DSCP 分類——HQoS の指定等価物。 | kernel と同じ tc HTB。 |
-| IKEv2 | VPP ikev2 プラグイン。replay 窓は 512（原典の 448 は2の冪でなく、上流の replay チェックは常時有効）。IKE SA 寿命は上流に概念が無く相手主導、PFS は主導・強制不可——残存制限として記録。証明書ファイルは applier が配置。 | swanctl 描画による strongSwan。モデルに DPD パラメータ自体が無いため strongSwan 既定が支配。削除した接続定義は charon 再起動まで残ります（swanctl に unload が無い）。 | kernel と同じ。 |
-| LAN NAT 1:1 | 自前プラグイン `vpp-plugin-lannat` で意味論を再現。トラフィック未検証。 | nftables。 | nftables（開示付きカーネルハイブリッド）。 |
-| SRv6 | どのプレーンでも verb が SRv6 を描画しません（verb 集合に locator/SID フィールドが無い）。linux-cp 変換範囲は未検証（ED-09）。 | — | zebra-rs は SRv6 ネイティブですが、写像元の flexiWAN verb がありません。 |
+| 機能 | VPP 系 | VPP+DPDK/af-packet WAN（ハイブリッド） | kernel | cradle |
+|---|---|---|---|---|
+| multilink | 完全形：`reflexion-fwabf` プラグイン、パケット単位選択、IPv4＋IPv6（拡張）、ポリシー毎品質オーバーライド（拡張）。制御プレーンはライブ確認済み、トラフィックは未（ML-01）。CLI トランスポートはピン版数 VPP ビルドで ACL 作成と統計リセットができず、バイナリ API が完全経路です（ML-06、本人の決定で開いたまま）。 | VPP 系と同じ（操舵はプラグインに残り、シェーピング済み WAN の HTB キューイング遅延を品質モニタが観測します）。実装済み、トラフィック未検証（ED-18a.3）。 | agent 専有の `ip rule`／テーブルによる経路レベル操舵、適格性エンジンは共通。load balancing は ECMP フローハッシュ（意味差を開示）。wan-rx attach は表現不可でプラン注記に計数。 | 適用しません——cradle の eBPF パイプラインはカーネルのポリシー経路を見ません（ED-08）。 |
+| QoS | 分類・DSCP マーキング・inbound ポリシングを適用。outbound 階層スケジューリングは計数して開示し、適用しません（上流 VPP に HQoS 相当が無く、再移植は検討の上で見送り）。カーネル tc ホップ経由の送出スケジューリングは次列のハイブリッドプレーン（ED-18a）であり、本形態ではありません。 | 分類／DSCP マーキング／inbound ポリシングは VPP 系と同様に VPP 内、加えて VPP の DSCP マークでキーイングした tc HTB 送出ツリーを物理 WAN netdev に描画——スケジューリング行は適用され、数えて落としません。実装済み・fixture 検証済み。ライブシェーピング（クラスカウンタ、realtime 上限、借用、トンネル外側ヘッダマーキング）は未検証（ED-18a.3）。オフロードは判断 D4 で有効のままのため、GSO 下で HTB 会計は歪みます（ユーザーガイド2.1.1節）。 | tc HTB 送出ツリー＋DSCP 分類——HQoS の指定等価物。 | kernel と同じ tc HTB。 |
+| IKEv2 | VPP ikev2 プラグイン。replay 窓は 512（原典の 448 は2の冪でなく、上流の replay チェックは常時有効）。IKE SA 寿命は上流に概念が無く相手主導、PFS は主導・強制不可——残存制限として記録。証明書ファイルは applier が配置。 | VPP 系と同じ（VPP ikev2 プラグイン）。スケジューリング用トンネル外側ヘッダ DSCP マーキングは ED-18a.3 で、トンネル形式毎に未検証です。 | swanctl 描画による strongSwan。モデルに DPD パラメータ自体が無いため strongSwan 既定が支配。削除した接続定義は charon 再起動まで残ります（swanctl に unload が無い）。 | kernel と同じ。 |
+| LAN NAT 1:1 | 自前プラグイン `vpp-plugin-lannat` で意味論を再現。トラフィック未検証。 | VPP 系と同じ。トラフィック未検証。 | nftables。 | nftables（開示付きカーネルハイブリッド）。 |
+| SRv6 | どのプレーンでも verb が SRv6 を描画しません（verb 集合に locator/SID フィールドが無い）。linux-cp 変換範囲は未検証（ED-09）。 | VPP 系と同じ。 | — | zebra-rs は SRv6 ネイティブですが、写像元の flexiWAN verb がありません。 |
 
 ## 検証境界
 
@@ -193,7 +193,10 @@ VPP+AF-XDP の合格（単一 VM 版の veth 上を含む）は VPP+DPDK を
   zebra-rs の OSPF/BGP/ポリシー読み戻しと apt リポジトリ
   導入、プラグインのスループット（単一グローバル mutex、
   ML-04 はトラフィックが存在するまで未計測）、実
-  Docker/ntopng と strongSwan 交渉。これは ED-02 とその
+  Docker/ntopng と strongSwan 交渉、ハイブリッドプレーンの
+  ライブ HTB シェーピング、撤回／再起動永続化、対象
+  ハードウェア性能（ED-18a.3–a.5、ランブック P6-22——VM
+  性能数値は性能脚を合格させません）。これは ED-02 とその
   サブ項目（話題毎に kernel / VPP+AF-XDP / VPP+DPDK / cradle）
   であり、データプレーンの本番主張はこれに掛かっています。
   主張はサブ項目毎に1つずつ動き、隣接プレーンからの外挿では
@@ -221,9 +224,12 @@ VPP+AF-XDP の合格（単一 VM 版の veth 上を含む）は VPP+DPDK を
 - **VPP はピン留めした daily ビルド**で、27.02 正式後に
   `fdio/2702` へ移ります（OP-05）。
 - **プレーン間の非対称**は上表のとおり：cradle に multilink
-  操舵なし（ED-08）、VPP 系の outbound QoS スケジューリングは
-  開示のみで未適用、multilink の CLI トランスポートは
-  ピン版数ビルドで ACL 作成・統計リセット不可（ML-06）。
+  操舵なし（ED-08）、`vpp-dpdk`／`vpp-af-xdp` の outbound QoS
+  スケジューリングは開示のみで未適用、ハイブリッド
+  `vpp-dpdk-afpacket-wan` では実装済みだが実機未検証で、
+  カーネル経路 WAN 上限は未計測（ED-18a.3–a.5）、multilink の
+  CLI トランスポートはピン版数ビルドで ACL 作成・統計
+  リセット不可（ML-06）。
 - **LTE/WiFi は決定によりカーネル委任**：agent はモデム
   ツールを持ちません（ModemManager/QMI/AT なし、SIM/APN
   制御なし）。`add-lte` にはその方針自体を回答します。

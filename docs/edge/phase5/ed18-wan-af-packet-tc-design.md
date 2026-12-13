@@ -1,10 +1,13 @@
 # ED-18 design: WAN af-packet + tc HTB egress scheduling (LAN stays DPDK)
 
 Status: **design recorded** (2026-12-13, patch 97);
-**implementation steps 1–4 landed** (2026-12-13, patches 101,
-102, 103 and 104) on the maintainer's go-ahead, with the §9
-decision points settled as recorded at the end of §9. Step 5
-(docs/runbook) is a later patch. Since
+**implementation steps 1–5 landed** (2026-12-13, patches 101,
+102, 103, 104 and 105) on the maintainer's go-ahead, with the
+§9 decision points settled as recorded at the end of §9 —
+**implemented, live validation pending** (ED-18a.3–a.5,
+runbook P6-22). Step 5 (patch 105) is the user-guide section,
+compatibility-matrix column and runbook entry; it changes no
+code and records no pass. Since
 step 3 a QoS policy bound to an af-packet WAN interface renders
 its HTB tree on the physical netdev and its scheduling rows are
 applied, not counted as dropped; rows bound to a non-af-packet
@@ -580,7 +583,15 @@ the one unacceptable failure. Hence:
    a.3–a.5 are Phase 6.*
 5. **Docs + runbook.** User guide (when to choose, §1),
    compatibility matrix row, Phase 6 runbook entry (§8),
-   register update. EN+JA throughout.
+   register update. EN+JA throughout. *Landed patch 105
+   (2026-12-13): user guide §2.1.1 (choice conditions,
+   operator configuration, refusals, hard-failure behaviour,
+   the D4 consequence), the compatibility matrix's hybrid
+   column with per-cell implemented-vs-verified claims, and
+   runbook P6-22a–e (bring-up, a.2 evidence audit, a.3 live
+   shaping by class counters, a.4 retraction/persistence,
+   a.5 performance with the D9 slot). Docs only; no pass is
+   recorded and no live claim is made.*
 
 ## 8. Validation: closing ED-18 under patch-83 rules
 
@@ -617,8 +628,9 @@ gate, none closing the parent alone:
   (superseded by ED-18a, or kept open with reason). Without
   this, ED-18 stays open even if a.1–a.5 all pass.
 
-Runbook: new entry **P6-22** (a–e mirroring a.2–a.5 plus
-bring-up), written in implementation step 5. Note the ED-02
+Runbook: entry **P6-22** (a bring-up, b mirroring a.2,
+c a.3, d a.4, e a.5 plus the D9 slot), written in
+implementation step 5 (patch 105). Note the ED-02
 variant numbering (.1 kernel / .2 AF-XDP / .3 DPDK / .4
 cradle) is *not* extended with a .5 by this design: ED-18a is
 a QoS-motivated hybrid, not a fifth general-purpose plane, and

@@ -176,10 +176,17 @@ is told via `--dataplane` in its unit):
   absent/admin-down/globally addressed, a missing
   af-packet interface, unproven qdisc-bypass-off, or `tc`
   not answering all refuse the apply by name before
-  anything is programmed (ED-18a step 2). HTB tree
-  rendering is ED-18a step 3 — until then the
-  agent counts QoS scheduling rows as dropped and says so
-  in every plan. Design:
+  anything is programmed. A QoS policy bound to an
+  af-packet WAN interface renders its HTB tree on the
+  physical netdev and its scheduling rows are applied, not
+  counted as dropped; removing the policy or switching
+  plane away removes the tree, and VPP returning without
+  the af-packet interfaces is the watchdog's named
+  `af-packet-unverified` error state. Implemented
+  (patches 101-105), not yet live-verified: live shaping,
+  retraction/persistence and performance are Phase 6
+  runbook P6-22 (ED-18a.3-a.5). Operator guide:
+  `docs/user-guide.md` section 2.1.1. Design:
   `docs/edge/phase5/ed18-wan-af-packet-tc-design.md`.
 - `kernel` — no VPP at all; the routing daemon's kernel FIB
   forwards. The agent renders the data plane as host commands:

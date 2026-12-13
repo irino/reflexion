@@ -334,6 +334,7 @@ overrides) choose the stack:
 |---|---|---|
 | `vpp-dpdk` (default) | VPP with DPDK poll-mode drivers | Fastest on physical NICs; the original-compatible base |
 | `vpp-af-xdp` | VPP attached via AF_XDP | The kernel keeps owning the NICs; list them in `edge_af_xdp_interfaces` |
+| `vpp-dpdk-afpacket-wan` | Hybrid (ED-18a): LAN on DPDK, WAN kernel-owned via af-packet | WAN egress crosses the kernel transmit path so tc HTB can schedule it; list the WAN netdevs in `edge_af_packet_wan_interfaces`. See section 2.1.1 |
 | `kernel` | No VPP; the routing daemon's kernel FIB forwards | The agent renders `ip` addressing, VXLAN / GRE+xfrm tunnels, nftables NAT/firewall and tc QoS as host commands, and steers multilink policies at route level with its own `ip rule`s and tables (section 4.1) |
 | `cradle` | cradle-rs 1.1.10, the eBPF (XDP + TC) engine zebra-rs spawns and supervises | Requires `edge_control_plane: zebrars` |
 
@@ -343,7 +344,9 @@ the variant that also works in restricted VMs) or `vm-nic`
 (bind the PCI addresses in `vpp_pci_devices` through vfio-pci;
 `vpp_vfio_noiommu` defaults to true for VMs without a vIOMMU).
 Hugepages default to the original flexiEdge's 1024 × 2 MB
-(`vpp_nr_hugepages`).
+(`vpp_nr_hugepages`). The hybrid plane is the exception to the
+default: it requires `dpdk_mode: vm-nic`, with `vpp_pci_devices`
+listing the LAN devices only (section 2.1.1).
 
 **Pinned versions** (apt will not drift them): VPP
 `27.02-rc0~975-g84d995637` from the FD.io `master` packagecloud
@@ -352,6 +355,157 @@ repository — the stable FD.io repositories publish no Ubuntu
 `vpp-plugin-dpdk`. zebra-rs `26.12.1` and cradle-rs `1.1.10`
 from the zebra-rs apt repository. FRR comes from the Ubuntu
 26.04 archive (10.5.x).
+
+#### 2.1.1 The hybrid plane: `vpp-dpdk-afpacket-wan` (ED-18a)
+
+> **Status:** implemented (patches 101-105: plane identity and
+> Ansible, name resolution and pre-flight, QoS HTB rendering,
+> retraction and watchdog, and this documentation), **not yet
+> live-verified**. No run under traffic has happened; live
+> shaping, retraction/persistence and performance are Phase 6
+> runbook entry P6-22 (register ED-18a.3-a.5). Treat a first
+> deployment as a validation exercise, as with baremetal
+> (section 2.3). The design record is
+> `docs/edge/phase5/ed18-wan-af-packet-tc-design.md`.
+
+Upstream VPP has no egress scheduler, so on `vpp-dpdk` and
+`vpp-af-xdp` a QoS policy's outbound scheduling rows are counted
+and disclosed, not applied (classification, DSCP marking and
+inbound policing are applied; section 4.2). The hybrid plane
+restores scheduling on exactly the interfaces that need it —
+the WAN ports — by moving those ports' transmit path back
+through the kernel, where tc HTB lives, while everything else
+stays in VPP:
+
+- LAN ports stay DPDK-bound (`vpp_pci_devices` lists LAN devices
+  only). Tunnels, NAT44, the ACL firewall, LAN-NAT and multilink
+  steering stay in VPP exactly as on `vpp-dpdk`.
+- Each listed WAN netdev stays kernel-owned (never vfio-bound).
+  Ansible creates a VPP af-packet host interface on it with
+  `qdisc-bypass-disable` and the physical MAC, so transmit from
+  VPP enters the kernel through a packet socket and leaves via
+  `dev_queue_xmit` — through the root qdisc on the physical
+  netdev. (AF-XDP cannot do this: its transmit path bypasses the
+  kernel qdisc, which is why `vpp-af-xdp` shares the scheduling
+  degradation.)
+- A QoS policy bound to an af-packet WAN interface renders its
+  HTB tree on the physical netdev — the same tree the kernel
+  plane renders (root class at the TX rate, realtime capped at
+  its limit percent, data queues sharing by weight and borrowing
+  idle capacity, best-effort default class), keyed on the DSCP
+  marks VPP writes. Those scheduling rows are applied, not
+  counted as dropped; rows bound to a non-af-packet interface
+  keep the counted disclosure. Ingress policing stays in VPP;
+  no tc ingress qdisc is rendered.
+- Addressing is unchanged: the physical WAN netdev carries no IP
+  address, addresses live on the VPP interface and its linux-cp
+  tap (`vpp<N>`), and FRR/zebra-rs see the tap as on `vpp-dpdk`.
+  Do not configure the listed WAN netdevs in netplan or
+  NetworkManager.
+
+**When to choose it** (design section 1):
+
+- Choose `vpp-dpdk-afpacket-wan` when egress scheduling on the
+  WAN is a hard requirement *and* the WAN circuit rate is
+  comfortably below what the kernel transmit path sustains on
+  the target hardware. af-packet is a copy-based kernel socket
+  path: the WAN port's packets-per-second ceiling drops to
+  kernel-stack rates (small-packet workloads hit it first) and
+  the kernel transmit path plus HTB consume host CPU per packet
+  on top of VPP's polling cores. The variant is sound when the
+  carrier circuit — typically well below NIC rate — is the
+  binding ceiling. No performance numbers are claimed yet; the
+  P6-22e measurement on target-class hardware is the evidence
+  this judgement will rest on, and a VM number does not settle
+  it.
+- Stay on `vpp-dpdk` or `vpp-af-xdp` when WAN throughput or CPU
+  headroom matters more than scheduling; the policing caps still
+  bound the realtime class from above.
+- Stay on `kernel` when the VPP features (multilink plugin,
+  LAN-NAT, VPP tunnel forms) are not needed at all; it already
+  has faithful HTB with no hybrid topology. `cradle` likewise
+  renders the tc HTB tree, with its own limits (section 4.1).
+
+**Operator configuration.** In
+`ansible/edge/group_vars/all.yml` (or `-e` overrides):
+
+```yaml
+edge_dataplane: vpp-dpdk-afpacket-wan
+dpdk_mode: vm-nic                     # required; no-pci is refused
+vpp_pci_devices: ["0000:03:00.0"]     # LAN devices only
+edge_mgmt_interface: eno1             # never a WAN candidate
+edge_af_packet_wan_interfaces: [eno2] # every WAN netdev, kernel names
+edge_af_packet_wan_mtu: 1500          # one MTU for both sides of the hop
+edge_af_packet_wan_offloads: "on"     # see the D4 note below
+```
+
+`edge_af_packet_wan_mtu` sizes both the host netdev and the VPP
+host interface from one variable so the two cannot drift into a
+jumbo-frame black hole; raise it (for example to 9000) only when
+the whole WAN path carries that MTU. The interface list is also
+passed to the agent unit (`REFLEXION_AF_PACKET_WAN_INTERFACES`),
+which cross-checks it against the applied configuration on every
+apply. Kernel-owned LTE/WiFi interfaces keep their existing
+treatment and are not af-packet candidates. Leave at least one
+core outside the VPP worker set (`vpp_main_core`, `vpp_workers`)
+for kernel WAN processing and pin the WAN netdev's IRQs there;
+record the choice in the deployment.
+
+**Offloads: the D4 consequence, stated plainly.** The default
+`edge_af_packet_wan_offloads: "on"` keeps tso/gso/gro enabled on
+the WAN netdevs. This is a deliberate maintainer decision
+(2026-12-13, performance priority, design decision D4), not a
+driver default — Ansible sets it explicitly by ethtool on every
+listed netdev. The cost is accounting accuracy: a GSO
+superpacket entering HTB is accounted as one large packet, so
+class rates and burst behaviour are distorted relative to
+wire-sized packets, and the realtime limit percent and the data
+queues' shares are approximate under GSO load rather than exact.
+Setting `"off"` disables the offloads explicitly instead, for
+honest HTB accounting at higher CPU cost. Either way the choice
+is recorded in the deployment; the P6-22e measurement may
+revisit the default.
+
+**Refusal rules.** The playbook (before installing anything) and
+the agent (at apply time, before partial application) refuse,
+naming the offender:
+
+- the management interface in `edge_af_packet_wan_interfaces`;
+- the same device in `vpp_pci_devices` and its netdev in the WAN
+  list (a device cannot be both vfio-bound and kernel-owned);
+- the hybrid plane with an empty WAN list (that is `vpp-dpdk`
+  with extra steps), or with `dpdk_mode: no-pci`;
+- a type-WAN interface in the applied configuration that is not
+  listed — mixed scheduled/unscheduled WANs are refused, every
+  WAN interface must be af-packet;
+- a listed netdev that is absent, admin-down, or carrying a
+  global IP address (carrier absence alone does not refuse: an
+  unplugged circuit surfaces as link-down, it does not brick
+  unrelated configuration changes);
+- an af-packet interface missing in VPP, or qdisc bypass enabled
+  or unproven on it (bypass on would silently skip the qdisc —
+  the one failure this plane must never hide).
+
+**Failure behaviour.** The plane's purpose is scheduling, so
+silently not scheduling is the one unacceptable outcome, and
+there is no note-counted "QoS applied except scheduling" result
+on this plane — that honest outcome is what `vpp-dpdk` already
+provides. If `tc` is unavailable or the HTB tree fails to render
+or apply, the apply fails hard before partial application and
+the previous plan is restored; a rebuild that fails part-way
+restores the previous tree first, so the WAN is never left with
+a half-built tree. If VPP comes back without the af-packet
+interfaces (or with bypass enabled/unproven), the watchdog
+enters the named `af-packet-unverified` error state — logged
+with the missing interfaces and the remedy, no partial restore
+attempted — and restores when they return, re-verifying
+bypass-off before programming anything. Removing the QoS policy
+removes the tree; switching dataplane away removes the trees and
+the af-packet interfaces (keep `edge_af_packet_wan_interfaces`
+populated for the switch run so the netdevs are known; returning
+a WAN device to DPDK is then an explicit re-run with it in
+`vpp_pci_devices`). The management interface is never a qdisc
+target, in any of these paths.
 
 ### 2.2 Run the playbook
 
@@ -549,8 +703,9 @@ when set, else `/var/lib/reflexion-agent`) and
 
 - `--plane frr|zebrars` (default `frr`) — must match the
   control plane installed on the host.
-- `--dataplane kernel|cradle|vpp-af-xdp|vpp-dpdk` (default
-  `vpp-dpdk`). `cradle` requires `--plane zebrars`.
+- `--dataplane kernel|cradle|vpp-af-xdp|vpp-dpdk|vpp-dpdk-afpacket-wan`
+  (default `vpp-dpdk`). `cradle` requires `--plane zebrars`;
+  the hybrid value is section 2.1.1.
 - `run` also accepts `--broker HOST:PORT` to override the
   channel endpoint returned at registration.
 
@@ -870,7 +1025,14 @@ class and importance through the traffic map and the queues'
 DSCP rewrites — so the trees above consume the marks; the
 per-importance inbound thresholds then apply to the
 classified traffic (an nftables ladder on the kernel planes,
-per-importance policers on the VPP planes). Without
+per-importance policers on the VPP planes). On the hybrid
+`vpp-dpdk-afpacket-wan` plane the classification and DSCP
+marking stay in VPP and the HTB tree is rendered on the physical
+WAN netdev, so outbound scheduling is applied there rather than
+counted as dropped (section 2.1.1); on `vpp-dpdk`/`vpp-af-xdp`
+it remains counted and disclosed. The quality monitor's probes
+mark CS6 at origin so they are not queued behind bulk data in
+the HTB tree. Without
 application identifications, the traffic map and the
 thresholds have nothing to act on and are counted in the
 plan's notes instead of applied. The full mapping is designs
@@ -932,6 +1094,13 @@ rollback` restores the previous configuration snapshot.
   forwarding under traffic, DPDK on physical NICs, carrier-down
   failover) is Phase 6 and pending a real VM/hardware — see the
   project status in `README.md`.
+- The hybrid `vpp-dpdk-afpacket-wan` plane (section 2.1.1) is
+  implemented but not live-verified: whether its HTB tree
+  actually schedules under traffic (including tunnel
+  outer-header DSCP marking per tunnel form), retraction and
+  reboot persistence, and its performance ceiling are Phase 6
+  runbook P6-22 / register ED-18a.3-a.5. No performance numbers
+  are claimed for it.
 - Cradle multilink steering is implemented (section 4.1)
   but its live forwarding behaviour — including tunnel
   links, whose egress device is not an eBPF port — is

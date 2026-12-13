@@ -464,8 +464,10 @@ Recording rules:
   **P6-07c** kernel tc HTB (P6-12 leg 3); **P6-07d** cradle
   tc HTB. VPP outbound hierarchical scheduling remains
   disclosed-not-applied on a/b — it is not a passable leg on
-  the VPP planes (ED-18 is the proposal), and a/b passing must
-  not be recorded as egress scheduling verified.
+  the VPP planes, and a/b passing must not be recorded as
+  egress scheduling verified. Egress scheduling on the hybrid
+  `vpp-dpdk-afpacket-wan` plane is P6-22c (ED-18a.3), a
+  separate sub-entry set, not a P6-07 variant (decision D7).
 - **Procedure:**
   1. Application identification + QoS policy classifying the
      iperf3 flow; apply. Confirm the plan notes count the
@@ -1005,6 +1007,232 @@ Snapshot point (c) first.
 - **Evidence:** playbook outputs, service states, registration
   proof, teardown output.
 
+### P6-22 — Hybrid plane `vpp-dpdk-afpacket-wan`: bring-up, live shaping, retraction, performance (ED-18a)
+
+- **Items:** ED-18a.2 (implementation evidence), ED-18a.3 (live
+  shaping), ED-18a.4 (retraction/persistence), ED-18a.5
+  (performance). Design:
+  [edge/phase5/ed18-wan-af-packet-tc-design.md](edge/phase5/ed18-wan-af-packet-tc-design.md)
+  sections 1, 5 and 8; operator surface in user guide
+  section 2.1.1. The number was allocated after P6-21, but
+  execution order is before it: run P6-22 before the P6-21
+  teardown, which remains last. Per decision D7 this plane is
+  not a fifth ED-02 variant: no P6-22 result passes any ED-02
+  sub-entry, and P6-07a/b passing must not be recorded as
+  hybrid shaping verified (or vice versa).
+- **Sub-entries (patch 83):** **P6-22a** bring-up/boot
+  convergence on the hybrid selection (precondition leg; passes
+  no register sub-entry by itself); **P6-22b** ED-18a.2
+  implementation-evidence audit at the tested commit;
+  **P6-22c** ED-18a.3 live shaping under traffic; **P6-22d**
+  ED-18a.4 retraction, plane switch, reboot and watchdog
+  persistence; **P6-22e** ED-18a.5 performance measurement on
+  target-class hardware plus the D9 acceptance decision.
+  ED-18 itself additionally needs the ED-18b disposition
+  (decision D8: superseded only when ED-18a validates), which
+  no P6-22 leg passes — it is a maintainer decision recorded
+  in the register.
+- **Common setup:** snapshot first (section 2). Configure per
+  user guide section 2.1.1: `edge_dataplane:
+  vpp-dpdk-afpacket-wan`, `dpdk_mode: vm-nic`,
+  `vpp_pci_devices` = LAN devices only,
+  `edge_af_packet_wan_interfaces` = every WAN netdev,
+  `edge_af_packet_wan_mtu` and `edge_af_packet_wan_offloads`
+  recorded as run (the offload state is part of every result
+  below — decision D4 keeps offloads on by default, so HTB
+  accounting distortion under GSO is expected and must be
+  visible in the record, not averaged away). Management
+  interface designated and in no list. WAN addressing and the
+  QoS policy go through the management workflow, never by hand
+  on the edge. Record the policy as run: interface TX rate,
+  realtime limit percent, queue weights and DSCP rewrites, from
+  the applied plan.
+- **Evidence (every sub-entry):** one bundle per sub-entry,
+  `sh scripts/phase6-evidence.sh P6-22a ~/phase6-results` (and
+  likewise b-e), plus the leg-specific captures below. The
+  bundle's tc capture lists qdiscs/classes/filters without
+  statistics, so class-counter evidence is always an explicit
+  pair around the traffic:
+  `tc -s class show dev <wan-netdev>`,
+  `tc -s qdisc show dev <wan-netdev>` and
+  `tc -s filter show dev <wan-netdev>`, before and after.
+  Also capture `ethtool -k <wan-netdev>` (offload state),
+  `ip -d link show <wan-netdev>` (MTU, driver state) and
+  `vppctl show hardware-interfaces` (af-packet identity and
+  enabled-features list) at each leg's start. Counter pairs,
+  iperf3 `-J` output and DSCP tcpdump excerpts follow
+  section 3; no bundle or excerpt may carry a device token.
+
+**P6-22a — bring-up/boot.** Procedure: (1) Edge Ansible run on
+the hybrid selection; convergence plus idempotence (second run:
+no changes). (2) Verify ownership: LAN NICs on `vfio-pci`
+(`lspci -k`), listed WAN netdevs on their kernel drivers with
+no global IP address, MTU and offloads as configured, management
+SSH answering throughout. (3) Verify in VPP: each af-packet
+interface exists, `show hardware-interfaces` carries the
+`Linux PACKET socket interface <netdev>` identity with no
+`qdisc-bpass-enabled` feature (bypass disabled is proven from
+this detail, not assumed from creation), and the linux-cp tap
+pair exists. (4) Apply WAN addressing and a QoS policy through
+the management workflow; applied version advances, the plan
+renders the HTB tree on the physical netdev name, and the plan
+notes do **not** count the af-packet WAN's scheduling rows as
+dropped. (5) Baseline traffic: client to peer ping (v4, and v6
+where configured) across the WAN. Pass: all of the above, with
+the management path untouched. A refusal at any step is
+recorded verbatim — the refusal naming its offender is correct
+behaviour for a misconfiguration, and a bring-up that only
+succeeds after hand-fixing host state the playbook owns is a
+finding, not a pass. Evidence: playbook output (both runs),
+ownership/MTU/offload captures, VPP interface detail, applied
+plan excerpt.
+
+**P6-22b — ED-18a.2 evidence audit.** At the exact commit under
+test, re-run and record the implementation gates: agent unit
+tests (enum/parse, dump parsing, pre-flight refusals, HTB
+translator golden fixtures and note counts,
+retraction/watchdog convergence and named-error fixtures),
+Ansible syntax/render/refusal fixtures
+(`scripts/test-af-packet-wan-ansible.sh`) and the vfio-bind
+script checks. Pass: every gate green at the recorded commit,
+with test counts recorded; the register effect is then
+"ED-18a.2 passed" and nothing more — this leg is
+unit/render evidence and passes no live leg. Medium is recorded
+(sandbox/CI is legitimate for this leg; it is the only P6-22
+leg for which that is true). Evidence: gate command output or
+CI run reference, commit hash.
+
+**P6-22c — ED-18a.3 live shaping.** The mechanism leg: a
+single VM plus netns lab suffices (section 12.5), with the
+medium recorded; performance numbers from this leg mean
+nothing (that is P6-22e). Set the policy TX rate well below the
+observed unshaped WAN rate first (measure and record the
+unshaped rate), or every cap below measures the lab, not HTB.
+All legs are required; class counters (`tc -s class show`
+pairs) are the proof in every leg — **tree existence
+(`tc qdisc/class show` without traffic) proves nothing and
+passes nothing**, because qdisc bypass left enabled would show
+the same tree while scheduling nothing.
+
+1. *Class counters move per DSCP.* Run classified flows for at
+   least the realtime queue, two data queues and unmarked
+   traffic, one at a time; each flow's bytes land in its leaf
+   class (1:10-1:14 in fixed queue order) and not in the
+   others.
+2. *Realtime limit percent.* Saturate the WAN with a data flow
+   while a realtime-classified flow offers more than its limit:
+   the realtime class counter rate holds at limit% × TX rate
+   (record the measured rate and the tolerance judged; with
+   offloads on per D4, use small-packet traffic or record why
+   GSO distortion does not decide this leg — if distortion
+   makes the cap unjudgeable, the leg is blocked with that
+   reason, not passed). Realtime latency under the competing
+   load is recorded (ping with the realtime DSCP) as supporting
+   evidence.
+3. *Borrowing.* One data class alone exceeds its guaranteed
+   share (rate × weight/Σweight) up toward the TX rate when the
+   other classes are idle; two data classes saturating together
+   share in proportion to their weights. Both halves required.
+4. *Default class.* Unmarked traffic (DSCP 0, no classification)
+   lands in the best-effort/default class counters, not in a
+   marked queue.
+5. *Bypass-off counter proof.* Over a measured interval, the
+   HTB root/class byte counters account for the WAN egress
+   bytes (compare against the physical netdev TX counters and
+   the peer's received bytes; record all three). Traffic
+   flowing while class counters stand still is the
+   silent-no-op failure: fail, and record the
+   `show hardware-interfaces` feature list with it.
+6. *Tunnel outer-header marking, per form.* For each tunnel
+   form in use on this deployment (VXLAN, GRE, IPsec — name the
+   forms), send a classified inner flow through the tunnel and
+   prove both halves: tcpdump on the WAN netdev shows the
+   expected DSCP on the **outer** header, and the expected HTB
+   class counters move. A form not in use is recorded N/A by
+   name; a form whose outer header does not carry the mark
+   falls to the default class and is a finding — that form's
+   leg does not pass until the mark propagates or the counted
+   disclosure note for it exists and is observed in the plan.
+7. *Probe marking.* The quality monitor's probes egress with
+   CS6 (tcpdump on the WAN netdev and/or control-class counter
+   movement), recording the policy's control-signaling rewrite
+   as run — a policy rewriting it away from CS6 does not
+   capture the probes, and that bound is recorded, not hidden.
+
+Pass: legs 1-7 all proven by counter pairs (and wire captures
+where stated). Evidence: counter pairs per leg, iperf3 JSON,
+DSCP tcpdump excerpts (inner classification and outer tunnel
+header), unshaped-rate baseline, policy as run.
+
+**P6-22d — ED-18a.4 retraction and persistence.** Procedure,
+management SSH monitored throughout (it must never drop, and
+no HTB tree may ever appear on the management netdev — capture
+`tc qdisc show dev <mgmt>` at each step): (1) Remove the QoS
+policy through the management workflow; the HTB tree is gone
+from the physical netdev (`tc qdisc/class show`), traffic still
+flows unshaped, and re-applying the policy restores the tree
+(apply/remove/re-apply idempotence live). (2) Plane switch
+away: Ansible re-run selecting `vpp-dpdk` with
+`edge_af_packet_wan_interfaces` kept populated for the switch
+run and the former WAN device re-listed in `vpp_pci_devices`;
+no orphan HTB qdisc remains on the netdev, the af-packet
+interface is gone, vfio binding is restored, and the agent's
+full sync converges. Switch back to the hybrid selection and
+re-apply; tree and shaping return (spot-check with one
+counter pair from P6-22c leg 1). (3) Reboot: af-packet
+interfaces are recreated by the startup exec, the agent
+resyncs and the HTB tree is re-applied without operator
+intervention, addressing and traffic recover. (4) Watchdog:
+restart VPP without the af-packet interfaces (or delete one
+under the running VPP); the agent enters the named
+`af-packet-unverified` error state, attempts no partial
+restore, and restores — pre-flight re-verifying bypass-off —
+when the interfaces return. Pass: all four legs, management
+path untouched throughout. Evidence: qdisc captures before/
+after each leg, playbook output for both switches, journal
+excerpts for the watchdog entry/exit (no token values),
+post-reboot bundle.
+
+**P6-22e — ED-18a.5 performance and the D9 decision.**
+Target-class hardware only: a VM or netns number is an
+observation and **does not pass this leg**, however good it
+looks. On the same box and the same NICs, measure WAN
+throughput, packets per second and CPU for three selections —
+`vpp-dpdk`, `vpp-af-xdp`, and `vpp-dpdk-afpacket-wan` (shaped
+with the QoS policy applied, and unshaped; the
+`edge_af_packet_wan_offloads: "off"` variant additionally if
+the D4 default is to be revisited). CPU is recorded for the
+VPP workers and for kernel softirq/HTB separately, since the
+hybrid's cost sits in both. Packet sizes at least 64, 512 and
+1500 bytes (plus the configured MTU if jumbo), stream counts
+and tunnel form (if any) stated per measurement. Results are
+recorded in the format of
+[edge/phase5/phase5-dataplane-performance.md](edge/phase5/phase5-dataplane-performance.md):
+one row per measurement with the measured value and its
+conditions/source beside it — box and CPU, NIC and driver,
+kernel and pinned VPP versions, core placement and IRQ
+affinity, queue counts, MTU, offload state, circuit/link rate
+the WAN was measured against. A number without its conditions
+is not a measurement (section 9). The D9 acceptance criterion
+is deliberately unset until this evidence exists; record it
+here at measurement time:
+
+| Field | Value |
+|---|---|
+| D9 acceptance criterion (maintainer, set with the a.5 evidence) | |
+| Measured hybrid ceiling vs criterion | |
+| Verdict: supported / experimental (maintainer decision, date) | |
+
+Pass: the comparable measurement set is complete and recorded
+with conditions, **and** the D9 criterion and verdict are
+recorded above and in the register. Measurements recorded with
+the D9 fields still blank leave ED-18a.5 open, named as
+awaiting the D9 decision — the numbers alone do not pass the
+leg, and no "supported" claim may be transcribed into
+[compatibility.md](compatibility.md) before the verdict exists.
+Evidence: measurement table as above, iperf3/pps tool output,
+CPU captures, bundle per selection.
+
 ### P6-21 — Edge teardown live run (last)
 
 - **Items:** OP-04.
@@ -1129,6 +1357,11 @@ Per sub-entry:
 | P6-20a | | management Ansible | | | | |
 | P6-20b | | aikonlee setup-26.04 | | | | |
 | P6-20c | | aikonlee teardown | | | | |
+| P6-22a | | FRR × VPP+DPDK/af-packet WAN bring-up | | | | |
+| P6-22b | | ED-18a.2 evidence audit (commit: ) | | | | |
+| P6-22c | | ED-18a.3 live shaping (medium: ) | | | | |
+| P6-22d | | ED-18a.4 retraction/persistence | | | | |
+| P6-22e | | ED-18a.5 performance + D9 (hardware: ) | | | | |
 | P6-21a | | teardown, DPDK install | | | | |
 | P6-21b | | teardown, non-DPDK install | | | | |
 
@@ -1205,6 +1438,10 @@ After a run (or a partial run — record partial runs too):
 | OP-04a Edge teardown (DPDK install) | P6-21a | Teardown live, NICs unbound |
 | OP-04b Edge teardown (non-DPDK install) | P6-21b | Teardown live, host restored |
 | OP-09a.1–a.4 live upgrade drill | P6-19a–d | All four behaviours live (host-OS half OP-09b stays open) |
+| ED-18a.2 implementation evidence | P6-22b | Steps 1-4 gates green at the recorded commit; passes no live leg |
+| ED-18a.3 live shaping | P6-22c (after P6-22a) | HTB class counters prove per-DSCP scheduling, realtime limit%, borrowing, default class, bypass-off, per-tunnel-form outer-header marking |
+| ED-18a.4 retraction/persistence | P6-22d | Policy removal, plane switch away/back, reboot, watchdog named-error state; management untouched |
+| ED-18a.5 performance + D9 | P6-22e | Comparable measurement on target-class hardware with conditions recorded, and the maintainer D9 criterion/verdict recorded; VM numbers do not pass |
 | Management Ansible live run (BE-05 appendix remainder) | P6-20a | Setup live + assert proven + registration + idempotence |
 
 Parent items (ED-02, ML-01, ED-04, ED-05, ED-14, AG-09,
@@ -1216,7 +1453,9 @@ sub-entries, not as "narrowed" without naming them.
 Not covered by Phase 6, by design: BE-01a/b (need real
 Turnstile keys), ED-08a/b (cradle multilink steering — no
 surface exists), ED-09a–c (SRv6 conversion range — needs a
-requirement), ED-18a/b (alternatives, proposal), FE-01a/b,
+requirement), the ED-18b disposition (a maintainer decision
+under D8, taken when ED-18a validates; ED-18a.2-a.5 are
+P6-22 above), FE-01a/b,
 AG-11a/b, ML-06a/b, OP-01, OP-05a–c, OP-07a–e, OP-08a/c
 (decisions, triggers, or hardware this lab does not have;
 OP-08b appears above as ED-02c.2). The cradle plane is no
@@ -1242,7 +1481,9 @@ the medium changes what a number means.
 Record variant runs as such in the results template (topology
 row: "single-VM netns variant, section 12"). Under the closure
 rule (section 3) a variant run can pass kernel (.1) and
-VPP+AF-XDP (.2) sub-entries — with the medium recorded — but
+VPP+AF-XDP (.2) sub-entries, and the ED-18a.3/a.4 mechanism
+legs (P6-22c/d, conditional per section 12.5) — with the
+medium recorded — but
 it can never pass a VPP+DPDK (.3) sub-entry, ED-02a.5/ML-01c
 (managed both ends), ED-02c.2 (physical NIC) or ML-04a
 (performance). Those stay open, named, after a fully
@@ -1417,7 +1658,7 @@ longer clobbers the lab mapping.
   they already do; do not run the BE-05 load harness or
   package builds during timed legs.
 
-### 12.5 Per-test mapping (P6-01–P6-21)
+### 12.5 Per-test mapping (P6-01–P6-22)
 
 Categories: **as-is** (procedure unchanged), **adapted**
 (same test, medium changed as stated), **hardware** (still
@@ -1446,6 +1687,7 @@ may still record an observation).
 | P6-18 ntopng addon | adapted | P6-18a host-resident form as written; tap observes the `p6-lan1` segment. P6-18b backend-half blocker unchanged. |
 | P6-19 upgrade drill | as-is | On the VM; ping interruption measured from `p6-client1`. |
 | P6-20 Ansible live runs | adapted, conditional | No fresh VM: run in a systemd container if available, else sequentially on this VM between snapshots. A container without systemd cannot prove unit behaviour — record which form ran; if only the sequential/container form was possible, P6-20a/b/c are recorded as partial evidence and their sub-entries stay open on the fresh-host aspect. |
+| P6-22 hybrid plane (ED-18a) | adapted, conditional | P6-22b (evidence audit) as-is anywhere. P6-22a/c/d mechanism legs may run here with the WAN as a veth af-packet netdev (`edge_af_packet_wan_interfaces: [p6-wan-a]`, name-book/interface-map seeding per 12.3) and the LAN side on the VM's virtio NIC DPDK-bound — a veth host end cannot be the DPDK LAN, so if that topology cannot be assembled the legs are **blocked** in this variant, recorded as such, never converted to kernel-plane passes. Shaping caps set below the observed unshaped veth rate (12.4). A pass here passes ED-18a.3/a.4 with the netns medium recorded; it passes no ED-02 leg. P6-22e is hardware: variant numbers are observations and do not pass ED-18a.5 or settle D9. |
 | P6-21 Edge teardown | as-is | On the VM, last, snapshot first; also tear the namespace lab down and record both. Which of P6-21a/P6-21b it passes depends on the install form torn down; the other remains. |
 
 ### 12.6 Recording variant results

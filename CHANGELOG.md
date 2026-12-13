@@ -55,6 +55,24 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Added
 
+- **ED-18a hybrid data plane, step 5: docs + runbook**
+  (patch 105, open item ED-18): documentation only, no code
+  or behaviour change. The user guide gains section 2.1.1 for
+  `vpp-dpdk-afpacket-wan` (when to choose it against
+  `vpp-dpdk`/`vpp-af-xdp`/`kernel`, operator configuration,
+  refusal rules, hard-failure behaviour with no silent
+  unscheduled outcome, and the D4 offload consequence —
+  offloads on, GSO accounting distortion accepted — stated
+  plainly), the compatibility matrix gains the hybrid plane
+  as its own column with implemented-vs-live-verified stated
+  per cell, and the Phase 6 runbook gains P6-22a-e (bring-up,
+  implementation-evidence audit, live shaping proven by HTB
+  class counters, retraction/persistence/reboot, and
+  target-hardware performance with the D9 acceptance slot;
+  VM numbers do not pass the performance leg). With step 5
+  the ED-18a implementation is complete; live validation
+  (ED-18a.3-a.5) is pending and no sub-entry pass is
+  recorded.
 - **ED-18a hybrid data plane, step 4: retraction +
   watchdog** (patch 104, open item ED-18): the HTB tree on
   the physical WAN netdev is now formally rebuild-managed

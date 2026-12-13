@@ -333,6 +333,7 @@ Edge Ansible（`ansible/edge/`）の対象は **Ubuntu 26.04**
 |---|---|---|
 | `vpp-dpdk`（既定） | DPDK ポーリングモードドライバの VPP | 物理 NIC で最速、原典互換の土台 |
 | `vpp-af-xdp` | AF_XDP 経由で接続する VPP | NIC の所有はカーネルが保持。対象は `edge_af_xdp_interfaces` に列挙 |
+| `vpp-dpdk-afpacket-wan` | ハイブリッド（ED-18a）: LAN は DPDK、WAN はカーネル所有 af-packet | WAN 送出がカーネル送信経路を通るため tc HTB がスケジュール可能。WAN netdev は `edge_af_packet_wan_interfaces` に列挙。2.1.1節参照 |
 | `kernel` | VPP なし。ルーティングデーモンのカーネル FIB が転送 | エージェントは `ip` アドレス設定、VXLAN / GRE+xfrm トンネル、nftables の NAT／ファイアウォール、tc の QoS をホストコマンドとして描き、multilink ポリシーを自前の `ip rule` とテーブルで経路レベルに操舵する（4.1節） |
 | `cradle` | cradle-rs 1.1.10、zebra-rs が起動・監督する eBPF（XDP + TC）エンジン | `edge_control_plane: zebrars` が必要 |
 
@@ -342,6 +343,9 @@ VPP プレーンでは `dpdk_mode` が PCI デバイスの扱いを選び
 の PCI アドレスを vfio-pci 経由で掴む。`vpp_vfio_noiommu` は
 vIOMMU のない VM 向けに既定 true）。ヒュージページは原典
 flexiEdge の 1024 × 2MB（`vpp_nr_hugepages`）が既定です。
+ハイブリッドプレーンは既定の例外で、`dpdk_mode: vm-nic` が
+必須であり、`vpp_pci_devices` は LAN デバイスのみを列挙
+します（2.1.1節）。
 
 **ピン留めされた版数**（apt は勝手に動かしません）: VPP は
 FD.io `master` packagecloud リポジトリの
@@ -350,6 +354,155 @@ Ubuntu 26.04 向けビルドがないため — で、DPDK は VPP 同梱の
 `vpp-plugin-dpdk` を使います。zebra-rs `26.12.1` と
 cradle-rs `1.1.10` は zebra-rs の apt リポジトリから。FRR は
 Ubuntu 26.04 アーカイブ（10.5.x）です。
+
+#### 2.1.1 ハイブリッドプレーン: `vpp-dpdk-afpacket-wan`（ED-18a）
+
+> **ステータス:** 実装済み（パッチ101–105: プレーン同一性と
+> Ansible、名前解決と事前検査、QoS HTB 描画、撤回と
+> ウォッチドッグ、本書）。**実機検証はまだです。**実トラフィック
+> 下の実行は無く、ライブシェーピング、撤回／永続化、性能は
+> Phase 6 ランブック P6-22（登録簿 ED-18a.3–a.5）です。初回
+> 配備はベアメタル（2.3節）と同様、検証作業として扱って
+> ください。設計記録は
+> `docs/edge/phase5/ed18-wan-af-packet-tc-design.ja.md` です。
+
+上流 VPP には送出スケジューラが無いため、`vpp-dpdk` と
+`vpp-af-xdp` では QoS ポリシーの outbound スケジューリング行は
+数えて開示され、適用されません（分類、DSCP マーキング、
+inbound ポリシングは適用されます。4.2節）。ハイブリッド
+プレーンは、スケジューリングが要るインタフェース——WAN
+ポート——だけ送信経路をカーネルへ戻し、tc HTB のある場所で
+スケジュールし、それ以外は全て VPP に残します。
+
+- LAN ポートは DPDK 束縛のままです（`vpp_pci_devices` は LAN
+  デバイスのみを列挙）。トンネル、NAT44、ACL ファイアウォール、
+  LAN-NAT、multilink 操舵は `vpp-dpdk` と全く同様に VPP に
+  残ります。
+- 列挙された WAN netdev はカーネル所有のままです（vfio 束縛
+  しません）。Ansible が `qdisc-bypass-disable` と物理 MAC で
+  VPP af-packet ホストインタフェースを作成するため、VPP から
+  の送信はパケットソケット経由でカーネルに入り、
+  `dev_queue_xmit` で出ます——物理 netdev のルート qdisc を
+  通ります。（AF-XDP ではこれはできません。送信経路がカーネル
+  qdisc を迂回するため、`vpp-af-xdp` はスケジューリング縮退を
+  共有します。）
+- af-packet WAN インタフェースに束縛された QoS ポリシーは、
+  物理 netdev に HTB ツリーを描画します——カーネルプレーンが
+  描くものと同じツリー（TX レートのルートクラス、limit
+  percent で上限する realtime、重みで分け合い空き容量を借りる
+  データキュー、best-effort デフォルトクラス）で、VPP が書く
+  DSCP マークでキーイングします。そのスケジューリング行は
+  適用され、数えて落とされません。af-packet でない
+  インタフェースに束縛された行は数えて開示する従来通りです。
+  inbound ポリシングは VPP に残り、tc ingress qdisc は描画
+  しません。
+- アドレス設定は不変です。物理 WAN netdev は IP アドレスを
+  持たず、アドレスは VPP インタフェースとその linux-cp tap
+  （`vpp<N>`）にあり、FRR／zebra-rs は `vpp-dpdk` と同様に tap
+  を見ます。列挙 WAN netdev を netplan や NetworkManager で
+  設定しないでください。
+
+**選ぶ条件**（設計 §1）:
+
+- WAN の送出スケジューリングが硬い要件であり、**かつ** WAN
+  回線レートが対象ハードウェアでカーネル送信経路が維持できる
+  水準を十分下回る時に `vpp-dpdk-afpacket-wan` を選んで
+  ください。af-packet はコピー型のカーネルソケット経路です。
+  WAN ポートのパケット毎秒上限はカーネルスタック級に落ち
+  （小パケット負荷が最初に当たります）、カーネル送信経路と
+  HTB は VPP のポーリングコアに加えてパケット毎にホスト CPU
+  を消費します。本変種が健全なのは、キャリア回線——通常 NIC
+  レートを十分下回ります——が拘束上限である時です。性能数値
+  はまだ主張しません。その判断の根拠になるのは対象級
+  ハードウェアでの P6-22e 計測であり、VM 数値では決着しません。
+- WAN スループットや CPU 余裕がスケジューリングより重要なら
+  `vpp-dpdk` か `vpp-af-xdp` に留まってください。ポリシング
+  上限は realtime クラスを上から拘束し続けます。
+- VPP 機能（multilink プラグイン、LAN-NAT、VPP トンネル形式）
+  が全く要らないなら `kernel` に留まってください。ハイブリッド
+  構成なしで忠実な HTB が既にあります。`cradle` も tc HTB
+  ツリーを描画しますが、固有の限界があります（4.1節）。
+
+**運用者設定。** `ansible/edge/group_vars/all.yml`（または
+`-e` 上書き）で:
+
+```yaml
+edge_dataplane: vpp-dpdk-afpacket-wan
+dpdk_mode: vm-nic                     # 必須。no-pci は拒否
+vpp_pci_devices: ["0000:03:00.0"]     # LAN デバイスのみ
+edge_mgmt_interface: eno1             # WAN 候補には決してならない
+edge_af_packet_wan_interfaces: [eno2] # 全 WAN netdev、カーネル名
+edge_af_packet_wan_mtu: 1500          # ホップ両側で単一 MTU
+edge_af_packet_wan_offloads: "on"     # 下記 D4 注記参照
+```
+
+`edge_af_packet_wan_mtu` はホスト netdev と VPP ホスト
+インタフェースの両方を単一変数でサイズし、ジャンボフレームの
+ブラックホールへ乖離できないようにします。上げる場合（例えば
+9000）は WAN 経路全体がその MTU を運ぶ時だけにしてください。
+インタフェースリストは agent unit にも渡され
+（`REFLEXION_AF_PACKET_WAN_INTERFACES`）、agent は適用毎に適用
+設定と照合します。カーネル所有の LTE／WiFi インタフェースは
+既存の扱いのままで、af-packet 候補ではありません。カーネル
+WAN 処理用に VPP ワーカ集合（`vpp_main_core`、`vpp_workers`）
+の外に少なくとも1コアを残し、WAN netdev の IRQ をそこへ固定
+してください。選択は配備に記録してください。
+
+**オフロード: D4 の帰結を率直に。**既定
+`edge_af_packet_wan_offloads: "on"` は WAN netdev で
+tso/gso/gro を有効のままにします。これは本人の意図的決定
+（2026-12-13、性能優先、設計判断 D4）であり、ドライバ既定
+ではありません——Ansible が列挙 netdev 全てに ethtool で明示
+設定します。代償は会計精度です。HTB に入る GSO スーパーパケット
+は大きな1パケットとして会計されるため、クラスレートと
+バースト挙動はワイヤサイズパケット比で歪み、realtime limit
+percent とデータキューの分け前は GSO 負荷下では厳密でなく
+近似になります。`"off"` にするとオフロードを明示無効化し、
+高い CPU コストで正直な HTB 会計になります。どちらでも選択は
+配備に記録され、P6-22e 計測で既定を見直すことがあります。
+
+**拒否規則。**プレイブック（何かを導入する前）と agent
+（適用時、部分適用前）は、違反者を名指しして拒否します。
+
+- 管理インタフェースが `edge_af_packet_wan_interfaces` に
+  ある場合。
+- 同一デバイスが `vpp_pci_devices` にあり、その netdev が WAN
+  リストにある場合（デバイスは vfio 束縛とカーネル所有を
+  両立できません）。
+- WAN リストが空のハイブリッドプレーン（それは手順の増えた
+  `vpp-dpdk` です）、または `dpdk_mode: no-pci` の場合。
+- 適用設定内の type-WAN インタフェースが列挙されていない
+  場合——スケジュール済み／未スケジュール WAN の混在は拒否
+  され、全 WAN インタフェースが af-packet でなければ
+  なりません。
+- 列挙 netdev が不在、admin-down、またはグローバル IP
+  アドレスを持つ場合（キャリア不在だけでは拒否しません。
+  未接続回線はリンクダウンとして現れ、無関係な設定変更を
+  止めません）。
+- af-packet インタフェースが VPP に無い場合、または qdisc
+  バイパスが有効／未証明の場合（バイパス有効は qdisc を黙って
+  迂回します——本プレーンが決して隠してはならない唯一の
+  失敗です）。
+
+**失敗挙動。**本プレーンの目的はスケジューリングであるため、
+黙ってスケジュールしないことが唯一許容できない結果であり、
+本プレーンに注記で数える「スケジューリング以外適用済み QoS」
+という結果はありません——その正直な結果は `vpp-dpdk` が既に
+提供します。`tc` が使えない、または HTB ツリーの描画／適用に
+失敗した場合、適用は部分適用前に硬く失敗し、前プランが
+復元されます。途中で失敗した再構築はまず前ツリーを復元する
+ため、WAN が半分構築されたツリーのままになることは
+ありません。VPP が af-packet インタフェース無しに（または
+バイパス有効／未証明で）戻った場合、ウォッチドッグは名指し
+`af-packet-unverified` エラー状態に入ります——不在
+インタフェースと対処をログし、部分復元を試みず——その復帰時に
+復元し、何かを設定する前にバイパス無効を再検証します。QoS
+ポリシー除去はツリーを除去します。データプレーンを離れる
+切替はツリーと af-packet インタフェースを除去します（切替
+実行では netdev が分かるよう `edge_af_packet_wan_interfaces`
+を埋めたままにしてください。WAN デバイスの DPDK への返却は
+その後 `vpp_pci_devices` に入れた明示再実行です）。管理
+インタフェースはこれら全経路で決して qdisc 対象になりません。
 
 ### 2.2 プレイブックの実行
 
@@ -545,8 +698,9 @@ ignored リクエスト一覧）、このエージェントにないものを
 
 - `--plane frr|zebrars`（既定 `frr`）— ホストに導入された
   制御プレーンと一致させる必要があります。
-- `--dataplane kernel|cradle|vpp-af-xdp|vpp-dpdk`（既定
-  `vpp-dpdk`）。`cradle` は `--plane zebrars` が必要です。
+- `--dataplane kernel|cradle|vpp-af-xdp|vpp-dpdk|vpp-dpdk-afpacket-wan`
+  （既定 `vpp-dpdk`）。`cradle` は `--plane zebrars` が
+  必要で、ハイブリッド値は2.1.1節です。
 - `run` は登録時に返ったチャネル接続先を上書きする
   `--broker HOST:PORT` も受けます。
 
@@ -858,7 +1012,13 @@ DSCP でキューを選び送出時にその DSCP をマーキングする分類
 rewrite 経由で導出）をマーキングするため、上記のツリーが
 マークを消費します。重要度別の inbound 閾値も分類済み
 トラフィックに適用されます（カーネル系では nftables の
-ラダー、VPP では重要度別ポリサ）。アプリケーション識別が
+ラダー、VPP では重要度別ポリサ）。ハイブリッド
+`vpp-dpdk-afpacket-wan` プレーンでは分類と DSCP マーキングは
+VPP に残り、HTB ツリーは物理 WAN netdev に描画されるため、
+outbound スケジューリングは数えて落とさず適用されます
+（2.1.1節）。`vpp-dpdk`／`vpp-af-xdp` では数えて開示する
+ままです。品質モニタのプローブは発信時に CS6 をマークし、
+HTB ツリーでバルクデータの後ろにキューイングされません。アプリケーション識別が
 無い場合、トラフィックマップと閾値は作用する対象がなく、
 適用せずプランの notes に数えて記します。写像の全体は
 `docs/edge/phase5/phase5-design.md` の設計 12.3 と 12.6 に
@@ -921,6 +1081,12 @@ rollback` は前の設定スナップショットを復元します。
   の multilink 転送、物理 NIC での DPDK、キャリアダウン時の
   フェイルオーバー）は Phase 6 で、実 VM／ハードウェア待ち
   です — `README.md` のプロジェクト状態を参照してください。
+- ハイブリッド `vpp-dpdk-afpacket-wan` プレーン（2.1.1節）は
+  実装済みですが実機未検証です。HTB ツリーが実トラフィック下
+  で実際にスケジュールするか（トンネル形式毎の外側ヘッダ
+  DSCP マーキング含む）、撤回と再起動永続化、性能上限は
+  Phase 6 ランブック P6-22／登録簿 ED-18a.3–a.5 です。性能
+  数値は主張しません。
 - cradle の multilink 操舵は実装済みですが（4.1 節）、
   実転送挙動（出口デバイスが eBPF ポートでない
   トンネルリンク含む）は Phase 6 検証で未観測です。
