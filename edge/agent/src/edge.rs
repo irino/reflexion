@@ -453,8 +453,43 @@ pub struct EdgePlan {
     /// and NetworkManager is never invoked.
     #[serde(default)]
     pub nm_connections: Vec<crate::nm::NmConnection>,
+    /// The request set's physical interfaces as typed
+    /// records (ED-18a step 2): `dev_id`, backend type
+    /// and the name translation resolved, derived in
+    /// `finish` like `stat_interfaces` and converged
+    /// with the plan — it programs nothing. The real
+    /// target's af-packet pre-flight cross-checks the
+    /// operator's WAN netdev list against these records
+    /// (every type-`WAN` DPDK-style interface listed,
+    /// every listed netdev a type-`WAN` interface);
+    /// Edge Loopbacks are excluded, as in
+    /// `stat_interfaces`.
+    #[serde(default)]
+    pub physical_interfaces: Vec<PlanInterface>,
     /// Notes for the operator / applier.
     pub notes: Vec<String>,
+}
+
+/// One physical interface of the request set, as the
+/// plan carries it for the real target's pre-flights
+/// (ED-18a step 2).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct PlanInterface {
+    /// The backend device id (`pci:…`, `usb:…`).
+    pub dev_id: String,
+    /// The backend interface type (`LAN`, `WAN`, ...;
+    /// empty when the request carried none).
+    pub iface_type: String,
+    /// The interface name translation resolved for this
+    /// device (the VPP name on VPP data planes, the
+    /// kernel name on kernel-family planes and for
+    /// kernel-owned devices).
+    pub resolved_name: String,
+    /// Whether the kernel owns the device (LTE/WiFi,
+    /// AG-08): it never enters VPP, so on the ED-18a
+    /// hybrid plane it is not an af-packet WAN
+    /// candidate even when typed `WAN`.
+    pub kernel_owned: bool,
 }
 
 /// One counter source for the statistics poll (F7): the
@@ -6444,6 +6479,11 @@ impl Translator {
         // logical interface's counters would double-count
         // the physical path under it.
         let mut stat_interfaces: Vec<StatInterface> = Vec::new();
+        // The typed physical-interface records (ED-18a
+        // step 2), derived beside the statistics sources
+        // from the same table and with the same Edge
+        // Loopback exclusion.
+        let mut physical_interfaces: Vec<PlanInterface> = Vec::new();
         for iface in &self.ifaces {
             if iface.edge_loopback {
                 continue;
@@ -6453,6 +6493,12 @@ impl Translator {
                 tunnel: false,
                 device: iface.resolved_name.clone(),
                 kernel: iface.kernel_owned || !self.dataplane.uses_vpp(),
+            });
+            physical_interfaces.push(PlanInterface {
+                dev_id: iface.dev_id.clone(),
+                iface_type: iface.iface_type.clone(),
+                resolved_name: iface.resolved_name.clone(),
+                kernel_owned: iface.kernel_owned,
             });
         }
         for tunnel in &self.tunnels {
@@ -6855,6 +6901,7 @@ impl Translator {
                 healing_policies,
                 stat_interfaces,
                 nm_connections,
+                physical_interfaces,
                 notes,
             };
         }
@@ -6920,6 +6967,7 @@ impl Translator {
             healing_policies,
             stat_interfaces,
             nm_connections,
+            physical_interfaces,
             notes,
         }
     }
@@ -10959,6 +11007,18 @@ mod tests {
             .iter()
             .any(|note| note.starts_with("dataplane vpp-dpdk-afpacket-wan:")
                 && note.contains("not rendered yet")));
+        // ED-18a step 2: the plan carries the typed
+        // physical-interface records the real target's
+        // pre-flight cross-checks the WAN list against.
+        assert_eq!(
+            hybrid.physical_interfaces,
+            vec![PlanInterface {
+                dev_id: "pci:0000:00:08.0".to_string(),
+                iface_type: "WAN".to_string(),
+                resolved_name: names()["pci:0000:00:08.0"].clone(),
+                kernel_owned: false,
+            }]
+        );
     }
 
     #[test]

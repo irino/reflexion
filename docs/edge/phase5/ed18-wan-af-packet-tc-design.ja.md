@@ -1,12 +1,12 @@
 # ED-18 設計: WAN af-packet＋tc HTB 送出スケジューリング（LAN は DPDK 維持）
 
 ステータス: **設計記録済み**（2026-12-13、パッチ97）。
-**実装手順1は着地済み**（2026-12-13、パッチ101）。本人の
+**実装手順1–2は着地済み**（2026-12-13、パッチ101・102）。本人の
 go-ahead により、§9 の判断点は §9 末尾の記録の通り決着した。
-手順2–5（名前解決／事前検査、QoS 描画、撤回／ウォッチドッグ、
-文書／ランブック）は後続パッチであり、手順3までは本変種は
+手順3–5（QoS 描画、撤回／ウォッチドッグ、文書／ランブック）は
+後続パッチであり、手順3までは本変種は
 `vpp-dpdk` と同じく変換され、QoS スケジューリング行は数えて
-落としたまま全プランで開示される。手順1は実トラフィックの
+落としたまま全プランで開示される。手順1–2は実トラフィックの
 主張をしない。本書は変種 **ED-18a**
 （2026-12-08 本人指定の本命候補）を設計する。変種 ED-18b
 （AF-XDP 受信専用＋tap 送出）は登録簿にフォールバックとして
@@ -146,7 +146,14 @@ mode、リングサイズ、flags、キュー数）、`af_packet_delete`、
 ではなくホスト設定だからである。agent は名前の綴りを仮定せず
 `af_packet_dump`（host_if_name → sw_if_index）で dev_id → VPP
 インタフェース名を解決する。DPDK 名の推測を避ける既存の名前解決と
-同じ規律である。キュー数は RX 1／TX 1（API 既定）から始め、
+同じ規律である。手順2（パッチ102）で着地した連鎖は
+dev_id → 物理 netdev（ホスト inventory、または dev_id を導出
+できないラボデバイス向けの明示 `REFLEXION_INTERFACE_MAP`）→
+sw_if_index（`af_packet_dump`）→ VPP 名（`sw_interface_dump`）
+であり、証明されたリンクは agent の name book に記録される。
+ピン留め `af_packet_details` は sw_if_index と host_if_name のみで
+flags を持たないため、バイパス状態は代わりに CLI 詳細出力で
+証明する（§5）。キュー数は RX 1／TX 1（API 既定）から始め、
 RSS と相互作用するマルチキュー af-packet は計測が要求するまで
 対象外とする（§9、D6）。
 
@@ -322,10 +329,14 @@ af-packet WAN インタフェースになれない。既存の同一性機構—
 ### 4.2 インタフェースリスト
 
 新しい Ansible 変数 `edge_af_packet_wan_interfaces`（ホスト netdev
-名、`edge_af_xdp_interfaces` の鏡像）を agent の unit で渡し
-（環境変数かフラグ、`REFLEXION_INTERFACE_MAP` の前例に従う）、
+名、`edge_af_xdp_interfaces` の鏡像）を agent の unit で
+`REFLEXION_AF_PACKET_WAN_INTERFACES`（カンマ区切り、
+`REFLEXION_INTERFACE_MAP` の前例に従う。手順2で着地）として渡し、
 変換層が HTB 描画用に dev_id → 物理名を対応付け、実ターゲットが
-netdev を事前検査できるようにする。agent はリストをリクエスト集合と
+netdev を事前検査できるようにする。プランは照合用にリクエスト
+集合の型付き物理インタフェース（`physical_interfaces`）を運ぶ。
+カーネル所有（LTE/WiFi）の type-`WAN` インタフェースは既存の
+カーネル扱いを維持し、af-packet 候補ではない。agent はリストをリクエスト集合と
 照合する: 列挙された全インタフェースは適用設定の type-`WAN`
 インタフェースに対応しなければならず、全ての type-`WAN` DPDK 型
 インタフェースが列挙されなければならない（§4.3）。
@@ -345,7 +356,12 @@ Ansible 事前検査（VPP に触れる前）と agent プラン時、条件を�
    （スケジュールされる WAN とされない WAN の混在は、管理モデルで
    見えないインタフェース毎 QoS 意味論を生む。部分運用は判断点 D5）。
 5. 列挙 netdev が不在、キャリア期待なしに down、またはグローバル
-   IP アドレスを持つ → 拒否（§3.3）。
+   IP アドレスを持つ → 拒否（§3.3）。手順2で着地した解釈では
+   「down」は admin-down（`IFF_UP` クリア。ホスト準備が列挙 netdev
+   を up するため、admin-down は準備未実行か運用者による down を
+   意味する）であり、キャリア不在だけでは拒否しない。未接続の
+   WAN 回線は VPP/FRR/multilink 経由で link-down として現れるべき
+   で（§3.3）、無関係な設定変更を塞ぐべきではないからである。
 6. `dpdk_mode: no-pci` との `edge_dataplane: vpp-dpdk-afpacket-wan`
    → 拒否（LAN 側は DPDK デバイスを要する。LAN 無しボックスは
    kernel か AF-XDP プレーンの仕事である）。
@@ -358,7 +374,10 @@ Ansible 事前検査（VPP に触れる前）と agent プラン時、条件を�
 - **tc 不在または HTB 描画／適用失敗 → 硬い失敗。** 適用は部分適用の
   前に綺麗に失敗し（パッチ87方式の事前検査: `tc` が存在し netdev が
   root qdisc を受理するか確認し、さもなければインタフェースを名指し
-  して失敗）、パッチ85のロールバック規律が前プランを復元する。本変種に
+  して失敗）、パッチ85のロールバック規律が前プランを復元する。
+  可用性の半分は手順2で着地した（列挙 netdev 全てに
+  `tc qdisc show dev <netdev>` が応答しなければならない。手順3が
+  描画／適用で拡張する同じ事前検査である）。本変種に
   注記で数える「スケジューリング以外適用済み QoS」という結果は無い
   ——その結果は `vpp-dpdk` が既に正直に提供している。
 - **適用時に af-packet インタフェース不在**（startup exec なしに VPP
@@ -369,8 +388,16 @@ Ansible 事前検査（VPP に触れる前）と agent プラン時、条件を�
   復元ではなく名指しエラー状態である。
 - **作成済みインタフェースで qdisc バイパス有効を発見** → 硬い失敗。
   これは黙った無操作の罠（§3.1）である。agent は適用時に読める状態を
-  検証する（ピン留めビルドの `show host-interface` 出力はバイパス
-  状態を運ぶ）。
+  検証する。手順2で記録した訂正: ピン留めビルドに
+  `show host-interface` コマンドは無い（ピン留めバイナリで確認。
+  `unknown input` と答える）。`af_packet_details` も flags を
+  持たない。読める状態は `show hardware-interfaces <vpp名>` で
+  ある: `Linux PACKET socket interface <netdev>` 同一性行と、
+  有効な機能のみを名指す `FEATURES:` リスト（上流綴りの
+  `qdisc-bpass-enabled` を含む）。バイパス無効は同一性が存在し
+  有効バイパス機能が無いことで証明され、それ以外は未証明として
+  拒否する。手順1の Ansible 起動後検証もパッチ102で同じ証明に
+  訂正した。
 - **撤回** はパッチ85/60の規律に従う: HTB ツリーは再構築管理の host
   コマンドであり（旧または新プランが名指す全インタフェースの
   root＋ingress qdisc を除去してから再構築）、QoS ポリシー除去は
@@ -411,6 +438,8 @@ Ansible 事前検査（VPP に触れる前）と agent プラン時、条件を�
    VPP 名。インタフェースリストの agent unit 配線。実ターゲット事前
    検査（インタフェース存在、バイパス無効、管理除外、§4.3 項目4–5）。
    テスト: dump 解析 fixture、拒否単体テスト。
+   *パッチ102で着地（2026-12-13）。`tc` 可用性検査と Ansible 検証
+   訂正（§5）を含む。実機主張なし。*
 3. **QoS 描画。** 本変種向けに `render_qos_htb` を抽出／再利用
    （物理名、pedit なし、tc ingress なし）、af-packet WAN の注記抑制、
    プローブ DSCP 確認（§3.8）。テスト: キュー形状毎の変換 golden

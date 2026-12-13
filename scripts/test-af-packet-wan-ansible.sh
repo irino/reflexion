@@ -1,14 +1,16 @@
 #!/bin/bash
 # SPDX-License-Identifier: Apache-2.0
 # Test the ED-18a af-packet WAN Ansible surface (patch
-# 101, design step 1) without a live host:
+# 101 step 1, patch 102 step 2) without a live host:
 #   - setup.yml / teardown.yml syntax;
 #   - rendering fixtures: startup.conf (af_packet plugin,
 #     startup exec reference, LAN-only DPDK device list),
 #     the creation exec (qdisc-bypass-disable, physical
 #     MAC, single queue, shared MTU), the host-prep
 #     script/unit, the agent unit (--dataplane spelling,
-#     vpp.service ordering) and the vfio bind script's
+#     vpp.service ordering, the WAN list passed as
+#     REFLEXION_AF_PACKET_WAN_INTERFACES) and the vfio
+#     bind script's
 #     WAN exclusion list; a vpp-dpdk render carries none
 #     of the af-packet surface;
 #   - host-prep behaviour against stub ip/ethtool
@@ -120,6 +122,9 @@ check "agent unit passes the dataplane spelling" \
   contains "$WORK/reflexion-agent.service" "--dataplane vpp-dpdk-afpacket-wan"
 check "agent unit orders after VPP" \
   contains "$WORK/reflexion-agent.service" "vpp.service"
+check "agent unit passes the WAN list to the agent" \
+  contains "$WORK/reflexion-agent.service" \
+  "Environment=REFLEXION_AF_PACKET_WAN_INTERFACES=eth1,eth2"
 check "vfio bind script excludes the WAN netdevs" \
   contains "$WORK/reflexion-vfio-bind" "EXCLUDED_IFS=(eth1 eth2)"
 
@@ -133,6 +138,9 @@ check "vpp-dpdk startup.conf has no af_packet plugin" \
   not_contains "$WORK/startup-dpdk.conf" "af_packet_plugin"
 check "vpp-dpdk startup.conf has no af-packet exec" \
   not_contains "$WORK/startup-dpdk.conf" "af-packet-wan.conf"
+check "vpp-dpdk agent unit carries no WAN list" \
+  not_contains "$WORK/reflexion-agent.service" \
+  "REFLEXION_AF_PACKET_WAN_INTERFACES"
 
 # ------------------------------------------- host-prep script
 mkdir -p "$WORK/bin"
@@ -156,11 +164,17 @@ check "host prep explicitly enables offloads (D4)" \
 check "host prep configures no IP address" \
   not_contains "$WORK/calls.log" "addr add"
 
-# Verify mode against stub vppctl outputs.
+# Verify mode against stub vppctl outputs, in the
+# pinned VPP's real shape (patch 102): there is no
+# `show host-interface`; the bypass state is the
+# `show hardware-interfaces host-<netdev>` detail --
+# identity line plus a FEATURES list of enabled
+# features only (upstream spelling qdisc-bpass-enabled).
 cat > "$WORK/bin/vppctl" <<EOF
 #!/bin/sh
 case "\$*" in
-  *"show host-interface") cat "$WORK/host-interface.out" ;;
+  *"show hardware-interfaces host-eth1") cat "$WORK/detail-eth1.out" ;;
+  *"show hardware-interfaces host-eth2") cat "$WORK/detail-eth2.out" ;;
   *"show interface") cat "$WORK/interface.out" ;;
 esac
 EOF
@@ -169,9 +183,15 @@ verify() {
   REFLEXION_VPPCTL="$WORK/bin/vppctl" \
     "$WORK/reflexion-af-packet-wan" verify > "$WORK/verify.out" 2>&1
 }
+detail() { # detail <netdev> <extra-feature-lines>
+  printf 'host-%s 3 up host-%s\n  Linux PACKET socket interface %s\n  FEATURES:\n%s' \
+    "$1" "$1" "$1" "$2"
+}
 printf 'host-eth1 1 up\nethernet0/3/0 2 up\nhost-eth2 3 up\n' > "$WORK/interface.out"
-printf 'host-eth1 qdisc-bypass: disabled\nhost-eth2 qdisc-bypass disabled\n' \
-  > "$WORK/host-interface.out"
+detail eth1 '    cksum-gso-enabled
+' > "$WORK/detail-eth1.out"
+detail eth2 '    cksum-gso-enabled
+' > "$WORK/detail-eth2.out"
 verify; check "verify passes with bypass disabled" test "$?" -eq 0
 
 printf 'host-eth1 1 up\nethernet0/3/0 2 up\n' > "$WORK/interface.out"
@@ -180,16 +200,23 @@ check "verify names the missing interface" \
   contains "$WORK/verify.out" "host-eth2"
 
 printf 'host-eth1 1 up\nhost-eth2 3 up\n' > "$WORK/interface.out"
-printf 'host-eth1 qdisc-bypass: enabled\nhost-eth2 qdisc-bypass: disabled\n' \
-  > "$WORK/host-interface.out"
+detail eth1 '    qdisc-bpass-enabled
+    cksum-gso-enabled
+' > "$WORK/detail-eth1.out"
 verify; check "verify fails with bypass enabled" test "$?" -ne 0
 check "verify explains the bypass trap" \
   contains "$WORK/verify.out" "skip the kernel qdisc"
+check "verify names the bypass-enabled interface" \
+  contains "$WORK/verify.out" "host-eth1"
 
-printf 'host-eth1 1 up\nhost-eth2 3 up\n' > "$WORK/host-interface.out"
-verify; check "verify fails when bypass state is absent" test "$?" -ne 0
+detail eth1 '    cksum-gso-enabled
+' > "$WORK/detail-eth1.out"
+printf 'host-eth2 3 up host-eth2\n' > "$WORK/detail-eth2.out"
+verify; check "verify fails when bypass state is unproven" test "$?" -ne 0
 check "verify refuses unproven bypass-off" \
   contains "$WORK/verify.out" "cannot prove qdisc bypass is disabled"
+check "verify names the unproven interface" \
+  contains "$WORK/verify.out" "host-eth2"
 
 # --------------------------------------------- refusal fixtures
 SYS=$WORK/sys

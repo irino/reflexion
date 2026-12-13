@@ -946,6 +946,8 @@ pub fn diff_plans(old: &EdgePlan, new: &EdgePlan) -> (EdgePlan, EdgePlan) {
     let (healing_policies, retract_policies) =
         diff_records_by_eq(&old.healing_policies, &new.healing_policies);
     let (nm_connections, retract_nm) = diff_records(&old.nm_connections, &new.nm_connections);
+    let (physical_interfaces, retract_physical) =
+        diff_records(&old.physical_interfaces, &new.physical_interfaces);
     (
         EdgePlan {
             vpp_cli,
@@ -960,6 +962,7 @@ pub fn diff_plans(old: &EdgePlan, new: &EdgePlan) -> (EdgePlan, EdgePlan) {
             monitored_links,
             healing_policies,
             nm_connections,
+            physical_interfaces,
             notes: Vec::new(),
             ..Default::default()
         },
@@ -976,6 +979,7 @@ pub fn diff_plans(old: &EdgePlan, new: &EdgePlan) -> (EdgePlan, EdgePlan) {
             monitored_links: retract_links,
             healing_policies: retract_policies,
             nm_connections: retract_nm,
+            physical_interfaces: retract_physical,
             notes: Vec::new(),
             ..Default::default()
         },

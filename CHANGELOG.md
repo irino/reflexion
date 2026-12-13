@@ -55,6 +55,30 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Added
 
+- **ED-18a hybrid data plane, step 2: name resolution +
+  pre-flight** (patch 102, open item ED-18): on
+  `vpp-dpdk-afpacket-wan` the agent now resolves each WAN
+  interface dev_id → physical netdev → `sw_if_index`
+  (`af_packet_dump`) → VPP name, never assuming the
+  `host-<name>` spelling, and the Edge Ansible passes
+  `edge_af_packet_wan_interfaces` to the agent unit
+  (`REFLEXION_AF_PACKET_WAN_INTERFACES`). Every apply
+  pre-flights before anything is programmed and refuses by
+  name when the list and the applied configuration disagree
+  (a type-WAN interface unlisted, a listed netdev that is
+  not a type-WAN interface, the management interface
+  listed, an empty list), when a listed netdev is absent,
+  admin-down or carries a global IP address, when its
+  af-packet interface is missing from VPP, when qdisc
+  bypass is enabled or cannot be proven disabled, or when
+  `tc` cannot answer for the netdev. The bypass proof reads
+  `show hardware-interfaces` detail — the pinned VPP has no
+  `show host-interface` command, so step 1's Ansible
+  post-start verification was corrected to the same proof.
+  HTB tree rendering is still step 3, so QoS scheduling
+  rows remain counted as dropped and disclosed in every
+  plan; dump-parsing and refusal fixtures are verified,
+  live traffic is not (ED-18a.3).
 - **ED-18a hybrid data plane, step 1: plane identity +
   Ansible** (patch 101, open item ED-18): a fifth data
   plane, `vpp-dpdk-afpacket-wan`

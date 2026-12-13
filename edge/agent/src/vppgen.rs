@@ -52,6 +52,8 @@
 //! | `classify_add_del_table` | `core/classify.api.json` | `0x6849e39e` |
 //! | `classify_add_del_session` | `core/classify.api.json` | `0xf20879f0` |
 //! | `policer_classify_set_interface` | `core/classify.api.json` | `0xde7ad708` |
+//! | `af_packet_dump` | `plugins/af_packet.api.json` | `0x51077d14` |
+//! | `af_packet_details` | `plugins/af_packet.api.json` | `0x58c7c042` |
 //!
 //! Field conventions measured from the same tree's vapi
 //! headers: a `string` field is a `u32` length plus the
@@ -958,6 +960,47 @@ pub fn lannat_attach_details_parse(reply: &[u8]) -> Result<(u32, bool, LanNatMat
     let is_input = reader.u8().map_err(|err| err.to_string())? != 0;
     let entry = LanNatMatch::read(&mut reader)?;
     Ok((sw_if_index, is_input, entry))
+}
+
+// ----------------------------------------------------------------
+// af-packet host interfaces (af_packet.api): the ED-18a
+// hybrid plane's name resolution (design section 3.1,
+// step 2). The dump is the only authority mapping a
+// kernel netdev to its VPP interface: the agent never
+// assumes the `host-<name>` spelling the plugin happens
+// to use today. The details message carries no flags, so
+// qdisc-bypass state is *not* readable here — the real
+// target proves it from the CLI detail output instead
+// (see `crate::afpacket`).
+// ----------------------------------------------------------------
+
+/// One af-packet host interface, from an
+/// `af_packet_details` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AfPacketInterface {
+    /// The VPP `sw_if_index` of the host interface.
+    pub sw_if_index: u32,
+    /// The kernel netdev the interface attaches to
+    /// (`host_if_name`).
+    pub host_if_name: String,
+}
+
+/// Parses one `af_packet_details` payload (the whole
+/// reply, starting with the message ID):
+/// `{u16 id, u32 context, u32 sw_if_index,
+/// string host_if_name[64]}` — the fixed-width,
+/// NUL-padded string form the pinned
+/// `plugins/af_packet.api.json` declares.
+pub fn af_packet_details_parse(reply: &[u8]) -> Result<AfPacketInterface, String> {
+    let mut reader = BeReader::new(reply);
+    let _id = reader.u16().map_err(|err| err.to_string())?;
+    let _context = reader.u32().map_err(|err| err.to_string())?;
+    let sw_if_index = reader.u32().map_err(|err| err.to_string())?;
+    let host_if_name = reader.fixed_string(64).map_err(|err| err.to_string())?;
+    Ok(AfPacketInterface {
+        sw_if_index,
+        host_if_name,
+    })
 }
 
 // ----------------------------------------------------------------
@@ -1994,6 +2037,40 @@ mod tests {
         // Truncated replies are errors, not panics.
         assert!(lannat_action_details_parse(&reply[..8]).is_err());
         assert!(lannat_attach_details_parse(&[]).is_err());
+    }
+
+    #[test]
+    fn af_packet_details_parse_matches_the_api_definition() {
+        // af_packet_details (ED-18a step 2): id,
+        // context, sw_if_index, host_if_name as a
+        // fixed 64-byte NUL-padded string.
+        let mut reply = Vec::new();
+        reply.extend(4242u16.to_be_bytes());
+        reply.extend(9u32.to_be_bytes());
+        reply.extend(7u32.to_be_bytes());
+        let mut name = b"enp1s0".to_vec();
+        name.resize(64, 0);
+        reply.extend(name);
+        assert_eq!(
+            af_packet_details_parse(&reply).unwrap(),
+            AfPacketInterface {
+                sw_if_index: 7,
+                host_if_name: "enp1s0".to_string(),
+            }
+        );
+        // A name filling the whole field (no NUL) still
+        // parses; a truncated reply is an error.
+        let mut reply = Vec::new();
+        reply.extend(4242u16.to_be_bytes());
+        reply.extend(9u32.to_be_bytes());
+        reply.extend(8u32.to_be_bytes());
+        reply.extend([b'x'; 64]);
+        assert_eq!(
+            af_packet_details_parse(&reply).unwrap().host_if_name,
+            "x".repeat(64)
+        );
+        assert!(af_packet_details_parse(&reply[..20]).is_err());
+        assert!(af_packet_details_parse(&[]).is_err());
     }
 
     // -- qos --------------------------------------------------

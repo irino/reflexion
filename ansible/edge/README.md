@@ -168,7 +168,16 @@ is told via `--dataplane` in its unit):
   distortion; link up; no IP configuration); and verifies
   after VPP starts that every af-packet interface exists
   with qdisc bypass disabled, failing loudly otherwise.
-  HTB tree rendering is ED-18a step 3 — until then the
+  The list is passed to the agent unit
+  (`REFLEXION_AF_PACKET_WAN_INTERFACES`): the agent
+  resolves WAN names through `af_packet_dump` (never by
+  assumed spelling) and pre-flights every apply against
+  the list — unlisted type-WAN interfaces, listed netdevs
+  absent/admin-down/globally addressed, a missing
+  af-packet interface, unproven qdisc-bypass-off, or `tc`
+  not answering all refuse the apply by name before
+  anything is programmed (ED-18a step 2). HTB tree
+  rendering is ED-18a step 3 — until then the
   agent counts QoS scheduling rows as dropped and says so
   in every plan. Design:
   `docs/edge/phase5/ed18-wan-af-packet-tc-design.md`.

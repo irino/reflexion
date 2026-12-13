@@ -1,13 +1,13 @@
 # ED-18 design: WAN af-packet + tc HTB egress scheduling (LAN stays DPDK)
 
 Status: **design recorded** (2026-12-13, patch 97);
-**implementation step 1 landed** (2026-12-13, patch 101) on the
-maintainer's go-ahead, with the §9 decision points settled as
-recorded at the end of §9. Steps 2–5 (name resolution/pre-flight,
-QoS rendering, retraction/watchdog, docs/runbook) are later
+**implementation steps 1–2 landed** (2026-12-13, patches 101
+and 102) on the maintainer's go-ahead, with the §9 decision
+points settled as recorded at the end of §9. Steps 3–5 (QoS
+rendering, retraction/watchdog, docs/runbook) are later
 patches; until step 3 the variant translates like `vpp-dpdk` and
 QoS scheduling rows are still counted as dropped, disclosed in
-every plan. No live-traffic claim is made by step 1. This document designs variant **ED-18a** (the
+every plan. No live-traffic claim is made by steps 1–2. This document designs variant **ED-18a** (the
 maintainer's leading candidate, 2026-12-08); variant ED-18b
 (AF-XDP receive-only + tap egress) stays recorded as the fallback
 in the register and is not designed here.
@@ -158,7 +158,14 @@ existence is host setup, not policy. The agent resolves
 dev_id → VPP interface name through `af_packet_dump`
 (host_if_name → sw_if_index) rather than assuming a name
 spelling, the same way name resolution already avoids guessing
-DPDK names. Queue counts start at 1 RX / 1 TX (the API
+DPDK names. As landed in step 2 (patch 102) the chain is
+dev_id → physical netdev (host inventory, or the explicit
+`REFLEXION_INTERFACE_MAP` for lab devices with no derivable
+dev_id) → sw_if_index (`af_packet_dump`) → VPP name
+(`sw_interface_dump`); the proven links are recorded in the
+agent's name book. The pinned `af_packet_details` carries
+only sw_if_index and host_if_name — no flags — so bypass
+state is proven from CLI detail output instead (§5). Queue counts start at 1 RX / 1 TX (the API
 defaults); multi-queue af-packet with RSS interaction is out of
 scope until measurement says otherwise (§9, D6).
 
@@ -357,10 +364,15 @@ point D1.
 
 New Ansible variable `edge_af_packet_wan_interfaces` (host
 netdev names, mirroring `edge_af_xdp_interfaces`), passed to
-the agent in its unit (environment or flag, following the
-`REFLEXION_INTERFACE_MAP` precedent) so the translator can map
+the agent in its unit as `REFLEXION_AF_PACKET_WAN_INTERFACES`
+(comma-separated, following the `REFLEXION_INTERFACE_MAP`
+precedent; landed step 2) so the translator can map
 dev_id → physical name for HTB rendering and the real target
-can pre-flight the netdevs. The agent cross-checks the list
+can pre-flight the netdevs. The plan carries the request
+set's typed physical interfaces (`physical_interfaces`) for
+the cross-check; a kernel-owned (LTE/WiFi) type-`WAN`
+interface keeps its existing kernel treatment and is not an
+af-packet candidate. The agent cross-checks the list
 against the request set: every listed interface must correspond
 to a type-`WAN` interface in the applied configuration, and
 every type-`WAN` DPDK-type interface must be listed (§4.3).
@@ -381,7 +393,13 @@ whichever can see the condition first:
    would make QoS semantics per-interface invisible in the
    management model; subset operation is decision point D5).
 5. Listed netdev absent, down with no carrier expectation, or
-   carrying a global IP address → refuse (§3.3).
+   carrying a global IP address → refuse (§3.3). As landed in
+   step 2, "down" is admin-down (`IFF_UP` clear — the host
+   preparation brings listed netdevs up, so admin-down means
+   preparation did not run or an operator downed it); carrier
+   absence alone does not refuse, because an unplugged WAN
+   circuit must surface as link-down through VPP/FRR/multilink
+   (§3.3), not brick unrelated configuration changes.
 6. `edge_dataplane: vpp-dpdk-afpacket-wan` with
    `dpdk_mode: no-pci` → refuse (LAN side needs its DPDK
    devices; a no-LAN box is the kernel or AF-XDP plane's job).
@@ -396,7 +414,9 @@ the one unacceptable failure. Hence:
   (pre-flight in the patch 87 style: verify `tc` exists and the
   netdev accepts a root qdisc, or fail naming the interface),
   and patch 85's rollback discipline restores the previous
-  plan. There is no note-counted "QoS applied except
+  plan. The availability half landed in step 2 (`tc qdisc
+  show dev <netdev>` must answer for every listed netdev, in
+  the same pre-flight step 3 extends with render/apply). There is no note-counted "QoS applied except
   scheduling" outcome on this variant — that outcome is what
   `vpp-dpdk` already honestly provides.
 - **af-packet interface missing at apply time** (VPP restarted
@@ -408,8 +428,19 @@ the one unacceptable failure. Hence:
   a silent partial restore.
 - **qdisc bypass found enabled** on a created interface →
   hard fail. This is the silent-no-op trap (§3.1); the agent
-  verifies the state it can read (`show host-interface` output
-  carries the bypass state in the pinned build) at apply time.
+  verifies the state it can read at apply time. Correction
+  recorded in step 2: the pinned build has no
+  `show host-interface` command (verified against the pinned
+  binary, which answers `unknown input`), and
+  `af_packet_details` carries no flags. The readable state is
+  `show hardware-interfaces <vpp-name>`: a
+  `Linux PACKET socket interface <netdev>` identity line plus
+  a `FEATURES:` list naming only enabled features, including
+  the upstream-spelled `qdisc-bpass-enabled`. Bypass disabled
+  is proven by identity present and no enabled-bypass feature;
+  anything else is unproven and refuses. Step 1's Ansible
+  post-start verification was corrected to the same proof in
+  patch 102.
 - **Retraction** follows patch 85/60 discipline: HTB trees are
   rebuild-managed host commands (remove root+ingress qdiscs of
   every interface named by old or new plan, then rebuild);
@@ -453,6 +484,9 @@ the one unacceptable failure. Hence:
    interface list; real-target pre-flight (interface exists,
    bypass disabled, management exclusion, §4.3 items 4–5).
    Tests: dump parsing fixtures, refusal unit tests.
+   *Landed patch 102 (2026-12-13), including the `tc`
+   availability check and the Ansible verify correction
+   (§5); no live claim.*
 3. **QoS rendering.** Extract/reuse `render_qos_htb` for the
    variant (physical name, no pedit, no tc ingress), note
    suppression for af-packet WANs, probe DSCP check (§3.8).

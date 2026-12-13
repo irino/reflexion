@@ -208,6 +208,13 @@ edge_af_xdp_interfaces: []
 # never include edge_mgmt_interface or a device also listed
 # in vpp_pci_devices; the playbook refuses both, an empty
 # list, and dpdk_mode: no-pci, before installing anything.
+# The list is also passed to the agent unit
+# (REFLEXION_AF_PACKET_WAN_INTERFACES, ED-18a step 2): the
+# agent resolves each WAN dev_id through af_packet_dump and
+# pre-flights every apply against this list -- a type-WAN
+# interface not listed, a listed netdev that is absent,
+# admin-down, globally addressed, or not proven
+# qdisc-bypass-disabled in VPP refuses the apply by name.
 edge_af_packet_wan_interfaces: []
 #   - eth1
 # One MTU for both sides of the af-packet hop: the host

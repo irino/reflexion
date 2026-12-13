@@ -54,6 +54,28 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Added
 
+- **ED-18a ハイブリッドデータプレーン、手順2:
+  名前解決＋事前検査**（パッチ102、未決事項
+  ED-18）：`vpp-dpdk-afpacket-wan` では agent が各 WAN
+  インタフェースを dev_id → 物理 netdev → `sw_if_index`
+  （`af_packet_dump`）→ VPP 名と解決するようになり
+  （`host-<名前>` 綴りを仮定しません）、Edge Ansible は
+  `edge_af_packet_wan_interfaces` を agent unit へ渡します
+  （`REFLEXION_AF_PACKET_WAN_INTERFACES`）。apply のたびに
+  何もプログラムする前に事前検査し、リストと適用設定の
+  不一致（type-WAN インタフェースの未列挙、type-WAN でない
+  列挙 netdev、管理インタフェースの列挙、空リスト）、列挙
+  netdev の不在・admin-down・グローバル IP アドレス保持、
+  af-packet インタフェースの VPP 内不在、qdisc バイパス
+  有効または無効を証明できない場合、`tc` が netdev に
+  応答できない場合は、名指しで拒否します。バイパス証明は
+  `show hardware-interfaces` 詳細を読みます——ピン留め VPP
+  に `show host-interface` コマンドは無いため、手順1の
+  Ansible 起動後検証も同じ証明に訂正しました。HTB ツリー
+  描画は依然手順3のため、QoS スケジューリング行は数えて
+  落としたまま全プランで開示されます。dump 解析と拒否
+  fixture は検証済み、実トラフィックは未検証です
+  （ED-18a.3）。
 - **ED-18a ハイブリッドデータプレーン、手順1:
   プレーン同一性＋Ansible**（パッチ101、未決事項
   ED-18）：第5のデータプレーン

@@ -122,6 +122,25 @@
 //! stopping mid-apply; a plan using neither applies
 //! cleanly on a VPP that loads neither.
 //!
+//! Af-packet discipline (ED-18a step 2): on the
+//! `vpp-dpdk-afpacket-wan` hybrid plane, WAN names
+//! resolve `dev_id` -> physical netdev (inventory /
+//! explicit map) -> `sw_if_index` (`af_packet_dump`)
+//! -> VPP name (`sw_interface_dump`), never by assumed
+//! spelling, and every apply pre-flights before
+//! anything is programmed: the operator's WAN list
+//! (`REFLEXION_AF_PACKET_WAN_INTERFACES`) cross-checked
+//! against the plan's typed interfaces, management
+//! exclusion, each listed netdev present, admin-up,
+//! carrying no global address, with `tc` answering for
+//! it, its af-packet interface present in VPP, and
+//! qdisc bypass proven disabled from the hardware
+//! detail output. Any failure refuses the whole apply
+//! naming the offender — silently not scheduling is
+//! the one unacceptable outcome on this variant
+//! (design section 5). The pure logic lives in
+//! [`crate::afpacket`].
+//!
 //! Everything external goes through two seams —
 //! [`CommandRunner`] for processes and [`VppApiOps`] for
 //! the VPP binary API — so the whole target is testable
@@ -492,6 +511,17 @@ pub trait VppApiOps: Send {
     /// The dataplane's interfaces as
     /// `(sw_if_index, name)` pairs.
     fn sw_interface_dump(&mut self) -> Result<Vec<(u32, String)>, String>;
+    /// The dataplane's af-packet host interfaces
+    /// (ED-18a step 2): `host_if_name -> sw_if_index`
+    /// rows from the `af_packet_dump` binary API, the
+    /// authority mapping a kernel WAN netdev to its VPP
+    /// interface. The default refuses — a target that
+    /// cannot dump must fail the hybrid plane's
+    /// pre-flight by name, never silently skip it; the
+    /// production ops and the test fake override it.
+    fn af_packet_dump(&mut self) -> Result<Vec<vppgen::AfPacketInterface>, String> {
+        Err("af_packet_dump is not implemented by this VPP API ops".to_string())
+    }
 }
 
 /// One QoS policy's inbound-policer parameters, from
@@ -1465,6 +1495,27 @@ impl VppApiOps for ProdVppApiOps {
     fn sw_interface_dump(&mut self) -> Result<Vec<(u32, String)>, String> {
         self.transport.interfaces().map_err(String::from)
     }
+
+    fn af_packet_dump(&mut self) -> Result<Vec<vppgen::AfPacketInterface>, String> {
+        // af_packet_dump has no body fields after the
+        // standard header (the pinned
+        // plugins/af_packet.api.json); the details rows
+        // carry sw_if_index + host_if_name[64]. A
+        // missing message means the plugin is not
+        // loaded — name that, it is the operator's fix.
+        let rows = self
+            .client
+            .dump("af_packet_dump", "af_packet_details", &[])
+            .map_err(|err| {
+                format!(
+                    "af_packet_dump failed ({err}); is af_packet_plugin.so \
+                     enabled in the VPP startup configuration?"
+                )
+            })?;
+        rows.iter()
+            .map(|row| vppgen::af_packet_details_parse(row))
+            .collect()
+    }
 }
 
 impl ProdVppApiOps {
@@ -1698,6 +1749,9 @@ pub struct FakeVppApiOps {
     /// (F6 preflight); not recorded in `calls`, like the
     /// production probe sends no plugin message.
     pub lan_nat_present: bool,
+    /// The canned `af_packet_dump` result (ED-18a
+    /// step 2).
+    pub af_packet_result: Result<Vec<vppgen::AfPacketInterface>, String>,
     fail_on: Option<String>,
     next_acl: u32,
 }
@@ -1708,6 +1762,7 @@ impl Default for FakeVppApiOps {
             calls: Vec::new(),
             dump_result: Ok(Vec::new()),
             lan_nat_present: true,
+            af_packet_result: Ok(Vec::new()),
             fail_on: None,
             next_acl: 0,
         }
@@ -1871,6 +1926,11 @@ impl VppApiOps for FakeVppApiOps {
         self.calls.push("sw_interface_dump".to_string());
         self.dump_result.clone()
     }
+
+    fn af_packet_dump(&mut self) -> Result<Vec<vppgen::AfPacketInterface>, String> {
+        self.calls.push("af_packet_dump".to_string());
+        self.af_packet_result.clone()
+    }
 }
 
 // ----------------------------------------------------------------
@@ -1925,6 +1985,16 @@ pub struct TargetConfig {
     /// book at construction as manual records; a mapping
     /// naming the management interface is refused.
     pub interface_map: Vec<(String, String)>,
+    /// The kernel-owned WAN netdevs of the ED-18a
+    /// hybrid plane (`edge_af_packet_wan_interfaces`,
+    /// passed by the Ansible unit as
+    /// `REFLEXION_AF_PACKET_WAN_INTERFACES`; design
+    /// section 4.2). Empty on every other data plane.
+    /// Name resolution and the apply-time pre-flight
+    /// cross-check this list against the applied
+    /// configuration; on the hybrid plane an empty list
+    /// refuses the apply.
+    pub af_packet_wan_interfaces: Vec<String>,
     /// The sysfs net class root kernel counter reads
     /// (F7) and inventory probes use.
     pub sys_class_net: PathBuf,
@@ -1952,6 +2022,7 @@ impl Default for TargetConfig {
             swanctl_config_path: PathBuf::from(SWANCTL_CONF_PATH),
             management_interface: None,
             interface_map: Vec::new(),
+            af_packet_wan_interfaces: Vec::new(),
             sys_class_net: PathBuf::from("/sys/class/net"),
             nmcli: PathBuf::from("nmcli"),
         }
@@ -1969,6 +2040,15 @@ pub struct NameBook {
     pub records: HashMap<String, String>,
     /// VPP interface name -> `sw_if_index`.
     pub indexes: HashMap<String, u32>,
+    /// Backend `dev_id` -> physical kernel netdev name
+    /// for the ED-18a hybrid plane's WAN ports
+    /// (step 2): the middle link of the resolution
+    /// chain, persisted so later steps (HTB rendering
+    /// on the physical name, the watchdog) read the
+    /// recorded correspondence instead of re-deriving
+    /// it. Absent in books written before patch 102.
+    #[serde(default)]
+    pub physical: HashMap<String, String>,
 }
 
 impl NameBook {
@@ -4681,6 +4761,270 @@ impl RealTarget {
         Ok(lan_nat_needed)
     }
 
+    /// The `dev_id` -> kernel netdev evidence: the host
+    /// inventory under the configured sysfs root, with
+    /// explicit `REFLEXION_INTERFACE_MAP` entries
+    /// overriding it (lab devices the inventory cannot
+    /// derive a `dev_id` for, finding F11). On the
+    /// ED-18a hybrid plane a mapping for a WAN `dev_id`
+    /// names its physical netdev; the VPP name still
+    /// resolves through the dumps.
+    fn physical_by_dev_id(&self) -> Vec<(String, String)> {
+        let mut evidence: Vec<(String, String)> =
+            crate::sysinfo::gather_interfaces(&self.cfg.sys_class_net, None)
+                .into_iter()
+                .filter_map(|iface| iface.dev_id.map(|dev_id| (dev_id, iface.name)))
+                .collect();
+        for (dev_id, name) in &self.cfg.interface_map {
+            let wanted = crate::afpacket::canonical_dev_id(dev_id);
+            evidence
+                .retain(|(candidate, _)| crate::afpacket::canonical_dev_id(candidate) != wanted);
+            evidence.push((dev_id.clone(), name.clone()));
+        }
+        evidence
+    }
+
+    /// The ED-18a af-packet pre-flight (step 2, design
+    /// sections 4.3 and 5), run before anything is
+    /// programmed or retracted — the patch 87 plugin
+    /// pre-flight's family. Only a plan targeting the
+    /// hybrid plane is judged: switching away from the
+    /// variant must never be blocked by the state it is
+    /// leaving. Every failure found is aggregated and
+    /// named; the apply then fails with nothing
+    /// applied. The `tc` availability check lands here
+    /// (step 3's HTB rendering extends this same
+    /// pre-flight): a variant whose purpose is kernel
+    /// scheduling must not apply on a host where `tc`
+    /// cannot even answer for the WAN netdev.
+    fn af_packet_preflight(&mut self, plan: &EdgePlan, retract: &EdgePlan) -> Result<(), String> {
+        if plan.dataplane != DataPlane::VppDpdkAfPacketWan {
+            return Ok(());
+        }
+        let listed = self.cfg.af_packet_wan_interfaces.clone();
+        let mut refusals: Vec<String> = Vec::new();
+        let af_rows = match self.vpp.af_packet_dump() {
+            Ok(rows) => Some(rows),
+            Err(err) => {
+                refusals.push(format!("af-packet interfaces cannot be verified: {err}"));
+                None
+            }
+        };
+        let sw_rows = match self.vpp.sw_interface_dump() {
+            Ok(rows) => Some(rows),
+            Err(err) => {
+                refusals.push(format!(
+                    "VPP interface names cannot be verified \
+                     (sw_interface_dump failed: {err})"
+                ));
+                None
+            }
+        };
+        let management = if listed.is_empty() {
+            self.cfg
+                .management_interface
+                .clone()
+                .or_else(|| self.detected_management.clone())
+        } else {
+            self.management_interface(plan, retract)
+        };
+        let physical = self.physical_by_dev_id();
+        let check = crate::afpacket::cross_check(
+            &listed,
+            &plan.physical_interfaces,
+            &physical,
+            af_rows.as_deref().unwrap_or(&[]),
+            sw_rows.as_deref().unwrap_or(&[]),
+            management.as_deref(),
+        );
+        refusals.extend(check.refusals.iter().cloned());
+        // Per-netdev state (design section 4.3 item 5
+        // and section 5). A listed netdev absent from
+        // the inventory is refused here and skipped
+        // below, so one missing device does not cascade
+        // into a failure per check.
+        let inventory = crate::sysinfo::gather_interfaces(&self.cfg.sys_class_net, None);
+        for name in &listed {
+            if !inventory.iter().any(|iface| &iface.name == name) {
+                refusals.push(format!(
+                    "af-packet WAN interface {name} is absent from the \
+                     host inventory ({}); the listed netdev does not \
+                     exist on this box",
+                    self.cfg.sys_class_net.display()
+                ));
+                continue;
+            }
+            // Admin-down refuses; carrier absence alone
+            // does not — the host preparation brings the
+            // link up, and a WAN circuit that is merely
+            // unplugged must surface as link-down through
+            // VPP/FRR/multilink (design section 3.3), not
+            // brick unrelated configuration changes.
+            match self.netdev_admin_up(name) {
+                Ok(true) => {}
+                Ok(false) => refusals.push(format!(
+                    "af-packet WAN interface {name} is admin-down; the \
+                     host preparation (reflexion-af-packet-wan) brings \
+                     listed WAN netdevs up before VPP starts"
+                )),
+                Err(err) => refusals.push(format!(
+                    "af-packet WAN interface {name}: cannot prove the \
+                     link is admin-up ({err})"
+                )),
+            }
+            match self.run(&["ip", "-json", "addr", "show", "dev", name]) {
+                Ok(output) if output.success => {
+                    match crate::afpacket::global_addresses(&output.stdout, name) {
+                        Ok(addresses) if addresses.is_empty() => {}
+                        Ok(addresses) => refusals.push(format!(
+                            "af-packet WAN interface {name} carries global \
+                             address(es) {}; the physical WAN netdev must \
+                             carry no IP address (addressing lives on the \
+                             VPP interface / linux-cp tap)",
+                            addresses.join(", ")
+                        )),
+                        Err(err) => refusals.push(format!("af-packet WAN interface {name}: {err}")),
+                    }
+                }
+                Ok(output) => refusals.push(format!(
+                    "af-packet WAN interface {name}: `ip -json addr show \
+                     dev {name}` failed ({}); cannot prove it carries no \
+                     global address",
+                    output.stderr.trim()
+                )),
+                Err(err) => refusals.push(format!(
+                    "af-packet WAN interface {name}: cannot run `ip` \
+                     ({err}); cannot prove it carries no global address"
+                )),
+            }
+            match self.run(&["tc", "qdisc", "show", "dev", name]) {
+                Ok(output) if output.success => {}
+                Ok(output) => refusals.push(format!(
+                    "af-packet WAN interface {name}: `tc qdisc show dev \
+                     {name}` failed ({}); tc HTB scheduling cannot be \
+                     rendered on this netdev",
+                    output.stderr.trim()
+                )),
+                Err(err) => refusals.push(format!(
+                    "af-packet WAN interface {name}: cannot run `tc` \
+                     ({err}); tc HTB scheduling is this variant's \
+                     purpose and must not be silently absent"
+                )),
+            }
+        }
+        // Existence in VPP and qdisc-bypass proof, per
+        // resolved WAN (design section 5).
+        if af_rows.is_some() {
+            for wan in &check.resolved {
+                if wan.sw_if_index.is_none() {
+                    refusals.push(format!(
+                        "af-packet interface for WAN netdev {} ({}) is \
+                         missing from VPP (af_packet_dump has no row for \
+                         it); the startup exec \
+                         (/etc/vpp/af-packet-wan.conf) did not create it \
+                         — check af_packet_plugin.so is enabled",
+                        wan.physical, wan.dev_id
+                    ));
+                    continue;
+                }
+                let Some(vpp_name) = &wan.vpp_name else {
+                    if sw_rows.is_some() {
+                        refusals.push(format!(
+                            "af-packet interface for WAN netdev {} ({}) has \
+                             sw_if_index {} but no name in \
+                             sw_interface_dump; cannot prove its identity",
+                            wan.physical,
+                            wan.dev_id,
+                            wan.sw_if_index.unwrap_or_default()
+                        ));
+                    }
+                    continue;
+                };
+                let socket = self.cfg.vpp_cli_socket.display().to_string();
+                let vppctl = self.cfg.vppctl.display().to_string();
+                let detail = format!("show hardware-interfaces {vpp_name}");
+                match self.run(&[&vppctl, "-s", &socket, &detail]) {
+                    Ok(output) if output.success => {
+                        let text = format!("{}{}", output.stdout, output.stderr);
+                        match crate::afpacket::bypass_state(&text, &wan.physical) {
+                            crate::afpacket::BypassState::Disabled => {}
+                            crate::afpacket::BypassState::Enabled => refusals.push(format!(
+                                "qdisc bypass is enabled on af-packet WAN \
+                                     interface {vpp_name} (netdev {}); transmit \
+                                     would skip the kernel qdisc and tc HTB \
+                                     would never schedule — the startup exec \
+                                     must create it with qdisc-bypass-disable",
+                                wan.physical
+                            )),
+                            crate::afpacket::BypassState::Unproven => refusals.push(format!(
+                                "cannot prove qdisc bypass is disabled on \
+                                     af-packet WAN interface {vpp_name} (netdev \
+                                     {}): `show hardware-interfaces {vpp_name}` \
+                                     carries no Linux PACKET socket identity \
+                                     for {}; bypass-on would silently skip tc \
+                                     HTB scheduling",
+                                wan.physical, wan.physical
+                            )),
+                        }
+                    }
+                    Ok(output) => refusals.push(format!(
+                        "cannot prove qdisc bypass is disabled on af-packet \
+                         WAN interface {vpp_name} (netdev {}): `vppctl \
+                         {detail}` failed ({})",
+                        wan.physical,
+                        output.stderr.trim()
+                    )),
+                    Err(err) => refusals.push(format!(
+                        "cannot prove qdisc bypass is disabled on af-packet \
+                         WAN interface {vpp_name} (netdev {}): cannot run \
+                         vppctl ({err})",
+                        wan.physical
+                    )),
+                }
+            }
+        }
+        if !refusals.is_empty() {
+            return Err(format!(
+                "af-packet WAN pre-flight refused (nothing applied):\n- {}",
+                refusals.join("\n- ")
+            ));
+        }
+        // Proven correspondence is recorded: the
+        // physical link of the resolution chain and the
+        // VPP indexes, for the steps that follow.
+        let mut changed = false;
+        for wan in &check.resolved {
+            if self.names.physical.get(&wan.dev_id) != Some(&wan.physical) {
+                self.names
+                    .physical
+                    .insert(wan.dev_id.clone(), wan.physical.clone());
+                changed = true;
+            }
+            if let (Some(vpp_name), Some(index)) = (&wan.vpp_name, wan.sw_if_index) {
+                if self.names.indexes.get(vpp_name) != Some(&index) {
+                    self.names.indexes.insert(vpp_name.clone(), index);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            let _ = self.names.save(&self.cfg.state_dir);
+        }
+        Ok(())
+    }
+
+    /// Whether the kernel netdev `name` is admin-up
+    /// (`IFF_UP` in its sysfs `flags`), read under the
+    /// configured sysfs root.
+    fn netdev_admin_up(&self, name: &str) -> Result<bool, String> {
+        let path = self.cfg.sys_class_net.join(name).join("flags");
+        let text = fs::read_to_string(&path)
+            .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+        let flags = u64::from_str_radix(text.trim().trim_start_matches("0x"), 16)
+            .map_err(|_| format!("unparseable flags {text:?} in {}", path.display()))?;
+        Ok(flags & 0x1 != 0)
+    }
+
     /// The SRv6 conversion guard (ED-09a): on a VPP data
     /// plane with the zebra-rs control plane, kernel
     /// routes carrying an `encap seg6` nexthop cannot
@@ -4760,6 +5104,12 @@ impl RealTarget {
                 !retract.routing_yaml.is_empty() || !retract.system_config.is_empty(),
             ),
         };
+        // Af-packet pre-flight before anything moves
+        // (ED-18a step 2): on the hybrid plane the WAN
+        // list, the netdevs, their VPP interfaces and
+        // qdisc-bypass-off are all proven here, or the
+        // apply fails naming the offender.
+        self.af_packet_preflight(plan, &retract)?;
         // Plugin preflight before anything moves (F6):
         // a plan needing a reflexion plugin the VPP does
         // not load fails here, with no partial state.
@@ -4893,7 +5243,7 @@ impl PlanTarget for RealTarget {
         if !self.dataplane.uses_vpp() {
             let ip_json = crate::sysinfo::ip_addr_json();
             let inventory: Vec<(String, String)> =
-                crate::sysinfo::gather_interfaces(Path::new("/sys/class/net"), ip_json.as_ref())
+                crate::sysinfo::gather_interfaces(&self.cfg.sys_class_net, ip_json.as_ref())
                     .into_iter()
                     .filter_map(|iface| iface.dev_id.map(|dev_id| (dev_id, iface.name)))
                     .collect();
@@ -4910,6 +5260,7 @@ impl PlanTarget for RealTarget {
                 names.insert(dev_id.clone(), name.clone());
             }
         }
+        let mut sw_dump: Option<Vec<(u32, String)>> = None;
         if self.dataplane.uses_vpp() {
             if let Ok(dump) = self.vpp.sw_interface_dump() {
                 for (index, name) in &dump {
@@ -4925,6 +5276,60 @@ impl PlanTarget for RealTarget {
                             names.insert(dev_id.clone(), recorded.clone());
                         }
                     }
+                }
+                sw_dump = Some(dump);
+            }
+        }
+        // ED-18a step 2: on the hybrid plane a listed
+        // WAN netdev's VPP name resolves through the
+        // af_packet_dump chain (dev_id -> physical ->
+        // sw_if_index -> VPP name), which outranks the
+        // records above — the dumps are the ground truth
+        // for which interface the netdev is, and no name
+        // spelling is assumed. A chain that cannot prove
+        // a device falls through to the precedence above;
+        // the apply-time pre-flight then refuses by
+        // name. Proven links are recorded (name book:
+        // records + physical + indexes).
+        if self.dataplane == DataPlane::VppDpdkAfPacketWan
+            && !self.cfg.af_packet_wan_interfaces.is_empty()
+        {
+            if let (Ok(af_rows), Some(sw_rows)) = (self.vpp.af_packet_dump(), &sw_dump) {
+                let physical = self.physical_by_dev_id();
+                let resolved = crate::afpacket::resolve_vpp_names(
+                    &self.cfg.af_packet_wan_interfaces,
+                    &physical,
+                    &af_rows,
+                    sw_rows,
+                );
+                let mut changed = false;
+                for (dev_id, physical_name, vpp_name, index) in resolved {
+                    let wanted = crate::afpacket::canonical_dev_id(&dev_id);
+                    let Some(requested) = dev_ids
+                        .iter()
+                        .find(|candidate| crate::afpacket::canonical_dev_id(candidate) == wanted)
+                        .cloned()
+                    else {
+                        continue;
+                    };
+                    names.insert(requested.clone(), vpp_name.clone());
+                    if self.names.records.get(&requested) != Some(&vpp_name) {
+                        self.names
+                            .records
+                            .insert(requested.clone(), vpp_name.clone());
+                        changed = true;
+                    }
+                    if self.names.physical.get(&requested) != Some(&physical_name) {
+                        self.names.physical.insert(requested, physical_name);
+                        changed = true;
+                    }
+                    if self.names.indexes.get(&vpp_name) != Some(&index) {
+                        self.names.indexes.insert(vpp_name, index);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    let _ = self.names.save(&self.cfg.state_dir);
                 }
             }
         }
@@ -7551,6 +7956,301 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
         );
         let names = target.interface_names(&["pci:0000:00:08.0".to_string()]);
         assert_eq!(names["pci:0000:00:08.0"], "GigabitEthernet0/8/0");
+    }
+
+    // -- ED-18a step 2: af-packet resolution + pre-flight --
+
+    /// A fake sysfs with one PCI WAN netdev `eth1`
+    /// (dev_id `pci:0000:00:08.00`, admin-up) and the
+    /// management netdev `mgmt0`; returns the
+    /// `/sys/class/net` root.
+    fn af_packet_sysfs(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::symlink;
+        let sys = dir.join("net");
+        std::fs::create_dir_all(&sys).unwrap();
+        let write_iface = |path: &Path, flags: &str| {
+            std::fs::create_dir_all(path).unwrap();
+            std::fs::write(path.join("address"), "52:54:00:aa:bb:01\n").unwrap();
+            std::fs::write(path.join("mtu"), "1500\n").unwrap();
+            std::fs::write(path.join("operstate"), "up\n").unwrap();
+            std::fs::write(path.join("carrier"), "1\n").unwrap();
+            std::fs::write(path.join("flags"), format!("{flags}\n")).unwrap();
+        };
+        let eth1_real = dir.join("devices/pci0000:00/0000:00:08.0/net/eth1");
+        write_iface(&eth1_real, "0x1043");
+        symlink(&eth1_real, sys.join("eth1")).unwrap();
+        write_iface(&sys.join("mgmt0"), "0x1043");
+        sys
+    }
+
+    fn af_packet_cfg(dir: &Path) -> TargetConfig {
+        TargetConfig {
+            af_packet_wan_interfaces: vec!["eth1".to_string()],
+            management_interface: Some("mgmt0".to_string()),
+            sys_class_net: af_packet_sysfs(dir),
+            ..cfg_for(dir)
+        }
+    }
+
+    fn af_packet_ops() -> FakeVppApiOps {
+        FakeVppApiOps {
+            dump_result: Ok(vec![(3, "host-eth1".to_string())]),
+            af_packet_result: Ok(vec![vppgen::AfPacketInterface {
+                sw_if_index: 3,
+                host_if_name: "eth1".to_string(),
+            }]),
+            ..Default::default()
+        }
+    }
+
+    /// A runner answering the pre-flight's probes for a
+    /// healthy WAN netdev: no global address, `tc`
+    /// answers, bypass proven disabled.
+    fn af_packet_runner() -> FakeRunner {
+        FakeRunner::new()
+            .respond(
+                "ip -json addr show dev eth1",
+                CmdOutput::ok(
+                    r#"[{"ifname":"eth1","addr_info":[{"family":"inet6","local":"fe80::1","prefixlen":64,"scope":"link"}]}]"#,
+                ),
+            )
+            .respond(
+                "show hardware-interfaces host-eth1",
+                CmdOutput::ok(
+                    "host-eth1 3 up host-eth1\n  Linux PACKET socket interface eth1\n  FEATURES:\n    cksum-gso-enabled\n",
+                ),
+            )
+    }
+
+    fn af_packet_plan() -> EdgePlan {
+        EdgePlan {
+            dataplane: DataPlane::VppDpdkAfPacketWan,
+            physical_interfaces: vec![crate::edge::PlanInterface {
+                dev_id: "pci:0000:00:08.00".to_string(),
+                iface_type: "WAN".to_string(),
+                resolved_name: "host-eth1".to_string(),
+                kernel_owned: false,
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn af_packet_names_resolve_through_the_dump_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut target = make_target_with_cfg(
+            dir.path(),
+            boxed(FakeRunner::new()),
+            Box::new(af_packet_ops()),
+            DataPlane::VppDpdkAfPacketWan,
+            af_packet_cfg(dir.path()),
+        );
+        // The request spelling is unpadded; the chain
+        // still proves the VPP name, and the name book
+        // records all three links.
+        let names = target.interface_names(&["pci:0000:00:08.0".to_string()]);
+        assert_eq!(names["pci:0000:00:08.0"], "host-eth1");
+        let book = NameBook::load(dir.path());
+        assert_eq!(
+            book.records.get("pci:0000:00:08.0").map(String::as_str),
+            Some("host-eth1")
+        );
+        assert_eq!(
+            book.physical.get("pci:0000:00:08.0").map(String::as_str),
+            Some("eth1")
+        );
+        assert_eq!(book.indexes.get("host-eth1"), Some(&3));
+    }
+
+    #[test]
+    fn af_packet_preflight_passes_a_healthy_wan() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner(Arc::new(Mutex::new(af_packet_runner())));
+        let mut target = make_target_with_cfg(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(af_packet_ops()),
+            DataPlane::VppDpdkAfPacketWan,
+            af_packet_cfg(dir.path()),
+        );
+        target.apply_full(&af_packet_plan()).unwrap();
+        assert_eq!(runner.calls_matching("tc qdisc show dev eth1"), 1);
+        assert_eq!(
+            runner.calls_matching("show hardware-interfaces host-eth1"),
+            1
+        );
+        let book = NameBook::load(dir.path());
+        assert_eq!(
+            book.physical.get("pci:0000:00:08.00").map(String::as_str),
+            Some("eth1")
+        );
+    }
+
+    #[test]
+    fn af_packet_preflight_refusals_name_the_offender_and_apply_nothing() {
+        // Bypass enabled: the silent-no-op trap.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = FakeRunner::new()
+            .respond(
+                "ip -json addr show dev eth1",
+                CmdOutput::ok(r#"[{"ifname":"eth1","addr_info":[]}]"#),
+            )
+            .respond(
+                "show hardware-interfaces host-eth1",
+                CmdOutput::ok(
+                    "host-eth1 3 up host-eth1\n  Linux PACKET socket interface eth1\n  FEATURES:\n    qdisc-bpass-enabled\n",
+                ),
+            );
+        let mut target = make_target_with_cfg(
+            dir.path(),
+            boxed(runner),
+            Box::new(af_packet_ops()),
+            DataPlane::VppDpdkAfPacketWan,
+            af_packet_cfg(dir.path()),
+        );
+        let err = target.apply_full(&af_packet_plan()).unwrap_err();
+        assert!(err.contains("qdisc bypass is enabled"), "{err}");
+        assert!(err.contains("eth1"), "{err}");
+        assert!(!dir.path().join("plan-current.txt").exists());
+
+        // Bypass state unproven (no identity line).
+        let dir = tempfile::tempdir().unwrap();
+        let runner = FakeRunner::new()
+            .respond(
+                "ip -json addr show dev eth1",
+                CmdOutput::ok(r#"[{"ifname":"eth1","addr_info":[]}]"#),
+            )
+            .respond(
+                "show hardware-interfaces host-eth1",
+                CmdOutput::ok("host-eth1 3 up host-eth1\n"),
+            );
+        let mut target = make_target_with_cfg(
+            dir.path(),
+            boxed(runner),
+            Box::new(af_packet_ops()),
+            DataPlane::VppDpdkAfPacketWan,
+            af_packet_cfg(dir.path()),
+        );
+        let err = target.apply_full(&af_packet_plan()).unwrap_err();
+        assert!(err.contains("cannot prove qdisc bypass"), "{err}");
+
+        // A global address on the physical netdev.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = FakeRunner::new()
+            .respond(
+                "ip -json addr show dev eth1",
+                CmdOutput::ok(
+                    r#"[{"ifname":"eth1","addr_info":[{"family":"inet","local":"203.0.113.2","prefixlen":24,"scope":"global"}]}]"#,
+                ),
+            )
+            .respond(
+                "show hardware-interfaces host-eth1",
+                CmdOutput::ok(
+                    "host-eth1 3 up host-eth1\n  Linux PACKET socket interface eth1\n",
+                ),
+            );
+        let mut target = make_target_with_cfg(
+            dir.path(),
+            boxed(runner),
+            Box::new(af_packet_ops()),
+            DataPlane::VppDpdkAfPacketWan,
+            af_packet_cfg(dir.path()),
+        );
+        let err = target.apply_full(&af_packet_plan()).unwrap_err();
+        assert!(err.contains("203.0.113.2/24"), "{err}");
+
+        // tc cannot answer for the netdev.
+        let dir = tempfile::tempdir().unwrap();
+        let mut runner = af_packet_runner();
+        runner.add_failure("tc qdisc show");
+        let mut target = make_target_with_cfg(
+            dir.path(),
+            boxed(runner),
+            Box::new(af_packet_ops()),
+            DataPlane::VppDpdkAfPacketWan,
+            af_packet_cfg(dir.path()),
+        );
+        let err = target.apply_full(&af_packet_plan()).unwrap_err();
+        assert!(err.contains("tc qdisc show dev eth1"), "{err}");
+
+        // The af-packet interface is missing from VPP.
+        let dir = tempfile::tempdir().unwrap();
+        let ops = FakeVppApiOps {
+            dump_result: Ok(vec![]),
+            af_packet_result: Ok(vec![]),
+            ..Default::default()
+        };
+        let mut target = make_target_with_cfg(
+            dir.path(),
+            boxed(af_packet_runner()),
+            Box::new(ops),
+            DataPlane::VppDpdkAfPacketWan,
+            af_packet_cfg(dir.path()),
+        );
+        let err = target.apply_full(&af_packet_plan()).unwrap_err();
+        assert!(err.contains("missing from VPP"), "{err}");
+        assert!(err.contains("eth1"), "{err}");
+    }
+
+    #[test]
+    fn af_packet_preflight_refuses_list_configuration_disagreement() {
+        // Rule 4: the type-WAN netdev is not listed.
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = af_packet_cfg(dir.path());
+        cfg.af_packet_wan_interfaces = vec!["eth9".to_string()];
+        let mut target = make_target_with_cfg(
+            dir.path(),
+            boxed(af_packet_runner()),
+            Box::new(af_packet_ops()),
+            DataPlane::VppDpdkAfPacketWan,
+            cfg,
+        );
+        let err = target.apply_full(&af_packet_plan()).unwrap_err();
+        assert!(err.contains("eth1") && err.contains("not in"), "{err}");
+        // The listed-but-absent netdev is named too.
+        assert!(err.contains("eth9") && err.contains("absent"), "{err}");
+
+        // Rule 1: the management interface listed.
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = af_packet_cfg(dir.path());
+        cfg.af_packet_wan_interfaces = vec!["eth1".to_string(), "mgmt0".to_string()];
+        let mut target = make_target_with_cfg(
+            dir.path(),
+            boxed(af_packet_runner()),
+            Box::new(af_packet_ops()),
+            DataPlane::VppDpdkAfPacketWan,
+            cfg,
+        );
+        let err = target.apply_full(&af_packet_plan()).unwrap_err();
+        assert!(err.contains("mgmt0") && err.contains("management"), "{err}");
+
+        // Rule 3: an empty list on the hybrid plane.
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = af_packet_cfg(dir.path());
+        cfg.af_packet_wan_interfaces = Vec::new();
+        let mut target = make_target_with_cfg(
+            dir.path(),
+            boxed(af_packet_runner()),
+            Box::new(af_packet_ops()),
+            DataPlane::VppDpdkAfPacketWan,
+            cfg,
+        );
+        let err = target.apply_full(&af_packet_plan()).unwrap_err();
+        assert!(err.contains("empty"), "{err}");
+
+        // A plan for another plane is not judged: leaving
+        // the variant is never blocked by its state.
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = af_packet_cfg(dir.path());
+        cfg.af_packet_wan_interfaces = Vec::new();
+        let mut target = make_target_with_cfg(
+            dir.path(),
+            boxed(FakeRunner::new()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::VppDpdkAfPacketWan,
+            cfg,
+        );
+        target.apply_full(&EdgePlan::default()).unwrap();
     }
 
     // -- engine level ----------------------------------------

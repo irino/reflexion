@@ -588,6 +588,16 @@ pub fn build_engine(
                 .map_err(crate::applier::ApplyError::Invalid)?,
             _ => Vec::new(),
         },
+        // ED-18a step 2: the hybrid plane's kernel-owned
+        // WAN netdevs (edge_af_packet_wan_interfaces,
+        // passed by the Ansible unit); a malformed list
+        // fails loudly at startup. On the hybrid plane
+        // an empty list refuses at apply time.
+        af_packet_wan_interfaces: match std::env::var("REFLEXION_AF_PACKET_WAN_INTERFACES") {
+            Ok(text) if !text.trim().is_empty() => crate::afpacket::parse_wan_list(&text)
+                .map_err(crate::applier::ApplyError::Invalid)?,
+            _ => Vec::new(),
+        },
         ..TargetConfig::default()
     };
     let multilink = if dataplane.uses_vpp() {
