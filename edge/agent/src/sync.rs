@@ -88,6 +88,19 @@ pub trait PlanTarget: Send {
     fn router_stats(&mut self, _reset: bool) -> Result<crate::multilink::MultilinkStats, String> {
         Ok(crate::multilink::MultilinkStats::default())
     }
+    /// Cumulative interface/tunnel counters for the
+    /// statistics poll (F7), keyed by
+    /// [`crate::edge::StatInterface::snapshot_key`].
+    /// Devices that cannot be read are simply absent —
+    /// the poll reports zero deltas for them and keeps
+    /// their previous baseline. Targets without a
+    /// physical dataplane (the file target) report none.
+    fn interface_counters(
+        &mut self,
+        _wanted: &[crate::edge::StatInterface],
+    ) -> std::collections::BTreeMap<String, crate::stats::CounterSet> {
+        std::collections::BTreeMap::new()
+    }
 }
 
 /// A [`PlanTarget`] that persists the resulting plan text as
@@ -226,6 +239,16 @@ pub fn render_plan(plan: &EdgePlan) -> String {
             action,
             policy.cooldown_secs,
             policy.max_attempts
+        ));
+    }
+    out.push_str("# stat interfaces\n");
+    for entry in &plan.stat_interfaces {
+        out.push_str(&format!(
+            "stat-interface {} {} if {} source {}\n",
+            entry.key,
+            if entry.tunnel { "tunnel" } else { "interface" },
+            entry.device,
+            if entry.kernel { "kernel" } else { "vpp" }
         ));
     }
     out.push_str("# notes\n");
@@ -638,6 +661,17 @@ impl SyncEngine {
     pub fn router_stats(&self, reset: bool) -> Result<crate::multilink::MultilinkStats, String> {
         let mut target = self.target.lock().expect("sync target mutex");
         target.router_stats(reset)
+    }
+
+    /// Cumulative interface/tunnel counters for the
+    /// statistics poll (F7), collected through the
+    /// target.
+    pub fn interface_counters(
+        &self,
+        wanted: &[crate::edge::StatInterface],
+    ) -> std::collections::BTreeMap<String, crate::stats::CounterSet> {
+        let mut target = self.target.lock().expect("sync target mutex");
+        target.interface_counters(wanted)
     }
 }
 

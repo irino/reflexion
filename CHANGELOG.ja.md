@@ -264,6 +264,37 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Fixed
 
+- **実インタフェース／トンネル統計が端から端まで通る**
+  （agent＋backend＋frontend、パッチ90、Phase 6 発見事項
+  F7）：agent の `get-device-stats` 応答は全インタフェース
+  0 カウンタで `tunnel_stats` は空、backend 変換は報告値を
+  累積カウンタとして扱い（ワイヤ形状は期間デルタ）、
+  エントリに乗る healing／リンクモニタ／health 状態を
+  落とし、組織サマリーは running デバイス・トンネル
+  カウンタ・トラフィックを 0／空に固定していました。
+  現在は適用済み plan が報告対象インタフェース（`devId`
+  キー）とトンネル（トンネル番号キー）にカウンタを持つ
+  デバイスを記録し、agent は VPP カウンタを
+  `vppctl show interface` から、カーネルカウンタを
+  `/sys/class/net` 統計から読み、永続化した前回サンプル
+  とのデルタを報告し（デバイス再作成によるカウンタ
+  リセットは再作成以降のトラフィックを報告）、品質
+  モニタの新しい測定がある時はトンネルの
+  `status`/`rtt`/`drop_rate` を付けます。backend は
+  レートをデルタ／期間として保存し（`rx_bps`/`tx_bps`
+  は fork と同じくバイトレートのまま）、
+  healing/wan_monitoring/health を保存エントリに保持し、
+  healing とルータ状態をデバイスドキュメントへ、
+  トンネル status をトンネルドキュメントへミラーし、
+  サマリーは running デバイスを数え、アクティブ
+  トンネルを fork 方式（connected / notConnected /
+  pending / unknown）で分類し、月次トラフィックを
+  保存レートから積分します。フロントエンドはトンネル
+  分類、接続性ダッシュボードの healing 列、インタ
+  フェースの隣のトンネル byte/packet チャートを表示
+  します。単体・変換・contract テストのみで、VM 上の
+  実カウンタ増減は次 Phase 6 トランシェ、登録簿項目は
+  閉じません。
 - **DPDK の vfio-pci バインドが再起動を跨いで永続化**
   （Edge Ansible、パッチ88、Phase 6 発見事項 F2）：
   `dpdk_mode=vm-nic` のバインドは playbook 実行時の

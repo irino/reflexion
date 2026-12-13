@@ -40,6 +40,7 @@ pub mod protocol;
 pub mod realtarget;
 pub mod recovery;
 pub mod simulate;
+pub mod stats;
 pub mod sync;
 pub mod sysinfo;
 pub mod ui;

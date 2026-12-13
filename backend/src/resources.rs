@@ -244,12 +244,13 @@ pub async fn organization_summary(
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     let user = current_user(&state, &headers).await?;
+    let org_ids = read_org_ids(&state, &user).await;
     let mut devices = Vec::new();
-    for org_id in read_org_ids(&state, &user).await {
+    for org_id in &org_ids {
         devices.extend(
             state
                 .store
-                .list_devices(&org_id)
+                .list_devices(org_id)
                 .await
                 .map_err(internal_error)?,
         );
@@ -259,16 +260,183 @@ pub async fn organization_summary(
         .iter()
         .filter(|d| d.payload.get("isApproved").and_then(Value::as_bool) == Some(true))
         .count();
-    let connected = devices
+    let connected_ids: std::collections::HashSet<&str> = devices
         .iter()
         .filter(|d| d.payload.get("isConnected").and_then(Value::as_bool) == Some(true))
+        .map(|d| d.id.as_str())
+        .collect();
+    let connected = connected_ids.len();
+    // Running: the router state the statistics poll
+    // mirrors onto the device document
+    // (`deviceStatus.state`, F7) — the fork counts the
+    // same field. Before patch 90 this was a fixed 0.
+    let running = devices
+        .iter()
+        .filter(|d| {
+            d.payload
+                .get("deviceStatus")
+                .and_then(|status| status.get("state"))
+                .and_then(Value::as_str)
+                == Some("running")
+        })
         .count();
+    // Tunnels: the fork's classification over active
+    // tunnels — unknown when an endpoint device is not
+    // connected, pending while the tunnel is pending,
+    // connected when its reported status is `up`,
+    // notConnected otherwise. `warning` (this backend's
+    // older field name) carries the notConnected count.
+    let (mut t_connected, mut t_not_connected, mut t_pending, mut t_unknown) = (0, 0, 0, 0);
+    let mut t_total = 0usize;
+    for org_id in &org_ids {
+        let tunnels = state
+            .store
+            .list_docs("tunnels", org_id, "")
+            .await
+            .map_err(internal_error)?;
+        for tunnel in tunnels
+            .iter()
+            .filter(|t| t.payload.get("isActive").and_then(Value::as_bool) == Some(true))
+        {
+            t_total += 1;
+            let endpoint_id = |key: &str| -> Option<String> {
+                let value = tunnel.payload.get(key)?;
+                value
+                    .as_str()
+                    .or_else(|| value.get("_id").and_then(Value::as_str))
+                    .or_else(|| value.get("id").and_then(Value::as_str))
+                    .map(str::to_string)
+            };
+            let endpoints: Vec<String> = ["deviceA", "deviceB"]
+                .iter()
+                .filter_map(|key| endpoint_id(key))
+                .collect();
+            if endpoints
+                .iter()
+                .any(|id| !connected_ids.contains(id.as_str()))
+            {
+                t_unknown += 1;
+            } else if tunnel.payload.get("isPending").and_then(Value::as_bool) == Some(true) {
+                t_pending += 1;
+            } else if tunnel.payload.get("status").and_then(Value::as_str) == Some("up") {
+                t_connected += 1;
+            } else {
+                t_not_connected += 1;
+            }
+        }
+    }
+    // Traffic: monthly byte totals integrated from the
+    // stored per-interface rates (the golden master's
+    // `OrganizationTraffic` shape). Each entry's summed
+    // rx+tx byte rate is integrated over the gap to the
+    // next entry, capped at ten poll periods so a
+    // long-offline device does not accrue phantom
+    // traffic; the retention cap (1000 entries) bounds
+    // how far back this can see, so older months are
+    // absent rather than estimated.
+    let poll_secs = state.config.stats_poll_period().as_secs_f64();
+    let mut months: std::collections::BTreeMap<i64, (f64, std::collections::HashSet<String>)> =
+        std::collections::BTreeMap::new();
+    for org_id in &org_ids {
+        let docs = state
+            .store
+            .list_docs("devicestats", org_id, "")
+            .await
+            .map_err(internal_error)?;
+        for doc in &docs {
+            let Some(entries) = doc.payload.get("entries").and_then(Value::as_array) else {
+                continue;
+            };
+            for pair in entries.windows(2) {
+                let (entry, next) = (&pair[0], &pair[1]);
+                let (Some(time), Some(next_time)) = (
+                    entry.get("time").and_then(Value::as_i64),
+                    next.get("time").and_then(Value::as_i64),
+                ) else {
+                    continue;
+                };
+                let gap = (next_time - time) as f64;
+                if gap <= 0.0 {
+                    continue;
+                }
+                let rate: f64 = entry
+                    .get("stats")
+                    .and_then(Value::as_object)
+                    .map(|ifaces| {
+                        ifaces
+                            .values()
+                            .map(|counters| {
+                                counters
+                                    .get("rx_bps")
+                                    .and_then(Value::as_f64)
+                                    .unwrap_or(0.0)
+                                    + counters
+                                        .get("tx_bps")
+                                        .and_then(Value::as_f64)
+                                        .unwrap_or(0.0)
+                            })
+                            .sum()
+                    })
+                    .unwrap_or(0.0);
+                if rate <= 0.0 {
+                    continue;
+                }
+                let slot = months.entry(month_start_ms(time)).or_default();
+                slot.0 += rate * gap.min(poll_secs * 10.0);
+                slot.1.insert(doc.id.clone());
+            }
+        }
+    }
+    let traffic: Vec<Value> = months
+        .into_iter()
+        .map(|(month, (bytes, device_ids))| {
+            json!({
+                "month": month,
+                "bytes": bytes.round() as i64,
+                "deviceCount": device_ids.len(),
+            })
+        })
+        .collect();
     Ok(Json(json!({
-        "devices": { "connected": connected, "approved": approved, "running": 0, "warning": 0, "total": total },
-        "tunnels": { "connected": 0, "warning": 0, "unknown": 0, "total": 0 },
-        "traffic": [],
+        "devices": { "connected": connected, "approved": approved, "running": running, "warning": 0, "total": total },
+        "tunnels": {
+            "connected": t_connected,
+            "notConnected": t_not_connected,
+            "pending": t_pending,
+            "warning": t_not_connected,
+            "unknown": t_unknown,
+            "active": t_total,
+            "total": t_total,
+        },
+        "traffic": traffic,
     }))
     .into_response())
+}
+
+/// The UTC month start (unix milliseconds) containing
+/// `time` (unix seconds), for the summary's monthly
+/// traffic buckets. Civil-date conversion after Howard
+/// Hinnant's algorithm; no timezone database involved.
+fn month_start_ms(time: i64) -> i64 {
+    let days = time.div_euclid(86_400);
+    // Civil from days (epoch 1970-01-01).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    // Days from civil for (year, month, 1).
+    let y_adj = if month <= 2 { year - 1 } else { year };
+    let era = y_adj.div_euclid(400);
+    let yoe = y_adj.rem_euclid(400);
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    (era * 146_097 + doe - 719_468) * 86_400_000
 }
 
 /// `GET /api/organizations/{id}`.
@@ -1319,4 +1487,21 @@ pub async fn select_account(
         }
     }
     Ok(response)
+}
+
+#[cfg(test)]
+mod summary_tests {
+    use super::month_start_ms;
+
+    #[test]
+    fn month_start_buckets_utc_months() {
+        // 2026-12-13T09:00:00Z -> 2026-12-01T00:00:00Z.
+        assert_eq!(month_start_ms(1_797_145_200), 1_796_083_200_000);
+        // 2024-02-29T12:00:00Z (leap day) -> 2024-02-01.
+        assert_eq!(month_start_ms(1_709_208_000), 1_706_745_600_000);
+        // 1970-01-01T00:00:00Z -> itself.
+        assert_eq!(month_start_ms(0), 0);
+        // 2027-01-01T00:00:01Z -> 2027-01-01.
+        assert_eq!(month_start_ms(1_798_761_601), 1_798_761_600_000);
+    }
 }

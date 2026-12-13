@@ -833,26 +833,68 @@ fn handle_request_with_apps(
             request.ok(info)
         }
         (Some("agent"), Some("get-device-stats")) => {
-            // `stats` must always be present (possibly empty):
-            // the backend's updateUserDeviceStats calls
-            // Object.keys(entry.stats) unconditionally and the
-            // whole poll round fails without it (live-verified).
-            let mut stats = serde_json::Map::new();
-            for (_dev_id, name, _link) in channel_interfaces() {
-                stats.insert(
-                    name,
-                    json!({ "rx_bytes": 0, "rx_pkts": 0, "tx_bytes": 0, "tx_pkts": 0 }),
-                );
+            // Real counters (F7): the applied plan names
+            // each reported interface/tunnel and the
+            // device carrying its counters; the target
+            // reads them (VPP `show interface`, kernel
+            // sysfs) and the reply carries per-period
+            // deltas in the original's wire shape (see
+            // `crate::stats`). `stats` must always be
+            // present (possibly empty): the backend's
+            // updateUserDeviceStats calls
+            // Object.keys(entry.stats) unconditionally
+            // and the whole poll round fails without it
+            // (live-verified).
+            let state_dir = applier.state_dir();
+            let mut wanted = applier
+                .applied_state()
+                .ok()
+                .flatten()
+                .map(|state| state.plan.stat_interfaces)
+                .unwrap_or_default();
+            if wanted.is_empty() && !engine.dataplane().uses_vpp() {
+                // Nothing applied yet on a kernel-family
+                // plane: the physical inventory's kernel
+                // counters are still real and reportable,
+                // keyed by devId as the original keys
+                // them. (On VPP planes the NICs belong to
+                // VPP; without a plan there is no honest
+                // counter source, so the objects stay
+                // empty until the first sync.)
+                wanted = channel_interfaces()
+                    .into_iter()
+                    .filter(|(dev_id, _name, _link)| !dev_id.is_empty())
+                    .map(|(dev_id, name, _link)| crate::edge::StatInterface {
+                        key: dev_id,
+                        tunnel: false,
+                        device: name,
+                        kernel: true,
+                    })
+                    .collect();
             }
+            let current = engine.interface_counters(&wanted);
+            let previous = crate::stats::load_previous(state_dir);
+            let now = unix_now();
+            let quality = crate::monitor::load_quality_state(state_dir);
+            let (stats, tunnel_stats, next) =
+                crate::stats::build_stats_objects(&wanted, &current, &previous, &quality, now);
+            if let Err(err) = crate::stats::save_previous(state_dir, &next) {
+                eprintln!("statistics: {err}");
+            }
+            let period = crate::stats::sample_period_secs(
+                &previous,
+                now.saturating_mul(1000),
+                stats_period_secs,
+            );
             let mut entry = json!({
                 "ok": 1,
-                "period": stats_period_secs,
-                "utc": unix_now(),
+                "period": period,
+                "utc": now,
                 "running": applier.router_running(),
                 "state": if applier.router_running() { "running" } else { "stopped" },
                 "stats": stats,
                 "application_stats": apps.stats(),
-                "tunnel_stats": {},
+                "tunnel_stats": tunnel_stats,
             });
             // Link monitoring (ED-15): the monitor
             // thread's published state, in the
@@ -1419,9 +1461,144 @@ mod handler_tests {
         let entries = response.msg.message.as_array().unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0]["ok"], 1);
-        assert_eq!(entries[0]["period"], 30);
+        assert_eq!(entries[0]["period"], 30.0);
         assert!(entries[0]["utc"].as_u64().unwrap() > 0);
         assert_eq!(entries[0]["state"], "stopped");
+    }
+
+    #[test]
+    fn stats_poll_reports_real_counter_deltas() {
+        // F7: counters read through the target become
+        // per-period deltas keyed by devId / tunnel
+        // number; the first poll only baselines.
+        use crate::applier::{AppliedState, Applier};
+        use crate::edge::{ControlPlane, DataPlane, EdgePlan, StatInterface};
+        use crate::stats::CounterSet;
+        use crate::sync::PlanTarget;
+        use std::collections::{BTreeMap, HashMap};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct CounterTarget(Arc<Mutex<BTreeMap<String, CounterSet>>>);
+        impl PlanTarget for CounterTarget {
+            fn interface_names(&mut self, _dev_ids: &[String]) -> HashMap<String, String> {
+                HashMap::new()
+            }
+            fn apply_full(&mut self, _plan: &EdgePlan) -> Result<(), String> {
+                Ok(())
+            }
+            fn apply_delta(
+                &mut self,
+                _apply: &EdgePlan,
+                _retract: &EdgePlan,
+                _resulting: &EdgePlan,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+            fn interface_counters(
+                &mut self,
+                _wanted: &[StatInterface],
+            ) -> BTreeMap<String, CounterSet> {
+                self.0.lock().unwrap().clone()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let counters = Arc::new(Mutex::new(BTreeMap::from([
+            (
+                "stats:pci:0000:00:08.0".to_string(),
+                CounterSet {
+                    rx_bytes: 1000,
+                    rx_pkts: 10,
+                    tx_bytes: 2000,
+                    tx_pkts: 20,
+                },
+            ),
+            (
+                "tunnel:1".to_string(),
+                CounterSet {
+                    rx_bytes: 500,
+                    rx_pkts: 5,
+                    tx_bytes: 600,
+                    tx_pkts: 6,
+                },
+            ),
+        ])));
+        let engine = SyncEngine::with_options_and_target(
+            dir.path(),
+            ControlPlane::Frr,
+            DataPlane::Kernel,
+            Box::new(CounterTarget(counters.clone())),
+        )
+        .unwrap();
+        let plan = EdgePlan {
+            stat_interfaces: vec![
+                StatInterface {
+                    key: "pci:0000:00:08.0".to_string(),
+                    tunnel: false,
+                    device: "enp0s8".to_string(),
+                    kernel: true,
+                },
+                StatInterface {
+                    key: "1".to_string(),
+                    tunnel: true,
+                    device: "fwvx1".to_string(),
+                    kernel: true,
+                },
+            ],
+            ..EdgePlan::default()
+        };
+        Applier::new(dir.path())
+            .unwrap()
+            .save_applied(&AppliedState {
+                requests: Vec::new(),
+                plan,
+                failed: false,
+                multilink: Default::default(),
+            })
+            .unwrap();
+        let stats = |engine: &SyncEngine| {
+            handle_request(
+                &request(json!({ "entity": "agent", "message": "get-device-stats" })),
+                engine,
+                30,
+            )
+            .msg
+            .message[0]
+                .clone()
+        };
+        // First poll: baselines only, zero deltas, but
+        // the keys are present in the original's keying.
+        let entry = stats(&engine);
+        assert_eq!(entry["stats"]["pci:0000:00:08.0"]["rx_bytes"], json!(0));
+        assert_eq!(entry["tunnel_stats"]["1"]["rx_bytes"], json!(0));
+        // Traffic moves; the second poll reports deltas.
+        {
+            let mut map = counters.lock().unwrap();
+            map.insert(
+                "stats:pci:0000:00:08.0".to_string(),
+                CounterSet {
+                    rx_bytes: 4000,
+                    rx_pkts: 40,
+                    tx_bytes: 8000,
+                    tx_pkts: 80,
+                },
+            );
+            map.insert(
+                "tunnel:1".to_string(),
+                CounterSet {
+                    rx_bytes: 3500,
+                    rx_pkts: 35,
+                    tx_bytes: 6600,
+                    tx_pkts: 66,
+                },
+            );
+        }
+        let entry = stats(&engine);
+        assert_eq!(entry["stats"]["pci:0000:00:08.0"]["rx_bytes"], json!(3000));
+        assert_eq!(entry["stats"]["pci:0000:00:08.0"]["tx_pkts"], json!(60));
+        assert_eq!(entry["tunnel_stats"]["1"]["rx_bytes"], json!(3000));
+        assert_eq!(entry["tunnel_stats"]["1"]["tx_bytes"], json!(6000));
     }
 
     #[test]

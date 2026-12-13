@@ -411,8 +411,57 @@ pub struct EdgePlan {
     /// the host or the dataplane.
     #[serde(default)]
     pub healing_policies: Vec<HealingPolicy>,
+    /// The devices whose counters the statistics poll
+    /// reports (F7): one entry per physical interface
+    /// (keyed by backend `devId`) and per tunnel (keyed
+    /// by tunnel number), naming the dataplane device to
+    /// read. Derived in `finish` from the set's
+    /// interfaces and tunnels; converged with the plan
+    /// like every other section — it programs nothing.
+    #[serde(default)]
+    pub stat_interfaces: Vec<StatInterface>,
     /// Notes for the operator / applier.
     pub notes: Vec<String>,
+}
+
+/// One counter source for the statistics poll (F7): the
+/// wire key the backend stores the entry under, and the
+/// dataplane device whose cumulative counters feed it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StatInterface {
+    /// The wire key: the backend `devId` for a physical
+    /// interface, the tunnel number (decimal) for a
+    /// tunnel — the original agent's keying
+    /// (`fwstats.py`).
+    pub key: String,
+    /// Whether this entry is a tunnel (reported under
+    /// `tunnel_stats`, with quality fields when measured)
+    /// rather than a physical interface (`stats`).
+    pub tunnel: bool,
+    /// The dataplane device to read: the VPP interface
+    /// name on VPP data planes (`vxlan_tunnel<N>` for a
+    /// tunnel), the kernel device name on kernel-family
+    /// planes (`fwvx<N>` / `fwg<N>` for a tunnel) and for
+    /// kernel-owned devices.
+    pub device: String,
+    /// Whether the counters live in the kernel
+    /// (`/sys/class/net/<device>/statistics`) rather than
+    /// in VPP (`vppctl show interface`).
+    pub kernel: bool,
+}
+
+impl StatInterface {
+    /// The key under which the previous-sample snapshot
+    /// persists this entry's cumulative counters
+    /// (`crate::stats`); the prefix keeps a tunnel number
+    /// from colliding with an interface key.
+    pub fn snapshot_key(&self) -> String {
+        if self.tunnel {
+            format!("tunnel:{}", self.key)
+        } else {
+            format!("stats:{}", self.key)
+        }
+    }
 }
 
 /// Why a request set could not be translated.
@@ -5966,6 +6015,34 @@ impl Translator {
         let link_monitors = std::mem::take(&mut self.link_monitors);
         let monitored_links = std::mem::take(&mut self.monitored_links);
         let healing_policies = std::mem::take(&mut self.healing_policies);
+        // Statistics counter sources (F7): every physical
+        // interface keyed by devId and every tunnel keyed
+        // by tunnel number, naming the device that
+        // carries its counters on this data plane. Edge
+        // loopbacks are skipped — the original's stats
+        // likewise excluded loopback interfaces, and a
+        // logical interface's counters would double-count
+        // the physical path under it.
+        let mut stat_interfaces: Vec<StatInterface> = Vec::new();
+        for iface in &self.ifaces {
+            if iface.edge_loopback {
+                continue;
+            }
+            stat_interfaces.push(StatInterface {
+                key: iface.dev_id.clone(),
+                tunnel: false,
+                device: iface.resolved_name.clone(),
+                kernel: iface.kernel_owned || !self.dataplane.uses_vpp(),
+            });
+        }
+        for tunnel in &self.tunnels {
+            stat_interfaces.push(StatInterface {
+                key: tunnel.id.to_string(),
+                tunnel: true,
+                device: tunnel.vxlan.clone(),
+                kernel: !self.dataplane.uses_vpp(),
+            });
+        }
         for link in &monitored_links {
             if let Some(id) = &link.monitor_id {
                 if !link_monitors.iter().any(|def| &def.id == id) {
@@ -6340,6 +6417,7 @@ impl Translator {
                 link_monitors,
                 monitored_links,
                 healing_policies,
+                stat_interfaces,
                 notes,
             };
         }
@@ -6403,6 +6481,7 @@ impl Translator {
             link_monitors,
             monitored_links,
             healing_policies,
+            stat_interfaces,
             notes,
         }
     }
@@ -7910,6 +7989,69 @@ mod tests {
                 "set interface state vxlan_tunnel0 up",
                 "set interface l2 bridge loop0 1 bvi",
                 "set interface l2 bridge vxlan_tunnel0 1",
+            ]
+        );
+    }
+
+    #[test]
+    fn stat_interfaces_name_counter_sources_per_plane() {
+        // F7: the plan records which device carries each
+        // reported interface/tunnel counter, keyed the
+        // original's way (devId / tunnel number).
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": "pci:0000:00:08.0", "deviceType": "dpdk", "type": "WAN",
+                "dhcp": "no", "addr": "203.0.113.2/30", "addr6": ""
+            }}),
+            json!({"entity": "agent", "message": "add-tunnel", "params": {
+                "tunnel-id": 1, "encryption-mode": "none",
+                "src": "203.0.113.2", "dst": "198.51.100.2",
+                "loopback-iface": {"addr": "10.100.0.2/31", "mac": "02:00:27:fd:00:02",
+                    "mtu": 1500, "routing": "ospf"}
+            }}),
+        ];
+        let plan = translate(&requests, &names()).unwrap();
+        assert_eq!(
+            plan.stat_interfaces,
+            vec![
+                StatInterface {
+                    key: "pci:0000:00:08.0".to_string(),
+                    tunnel: false,
+                    device: "GigabitEthernet0/8/0".to_string(),
+                    kernel: false,
+                },
+                StatInterface {
+                    key: "1".to_string(),
+                    tunnel: true,
+                    device: "vxlan_tunnel0".to_string(),
+                    kernel: false,
+                },
+            ]
+        );
+        // Kernel plane: same keys, kernel devices.
+        let kernel_names = HashMap::from([("pci:0000:00:08.0".to_string(), "enp0s8".to_string())]);
+        let plan = translate_with_options(
+            &requests,
+            &kernel_names,
+            ControlPlane::Frr,
+            DataPlane::Kernel,
+        )
+        .unwrap();
+        assert_eq!(
+            plan.stat_interfaces,
+            vec![
+                StatInterface {
+                    key: "pci:0000:00:08.0".to_string(),
+                    tunnel: false,
+                    device: "enp0s8".to_string(),
+                    kernel: true,
+                },
+                StatInterface {
+                    key: "1".to_string(),
+                    tunnel: true,
+                    device: "fwvx1".to_string(),
+                    kernel: true,
+                },
             ]
         );
     }

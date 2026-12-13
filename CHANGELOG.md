@@ -280,6 +280,40 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **Real interface and tunnel statistics end to end**
+  (agent + backend + frontend, patch 90, Phase 6 finding
+  F7): the agent's `get-device-stats` reply carried zero
+  counters for every interface and an empty
+  `tunnel_stats`, the backend conversion treated the
+  reported values as cumulative counters (the wire shape
+  is per-period deltas) and dropped the healing /
+  link-monitor / health state riding the entry, and the
+  organization summary hard-coded running devices,
+  tunnel counters and traffic to zero/empty. Now the
+  applied plan records each reported interface (keyed by
+  `devId`) and tunnel (keyed by tunnel number) with the
+  device carrying its counters; the agent reads VPP
+  counters from `vppctl show interface` and kernel
+  counters from `/sys/class/net` statistics, reports
+  deltas against a persisted previous sample (counter
+  resets after device recreation report the traffic
+  since recreation), and attaches tunnel
+  `status`/`rtt`/`drop_rate` when the quality monitor
+  has a fresh measurement. The backend stores rates as
+  delta / period (`rx_bps`/`tx_bps` remain byte rates,
+  as in the fork), retains healing/wan_monitoring/health
+  in the stored entry, mirrors healing and router state
+  onto the device document and tunnel status onto the
+  tunnel document, and the summary counts running
+  devices, classifies active tunnels the fork's way
+  (connected / notConnected / pending / unknown), and
+  integrates monthly traffic from the stored rates. The
+  frontend shows the tunnel classification, a healing
+  column on the connectivity dashboard, and tunnel
+  byte/packet charts beside the interface ones. Unit,
+  conversion, and contract tests only: live counter
+  movement on the VM is the next Phase 6 tranche, and no
+  register item closes.
 - **DPDK vfio-pci binding persists across reboot** (Edge
   Ansible, patch 88, Phase 6 finding F2): `dpdk_mode=vm-nic`
   binding existed only as playbook runtime actions (modprobe

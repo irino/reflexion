@@ -301,6 +301,32 @@ pub fn internet_access(device: &Value) -> Option<bool> {
     seen.then_some(false)
 }
 
+/// A one-line healing summary from a device document's
+/// mirrored `healing` state (ED-17, retained by the
+/// backend's statistics conversion since patch 90):
+/// how many policies the engine tracks and what its
+/// most recent audit event did. `None` when the device
+/// has never reported healing state — presented as
+/// unknown, never as "healthy".
+pub fn healing_summary(device: &Value) -> Option<String> {
+    let healing = device.get("healing")?;
+    let policies = healing
+        .get("policies")
+        .and_then(Value::as_object)
+        .map(|policies| policies.len())
+        .unwrap_or(0);
+    let events = healing.get("events").and_then(Value::as_array);
+    let last = events.and_then(|events| events.last());
+    Some(match last {
+        Some(event) => {
+            let action = event.get("action").and_then(Value::as_str).unwrap_or("?");
+            let outcome = event.get("outcome").and_then(Value::as_str).unwrap_or("?");
+            format!("{policies} policies; last {action}: {outcome}")
+        }
+        None => format!("{policies} policies; no actions yet"),
+    })
+}
+
 /// A tunnel endpoint's display name from its free-form endpoint
 /// document: the embedded device name when present, else the
 /// endpoint's identifier, else an em dash.
@@ -491,6 +517,25 @@ mod tests {
         assert_eq!(
             internet_access(&json!({"interfaces": [{"internetAccess": ""}]})),
             None
+        );
+    }
+
+    #[test]
+    fn healing_summary_reads_mirrored_state() {
+        assert_eq!(healing_summary(&json!({})), None);
+        assert_eq!(
+            healing_summary(&json!({"healing": {"policies": {}, "events": []}})),
+            Some("0 policies; no actions yet".to_string())
+        );
+        assert_eq!(
+            healing_summary(&json!({"healing": {
+                "policies": {"p1": {}, "p2": {}},
+                "events": [
+                    {"action": "report", "outcome": "recorded"},
+                    {"action": "restart-tunnel", "outcome": "restarted"},
+                ],
+            }})),
+            Some("2 policies; last restart-tunnel: restarted".to_string())
         );
     }
 

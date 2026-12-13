@@ -1907,6 +1907,9 @@ pub struct TargetConfig {
     /// unit passes `edge_mgmt_interface` through
     /// `REFLEXION_MANAGEMENT_INTERFACE` when designated.
     pub management_interface: Option<String>,
+    /// The sysfs net class root kernel counter reads
+    /// (F7) and inventory probes use.
+    pub sys_class_net: PathBuf,
 }
 
 impl Default for TargetConfig {
@@ -1923,6 +1926,7 @@ impl Default for TargetConfig {
             swanctl: PathBuf::from("swanctl"),
             swanctl_config_path: PathBuf::from(SWANCTL_CONF_PATH),
             management_interface: None,
+            sys_class_net: PathBuf::from("/sys/class/net"),
         }
     }
 }
@@ -4674,6 +4678,47 @@ impl PlanTarget for RealTarget {
             Some(target) => target.collect_stats(reset),
             None => Ok(crate::multilink::MultilinkStats::default()),
         }
+    }
+
+    fn interface_counters(
+        &mut self,
+        wanted: &[crate::edge::StatInterface],
+    ) -> std::collections::BTreeMap<String, crate::stats::CounterSet> {
+        // Kernel-sourced entries read sysfs directly;
+        // VPP-sourced entries share one `show interface`
+        // run (the original's counter source). A failed
+        // vppctl run leaves the VPP entries absent — zero
+        // deltas this sample, baselines kept — rather
+        // than failing the statistics poll.
+        let mut out = std::collections::BTreeMap::new();
+        let mut vpp_counters: Option<std::collections::BTreeMap<String, crate::stats::CounterSet>> =
+            None;
+        for entry in wanted {
+            if entry.kernel {
+                if let Some(counters) =
+                    crate::stats::read_sysfs_counters(&self.cfg.sys_class_net, &entry.device)
+                {
+                    out.insert(entry.snapshot_key(), counters);
+                }
+                continue;
+            }
+            if vpp_counters.is_none() {
+                let vppctl = self.cfg.vppctl.display().to_string();
+                let socket = self.cfg.vpp_cli_socket.display().to_string();
+                vpp_counters = Some(
+                    match self.run(&[&vppctl, "-s", &socket, "show interface"]) {
+                        Ok(output) if output.success => {
+                            crate::stats::parse_show_interface(&output.stdout)
+                        }
+                        _ => std::collections::BTreeMap::new(),
+                    },
+                );
+            }
+            if let Some(counters) = vpp_counters.as_ref().and_then(|all| all.get(&entry.device)) {
+                out.insert(entry.snapshot_key(), *counters);
+            }
+        }
+        out
     }
 }
 

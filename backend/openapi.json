@@ -243,7 +243,7 @@
             "type": "integer"
           },
           "running": {
-            "description": "Devices reported running (not tracked by this\nbackend; always 0).",
+            "description": "Devices whose router the statistics poll last\nreported running (`deviceStatus.state`).",
             "format": "int64",
             "minimum": 0,
             "type": "integer"
@@ -255,7 +255,7 @@
             "type": "integer"
           },
           "warning": {
-            "description": "Devices in warning state (not tracked; always 0).",
+            "description": "Devices in warning state (the fork model has no\ndevice warning state; always 0, kept for shape\ncompatibility).",
             "format": "int64",
             "minimum": 0,
             "type": "integer"
@@ -278,7 +278,7 @@
             "description": "Device counters."
           },
           "traffic": {
-            "description": "Traffic series (this backend reports none).",
+            "description": "Monthly traffic totals integrated from the\nstored statistics rates (`month` start in unix\nmilliseconds, `bytes`, `deviceCount`).",
             "items": {},
             "type": "array"
           },
@@ -295,28 +295,46 @@
         "type": "object"
       },
       "OrganizationSummaryTunnels": {
-        "description": "Tunnel counters in the organization summary.",
+        "description": "Tunnel counters in the organization summary: the\nfork's classification over active tunnels.",
         "properties": {
+          "active": {
+            "description": "Active tunnels (equals `total`: inactive tunnels\nare not counted).",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "connected": {
-            "description": "Connected tunnels (not tracked by this backend;\nalways 0).",
+            "description": "Active tunnels whose endpoints are connected,\nnot pending, and reported `up`.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "notConnected": {
+            "description": "Active tunnels with connected endpoints that are\nnot pending and not reported `up`.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "pending": {
+            "description": "Active tunnels still pending with connected\nendpoints.",
             "format": "int64",
             "minimum": 0,
             "type": "integer"
           },
           "total": {
-            "description": "Total tunnels (not tracked; always 0).",
+            "description": "Total active tunnels.",
             "format": "int64",
             "minimum": 0,
             "type": "integer"
           },
           "unknown": {
-            "description": "Tunnels in unknown state (not tracked; always 0).",
+            "description": "Active tunnels with a disconnected endpoint.",
             "format": "int64",
             "minimum": 0,
             "type": "integer"
           },
           "warning": {
-            "description": "Tunnels in warning state (not tracked; always 0).",
+            "description": "The notConnected count under this backend's\nolder field name.",
             "format": "int64",
             "minimum": 0,
             "type": "integer"
@@ -324,8 +342,11 @@
         },
         "required": [
           "connected",
+          "notConnected",
+          "pending",
           "warning",
           "unknown",
+          "active",
           "total"
         ],
         "type": "object"

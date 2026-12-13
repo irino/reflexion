@@ -288,8 +288,31 @@ drop-in, management-interface and absent-device
 refusals naming the device, teardown removing the
 persistence before unbinding). That completes the
 F1–F6 fix queue; F7 (tunnel statistics) remains.
-No sub-entry passes; count stays 21 parents — live
-re-validation including the P6-02a reboot leg is the
+Patch 90 (2026-12-13) then fixed finding F7 in code,
+completing the fix queue: the agent reports real
+per-interface (devId-keyed) and per-tunnel
+(number-keyed) counter deltas — VPP from
+`vppctl show interface`, kernel-family and
+kernel-owned devices from sysfs statistics, the plan
+naming each counter's device, deltas against a
+persisted previous sample, tunnel status/rtt/drop
+from fresh quality measurements — the backend
+conversion divides deltas by the sample period (the
+wire shape; it previously diffed successive raw
+entries as if cumulative), retains
+healing/wan_monitoring/health in the stored entry,
+mirrors healing and router state onto the device
+document and tunnel status onto the tunnel document,
+and the organization summary counts running devices,
+classifies active tunnels the fork's way, and
+integrates monthly traffic from stored rates (all
+previously fixed at zero/empty); the frontend shows
+the classification, a healing column, and tunnel
+traffic charts. Verified by agent stats/conversion
+tests, backend conversion and contract tests, and the
+frontend gate. No sub-entry passes; count stays 21
+parents — live re-validation of F1–F7, including the
+P6-02a reboot leg and live counter movement, is the
 next tranche.
 
 ---

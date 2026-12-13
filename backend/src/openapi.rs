@@ -105,26 +105,40 @@ pub struct OrganizationSummaryDevices {
     pub connected: u64,
     /// Approved devices.
     pub approved: u64,
-    /// Devices reported running (not tracked by this
-    /// backend; always 0).
+    /// Devices whose router the statistics poll last
+    /// reported running (`deviceStatus.state`).
     pub running: u64,
-    /// Devices in warning state (not tracked; always 0).
+    /// Devices in warning state (the fork model has no
+    /// device warning state; always 0, kept for shape
+    /// compatibility).
     pub warning: u64,
     /// Total devices across the caller's organizations.
     pub total: u64,
 }
 
-/// Tunnel counters in the organization summary.
+/// Tunnel counters in the organization summary: the
+/// fork's classification over active tunnels.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct OrganizationSummaryTunnels {
-    /// Connected tunnels (not tracked by this backend;
-    /// always 0).
+    /// Active tunnels whose endpoints are connected,
+    /// not pending, and reported `up`.
     pub connected: u64,
-    /// Tunnels in warning state (not tracked; always 0).
+    /// Active tunnels with connected endpoints that are
+    /// not pending and not reported `up`.
+    #[serde(rename = "notConnected")]
+    pub not_connected: u64,
+    /// Active tunnels still pending with connected
+    /// endpoints.
+    pub pending: u64,
+    /// The notConnected count under this backend's
+    /// older field name.
     pub warning: u64,
-    /// Tunnels in unknown state (not tracked; always 0).
+    /// Active tunnels with a disconnected endpoint.
     pub unknown: u64,
-    /// Total tunnels (not tracked; always 0).
+    /// Active tunnels (equals `total`: inactive tunnels
+    /// are not counted).
+    pub active: u64,
+    /// Total active tunnels.
     pub total: u64,
 }
 
@@ -135,7 +149,9 @@ pub struct OrganizationSummaryResponse {
     pub devices: OrganizationSummaryDevices,
     /// Tunnel counters.
     pub tunnels: OrganizationSummaryTunnels,
-    /// Traffic series (this backend reports none).
+    /// Monthly traffic totals integrated from the
+    /// stored statistics rates (`month` start in unix
+    /// milliseconds, `bytes`, `deviceCount`).
     pub traffic: Vec<Value>,
 }
 

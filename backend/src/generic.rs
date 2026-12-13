@@ -2792,11 +2792,21 @@ pub async fn device_recovery_info(
 const STATS_COLLECTION: &str = "devicestats";
 const CACHE_COLLECTION: &str = "devicecache";
 
-/// One counter's rate against the previous raw entry.
-fn stat_rate(current: f64, previous: Option<f64>, period: f64) -> f64 {
-    match previous {
-        Some(prev) if period > 0.0 => (current - prev) / period,
-        _ => 0.0,
+/// One counter delta's rate: the agent reports
+/// per-period deltas (`rx_bytes` is the bytes moved
+/// during `period`, the original agent's wire shape),
+/// and the stored rate is delta / period — the fork
+/// backend's conversion (`periodic/deviceStatus.js`).
+/// `rx_bps`/`tx_bps` are therefore *byte* rates despite
+/// the name; the fork aggregates them as
+/// `totalBytesPerSecond` and the frontend labels them
+/// B/s. The names are wire compatibility, not units to
+/// "fix" silently.
+fn stat_rate(delta: f64, period: f64) -> f64 {
+    if period > 0.0 && delta.is_finite() {
+        delta / period
+    } else {
+        0.0
     }
 }
 
@@ -2804,11 +2814,16 @@ fn counter(counters: &Value, key: &str) -> f64 {
     counters.get(key).and_then(Value::as_f64).unwrap_or(0.0)
 }
 
-/// Converts raw agent statistics entries to the stored form
-/// (per-interface rates, the fork's DeviceStatus field
+/// Converts raw agent statistics entries to the stored
+/// form (per-interface and per-tunnel rates from the
+/// reported deltas, the fork's DeviceStatus field
 /// mapping; interface keys carry `:` instead of `.`).
-fn convert_stats_entries(raw: &[Value], previous: Option<&Value>) -> Vec<Value> {
-    let mut prev = previous.cloned();
+/// The entry-level state the agent rides on the poll —
+/// `healing` (ED-17), `wan_monitoring` (ED-15) and
+/// `health` — is retained verbatim: before patch 90 the
+/// conversion dropped it, so no API read could carry
+/// the healing state (the FE-05 caveat).
+fn convert_stats_entries(raw: &[Value]) -> Vec<Value> {
     let mut converted = Vec::new();
     for entry in raw {
         let time = entry.get("utc").and_then(Value::as_i64).unwrap_or(0);
@@ -2816,43 +2831,25 @@ fn convert_stats_entries(raw: &[Value], previous: Option<&Value>) -> Vec<Value> 
             .get("period")
             .and_then(Value::as_f64)
             .filter(|p| *p > 0.0)
-            .unwrap_or_else(|| {
-                prev.as_ref()
-                    .and_then(|p| p.get("utc"))
-                    .and_then(Value::as_i64)
-                    .map(|t| (time - t) as f64)
-                    .unwrap_or(0.0)
-            });
-        let rates = |current: &Value, previous_set: Option<&Value>| {
+            .unwrap_or(0.0);
+        let rates = |counters: &Value| {
             json!({
-                "rx_bps": stat_rate(counter(current, "rx_bytes"),
-                    previous_set.map(|c| counter(c, "rx_bytes")), period),
-                "tx_bps": stat_rate(counter(current, "tx_bytes"),
-                    previous_set.map(|c| counter(c, "tx_bytes")), period),
-                "rx_pps": stat_rate(counter(current, "rx_pkts"),
-                    previous_set.map(|c| counter(c, "rx_pkts")), period),
-                "tx_pps": stat_rate(counter(current, "tx_pkts"),
-                    previous_set.map(|c| counter(c, "tx_pkts")), period),
+                "rx_bps": stat_rate(counter(counters, "rx_bytes"), period),
+                "tx_bps": stat_rate(counter(counters, "tx_bytes"), period),
+                "rx_pps": stat_rate(counter(counters, "rx_pkts"), period),
+                "tx_pps": stat_rate(counter(counters, "tx_pkts"), period),
             })
         };
         let mut stats = serde_json::Map::new();
         if let Some(ifaces) = entry.get("stats").and_then(Value::as_object) {
             for (name, counters) in ifaces {
-                let prev_counters = prev
-                    .as_ref()
-                    .and_then(|p| p.get("stats"))
-                    .and_then(|set| set.get(name));
-                stats.insert(name.replace('.', ":"), rates(counters, prev_counters));
+                stats.insert(name.replace('.', ":"), rates(counters));
             }
         }
         let mut tunnels = serde_json::Map::new();
         if let Some(tuns) = entry.get("tunnel_stats").and_then(Value::as_object) {
             for (name, counters) in tuns {
-                let prev_counters = prev
-                    .as_ref()
-                    .and_then(|p| p.get("tunnel_stats"))
-                    .and_then(|set| set.get(name));
-                let mut row = rates(counters, prev_counters);
+                let mut row = rates(counters);
                 if let Some(obj) = row.as_object_mut() {
                     for key in ["status", "rtt", "drop_rate"] {
                         if let Some(value) = counters.get(key) {
@@ -2863,8 +2860,13 @@ fn convert_stats_entries(raw: &[Value], previous: Option<&Value>) -> Vec<Value> 
                 tunnels.insert(name.clone(), row);
             }
         }
-        converted.push(json!({ "time": time, "stats": stats, "tunnels": tunnels }));
-        prev = Some(entry.clone());
+        let mut stored = json!({ "time": time, "stats": stats, "tunnels": tunnels });
+        for key in ["healing", "wan_monitoring", "health"] {
+            if let Some(value) = entry.get(key) {
+                stored[key] = value.clone();
+            }
+        }
+        converted.push(stored);
     }
     converted
 }
@@ -2908,37 +2910,112 @@ pub(crate) async fn store_device_stats(
         .await
         .ok()
         .flatten();
-    let (mut entries, last_raw) = match &existing {
-        Some(doc) => (
-            doc.payload
-                .get("entries")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default(),
-            doc.payload.get("lastRaw").cloned(),
-        ),
-        None => (Vec::new(), None),
+    let mut entries = match &existing {
+        Some(doc) => doc
+            .payload
+            .get("entries")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+        None => Vec::new(),
     };
-    // OP-09: the agent's self-upgrade audit record rides
-    // the stats entry; mirror the latest one onto the
-    // device document so the outcome (committed, refused,
-    // rolled back) is visible on the device read, not only
-    // in raw statistics.
-    if let Some(upgrade) = raw_entries
-        .last()
-        .and_then(|entry| entry.get("upgrade"))
-        .cloned()
-    {
+    // State riding the stats entry is mirrored onto the
+    // device document so device reads (and the
+    // organization summary) carry it without opening the
+    // statistics history: the OP-09 self-upgrade audit
+    // record, the ED-17 healing state, and the router
+    // running state (`deviceStatus.state`, the fork's
+    // field the summary counts as running devices).
+    if let Some(latest) = raw_entries.last() {
         if let Ok(Some(mut device)) = state.store.get_device(&device.id).await {
-            if device.payload.get("upgrade") != Some(&upgrade) {
-                if let Some(obj) = device.payload.as_object_mut() {
-                    obj.insert("upgrade".to_string(), upgrade);
+            let mut changed = false;
+            if let Some(obj) = device.payload.as_object_mut() {
+                for key in ["upgrade", "healing"] {
+                    if let Some(value) = latest.get(key) {
+                        if obj.get(key) != Some(value) {
+                            obj.insert(key.to_string(), value.clone());
+                            changed = true;
+                        }
+                    }
                 }
+                let running = latest
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| {
+                        latest
+                            .get("running")
+                            .and_then(Value::as_bool)
+                            .map(|running| if running { "running" } else { "stopped" }.to_string())
+                    });
+                if let Some(running) = running {
+                    let status = obj
+                        .entry("deviceStatus".to_string())
+                        .or_insert_with(|| json!({}));
+                    if status.get("state").and_then(Value::as_str) != Some(running.as_str()) {
+                        status["state"] = json!(running);
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
                 let _ = state.store.update_device(&device).await;
             }
         }
+        // Tunnel status (F7): the agent's per-tunnel
+        // `status` report lands on the tunnel document
+        // (the fork keeps it in memory and classifies
+        // the summary from the document's `status`;
+        // writing the report through is the durable
+        // equivalent). Only tunnels this device
+        // endpoints are touched, matched by tunnel
+        // number within the organization.
+        if let Some(tunnels) = latest.get("tunnel_stats").and_then(Value::as_object) {
+            let reported: Vec<(i64, String)> = tunnels
+                .iter()
+                .filter_map(|(num, row)| {
+                    Some((
+                        num.parse::<i64>().ok()?,
+                        row.get("status")?.as_str()?.to_string(),
+                    ))
+                })
+                .collect();
+            if !reported.is_empty() {
+                if let Ok(docs) = state.store.list_docs("tunnels", &device.org_id, "").await {
+                    for mut doc in docs {
+                        let Some(num) = doc.payload.get("num").and_then(Value::as_i64) else {
+                            continue;
+                        };
+                        let Some((_, status)) = reported
+                            .iter()
+                            .find(|(reported_num, _)| *reported_num == num)
+                        else {
+                            continue;
+                        };
+                        let endpoints = [doc.payload.get("deviceA"), doc.payload.get("deviceB")];
+                        let mine = endpoints.iter().any(|endpoint| {
+                            endpoint
+                                .and_then(|value| {
+                                    value
+                                        .as_str()
+                                        .or_else(|| value.get("_id").and_then(Value::as_str))
+                                        .or_else(|| value.get("id").and_then(Value::as_str))
+                                })
+                                .is_some_and(|id| id == device.id)
+                        });
+                        if mine
+                            && doc.payload.get("status").and_then(Value::as_str)
+                                != Some(status.as_str())
+                        {
+                            doc.payload["status"] = json!(status);
+                            let _ = state.store.replace_doc(&doc).await;
+                        }
+                    }
+                }
+            }
+        }
     }
-    entries.extend(convert_stats_entries(raw_entries, last_raw.as_ref()));
+    entries.extend(convert_stats_entries(raw_entries));
     if entries.len() > 1000 {
         entries.drain(0..entries.len() - 1000);
     }
@@ -3498,4 +3575,65 @@ pub async fn delete_devices_bulk(
             .map_err(internal_error)?;
     }
     Ok(StatusCode::OK.into_response())
+}
+
+#[cfg(test)]
+mod stats_conversion_tests {
+    use super::*;
+
+    #[test]
+    fn deltas_become_rates_and_entry_state_is_retained() {
+        // F7: the agent reports per-period deltas; the
+        // stored rates are delta / period (byte rates in
+        // the `rx_bps` fields), tunnel quality fields
+        // ride along, and healing/wan_monitoring/health
+        // are retained instead of dropped.
+        let raw = vec![json!({
+            "utc": 1_700_000_000,
+            "period": 30.0,
+            "stats": {
+                "pci:0000:00:08.0": {
+                    "rx_bytes": 3000, "rx_pkts": 30,
+                    "tx_bytes": 6000, "tx_pkts": 60,
+                }
+            },
+            "tunnel_stats": {
+                "1": {
+                    "rx_bytes": 1500, "rx_pkts": 15,
+                    "tx_bytes": 3000, "tx_pkts": 30,
+                    "status": "up", "rtt": 12.0, "drop_rate": 2.5,
+                }
+            },
+            "healing": { "policies": { "p1": { "attempts": 1 } }, "events": [] },
+            "wan_monitoring": { "pci:0000:00:08.0": { "connected": true } },
+            "health": { "cpu": 10 },
+        })];
+        let converted = convert_stats_entries(&raw);
+        assert_eq!(converted.len(), 1);
+        let entry = &converted[0];
+        assert_eq!(entry["time"], json!(1_700_000_000));
+        assert_eq!(entry["stats"]["pci:0000:00:08:0"]["rx_bps"], json!(100.0));
+        assert_eq!(entry["stats"]["pci:0000:00:08:0"]["tx_pps"], json!(2.0));
+        assert_eq!(entry["tunnels"]["1"]["rx_bps"], json!(50.0));
+        assert_eq!(entry["tunnels"]["1"]["status"], json!("up"));
+        assert_eq!(entry["tunnels"]["1"]["rtt"], json!(12.0));
+        assert_eq!(entry["healing"]["policies"]["p1"]["attempts"], json!(1));
+        assert_eq!(
+            entry["wan_monitoring"]["pci:0000:00:08.0"]["connected"],
+            json!(true)
+        );
+        assert_eq!(entry["health"]["cpu"], json!(10));
+    }
+
+    #[test]
+    fn zero_period_stores_zero_rates_not_nan() {
+        let raw = vec![json!({
+            "utc": 10,
+            "period": 0,
+            "stats": { "eth0": { "rx_bytes": 100, "rx_pkts": 1, "tx_bytes": 100, "tx_pkts": 1 } },
+            "tunnel_stats": {},
+        })];
+        let converted = convert_stats_entries(&raw);
+        assert_eq!(converted[0]["stats"]["eth0"]["rx_bps"], json!(0.0));
+    }
 }

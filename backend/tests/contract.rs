@@ -464,6 +464,103 @@ async fn device_lifecycle_and_summary_counts() {
     assert_eq!(summary["devices"]["total"], 1);
     assert_eq!(summary["devices"]["approved"], 1);
 
+    // F7: running devices, tunnel classification and
+    // monthly traffic come from the mirrored poll state
+    // and stored statistics, not fixed zeros. Seed a
+    // connected running peer, an up tunnel between the
+    // two, and two statistics entries 30 s apart at a
+    // summed 300 B/s (9000 bytes integrated).
+    let peer_id = reflexion_backend::auth::new_id();
+    state
+        .store
+        .insert_device(&reflexion_backend::store::DeviceRecord {
+            id: peer_id.clone(),
+            org_id: org_id.clone(),
+            name: "edge-2".to_string(),
+            payload: serde_json::json!({
+                "name": "edge-2",
+                "isApproved": true,
+                "isConnected": true,
+                "deviceStatus": { "state": "running" },
+            }),
+        })
+        .await
+        .unwrap();
+    // edge-1 must also be connected for the tunnel to
+    // classify as connected.
+    let mut edge1 = state.store.get_device(&device_id).await.unwrap().unwrap();
+    edge1.payload["isConnected"] = serde_json::json!(true);
+    edge1.payload["deviceStatus"] = serde_json::json!({ "state": "running" });
+    state.store.update_device(&edge1).await.unwrap();
+    let tunnel_doc_id = reflexion_backend::auth::new_id();
+    state
+        .store
+        .insert_doc(&reflexion_backend::store::DocRecord {
+            collection: "tunnels".to_string(),
+            id: tunnel_doc_id.clone(),
+            org_id: org_id.clone(),
+            account_id: String::new(),
+            payload: serde_json::json!({
+                "num": 1,
+                "isActive": true,
+                "isPending": false,
+                "status": "up",
+                "deviceA": device_id,
+                "deviceB": peer_id,
+            }),
+        })
+        .await
+        .unwrap();
+    state
+        .store
+        .insert_doc(&reflexion_backend::store::DocRecord {
+            collection: "devicestats".to_string(),
+            id: device_id.clone(),
+            org_id: org_id.clone(),
+            account_id: String::new(),
+            payload: serde_json::json!({
+                "entries": [
+                    { "time": 1797145200, "stats": { "pci:0000:00:08:0": {
+                        "rx_bps": 100.0, "tx_bps": 200.0, "rx_pps": 1.0, "tx_pps": 2.0 } },
+                      "tunnels": {} },
+                    { "time": 1797145230, "stats": { "pci:0000:00:08:0": {
+                        "rx_bps": 100.0, "tx_bps": 200.0, "rx_pps": 1.0, "tx_pps": 2.0 } },
+                      "tunnels": {} },
+                ],
+                "lastRaw": null,
+            }),
+        })
+        .await
+        .unwrap();
+    let summary: serde_json::Value = http
+        .get(format!("{base_url}/api/organizations/summary"))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(summary["devices"]["total"], 2);
+    assert_eq!(summary["devices"]["connected"], 2);
+    assert_eq!(summary["devices"]["running"], 2);
+    assert_eq!(summary["tunnels"]["total"], 1);
+    assert_eq!(summary["tunnels"]["connected"], 1);
+    assert_eq!(summary["tunnels"]["unknown"], 0);
+    assert_eq!(summary["traffic"][0]["month"], 1796083200000i64);
+    assert_eq!(summary["traffic"][0]["bytes"], 9000);
+    assert_eq!(summary["traffic"][0]["deviceCount"], 1);
+
+    // Remove the seeded tunnel so the apply below is
+    // the plain device apply this test originally
+    // exercised (a tunnel apply needs full endpoint
+    // documents, covered by the syncgen tests).
+    state
+        .store
+        .delete_doc("tunnels", &tunnel_doc_id)
+        .await
+        .unwrap();
+
     // Apply answers with the document; delete removes it.
     let applied: serde_json::Value = http
         .post(format!("{base_url}/api/devices/{device_id}/apply"))

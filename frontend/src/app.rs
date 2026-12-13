@@ -1947,7 +1947,7 @@ fn SummaryScreen(session: Signal<Option<Session>>, active: Session) -> Element {
                         }
                         tr {
                             th { "Tunnels" }
-                            td { {summary_line(&summary.tunnels, &["connected", "total"])} }
+                            td { {summary_line(&summary.tunnels, &["connected", "notConnected", "pending", "unknown", "total"])} }
                         }
                     }
                 }
@@ -1962,10 +1962,11 @@ fn SummaryScreen(session: Signal<Option<Session>>, active: Session) -> Element {
 ///
 /// Data sources are the existing reads only: the device
 /// documents (`GET /api/devices`, untyped so the per-interface
-/// `internetAccess` values are visible) and the tunnel list.
-/// Healing state is not presented here: it rides in the agents'
-/// statistics entries, which the backend's stored-statistics
-/// conversion does not retain, so no API read carries it.
+/// `internetAccess` values and the mirrored healing state are
+/// visible) and the tunnel list. Healing state rides in the
+/// agents' statistics entries; the backend retains it in the
+/// stored conversion and mirrors the latest onto the device
+/// document (patch 90), which is what this screen reads.
 #[component]
 fn ConnectivityScreen(session: Signal<Option<Session>>, active: Session) -> Element {
     let view = use_context::<Signal<View>>();
@@ -2016,6 +2017,7 @@ fn ConnectivityScreen(session: Signal<Option<Session>>, active: Session) -> Elem
                                     th { "Approved" }
                                     th { "Connected" }
                                     th { "Internet access" }
+                                    th { "Healing" }
                                 }
                             }
                             tbody {
@@ -2053,6 +2055,10 @@ fn ConnectivityScreen(session: Signal<Option<Session>>, active: Session) -> Elem
                                                 Some(false) => "no",
                                                 None => "unknown",
                                             }}
+                                        }
+                                        td {
+                                            {dashboard::healing_summary(device)
+                                                .unwrap_or_else(|| "unknown".to_string())}
                                         }
                                     }
                                 }
@@ -2329,6 +2335,8 @@ fn TrafficScreen(session: Signal<Option<Session>>, active: Session) -> Element {
             let devices = client.list_devices().await?;
             let mut byte_series: Vec<Vec<TrafficPoint>> = Vec::new();
             let mut packet_series: Vec<Vec<TrafficPoint>> = Vec::new();
+            let mut tunnel_byte_series: Vec<Vec<TrafficPoint>> = Vec::new();
+            let mut tunnel_packet_series: Vec<Vec<TrafficPoint>> = Vec::new();
             let mut failed = 0usize;
             for device in &devices {
                 match client
@@ -2361,10 +2369,39 @@ fn TrafficScreen(session: Signal<Option<Session>>, active: Session) -> Element {
                     }
                     Err(_) => failed += 1,
                 }
+                // Tunnel rates (F7): the per-device
+                // tunnel-statistics aggregation, summed
+                // the same way. Rows are untyped (the
+                // golden master's TunnelStatistics schema
+                // declares no properties).
+                if let Ok(rows) = client
+                    .get_device_tunnel_statistics(&device.id, None, None, None, None)
+                    .await
+                {
+                    let point = |row: &Value, rx_key: &str, tx_key: &str| {
+                        Some(TrafficPoint {
+                            time: row.get("time")?.as_i64()?,
+                            rx: row.get(rx_key).and_then(Value::as_f64).unwrap_or(0.0),
+                            tx: row.get(tx_key).and_then(Value::as_f64).unwrap_or(0.0),
+                        })
+                    };
+                    tunnel_byte_series.push(
+                        rows.iter()
+                            .filter_map(|row| point(row, "rx_bps", "tx_bps"))
+                            .collect(),
+                    );
+                    tunnel_packet_series.push(
+                        rows.iter()
+                            .filter_map(|row| point(row, "rx_pps", "tx_pps"))
+                            .collect(),
+                    );
+                }
             }
             Ok::<_, ApiError>((
                 dashboard::downsample(&dashboard::aggregate_series(&byte_series), 120),
                 dashboard::downsample(&dashboard::aggregate_series(&packet_series), 120),
+                dashboard::downsample(&dashboard::aggregate_series(&tunnel_byte_series), 120),
+                dashboard::downsample(&dashboard::aggregate_series(&tunnel_packet_series), 120),
                 devices.len(),
                 failed,
             ))
@@ -2377,7 +2414,7 @@ fn TrafficScreen(session: Signal<Option<Session>>, active: Session) -> Element {
         match &*data.read() {
             None => rsx! { p { "Loading..." } },
             Some(Err(problem)) => rsx! { p { class: "error", "{problem}" } },
-            Some(Ok((bytes, packets, device_count, failed))) => rsx! {
+            Some(Ok((bytes, packets, tunnel_bytes, tunnel_packets, device_count, failed))) => rsx! {
                 p {
                     "Aggregate across {device_count} devices"
                     if *failed > 0 {
@@ -2387,6 +2424,8 @@ fn TrafficScreen(session: Signal<Option<Session>>, active: Session) -> Element {
                 }
                 TrafficChart { title: "Bytes per second", points: bytes.clone(), packets: false }
                 TrafficChart { title: "Packets per second", points: packets.clone(), packets: true }
+                TrafficChart { title: "Tunnel bytes per second", points: tunnel_bytes.clone(), packets: false }
+                TrafficChart { title: "Tunnel packets per second", points: tunnel_packets.clone(), packets: true }
             },
         }
     }
