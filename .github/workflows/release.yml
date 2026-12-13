@@ -13,6 +13,20 @@ name: release
 # the binaries' glibc floor stays at 2.39 instead of drifting
 # with the latest image; bump it deliberately, with the floor
 # stated in the release notes.
+#
+# The edge tarball carries the reflexion VPP plugins built
+# by this workflow (OP-07f): scripts/fetch-pinned-vpp.sh
+# downloads the pinned VPP .deb set — the pin is read from
+# the Edge Ansible (ansible/edge/group_vars/all.yml +
+# setup.yml), the same values the edge installs — verifies
+# each checksum against the repository index, and extracts
+# it as the prefix scripts/build-vpp-plugins.sh compiles
+# against. A plugin only loads into the exact VPP build it
+# was compiled for, so the manifest in the tarball records
+# that build and the Edge Ansible refuses a mismatch. If
+# the pinned daily has aged out of the repository, the
+# fetch fails the release loudly; there is no silent
+# fallback to packaging without the plugins.
 
 on:
   push:
@@ -43,6 +57,29 @@ jobs:
             }' frontend/Cargo.lock)"
           echo "wasm-bindgen crate version: $version"
           cargo install wasm-bindgen-cli --version "$version" --locked
+      - name: Install the VPP plugin build dependencies
+        # vppapigen (from the pinned vpp-dev package) is a
+        # Python script needing ply; the multilink plugin's
+        # bindgen needs libclang. gcc and python3 are on
+        # the runner image already.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            python3-ply clang libclang-dev
+      - name: Cache the pinned VPP packages
+        # Keyed by the files that carry the pin, so raising
+        # vpp_version (OP-05) misses the cache and fetches
+        # the new daily; the fetch script re-verifies every
+        # cached .deb's sha256 against the repository index
+        # before reusing it.
+        uses: actions/cache@v4
+        with:
+          path: .cache/pinned-vpp-debs
+          key: pinned-vpp-${{ hashFiles('ansible/edge/group_vars/all.yml', 'ansible/edge/setup.yml') }}
+      - name: Fetch the pinned VPP tree
+        run: |
+          scripts/fetch-pinned-vpp.sh \
+            "$RUNNER_TEMP/pinned-vpp" .cache/pinned-vpp-debs
       - name: Package the release tarballs
         env:
           # Tag runs package the tagged version (the script
@@ -50,17 +87,12 @@ jobs:
           # package the version the tree carries.
           REF_NAME: ${{ github.ref_name }}
           REF_TYPE: ${{ github.ref_type }}
-          # The runner has no pinned VPP tree to build the
-          # reflexion VPP plugins against (they only load
-          # into the exact VPP build they were compiled
-          # for), so packaging opts out explicitly: the
-          # edge tarball's vpp-plugins/manifest.json
-          # declares the omission (F6). Building the
-          # plugins in CI is an open OP-07 sub-point;
-          # until then a release tarball's VPP planes run
-          # without LAN NAT / multilink unless the
-          # operator builds and deploys the plugins.
-          REFLEXION_SKIP_VPP_PLUGINS: "1"
+          # Build the reflexion VPP plugins against the
+          # pinned tree fetched above (OP-07f). No skip
+          # opt-out: if the plugins cannot build, the
+          # release fails rather than shipping a tarball
+          # whose VPP planes lack LAN NAT / multilink.
+          REFLEXION_VPP_PREFIX: ${{ runner.temp }}/pinned-vpp
         run: |
           if [ "$REF_TYPE" = "tag" ]; then
             scripts/package-release.sh "$REF_NAME" dist/release
@@ -70,15 +102,23 @@ jobs:
       - name: Verify checksums
         working-directory: dist/release
         run: sha256sum -c SHA256SUMS
-      - name: Verify the edge tarball declares the skipped VPP plugins
-        # The skip above must be declared in the tarball,
-        # never silent (F6): the manifest is the contract
-        # the Edge Ansible checks.
+      - name: Verify the edge tarball carries the VPP plugins
+        # The manifest is the contract the Edge Ansible
+        # checks: plugins present (not the declared skip),
+        # built against exactly the pinned VPP build.
         run: |
           manifest="$(tar -xzOf dist/release/reflexion-edge-*.tar.gz \
             --wildcards '*/vpp-plugins/manifest.json')"
           echo "$manifest"
-          echo "$manifest" | grep -q '"skipped": true'
+          echo "$manifest" | grep -q '"skipped": false'
+          pin="$(sed -n 's/^vpp_version:[[:space:]]*"\([^"]*\)".*/\1/p' \
+            ansible/edge/group_vars/all.yml | head -n 1)"
+          echo "pinned VPP: $pin"
+          echo "$manifest" | grep -q "\"vpp_version\": \"$pin\""
+          tar -tzf dist/release/reflexion-edge-*.tar.gz \
+            | grep -q 'vpp-plugins/reflexion_lannat_plugin\.so$'
+          tar -tzf dist/release/reflexion-edge-*.tar.gz \
+            | grep -q 'vpp-plugins/reflexion_fwabf_plugin\.so$'
       - name: Upload workflow artifacts (dry-run evidence)
         uses: actions/upload-artifact@v4
         with:

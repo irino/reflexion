@@ -54,6 +54,23 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Added
 
+- **リリースワークフローが VPP プラグインをビルド**
+  （パッチ96、未決事項 OP-07f）：GitHub リリース
+  ワークフローは、エッジ tarball を宣言付きプラグイン
+  skip でパッケージしなくなった。新規
+  `scripts/fetch-pinned-vpp.sh` でピン留め VPP の .deb
+  一式を取得する（ピンは Edge Ansible の
+  `fdio_repo`／`vpp_version`／スイートから読み、各
+  パッケージの sha256 をリポジトリ索引と照合し、
+  インストールせず抽出）。両 reflexion プラグインを
+  それに対してビルドするため、リリース tarball の VPP
+  プレーンは LAN NAT／multilink を最初から備える。
+  ピン留め daily がリポジトリから消えた場合は、
+  プラグイン無しで黙って出荷せずリリースを名指しで
+  失敗させる。検証はローカル通し（実取得・プラグイン
+  ビルド・パッケージング・manifest／チェックサム
+  確認）と取得失敗モードの fixture テストまでで、
+  ワークフロー自体は GitHub 上で未実行（OP-07a）。
 - **パケットトレースと zebra-rs BGP 状態**（パッチ95、
   未決事項 AG-09）：agent の `get-device-packet-traces` が
   VPP データプレーンで原典 agent の vppctl トレース手順を

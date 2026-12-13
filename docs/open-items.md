@@ -385,6 +385,23 @@ connected and offline rotation with old-token refusal.
 No sub-entry passes; count stays 21 parents. F8–F11 are
 fixed in code; actually rotating the tranche-1-exposed
 VM token and the tranche-2 legs await the VM.
+Patch 96 (2026-12-13) implemented OP-07f's CI half in
+code, on the maintainer's instruction: the release
+workflow fetches the pinned VPP .deb set
+(`scripts/fetch-pinned-vpp.sh` — pin read from the Edge
+Ansible, per-package sha256 verified against the
+repository index, extracted without installing, .debs
+cached keyed by the pin files) and builds both
+reflexion plugins against it, so the edge tarball no
+longer carries the declared skip and a pinned daily
+that has aged out fails the release loudly. Verified
+locally end to end against the real repository (fetch,
+plugin build, packaging, manifest `skipped: false` at
+the pinned build, SHA256SUMS) plus fixture tests for
+the fetch failure modes. OP-07f narrows to the live
+half: the first GitHub run (tag or dispatch dry run,
+shared with OP-07a) proving the workflow on the runner.
+No sub-entry passes; count stays 21 parents.
 
 ---
 
@@ -885,16 +902,16 @@ VM token and the tranche-2 legs await the VM.
   ISO installer image, validated by installing from it;
   **OP-07c** VirtualBox appliance image, validated by booting
   it; **OP-07d** KVM appliance image likewise; **OP-07e**
-  VMware appliance image likewise; **OP-07f** (patch 87)
-  the reflexion VPP plugins built by the release workflow
-  itself — the runner has no pinned VPP tree, so CI
-  packages with the explicit declared skip
-  (`REFLEXION_SKIP_VPP_PLUGINS=1`) and a release tarball's
-  VPP planes run without LAN NAT / multilink until the
-  operator builds the plugins against the pinned tree
-  (`scripts/build-vpp-plugins.sh`) and deploys them; closing
-  this needs the workflow to fetch the pinned .deb set,
-  extract it, and build both plugins on the runner. A
+  VMware appliance image likewise; **OP-07f** (patch 87,
+  CI half implemented in patch 96) the reflexion VPP
+  plugins built by the release workflow itself — the
+  workflow now fetches the pinned .deb set
+  (`scripts/fetch-pinned-vpp.sh`, pin read from the Edge
+  Ansible, sha256-verified, extracted without
+  installing) and builds both plugins on the runner, so
+  the tarball no longer carries the declared skip;
+  what remains is the live half, the first GitHub run
+  (shared with OP-07a) proving it on the runner. A
   hypervisor form can leave the list only as N/A by
   maintainer decision with the compatibility doc's
   appliance claim narrowed to the forms that exist.

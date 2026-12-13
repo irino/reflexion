@@ -55,6 +55,23 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Added
 
+- **Release workflow builds the VPP plugins** (patch 96,
+  open item OP-07f): the GitHub release workflow no
+  longer packages the edge tarball with the declared
+  plugin skip. It fetches the pinned VPP .deb set with
+  the new `scripts/fetch-pinned-vpp.sh` — the pin read
+  from the Edge Ansible (`fdio_repo` / `vpp_version` /
+  suite), each package's sha256 verified against the
+  repository index, extracted without installing — and
+  builds both reflexion plugins against it, so a
+  release tarball's VPP planes carry LAN NAT / multilink
+  out of the box. A pinned daily that has aged out of
+  the repository fails the release loudly instead of
+  silently shipping without the plugins. Verified
+  locally end to end (real fetch, plugin build,
+  packaging, manifest and checksum checks) plus fixture
+  tests for the fetch failure modes; the workflow itself
+  has not yet run on GitHub (OP-07a).
 - **Packet traces and zebra-rs BGP status** (patch 95,
   open item AG-09): the agent's `get-device-packet-traces`
   now runs the original agent's vppctl trace sequence on

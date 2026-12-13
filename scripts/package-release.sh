@@ -35,9 +35,10 @@
 #
 # The plugins are built by scripts/build-vpp-plugins.sh
 # against an extracted pinned VPP tree named by
-# REFLEXION_VPP_PREFIX. A packaging environment without
-# one (the GitHub release workflow) must opt out
-# explicitly with REFLEXION_SKIP_VPP_PLUGINS=1; the
+# REFLEXION_VPP_PREFIX (the GitHub release workflow
+# fetches that tree with scripts/fetch-pinned-vpp.sh,
+# OP-07f). A packaging environment without one must opt
+# out explicitly with REFLEXION_SKIP_VPP_PLUGINS=1; the
 # manifest then declares the omission instead of the
 # tarball silently lacking the plugins. With neither
 # variable set, packaging fails.

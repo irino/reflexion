@@ -38,12 +38,14 @@
 # honoured, otherwise /usr/lib/llvm-*/lib is probed).
 #
 # When the packaging environment cannot build the
-# plugins (the GitHub release workflow has no pinned VPP
-# tree), REFLEXION_SKIP_VPP_PLUGINS=1 is the explicit
+# plugins, REFLEXION_SKIP_VPP_PLUGINS=1 is the explicit
 # opt-out: no .so files are produced and the manifest
 # declares the omission (skipped: true, with the
 # reason), so the tarball never silently lacks them.
-# With neither variable set the script fails.
+# With neither variable set the script fails. The
+# GitHub release workflow does not opt out: it fetches
+# the pinned tree with scripts/fetch-pinned-vpp.sh and
+# builds the plugins itself (OP-07f).
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
