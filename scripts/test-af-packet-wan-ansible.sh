@@ -1,7 +1,8 @@
 #!/bin/bash
 # SPDX-License-Identifier: Apache-2.0
 # Test the ED-18a af-packet WAN Ansible surface (patch
-# 101 step 1, patch 102 step 2) without a live host:
+# 101 step 1, patch 102 step 2, patch 104 step 4
+# plane-switch convergence) without a live host:
 #   - setup.yml / teardown.yml syntax;
 #   - rendering fixtures: startup.conf (af_packet plugin,
 #     startup exec reference, LAN-only DPDK device list),
@@ -141,6 +142,23 @@ check "vpp-dpdk startup.conf has no af-packet exec" \
 check "vpp-dpdk agent unit carries no WAN list" \
   not_contains "$WORK/reflexion-agent.service" \
   "REFLEXION_AF_PACKET_WAN_INTERFACES"
+# Step 4: the vfio WAN exclusion renders only on the
+# hybrid plane, so re-listing a former WAN device in
+# vpp_pci_devices after a plane switch restores its
+# binding even while the WAN list is still populated.
+check "vpp-dpdk vfio bind script excludes no WAN netdevs" \
+  contains "$WORK/reflexion-vfio-bind" "EXCLUDED_IFS=()"
+check "vpp-dpdk vfio bind script carries no stale WAN exclusion" \
+  not_contains "$WORK/reflexion-vfio-bind" "EXCLUDED_IFS=(eth1"
+# Step 4: a setup re-run selecting another plane
+# removes the HTB trees from the listed WAN netdevs
+# (the agent's displaced-plan retraction is the second
+# layer), never targeting the management interface.
+check "setup removes HTB qdiscs on a plane switch away" \
+  contains ansible/edge/setup.yml \
+  "Remove HTB qdiscs from the af-packet WAN netdevs when another plane is selected"
+check "setup plane-switch HTB removal guards the management interface" \
+  contains ansible/edge/setup.yml "item != edge_mgmt_interface"
 
 # ------------------------------------------- host-prep script
 mkdir -p "$WORK/bin"

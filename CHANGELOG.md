@@ -55,6 +55,37 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Added
 
+- **ED-18a hybrid data plane, step 4: retraction +
+  watchdog** (patch 104, open item ED-18): the HTB tree on
+  the physical WAN netdev is now formally rebuild-managed
+  convergence — every interface named by the old or new plan
+  has its root and ingress qdiscs removed, then the
+  resulting tree rebuilt, so removing the QoS policy removes
+  the tree and switching dataplane away leaves no orphan
+  tree. A full apply entering or leaving
+  `vpp-dpdk-afpacket-wan` also converges every listed WAN
+  netdev even when neither plan carries tc lines (an
+  orphaned tree does not survive the next full sync), the
+  management interface is never a qdisc teardown target,
+  and a rebuild that fails part-way restores the previous
+  tree before the apply fails hard. An Edge Ansible re-run
+  selecting another plane removes the HTB qdiscs from the
+  listed netdevs, and the vfio bind script's WAN exclusion
+  renders only on the hybrid plane, so re-listing a former
+  WAN device in `vpp_pci_devices` restores its vfio binding.
+  The VPP watchdog now expects the saved hybrid plan's
+  af-packet interfaces by name: VPP returning without them
+  (or with qdisc bypass enabled or unproven) is the named
+  `af-packet-unverified` error state — logged with the
+  missing interfaces and the remedy, no partial restore
+  attempted — and the restore runs when they return, its
+  pre-flight re-verifying bypass-off before anything is
+  programmed. Apply/remove/re-apply idempotence, orphan and
+  plane-switch convergence, partial-failure rollback and
+  watchdog named-error fixtures are verified; live
+  retraction/persistence is not (ED-18a.4). With steps 1–4
+  landed the ED-18a.2 implementation evidence is complete;
+  no sub-entry pass is recorded.
 - **ED-18a hybrid data plane, step 3: QoS HTB
   rendering** (patch 103, open item ED-18): on
   `vpp-dpdk-afpacket-wan` a QoS policy bound to an

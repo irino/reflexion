@@ -38,9 +38,30 @@
 //! line; anything else is unproven and refuses
 //! (design section 5: bypass-on is the variant's
 //! silent no-op).
+//!
+//! Step 4 (patch 104) formalises retraction and the
+//! watchdog: the HTB tree is rebuild-managed host state
+//! whose convergence the real target owns (old-or-new
+//! plan interfaces, listed WAN netdevs on a full apply
+//! entering or leaving the variant, management never
+//! touched, a partial rebuild restoring the previous
+//! tree), and the VPP watchdog treats a VPP that
+//! returns without its af-packet interfaces — or with
+//! bypass unproven — as the named `af-packet-unverified`
+//! error state instead of a silent partial restore
+//! (design section 5).
 
 use crate::edge::PlanInterface;
 use crate::vppgen::AfPacketInterface;
+
+/// The named prefix of every af-packet pre-flight
+/// refusal. The real target builds its refusal error
+/// with it and the VPP watchdog recognises it to enter
+/// the named `af-packet-unverified` error state
+/// (design section 5, step 4): one spelling, defined
+/// once, so the classification cannot drift from the
+/// refusal it classifies.
+pub const PREFLIGHT_REFUSAL: &str = "af-packet WAN pre-flight refused";
 
 /// Parses `REFLEXION_AF_PACKET_WAN_INTERFACES`: the
 /// comma-separated kernel netdev names of

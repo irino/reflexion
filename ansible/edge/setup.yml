@@ -108,6 +108,35 @@
         state: absent
       when: edge_dataplane != 'vpp-dpdk-afpacket-wan'
 
+    # ED-18a step 4 plane-switch convergence: the HTB
+    # trees the agent rendered on the listed WAN
+    # netdevs do not outlive the variant. The agent's
+    # first full sync on the new plane also retracts
+    # them from the displaced plan, but the switch run
+    # itself must not leave a shaping tree on a port
+    # the new plane owns differently while that sync
+    # is still pending. Deleting an absent qdisc is a
+    # no-op (idempotent); the management interface is
+    # never a target, even if it is listed in error.
+    # Keep edge_af_packet_wan_interfaces populated for
+    # the switch run so the netdevs are known here;
+    # re-listing a device in vpp_pci_devices on the
+    # new plane restores its vfio binding (the bind
+    # script's WAN exclusion renders only on the
+    # hybrid plane).
+    - name: Remove HTB qdiscs from the af-packet WAN netdevs when another plane is selected (ED-18a)
+      ansible.builtin.shell: |
+        tc qdisc del dev {{ item }} root 2>/dev/null || true
+        tc qdisc del dev {{ item }} ingress 2>/dev/null || true
+      args:
+        executable: /bin/bash
+      loop: "{{ edge_af_packet_wan_interfaces }}"
+      changed_when: false
+      failed_when: false
+      when:
+        - edge_dataplane != 'vpp-dpdk-afpacket-wan'
+        - item != edge_mgmt_interface
+
     - name: Stop and disable FRR when zebra-rs is the control plane (ED-09b)
       ansible.builtin.systemd:
         name: frr

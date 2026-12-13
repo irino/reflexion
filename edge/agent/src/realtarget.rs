@@ -141,6 +141,24 @@
 //! (design section 5). The pure logic lives in
 //! [`crate::afpacket`].
 //!
+//! Retraction discipline (ED-18a step 4): the HTB
+//! tree is rebuild-managed — every interface named by
+//! the old or the new plan has its root and ingress
+//! qdiscs removed, then the resulting tree rebuilt, so
+//! a QoS policy removal removes the tree and a plane
+//! switch away leaves no orphan tree on a physical
+//! netdev. A full apply entering or leaving the
+//! variant additionally converges every listed WAN
+//! netdev even when neither plan carries tc lines
+//! (an orphaned tree from a crashed apply or a policy
+//! removed while the agent was down does not survive
+//! the next full sync). Removing already-absent state
+//! is success, the management interface is never a
+//! teardown target, and a rebuild that fails part-way
+//! restores the previous tree before the apply fails
+//! (the sync engine's rollback then re-converges the
+//! previous plan in full).
+//!
 //! Everything external goes through two seams —
 //! [`CommandRunner`] for processes and [`VppApiOps`] for
 //! the VPP binary API — so the whole target is testable
@@ -2987,6 +3005,63 @@ fn tc_interface_name(line: &str) -> Option<String> {
         .map(|pair| pair[1].to_string())
 }
 
+/// Construction rank of one tc line, for rebuilding a
+/// previous tree whose lines were reconstructed from a
+/// delta (see [`previous_tc_lines`]): the root qdisc
+/// first, then the root class, leaf classes and their
+/// filters, then the ingress qdisc and its filters —
+/// the translator's rendering order (patch 60). Lines
+/// of any other shape rank last, in their given order.
+fn tc_line_rank(line: &str) -> u8 {
+    let toks: Vec<&str> = line.split_whitespace().collect();
+    match toks.as_slice() {
+        ["tc", "qdisc", "add", ..] if toks.contains(&"root") => 0,
+        ["tc", "class", "add", ..] if toks.windows(2).any(|w| w == ["parent", "1:"]) => 1,
+        ["tc", "class", "add", ..] => 2,
+        ["tc", "filter", "add", ..] if toks.windows(2).any(|w| w == ["parent", "1:"]) => 3,
+        ["tc", "qdisc", "add", ..] if toks.contains(&"ingress") => 4,
+        ["tc", "filter", "add", ..] => 5,
+        _ => 6,
+    }
+}
+
+/// The previous plan's tc lines, reconstructed for a
+/// delta apply (ED-18a step 4): the resulting tree
+/// minus the delta's apply lines, plus the retracted
+/// lines, in construction order. A full replacement
+/// carries the displaced plan itself, so it passes
+/// that plan's tc lines directly; a delta's old tree
+/// is exactly this set difference (the diff is
+/// occurrence-counted, so the reconstruction removes
+/// one occurrence per apply line). This is the tree a
+/// partial rebuild failure restores.
+fn previous_tc_lines(
+    apply_lines: &[String],
+    retract: &EdgePlan,
+    resulting: &EdgePlan,
+) -> Vec<String> {
+    let mut lines: Vec<String> = resulting
+        .host_commands
+        .iter()
+        .filter(|line| is_tc_line(line))
+        .cloned()
+        .collect();
+    for line in apply_lines.iter().filter(|line| is_tc_line(line)) {
+        if let Some(pos) = lines.iter().position(|seen| seen == line) {
+            lines.remove(pos);
+        }
+    }
+    lines.extend(
+        retract
+            .host_commands
+            .iter()
+            .filter(|line| is_tc_line(line))
+            .cloned(),
+    );
+    lines.sort_by_key(|line| tc_line_rank(line));
+    lines
+}
+
 /// A `sysctl -w <key>=<value>` plan line's assignment
 /// (the kernel-family forwarding intent, F3), when the
 /// line is one.
@@ -4310,11 +4385,23 @@ impl RealTarget {
     /// lines run, then the rebuild-managed families
     /// (nft, tc) rebuild from the resulting plan — after
     /// the interfaces they name have converged.
+    ///
+    /// `previous_tc` is the displaced tree's lines
+    /// (ED-18a step 4), restored if the tc rebuild
+    /// fails part-way. `converge_listed_wan` is set on
+    /// a full apply entering or leaving the af-packet
+    /// variant: every listed WAN netdev then joins the
+    /// teardown set even when neither plan names it in
+    /// a tc line, so no orphan HTB tree survives a
+    /// plane switch or a policy removal the agent did
+    /// not witness.
     fn exec_host_delta(
         &mut self,
         apply_lines: &[String],
         retract: &EdgePlan,
         resulting: &EdgePlan,
+        previous_tc: &[String],
+        converge_listed_wan: bool,
     ) -> Result<(), String> {
         let mut errors: Vec<String> = Vec::new();
         for line in retract.host_commands.iter().rev() {
@@ -4385,8 +4472,35 @@ impl RealTarget {
                 self.run_host_argv(&argv, line)?;
             }
         }
+        // tc convergence (ED-07, formalised for the
+        // af-packet variant in ED-18a step 4): the
+        // teardown set is every interface the old or
+        // the new plan names in a tc line, plus — on a
+        // full apply entering or leaving the variant —
+        // every listed WAN netdev, so a tree orphaned
+        // by a crashed apply or an unwitnessed policy
+        // removal is removed rather than left shaping
+        // a port the plan no longer schedules. The
+        // management interface is never a teardown
+        // target (design section 3.7): a retracted or
+        // listed name that is the management interface
+        // is skipped loudly, never touched. A rebuild
+        // that fails part-way restores the previous
+        // tree (teardown, then the displaced lines)
+        // before the failure propagates — the apply
+        // still fails hard and the sync rollback
+        // re-converges the previous plan, but the WAN
+        // is never left with a half-built tree in the
+        // meantime. Removing already-absent roots is
+        // success throughout (idempotent re-apply).
+        let listed_wan: Vec<String> = if converge_listed_wan {
+            self.cfg.af_packet_wan_interfaces.clone()
+        } else {
+            Vec::new()
+        };
         let tc_touched = apply_lines.iter().any(|line| is_tc_line(line))
-            || retract.host_commands.iter().any(|line| is_tc_line(line));
+            || retract.host_commands.iter().any(|line| is_tc_line(line))
+            || !listed_wan.is_empty();
         if tc_touched {
             let mut interfaces: std::collections::BTreeSet<String> =
                 std::collections::BTreeSet::new();
@@ -4400,10 +4514,50 @@ impl RealTarget {
                     interfaces.insert(interface);
                 }
             }
-            self.teardown_tc(&interfaces)?;
-            for line in resulting.host_commands.iter().filter(|l| is_tc_line(l)) {
-                let argv = split_argv(line)?;
-                self.run_host_argv(&argv, line)?;
+            interfaces.extend(listed_wan);
+            let management = self
+                .cfg
+                .management_interface
+                .clone()
+                .or_else(|| self.detected_management.clone());
+            if let Some(management) = &management {
+                if interfaces.remove(management) {
+                    eprintln!(
+                        "reflexion-agent: tc convergence names the management \
+                         interface {management}; skipping it — the management \
+                         path is never a qdisc teardown target"
+                    );
+                }
+            }
+            let rebuild = |target: &mut Self| -> Result<(), String> {
+                target.teardown_tc(&interfaces)?;
+                for line in resulting.host_commands.iter().filter(|l| is_tc_line(l)) {
+                    if management.as_deref() == tc_interface_name(line).as_deref() {
+                        continue;
+                    }
+                    let argv = split_argv(line)?;
+                    target.run_host_argv(&argv, line)?;
+                }
+                Ok(())
+            };
+            if let Err(err) = rebuild(self) {
+                let restore = (|| -> Result<(), String> {
+                    self.teardown_tc(&interfaces)?;
+                    for line in previous_tc {
+                        if management.as_deref() == tc_interface_name(line).as_deref() {
+                            continue;
+                        }
+                        let argv = split_argv(line)?;
+                        self.run_host_argv(&argv, line)?;
+                    }
+                    Ok(())
+                })();
+                return Err(match restore {
+                    Ok(()) => format!("{err}; previous tc tree restored"),
+                    Err(restore_err) => {
+                        format!("{err}; restoring the previous tc tree also failed: {restore_err}")
+                    }
+                });
             }
         }
         if errors.is_empty() {
@@ -5038,7 +5192,8 @@ impl RealTarget {
         }
         if !refusals.is_empty() {
             return Err(format!(
-                "af-packet WAN pre-flight refused (nothing applied):\n- {}",
+                "{} (nothing applied):\n- {}",
+                crate::afpacket::PREFLIGHT_REFUSAL,
                 refusals.join("\n- ")
             ));
         }
@@ -5143,20 +5298,35 @@ impl RealTarget {
         // a delta's retract half, or — for a full
         // replacement — everything the previous plan
         // carried that the resulting plan does not.
-        let (retract, apply_host, apply_frr, had_previous_zebra) = match &mode {
-            ApplyMode::Replace { previous } => (
-                diff_plans(previous, plan).1,
-                plan.host_commands.clone(),
-                plan.frr_config.clone(),
-                !previous.routing_yaml.is_empty() || !previous.system_config.is_empty(),
-            ),
-            ApplyMode::Delta { apply, retract } => (
-                (*retract).clone(),
-                apply.host_commands.clone(),
-                apply.frr_config.clone(),
-                !retract.routing_yaml.is_empty() || !retract.system_config.is_empty(),
-            ),
-        };
+        let (retract, apply_host, apply_frr, had_previous_zebra, previous_tc, converge_listed) =
+            match &mode {
+                ApplyMode::Replace { previous } => (
+                    diff_plans(previous, plan).1,
+                    plan.host_commands.clone(),
+                    plan.frr_config.clone(),
+                    !previous.routing_yaml.is_empty() || !previous.system_config.is_empty(),
+                    previous
+                        .host_commands
+                        .iter()
+                        .filter(|line| is_tc_line(line))
+                        .cloned()
+                        .collect::<Vec<String>>(),
+                    // A full apply entering or leaving the
+                    // af-packet variant converges every
+                    // listed WAN netdev's qdiscs, named
+                    // in a plan or not (ED-18a step 4).
+                    plan.dataplane == DataPlane::VppDpdkAfPacketWan
+                        || previous.dataplane == DataPlane::VppDpdkAfPacketWan,
+                ),
+                ApplyMode::Delta { apply, retract } => (
+                    (*retract).clone(),
+                    apply.host_commands.clone(),
+                    apply.frr_config.clone(),
+                    !retract.routing_yaml.is_empty() || !retract.system_config.is_empty(),
+                    previous_tc_lines(&apply.host_commands, retract, plan),
+                    false,
+                ),
+            };
         // Af-packet pre-flight before anything moves
         // (ED-18a step 2): on the hybrid plane the WAN
         // list, the netdevs, their VPP interfaces and
@@ -5185,7 +5355,7 @@ impl RealTarget {
         self.exec_vpp_api_retract(&retract.vpp_api, &plan.vpp_api)?;
         self.exec_vpp_cli_retract(&retract.vpp_cli, &plan.vpp_cli)?;
         self.nat_preflight(plan, &retract)?;
-        self.exec_host_delta(&apply_host, &retract, plan)?;
+        self.exec_host_delta(&apply_host, &retract, plan, &previous_tc, converge_listed)?;
         // NetworkManager connections (AG-11) converge
         // after the host commands (the devices exist) and
         // before routing is judged: a designated
@@ -8429,6 +8599,380 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
             runner.calls_matching("tc qdisc add dev eth1 root handle 1: htb default 14"),
             1
         );
+    }
+
+    // -- ED-18a step 4: retraction + convergence --
+
+    fn af_packet_tree(rate: u64) -> Vec<String> {
+        vec![
+            "tc qdisc add dev eth1 root handle 1: htb default 14".to_string(),
+            "tc class add dev eth1 parent 1: classid 1:1 htb rate 100000kbit ceil 100000kbit"
+                .to_string(),
+            format!(
+                "tc class add dev eth1 parent 1:1 classid 1:14 htb rate {rate}kbit ceil 100000kbit prio 4"
+            ),
+            "tc filter add dev eth1 parent 1: protocol ip prio 1 u32 match ip dsfield 0 0xfc flowid 1:14"
+                .to_string(),
+        ]
+    }
+
+    fn af_packet_plan_with_tree(rate: u64) -> EdgePlan {
+        let mut plan = af_packet_plan();
+        plan.host_commands = af_packet_tree(rate);
+        plan
+    }
+
+    #[test]
+    fn af_packet_htb_apply_remove_reapply_is_idempotent() {
+        // Step 4 convergence: apply, re-apply the same
+        // plan, remove the QoS policy (the tree goes),
+        // remove again (already-absent is success), and
+        // re-apply. Every full apply tears root+ingress
+        // down before rebuilding; the management
+        // interface is never a tc target.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner(Arc::new(Mutex::new(af_packet_runner())));
+        let mut target = make_target_with_cfg(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(af_packet_ops()),
+            DataPlane::VppDpdkAfPacketWan,
+            af_packet_cfg(dir.path()),
+        );
+        let tree = af_packet_plan_with_tree(30000);
+        let no_qos = af_packet_plan();
+        target
+            .apply_full_replacing(&tree, &EdgePlan::default())
+            .unwrap();
+        target.apply_full_replacing(&tree, &tree).unwrap();
+        target.apply_full_replacing(&no_qos, &tree).unwrap();
+        target.apply_full_replacing(&no_qos, &no_qos).unwrap();
+        target.apply_full_replacing(&tree, &no_qos).unwrap();
+        // Five full applies, five teardowns of both
+        // roots; three of them rebuild the tree.
+        assert_eq!(runner.calls_matching("tc qdisc del dev eth1 root"), 5);
+        assert_eq!(runner.calls_matching("tc qdisc del dev eth1 ingress"), 5);
+        assert_eq!(
+            runner.calls_matching("tc qdisc add dev eth1 root handle 1: htb default 14"),
+            3
+        );
+        assert_eq!(runner.calls_matching("tc qdisc del dev mgmt0"), 0);
+        assert_eq!(runner.calls_matching("dev mgmt0 root"), 0);
+        // Teardown precedes the first rebuild.
+        let joined: Vec<String> = runner
+            .calls()
+            .iter()
+            .map(|(argv, _)| argv.join(" "))
+            .collect();
+        let pos = |needle: &str| {
+            joined
+                .iter()
+                .position(|call| call == needle)
+                .unwrap_or_else(|| panic!("{needle} missing in {joined:?}"))
+        };
+        assert!(
+            pos("tc qdisc del dev eth1 root")
+                < pos("tc qdisc add dev eth1 root handle 1: htb default 14"),
+            "{joined:?}"
+        );
+    }
+
+    #[test]
+    fn af_packet_full_apply_converges_an_orphaned_tree() {
+        // Neither plan carries tc lines, but a tree
+        // orphaned by a crashed apply (or a policy
+        // removed while the agent was down) must not
+        // survive a full apply on the variant: the
+        // listed WAN netdev is converged anyway.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner(Arc::new(Mutex::new(af_packet_runner())));
+        let mut target = make_target_with_cfg(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(af_packet_ops()),
+            DataPlane::VppDpdkAfPacketWan,
+            af_packet_cfg(dir.path()),
+        );
+        target.apply_full(&af_packet_plan()).unwrap();
+        assert_eq!(runner.calls_matching("tc qdisc del dev eth1 root"), 1);
+        assert_eq!(runner.calls_matching("tc qdisc del dev eth1 ingress"), 1);
+        assert_eq!(runner.calls_matching("tc qdisc add"), 0);
+    }
+
+    #[test]
+    fn af_packet_plane_switch_away_and_back_converges() {
+        // Leaving the variant: the displaced hybrid
+        // plan's tree is torn down even though the new
+        // process carries no WAN list (the Ansible unit
+        // no longer passes it) — the old plan names the
+        // interface. No orphan tree, no rebuild.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner::default();
+        let mut target = make_target(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::VppDpdk,
+        );
+        let dpdk_plan = EdgePlan::default();
+        target
+            .apply_full_replacing(&dpdk_plan, &af_packet_plan_with_tree(30000))
+            .unwrap();
+        assert_eq!(runner.calls_matching("tc qdisc del dev eth1 root"), 1);
+        assert_eq!(runner.calls_matching("tc qdisc del dev eth1 ingress"), 1);
+        assert_eq!(runner.calls_matching("tc qdisc add"), 0);
+
+        // Entering it again: teardown, then the tree
+        // rebuilds on the physical netdev.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner(Arc::new(Mutex::new(af_packet_runner())));
+        let mut target = make_target_with_cfg(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(af_packet_ops()),
+            DataPlane::VppDpdkAfPacketWan,
+            af_packet_cfg(dir.path()),
+        );
+        target
+            .apply_full_replacing(&af_packet_plan_with_tree(30000), &dpdk_plan)
+            .unwrap();
+        assert_eq!(runner.calls_matching("tc qdisc del dev eth1 root"), 1);
+        assert_eq!(
+            runner.calls_matching("tc qdisc add dev eth1 root handle 1: htb default 14"),
+            1
+        );
+    }
+
+    #[test]
+    fn tc_convergence_never_touches_the_management_interface() {
+        // A retracted tree naming the management
+        // interface (a foreign or stale plan) is
+        // skipped, never torn down: the management
+        // path is untouched throughout (design 3.7).
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner::default();
+        let cfg = TargetConfig {
+            management_interface: Some("mgmt0".to_string()),
+            ..cfg_for(dir.path())
+        };
+        let mut target = make_target_with_cfg(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::Kernel,
+            cfg,
+        );
+        let resulting = EdgePlan {
+            dataplane: DataPlane::Kernel,
+            ..Default::default()
+        };
+        let retract = EdgePlan {
+            dataplane: DataPlane::Kernel,
+            host_commands: vec![
+                "tc qdisc add dev eth1 root handle 1: htb default 14".to_string(),
+                "tc qdisc add dev mgmt0 root handle 1: htb default 14".to_string(),
+            ],
+            ..Default::default()
+        };
+        target
+            .apply_delta(&EdgePlan::default(), &retract, &resulting)
+            .unwrap();
+        assert_eq!(runner.calls_matching("tc qdisc del dev eth1 root"), 1);
+        assert_eq!(runner.calls_matching("tc qdisc del dev mgmt0"), 0);
+    }
+
+    #[test]
+    fn af_packet_partial_rebuild_failure_restores_the_previous_tree() {
+        // Patch-85-style partial failure: the new
+        // tree's leaf class fails mid-rebuild. The
+        // apply fails hard, but the previous tree is
+        // restored first — the WAN is never left with
+        // a half-built tree.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner(Arc::new(Mutex::new(af_packet_runner())));
+        runner.fail_on("rate 30000kbit");
+        let mut target = make_target_with_cfg(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(af_packet_ops()),
+            DataPlane::VppDpdkAfPacketWan,
+            af_packet_cfg(dir.path()),
+        );
+        let err = target
+            .apply_full_replacing(
+                &af_packet_plan_with_tree(30000),
+                &af_packet_plan_with_tree(20000),
+            )
+            .unwrap_err();
+        assert!(err.contains("previous tc tree restored"), "{err}");
+        // Teardown + rebuild attempt, then teardown +
+        // previous-tree restore: two root adds, the
+        // old leaf rate re-applied after the failure.
+        assert_eq!(runner.calls_matching("tc qdisc del dev eth1 root"), 2);
+        assert_eq!(
+            runner.calls_matching("tc qdisc add dev eth1 root handle 1: htb default 14"),
+            2
+        );
+        assert_eq!(runner.calls_matching("rate 20000kbit"), 1);
+        let joined: Vec<String> = runner
+            .calls()
+            .iter()
+            .map(|(argv, _)| argv.join(" "))
+            .collect();
+        let failed = joined
+            .iter()
+            .position(|call| call.contains("rate 30000kbit"))
+            .unwrap();
+        let restored = joined
+            .iter()
+            .position(|call| call.contains("rate 20000kbit"))
+            .unwrap();
+        assert!(failed < restored, "{joined:?}");
+    }
+
+    #[test]
+    fn delta_partial_rebuild_failure_restores_the_previous_tree() {
+        // The same discipline on the delta path, where
+        // the previous tree is reconstructed from the
+        // resulting plan minus the apply lines plus
+        // the retracted lines.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner::default();
+        runner.fail_on("rate 30000kbit");
+        let mut target = make_target(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::Kernel,
+        );
+        let tree = |rate: u64| -> Vec<String> {
+            vec![
+                "tc qdisc add dev eth1 root handle 1: htb default 14".to_string(),
+                format!(
+                    "tc class add dev eth1 parent 1:1 classid 1:14 htb rate {rate}kbit ceil 100000kbit prio 4"
+                ),
+            ]
+        };
+        let resulting = EdgePlan {
+            dataplane: DataPlane::Kernel,
+            host_commands: tree(30000),
+            ..Default::default()
+        };
+        let apply = EdgePlan {
+            dataplane: DataPlane::Kernel,
+            host_commands: vec![tree(30000)[1].clone()],
+            ..Default::default()
+        };
+        let retract = EdgePlan {
+            dataplane: DataPlane::Kernel,
+            host_commands: vec![tree(20000)[1].clone()],
+            ..Default::default()
+        };
+        let err = target
+            .apply_delta(&apply, &retract, &resulting)
+            .unwrap_err();
+        assert!(err.contains("previous tc tree restored"), "{err}");
+        assert_eq!(runner.calls_matching("rate 20000kbit"), 1);
+        assert_eq!(runner.calls_matching("tc qdisc del dev eth1 root"), 2);
+    }
+
+    #[test]
+    fn af_packet_engine_policy_removal_and_plane_switch_converge() {
+        // Step 4 through the sync engine: a QoS policy
+        // renders the tree, removing the policy (a
+        // delta) tears it down with no rebuild,
+        // re-adding it rebuilds, and switching the
+        // engine to vpp-dpdk over the same state (the
+        // plane-switch full sync) tears the tree down
+        // and renders none — no orphan HTB tree on the
+        // physical netdev, management untouched.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner(Arc::new(Mutex::new(af_packet_runner())));
+        let target = RealTarget::new(
+            Box::new(runner.clone()),
+            Box::new(af_packet_ops()),
+            dir.path(),
+            af_packet_cfg(dir.path()),
+            ControlPlane::Frr,
+            DataPlane::VppDpdkAfPacketWan,
+            None,
+        )
+        .unwrap();
+        let engine = SyncEngine::with_options_and_target(
+            dir.path(),
+            ControlPlane::Frr,
+            DataPlane::VppDpdkAfPacketWan,
+            Box::new(target),
+        )
+        .unwrap();
+        let interface = json!({"entity": "agent", "message": "add-interface", "params": {
+            "dev_id": "pci:0000:00:08.0", "deviceType": "dpdk", "type": "WAN",
+            "dhcp": "no", "addr": "203.0.113.2/30", "addr6": "",
+            "bandwidthMbps": {"tx": 300, "rx": 200}
+        }});
+        let policy = json!({"entity": "agent", "message": "add-qos-policy", "params": {
+            "policies": [{
+                "name": "gold", "interfaces": ["pci:0000:00:08.0"],
+                "inbound": {"policerBandwidthLimitPercent": {"high": 90, "medium": 70, "low": 50}},
+                "outbound": {"scheduling": {
+                    "realtimeQueue": {"bandwidthLimitPercent": 30, "dscpRewrite": "EF"},
+                    "bestEffortQueue": {"weight": 10, "dscpRewrite": "CS0"}
+                }}
+            }]
+        }});
+        let with_policy = vec![interface.clone(), policy];
+        engine.sync(&with_policy, false).unwrap();
+        assert_eq!(
+            runner.calls_matching("tc qdisc add dev eth1 root handle 1: htb default 14"),
+            1
+        );
+        // Policy removal: a delta whose retract carries
+        // the tree; teardown, no rebuild.
+        let report = engine.sync(&[interface], false).unwrap();
+        assert_eq!(report.mode, SyncMode::Smart);
+        assert_eq!(
+            runner.calls_matching("tc qdisc add dev eth1 root handle 1: htb default 14"),
+            1,
+            "policy removal must not rebuild the tree"
+        );
+        let teardowns_after_removal = runner.calls_matching("tc qdisc del dev eth1 root");
+        assert!(teardowns_after_removal >= 2);
+        // Re-adding the policy rebuilds it.
+        engine.sync(&with_policy, false).unwrap();
+        assert_eq!(
+            runner.calls_matching("tc qdisc add dev eth1 root handle 1: htb default 14"),
+            2
+        );
+        assert_eq!(runner.calls_matching("tc qdisc del dev mgmt0"), 0);
+        drop(engine);
+
+        // Plane switch away: a vpp-dpdk engine over
+        // the same state, its target carrying no WAN
+        // list. The full sync retracts the hybrid
+        // plan's tree and renders none.
+        let runner = SharedRunner::default();
+        let target = RealTarget::new(
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            dir.path(),
+            cfg_for(dir.path()),
+            ControlPlane::Frr,
+            DataPlane::VppDpdk,
+            None,
+        )
+        .unwrap();
+        let engine = SyncEngine::with_options_and_target(
+            dir.path(),
+            ControlPlane::Frr,
+            DataPlane::VppDpdk,
+            Box::new(target),
+        )
+        .unwrap();
+        let report = engine.sync(&with_policy, false).unwrap();
+        assert_eq!(report.mode, SyncMode::Full);
+        assert_eq!(runner.calls_matching("tc qdisc del dev eth1 root"), 1);
+        assert_eq!(runner.calls_matching("tc qdisc del dev eth1 ingress"), 1);
+        assert_eq!(runner.calls_matching("tc qdisc add"), 0);
     }
 
     // -- engine level ----------------------------------------

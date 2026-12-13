@@ -32,8 +32,14 @@ MGMT_IF="{{ edge_mgmt_interface }}"
 # from vfio binding, so a device listed both here (by
 # netdev name) and in DEVICES (by PCI address) is refused
 # by name instead of being seized from the kernel path
-# tc HTB schedules on. Empty on the other planes.
-EXCLUDED_IFS=({{ edge_af_packet_wan_interfaces | join(' ') }})
+# tc HTB schedules on. Rendered only on the hybrid
+# plane: on any other plane the exclusion is empty,
+# so re-listing a former WAN device in vpp_pci_devices
+# after a plane switch restores its vfio binding even
+# while edge_af_packet_wan_interfaces is still
+# populated in the operator's variables (ED-18a
+# step 4).
+EXCLUDED_IFS=({% if edge_dataplane == 'vpp-dpdk-afpacket-wan' %}{{ edge_af_packet_wan_interfaces | join(' ') }}{% endif %})
 SYS="${REFLEXION_SYSFS:-/sys}"
 STATE_FILE="${REFLEXION_STATE_FILE:-/var/lib/reflexion/vfio-bound}"
 MODPROBE="${REFLEXION_MODPROBE:-modprobe}"

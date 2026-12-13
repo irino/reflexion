@@ -30,6 +30,26 @@
 //!   objects VPP never creates at startup) are expected
 //!   in the dump; if a saved plan implies them and none
 //!   is present, VPP's state is gone.
+//! - The af-packet variant (ED-18a step 4, design
+//!   section 5): a saved plan on
+//!   `vpp-dpdk-afpacket-wan` expects its af-packet
+//!   interfaces in VPP by name. VPP returning without
+//!   them — the startup exec did not run, the plugin
+//!   is not loaded — is the named
+//!   `af-packet-unverified` error state, never a
+//!   silent partial restore: no restore is attempted
+//!   while an expected interface is absent, the state
+//!   is logged by name with the missing interfaces
+//!   and the remedy, and the restore runs when they
+//!   return (or, when the interfaces are present but
+//!   the restore's pre-flight refuses — qdisc bypass
+//!   enabled or unproven — when VPP next restarts).
+//!   The bypass proof itself stays where step 2 put
+//!   it: the restore is a full sync, whose pre-flight
+//!   re-verifies existence and bypass-off before
+//!   anything is programmed, so a restore can never
+//!   partially re-apply around a missing or
+//!   bypassing WAN interface.
 //! - Loop protection: one restore episode gets at most
 //!   [`MAX_ATTEMPTS`] attempts with exponential backoff;
 //!   after that the watchdog stalls (logging the
@@ -49,8 +69,9 @@
 //! the file target has no dataplane to restore, and
 //! kernel/cradle planes have no VPP.
 
+use crate::afpacket::PREFLIGHT_REFUSAL;
 use crate::applier::Applier;
-use crate::edge::EdgePlan;
+use crate::edge::{DataPlane, EdgePlan};
 use crate::fwabf::{ApiTransport, FwabfTransport};
 use crate::sync::SyncEngine;
 use std::path::PathBuf;
@@ -100,6 +121,25 @@ enum State {
     Down,
     Restoring,
     Stalled,
+    /// The named ED-18a error state (design section
+    /// 5): VPP is up but the saved plan's af-packet
+    /// interfaces are missing, or the restore's
+    /// pre-flight refused them (bypass enabled or
+    /// unproven). No restore is attempted from here
+    /// until the interfaces return or VPP restarts.
+    AfPacketUnverified,
+}
+
+/// What the saved plan expects to find in VPP,
+/// re-derived per tick so plan changes are followed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Expectations {
+    /// Agent-created interface markers (prefixes):
+    /// GRE / VXLAN tunnels, loopbacks beyond `loop0`.
+    pub markers: Vec<String>,
+    /// The af-packet WAN interfaces' VPP names
+    /// (exact), on the ED-18a hybrid plane only.
+    pub af_packet: Vec<String>,
 }
 
 /// The watchdog state machine. Pure: the driver feeds
@@ -112,6 +152,20 @@ pub struct Watchdog {
     attempts: u32,
     next_attempt_tick: u64,
     markers_present: bool,
+    /// The expected af-packet interfaces absent at the
+    /// last Up tick, in expectation order.
+    af_missing: Vec<String>,
+    /// Whether leaving
+    /// [`State::AfPacketUnverified`] may happen on
+    /// the interfaces' return alone. True when the
+    /// state was entered for absence; false when the
+    /// interfaces were present but the restore's
+    /// pre-flight refused them (bypass), where only
+    /// a VPP restart — the operator fixing the
+    /// creation exec — re-arms the restore, so a
+    /// present-but-refused interface cannot spin a
+    /// restore/refusal loop.
+    af_exit_on_return: bool,
     log: Vec<String>,
 }
 
@@ -131,6 +185,8 @@ impl Watchdog {
             attempts: 0,
             next_attempt_tick: 0,
             markers_present: false,
+            af_missing: Vec::new(),
+            af_exit_on_return: false,
             log: Vec::new(),
         }
     }
@@ -151,13 +207,52 @@ impl Watchdog {
         })
     }
 
-    /// Feeds one tick. `markers` are the agent-created
-    /// interface markers the *current* saved plan
-    /// implies (empty when there is no saved plan or it
-    /// creates none); they are re-derived per tick so
-    /// plan changes are followed.
-    pub fn on_tick(&mut self, outcome: &ProbeOutcome, markers: &[String]) -> Action {
+    /// The expected af-packet interfaces absent from
+    /// the dumped `names`, in expectation order.
+    fn af_missing_from(names: &[String], expected: &[String]) -> Vec<String> {
+        expected
+            .iter()
+            .filter(|want| !names.iter().any(|name| name == *want))
+            .cloned()
+            .collect()
+    }
+
+    /// Enters the named `af-packet-unverified` error
+    /// state for the absent interfaces `missing`
+    /// (design section 5): logged by name, with the
+    /// remedy, and no restore attempted — a partial
+    /// restore around a missing WAN interface is the
+    /// one outcome this state exists to prevent.
+    fn enter_af_unverified(&mut self, missing: Vec<String>, context: &str) -> Action {
+        self.state = State::AfPacketUnverified;
+        self.attempts = 0;
+        self.af_exit_on_return = true;
+        self.log.push(format!(
+            "vpp watchdog: af-packet-unverified error state: {context} \
+             af-packet interface(s) {} are missing from VPP; no partial \
+             restore attempted — check af_packet_plugin.so is enabled \
+             and the startup exec (/etc/vpp/af-packet-wan.conf) creates \
+             them with qdisc-bypass-disable; the saved plan will be \
+             restored when they return",
+            missing.join(", ")
+        ));
+        self.af_missing = missing;
+        Action::None
+    }
+
+    /// Feeds one tick. `expectations` are what the
+    /// *current* saved plan expects in VPP (empty when
+    /// there is no saved plan); they are re-derived per
+    /// tick so plan changes are followed.
+    pub fn on_tick(&mut self, outcome: &ProbeOutcome, expectations: &Expectations) -> Action {
         self.tick += 1;
+        let markers = &expectations.markers;
+        // The af-packet absence observed this tick,
+        // remembered for the restore-refusal
+        // classification in `on_restore`.
+        if let ProbeOutcome::Up(names) = outcome {
+            self.af_missing = Self::af_missing_from(names, &expectations.af_packet);
+        }
         match self.state {
             State::Healthy => match outcome {
                 ProbeOutcome::Down(why) => {
@@ -169,6 +264,20 @@ impl Watchdog {
                     Action::None
                 }
                 ProbeOutcome::Up(names) => {
+                    if !self.af_missing.is_empty() {
+                        // VPP is up without the WAN
+                        // interfaces the saved plan
+                        // schedules on: the named error
+                        // state, whether this is an empty
+                        // boot, a restart the poll missed,
+                        // or an interface deleted under a
+                        // running VPP. This is also the
+                        // detection a plan with no tunnel
+                        // markers otherwise lacked.
+                        let missing = std::mem::take(&mut self.af_missing);
+                        return self
+                            .enter_af_unverified(missing, "VPP is up but the applied plan's");
+                    }
                     let present = Self::any_marker(names, markers);
                     let empty_boot =
                         !markers.is_empty() && !present && (self.markers_present || self.tick == 1);
@@ -189,6 +298,13 @@ impl Watchdog {
             State::Down => match outcome {
                 ProbeOutcome::Down(_) => Action::None,
                 ProbeOutcome::Up(_) => {
+                    if !self.af_missing.is_empty() {
+                        let missing = std::mem::take(&mut self.af_missing);
+                        return self.enter_af_unverified(
+                            missing,
+                            "VPP API socket is answering again but the saved plan's",
+                        );
+                    }
                     self.log.push(
                         "vpp watchdog: VPP API socket is answering again; \
                          restoring the saved plan"
@@ -212,6 +328,13 @@ impl Watchdog {
                     }
                     ProbeOutcome::Up(names) => {
                         self.markers_present = Self::any_marker(names, markers);
+                        if !self.af_missing.is_empty() {
+                            let missing = std::mem::take(&mut self.af_missing);
+                            return self.enter_af_unverified(
+                                missing,
+                                "during a restore episode the saved plan's",
+                            );
+                        }
                     }
                 }
                 if self.tick >= self.next_attempt_tick {
@@ -232,7 +355,61 @@ impl Watchdog {
                     ));
                     Action::None
                 }
-                ProbeOutcome::Up(_) => Action::None,
+                ProbeOutcome::Up(_) => {
+                    if !self.af_missing.is_empty() {
+                        let missing = std::mem::take(&mut self.af_missing);
+                        return self.enter_af_unverified(missing, "the saved plan's");
+                    }
+                    Action::None
+                }
+            },
+            State::AfPacketUnverified => match outcome {
+                ProbeOutcome::Down(why) => {
+                    // A VPP restart is the operator's
+                    // remedy path (fixed exec, plugin
+                    // enabled): re-arm like a fresh
+                    // crash, and the return is judged
+                    // again from Down.
+                    self.state = State::Down;
+                    self.attempts = 0;
+                    self.af_exit_on_return = false;
+                    self.log.push(format!(
+                        "vpp watchdog: VPP went down from the \
+                         af-packet-unverified error state ({why}); restore \
+                         re-armed for its return"
+                    ));
+                    Action::None
+                }
+                ProbeOutcome::Up(_) => {
+                    if expectations.af_packet.is_empty() {
+                        // The saved plan no longer expects
+                        // af-packet interfaces (plane
+                        // switch converged, plan removed):
+                        // the error state has nothing left
+                        // to guard.
+                        self.state = State::Healthy;
+                        self.af_exit_on_return = false;
+                        self.log.push(
+                            "vpp watchdog: af-packet-unverified error state \
+                             cleared: the saved plan no longer expects \
+                             af-packet interfaces"
+                                .to_string(),
+                        );
+                        return Action::None;
+                    }
+                    if self.af_missing.is_empty() && self.af_exit_on_return {
+                        self.af_exit_on_return = false;
+                        self.log.push(
+                            "vpp watchdog: af-packet interface(s) are back in \
+                             VPP; restoring the saved plan (the restore's \
+                             pre-flight re-verifies qdisc bypass before \
+                             anything is programmed)"
+                                .to_string(),
+                        );
+                        return self.begin_restore();
+                    }
+                    Action::None
+                }
             },
         }
     }
@@ -257,6 +434,34 @@ impl Watchdog {
                 self.attempts = 0;
             }
             Err(why) => {
+                if why.contains(PREFLIGHT_REFUSAL) {
+                    // The restore's pre-flight refused
+                    // the af-packet WAN state (missing
+                    // interface, qdisc bypass enabled
+                    // or unproven, list disagreement):
+                    // the named error state, not a
+                    // retryable generic failure and
+                    // never a partial restore — the
+                    // pre-flight runs before anything
+                    // is programmed. Exit on the
+                    // interfaces' return only when
+                    // absence is what was observed;
+                    // present-but-refused waits for a
+                    // VPP restart (see
+                    // `af_exit_on_return`).
+                    self.state = State::AfPacketUnverified;
+                    self.af_exit_on_return = !self.af_missing.is_empty();
+                    self.attempts = 0;
+                    self.log.push(format!(
+                        "vpp watchdog: af-packet-unverified error state: the \
+                         restore's af-packet pre-flight refused ({why}); no \
+                         partial restore was applied — fix the af-packet WAN \
+                         state (startup exec, qdisc-bypass-disable, \
+                         edge_af_packet_wan_interfaces) and restart VPP, or \
+                         return the missing interface(s) to VPP"
+                    ));
+                    return;
+                }
                 if self.attempts >= MAX_ATTEMPTS {
                     self.state = State::Stalled;
                     self.log.push(format!(
@@ -311,6 +516,41 @@ pub fn plan_markers(plan: &EdgePlan) -> Vec<String> {
     markers
 }
 
+/// The af-packet WAN interfaces a plan expects in
+/// VPP, by VPP name (ED-18a step 4): on the hybrid
+/// plane, every type-`WAN` DPDK-style interface's
+/// resolved name — the name translation resolved
+/// through the `af_packet_dump` chain when the plan
+/// was applied (step 2), never an assumed spelling.
+/// A kernel-owned WAN (LTE/WiFi) is not an af-packet
+/// candidate and expects nothing. Any other plane
+/// expects nothing: leaving the variant must never
+/// be blocked by the state it is leaving.
+pub fn plan_af_packet_interfaces(plan: &EdgePlan) -> Vec<String> {
+    if plan.dataplane != DataPlane::VppDpdkAfPacketWan {
+        return Vec::new();
+    }
+    let mut names: Vec<String> = plan
+        .physical_interfaces
+        .iter()
+        .filter(|iface| iface.iface_type == "WAN" && !iface.kernel_owned)
+        .map(|iface| iface.resolved_name.clone())
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Everything a plan expects to find in VPP: the
+/// agent-created markers plus, on the hybrid plane,
+/// the af-packet WAN interfaces.
+pub fn plan_expectations(plan: &EdgePlan) -> Expectations {
+    Expectations {
+        markers: plan_markers(plan),
+        af_packet: plan_af_packet_interfaces(plan),
+    }
+}
+
 // ----------------------------------------------------------------
 // The production driver.
 // ----------------------------------------------------------------
@@ -336,9 +576,9 @@ impl VppProbe for ApiTransport {
 
 /// The restore seam: re-applies the saved plan.
 pub trait PlanRestorer: Send {
-    /// The markers the current saved plan implies
+    /// What the current saved plan expects in VPP
     /// (re-read per tick, so plan changes are followed).
-    fn markers(&mut self) -> Vec<String>;
+    fn expectations(&mut self) -> Expectations;
     /// One full-sync restore of the saved request set.
     /// `Ok(true)` = a plan was restored, `Ok(false)` =
     /// there is no saved plan (a successful no-op).
@@ -365,10 +605,24 @@ impl EngineRestorer {
 }
 
 impl PlanRestorer for EngineRestorer {
-    fn markers(&mut self) -> Vec<String> {
+    fn expectations(&mut self) -> Expectations {
         match self.applier.applied_state() {
-            Ok(Some(state)) => plan_markers(&state.plan),
-            _ => Vec::new(),
+            Ok(Some(state)) => {
+                let mut expectations = plan_expectations(&state.plan);
+                if state.plan.dataplane != self.engine.dataplane() {
+                    // The saved plan belongs to the
+                    // plane this process is switching
+                    // away from: its af-packet
+                    // interfaces are exactly what the
+                    // switch removes, so their absence
+                    // must not hold the watchdog in the
+                    // named error state — the restore
+                    // converges to the engine's plane.
+                    expectations.af_packet.clear();
+                }
+                expectations
+            }
+            _ => Expectations::default(),
         }
     }
 
@@ -397,8 +651,8 @@ fn run_watchdog<P: VppProbe, R: PlanRestorer>(probe: &mut P, restorer: &mut R, t
     let mut elapsed = 0u64;
     loop {
         let outcome = probe.probe();
-        let markers = restorer.markers();
-        if watchdog.on_tick(&outcome, &markers) == Action::Restore {
+        let expectations = restorer.expectations();
+        if watchdog.on_tick(&outcome, &expectations) == Action::Restore {
             let result = restorer.restore();
             watchdog.on_restore(&result);
         }
@@ -449,8 +703,18 @@ mod tests {
         ProbeOutcome::Down("connect refused".to_string())
     }
 
-    fn markers() -> Vec<String> {
-        vec!["gre".to_string(), "loop1".to_string()]
+    fn markers() -> Expectations {
+        Expectations {
+            markers: vec!["gre".to_string(), "loop1".to_string()],
+            af_packet: Vec::new(),
+        }
+    }
+
+    fn af_expectations() -> Expectations {
+        Expectations {
+            markers: Vec::new(),
+            af_packet: vec!["host-eth1".to_string()],
+        }
     }
 
     #[test]
@@ -528,8 +792,14 @@ mod tests {
         // marker path; physical interfaces coming and
         // going is not a restart signal either.
         let mut watchdog = Watchdog::new();
-        assert_eq!(watchdog.on_tick(&up(&["local0"]), &[]), Action::None);
-        assert_eq!(watchdog.on_tick(&up(&["local0"]), &[]), Action::None);
+        assert_eq!(
+            watchdog.on_tick(&up(&["local0"]), &Expectations::default()),
+            Action::None
+        );
+        assert_eq!(
+            watchdog.on_tick(&up(&["local0"]), &Expectations::default()),
+            Action::None
+        );
         let mut watchdog = Watchdog::new();
         assert_eq!(
             watchdog.on_tick(&up(&["local0", "GigabitEthernet0/8/0"]), &markers()),
@@ -539,7 +809,10 @@ mod tests {
         // Nothing was saved after all (the restore said
         // so): stay healthy and quiet.
         assert_eq!(
-            watchdog.on_tick(&up(&["local0", "GigabitEthernet0/8/0"]), &[]),
+            watchdog.on_tick(
+                &up(&["local0", "GigabitEthernet0/8/0"]),
+                &Expectations::default()
+            ),
             Action::None
         );
     }
@@ -616,6 +889,153 @@ mod tests {
         assert!(plan_markers(&EdgePlan::default()).is_empty());
     }
 
+    #[test]
+    fn af_packet_missing_is_a_named_error_state_not_a_partial_restore() {
+        // ED-18a step 4 (design section 5): VPP came
+        // back without the af-packet WAN interface the
+        // saved plan schedules on. No restore is
+        // attempted while it is absent; the state is
+        // named in the log with the interface and the
+        // remedy; the restore runs when it returns.
+        // The plan has no tunnel markers, so this is
+        // also the empty-boot detection such a plan
+        // otherwise lacked.
+        let mut watchdog = Watchdog::new();
+        assert_eq!(
+            watchdog.on_tick(&up(&["local0", "GigabitEthernet0/9/0"]), &af_expectations()),
+            Action::None
+        );
+        // Still missing: still no restore, and the
+        // named state is logged once, not per tick.
+        for _ in 0..5 {
+            assert_eq!(
+                watchdog.on_tick(&up(&["local0"]), &af_expectations()),
+                Action::None
+            );
+        }
+        let log = watchdog.take_log().join("\n");
+        assert!(log.contains("af-packet-unverified error state"), "{log}");
+        assert!(log.contains("host-eth1"), "{log}");
+        assert!(log.contains("no partial restore"), "{log}");
+        assert_eq!(log.matches("af-packet-unverified").count(), 1, "{log}");
+        // The interface returns (exec fixed, VPP
+        // restarted or the interface created): the
+        // restore runs, and its pre-flight re-verifies
+        // bypass before programming anything.
+        assert_eq!(
+            watchdog.on_tick(&up(&["local0", "host-eth1"]), &af_expectations()),
+            Action::Restore
+        );
+        watchdog.on_restore(&Ok(true));
+        assert_eq!(
+            watchdog.on_tick(&up(&["local0", "host-eth1"]), &af_expectations()),
+            Action::None
+        );
+        let log = watchdog.take_log().join("\n");
+        assert!(log.contains("are back in VPP"), "{log}");
+        assert!(log.contains("restored"), "{log}");
+    }
+
+    #[test]
+    fn af_packet_vanishing_under_a_running_vpp_is_named_too() {
+        // Healthy, then the interface is deleted under
+        // a running VPP (no socket down): the named
+        // state, and a restore when it returns — the
+        // deletion took the interface's programmed
+        // state with it.
+        let mut watchdog = Watchdog::new();
+        assert_eq!(
+            watchdog.on_tick(&up(&["local0", "host-eth1"]), &af_expectations()),
+            Action::None
+        );
+        assert_eq!(
+            watchdog.on_tick(&up(&["local0"]), &af_expectations()),
+            Action::None
+        );
+        let log = watchdog.take_log().join("\n");
+        assert!(log.contains("af-packet-unverified error state"), "{log}");
+        assert_eq!(
+            watchdog.on_tick(&up(&["local0", "host-eth1"]), &af_expectations()),
+            Action::Restore
+        );
+        watchdog.on_restore(&Ok(true));
+    }
+
+    #[test]
+    fn af_packet_preflight_refusal_is_named_and_waits_for_a_restart() {
+        // The interface is present but the restore's
+        // pre-flight refuses it (qdisc bypass enabled):
+        // the named error state, and presence alone
+        // does not re-trigger the restore — a
+        // present-but-refused interface must not spin
+        // a restore/refusal loop. A VPP restart (the
+        // operator's remedy) re-arms.
+        let mut watchdog = Watchdog::new();
+        assert_eq!(
+            watchdog.on_tick(&up(&["local0", "host-eth1"]), &af_expectations()),
+            Action::None
+        );
+        assert_eq!(watchdog.on_tick(&down(), &af_expectations()), Action::None);
+        assert_eq!(
+            watchdog.on_tick(&up(&["local0", "host-eth1"]), &af_expectations()),
+            Action::Restore
+        );
+        watchdog.on_restore(&Err(format!(
+            "full sync failed: {PREFLIGHT_REFUSAL} (nothing applied):\n- qdisc bypass is enabled on af-packet WAN interface host-eth1"
+        )));
+        for _ in 0..5 {
+            assert_eq!(
+                watchdog.on_tick(&up(&["local0", "host-eth1"]), &af_expectations()),
+                Action::None
+            );
+        }
+        let log = watchdog.take_log().join("\n");
+        assert!(log.contains("af-packet-unverified error state"), "{log}");
+        assert!(log.contains("qdisc bypass is enabled"), "{log}");
+        assert!(log.contains("no partial restore was applied"), "{log}");
+        // Restart with the exec fixed: down re-arms,
+        // the return restores.
+        assert_eq!(watchdog.on_tick(&down(), &af_expectations()), Action::None);
+        assert_eq!(
+            watchdog.on_tick(&up(&["local0", "host-eth1"]), &af_expectations()),
+            Action::Restore
+        );
+        watchdog.on_restore(&Ok(true));
+    }
+
+    #[test]
+    fn af_packet_expectations_come_from_the_hybrid_plan_only() {
+        let iface = |iface_type: &str, name: &str, kernel_owned: bool| crate::edge::PlanInterface {
+            dev_id: format!("pci:{name}"),
+            iface_type: iface_type.to_string(),
+            resolved_name: name.to_string(),
+            kernel_owned,
+        };
+        let plan = EdgePlan {
+            dataplane: DataPlane::VppDpdkAfPacketWan,
+            physical_interfaces: vec![
+                iface("WAN", "host-eth1", false),
+                iface("LAN", "GigabitEthernet0/9/0", false),
+                // A kernel-owned LTE WAN expects no
+                // af-packet interface.
+                iface("WAN", "wwan0", true),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            plan_af_packet_interfaces(&plan),
+            vec!["host-eth1".to_string()]
+        );
+        // The same interfaces on another plane expect
+        // nothing: leaving the variant is never
+        // blocked by the state it is leaving.
+        let plan = EdgePlan {
+            dataplane: DataPlane::VppDpdk,
+            ..plan
+        };
+        assert!(plan_af_packet_interfaces(&plan).is_empty());
+    }
+
     // -- driver glue with fakes ----------------------------
 
     #[derive(Default)]
@@ -641,13 +1061,13 @@ mod tests {
 
     #[derive(Default)]
     struct FakeRestorer {
-        markers: Vec<String>,
+        markers: Expectations,
         results: VecDeque<Result<bool, String>>,
         calls: usize,
     }
 
     impl PlanRestorer for FakeRestorer {
-        fn markers(&mut self) -> Vec<String> {
+        fn expectations(&mut self) -> Expectations {
             self.markers.clone()
         }
 
@@ -674,6 +1094,33 @@ mod tests {
             calls: 0,
         };
         run_watchdog(&mut probe, &mut restorer, Some(4));
+        assert_eq!(restorer.calls, 1);
+    }
+
+    #[test]
+    fn driver_never_restores_while_the_af_packet_interface_is_missing() {
+        // The named error state at the driver seam:
+        // VPP returns without host-eth1, ticks pass,
+        // and the restorer is never called; the
+        // interface's return is what releases the
+        // restore.
+        let mut probe = FakeProbe {
+            script: VecDeque::from(vec![
+                up(&["local0", "host-eth1"]),
+                down(),
+                up(&["local0"]),
+                up(&["local0"]),
+                up(&["local0", "host-eth1"]),
+                up(&["local0", "host-eth1"]),
+            ]),
+            last: None,
+        };
+        let mut restorer = FakeRestorer {
+            markers: af_expectations(),
+            results: VecDeque::from(vec![Ok(true)]),
+            calls: 0,
+        };
+        run_watchdog(&mut probe, &mut restorer, Some(6));
         assert_eq!(restorer.calls, 1);
     }
 }

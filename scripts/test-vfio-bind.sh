@@ -19,9 +19,16 @@ check() { # check <description> <condition...>
 }
 
 render() { # render <devices> <mgmt-if> <out> [excluded-ifs]
+  # The EXCLUDED_IFS line carries a Jinja plane
+  # conditional since ED-18a step 4 (the exclusion
+  # renders only on the hybrid plane); substitute the
+  # whole line with the case's exclusion list. The
+  # plane conditional itself is covered by the
+  # Ansible rendering checks
+  # (test-af-packet-wan-ansible.sh).
   sed -e "s/{{ vpp_pci_devices | join(' ') }}/$1/" \
       -e "s/{{ edge_mgmt_interface }}/$2/" \
-      -e "s/{{ edge_af_packet_wan_interfaces | join(' ') }}/${4:-}/" \
+      -e "s/^EXCLUDED_IFS=.*/EXCLUDED_IFS=(${4:-})/" \
       "$TEMPLATE" > "$3"
   chmod +x "$3"
 }

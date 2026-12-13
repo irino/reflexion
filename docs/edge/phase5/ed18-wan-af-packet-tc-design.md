@@ -1,15 +1,15 @@
 # ED-18 design: WAN af-packet + tc HTB egress scheduling (LAN stays DPDK)
 
 Status: **design recorded** (2026-12-13, patch 97);
-**implementation steps 1–3 landed** (2026-12-13, patches 101,
-102 and 103) on the maintainer's go-ahead, with the §9 decision
-points settled as recorded at the end of §9. Steps 4–5
-(retraction/watchdog, docs/runbook) are later patches. Since
+**implementation steps 1–4 landed** (2026-12-13, patches 101,
+102, 103 and 104) on the maintainer's go-ahead, with the §9
+decision points settled as recorded at the end of §9. Step 5
+(docs/runbook) is a later patch. Since
 step 3 a QoS policy bound to an af-packet WAN interface renders
 its HTB tree on the physical netdev and its scheduling rows are
 applied, not counted as dropped; rows bound to a non-af-packet
 interface keep the counted disclosure. No live-traffic claim is
-made by steps 1–3: whether the tree actually schedules under
+made by steps 1–4: whether the tree actually schedules under
 traffic (including tunnel outer-header marking and the probe
 mark's survival through VPP egress marking) is ED-18a.3. This document designs variant **ED-18a** (the
 maintainer's leading candidate, 2026-12-08); variant ED-18b
@@ -446,7 +446,22 @@ the one unacceptable failure. Hence:
   plugin check. The watchdog's VPP-restart resync must
   re-verify af-packet interfaces exist before re-applying; if
   VPP came back without them, that is a named error state, not
-  a silent partial restore.
+  a silent partial restore. *Step 4 status (patch 104): the
+  watchdog expects the saved hybrid plan's af-packet
+  interfaces by VPP name; VPP up without them — empty boot, a
+  restart the socket poll missed, or an interface deleted
+  under a running VPP — enters the named
+  `af-packet-unverified` error state, logged with the missing
+  interfaces and the remedy, and no restore is attempted
+  while they are absent. Their return releases the restore,
+  whose pre-flight re-verifies existence and bypass-off
+  before anything is programmed. A restore whose pre-flight
+  refuses (bypass enabled or unproven, list disagreement)
+  enters the same named state; present-but-refused waits for
+  a VPP restart rather than spinning a restore/refusal loop.
+  A saved plan belonging to a plane the process is switching
+  away from expects nothing, so the switch is never blocked
+  by the state it leaves.*
 - **qdisc bypass found enabled** on a created interface →
   hard fail. This is the silent-no-op trap (§3.1); the agent
   verifies the state it can read at apply time. Correction
@@ -470,6 +485,25 @@ the one unacceptable failure. Hence:
   af-packet interfaces and restores vfio binding if the
   operator re-lists the device under `vpp_pci_devices`.
   Removal of already-absent state is success (idempotent).
+  *Step 4 status (patch 104): formalised and fixture-tested.
+  A full apply entering or leaving the variant additionally
+  converges every listed WAN netdev even when neither plan
+  carries tc lines, so a tree orphaned by a crashed apply or
+  a policy removed while the agent was down does not survive
+  the next full sync; the management interface is never a
+  teardown target, even if a stale plan or list names it; a
+  rebuild that fails part-way restores the previous tree
+  before the apply fails hard (delta and full alike), ahead
+  of the sync rollback. On the Ansible side, a setup re-run
+  selecting another plane now also removes the HTB qdiscs
+  from the listed netdevs (keep the list populated for the
+  switch run so the netdevs are known; the agent's
+  displaced-plan retraction is the second layer), and the
+  vfio bind script's WAN exclusion renders only on the
+  hybrid plane, so re-listing a former WAN device under
+  `vpp_pci_devices` restores its binding even while the WAN
+  list is still populated. Live retraction/persistence
+  remains ED-18a.4.*
 - **Note-counted, as today:** classification-policer attach
   limits, traffic-map metadata limits, DSCP-shadowed queues,
   tunnel forms that do not propagate the mark (§3.4) — each
@@ -529,6 +563,21 @@ the one unacceptable failure. Hence:
    on this variant, plane-switch cleanup, watchdog af-packet
    verification. Tests: apply/remove/re-apply idempotence,
    partial-failure rollback fixtures (patch 85 style).
+   *Landed patch 104 (2026-12-13): old-or-new-plan teardown
+   plus listed-netdev convergence on a full apply entering
+   or leaving the variant, management never a teardown
+   target, partial-rebuild failure restoring the previous
+   tree, Ansible plane-switch HTB removal and the
+   hybrid-only vfio exclusion, and the watchdog's named
+   `af-packet-unverified` error state (§5). Fixtures:
+   apply/remove/re-apply idempotence, orphan convergence,
+   plane switch away and back (target and sync-engine
+   level), policy removal through the engine, partial
+   failure rollback on delta and full paths, watchdog
+   named-error entry/exit. With steps 1–4 landed the
+   ED-18a.2 implementation evidence is complete; no pass is
+   recorded by the patch itself and no live claim is made —
+   a.3–a.5 are Phase 6.*
 5. **Docs + runbook.** User guide (when to choose, §1),
    compatibility matrix row, Phase 6 runbook entry (§8),
    register update. EN+JA throughout.
