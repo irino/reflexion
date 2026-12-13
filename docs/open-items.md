@@ -329,6 +329,18 @@ site-to-site creation, dedupe, generated `add-tunnel`).
 No sub-entry passes; count stays 21 parents — the
 P6-05c/d tunnel legs are now expressible through the
 management workflow and await the VM tranche.
+Patch 92 (2026-12-13) fixed finding F9 in code: peer +
+PSK tunnels generate instead of failing unconditionally
+(the fork creates peer tunnels only as IKEv2; the peer
+form now uses the device form's stored `tunnelKeys`
+shape, generated and persisted at apply when absent,
+with the same derived /31, SPIs and
+aes-cbc-128/sha-256-128 algorithms, so GRE+xfrm to a
+plain peer no longer needs a masquerading deviceB
+document — though that form also works via patch 91).
+Verified by a syncgen fixture asserting the derived
+values for pre-seeded and generated keys. No sub-entry
+passes; count stays 21 parents.
 
 ---
 

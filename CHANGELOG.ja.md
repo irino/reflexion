@@ -54,6 +54,16 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Added
 
+- **peer + PSK トンネル**（パッチ92、Phase 6 発見事項 F9）：
+  apply 生成が `encryptionMethod: "psk"` の peer トンネルを
+  拒否しなくなった。原典は peer トンネルを IKEv2 でしか
+  作らないため、plain peer への GRE+xfrm は第2デバイス文書に
+  偽装するしかなかったが、peer 形式でもデバイス形式の
+  保存キー形状（トンネルドキュメントの `tunnelKeys`、無ければ
+  apply 時に生成・永続化）と同一の導出 /31・SPI・
+  アルゴリズム（aes-cbc-128 / sha-256-128）で生成する。
+  plain peer は apply 後に読み戻した導出値で設定する。
+  実脚は Phase 6（P6-05d）のまま。
 - **トンネル作成**（パッチ91、Phase 6 発見事項 F8）：
   `POST /api/devices/apply` が原典の `tunnels` メソッドを実装
   （サイト間 full-mesh／hub-and-spoke、パスレーベル対応付け、

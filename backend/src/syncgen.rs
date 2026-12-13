@@ -1132,14 +1132,16 @@ impl Ctx {
         match encryption.as_str() {
             "none" => {}
             "psk" => {
-                if peer_ref_present(p) {
-                    // Peer PSK tunnels carry their keys on the
-                    // peer document in the fork shape; without
-                    // them there is nothing to translate.
-                    return Err(format!(
-                        "apply: peer tunnel {num} with psk encryption has no stored keys"
-                    ));
-                }
+                // Peer + PSK (finding F9): the fork creates
+                // peer tunnels only as IKEv2, so a plain
+                // GRE+xfrm peer had to masquerade as a
+                // second device document. The stored-key
+                // shape is the device form's: tunnelKeys on
+                // the tunnel document, generated and
+                // persisted at apply when absent, with the
+                // same derived /31, SPIs and algorithms.
+                // The plain peer is configured from those
+                // derived values (read back after apply).
                 let keys = match get(p, "tunnelKeys") {
                     Some(k)
                         if ["key1", "key2", "key3", "key4"]
@@ -1295,10 +1297,6 @@ impl Ctx {
             }))
         }
     }
-}
-
-fn peer_ref_present(tunnel: &Value) -> bool {
-    get(tunnel, "peer").and_then(ref_id).is_some()
 }
 
 /// Fork tunnel MTU: advancedOptions.mtu, else the smaller
@@ -2167,5 +2165,100 @@ mod tests {
             .remove("IPv4");
         let err = generate(&store, &device).await.err().unwrap();
         assert!(err.contains("no valid IPv4 CIDR"), "{err}");
+    }
+    /// F9: peer + PSK generates GRE+xfrm parameters with
+    /// the fork derivations — pre-seeded keys are used
+    /// verbatim, absent keys are generated for persistence.
+    #[tokio::test]
+    async fn peer_psk_tunnel_generates_derived_sas() {
+        let (store, device) = seeded_store().await;
+        for (collection, id, payload) in [
+            (
+                "peers",
+                "peer1",
+                json!({"name": "plain", "remoteIP": "192.168.1.2",
+                       "ips": [], "urls": []}),
+            ),
+            (
+                "tunnels",
+                "tun-peer-psk",
+                json!({
+                    "num": 2, "isActive": true, "isPending": false,
+                    "deviceA": "dev-a", "interfaceA": "if-wan-a",
+                    "peer": "peer1", "encryptionMethod": "psk",
+                    "advancedOptions": {"routing": "static", "mtu": 1400},
+                    "tunnelKeys": {
+                        "key1": "00000000000000000000000000000001",
+                        "key2": "00000000000000000000000000000002",
+                        "key3": "00000000000000000000000000000003",
+                        "key4": "00000000000000000000000000000004",
+                    },
+                }),
+            ),
+            (
+                "tunnels",
+                "tun-peer-psk-generated",
+                json!({
+                    "num": 3, "isActive": true, "isPending": false,
+                    "deviceA": "dev-a", "interfaceA": "if-wan-a",
+                    "peer": "peer1", "encryptionMethod": "psk",
+                    "advancedOptions": {"routing": "static"},
+                }),
+            ),
+        ] {
+            store
+                .insert_doc(&DocRecord {
+                    collection: collection.into(),
+                    id: id.into(),
+                    org_id: "org1".into(),
+                    account_id: String::new(),
+                    payload,
+                })
+                .await
+                .unwrap();
+        }
+        let generated = generate(&store, &device).await.unwrap();
+        let tunnels: Vec<&Value> = generated
+            .requests
+            .iter()
+            .filter(|r| r["message"].as_str() == Some("add-tunnel"))
+            .map(|r| &r["params"])
+            .collect();
+        let seeded = tunnels
+            .iter()
+            .find(|params| params["tunnel-id"] == 2)
+            .expect("peer psk tunnel generated");
+        assert_eq!(seeded["dst"], "192.168.1.2");
+        assert_eq!(seeded["peer"]["addr"], "10.100.0.6/31");
+        assert_eq!(seeded["ipsec"]["local-sa"]["spi"], 6);
+        assert_eq!(seeded["ipsec"]["remote-sa"]["spi"], 7);
+        assert_eq!(seeded["ipsec"]["local-sa"]["crypto-alg"], "aes-cbc-128");
+        assert_eq!(seeded["ipsec"]["local-sa"]["integr-alg"], "sha-256-128");
+        assert_eq!(
+            seeded["ipsec"]["local-sa"]["crypto-key"],
+            "00000000000000000000000000000001"
+        );
+        assert_eq!(
+            seeded["ipsec"]["remote-sa"]["integr-key"],
+            "00000000000000000000000000000004"
+        );
+        // Absent keys: generated and queued for persistence
+        // (plus the seeded store's device-form tunnel).
+        let generated_tunnel = tunnels
+            .iter()
+            .find(|params| params["tunnel-id"] == 3)
+            .expect("generated-key peer tunnel");
+        assert_eq!(generated_tunnel["peer"]["addr"], "10.100.0.8/31");
+        assert_eq!(generated_tunnel["ipsec"]["local-sa"]["spi"], 8);
+        let persisted: Vec<&str> = generated
+            .tunnel_key_updates
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect();
+        assert!(
+            persisted.contains(&"tun-peer-psk-generated"),
+            "{persisted:?}"
+        );
+        assert!(!persisted.contains(&"tun-peer-psk"), "{persisted:?}");
     }
 }

@@ -55,6 +55,18 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Added
 
+- **Peer + PSK tunnels** (patch 92, Phase 6 finding F9):
+  apply generation no longer rejects `encryptionMethod:
+  "psk"` peer tunnels. The fork creates peer tunnels only
+  as IKEv2, so GRE+xfrm to a plain peer previously had to
+  masquerade as a second device document; now the peer
+  form generates with the device form's stored-key shape
+  (`tunnelKeys` on the tunnel document, generated and
+  persisted at apply when absent) and the same derived
+  /31, SPIs and algorithms (aes-cbc-128 / sha-256-128) —
+  the plain peer is configured from the derived values
+  read back after apply. Live leg remains Phase 6
+  (P6-05d).
 - **Tunnel creation** (patch 91, Phase 6 finding F8):
   `POST /api/devices/apply` now implements the fork's
   `tunnels` method — site-to-site (full-mesh / hub-and-spoke,
