@@ -731,7 +731,11 @@ Troubleshoot). The screens the code implements:
   apply, deletion, static routes (list / add / delete), and
   JSON views of configuration, status, health, statistics,
   tunnels and logs.
-- **Tunnels** — the active tunnels of the default organization.
+- **Tunnels** — the active tunnels of the default organization,
+  with a minimal creation form (device to peer, or two devices
+  site-to-site; encryption and routing selectable). Creation
+  uses the fork's `POST /api/devices/apply` `tunnels` method;
+  path-label selection and hub-and-spoke are API-only.
 - **Path labels** — list, create, delete. Labels are the
   building block of path selection: a tunnel or a DIA (direct
   internet access) interface carries labels, and policies route

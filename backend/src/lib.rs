@@ -16,3 +16,4 @@ pub mod secrets;
 pub mod store;
 pub mod syncgen;
 pub mod tls;
+pub mod tunnel_create;

@@ -2391,3 +2391,196 @@ async fn upgrade_schedule_queues_self_upgrade_job() {
     let jobs = state.store.list_docs("jobs", &org_id, "").await.unwrap();
     assert_eq!(jobs.len(), 1, "bare date must not queue a job");
 }
+
+/// F8: tunnel creation through the fork's apply shape —
+/// `POST /api/devices/apply` with `method: "tunnels"` —
+/// creates tunnel documents (peer and site-to-site) that
+/// apply generation then turns into `add-tunnel` requests;
+/// repeats dedupe instead of duplicating.
+#[tokio::test]
+async fn tunnel_creation_via_apply_method() {
+    use reflexion_backend::store::DeviceRecord;
+    let (base_url, mailer, state) = start().await;
+    let mut client = Client::new(base_url.clone());
+    client
+        .register(&registration("tunnels@example.com"))
+        .await
+        .unwrap();
+    let (id, token) = verification_link_params(&mailer);
+    client
+        .verify_account(&VerifyAccountRequest { id, token })
+        .await
+        .unwrap();
+    client
+        .login(&LoginRequest {
+            username: "tunnels@example.com".to_string(),
+            password: "correct horse battery staple".to_string(),
+            captcha: None,
+        })
+        .await
+        .unwrap();
+    let mut jwt = client.token().unwrap().to_string();
+    let http = reqwest::Client::new();
+    let org: serde_json::Value = http
+        .post(format!("{base_url}/api/organizations"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({ "name": "Tunnels", "group": "default" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let org_id = org["_id"].as_str().unwrap().to_string();
+    let response = http
+        .post(format!("{base_url}/api/organizations/select"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({ "org": org_id }))
+        .send()
+        .await
+        .unwrap();
+    if let Some(rotated) = response.headers().get("refresh-jwt") {
+        jwt = rotated.to_str().unwrap().to_string();
+    }
+
+    let device = |id: &str, wan: &str, gateway: &str| DeviceRecord {
+        id: id.to_string(),
+        org_id: org_id.clone(),
+        name: id.to_string(),
+        payload: serde_json::json!({
+            "name": id, "machineId": format!("machine-{id}"),
+            "isApproved": true,
+            "interfaces": [{
+                "_id": format!("if-{id}"), "devId": "pci:0000:00:08.00",
+                "name": "enp0s8", "type": "WAN", "isAssigned": true,
+                "IPv4": wan, "IPv4Mask": "30", "gateway": gateway,
+                "metric": 100, "useStun": false, "deviceType": "dpdk",
+            }],
+        }),
+    };
+    let dev_a = device("dev-a", "10.10.1.1", "10.10.1.2");
+    state.store.insert_device(&dev_a).await.unwrap();
+    state
+        .store
+        .insert_device(&device("dev-b", "10.10.2.2", "10.10.2.1"))
+        .await
+        .unwrap();
+
+    let peer: serde_json::Value = http
+        .post(format!("{base_url}/api/peers"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({
+            "name": "plain-peer", "remoteIP": "10.10.1.2",
+            "ips": [], "urls": [],
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let peer_id = peer["_id"].as_str().unwrap().to_string();
+
+    // Peer tunnel (VXLAN form via the encryption override).
+    let created: serde_json::Value = http
+        .post(format!("{base_url}/api/devices/apply"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({
+            "method": "tunnels",
+            "devices": { "dev-a": true },
+            "meta": {
+                "tunnelType": "peer",
+                "peers": [peer_id],
+                "pathLabels": [],
+                "encryptionMethod": "none",
+                "advancedOptions": { "routing": "static", "mtu": 1450 },
+            },
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(created["status"], "completed", "{created}");
+    assert_eq!(created["tunnels"].as_array().unwrap().len(), 1);
+
+    // The stored tunnel generates an add-tunnel request.
+    let generated = reflexion_backend::syncgen::generate(&state.store, &dev_a)
+        .await
+        .unwrap();
+    let tunnel = generated
+        .requests
+        .iter()
+        .find(|request| request["message"] == "add-tunnel")
+        .expect("generated set carries add-tunnel");
+    assert_eq!(tunnel["params"]["dst"], "10.10.1.2");
+    assert_eq!(tunnel["params"]["encryption-mode"], "none");
+
+    // Repeating the same creation dedupes.
+    let again: serde_json::Value = http
+        .post(format!("{base_url}/api/devices/apply"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({
+            "method": "tunnels",
+            "devices": { "ids": ["dev-a"] },
+            "meta": {
+                "tunnelType": "peer", "peers": [peer_id],
+                "encryptionMethod": "none",
+                "advancedOptions": { "routing": "static" },
+            },
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(again["tunnels"].as_array().unwrap().len(), 0, "{again}");
+
+    // Site-to-site between the two devices.
+    let site: serde_json::Value = http
+        .post(format!("{base_url}/api/devices/apply"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({
+            "method": "tunnels",
+            "devices": { "ids": ["dev-a", "dev-b"] },
+            "meta": {
+                "topology": "fullMesh", "pathLabels": [],
+                "advancedOptions": { "routing": "static" },
+            },
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(site["tunnels"].as_array().unwrap().len(), 1, "{site}");
+
+    let tunnels: serde_json::Value = http
+        .get(format!("{base_url}/api/tunnels"))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(tunnels.as_array().unwrap().len(), 2, "{tunnels}");
+
+    // Site-to-site with one device is refused.
+    let status = http
+        .post(format!("{base_url}/api/devices/apply"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({
+            "method": "tunnels",
+            "devices": { "ids": ["dev-a"] },
+            "meta": { "topology": "fullMesh" },
+        }))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(status, reqwest::StatusCode::BAD_REQUEST);
+}

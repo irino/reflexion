@@ -53,8 +53,9 @@ impl Client {
     /// Applies a command to a set of devices
     /// (`POST /api/devices/apply`).
     ///
-    /// Answers 202 with the created job ids. This backend only
-    /// implements the `sync` method of [`DeviceCommand`].
+    /// Answers 202 with the created job ids. This backend
+    /// implements the `sync` and `tunnels` methods of
+    /// [`DeviceCommand`].
     pub async fn apply_devices(
         &mut self,
         command: &DeviceCommand,

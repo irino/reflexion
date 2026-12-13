@@ -54,6 +54,18 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Added
 
+- **トンネル作成**（パッチ91、Phase 6 発見事項 F8）：
+  `POST /api/devices/apply` が原典の `tunnels` メソッドを実装
+  （サイト間 full-mesh／hub-and-spoke、パスレーベル対応付け、
+  組織の暗号方式。peer トンネルは原典どおり既定 IKEv2）。
+  apply 生成が消費するトンネルドキュメントを作成し、関係する
+  全デバイスへ適用する。明記した拡張として
+  `meta.encryptionMethod` によるトンネル毎の方式上書き
+  （原典では表現できない plain-peer VXLAN/PSK 脚）と
+  `advancedOptions.routing: "static"`。フロントエンドの
+  トンネル画面に最小の作成フォームを追加。golden master
+  乖離なし（`DeviceCommand.method`/`meta` はスキーマ上
+  自由形式）。実トンネル脚は Phase 6（ED-02）のまま。
 - **検証クローズ基準：変種毎のサブ番号付け**（パッチ83）：
   Phase 6 ランブックと未決事項登録簿（日英）にクローズ規則——
   必須変種の部分集合では項目は閉じない——を明記し、必須の

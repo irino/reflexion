@@ -314,6 +314,21 @@ frontend gate. No sub-entry passes; count stays 21
 parents — live re-validation of F1–F7, including the
 P6-02a reboot leg and live counter movement, is the
 next tranche.
+Patch 91 (2026-12-13) fixed tranche-2 pre-run finding F8
+in code: tunnel creation now exists through the fork's
+apply shape (`POST /api/devices/apply`, `method:
+"tunnels"` — site-to-site full-mesh/hub-and-spoke with
+path-label pairing and the organization encryption
+method, peer tunnels IKEv2 by default), creating the
+tunnel documents syncgen consumes and applying every
+involved device; `meta.encryptionMethod` and
+`routing: "static"` are documented extensions for
+plain-peer legs, and the frontend gains a minimal
+creation form. Verified by a contract test (peer +
+site-to-site creation, dedupe, generated `add-tunnel`).
+No sub-entry passes; count stays 21 parents — the
+P6-05c/d tunnel legs are now expressible through the
+management workflow and await the VM tranche.
 
 ---
 

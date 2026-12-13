@@ -2294,8 +2294,11 @@ pub async fn create_device_upgrade_schedule(
 }
 
 /// `POST /api/devices/apply` — bulk apply. The body is the
-/// fork's DeviceCommand `{method, devices, meta}`; only the
-/// `sync` method exists. Answers the fork's shape
+/// fork's DeviceCommand `{method, devices, meta}`; the
+/// `sync` method applies the selected devices and the
+/// `tunnels` method creates tunnels between them (or to
+/// peers) and applies the result (finding F8, see
+/// [`crate::tunnel_create`]). Answers the fork's shape
 /// `{ids, status, errorCodes}` with the recorded job ids.
 pub async fn apply_devices_bulk(
     State(s): State<Arc<AppState>>,
@@ -2308,29 +2311,16 @@ pub async fn apply_devices_bulk(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
+    if method == "tunnels" {
+        return crate::tunnel_create::create_tunnels(&s, &user, &b).await;
+    }
     if method != "sync" {
         return Err(api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Apply method not found",
         ));
     }
-    let ids: Vec<String> = match b.get("devices") {
-        Some(Value::Object(devices)) => devices
-            .get("ids")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|item| item.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default(),
-        Some(Value::Array(items)) => items
-            .iter()
-            .filter_map(|item| item.as_str().map(str::to_string))
-            .collect(),
-        _ => Vec::new(),
-    };
+    let ids = crate::tunnel_create::selected_device_ids(&b);
     let mut job_ids = Vec::new();
     for id in &ids {
         let device = visible_device(&s, &user, id).await?;

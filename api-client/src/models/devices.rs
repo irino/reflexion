@@ -88,11 +88,12 @@ pub struct DevicesDeleteRequest {
 ///
 /// Golden master schema: `DeviceCommand`. The `devices` and
 /// `meta` properties are bare objects in the schema, so they stay
-/// untyped here. This backend only implements the `sync` method,
-/// with `devices` shaped as `{"ids": [...]}`.
+/// untyped here. This backend implements the `sync` method (with
+/// `devices` shaped as `{"ids": [...]}`) and the `tunnels`
+/// creation method (finding F8).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct DeviceCommand {
-    /// Command name (this backend accepts only `sync`).
+    /// Command name (`sync` or `tunnels`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub method: Option<String>,
     /// Target selection (a bare object in the schema).

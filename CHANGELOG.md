@@ -55,6 +55,19 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Added
 
+- **Tunnel creation** (patch 91, Phase 6 finding F8):
+  `POST /api/devices/apply` now implements the fork's
+  `tunnels` method — site-to-site (full-mesh / hub-and-spoke,
+  path-label pairing, organization encryption method) and
+  peer tunnels (IKEv2 by default, as in the fork) — creating
+  the tunnel documents apply generation consumes and applying
+  every involved device. Documented extensions:
+  `meta.encryptionMethod` overrides the per-tunnel method
+  (plain-peer VXLAN/PSK legs the fork cannot express) and
+  `advancedOptions.routing: "static"`. The frontend tunnel
+  screen gains a minimal creation form. No golden-master
+  deviation: `DeviceCommand.method`/`meta` are free-form in
+  the schema. Live tunnel legs remain Phase 6 (ED-02).
 - **Validation closure criteria: per-variant sub-numbering**
   (patch 83): the Phase 6 runbook and the open-items register
   (EN+JA) now state the closure rule — no item closes on a

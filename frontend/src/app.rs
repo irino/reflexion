@@ -1148,6 +1148,7 @@ fn TunnelList(session: Signal<Option<Session>>, active: Session) -> Element {
 
     rsx! {
         h2 { "Tunnels" }
+        TunnelCreateForm { session, active: active.clone() }
         match &*tunnels.read() {
             None => rsx! { p { "Loading..." } },
             Some(Err(problem)) => rsx! { p { class: "error", "{problem}" } },
@@ -1193,6 +1194,167 @@ fn TunnelList(session: Signal<Option<Session>>, active: Session) -> Element {
                     }
                 }
             },
+        }
+    }
+}
+
+/// Minimal tunnel creation (finding F8): one device to a
+/// peer, or two devices site-to-site, through the fork's
+/// `POST /api/devices/apply` `tunnels` method. Path-label
+/// selection and hub-and-spoke stay API-only for now.
+#[component]
+fn TunnelCreateForm(session: Signal<Option<Session>>, active: Session) -> Element {
+    let client = client_for(&active);
+    let devices = use_resource(move || {
+        let mut client = client.clone();
+        async move { client.list_devices().await }
+    });
+    expire_session_on_auth_error(session, devices);
+    let client = client_for(&active);
+    let peers = use_resource(move || {
+        let mut client = client.clone();
+        async move { client.list_peers(None, None, None).await }
+    });
+    expire_session_on_auth_error(session, peers);
+    let mut device_a = use_signal(String::new);
+    let mut target_kind = use_signal(|| "peer".to_string());
+    let mut target = use_signal(String::new);
+    let mut encryption = use_signal(|| "none".to_string());
+    let mut routing = use_signal(|| "static".to_string());
+    let mut message = use_signal(|| Option::<String>::None);
+
+    let create = {
+        let active = active.clone();
+        move |event: FormEvent| {
+            event.prevent_default();
+            let mut client = client_for(&active);
+            let (a, kind, target, encryption, routing) =
+                (device_a(), target_kind(), target(), encryption(), routing());
+            if a.is_empty() || target.is_empty() {
+                message.set(Some("Select a device and a target.".to_string()));
+                return;
+            }
+            let (devices, meta) = if kind == "peer" {
+                (
+                    serde_json::json!({ "ids": [a] }),
+                    serde_json::json!({
+                        "tunnelType": "peer",
+                        "peers": [target],
+                        "pathLabels": [],
+                        "encryptionMethod": encryption,
+                        "advancedOptions": { "routing": routing },
+                    }),
+                )
+            } else {
+                (
+                    serde_json::json!({ "ids": [a, target] }),
+                    serde_json::json!({
+                        "topology": "fullMesh",
+                        "pathLabels": [],
+                        "encryptionMethod": encryption,
+                        "advancedOptions": { "routing": routing },
+                    }),
+                )
+            };
+            let command = DeviceCommand {
+                method: Some("tunnels".to_string()),
+                devices: Some(devices),
+                meta: Some(meta),
+            };
+            message.set(None);
+            spawn(async move {
+                match client.apply_devices(&command, None).await {
+                    Ok(result) => message.set(Some(format!(
+                        "Tunnel creation {} ({} job(s)). Reload to see the list.",
+                        result.status.unwrap_or_default(),
+                        result.ids.len()
+                    ))),
+                    Err(problem) => message.set(Some(problem.to_string())),
+                }
+            });
+        }
+    };
+
+    let device_options: Vec<(String, String)> = match &*devices.read() {
+        Some(Ok(list)) => list
+            .iter()
+            .map(|device| (device.id.clone(), device.name.clone()))
+            .collect(),
+        _ => Vec::new(),
+    };
+    let peer_options: Vec<(String, String)> = match &*peers.read() {
+        Some(Ok(list)) => list
+            .iter()
+            .filter_map(|peer| {
+                peer.id
+                    .clone()
+                    .map(|id| (id, peer.name.clone().unwrap_or_default()))
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    let target_options = if target_kind() == "peer" {
+        peer_options
+    } else {
+        device_options.clone()
+    };
+
+    rsx! {
+        form { onsubmit: create,
+            h3 { "Create tunnel" }
+            label { "Device"
+                select {
+                    value: "{device_a}",
+                    onchange: move |event| device_a.set(event.value()),
+                    option { value: "", "Select device" }
+                    for (id, name) in device_options.iter() {
+                        option { key: "{id}", value: "{id}", "{name}" }
+                    }
+                }
+            }
+            label { "Target type"
+                select {
+                    value: "{target_kind}",
+                    onchange: move |event| {
+                        target_kind.set(event.value());
+                        target.set(String::new());
+                    },
+                    option { value: "peer", "Peer" }
+                    option { value: "device", "Device (site-to-site)" }
+                }
+            }
+            label { "Target"
+                select {
+                    value: "{target}",
+                    onchange: move |event| target.set(event.value()),
+                    option { value: "", "Select target" }
+                    for (id, name) in target_options.iter() {
+                        option { key: "{id}", value: "{id}", "{name}" }
+                    }
+                }
+            }
+            label { "Encryption"
+                select {
+                    value: "{encryption}",
+                    onchange: move |event| encryption.set(event.value()),
+                    option { value: "none", "None (VXLAN)" }
+                    option { value: "psk", "PSK (GRE + IPsec)" }
+                    option { value: "ikev2", "IKEv2" }
+                }
+            }
+            label { "Routing"
+                select {
+                    value: "{routing}",
+                    onchange: move |event| routing.set(event.value()),
+                    option { value: "static", "Static" }
+                    option { value: "ospf", "OSPF" }
+                    option { value: "bgp", "BGP" }
+                }
+            }
+            button { r#type: "submit", "Create" }
+            if let Some(text) = message() {
+                p { "{text}" }
+            }
         }
     }
 }
