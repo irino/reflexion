@@ -105,6 +105,7 @@ content.
 | `docs/internal-design.md` | Developers: per-component internals, with pointers to the full specifications |
 | `docs/edge/phase5/phase5-design.md` | The Phase 5 edge design (translator, sync/applier, plane selection) |
 | `docs/edge/phase5/phase5-multilink-node-design.md` | The multilink node specification (semantics, CLI/API, G.1010 defaults) |
+| `docs/edge/phase5/ed18-wan-af-packet-tc-design.md` (+ `.ja.md`) | ED-18 design: WAN af-packet + tc HTB egress scheduling, LAN on DPDK (design only) |
 | `docs/edge/phase5/phase5-frr-vpp-sync-findings.md` | How the original flexiEdge syncs FRR routes into VPP (VPPSB) |
 | `docs/edge/phase5/phase5-dataplane-comparison.md`, `phase5-dataplane-performance.md` | Data-plane comparison and measured/literature performance notes |
 | `docs/golden-master-decisions.md`, `golden-master-diffs.md` | How the API contract was fixed, item by item |
