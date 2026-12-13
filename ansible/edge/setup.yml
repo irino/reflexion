@@ -57,6 +57,50 @@
         fail_msg: "edge_dataplane cradle requires edge_control_plane: zebrars."
       when: edge_dataplane == "cradle"
 
+    # Plane exclusivity convergence (ED-09b): re-running
+    # this playbook with a different plane selection must
+    # not leave the previous plane programming the edge.
+    # The dangerous pair is cradle-tee + linux-cp: a VPP
+    # left enabled from a VPP-plane install keeps
+    # converting kernel routes into its FIB while
+    # zebra-rs tees the same RIB into cradle — double
+    # programming. The same applies to the control
+    # plane pair (FRR and zebra-rs both owning the RIB).
+    # Stop and disable the non-selected plane's services
+    # before anything is installed; units that were
+    # never installed are a no-op (failed_when: false).
+    # The cradle engine itself has no service to stop:
+    # zebra-rs spawns it from the agent-rendered document,
+    # whose eBPF system config exists only on the cradle
+    # data plane, so the first apply after a switch
+    # retracts it declaratively.
+    - name: Stop and disable VPP when a non-VPP data plane is selected (ED-09b)
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        state: stopped
+        enabled: false
+      loop:
+        - vpp
+        - reflexion-vfio-bind
+      failed_when: false
+      when: edge_dataplane not in ['vpp-dpdk', 'vpp-af-xdp']
+
+    - name: Stop and disable FRR when zebra-rs is the control plane (ED-09b)
+      ansible.builtin.systemd:
+        name: frr
+        state: stopped
+        enabled: false
+      failed_when: false
+      when: edge_control_plane == 'zebrars'
+
+    - name: Stop and disable zebra-rs when FRR is the control plane (ED-09b)
+      ansible.builtin.systemd:
+        name: zebra-rs
+        state: stopped
+        enabled: false
+      failed_when: false
+      when: edge_control_plane == 'frr'
+
     # ---------------------------------------------------------- VPP
     # The reflexion VPP plugins (F6) are validated before
     # anything is installed or restarted: a manifest that

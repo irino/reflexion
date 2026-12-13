@@ -3046,6 +3046,42 @@ pub fn invert_host_command(line: &str) -> Result<Option<Vec<String>>, String> {
 // The target.
 // ----------------------------------------------------------------
 
+/// Parses `ip -6 route show` output for routes carrying
+/// an SRv6 encapsulation (`encap seg6 ...`), returning
+/// `(prefix, egress device)` pairs. Multipath routes
+/// print their nexthops on continuation lines
+/// (`nexthop ... encap seg6 ... dev X`); those are
+/// attributed to the prefix line above them.
+fn seg6_encap_routes(output: &str) -> Vec<(String, String)> {
+    let mut routes: Vec<(String, String)> = Vec::new();
+    let mut prefix = String::new();
+    for line in output.lines() {
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        if toks.is_empty() {
+            continue;
+        }
+        if toks[0] != "nexthop" {
+            prefix = toks[0].to_string();
+        }
+        let has_seg6 = toks
+            .windows(2)
+            .any(|pair| pair[0] == "encap" && pair[1] == "seg6");
+        if !has_seg6 {
+            continue;
+        }
+        let dev = toks
+            .windows(2)
+            .find(|pair| pair[0] == "dev")
+            .map(|pair| pair[1].to_string())
+            .unwrap_or_default();
+        let entry = (prefix.clone(), dev);
+        if !routes.contains(&entry) {
+            routes.push(entry);
+        }
+    }
+    routes
+}
+
 /// Host-side interface names a plan names: created host
 /// devices, linux-cp host pairs, FRR interface blocks and
 /// zebra-rs interface entries. Used to keep the
@@ -4645,6 +4681,66 @@ impl RealTarget {
         Ok(lan_nat_needed)
     }
 
+    /// The SRv6 conversion guard (ED-09a): on a VPP data
+    /// plane with the zebra-rs control plane, kernel
+    /// routes carrying an `encap seg6` nexthop cannot
+    /// reach the VPP FIB — the pinned VPP's linux-nl
+    /// plugin imports no seg6 handling at all (verified
+    /// against the pinned build: its only encap getter
+    /// is MPLS), so linux-cp silently leaves such routes
+    /// unconverted and VPP forwards without the
+    /// encapsulation, or not at all. The agent never
+    /// creates these routes (no verb carries
+    /// locator/SID fields); they arrive from zebra-rs's
+    /// own SRv6 model or the operator. Refusing the
+    /// whole apply for state this configuration did not
+    /// create would brick unrelated configuration, so
+    /// the guard is a loud, counted warning naming every
+    /// affected prefix — never a silent drop. Routes
+    /// egressing the management interface are the
+    /// kernel's own and are not warned about. A failed
+    /// route dump is itself logged, never fatal.
+    fn seg6_preflight(&mut self, plan: &EdgePlan, retract: &EdgePlan) {
+        if !self.dataplane.uses_vpp() || self.plane != ControlPlane::ZebraRs {
+            return;
+        }
+        let output = match self.run(&["ip", "-6", "route", "show", "table", "all"]) {
+            Ok(output) if output.success => output,
+            Ok(output) => {
+                eprintln!(
+                    "reflexion-agent: ED-09a seg6 check: `ip -6 route show` failed: {}",
+                    output.stderr.trim()
+                );
+                return;
+            }
+            Err(err) => {
+                eprintln!("reflexion-agent: ED-09a seg6 check: cannot run `ip`: {err}");
+                return;
+            }
+        };
+        let management = self.management_interface(plan, retract);
+        let affected: Vec<(String, String)> = seg6_encap_routes(&output.stdout)
+            .into_iter()
+            .filter(|(_, dev)| Some(dev) != management.as_ref())
+            .collect();
+        for (prefix, dev) in &affected {
+            eprintln!(
+                "reflexion-agent: WARNING ED-09a: kernel route {prefix} dev {dev} \
+                 carries an SRv6 (encap seg6) nexthop, which linux-cp cannot \
+                 convert into VPP (the pinned linux-nl plugin has no seg6 \
+                 handling); the VPP FIB does not carry this encapsulation. \
+                 Use the cradle data plane for SRv6, or remove the route."
+            );
+        }
+        if !affected.is_empty() {
+            eprintln!(
+                "reflexion-agent: WARNING ED-09a: {} seg6-encap route(s) are not \
+                 converted into VPP on this data plane",
+                affected.len()
+            );
+        }
+    }
+
     fn apply_inner(&mut self, plan: &EdgePlan, mode: ApplyMode) -> Result<(), String> {
         // The displaced state this apply retracts (F5):
         // a delta's retract half, or — for a full
@@ -4668,6 +4764,10 @@ impl RealTarget {
         // a plan needing a reflexion plugin the VPP does
         // not load fails here, with no partial state.
         let lan_nat_needed = self.plugin_preflight(plan, &retract)?;
+        // SRv6 conversion guard (ED-09a): warn loudly
+        // about kernel seg6-encap routes linux-cp cannot
+        // convert into VPP; never a silent drop.
+        self.seg6_preflight(plan, &retract);
         // Retraction first, routing before devices (F5):
         // a route whose nexthop device is about to be
         // deleted must leave the RIB first, or it
@@ -5024,6 +5124,76 @@ mod tests {
         assert!(err.contains("bogus command"), "{err}");
         // The file record must not move on failure.
         assert!(!dir.path().join("plan-current.txt").exists());
+    }
+
+    // -- SRv6 conversion guard (ED-09a) ----------------
+
+    #[test]
+    fn seg6_encap_routes_parses_single_and_multipath() {
+        let output = "\
+fd00:1::/64 encap seg6 mode encap segs fd00:2::1 dev wan0 proto zebra metric 20 pref medium
+fd00:3::/64 via fe80::1 dev wan0 proto zebra metric 20 pref medium
+fd00:4::/64 proto zebra metric 20 pref medium
+\tnexthop encap seg6 mode encap segs fd00:5::1 dev wan1 weight 1
+\tnexthop via fe80::2 dev wan1 weight 1
+local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
+";
+        assert_eq!(
+            seg6_encap_routes(output),
+            vec![
+                ("fd00:1::/64".to_string(), "wan0".to_string()),
+                ("fd00:4::/64".to_string(), "wan1".to_string()),
+            ]
+        );
+        assert!(seg6_encap_routes("").is_empty());
+    }
+
+    #[test]
+    fn seg6_guard_runs_only_on_vpp_with_zebra_rs() {
+        let dir = tempfile::tempdir().unwrap();
+        let seg6_dump = "fd00:1::/64 encap seg6 mode encap segs fd00:2::1 dev wan0 proto zebra\n";
+        // VPP + zebra-rs: the guard dumps the kernel
+        // routes (and warns; the apply still succeeds —
+        // the route is not this configuration's doing).
+        let runner = SharedRunner(Arc::new(Mutex::new(
+            FakeRunner::new().respond("route show table all", CmdOutput::ok(seg6_dump)),
+        )));
+        let mut target = RealTarget::new(
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            dir.path(),
+            cfg_for(dir.path()),
+            ControlPlane::ZebraRs,
+            DataPlane::VppDpdk,
+            None,
+        )
+        .unwrap();
+        target.apply_full(&EdgePlan::default()).unwrap();
+        assert_eq!(runner.calls_matching("route show table all"), 1);
+        // VPP + FRR: no seg6 source, no dump.
+        let runner = SharedRunner::default();
+        let mut target = make_target(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::VppDpdk,
+        );
+        target.apply_full(&EdgePlan::default()).unwrap();
+        assert_eq!(runner.calls_matching("route show table all"), 0);
+        // Kernel plane + zebra-rs: seg6 is native there.
+        let runner = SharedRunner::default();
+        let mut target = RealTarget::new(
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            dir.path(),
+            cfg_for(dir.path()),
+            ControlPlane::ZebraRs,
+            DataPlane::Kernel,
+            None,
+        )
+        .unwrap();
+        target.apply_full(&EdgePlan::default()).unwrap();
+        assert_eq!(runner.calls_matching("route show table all"), 0);
     }
 
     // -- ikev2 anti-replay window ----------------------

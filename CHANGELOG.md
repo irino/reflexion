@@ -55,6 +55,28 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Added
 
+- **SRv6 conversion guard and plane exclusivity**
+  (patch 100, open item ED-09): on a VPP data plane
+  with the zebra-rs control plane, every apply now
+  checks the kernel FIB for `encap seg6` routes and
+  warns loudly, naming each prefix — the pinned VPP's
+  linux-nl plugin has no seg6 handling (verified
+  against the pinned build), so linux-cp cannot
+  convert such routes into VPP and they were
+  previously dropped silently. The apply itself still
+  succeeds: the routes come from zebra-rs's own SRv6
+  model or the operator, not from this configuration
+  (no verb carries locator/SID fields); SRv6 belongs
+  on the cradle data plane. The Edge Ansible now also
+  converges plane exclusivity on re-runs: selecting a
+  non-VPP data plane stops and disables a previously
+  installed VPP (and its vfio bind unit), and
+  selecting one control plane stops and disables the
+  other, so cradle-tee and linux-cp (or FRR and
+  zebra-rs) cannot program the edge simultaneously
+  after a plane switch. Live verification of the
+  seg6 boundary and of a plane switch remains
+  Phase 6 (ED-09a/b).
 - **NetworkManager channel for LTE/WiFi** (patch 99,
   open item AG-11): a kernel-owned LTE/WiFi interface
   whose management model carries a `configuration` is

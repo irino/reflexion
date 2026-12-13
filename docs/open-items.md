@@ -722,15 +722,27 @@ pass); count stays 21 parents.
   not only static nexthop selection, so neither closes on code alone.
 - Confidence: high.
 
-### ED-09 — SRv6: deferral lifted for the cradle plane (patch 62); VPP conversion range and any verb-level requirement remain
+### ED-09 — SRv6: deferral lifted for the cradle plane (patch 62); linux-cp seg6 boundary guarded and plane exclusivity enforced (patch 100); live legs and any verb-level requirement remain
 - Narrowed by patch 62 (2026-12-09): the cradle plane's control plane (zebra-rs) is
   SRv6-native (locators, EVPN-over-SRv6 encapsulation), and the cradle verb wiring of
   design §12.4 sits on that same model, so the project-wide "SRv6 is not used" deferral no
   longer applies to the cradle plane. No flexiWAN verb renders SRv6 constructs on any
   plane: the verb set carries no locator/SID/VNI fields, so there is nothing to map from.
-- Still missing: (1) whether zebra-rs nexthop-object / seg6-encap routes survive linux-cp's
-  conversion into VPP is unverified, and cradle-tee + linux-cp must remain mutually
-  exclusive (double programming); (2) a design for any future verb-level SRv6 requirement.
+- Patch 100 (2026-12-13) closed the code half: (1) the pinned VPP's linux-nl plugin was
+  verified from the pinned build to import no seg6 handling (its only encap getter is
+  MPLS), so zebra-rs seg6-encap routes cannot survive linux-cp conversion into VPP — an
+  upstream boundary, not a translation gap. The agent now guards it: on a VPP data plane
+  with zebra-rs, every apply dumps the kernel FIB and warns loudly, naming each
+  `encap seg6` prefix linux-cp cannot convert (management-egress routes excepted); the
+  apply still succeeds because the routes are not this configuration's doing. Plain
+  nexthop-object routes without encap remain a live-verification question. (2) Plane
+  exclusivity is enforced: the agent's single dataplane selection already made
+  cradle-tee and linux-cp mutually exclusive by construction, and the Edge Ansible now
+  converges a plane switch — a non-VPP selection stops/disables a previously installed
+  VPP and its vfio bind unit, and each control-plane selection stops/disables the other
+  daemon.
+- Still missing: live verification of (1) and (2) on the VM/hardware (ED-09a/b), and a
+  design for any future verb-level SRv6 requirement (ED-09c).
 - Evidence: PLAN §5.33 user decision "deferred on the premise that SRv6 is not used";
   phase5-design §1, §10, §12.4; `phase5-frr-vpp-sync-findings.md` item 1.
 - Why deferred: (1) is a VPP-plane verification question; (2) has no requirement behind it.
