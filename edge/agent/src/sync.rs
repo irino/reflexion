@@ -1626,6 +1626,21 @@ mod tests {
         let report = cradle.sync(&requests, false).unwrap();
         assert_eq!(report.mode, SyncMode::Full);
         assert_eq!(cradle.dataplane(), DataPlane::Cradle);
+        // The ED-18a hybrid is a distinct plane identity
+        // too: switching to it (and back) forces a full
+        // sync through the same comparison, with no
+        // variant-specific sync code.
+        let hybrid =
+            SyncEngine::with_options(dir.path(), ControlPlane::Frr, DataPlane::VppDpdkAfPacketWan)
+                .unwrap();
+        let report = hybrid.sync(&requests, false).unwrap();
+        assert_eq!(report.mode, SyncMode::Full);
+        let report = hybrid.sync(&requests, false).unwrap();
+        assert_eq!(report.mode, SyncMode::Noop);
+        let dpdk =
+            SyncEngine::with_options(dir.path(), ControlPlane::Frr, DataPlane::VppDpdk).unwrap();
+        let report = dpdk.sync(&requests, false).unwrap();
+        assert_eq!(report.mode, SyncMode::Full);
     }
 
     #[test]

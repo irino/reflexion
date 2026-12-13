@@ -9,8 +9,9 @@
 #   1. VPP (FD.io packagecloud, pinned daily -- see group_vars)
 #      with linux-cp and a startup.conf in one of two DPDK
 #      variants (no-pci / vm-nic). Only for the VPP data
-#      planes (edge_dataplane vpp-dpdk / vpp-af-xdp); the
-#      kernel and cradle data planes install no VPP.
+#      planes (edge_dataplane vpp-dpdk / vpp-af-xdp /
+#      vpp-dpdk-afpacket-wan); the kernel and cradle data
+#      planes install no VPP.
 #   2. The routing control plane (edge_control_plane):
 #      "frr"     -- FRR (Ubuntu 26.04 archive) with the daemons the
 #                   original flexiEdge runs: zebra, bgpd, ospfd,
@@ -83,7 +84,29 @@
         - vpp
         - reflexion-vfio-bind
       failed_when: false
-      when: edge_dataplane not in ['vpp-dpdk', 'vpp-af-xdp']
+      when: edge_dataplane not in ['vpp-dpdk', 'vpp-af-xdp', 'vpp-dpdk-afpacket-wan']
+
+    # ED-18a convergence: re-running with a different data
+    # plane must not leave the af-packet creation exec or
+    # the WAN host-prep unit behind -- the rendered
+    # startup.conf no longer references the exec, and the
+    # unit would keep sizing/offloading netdevs the new
+    # plane owns differently. Runtime MTU/offload values
+    # are not restored (nothing implicitly restored; the
+    # new plane's own setup decides).
+    - name: Stop and disable the af-packet WAN host prep when another plane is selected (ED-18a)
+      ansible.builtin.systemd:
+        name: reflexion-af-packet-wan
+        state: stopped
+        enabled: false
+      failed_when: false
+      when: edge_dataplane != 'vpp-dpdk-afpacket-wan'
+
+    - name: Remove the af-packet WAN creation exec when another plane is selected (ED-18a)
+      ansible.builtin.file:
+        path: /etc/vpp/af-packet-wan.conf
+        state: absent
+      when: edge_dataplane != 'vpp-dpdk-afpacket-wan'
 
     - name: Stop and disable FRR when zebra-rs is the control plane (ED-09b)
       ansible.builtin.systemd:
@@ -115,7 +138,7 @@
       become: false
       register: reflexion_vpp_manifest_stat
       when:
-        - edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp']
+        - edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp', 'vpp-dpdk-afpacket-wan']
         - reflexion_vpp_plugins_required | bool
 
     - name: Fail when the VPP plugin manifest is missing
@@ -130,7 +153,7 @@
           tree. To deploy without them knowingly (no LAN NAT /
           multilink), set reflexion_vpp_plugins_required=false.
       when:
-        - edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp']
+        - edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp', 'vpp-dpdk-afpacket-wan']
         - reflexion_vpp_plugins_required | bool
         - not reflexion_vpp_manifest_stat.stat.exists
 
@@ -141,7 +164,7 @@
       become: false
       register: reflexion_vpp_manifest_raw
       when:
-        - edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp']
+        - edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp', 'vpp-dpdk-afpacket-wan']
         - reflexion_vpp_plugins_required | bool
 
     - name: Parse the VPP plugin manifest
@@ -149,7 +172,7 @@
         reflexion_vpp_manifest: >-
           {{ reflexion_vpp_manifest_raw.content | b64decode | from_json }}
       when:
-        - edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp']
+        - edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp', 'vpp-dpdk-afpacket-wan']
         - reflexion_vpp_plugins_required | bool
 
     - name: Refuse a manifest that declares the plugins skipped
@@ -164,7 +187,7 @@
           reflexion_vpp_plugins_required=false to deploy
           without LAN NAT / multilink knowingly.
       when:
-        - edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp']
+        - edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp', 'vpp-dpdk-afpacket-wan']
         - reflexion_vpp_plugins_required | bool
         - reflexion_vpp_manifest.skipped | bool
 
@@ -180,7 +203,7 @@
           against the pinned tree, or move the pin and the
           plugins together.
       when:
-        - edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp']
+        - edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp', 'vpp-dpdk-afpacket-wan']
         - reflexion_vpp_plugins_required | bool
         - reflexion_vpp_manifest.vpp_version != vpp_version
 
@@ -192,7 +215,7 @@
           reflexion plugins with their sha256 checksums.
       loop: "{{ reflexion_vpp_plugins }}"
       when:
-        - edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp']
+        - edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp', 'vpp-dpdk-afpacket-wan']
         - reflexion_vpp_plugins_required | bool
         - item not in (reflexion_vpp_manifest.plugins | map(attribute='file') | list)
 
@@ -201,7 +224,7 @@
         path: /etc/apt/keyrings
         state: directory
         mode: "0755"
-      when: edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp']
+      when: edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp', 'vpp-dpdk-afpacket-wan']
 
     # apt-key is gone in Ubuntu 26.04's apt; fetch the key into a
     # keyring file and reference it with Signed-By instead (the
@@ -211,14 +234,14 @@
         url: "https://packagecloud.io/fdio/{{ fdio_repo }}/gpgkey"
         dest: /etc/apt/keyrings/fdio.asc
         mode: "0644"
-      when: edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp']
+      when: edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp', 'vpp-dpdk-afpacket-wan']
 
     - name: Add the FD.io packagecloud repository (master, resolute)
       ansible.builtin.apt_repository:
         repo: "deb [signed-by=/etc/apt/keyrings/fdio.asc] https://packagecloud.io/fdio/{{ fdio_repo }}/ubuntu resolute main"
         filename: fdio
         state: present
-      when: edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp']
+      when: edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp', 'vpp-dpdk-afpacket-wan']
 
     - name: Pin the VPP packages to the chosen daily snapshot
       ansible.builtin.copy:
@@ -228,21 +251,21 @@
           Package: vpp vpp-plugin-core vpp-plugin-dpdk vpp-dev libvppinfra*
           Pin: version {{ vpp_version }}
           Pin-Priority: 1001
-      when: edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp']
+      when: edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp', 'vpp-dpdk-afpacket-wan']
 
     - name: Install VPP at the pinned version
       ansible.builtin.apt:
         name: "{{ vpp_packages | map('regex_replace', '^(.*)$', '\\1=' + vpp_version) | list }}"
         state: present
         update_cache: true
-      when: edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp']
+      when: edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp', 'vpp-dpdk-afpacket-wan']
 
     - name: Hold the VPP packages at the pinned version
       ansible.builtin.dpkg_selections:
         name: "{{ item }}"
         selection: hold
       loop: "{{ vpp_packages }}"
-      when: edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp']
+      when: edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp', 'vpp-dpdk-afpacket-wan']
 
     # The reflexion plugins go into VPP's own plugin
     # directory (root-owned, world-readable like the
@@ -263,7 +286,7 @@
         label: "{{ item.file }}"
       notify: Restart vpp
       when:
-        - edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp']
+        - edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp', 'vpp-dpdk-afpacket-wan']
         - reflexion_vpp_plugins_required | bool
 
     - name: Set the hugepage count (original flexiEdge default)
@@ -274,7 +297,7 @@
           # Number of 2MB hugepages desired
           vm.nr_hugepages={{ vpp_nr_hugepages }}
       notify: Apply sysctl settings
-      when: edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp']
+      when: edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp', 'vpp-dpdk-afpacket-wan']
 
     # Kernel-family planes forward in the kernel (or, on
     # cradle, fall back to it for the host nftables
@@ -300,7 +323,7 @@
         remote_src: true
         force: false
         mode: "0644"
-      when: edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp']
+      when: edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp', 'vpp-dpdk-afpacket-wan']
 
     - name: Render the VPP startup configuration
       ansible.builtin.template:
@@ -308,7 +331,7 @@
         dest: /etc/vpp/startup.conf
         mode: "0644"
       notify: Restart vpp
-      when: edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp']
+      when: edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp', 'vpp-dpdk-afpacket-wan']
 
     - name: Render the AF_XDP interface creation file
       ansible.builtin.copy:
@@ -321,6 +344,75 @@
       when: edge_dataplane == 'vpp-af-xdp'
       notify: Restart vpp
 
+    # --------------------------------- ED-18a af-packet WAN plane
+    # The WAN netdevs stay kernel-owned; VPP attaches
+    # through af-packet host interfaces created from the
+    # startup exec file. The exec pins each interface to
+    # the physical MAC (probed here, before any vfio
+    # binding) and disables qdisc bypass -- bypass-on
+    # would silently skip tc HTB scheduling. Host prep
+    # (MTU from the same variable, explicit offloads per
+    # decision D4, link up, no IP) is a oneshot unit so it
+    # also holds at boot, before VPP starts.
+    - name: Probe the physical MAC of each af-packet WAN netdev (ED-18a)
+      ansible.builtin.shell: |
+        for ifname in {{ edge_af_packet_wan_interfaces | join(' ') }}; do
+          mac=$(cat "{{ reflexion_sysfs_root }}/class/net/$ifname/address" 2>/dev/null)
+          if [ -z "$mac" ]; then
+            echo "af-packet WAN netdev $ifname not found (edge_af_packet_wan_interfaces); refusing to render the VPP startup exec without its physical MAC" >&2
+            exit 1
+          fi
+          echo "$ifname|$mac"
+        done
+      args:
+        executable: /bin/bash
+      register: reflexion_af_packet_wan_mac_probe
+      changed_when: false
+      when: edge_dataplane == 'vpp-dpdk-afpacket-wan'
+
+    - name: Record the af-packet WAN MACs (ED-18a)
+      ansible.builtin.set_fact:
+        reflexion_af_packet_wan_macs: >-
+          {{ dict(reflexion_af_packet_wan_mac_probe.stdout_lines
+             | map('split', '|') | list) }}
+      when: edge_dataplane == 'vpp-dpdk-afpacket-wan'
+
+    - name: Render the af-packet WAN interface creation file (ED-18a)
+      ansible.builtin.template:
+        src: af-packet-wan.conf.j2
+        dest: /etc/vpp/af-packet-wan.conf
+        mode: "0644"
+      when: edge_dataplane == 'vpp-dpdk-afpacket-wan'
+      notify: Restart vpp
+
+    - name: Install the af-packet WAN host preparation script (ED-18a)
+      ansible.builtin.template:
+        src: reflexion-af-packet-wan.sh.j2
+        dest: /usr/local/sbin/reflexion-af-packet-wan
+        mode: "0755"
+      when: edge_dataplane == 'vpp-dpdk-afpacket-wan'
+      notify: Restart af-packet WAN host prep
+
+    - name: Install the af-packet WAN host preparation unit (ED-18a)
+      ansible.builtin.template:
+        src: reflexion-af-packet-wan.service.j2
+        dest: /etc/systemd/system/reflexion-af-packet-wan.service
+        mode: "0644"
+      when: edge_dataplane == 'vpp-dpdk-afpacket-wan'
+      notify: Restart af-packet WAN host prep
+
+    # Starting the oneshot applies the host prep now (MTU,
+    # explicit offloads, link up), before the vfio binding
+    # and VPP start below; a failure fails the playbook
+    # here, naming the netdev.
+    - name: Enable and start the af-packet WAN host preparation unit (ED-18a)
+      ansible.builtin.systemd:
+        name: reflexion-af-packet-wan
+        enabled: true
+        state: started
+        daemon_reload: true
+      when: edge_dataplane == 'vpp-dpdk-afpacket-wan'
+
     # ------------------------------------------- vm-nic variant only
     - name: Configure vfio noiommu mode for VMs without a vIOMMU
       ansible.builtin.copy:
@@ -331,7 +423,7 @@
       when:
         - dpdk_mode == 'vm-nic'
         - vpp_vfio_noiommu | bool
-        - edge_dataplane == 'vpp-dpdk'
+        - edge_dataplane in ['vpp-dpdk', 'vpp-dpdk-afpacket-wan']
 
     # Persistent DPDK binding (F2): the tranche-1 VM lost
     # its vfio-pci binding at reboot because module loading
@@ -356,7 +448,7 @@
           vfio-pci
       when:
         - dpdk_mode == 'vm-nic'
-        - edge_dataplane == 'vpp-dpdk'
+        - edge_dataplane in ['vpp-dpdk', 'vpp-dpdk-afpacket-wan']
 
     - name: Install the DPDK vfio bind script
       ansible.builtin.template:
@@ -366,7 +458,7 @@
       notify: Restart vfio bind
       when:
         - dpdk_mode == 'vm-nic'
-        - edge_dataplane == 'vpp-dpdk'
+        - edge_dataplane in ['vpp-dpdk', 'vpp-dpdk-afpacket-wan']
 
     - name: Install the DPDK vfio bind unit
       ansible.builtin.template:
@@ -376,7 +468,7 @@
       notify: Restart vfio bind
       when:
         - dpdk_mode == 'vm-nic'
-        - edge_dataplane == 'vpp-dpdk'
+        - edge_dataplane in ['vpp-dpdk', 'vpp-dpdk-afpacket-wan']
 
     - name: Ensure the vpp.service drop-in directory exists
       ansible.builtin.file:
@@ -385,7 +477,7 @@
         mode: "0755"
       when:
         - dpdk_mode == 'vm-nic'
-        - edge_dataplane == 'vpp-dpdk'
+        - edge_dataplane in ['vpp-dpdk', 'vpp-dpdk-afpacket-wan']
 
     - name: Make VPP require the DPDK vfio bind unit
       ansible.builtin.copy:
@@ -401,7 +493,7 @@
       notify: Restart vpp
       when:
         - dpdk_mode == 'vm-nic'
-        - edge_dataplane == 'vpp-dpdk'
+        - edge_dataplane in ['vpp-dpdk', 'vpp-dpdk-afpacket-wan']
 
     # Starting the oneshot performs the bind now, with the
     # same convergence and refusals as at boot; a failure
@@ -414,7 +506,7 @@
         daemon_reload: true
       when:
         - dpdk_mode == 'vm-nic'
-        - edge_dataplane == 'vpp-dpdk'
+        - edge_dataplane in ['vpp-dpdk', 'vpp-dpdk-afpacket-wan']
 
     - name: Verify every DPDK device is bound to vfio-pci
       ansible.builtin.shell: |
@@ -428,7 +520,7 @@
       changed_when: false
       when:
         - dpdk_mode == 'vm-nic'
-        - edge_dataplane == 'vpp-dpdk'
+        - edge_dataplane in ['vpp-dpdk', 'vpp-dpdk-afpacket-wan']
 
     - name: Enable and start VPP
       ansible.builtin.systemd:
@@ -436,7 +528,7 @@
         enabled: true
         state: started
         daemon_reload: true
-      when: edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp']
+      when: edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp', 'vpp-dpdk-afpacket-wan']
 
     # Flush the VPP restart (startup.conf / plugin
     # changes) before verifying the plugins loaded, so
@@ -444,8 +536,10 @@
     - name: Apply pending restarts before verifying the plugins
       ansible.builtin.meta: flush_handlers
       when:
-        - edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp']
-        - reflexion_vpp_plugins_required | bool
+        - edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp', 'vpp-dpdk-afpacket-wan']
+        - >-
+          reflexion_vpp_plugins_required | bool
+          or edge_dataplane == 'vpp-dpdk-afpacket-wan'
 
     - name: Verify the reflexion VPP plugins loaded
       ansible.builtin.shell: |
@@ -464,7 +558,7 @@
           reflexion_vpp_plugins_loaded.stdout_lines
           | map('split') | map('first') | list) | length == 0
       when:
-        - edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp']
+        - edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp', 'vpp-dpdk-afpacket-wan']
         - reflexion_vpp_plugins_required | bool
 
     - name: Fail when a reflexion VPP plugin did not load
@@ -480,12 +574,45 @@
           for the load error (a version mismatch against
           VPP {{ vpp_version }} is the usual cause).
       when:
-        - edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp']
+        - edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp', 'vpp-dpdk-afpacket-wan']
         - reflexion_vpp_plugins_required | bool
         - >-
           reflexion_vpp_plugins | difference(
             reflexion_vpp_plugins_loaded.stdout_lines
             | map('split') | map('first') | list) | length > 0
+
+    # ED-18a post-start verification, mirroring the plugin
+    # check above: every af-packet WAN interface must
+    # exist in VPP and report qdisc bypass disabled.
+    # Bypass-on is the variant's silent no-op (transmit
+    # skips the qdisc, tc HTB never schedules), so this
+    # fails the playbook loudly instead of deploying an
+    # unscheduled WAN that looks configured.
+    - name: Verify the af-packet WAN interfaces exist with qdisc bypass disabled (ED-18a)
+      ansible.builtin.command: /usr/local/sbin/reflexion-af-packet-wan verify
+      register: reflexion_af_packet_wan_verify
+      changed_when: false
+      failed_when: false
+      retries: 15
+      delay: 2
+      until: reflexion_af_packet_wan_verify.rc == 0
+      when: edge_dataplane == 'vpp-dpdk-afpacket-wan'
+
+    - name: Fail when an af-packet WAN interface is missing or bypasses the qdisc (ED-18a)
+      ansible.builtin.fail:
+        msg: >-
+          VPP is running but the af-packet WAN verification
+          failed: {{ reflexion_af_packet_wan_verify.stderr }}
+          {{ reflexion_af_packet_wan_verify.stdout }}
+          The creation exec is /etc/vpp/af-packet-wan.conf
+          (qdisc-bypass-disable, physical MACs) and
+          af_packet_plugin.so must be enabled in
+          /etc/vpp/startup.conf; check /var/log/vpp/vpp.log.
+          Deploying anyway would leave WAN egress
+          unscheduled while looking configured.
+      when:
+        - edge_dataplane == 'vpp-dpdk-afpacket-wan'
+        - reflexion_af_packet_wan_verify.rc != 0
 
     # ---------------------------------------------------------- FRR
     - name: Install FRR from the Ubuntu 26.04 archive
@@ -866,6 +993,13 @@
         name: reflexion-vfio-bind
         state: restarted
         daemon_reload: true
+
+    - name: Restart af-packet WAN host prep
+      ansible.builtin.systemd:
+        name: reflexion-af-packet-wan
+        state: restarted
+        daemon_reload: true
+      when: edge_dataplane == 'vpp-dpdk-afpacket-wan'
 
     - name: Restart vpp
       ansible.builtin.systemd:

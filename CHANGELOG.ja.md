@@ -54,6 +54,34 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Added
 
+- **ED-18a ハイブリッドデータプレーン、手順1:
+  プレーン同一性＋Ansible**（パッチ101、未決事項
+  ED-18）：第5のデータプレーン
+  `vpp-dpdk-afpacket-wan`（`--dataplane`／
+  `edge_dataplane`）は LAN ポートを DPDK に維持し、
+  `edge_af_packet_wan_interfaces` に列挙した WAN
+  netdev をカーネル所有のまま、VPP が startup exec
+  ファイルから作成する af-packet ホストインタフェース
+  （`qdisc-bypass-disable`、物理 MAC、単一キュー）で
+  接続するため、WAN 送出は tc HTB がスケジュールできる
+  カーネル送信経路を通ります。Edge Ansible は、管理
+  インタフェースのリスト入り、DPDK と af-packet WAN の
+  両方に列挙されたデバイス、空リスト、`dpdk_mode:
+  no-pci` を拒否し、各 WAN netdev を準備し（MTU は
+  VPP 側もサイズする同一変数
+  `edge_af_packet_wan_mtu` から。tso/gso/gro は
+  `edge_af_packet_wan_offloads` で明示——本人決定 D4 は
+  性能優先で有効のまま GSO 会計歪みを受容。リンク up。
+  IP 設定なし）、列挙 WAN デバイスを vfio バインドから
+  除外し、VPP 起動後に各 af-packet インタフェースの
+  存在と qdisc バイパス無効を検証して、そうでなければ
+  playbook を大きく失敗させます。teardown は HTB
+  qdisc、作成 exec、ホスト準備を除去し、何も暗黙に
+  復元しません。これは5手順中手順1です。HTB ツリー
+  描画は手順3のため、本変種の QoS スケジューリング行は
+  数えて落としたまま全プランで開示されます。描画と
+  拒否 fixture は検証済み、実トラフィックは未検証です
+  （ED-18a.3）。
 - **SRv6 変換ガードとプレーン排他**（パッチ100、
   未決事項 ED-09）：zebra-rs 制御プレーンの VPP データ
   プレーンでは、apply のたびにカーネル FIB の

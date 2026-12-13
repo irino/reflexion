@@ -1,0 +1,19 @@
+# reflexion-af-packet-wan -- ED-18a WAN netdev host
+# preparation (MTU, explicit offloads, link up; no IP).
+# Rendered by the Edge Ansible for
+# edge_dataplane=vpp-dpdk-afpacket-wan; removed by
+# teardown.yml. Runs before VPP so the af-packet host
+# interfaces VPP creates at startup attach to netdevs
+# already sized and configured as recorded.
+[Unit]
+Description=Prepare reflexion af-packet WAN netdevs (ED-18a)
+After=systemd-udev-trigger.service network-pre.target
+Before=vpp.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/reflexion-af-packet-wan prepare
+
+[Install]
+WantedBy=multi-user.target

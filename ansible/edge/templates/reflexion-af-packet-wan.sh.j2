@@ -1,0 +1,108 @@
+#!/bin/bash
+# reflexion-af-packet-wan -- host preparation and
+# post-start verification for the ED-18a hybrid data
+# plane (edge_dataplane: vpp-dpdk-afpacket-wan).
+# Rendered by the Edge Ansible; run at boot by
+# reflexion-af-packet-wan.service before VPP starts, and
+# by the playbook after VPP starts (verify mode).
+#
+# Default mode prepares each listed WAN netdev, which
+# stays kernel-owned: link up, MTU from
+# edge_af_packet_wan_mtu (the same variable that sizes
+# the VPP host interface in the startup exec file), and
+# tso/gso/gro explicitly set from
+# edge_af_packet_wan_offloads -- maintainer decision D4
+# (2026-12-13) keeps offloads enabled for performance,
+# accepting GSO accounting distortion in HTB; either way
+# the choice is applied explicitly here, never left to
+# driver defaults. No IP address is configured: addressing
+# lives on the VPP interface / linux-cp tap, and a
+# addressed physical netdev would attract kernel traffic
+# that bypasses VPP (design section 3.3).
+#
+# Verify mode proves the af-packet interfaces VPP was
+# supposed to create actually exist and that qdisc
+# bypass is disabled on them. Bypass enabled is the
+# variant's silent-no-op trap (transmit skips the qdisc,
+# tc HTB never schedules), so anything short of positive
+# evidence -- interface missing from `show interface`,
+# no bypass state in `show host-interface`, or a bypass
+# state that is not disabled -- fails loudly naming the
+# interface, mirroring the plugin-load verification.
+#
+# Test hooks: REFLEXION_IP, REFLEXION_ETHTOOL and
+# REFLEXION_VPPCTL override the helper commands.
+set -u
+
+IFACES=({{ edge_af_packet_wan_interfaces | join(' ') }})
+MTU="{{ edge_af_packet_wan_mtu }}"
+OFFLOADS="{{ edge_af_packet_wan_offloads }}"
+IP="${REFLEXION_IP:-ip}"
+ETHTOOL="${REFLEXION_ETHTOOL:-ethtool}"
+VPPCTL="${REFLEXION_VPPCTL:-vppctl -s /run/vpp/cli.sock}"
+
+errors=0
+err() { echo "reflexion-af-packet-wan: $*" >&2; errors=$((errors + 1)); }
+
+prepare() {
+  local ifname
+  for ifname in "${IFACES[@]}"; do
+    if ! "$IP" link set dev "$ifname" mtu "$MTU" up; then
+      err "cannot set MTU $MTU / link up on WAN netdev $ifname (edge_af_packet_wan_interfaces); refusing to start VPP against an unprepared WAN port"
+      continue
+    fi
+    if ! "$ETHTOOL" -K "$ifname" tso "$OFFLOADS" gso "$OFFLOADS" gro "$OFFLOADS"; then
+      err "cannot set tso/gso/gro $OFFLOADS on WAN netdev $ifname (edge_af_packet_wan_offloads, decision D4); the offload choice must be explicit, not a driver default"
+      continue
+    fi
+    echo "reflexion-af-packet-wan: $ifname prepared (mtu $MTU, tso/gso/gro $OFFLOADS, no IP configured)"
+  done
+}
+
+verify() {
+  local interfaces host_interfaces ifname mentions disabled
+  # shellcheck disable=SC2086 # VPPCTL is a command plus args
+  interfaces=$($VPPCTL show interface 2>&1) || {
+    err "vppctl show interface failed: $interfaces"
+    return
+  }
+  # shellcheck disable=SC2086
+  host_interfaces=$($VPPCTL show host-interface 2>&1) || {
+    err "vppctl show host-interface failed: $host_interfaces"
+    return
+  }
+  for ifname in "${IFACES[@]}"; do
+    if ! grep -qw "host-$ifname" <<<"$interfaces"; then
+      err "af-packet interface host-$ifname (WAN netdev $ifname) is missing from VPP show interface; the startup exec (/etc/vpp/af-packet-wan.conf) did not create it -- check af_packet_plugin.so is enabled and /var/log/vpp/vpp.log"
+    fi
+  done
+  # Every qdisc-bypass state the host-interface dump
+  # reports must be a disabled one, and there must be at
+  # least one per listed interface: absence of evidence
+  # is not evidence of bypass-off.
+  mentions=$(grep -oi 'qdisc[- ]bypass' <<<"$host_interfaces" | wc -l)
+  disabled=$(grep -oiE 'qdisc[- ]bypass[^a-z]*(disable|disabled|off|no)' <<<"$host_interfaces" | wc -l)
+  count=$(printf '%s\n' "${IFACES[@]}" | wc -l)
+  if [ "$mentions" -lt "$count" ]; then
+    err "VPP show host-interface reports $mentions qdisc-bypass state(s) for $count af-packet WAN interface(s); cannot prove qdisc bypass is disabled, and bypass-on would silently skip tc HTB scheduling. Output: $host_interfaces"
+  elif [ "$disabled" -ne "$mentions" ]; then
+    err "qdisc bypass is not disabled on every af-packet WAN interface ($disabled of $mentions state(s) disabled); transmit would skip the kernel qdisc and tc HTB would never schedule. The startup exec must create each interface with qdisc-bypass-disable. Output: $host_interfaces"
+  else
+    echo "reflexion-af-packet-wan: $count af-packet WAN interface(s) present, qdisc bypass disabled"
+  fi
+}
+
+case "${1:-prepare}" in
+  prepare) prepare ;;
+  verify) verify ;;
+  *)
+    echo "usage: $0 [prepare|verify]" >&2
+    exit 2
+    ;;
+esac
+
+if [ "$errors" -gt 0 ]; then
+  err "$errors error(s)"
+  exit 1
+fi
+exit 0

@@ -1,9 +1,13 @@
 # ED-18 design: WAN af-packet + tc HTB egress scheduling (LAN stays DPDK)
 
-Status: **design only** (2026-12-13, patch 97). Nothing here is
-implemented. Implementation starts only on the maintainer's
-go-ahead, and the decision points in §9 are the maintainer's to
-settle first. This document designs variant **ED-18a** (the
+Status: **design recorded** (2026-12-13, patch 97);
+**implementation step 1 landed** (2026-12-13, patch 101) on the
+maintainer's go-ahead, with the §9 decision points settled as
+recorded at the end of §9. Steps 2–5 (name resolution/pre-flight,
+QoS rendering, retraction/watchdog, docs/runbook) are later
+patches; until step 3 the variant translates like `vpp-dpdk` and
+QoS scheduling rows are still counted as dropped, disclosed in
+every plan. No live-traffic claim is made by step 1. This document designs variant **ED-18a** (the
 maintainer's leading candidate, 2026-12-08); variant ED-18b
 (AF-XDP receive-only + tap egress) stays recorded as the fallback
 in the register and is not designed here.
@@ -553,3 +557,36 @@ the design's, for the maintainer to accept or override.
   "experimental": e.g. a stated fraction of a reference
   circuit rate on reference hardware. The design deliberately
   sets no number; the maintainer's deployment target should.
+
+### Decision record (maintainer, 2026-12-13)
+
+Settled on the maintainer's instruction of 2026-12-13, which
+also gave the go-ahead for implementation step 1 (patch 101):
+
+- **D1 — decided as recommended:** fifth `DataPlane` enum value
+  `VppDpdkAfPacketWan`, spelled `vpp-dpdk-afpacket-wan`.
+- **D2 — decided as recommended:** keep the linux-cp pair for
+  WAN interfaces.
+- **D3 — decided as recommended:** ingress policing stays in
+  VPP (patch 47's interface policer); no tc ingress qdisc.
+- **D4 — decided AGAINST the recommendation (maintainer
+  override, performance priority):** tso/gso/gro stay
+  **enabled** on the WAN netdevs, accepting GSO accounting
+  distortion in HTB, over the CPU cost of wire-sized packets.
+  The choice is still explicit and recorded in the deployment
+  (`edge_af_packet_wan_offloads`, default `"on"`, applied by
+  ethtool on every listed netdev — never left to driver
+  defaults), and the a.5 measurement can revisit it.
+- **D5 — decided as recommended:** every WAN interface must be
+  af-packet; mixed scheduled/unscheduled WANs are refused
+  (enforced at apply time from step 2, §4.3 item 4).
+- **D6 — decided as recommended:** single RX/TX queue until
+  measurement (pinned explicitly in the startup exec).
+- **D7 — decided as recommended:** ED-18-local sub-entries
+  only; ED-02 is not extended with a .5 variant leg.
+- **D8 — decided as recommended:** ED-18b is recorded as
+  superseded only when ED-18a validates; until then it stays
+  open as the fallback.
+- **D9 — deferred to the measurement leg:** no performance
+  acceptance bar is set now; it is settled with the a.5
+  evidence in hand.

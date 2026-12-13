@@ -1,0 +1,23 @@
+## reflexion edge -- VPP startup exec for the ED-18a
+## hybrid data plane (edge_dataplane:
+## vpp-dpdk-afpacket-wan). Rendered by the Edge Ansible
+## from edge_af_packet_wan_interfaces and the physical
+## MACs probed on the host; referenced as startup-config
+## from startup.conf, so VPP creates the af-packet host
+## interfaces at every start.
+##
+## qdisc-bypass-disable is mandatory: with qdisc bypass
+## enabled, transmit skips the kernel qdisc and tc HTB on
+## the physical netdev silently never schedules (the
+## ED-18a design's silent-no-op trap). hw-addr pins the
+## VPP interface to the physical NIC's MAC so ARP/ND
+## identity and any MAC-bound carrier service see one
+## address. Queue counts are pinned at 1 RX / 1 TX
+## (maintainer decision D6: single queue until the
+## performance measurement says otherwise). The MTU comes
+## from edge_af_packet_wan_mtu, the same variable that
+## sizes the host netdev.
+{% for ifname in edge_af_packet_wan_interfaces %}
+create host-interface name {{ ifname }} num-rx-queues 1 num-tx-queues 1 hw-addr {{ reflexion_af_packet_wan_macs[ifname] }} qdisc-bypass-disable
+set interface mtu {{ edge_af_packet_wan_mtu }} host-{{ ifname }}
+{% endfor %}

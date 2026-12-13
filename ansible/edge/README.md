@@ -150,6 +150,28 @@ is told via `--dataplane` in its unit):
   `edge_af_xdp_interfaces`; they are created from a VPP
   startup exec file. Performance depends heavily on the
   driver's zero-copy support.
+- `vpp-dpdk-afpacket-wan` — the ED-18a hybrid: LAN ports
+  stay on DPDK (`vpp_pci_devices` lists LAN devices only,
+  `dpdk_mode: vm-nic` required) and the WAN netdevs in
+  `edge_af_packet_wan_interfaces` stay kernel-owned, with
+  VPP attached through af-packet host interfaces created
+  from a startup exec file (`qdisc-bypass-disable`,
+  physical MAC, single queue), so WAN egress crosses the
+  kernel transmit path where tc HTB can schedule it. The
+  playbook refuses the management interface in the list, a
+  device listed both as DPDK and af-packet WAN, an empty
+  list, and `dpdk_mode: no-pci`; prepares each WAN netdev
+  (MTU from `edge_af_packet_wan_mtu`, the same variable
+  that sizes the VPP side; tso/gso/gro explicitly from
+  `edge_af_packet_wan_offloads` — decision D4 keeps them
+  enabled for performance, accepting GSO accounting
+  distortion; link up; no IP configuration); and verifies
+  after VPP starts that every af-packet interface exists
+  with qdisc bypass disabled, failing loudly otherwise.
+  HTB tree rendering is ED-18a step 3 — until then the
+  agent counts QoS scheduling rows as dropped and says so
+  in every plan. Design:
+  `docs/edge/phase5/ed18-wan-af-packet-tc-design.md`.
 - `kernel` — no VPP at all; the routing daemon's kernel FIB
   forwards. The agent renders the data plane as host commands:
   `ip` addressing, native VXLAN / GRE + xfrm tunnels, and
@@ -217,7 +239,9 @@ It requires `edge_mgmt_interface`, `edge_wan_interfaces` and
 `edge_lan_interfaces` (kernel interface names), and runs
 `tasks/target-checks.yml` before installing anything: the
 management interface must exist, carry a global IPv4 address,
-and appear in no WAN/LAN list, no `edge_af_xdp_interfaces`,
+and appear in no WAN/LAN list, no `edge_af_xdp_interfaces`
+or `edge_af_packet_wan_interfaces` (which on baremetal
+must additionally be a subset of the designated WANs),
 and no `vpp_pci_devices` entry (PCI addresses are resolved
 through `/sys` to the kernel interface they currently are) —
 the playbook refuses a configuration where VPP/DPDK would

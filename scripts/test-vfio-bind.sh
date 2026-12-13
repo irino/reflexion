@@ -18,9 +18,10 @@ check() { # check <description> <condition...>
   if "$@"; then echo "ok - $desc"; else echo "FAIL - $desc"; fail=1; fi
 }
 
-render() { # render <devices> <mgmt-if> <out>
+render() { # render <devices> <mgmt-if> <out> [excluded-ifs]
   sed -e "s/{{ vpp_pci_devices | join(' ') }}/$1/" \
       -e "s/{{ edge_mgmt_interface }}/$2/" \
+      -e "s/{{ edge_af_packet_wan_interfaces | join(' ') }}/${4:-}/" \
       "$TEMPLATE" > "$3"
   chmod +x "$3"
 }
@@ -111,6 +112,20 @@ out=$("$WORK/bind-route.sh" 2>&1); rc=$?
 check "default-route device refused" test "$rc" -ne 0
 check "default-route refusal names interface" \
   bash -c "grep -q 'enp0s17, which carries a default route' <<<\"\$0\"" "$out"
+
+# ED-18a WAN exclusion: a configured DPDK device that is
+# a listed af-packet WAN netdev is refused by name and
+# never bound (the kernel keeps owning the WAN port).
+mkdir -p "$SYS/class/net/enp0s8"
+ln -sfn "$SYS/bus/pci/devices/0000:00:08.0" "$SYS/class/net/enp0s8/device"
+: > "$SYS/bus/pci/devices/0000:00:08.0/driver_override"
+render "0000:00:08.0" "enp0s17" "$WORK/bind-wan.sh" "enp0s8"
+out=$("$WORK/bind-wan.sh" 2>&1); rc=$?
+check "af-packet WAN device refused" test "$rc" -ne 0
+check "af-packet WAN refusal names interface" \
+  bash -c "grep -q 'af-packet WAN interface enp0s8' <<<\"\$0\"" "$out"
+check "af-packet WAN device not overridden" \
+  test -z "$(cat "$SYS/bus/pci/devices/0000:00:08.0/driver_override")"
 
 # Convergence: drop 0000:00:09.0 from the configuration.
 printf '0000:00:08.0\n0000:00:09.0\n' > "$WORK/vfio-bound"

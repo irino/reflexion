@@ -1257,6 +1257,14 @@ pub fn trace_nodes(dataplane: DataPlane) -> &'static [&'static str] {
     match dataplane {
         DataPlane::VppAfXdp => &["af_xdp-input", "af-packet-input"],
         DataPlane::VppDpdk => &["dpdk-input", "virtio-input", "vmxnet3-input"],
+        // ED-18a: LAN ports arrive via DPDK, WAN ports
+        // via af-packet; arm both families.
+        DataPlane::VppDpdkAfPacketWan => &[
+            "dpdk-input",
+            "virtio-input",
+            "vmxnet3-input",
+            "af-packet-input",
+        ],
         DataPlane::Kernel | DataPlane::Cradle => &[],
     }
 }

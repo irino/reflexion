@@ -1,7 +1,9 @@
 #!/bin/bash
 # reflexion-vfio-bind -- bind the configured DPDK NICs to
 # vfio-pci, convergently and idempotently. Rendered by the
-# Edge Ansible (dpdk_mode=vm-nic, edge_dataplane=vpp-dpdk)
+# Edge Ansible (dpdk_mode=vm-nic, on the vpp-dpdk and
+# vpp-dpdk-afpacket-wan data planes; on the latter the
+# device list covers LAN ports only)
 # and run at boot by reflexion-vfio-bind.service, which
 # vpp.service Requires (drop-in), so VPP never starts
 # against unbound devices and a missing device fails the
@@ -25,6 +27,13 @@ set -u
 
 DEVICES=({{ vpp_pci_devices | join(' ') }})
 MGMT_IF="{{ edge_mgmt_interface }}"
+# Kernel-owned WAN netdevs of the ED-18a hybrid plane
+# (edge_af_packet_wan_interfaces): explicitly excluded
+# from vfio binding, so a device listed both here (by
+# netdev name) and in DEVICES (by PCI address) is refused
+# by name instead of being seized from the kernel path
+# tc HTB schedules on. Empty on the other planes.
+EXCLUDED_IFS=({{ edge_af_packet_wan_interfaces | join(' ') }})
 SYS="${REFLEXION_SYSFS:-/sys}"
 STATE_FILE="${REFLEXION_STATE_FILE:-/var/lib/reflexion/vfio-bound}"
 MODPROBE="${REFLEXION_MODPROBE:-modprobe}"
@@ -85,8 +94,20 @@ for dev in "${DEVICES[@]}"; do
       continue
     fi
   fi
-  # ...and by carrying a default route (management path).
   refused=0
+  # ED-18a WAN exclusion, by designated netdev name: a
+  # configured device that currently is a listed
+  # af-packet WAN interface stays kernel-owned.
+  for excluded in "${EXCLUDED_IFS[@]}"; do
+    if [ -e "$SYS/class/net/$excluded/device" ]; then
+      excluded_dev=$(basename "$(readlink -f "$SYS/class/net/$excluded/device")")
+      if [ "$excluded_dev" = "$dev" ]; then
+        err "configured DPDK device $dev is the af-packet WAN interface $excluded (edge_af_packet_wan_interfaces); refusing to bind a kernel-owned WAN netdev to $DRIVER -- vpp_pci_devices covers LAN devices only on vpp-dpdk-afpacket-wan"
+        refused=1
+      fi
+    fi
+  done
+  # ...and by carrying a default route (management path).
   for netdir in "$base"/net/*; do
     [ -e "$netdir" ] || continue
     ifname=$(basename "$netdir")

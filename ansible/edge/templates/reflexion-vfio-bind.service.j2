@@ -1,6 +1,7 @@
 # reflexion-vfio-bind -- persistent DPDK device binding
 # (Phase 6 finding F2). Rendered by the Edge Ansible for
-# dpdk_mode=vm-nic on the vpp-dpdk data plane; removed by
+# dpdk_mode=vm-nic on the vpp-dpdk / vpp-dpdk-afpacket-wan
+# data planes (LAN devices only on the latter); removed by
 # teardown.yml. vpp.service Requires this unit (drop-in
 # 10-reflexion-vfio-bind.conf), so at boot the configured
 # NICs are bound to vfio-pci before VPP starts, and a

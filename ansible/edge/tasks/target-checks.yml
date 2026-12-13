@@ -9,15 +9,20 @@
 # mistake costs a console click; on baremetal it can cost a site
 # visit, so the playbook refuses the configuration instead of
 # applying it.
-- name: Require a known edge target and DPDK mode
+- name: Require a known edge target, DPDK mode and data plane
   ansible.builtin.assert:
     that:
       - edge_target in ['vm', 'baremetal']
       - dpdk_mode in ['no-pci', 'vm-nic']
+      - >-
+        edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp',
+        'vpp-dpdk-afpacket-wan', 'kernel', 'cradle']
     fail_msg: >-
-      edge_target must be "vm" or "baremetal" and dpdk_mode must be
-      "no-pci" or "vm-nic" (got edge_target={{ edge_target }},
-      dpdk_mode={{ dpdk_mode }}).
+      edge_target must be "vm" or "baremetal", dpdk_mode must be
+      "no-pci" or "vm-nic", and edge_dataplane one of vpp-dpdk,
+      vpp-af-xdp, vpp-dpdk-afpacket-wan, kernel, cradle (got
+      edge_target={{ edge_target }}, dpdk_mode={{ dpdk_mode }},
+      edge_dataplane={{ edge_dataplane }}).
 
 # vm-nic with no devices would bind nothing and start VPP
 # interface-less (the tranche-1 reboot shape, F2); refuse
@@ -33,7 +38,105 @@
       for a tap/af_packet-only edge.
   when:
     - dpdk_mode == 'vm-nic'
-    - edge_dataplane == 'vpp-dpdk'
+    - edge_dataplane in ['vpp-dpdk', 'vpp-dpdk-afpacket-wan']
+
+# ED-18a hybrid plane refusals (design section 4.3 items
+# 1-3 and 6), checked before anything is installed: the
+# management interface can never be an af-packet WAN
+# interface, the variant with an empty WAN list is just
+# vpp-dpdk with extra steps, and dpdk_mode: no-pci leaves
+# the LAN side without its DPDK devices (a no-LAN box is
+# the kernel or AF-XDP plane's job). Item 2 (same device
+# in vpp_pci_devices and the WAN list) is probed below;
+# items 4-5 (configuration cross-check, netdev state) are
+# the agent's apply-time pre-flight (ED-18a step 2).
+- name: Refuse an invalid af-packet WAN configuration (ED-18a)
+  ansible.builtin.assert:
+    that:
+      - edge_af_packet_wan_interfaces | length > 0
+      - >-
+        edge_af_packet_wan_interfaces | unique | length
+        == edge_af_packet_wan_interfaces | length
+      - "'lo' not in edge_af_packet_wan_interfaces"
+      - "'' not in edge_af_packet_wan_interfaces"
+      - edge_mgmt_interface not in edge_af_packet_wan_interfaces
+      - dpdk_mode == 'vm-nic'
+      - edge_af_packet_wan_offloads in ['on', 'off']
+      - edge_af_packet_wan_mtu | int >= 576
+    fail_msg: >-
+      edge_dataplane vpp-dpdk-afpacket-wan requires a
+      non-empty, duplicate-free edge_af_packet_wan_interfaces
+      (host WAN netdev names, never the management interface
+      "{{ edge_mgmt_interface }}" or lo), dpdk_mode: vm-nic
+      with vpp_pci_devices covering the LAN devices only
+      (dpdk_mode: no-pci is refused -- the LAN side needs its
+      DPDK devices), edge_af_packet_wan_offloads "on" or
+      "off" (decision D4: explicit, never a driver default)
+      and a sane edge_af_packet_wan_mtu (got interfaces=
+      {{ edge_af_packet_wan_interfaces }}, dpdk_mode=
+      {{ dpdk_mode }}, offloads=
+      {{ edge_af_packet_wan_offloads }}, mtu=
+      {{ edge_af_packet_wan_mtu }}).
+  when: edge_dataplane == 'vpp-dpdk-afpacket-wan'
+
+# Design section 4.3 item 2: a device cannot be both
+# vfio-bound (vpp_pci_devices, LAN) and kernel-owned
+# (edge_af_packet_wan_interfaces, WAN). Resolve each PCI
+# device to the kernel interface it currently is; a
+# device with no net/ entry is already bound away and
+# can only be warned about (the vfio bind script's
+# exclusion is the second layer).
+- name: Probe the kernel interface behind each DPDK PCI device (ED-18a)
+  ansible.builtin.shell: |
+    for dev in {{ vpp_pci_devices | join(' ') }}; do
+      if [ ! -d "{{ reflexion_sysfs_root }}/bus/pci/devices/$dev" ]; then
+        echo "$dev|MISSING|"
+        continue
+      fi
+      ifname=$(ls "{{ reflexion_sysfs_root }}/bus/pci/devices/$dev/net" 2>/dev/null | head -n 1)
+      echo "$dev|$ifname|"
+    done
+  args:
+    executable: /bin/bash
+  register: reflexion_pci_probe_af_packet
+  changed_when: false
+  when:
+    - edge_dataplane == 'vpp-dpdk-afpacket-wan'
+    - vpp_pci_devices | length > 0
+
+- name: Refuse a device that is both DPDK-bound and an af-packet WAN (ED-18a)
+  ansible.builtin.assert:
+    that:
+      - reflexion_pci_probe_af_packet.stdout is not search('\|MISSING\|')
+      - >-
+        reflexion_pci_probe_af_packet.stdout_lines
+        | map('split', '|') | map(attribute=1) | list
+        | intersect(edge_af_packet_wan_interfaces) | length == 0
+    fail_msg: >-
+      vpp_pci_devices {{ vpp_pci_devices }} must all exist
+      and none may be an af-packet WAN netdev
+      ({{ edge_af_packet_wan_interfaces }}): a device cannot
+      be both vfio-bound for DPDK and kernel-owned for
+      af-packet; on vpp-dpdk-afpacket-wan vpp_pci_devices
+      covers LAN devices only. Probe result:
+      {{ reflexion_pci_probe_af_packet.stdout_lines | join('; ') }}.
+  when:
+    - edge_dataplane == 'vpp-dpdk-afpacket-wan'
+    - vpp_pci_devices | length > 0
+
+- name: Warn about DPDK devices already bound away from the kernel (ED-18a)
+  ansible.builtin.debug:
+    msg: >-
+      Some vpp_pci_devices have no kernel interface any more
+      (already bound, presumably by an earlier run), so the
+      af-packet WAN overlap check could not observe them:
+      {{ reflexion_pci_probe_af_packet.stdout_lines | join('; ') }}.
+      Confirm none of them is one of
+      {{ edge_af_packet_wan_interfaces }}.
+  when:
+    - edge_dataplane == 'vpp-dpdk-afpacket-wan'
+    - vpp_pci_devices | length > 0
+    - reflexion_pci_probe_af_packet.stdout is search('\|\|')
 
 # Whenever a management interface is designated -- required
 # on baremetal, optional but recommended on a VM -- it must
@@ -43,11 +146,11 @@
 - name: Probe the kernel interface behind each DPDK PCI device (management designated)
   ansible.builtin.shell: |
     for dev in {{ vpp_pci_devices | join(' ') }}; do
-      if [ ! -d "/sys/bus/pci/devices/$dev" ]; then
+      if [ ! -d "{{ reflexion_sysfs_root }}/bus/pci/devices/$dev" ]; then
         echo "$dev|MISSING|"
         continue
       fi
-      ifname=$(ls "/sys/bus/pci/devices/$dev/net" 2>/dev/null | head -n 1)
+      ifname=$(ls "{{ reflexion_sysfs_root }}/bus/pci/devices/$dev/net" 2>/dev/null | head -n 1)
       echo "$dev|$ifname|"
     done
   args:
@@ -111,6 +214,22 @@
           (wan={{ edge_wan_interfaces }}, lan={{ edge_lan_interfaces }},
           host interfaces: {{ ansible_interfaces | join(', ') }}).
 
+    - name: Require af-packet WAN interfaces to be designated WANs (ED-18a)
+      ansible.builtin.assert:
+        that:
+          - >-
+            edge_af_packet_wan_interfaces
+            | difference(edge_wan_interfaces) | length == 0
+        fail_msg: >-
+          edge_af_packet_wan_interfaces
+          ({{ edge_af_packet_wan_interfaces }}) must be a
+          subset of the designated edge_wan_interfaces
+          ({{ edge_wan_interfaces }}) on baremetal: only WAN
+          netdevs move to the kernel af-packet path, LAN
+          stays on DPDK and the management interface is
+          never touched.
+      when: edge_dataplane == 'vpp-dpdk-afpacket-wan'
+
     - name: Refuse AF_XDP attachment to the management interface
       ansible.builtin.assert:
         that:
@@ -124,7 +243,7 @@
 
     - name: Probe the management interface address and link state
       ansible.builtin.shell: |
-        echo "operstate=$(cat /sys/class/net/{{ edge_mgmt_interface }}/operstate 2>/dev/null)"
+        echo "operstate=$(cat {{ reflexion_sysfs_root }}/class/net/{{ edge_mgmt_interface }}/operstate 2>/dev/null)"
         ip -o -4 addr show dev {{ edge_mgmt_interface }} scope global
       args:
         executable: /bin/bash
@@ -152,12 +271,12 @@
     - name: Probe the kernel interface behind each DPDK PCI device
       ansible.builtin.shell: |
         for dev in {{ vpp_pci_devices | join(' ') }}; do
-          if [ ! -d "/sys/bus/pci/devices/$dev" ]; then
+          if [ ! -d "{{ reflexion_sysfs_root }}/bus/pci/devices/$dev" ]; then
             echo "$dev|MISSING|"
             continue
           fi
-          ifname=$(ls "/sys/bus/pci/devices/$dev/net" 2>/dev/null | head -n 1)
-          driver=$(basename "$(readlink "/sys/bus/pci/devices/$dev/driver" 2>/dev/null)" 2>/dev/null)
+          ifname=$(ls "{{ reflexion_sysfs_root }}/bus/pci/devices/$dev/net" 2>/dev/null | head -n 1)
+          driver=$(basename "$(readlink "{{ reflexion_sysfs_root }}/bus/pci/devices/$dev/driver" 2>/dev/null)" 2>/dev/null)
           echo "$dev|$ifname|$driver"
         done
       args:
@@ -246,7 +365,7 @@
               ~ vpp_nr_hugepages ~ '; allocation can fail on a '
               ~ 'fragmented host and a reboot after the playbook '
               ~ 'run may be needed before VPP starts cleanly.']
-             if edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp']
+             if edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp', 'vpp-dpdk-afpacket-wan']
              and ((reflexion_hw_probe.stdout
                   | regex_search('nr_hugepages=(\d+)', '\1')
                   or ['0']) | first | int) < vpp_nr_hugepages else [])

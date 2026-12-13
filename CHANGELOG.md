@@ -55,6 +55,34 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Added
 
+- **ED-18a hybrid data plane, step 1: plane identity +
+  Ansible** (patch 101, open item ED-18): a fifth data
+  plane, `vpp-dpdk-afpacket-wan`
+  (`--dataplane` / `edge_dataplane`), keeps LAN ports on
+  DPDK and the WAN netdevs listed in
+  `edge_af_packet_wan_interfaces` kernel-owned, with VPP
+  attached through af-packet host interfaces created from
+  a startup exec file (`qdisc-bypass-disable`, physical
+  MAC, single queue) so WAN egress crosses the kernel
+  transmit path where tc HTB can schedule it. The Edge
+  Ansible refuses the management interface in the list, a
+  device listed both as DPDK and af-packet WAN, an empty
+  list, and `dpdk_mode: no-pci`; prepares each WAN netdev
+  (MTU from `edge_af_packet_wan_mtu`, the same variable
+  that sizes the VPP side; tso/gso/gro explicitly from
+  `edge_af_packet_wan_offloads` — maintainer decision D4
+  keeps them enabled for performance, accepting GSO
+  accounting distortion; link up; no IP configuration);
+  excludes the listed WAN devices from vfio binding; and
+  verifies after VPP starts that every af-packet
+  interface exists with qdisc bypass disabled, failing
+  the playbook loudly otherwise. Teardown removes the
+  HTB qdiscs, creation exec and host preparation without
+  implicitly restoring anything. This is step 1 of five:
+  HTB tree rendering is step 3, so QoS scheduling rows on
+  this variant are still counted as dropped and disclosed
+  in every plan; rendering and refusal fixtures are
+  verified, live traffic is not (ED-18a.3).
 - **SRv6 conversion guard and plane exclusivity**
   (patch 100, open item ED-09): on a VPP data plane
   with the zebra-rs control plane, every apply now

@@ -14,6 +14,8 @@ unix {
   gid vpp
 {% if edge_dataplane == 'vpp-af-xdp' %}
   startup-config /etc/vpp/af-xdp.conf
+{% elif edge_dataplane == 'vpp-dpdk-afpacket-wan' %}
+  startup-config /etc/vpp/af-packet-wan.conf
 {% endif %}
 }
 
@@ -50,6 +52,8 @@ dpdk {
 {% else %}
   ## Variant vm-nic: bind only the listed NICs (whitelist, the
   ## same shape the original agent generates at router start).
+  ## On vpp-dpdk-afpacket-wan the list covers LAN devices
+  ## only; the WAN netdevs stay kernel-owned (af-packet).
   uio-driver {{ vpp_uio_driver }}
 {% for pci in vpp_pci_devices %}
   dev {{ pci }}
@@ -64,6 +68,13 @@ plugins {
   plugin linux_nl_plugin.so { enable }
 {% if edge_dataplane == 'vpp-af-xdp' %}
   plugin af_xdp_plugin.so { enable }
+{% endif %}
+{% if edge_dataplane == 'vpp-dpdk-afpacket-wan' %}
+  ## ED-18a: WAN ports attach through af-packet host
+  ## interfaces (created by the startup exec file with
+  ## qdisc-bypass-disable, so tc HTB on the physical
+  ## netdev schedules egress).
+  plugin af_packet_plugin.so { enable }
 {% endif %}
 {% if reflexion_vpp_plugins_required %}
   ## The reflexion plugins (F6), installed by this playbook

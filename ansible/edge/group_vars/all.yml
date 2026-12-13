@@ -88,6 +88,13 @@ vpp_pci_devices: []
 vpp_nr_hugepages: 1024
 
 # startup.conf cpu section. Empty vpp_workers renders main-core only.
+# On the vpp-dpdk-afpacket-wan data plane (ED-18a) the kernel
+# transmit path and tc HTB run in softirq on top of VPP's polling
+# cores: leave at least one core outside the worker set for kernel
+# WAN processing and pin the WAN netdevs' IRQs there (design
+# section 3.6). The playbook records the core choice here; IRQ
+# pinning itself is the operator's (irqbalance interaction is
+# host-specific) and the performance leg measures with it in place.
 vpp_main_core: 0
 vpp_workers: ""
 
@@ -164,15 +171,17 @@ zebrars_version: "26.12.1"
 zebrars_apt_uri: "https://github.com/zebra-rs/zebra-rs.github.io/releases/download/apt-resolute"
 zebrars_keyring_url: "https://zebra.rs/apt/zebra-rs-archive-keyring.asc"
 
-# Data plane: "vpp-dpdk" (default), "vpp-af-xdp", "kernel" or
-# "cradle". With the zebra-rs control plane these are the four
-# data planes (decision of 2026-12-03). The two VPP planes
-# differ only in how VPP attaches to the NICs (DPDK poll-mode
-# drivers vs AF_XDP sockets; the agent's plan is identical).
-# "kernel" installs no VPP at all -- the routing daemon's
-# kernel FIB forwards. "cradle" is the eBPF engine zebra-rs
-# manages, so it requires edge_control_plane: zebrars. The
-# agent is told via --dataplane in its systemd unit. Measured
+# Data plane: "vpp-dpdk" (default), "vpp-af-xdp",
+# "vpp-dpdk-afpacket-wan", "kernel" or "cradle". With the
+# zebra-rs control plane the first four of these plus cradle
+# are the data planes (four-plane decision of 2026-12-03;
+# the ED-18a hybrid added 2026-12-13). The VPP planes differ
+# in how VPP attaches to the NICs (DPDK poll-mode drivers,
+# AF_XDP sockets, or the ED-18a split below). "kernel"
+# installs no VPP at all -- the routing daemon's kernel FIB
+# forwards. "cradle" is the eBPF engine zebra-rs manages,
+# so it requires edge_control_plane: zebrars. The agent is
+# told via --dataplane in its systemd unit. Measured
 # trade-offs: phase5-dataplane-performance.md in the design
 # documents.
 edge_dataplane: vpp-dpdk
@@ -182,6 +191,46 @@ edge_dataplane: vpp-dpdk
 # startup exec file; the kernel keeps owning the devices).
 edge_af_xdp_interfaces: []
 #   - eth1
+
+# ED-18a hybrid data plane ("vpp-dpdk-afpacket-wan", design
+# docs/edge/phase5/ed18-wan-af-packet-tc-design.md): LAN
+# ports stay on DPDK (vpp_pci_devices lists LAN devices
+# only, dpdk_mode must be vm-nic) and the WAN netdevs listed
+# here stay kernel-owned; VPP attaches to them through
+# af-packet host interfaces created from the startup exec
+# file with qdisc-bypass-disable and the physical MAC, so
+# WAN egress crosses the kernel transmit path where tc HTB
+# can schedule it (HTB rendering itself is ED-18a step 3;
+# until then the agent counts QoS scheduling rows as
+# dropped and says so in every plan). The listed netdevs
+# carry no IP configuration from this playbook -- addressing
+# lives on the VPP interface / linux-cp tap -- and must
+# never include edge_mgmt_interface or a device also listed
+# in vpp_pci_devices; the playbook refuses both, an empty
+# list, and dpdk_mode: no-pci, before installing anything.
+edge_af_packet_wan_interfaces: []
+#   - eth1
+# One MTU for both sides of the af-packet hop: the host
+# netdev (ip link) and the VPP host interface (startup
+# exec) are sized from this single variable so they cannot
+# drift into a jumbo black hole (design section 3.5).
+edge_af_packet_wan_mtu: 1500
+# WAN netdev offloads (tso/gso/gro), set explicitly by
+# ethtool on every listed netdev -- never left to driver
+# defaults. Maintainer decision D4 (2026-12-13) is
+# performance priority: offloads stay ENABLED ("on"),
+# accepting that GSO superpackets distort HTB class
+# accounting, over the CPU cost of wire-sized packets.
+# This overrides the design's recommended default
+# (disable for honest accounting); the measurement leg
+# (ED-18a.5) can revisit it by setting "off" here, which
+# is likewise applied explicitly and recorded.
+edge_af_packet_wan_offloads: "on"
+
+# Sysfs root the target checks probe PCI devices through.
+# A test hook (the refusal fixtures point it at a fake
+# sysfs); leave it at /sys on a real host.
+reflexion_sysfs_root: /sys
 
 # cradle-rs, when edge_dataplane is "cradle": the eBPF engine
 # zebra-rs manages, published in the same apt repository as

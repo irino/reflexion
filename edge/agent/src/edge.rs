@@ -98,10 +98,16 @@ impl ControlPlane {
 
 /// The data plane a plan targets. The control plane
 /// computes the routes; the data plane forwards the
-/// packets. `Kernel` and `Cradle` need no VPP; the two
-/// VPP planes differ only in how VPP attaches to the
-/// NICs (a host setup concern), so they translate
-/// identically.
+/// packets. `Kernel` and `Cradle` need no VPP; the VPP
+/// planes differ in how VPP attaches to the NICs (a host
+/// setup concern). `VppAfXdp` translates identically to
+/// `VppDpdk`; `VppDpdkAfPacketWan` (ED-18a) keeps LAN
+/// ports on DPDK and attaches the WAN ports through
+/// kernel-owned af-packet host interfaces so tc HTB on
+/// the physical netdev can schedule egress — its QoS
+/// rendering lands in a later ED-18a step, so for now it
+/// also translates like `VppDpdk`, with the scheduling
+/// rows still counted in notes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum DataPlane {
     /// The kernel forwards from its own FIB (the routing
@@ -117,6 +123,14 @@ pub enum DataPlane {
     /// NICs.
     #[default]
     VppDpdk,
+    /// ED-18a: LAN ports stay on DPDK, the listed WAN
+    /// ports stay kernel-owned and VPP attaches to them
+    /// through af-packet host interfaces (created by the
+    /// Edge Ansible with qdisc bypass disabled), so the
+    /// kernel transmit path — and tc HTB on the physical
+    /// netdev — schedules WAN egress. Classification and
+    /// DSCP marking stay in VPP.
+    VppDpdkAfPacketWan,
 }
 
 impl DataPlane {
@@ -127,6 +141,7 @@ impl DataPlane {
             "cradle" => Some(DataPlane::Cradle),
             "vpp-af-xdp" | "af-xdp" => Some(DataPlane::VppAfXdp),
             "vpp-dpdk" | "dpdk" => Some(DataPlane::VppDpdk),
+            "vpp-dpdk-afpacket-wan" => Some(DataPlane::VppDpdkAfPacketWan),
             _ => None,
         }
     }
@@ -138,12 +153,18 @@ impl DataPlane {
             DataPlane::Cradle => "cradle",
             DataPlane::VppAfXdp => "vpp-af-xdp",
             DataPlane::VppDpdk => "vpp-dpdk",
+            DataPlane::VppDpdkAfPacketWan => "vpp-dpdk-afpacket-wan",
         }
     }
 
-    /// Whether this data plane runs VPP.
+    /// Whether this data plane runs VPP. The ED-18a
+    /// hybrid uses VPP (it is not kernel-family): only
+    /// the WAN ports' transmit path crosses the kernel.
     pub fn uses_vpp(&self) -> bool {
-        matches!(self, DataPlane::VppAfXdp | DataPlane::VppDpdk)
+        matches!(
+            self,
+            DataPlane::VppAfXdp | DataPlane::VppDpdk | DataPlane::VppDpdkAfPacketWan
+        )
     }
 }
 
@@ -6802,6 +6823,20 @@ impl Translator {
                     .to_string(),
             );
         }
+        if self.dataplane == DataPlane::VppDpdkAfPacketWan {
+            // ED-18a step 1 is plane identity + Ansible
+            // host setup only: the HTB rendering on the
+            // physical WAN netdevs is step 3, so until
+            // then the plan is vpp-dpdk's and any QoS
+            // scheduling rows are still counted as
+            // dropped by the QoS translation. Say so in
+            // every plan; scheduling must never be
+            // silently absent on this variant.
+            notes.push(
+                "dataplane vpp-dpdk-afpacket-wan: WAN ports attach via kernel-owned af-packet host interfaces (host setup); tc HTB egress scheduling is not rendered yet (ED-18a step 3), so QoS scheduling rows are still counted as dropped"
+                    .to_string(),
+            );
+        }
         if self.plane == ControlPlane::ZebraRs {
             let routing_yaml = self.zebra_yaml();
             return EdgePlan {
@@ -10873,6 +10908,57 @@ mod tests {
             .notes
             .iter()
             .any(|note| note.starts_with("dataplane vpp-af-xdp:")));
+    }
+
+    #[test]
+    fn dataplane_spellings_round_trip_and_classify() {
+        for (spelling, plane, uses_vpp) in [
+            ("kernel", DataPlane::Kernel, false),
+            ("cradle", DataPlane::Cradle, false),
+            ("vpp-af-xdp", DataPlane::VppAfXdp, true),
+            ("vpp-dpdk", DataPlane::VppDpdk, true),
+            ("vpp-dpdk-afpacket-wan", DataPlane::VppDpdkAfPacketWan, true),
+        ] {
+            assert_eq!(DataPlane::parse(spelling), Some(plane), "{spelling}");
+            assert_eq!(plane.as_str(), spelling);
+            assert_eq!(plane.uses_vpp(), uses_vpp, "{spelling}");
+        }
+        assert_eq!(DataPlane::parse("vpp-dpdk-af-packet-wan"), None);
+        assert_eq!(DataPlane::parse("afpacket-wan"), None);
+        assert_eq!(DataPlane::default(), DataPlane::VppDpdk);
+    }
+
+    #[test]
+    fn af_packet_wan_dataplane_translates_like_dpdk_for_now() {
+        // ED-18a step 1: plane identity only. The plan
+        // body is vpp-dpdk's; the note discloses that HTB
+        // scheduling rendering is still to come, so a
+        // QoS policy's scheduling rows keep being counted
+        // as dropped rather than silently absent.
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": "pci:0000:00:08.0", "deviceType": "dpdk", "type": "WAN",
+                "dhcp": "no", "addr": "203.0.113.2/30", "addr6": ""
+            }}),
+        ];
+        let dpdk =
+            translate_with_options(&requests, &names(), ControlPlane::Frr, DataPlane::VppDpdk)
+                .unwrap();
+        let hybrid = translate_with_options(
+            &requests,
+            &names(),
+            ControlPlane::Frr,
+            DataPlane::VppDpdkAfPacketWan,
+        )
+        .unwrap();
+        assert_eq!(hybrid.dataplane, DataPlane::VppDpdkAfPacketWan);
+        assert_eq!(dpdk.vpp_cli, hybrid.vpp_cli);
+        assert_eq!(dpdk.host_commands, hybrid.host_commands);
+        assert!(hybrid
+            .notes
+            .iter()
+            .any(|note| note.starts_with("dataplane vpp-dpdk-afpacket-wan:")
+                && note.contains("not rendered yet")));
     }
 
     #[test]

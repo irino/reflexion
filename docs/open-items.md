@@ -410,6 +410,23 @@ for the maintainer, sub-entries ED-18a.1-a.5 proposed.
 Design only; implementation pending go-ahead. No
 sub-entry passes (a.1 is a design record, not a traffic
 pass); count stays 21 parents.
+Patch 101 (2026-12-13) landed ED-18a implementation
+step 1 (design §7.1) on the maintainer's go-ahead:
+D1-D3 and D5-D8 decided as recommended, D4 decided
+against the recommendation (performance priority —
+tso/gso/gro stay enabled, GSO accounting distortion
+accepted, choice explicit in the deployment), D9
+deferred to the measurement leg; the decision record is
+at the end of design §9 (EN+JA). Step 1 is plane
+identity (`DataPlane::VppDpdkAfPacketWan`,
+`vpp-dpdk-afpacket-wan`) plus the Edge Ansible surface
+(interface list, startup rendering, host preparation,
+refusals §4.3 items 1-3 and 6, post-start bypass
+verification, teardown). QoS HTB rendering is step 3,
+so scheduling rows are still counted as dropped and
+disclosed in every plan; no sub-entry passes (a.2 needs
+steps 1-4) and no live claim is made. Count stays 21
+parents.
 
 ---
 
@@ -780,14 +797,14 @@ pass); count stays 21 parents.
 ---
 
 
-### ED-18 — VPP+DPDK egress scheduling via a kernel tc hop (variant a designed, patch 97; implementation pending)
-- Missing: Real egress scheduling on a VPP plane without forking VPP. Patch 47 degrades QoS to classification + DSCP marking + policing; the scheduling rows are counted and dropped. The maintainer directed the ED-18 design on 2026-12-13, ahead of a concrete deployment, so the design now exists: `docs/edge/phase5/ed18-wan-af-packet-tc-design.md` (+ `.ja.md`). Nothing is implemented.
+### ED-18 — VPP+DPDK egress scheduling via a kernel tc hop (variant a designed patch 97, step 1 landed patch 101; steps 2-5 and validation pending)
+- Missing: Real egress scheduling on a VPP plane without forking VPP. Patch 47 degrades QoS to classification + DSCP marking + policing; the scheduling rows are counted and dropped. The maintainer directed the ED-18 design on 2026-12-13, ahead of a concrete deployment, so the design now exists: `docs/edge/phase5/ed18-wan-af-packet-tc-design.md` (+ `.ja.md`), and gave the implementation go-ahead the same day: step 1 (plane identity + Ansible) landed as patch 101; steps 2-5 (name resolution/pre-flight, QoS HTB rendering, retraction/watchdog, docs/runbook) and all live legs remain.
 - Variants (maintainer question, 2026-12-08; verified against how each interface type transmits): AF-XDP transmit bypasses the kernel qdisc, so "LAN=DPDK, WAN=AF-XDP" alone does NOT let tc shape VPP egress. (a) WAN as a VPP af-packet interface — transmit goes through `dev_queue_xmit`, tc HTB on the host netdev applies natively, at af-packet speeds (sufficient when the WAN line rate is the ceiling); designated the leading candidate 2026-12-08 and now designed. (b) AF-XDP receive-only + tap egress + tc HTB — fallback, not designed.
-- Design summary (ED-18a): LAN stays DPDK, listed WAN interfaces are kernel-owned af-packet host interfaces created by Ansible with `qdisc-bypass-disable` mandatory (bypass on = silent no-op, verified in the pinned VPP), linux-cp unchanged, HTB tree reuses patch 60's mapping on the physical netdev keyed by patch 47's DSCP marks, ingress policing stays in VPP, tc/apply failure is a hard fail (no note-counted unscheduled outcome on this variant), management interface absolutely excluded. Proposed selection surface is a fifth `DataPlane` value `vpp-dpdk-afpacket-wan` plus `edge_af_packet_wan_interfaces`; nine decision points (D1–D9) are separated in design §9 for the maintainer, none decided by the design.
+- Design summary (ED-18a): LAN stays DPDK, listed WAN interfaces are kernel-owned af-packet host interfaces created by Ansible with `qdisc-bypass-disable` mandatory (bypass on = silent no-op, verified in the pinned VPP), linux-cp unchanged, HTB tree reuses patch 60's mapping on the physical netdev keyed by patch 47's DSCP marks, ingress policing stays in VPP, tc/apply failure is a hard fail (no note-counted unscheduled outcome on this variant), management interface absolutely excluded. Selection surface is a fifth `DataPlane` value `vpp-dpdk-afpacket-wan` plus `edge_af_packet_wan_interfaces` (landed, patch 101). Decision points D1-D9 were settled by the maintainer on 2026-12-13 (record at the end of design §9): D1-D3 and D5-D8 as recommended; **D4 against the recommendation — performance priority, tso/gso/gro stay enabled and GSO accounting distortion is accepted** (explicit `edge_af_packet_wan_offloads`, never a driver default); D9 deferred to the a.5 measurement leg. Step 1 also landed the Ansible refusals (§4.3 items 1-3, 6), host preparation (shared MTU variable, no IP on the physical netdev, explicit offloads), post-start verification that each af-packet interface exists with qdisc bypass disabled, vfio exclusion of the listed WAN devices, and teardown (HTB qdisc removal placeholder, creation exec and host-prep removal, nothing implicitly restored). Until step 3 renders the HTB tree, QoS scheduling rows on this variant are still counted as dropped and disclosed in every plan.
 - Evidence: phase5-design §11.8 QoS alternatives; pinned VPP af_packet API/CLI verified against the extracted tree 2026-12-13. No performance numbers are claimed; design §8 (ED-18a.5) defines the measurement.
-- Why deferred: Implementation awaits the maintainer's go-ahead and D1–D9 decisions. Recorded costs: WAN port leaves the DPDK fast path (kernel-path ceiling, extra CPU), an extra managed hop for Ansible and the watchdog, per-tunnel granularity bounded by DSCP keying.
+- Why deferred: Steps 2-5 and the live legs await their patches and Phase 6 hardware/VM time; D9 awaits the a.5 measurement. Recorded costs: WAN port leaves the DPDK fast path (kernel-path ceiling, extra CPU), an extra managed hop for Ansible and the watchdog, per-tunnel granularity bounded by DSCP keying.
 - Unblocks: A deployment that hard-requires egress scheduling on the VPP plane (the §11.8 re-examination condition), once implemented and validated.
-- Sub-entries (patch 83) — **alternatives, not both required**: **ED-18a** WAN af-packet + tc HTB, subdivided by the design: **a.1** design recorded (done, patch 97; no traffic claim); **a.2** implementation unit/render evidence; **a.3** live shaping under traffic (counters prove scheduling and bypass-off, tunnel outer-header marking per form); **a.4** retraction/persistence (policy removal, plane switch, reboot); **a.5** performance measurement on target-class hardware (a VM number does not pass). **ED-18b** AF-XDP receive-only + tap egress + tc HTB (fallback). ED-18 closes when one alternative is designed, implemented and validated under traffic **and** the other is recorded here as superseded/N/A by maintainer decision; a.1 alone closes nothing.
+- Sub-entries (patch 83) — **alternatives, not both required**: **ED-18a** WAN af-packet + tc HTB, subdivided by the design: **a.1** design recorded (done, patch 97; no traffic claim); **a.2** implementation unit/render evidence (step 1 of 4 landed, patch 101 — enum/parse, Ansible syntax/render/refusal fixtures; a.2 passes only when steps 1-4 gates are green); **a.3** live shaping under traffic (counters prove scheduling and bypass-off, tunnel outer-header marking per form); **a.4** retraction/persistence (policy removal, plane switch, reboot); **a.5** performance measurement on target-class hardware (a VM number does not pass). **ED-18b** AF-XDP receive-only + tap egress + tc HTB (fallback). ED-18 closes when one alternative is designed, implemented and validated under traffic **and** the other is recorded here as superseded/N/A by maintainer decision; a.1 alone closes nothing.
 - Confidence: high (design grounded in the pinned VPP surface and existing QoS renderings; live behaviour unmeasured).
 
 ## Multilink

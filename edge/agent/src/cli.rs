@@ -525,7 +525,7 @@ pub fn plane_dataplane(args: &ParsedArgs) -> Result<(ControlPlane, DataPlane), S
     };
     let dataplane = match args.value("dataplane") {
         Some(text) => DataPlane::parse(text).ok_or_else(|| {
-            format!("--dataplane expects kernel, cradle, vpp-af-xdp or vpp-dpdk, got {text}")
+            format!("--dataplane expects kernel, cradle, vpp-af-xdp, vpp-dpdk or vpp-dpdk-afpacket-wan, got {text}")
         })?,
         None => DataPlane::VppDpdk,
     };

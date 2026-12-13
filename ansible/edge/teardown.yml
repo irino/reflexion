@@ -36,6 +36,42 @@
         - "{{ reflexion_agent_install_dir }}"
         - /usr/local/sbin/fwkill
 
+    # ED-18a: remove the af-packet WAN state setup created
+    # -- the HTB trees on the physical netdevs (rendered
+    # from ED-18a step 3; deleting an absent qdisc is a
+    # no-op, so this is already the consistent removal),
+    # the creation exec, and the host-prep unit/script
+    # that applied the MTU/offload settings. Nothing is
+    # implicitly restored: runtime MTU/offload/link values
+    # stay as they are, and returning a WAN device to
+    # DPDK is an explicit setup re-run with it listed in
+    # vpp_pci_devices.
+    - name: Remove HTB qdiscs from the af-packet WAN netdevs (ED-18a)
+      ansible.builtin.shell: |
+        tc qdisc del dev {{ item }} root 2>/dev/null || true
+        tc qdisc del dev {{ item }} ingress 2>/dev/null || true
+      args:
+        executable: /bin/bash
+      loop: "{{ edge_af_packet_wan_interfaces }}"
+      changed_when: false
+      failed_when: false
+
+    - name: Stop and disable the af-packet WAN host preparation unit (ED-18a)
+      ansible.builtin.systemd:
+        name: reflexion-af-packet-wan
+        state: stopped
+        enabled: false
+      failed_when: false
+
+    - name: Remove the af-packet WAN host preparation files (ED-18a)
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/systemd/system/reflexion-af-packet-wan.service
+        - /usr/local/sbin/reflexion-af-packet-wan
+        - /etc/vpp/af-packet-wan.conf
+
     - name: Stop and disable VPP and the routing daemon
       ansible.builtin.systemd:
         name: "{{ item }}"
@@ -208,6 +244,7 @@
       loop:
         - /etc/vpp/startup.conf
         - /etc/vpp/af-xdp.conf
+        - /etc/vpp/af-packet-wan.conf
       when: not reflexion_purge_configs
 
     - name: Purge the configuration directories
