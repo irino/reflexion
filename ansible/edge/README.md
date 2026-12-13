@@ -58,6 +58,21 @@ pieces, in boot order:
    there as plan host files and loads them with
    `swanctl --load-all`. Without it, a kernel-family
    IKEv2 tunnel fails at apply time naming swanctl.
+7. **NetworkManager** (AG-11), opt-in via
+   `edge_networkmanager`: the bring-up channel for
+   kernel-owned LTE/WiFi interfaces whose management
+   model carries a configuration (AP-mode WiFi, GSM
+   bearer). The playbook installs `network-manager`,
+   renders `/etc/NetworkManager/conf.d/reflexion.conf`
+   (`no-auto-default=*`, and the designated management
+   interface unmanaged), and starts the `NetworkManager`
+   unit; the agent converges only its own
+   `reflexion-…` connections through `nmcli` and refuses
+   one bound to the management interface. Interfaces
+   without a configuration never invoke `nmcli`, so an
+   edge with no LTE/WiFi needs nothing here; an LTE/WiFi
+   configuration applied without it fails naming the
+   absence and this variable.
 
 ## VPP version: pinned daily
 

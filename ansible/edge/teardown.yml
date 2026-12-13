@@ -153,6 +153,33 @@
         autoremove: true
       when: edge_strongswan | bool
 
+    # NetworkManager (AG-11): the agent's connections are
+    # reflexion-named keyfiles; removing the package and
+    # the drop-in leaves no reflexion NM state behind.
+    # Only when provisioned — an operator's own
+    # NetworkManager is not teardown's to remove.
+    - name: Stop and disable NetworkManager (when provisioned)
+      ansible.builtin.systemd:
+        name: NetworkManager
+        state: stopped
+        enabled: false
+      failed_when: false
+      when: edge_networkmanager | bool
+
+    - name: Remove the reflexion NetworkManager drop-in
+      ansible.builtin.file:
+        path: /etc/NetworkManager/conf.d/reflexion.conf
+        state: absent
+      when: edge_networkmanager | bool
+
+    - name: Remove the NetworkManager packages (when provisioned)
+      ansible.builtin.apt:
+        name: "{{ networkmanager_packages }}"
+        state: absent
+        purge: true
+        autoremove: true
+      when: edge_networkmanager | bool
+
     - name: Remove the package repositories, keys and pin
       ansible.builtin.file:
         path: "{{ item }}"

@@ -55,6 +55,32 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Added
 
+- **NetworkManager channel for LTE/WiFi** (patch 99,
+  open item AG-11): a kernel-owned LTE/WiFi interface
+  whose management model carries a `configuration` is
+  now brought up through NetworkManager (`nmcli`)
+  instead of plain host `ip` commands — WiFi as an
+  AP-mode connection (band, channel, SSID, WPA/WPA2-PSK,
+  hidden SSID), LTE as a GSM bearer connection (APN,
+  user/password/PIN, PPP auth choice, route metric),
+  addressing included. Interfaces without a
+  configuration keep the AG-08 host-`ip` treatment and
+  never invoke `nmcli`, so NetworkManager is a
+  dependency only where designated; provision it with
+  the Edge Ansible opt-in `edge_networkmanager=true`
+  (the playbook also renders a drop-in keeping NM from
+  inventing connections and marks the management
+  interface unmanaged). The agent only ever creates or
+  deletes its own `reflexion-…` connections (recorded
+  0600 in the state directory), refuses a same-named
+  operator connection and any connection bound to the
+  management interface, and never renders or logs the
+  PSK/password/PIN. Counted degradations: the WiFi
+  region (host-global regulatory domain) and operation
+  mode (band only) are noted, not applied. Verified by
+  translator fixtures and fake-runner convergence
+  tests; live WiFi/LTE hardware bring-up remains Phase 6
+  verification (AG-11a/b).
 - **Cradle multilink steering** (patch 98, open item
   ED-08): multilink policies on the cradle data plane
   now steer instead of being noted away. Cradle

@@ -245,3 +245,24 @@ strongswan_packages:
   - strongswan-swanctl
   - strongswan-charon
   - charon-systemd
+
+# NetworkManager channel for kernel-owned LTE/WiFi
+# interfaces (AG-11): when the management model carries a
+# WiFi or LTE configuration, the agent brings the device
+# up through nmcli (AP-mode WiFi, GSM bearer) instead of
+# host `ip` commands. Opt-in like the runtimes above —
+# the agent never installs packages at runtime, and an
+# LTE/WiFi configuration applied without NetworkManager
+# fails with its absence (and this variable) named.
+# Interfaces without a configuration never invoke nmcli,
+# so edges with no LTE/WiFi need nothing here.
+# The rendered conf.d drop-in keeps NM from inventing
+# connections for the host's other interfaces
+# (no-auto-default) and, when edge_mgmt_interface is
+# designated, marks the management interface unmanaged —
+# NM must never reconfigure the management path. The
+# agent additionally refuses a designated connection
+# bound to the management interface at apply time.
+edge_networkmanager: false
+networkmanager_packages:
+  - network-manager

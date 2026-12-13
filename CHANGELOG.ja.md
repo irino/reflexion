@@ -54,6 +54,29 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Added
 
+- **LTE/WiFi 向け NetworkManager チャネル**（パッチ99、
+  未決事項 AG-11）：管理モデルに `configuration` を持つ
+  カーネル所有 LTE/WiFi インタフェースを、素のホスト
+  `ip` コマンドではなく NetworkManager（`nmcli`）で
+  bring-up するようになりました。WiFi は AP モード接続
+  （バンド・チャネル・SSID・WPA/WPA2-PSK・SSID 隠蔽）、
+  LTE は GSM ベアラ接続（APN・ユーザー／パスワード／PIN・
+  PPP 認証方式・経路メトリック）で、アドレス付けも
+  含みます。configuration の無いインタフェースは AG-08 の
+  ホスト `ip` 扱いのままで `nmcli` を一切呼ばないため、
+  NetworkManager が依存になるのは指定された場合だけです。
+  導入は Edge Ansible の opt-in
+  `edge_networkmanager=true`（NM が接続を勝手に作らない
+  drop-in と、管理インタフェースの unmanaged 化も描画）。
+  agent が作成・削除するのは自前の `reflexion-…` 接続
+  のみ（状態ディレクトリに 0600 で記録）で、同名の
+  運用者接続と管理インタフェース束縛の接続は拒否し、
+  PSK／パスワード／PIN は描画もログも出しません。
+  数えて注記する縮退：WiFi region（ホスト全体の規制
+  ドメイン）と operationMode（バンドのみ）は適用しません。
+  検証は変換 fixture と fake-runner 収束テストまでで、
+  実 WiFi/LTE ハードウェアの bring-up は Phase 6 検証
+  （AG-11a/b）です。
 - **cradle multilink 操舵**（パッチ98、未決事項
   ED-08）：cradle データプレーンの multilink ポリシーが
   注記ではなく操舵するようになりました。cradle の転送は

@@ -1138,3 +1138,48 @@ curl -X POST "$BACKEND/api/devices/$DEVICE_ID/rotate-token" \
 再接続しなかった場合（その間に identity を失った場合）は、
 オフラインの間にローテーションを再度投稿してください：
 同じ pending トークンが次回接続時の配送用に再武装されます。
+
+### 5.7 LTE／WiFi インタフェース（NetworkManager）
+
+LTE／WiFi デバイスはカーネル所有です。agent 自身は
+モデム固有ツールを持ちません。挙動は、インタフェースの
+管理モデルに `configuration` があるかどうかで決まります。
+
+- **configuration 無し**：素のホストインタフェースとして
+  設定します（静的アドレスとリンクアップはホスト `ip`
+  コマンド、DHCP はデバイス自身で取得）。
+  NetworkManager は関与せず、導入も不要です。
+- **configuration 有り**（WiFi バンド設定、または LTE の
+  APN／資格情報）：NetworkManager 経由で bring-up します。
+  WiFi はアクセスポイント接続（バンド・チャネル・SSID・
+  WPA/WPA2-PSK・SSID 隠蔽）、LTE は GSM ベアラ接続
+  （APN・ユーザー／パスワード・SIM PIN・PPP 認証方式・
+  経路メトリック）になります。アドレス付けも同じ接続に
+  乗ります（ファミリ毎に DHCP／静的／無効）。agent が
+  `ip` コマンドでも同じデバイスを設定することは
+  ありません。
+
+NetworkManager の導入は Edge Ansible の opt-in
+`edge_networkmanager=true` で行います。playbook は導入と、
+ホストの他インタフェースに接続を勝手に作らない drop-in
+の描画（指定管理インタフェースは unmanaged）と、
+ユニット起動を行います。NetworkManager の無いエッジへ
+LTE/WiFi configuration を適用すると、不在とその変数を
+名指しして失敗します。他の設定には影響しません。
+
+所有権の規則：agent が作成・再作成・削除するのは自前の
+接続のみで、名前は `reflexion-<dev_id>-wifi`／
+`reflexion-<dev_id>-gsm`、記録は agent 状態ディレクトリの
+`nm-connections.json`（0600）です。同名でも agent が
+作っていない接続は採用せず apply を拒否し、管理
+インタフェース束縛の指定接続は無条件に拒否します。
+モデルで configuration を無効化（両バンド off、LTE
+`enable: false`）するかインタフェースを削除すると接続は
+撤回されます。WiFi PSK、APN パスワード、SIM PIN が
+plan テキスト・注記・ログに出ることはありません。
+
+適用せず注記するモデルフィールドが2つあります。WiFi
+`region`（カーネルの規制ドメインは接続毎ではなく
+ホスト全体のため、ホスト側で設定してください）と
+`operationMode`（バンドのみで表現し、バンド内の PHY
+世代はドライバの選択）です。

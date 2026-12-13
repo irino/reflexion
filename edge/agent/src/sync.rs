@@ -251,6 +251,25 @@ pub fn render_plan(plan: &EdgePlan) -> String {
             if entry.kernel { "kernel" } else { "vpp" }
         ));
     }
+    out.push_str("# networkmanager connections\n");
+    for conn in &plan.nm_connections {
+        out.push_str(&format!(
+            "nm-connection {} {} if {} dev {}\n",
+            conn.name,
+            conn.kind.nm_type(),
+            conn.ifname,
+            conn.dev_id
+        ));
+        for property in &conn.properties {
+            // Secret values never render (AG-11): the
+            // plan text is persisted and printed.
+            out.push_str(&format!(
+                "  {} {}\n",
+                property.key,
+                property.display_value()
+            ));
+        }
+    }
     out.push_str("# notes\n");
     for line in &plan.notes {
         out.push_str(line);
@@ -724,6 +743,7 @@ fn plan_is_empty(plan: &EdgePlan) -> bool {
         && plan.link_monitors.is_empty()
         && plan.monitored_links.is_empty()
         && plan.healing_policies.is_empty()
+        && plan.nm_connections.is_empty()
 }
 
 /// The identity of the configuration entity a request speaks
@@ -745,6 +765,9 @@ pub fn entity_key(request: &Value) -> String {
         "add-interface" | "remove-interface" | "modify-interface" => {
             format!("interface:{}", field("dev_id"))
         }
+        // The LTE bearer (AG-11) is per-device, like the
+        // interface it rides on — not a singleton.
+        "add-lte" | "remove-lte" => format!("lte:{}", field("dev_id")),
         "add-local-interface" | "remove-local-interface" => {
             format!("local-interface:{}", field("dev_id"))
         }
@@ -922,6 +945,7 @@ pub fn diff_plans(old: &EdgePlan, new: &EdgePlan) -> (EdgePlan, EdgePlan) {
     let (monitored_links, retract_links) = diff_records(&old.monitored_links, &new.monitored_links);
     let (healing_policies, retract_policies) =
         diff_records_by_eq(&old.healing_policies, &new.healing_policies);
+    let (nm_connections, retract_nm) = diff_records(&old.nm_connections, &new.nm_connections);
     (
         EdgePlan {
             vpp_cli,
@@ -935,6 +959,7 @@ pub fn diff_plans(old: &EdgePlan, new: &EdgePlan) -> (EdgePlan, EdgePlan) {
             link_monitors,
             monitored_links,
             healing_policies,
+            nm_connections,
             notes: Vec::new(),
             ..Default::default()
         },
@@ -950,6 +975,7 @@ pub fn diff_plans(old: &EdgePlan, new: &EdgePlan) -> (EdgePlan, EdgePlan) {
             link_monitors: retract_monitors,
             monitored_links: retract_links,
             healing_policies: retract_policies,
+            nm_connections: retract_nm,
             notes: Vec::new(),
             ..Default::default()
         },
@@ -1009,6 +1035,49 @@ mod tests {
                 "addr": addr, "isAssigned": true,
             },
         })
+    }
+
+    #[test]
+    fn nm_connections_render_redacted_and_diff_as_records() {
+        // AG-11: plan text persists and prints, so secret
+        // property values never render; the section diffs
+        // as whole records like the host files.
+        let conn = crate::nm::NmConnection {
+            name: "reflexion-usb-1-2-gsm".to_string(),
+            dev_id: "usb:1-2".to_string(),
+            ifname: "wwan0".to_string(),
+            kind: crate::nm::NmKind::Gsm,
+            properties: vec![
+                crate::nm::NmProperty::new("gsm.apn", "internet.example"),
+                crate::nm::NmProperty::secret("gsm.pin", "1234"),
+            ],
+        };
+        let plan = EdgePlan {
+            nm_connections: vec![conn.clone()],
+            ..Default::default()
+        };
+        let rendered = render_plan(&plan);
+        assert!(rendered.contains("gsm.apn internet.example"), "{rendered}");
+        assert!(rendered.contains("gsm.pin <redacted>"), "{rendered}");
+        assert!(!rendered.contains("1234"), "{rendered}");
+        let (apply, retract) = diff_plans(&EdgePlan::default(), &plan);
+        assert_eq!(apply.nm_connections, vec![conn.clone()]);
+        assert!(retract.nm_connections.is_empty());
+        let (apply, retract) = diff_plans(&plan, &EdgePlan::default());
+        assert!(apply.nm_connections.is_empty());
+        assert_eq!(retract.nm_connections, vec![conn]);
+        assert!(!plan_is_empty(&plan));
+    }
+
+    #[test]
+    fn lte_entities_key_by_device() {
+        // AG-11: add-lte/remove-lte are per-device
+        // entities, not a singleton.
+        let add = json!({"message": "add-lte", "params": {"dev_id": "usb:1-2"}});
+        let remove = json!({"message": "remove-lte", "params": {"dev_id": "usb:1-2"}});
+        let other = json!({"message": "add-lte", "params": {"dev_id": "usb:1-3"}});
+        assert_eq!(entity_key(&add), entity_key(&remove));
+        assert_ne!(entity_key(&add), entity_key(&other));
     }
 
     #[test]

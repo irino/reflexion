@@ -37,6 +37,7 @@ pub mod linkmonitor;
 pub mod localcfg;
 pub mod monitor;
 pub mod multilink;
+pub mod nm;
 pub mod protocol;
 pub mod realtarget;
 pub mod recovery;

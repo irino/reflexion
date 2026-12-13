@@ -71,6 +71,15 @@
 //!   `show running-config` readback of the document's
 //!   top-level lines — the apply exit code alone cannot
 //!   decide the result (design 12.2);
+//! - `nm_connections` (AG-11) converged through
+//!   `nmcli` after the host commands: only connections
+//!   the agent itself created (named `reflexion-…` and
+//!   recorded in `nm-connections.json`, mode 0600) are
+//!   ever modified or deleted, a same-named operator
+//!   connection refuses the apply, the management
+//!   interface is refused before anything is
+//!   programmed, and with no designated or recorded
+//!   connection `nmcli` is never invoked at all;
 //! - `host_config` staged-written (fsync+rename) to the
 //!   configured sink (default `/etc/dhcp/dhcpd.conf`),
 //!   then the host service is reloaded only when its unit
@@ -1919,6 +1928,13 @@ pub struct TargetConfig {
     /// The sysfs net class root kernel counter reads
     /// (F7) and inventory probes use.
     pub sys_class_net: PathBuf,
+    /// The `nmcli` binary (AG-11): invoked only when a
+    /// plan designates NetworkManager bring-up for a
+    /// kernel-owned LTE/WiFi interface (or a recorded
+    /// connection must retract); otherwise never run, so
+    /// NetworkManager is not a dependency of other
+    /// configurations.
+    pub nmcli: PathBuf,
 }
 
 impl Default for TargetConfig {
@@ -1937,6 +1953,7 @@ impl Default for TargetConfig {
             management_interface: None,
             interface_map: Vec::new(),
             sys_class_net: PathBuf::from("/sys/class/net"),
+            nmcli: PathBuf::from("nmcli"),
         }
     }
 }
@@ -2054,7 +2071,7 @@ fn staged_write(path: &Path, content: &[u8]) -> Result<(), String> {
 /// applied to the staging file before the rename
 /// (ED-10: the swanctl configuration carries PSKs and
 /// is written 0600; certificate files are 0644).
-fn staged_write_mode(path: &Path, content: &[u8], mode: u32) -> Result<(), String> {
+pub(crate) fn staged_write_mode(path: &Path, content: &[u8], mode: u32) -> Result<(), String> {
     staged_write_inner(path, content, Some(mode))
 }
 
@@ -3064,6 +3081,9 @@ fn plan_interface_names(plan: &EdgePlan) -> Vec<String> {
             push(name.trim());
         }
     }
+    for conn in &plan.nm_connections {
+        push(&conn.ifname);
+    }
     for line in plan.system_config.iter().chain(plan.routing_yaml.iter()) {
         let trimmed = line.trim();
         if let Some(name) = trimmed
@@ -3145,6 +3165,11 @@ enum ApplyMode<'a> {
 /// everything else succeeded.
 struct Snapshot {
     names: NameBook,
+    /// The NM connection record's previous bytes (AG-11),
+    /// restored on failure like the host-files record:
+    /// the next apply then re-converges idempotently
+    /// from the authoritative previous record.
+    nm_record: Option<Vec<u8>>,
     host_file: Option<Vec<u8>>,
     zebra_file: Option<Vec<u8>>,
     host_files: Vec<HostFileSnapshot>,
@@ -3300,6 +3325,39 @@ impl RealTarget {
     /// otherwise silently diverge from the daemon's).
     /// Runs on every apply, like the other stateful
     /// sections; an unchanged file is not rewritten.
+    /// Converges the plan's NetworkManager connections
+    /// (AG-11) through `nmcli`, against the agent's own
+    /// record. The management interface identity is the
+    /// configured/detected one (F5); a designated
+    /// connection bound to it is refused inside
+    /// [`crate::nm::converge`] before anything is
+    /// programmed. The desired set is the resulting
+    /// plan's, in both apply modes — a stateful section,
+    /// like the host files.
+    fn exec_nm(&mut self, plan: &EdgePlan, retract: &EdgePlan) -> Result<(), String> {
+        // Nothing designated, nothing retracted, nothing
+        // recorded: NetworkManager is not a dependency
+        // of this configuration — skip even the
+        // management-interface detection. A recorded
+        // connection the plans no longer name still
+        // retracts through the convergence below.
+        if plan.nm_connections.is_empty()
+            && retract.nm_connections.is_empty()
+            && !crate::nm::has_recorded_connections(&self.cfg.state_dir)
+        {
+            return Ok(());
+        }
+        let management = self.management_interface(plan, retract);
+        let nmcli = self.cfg.nmcli.display().to_string();
+        crate::nm::converge(
+            &mut *self.runner,
+            &nmcli,
+            &self.cfg.state_dir,
+            &plan.nm_connections,
+            management.as_deref(),
+        )
+    }
+
     fn exec_host_files(&mut self, resulting: &EdgePlan) -> Result<(), String> {
         let record = HostFilesRecord::load(&self.cfg.state_dir)?;
         // The resulting plan's files by path. One path
@@ -4271,6 +4329,7 @@ impl RealTarget {
             .collect();
         Snapshot {
             names: self.names.clone(),
+            nm_record: fs::read(self.cfg.state_dir.join("nm-connections.json")).ok(),
             host_file: fs::read(&self.cfg.host_config_path).ok(),
             zebra_file: fs::read(self.zebra_path()).ok(),
             host_files,
@@ -4308,6 +4367,17 @@ impl RealTarget {
                 None => {
                     let _ = fs::remove_file(path);
                 }
+            }
+        }
+        // The NM connection record (AG-11), 0600 like
+        // the convergence write: it carries the secrets.
+        let nm_record_path = self.cfg.state_dir.join("nm-connections.json");
+        match &snapshot.nm_record {
+            Some(bytes) => {
+                let _ = staged_write_mode(&nm_record_path, bytes, 0o600);
+            }
+            None => {
+                let _ = fs::remove_file(&nm_record_path);
             }
         }
         let record_path = self.cfg.state_dir.join("host-files.json");
@@ -4613,6 +4683,13 @@ impl RealTarget {
         self.exec_vpp_cli_retract(&retract.vpp_cli, &plan.vpp_cli)?;
         self.nat_preflight(plan, &retract)?;
         self.exec_host_delta(&apply_host, &retract, plan)?;
+        // NetworkManager connections (AG-11) converge
+        // after the host commands (the devices exist) and
+        // before routing is judged: a designated
+        // interface's addressing and bearer come up here.
+        // With nothing designated or recorded this never
+        // invokes nmcli.
+        self.exec_nm(plan, &retract)?;
         // Host files next (ED-10): the sections below
         // reference them — the VPP IKEv2 profile's auth
         // call names the certificate path, charon reads
@@ -5176,6 +5253,72 @@ mod tests {
             "{:?}",
             log.events()
         );
+    }
+
+    // -- NetworkManager connections (AG-11) ---------------
+
+    fn nm_plan() -> EdgePlan {
+        EdgePlan {
+            dataplane: DataPlane::Kernel,
+            nm_connections: vec![crate::nm::NmConnection {
+                name: "reflexion-usb-1-2-gsm".to_string(),
+                dev_id: "usb:1-2".to_string(),
+                ifname: "wwan0".to_string(),
+                kind: crate::nm::NmKind::Gsm,
+                properties: vec![
+                    crate::nm::NmProperty::new("gsm.apn", "internet.example"),
+                    crate::nm::NmProperty::secret("gsm.pin", "1234"),
+                ],
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn nm_connections_converge_and_retract_through_the_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner::default();
+        let mut target = make_target(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::Kernel,
+        );
+        target.apply_full(&nm_plan()).unwrap();
+        assert_eq!(runner.calls_matching("nmcli connection add type gsm"), 1);
+        assert_eq!(
+            runner.calls_matching("nmcli connection up reflexion-usb-1-2-gsm"),
+            1
+        );
+        assert_eq!(file_mode(&dir.path().join("nm-connections.json")), 0o600);
+        // The persisted plan text never carries the PIN.
+        let plan_text = fs::read_to_string(dir.path().join("plan-current.txt")).unwrap();
+        assert!(!plan_text.contains("1234"), "{plan_text}");
+        // Dropping the connection from the plan retracts
+        // it through the record.
+        target.apply_full(&EdgePlan::default()).unwrap();
+        assert_eq!(
+            runner.calls_matching("nmcli connection delete reflexion-usb-1-2-gsm"),
+            1
+        );
+    }
+
+    #[test]
+    fn nm_connection_on_the_management_interface_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner::default();
+        let mut cfg = cfg_for(dir.path());
+        cfg.management_interface = Some("wwan0".to_string());
+        let mut target = make_target_with_cfg(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::Kernel,
+            cfg,
+        );
+        let err = target.apply_full(&nm_plan()).unwrap_err();
+        assert!(err.contains("management interface"), "{err}");
+        assert_eq!(runner.calls_matching("nmcli"), 0);
     }
 
     // -- host files (ED-10) ------------------------------

@@ -420,6 +420,18 @@ pub struct EdgePlan {
     /// like every other section — it programs nothing.
     #[serde(default)]
     pub stat_interfaces: Vec<StatInterface>,
+    /// NetworkManager connections for designated
+    /// kernel-owned interfaces (AG-11): a WiFi/LTE
+    /// interface whose management model carries a
+    /// `configuration` is brought up by NetworkManager
+    /// through these typed records, converged by the
+    /// real target against its own record of created
+    /// connections. Empty unless a configuration
+    /// designates NM — a kernel-owned interface without
+    /// one keeps the plain host-`ip` treatment (AG-08)
+    /// and NetworkManager is never invoked.
+    #[serde(default)]
+    pub nm_connections: Vec<crate::nm::NmConnection>,
     /// Notes for the operator / applier.
     pub notes: Vec<String>,
 }
@@ -519,6 +531,13 @@ struct Iface {
     /// AG-08): it is addressed through host `ip` commands
     /// on every data plane and never enters VPP.
     kernel_owned: bool,
+    /// Whether this kernel-owned interface is designated
+    /// for NetworkManager bring-up (AG-11): its
+    /// addressing and link state belong to the NM
+    /// connection, so no host `ip` commands are emitted
+    /// for it and same-set removal drops the connection
+    /// record instead.
+    nm_managed: bool,
     /// Whether this interface is an operator-configured
     /// Edge Loopback (ED-16): a virtual device the plan
     /// itself creates (a VPP loopback instance, or a
@@ -952,6 +971,10 @@ struct Translator {
     /// Healing policies (ED-17), upserted by id as
     /// the `add-healing-policy` verbs arrive.
     healing_policies: Vec<HealingPolicy>,
+    /// NetworkManager connections designated by the
+    /// set's kernel-owned interfaces (AG-11), upserted
+    /// by connection name as the verbs arrive.
+    nm_connections: Vec<crate::nm::NmConnection>,
 }
 
 impl Default for Translator {
@@ -1017,6 +1040,7 @@ impl Default for Translator {
             link_monitors: Vec::new(),
             monitored_links: Vec::new(),
             healing_policies: Vec::new(),
+            nm_connections: Vec::new(),
         }
     }
 }
@@ -1215,6 +1239,7 @@ impl Translator {
             resolved_name: vpp_name.clone(),
             ml_labels,
             kernel_owned: false,
+            nm_managed: false,
             edge_loopback: false,
             wan_nat_enabled: Self::wan_nat_enabled_of(params),
             wan_nat_addresses: Self::wan_nat_addresses_of(params),
@@ -1338,6 +1363,7 @@ impl Translator {
             resolved_name: name,
             ml_labels: Vec::new(),
             kernel_owned: false,
+            nm_managed: false,
             edge_loopback: true,
             wan_nat_enabled: false,
             wan_nat_addresses: Vec::new(),
@@ -1370,16 +1396,24 @@ impl Translator {
     /// WiFi, AG-08): modem and WiFi control is delegated
     /// to the kernel by design (maintainer decision
     /// 2026-12-09) — the agent grows no modem tooling (no
-    /// ModemManager/QMI/AT commands, no SIM/APN/band
-    /// control, no WiFi mode/SSID management). What the
-    /// kernel presents as a network interface is
-    /// configured like any other kernel-owned interface:
-    /// its addresses and link state are programmed with
-    /// host `ip` commands on every data plane (the device
-    /// never enters VPP, so the VPP sections have nothing
-    /// to say about it), and it registers in the interface
-    /// table under its kernel name, so routes, OSPF and
-    /// policies can reference it.
+    /// ModemManager/QMI/AT commands). Two forms:
+    ///
+    /// - No `configuration` in the request: the device is
+    ///   configured like any other kernel-owned interface
+    ///   — addresses and link state as host `ip` commands
+    ///   on every data plane (AG-08), NetworkManager is
+    ///   never invoked.
+    /// - A fork-model `configuration` is present (WiFi
+    ///   bands, or LTE APN/credentials): the interface is
+    ///   designated for NetworkManager bring-up (AG-11) —
+    ///   the plan carries one typed NM connection owning
+    ///   the radio/bearer *and* the addressing, and no
+    ///   host `ip` commands are emitted for it, so the
+    ///   agent never fights NM for the same device.
+    ///
+    /// Either way the device never enters VPP and it
+    /// registers in the interface table under its kernel
+    /// name, so routes, OSPF and policies can reference it.
     fn add_kernel_interface(
         &mut self,
         params: &Value,
@@ -1393,9 +1427,6 @@ impl Translator {
                 EdgeError::Invalid(format!("no interface name resolved for dev_id {dev_id}"))
             })?
             .clone();
-        self.notes.push(format!(
-            "add-interface {dev_id}: deviceType {device_type} is kernel-owned; configured as a plain host interface (modem/WiFi control is delegated to the kernel by design)"
-        ));
         let ml_labels = ml_labels_of(params);
         if !ml_labels.is_empty() {
             self.notes.push(format!(
@@ -1422,25 +1453,68 @@ impl Translator {
         let addr = addr_cidr
             .as_deref()
             .map(|value| strip_prefix(value).to_string());
-        if dhcp {
-            // The address is acquired on the device itself,
-            // by whatever the kernel runs on it; the agent
-            // only raises the link.
+        // AG-11: a non-empty fork-model configuration
+        // designates NetworkManager bring-up. An empty or
+        // absent one is the AG-08 plain form.
+        let configuration = params
+            .get("configuration")
+            .filter(|value| value.as_object().map(|obj| !obj.is_empty()) == Some(true));
+        let mut nm_managed = false;
+        match configuration {
+            Some(configuration) if device_type.eq_ignore_ascii_case("wifi") => {
+                nm_managed = self.nm_wifi_connection(
+                    dev_id,
+                    &name,
+                    configuration,
+                    dhcp,
+                    addr_cidr.as_deref(),
+                    addr6_cidr.as_deref(),
+                )?;
+            }
+            Some(configuration) => {
+                nm_managed =
+                    self.nm_gsm_connection(dev_id, &name, configuration, params.get("metric"))?;
+            }
+            None => {}
+        }
+        if nm_managed {
             self.notes.push(format!(
-                "add-interface {dev_id}: DHCP interface; address is acquired on {name} itself (kernel-owned device)"
+                "add-interface {dev_id}: deviceType {device_type} is kernel-owned and carries a configuration; brought up through NetworkManager (AG-11)"
+            ));
+        } else if configuration.is_some() {
+            // Designated but disabled in the model (both
+            // WiFi bands off, LTE enable=false): no
+            // connection is desired, so a previously
+            // created one retracts through the record; the
+            // plain host form would fight that intent, so
+            // only the note is emitted.
+            self.notes.push(format!(
+                "add-interface {dev_id}: deviceType {device_type} configuration is disabled; no NetworkManager connection is desired (AG-11)"
             ));
         } else {
-            for key in ["addr", "addr6"] {
-                if let Some(addr) = params.get(key).and_then(Value::as_str) {
-                    if !addr.is_empty() {
-                        self.host_commands
-                            .push(format!("ip address add {addr} dev {name}"));
+            self.notes.push(format!(
+                "add-interface {dev_id}: deviceType {device_type} is kernel-owned; configured as a plain host interface (modem/WiFi control is delegated to the kernel by design)"
+            ));
+            if dhcp {
+                // The address is acquired on the device
+                // itself, by whatever the kernel runs on
+                // it; the agent only raises the link.
+                self.notes.push(format!(
+                    "add-interface {dev_id}: DHCP interface; address is acquired on {name} itself (kernel-owned device)"
+                ));
+            } else {
+                for key in ["addr", "addr6"] {
+                    if let Some(addr) = params.get(key).and_then(Value::as_str) {
+                        if !addr.is_empty() {
+                            self.host_commands
+                                .push(format!("ip address add {addr} dev {name}"));
+                        }
                     }
                 }
             }
+            self.host_commands
+                .push(format!("ip link set dev {name} up"));
         }
-        self.host_commands
-            .push(format!("ip link set dev {name} up"));
         self.ifaces.push(Iface {
             dev_id: dev_id.to_string(),
             host_name: name.clone(),
@@ -1452,6 +1526,7 @@ impl Translator {
             resolved_name: name.clone(),
             ml_labels: Vec::new(),
             kernel_owned: true,
+            nm_managed,
             edge_loopback: false,
             wan_nat_enabled: Self::wan_nat_enabled_of(params),
             wan_nat_addresses: Self::wan_nat_addresses_of(params),
@@ -1463,6 +1538,253 @@ impl Translator {
             self.note_monitor_attachment(params, dev_id, &name);
         }
         Ok(())
+    }
+
+    /// Upserts one NM connection into the plan's set
+    /// (AG-11), keyed by connection name: the interface
+    /// configuration and the `add-lte` verb describe the
+    /// same bearer, so the later verb wins wholesale.
+    fn upsert_nm_connection(&mut self, conn: crate::nm::NmConnection) {
+        self.nm_connections.retain(|seen| seen.name != conn.name);
+        self.nm_connections.push(conn);
+    }
+
+    /// The addressing properties of an NM connection
+    /// (AG-11): DHCP is `auto`, a static address is
+    /// `manual`, neither is `disabled` — NetworkManager
+    /// owns the addressing of a designated interface, so
+    /// an unaddressed family must not acquire one behind
+    /// the model's back.
+    fn nm_addressing(
+        dhcp: bool,
+        addr_cidr: Option<&str>,
+        addr6_cidr: Option<&str>,
+    ) -> Vec<crate::nm::NmProperty> {
+        use crate::nm::NmProperty;
+        let mut properties = Vec::new();
+        if dhcp {
+            properties.push(NmProperty::new("ipv4.method", "auto"));
+        } else if let Some(addr) = addr_cidr {
+            properties.push(NmProperty::new("ipv4.method", "manual"));
+            properties.push(NmProperty::new("ipv4.addresses", addr));
+        } else {
+            properties.push(NmProperty::new("ipv4.method", "disabled"));
+        }
+        if let Some(addr6) = addr6_cidr {
+            properties.push(NmProperty::new("ipv6.method", "manual"));
+            properties.push(NmProperty::new("ipv6.addresses", addr6));
+        } else if dhcp {
+            properties.push(NmProperty::new("ipv6.method", "auto"));
+        } else {
+            properties.push(NmProperty::new("ipv6.method", "disabled"));
+        }
+        properties
+    }
+
+    /// The WiFi form of AG-11: the fork model's
+    /// per-band access-point configuration
+    /// (`configuration.{"2.4GHz","5GHz"}` with `enable`,
+    /// `ssid`, `password`, `operationMode`, `channel`,
+    /// `securityMode`, `hideSsid`, `region`) as one NM
+    /// AP-mode connection. Exactly one band may be
+    /// enabled (the fork's own validation). Returns
+    /// whether a connection is desired.
+    fn nm_wifi_connection(
+        &mut self,
+        dev_id: &str,
+        name: &str,
+        configuration: &Value,
+        dhcp: bool,
+        addr_cidr: Option<&str>,
+        addr6_cidr: Option<&str>,
+    ) -> Result<bool, EdgeError> {
+        use crate::nm::{connection_name, NmConnection, NmKind, NmProperty};
+        let invalid = |why: String| {
+            EdgeError::Invalid(format!("add-interface {dev_id}: wifi configuration {why}"))
+        };
+        let mut enabled: Vec<(&str, &Value)> = Vec::new();
+        for band in ["2.4GHz", "5GHz"] {
+            if let Some(cfg) = configuration.get(band) {
+                if cfg.get("enable").and_then(Value::as_bool) == Some(true) {
+                    enabled.push((band, cfg));
+                }
+            }
+        }
+        if enabled.len() > 1 {
+            return Err(invalid(
+                "enables both bands; dual band at the same time is not supported".into(),
+            ));
+        }
+        let Some((band, cfg)) = enabled.first() else {
+            return Ok(false);
+        };
+        let text = |key: &str| {
+            cfg.get(key)
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+        };
+        let ssid = text("ssid").ok_or_else(|| invalid("is enabled without an ssid".into()))?;
+        let security = text("securityMode").unwrap_or("open");
+        let mut properties = vec![
+            NmProperty::new("802-11-wireless.mode", "ap"),
+            NmProperty::new("802-11-wireless.ssid", ssid),
+            NmProperty::new(
+                "802-11-wireless.band",
+                if *band == "5GHz" { "a" } else { "bg" },
+            ),
+        ];
+        if let Some(channel) = text("channel") {
+            let channel: u64 = channel
+                .parse()
+                .map_err(|_| invalid(format!("channel {channel} is not a number")))?;
+            if channel > 0 {
+                properties.push(NmProperty::new(
+                    "802-11-wireless.channel",
+                    channel.to_string(),
+                ));
+            }
+        }
+        if cfg.get("hideSsid").and_then(Value::as_bool) == Some(true) {
+            properties.push(NmProperty::new("802-11-wireless.hidden", "yes"));
+        }
+        match security {
+            "open" => {}
+            "wpa-psk" | "wpa2-psk" => {
+                let password = text("password").ok_or_else(|| {
+                    invalid(format!("securityMode {security} without a password"))
+                })?;
+                if password.len() < 8 {
+                    return Err(invalid("wifi password is shorter than 8 characters".into()));
+                }
+                properties.push(NmProperty::new(
+                    "802-11-wireless-security.key-mgmt",
+                    "wpa-psk",
+                ));
+                properties.push(NmProperty::new(
+                    "802-11-wireless-security.proto",
+                    if security == "wpa2-psk" { "rsn" } else { "wpa" },
+                ));
+                // The model's encryption is fixed to
+                // aes-ccmp (the fork schema allows nothing
+                // else).
+                properties.push(NmProperty::new("802-11-wireless-security.pairwise", "ccmp"));
+                properties.push(NmProperty::new("802-11-wireless-security.group", "ccmp"));
+                properties.push(NmProperty::secret("802-11-wireless-security.psk", password));
+            }
+            other => {
+                return Err(invalid(format!(
+                    "securityMode {other} is not supported (open, wpa-psk, wpa2-psk)"
+                )));
+            }
+        }
+        // Counted degradations, never silent: the region
+        // is a host-global kernel regulatory domain (not
+        // per-connection in NM, and setting it would move
+        // every radio on the host), and the operation
+        // mode's PHY generation is the driver's choice
+        // within the band.
+        if let Some(region) = text("region") {
+            self.notes.push(format!(
+                "add-interface {dev_id}: wifi region {region} is not applied (the kernel regulatory domain is host-global, not per-connection; set it on the host)"
+            ));
+        }
+        if let Some(mode) = text("operationMode") {
+            self.notes.push(format!(
+                "add-interface {dev_id}: wifi operationMode {mode} is expressed as the {band} band only (the PHY generation within the band is the driver's choice)"
+            ));
+        }
+        properties.extend(Self::nm_addressing(dhcp, addr_cidr, addr6_cidr));
+        self.upsert_nm_connection(NmConnection {
+            name: connection_name(dev_id, NmKind::WifiAp),
+            dev_id: dev_id.to_string(),
+            ifname: name.to_string(),
+            kind: NmKind::WifiAp,
+            properties,
+        });
+        Ok(true)
+    }
+
+    /// The LTE form of AG-11: the fork model's modem
+    /// configuration (`enable`, `apn`, `auth`, `user`,
+    /// `password`, `pin`) as one NM GSM connection. The
+    /// modem presents a kernel netdev and NetworkManager
+    /// drives the bearer — the agent still never speaks
+    /// to the modem (no ModemManager/QMI/AT tooling of
+    /// its own; NM's own modem handling is the kernel
+    /// delegation the maintainer permitted). Addressing
+    /// is the carrier's (`auto`), with the model's metric
+    /// as the route metric. Returns whether a connection
+    /// is desired.
+    fn nm_gsm_connection(
+        &mut self,
+        dev_id: &str,
+        name: &str,
+        configuration: &Value,
+        metric: Option<&Value>,
+    ) -> Result<bool, EdgeError> {
+        use crate::nm::{connection_name, NmConnection, NmKind, NmProperty};
+        let invalid = |why: String| {
+            EdgeError::Invalid(format!("add-interface {dev_id}: lte configuration {why}"))
+        };
+        if configuration.get("enable").and_then(Value::as_bool) == Some(false) {
+            return Ok(false);
+        }
+        let text = |key: &str| {
+            configuration
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+        };
+        let apn = text("apn").ok_or_else(|| invalid("is enabled without an apn".into()))?;
+        let mut properties = vec![NmProperty::new("gsm.apn", apn)];
+        if let Some(user) = text("user") {
+            properties.push(NmProperty::new("gsm.username", user));
+        }
+        if let Some(password) = text("password") {
+            properties.push(NmProperty::secret("gsm.password", password));
+        }
+        if let Some(pin) = text("pin") {
+            properties.push(NmProperty::secret("gsm.pin", pin));
+        }
+        // The model's PPP authentication choice, as NM's
+        // ppp refuse-* switches: exactly the named method
+        // stays allowed.
+        if let Some(auth) = text("auth") {
+            let allowed = match auth.to_ascii_uppercase().as_str() {
+                "PAP" => "pap",
+                "CHAP" => "chap",
+                "MSCHAPV2" => "mschapv2",
+                other => {
+                    return Err(invalid(format!(
+                        "auth {other} is not supported (PAP, CHAP, MSCHAPV2)"
+                    )));
+                }
+            };
+            for method in ["pap", "chap", "mschap", "mschapv2", "eap"] {
+                properties.push(NmProperty::new(
+                    &format!("ppp.refuse-{method}"),
+                    if method == allowed { "no" } else { "yes" },
+                ));
+            }
+        }
+        properties.push(NmProperty::new("ipv4.method", "auto"));
+        properties.push(NmProperty::new("ipv6.method", "auto"));
+        let metric = metric.and_then(|value| match value {
+            Value::Number(number) => number.as_u64(),
+            Value::String(text) => text.parse().ok(),
+            _ => None,
+        });
+        if let Some(metric) = metric.filter(|metric| *metric > 0) {
+            properties.push(NmProperty::new("ipv4.route-metric", metric.to_string()));
+        }
+        self.upsert_nm_connection(NmConnection {
+            name: connection_name(dev_id, NmKind::Gsm),
+            dev_id: dev_id.to_string(),
+            ifname: name.to_string(),
+            kind: NmKind::Gsm,
+            properties,
+        });
+        Ok(true)
     }
 
     fn remove_interface(
@@ -1505,6 +1827,15 @@ impl Translator {
             return Ok(());
         }
         if iface.kernel_owned {
+            if iface.nm_managed {
+                // NM-designated device (AG-11): dropping
+                // the desired connection retracts it
+                // through the applier's record; no host
+                // `ip` mirror runs against a device
+                // NetworkManager owns.
+                self.nm_connections.retain(|conn| conn.dev_id != dev_id);
+                return Ok(());
+            }
             // Kernel-owned device (AG-08): the teardown is
             // the host-command mirror of the add — the
             // device never entered VPP.
@@ -1876,6 +2207,7 @@ impl Translator {
             resolved_name,
             ml_labels: Vec::new(),
             kernel_owned: false,
+            nm_managed: false,
             edge_loopback: false,
             wan_nat_enabled: false,
             wan_nat_addresses: Vec::new(),
@@ -5765,18 +6097,78 @@ impl Translator {
     /// `add-lte`: in the original the verb is modem
     /// control end to end (validate the modem and the
     /// SIM, apply the slot configuration, connect to the
-    /// provider). Modem control is delegated to the
-    /// kernel by design (AG-08, maintainer decision
-    /// 2026-12-09), so the answer recorded in the plan is
-    /// the policy itself: no modem configuration is
-    /// performed, and the device is configured as a plain
-    /// kernel interface by `add-interface`.
-    fn add_lte(&mut self, params: &Value) -> Result<(), EdgeError> {
+    /// provider). Under the kernel-delegation policy
+    /// (AG-08) the agent still grows no modem tooling of
+    /// its own; with the NetworkManager channel (AG-11)
+    /// the verb's fork-model parameters (`apn`, `enable`,
+    /// `pin`, `user`, `password`, `auth`, `metric`)
+    /// become the same GSM connection the interface
+    /// configuration renders — the two describe one
+    /// bearer, and the verb upserts over it. A verb
+    /// without an APN carries no bearer configuration and
+    /// keeps the AG-08 policy answer.
+    fn add_lte(
+        &mut self,
+        params: &Value,
+        names: &HashMap<String, String>,
+    ) -> Result<(), EdgeError> {
         let dev_id = str_field(params, "dev_id")?;
-        self.notes.push(format!(
-            "add-lte {dev_id}: modem control is delegated to the kernel by design; no modem configuration is performed (the device is configured as a plain kernel interface by add-interface)"
-        ));
+        let has_apn = params
+            .get("apn")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .is_some();
+        if !has_apn {
+            self.notes.push(format!(
+                "add-lte {dev_id}: modem control is delegated to the kernel by design; no modem configuration is performed (the device is configured as a plain kernel interface by add-interface)"
+            ));
+            return Ok(());
+        }
+        // The kernel name: the interface table first (the
+        // add-interface of the same set resolved it), then
+        // the name resolution the set was translated with.
+        let name = self
+            .ifaces
+            .iter()
+            .find(|iface| iface.dev_id == dev_id)
+            .map(|iface| iface.resolved_name.clone())
+            .or_else(|| names.get(dev_id).cloned())
+            .ok_or_else(|| {
+                EdgeError::Invalid(format!(
+                    "add-lte {dev_id}: no interface name resolved for dev_id {dev_id}"
+                ))
+            })?;
+        if self.nm_gsm_connection(dev_id, &name, params, params.get("metric"))? {
+            self.notes.push(format!(
+                "add-lte {dev_id}: bearer brought up through NetworkManager (AG-11)"
+            ));
+            if let Some(iface) = self.ifaces.iter_mut().find(|iface| iface.dev_id == dev_id) {
+                iface.nm_managed = true;
+            }
+        } else {
+            self.notes.push(format!(
+                "add-lte {dev_id}: configuration is disabled; no NetworkManager connection is desired (AG-11)"
+            ));
+        }
         Ok(())
+    }
+
+    /// `remove-lte`: drops the desired GSM connection
+    /// for the device from the plan; the applier's
+    /// record retracts the created connection (AG-11).
+    /// A device with no connection in this set is a
+    /// no-op — the record convergence still removes a
+    /// previously created one when the full set omits it.
+    fn remove_lte(&mut self, params: &Value) {
+        let dev_id = params.get("dev_id").and_then(Value::as_str).unwrap_or("");
+        let before = self.nm_connections.len();
+        self.nm_connections
+            .retain(|conn| !(conn.dev_id == dev_id && conn.kind == crate::nm::NmKind::Gsm));
+        if self.nm_connections.len() == before {
+            self.notes.push(format!(
+                "remove-lte {dev_id}: no NetworkManager connection in this set; teardown is derived from the previous plan by the applier"
+            ));
+        }
     }
 
     /// Composes the zebra-rs YAML document from the
@@ -6021,6 +6413,7 @@ impl Translator {
         let link_monitors = std::mem::take(&mut self.link_monitors);
         let monitored_links = std::mem::take(&mut self.monitored_links);
         let healing_policies = std::mem::take(&mut self.healing_policies);
+        let nm_connections = std::mem::take(&mut self.nm_connections);
         // Statistics counter sources (F7): every physical
         // interface keyed by devId and every tunnel keyed
         // by tunnel number, naming the device that
@@ -6426,6 +6819,7 @@ impl Translator {
                 monitored_links,
                 healing_policies,
                 stat_interfaces,
+                nm_connections,
                 notes,
             };
         }
@@ -6490,6 +6884,7 @@ impl Translator {
             monitored_links,
             healing_policies,
             stat_interfaces,
+            nm_connections,
             notes,
         }
     }
@@ -7776,18 +8171,17 @@ pub fn translate_with_options(
             "add-switch" => translator.add_switch(&params, names)?,
             "add-vrrp-group" => translator.add_vrrp_group(&params, names)?,
             "add-dhcp-config" => translator.add_dhcp_config(&params)?,
-            "add-lte" => translator.add_lte(&params)?,
+            "add-lte" => translator.add_lte(&params, names)?,
+            "remove-lte" => translator.remove_lte(&params),
             "add-link-monitor" | "modify-link-monitor" => translator.add_link_monitor(&params)?,
             "remove-link-monitor" => translator.remove_link_monitor(&params)?,
             "add-healing-policy" | "modify-healing-policy" => {
                 translator.add_healing_policy(&params)?
             }
             "remove-healing-policy" => translator.remove_healing_policy(&params)?,
-            "remove-switch" | "remove-vrrp-group" | "remove-dhcp-config" | "remove-lte" => {
-                translator.notes.push(format!(
-                    "{verb}: teardown is derived from the previous plan by the applier"
-                ))
-            }
+            "remove-switch" | "remove-vrrp-group" | "remove-dhcp-config" => translator.notes.push(
+                format!("{verb}: teardown is derived from the previous plan by the applier"),
+            ),
             "start-router" => translator
                 .notes
                 .push("start-router: activation is performed by the applier".into()),
@@ -10151,6 +10545,180 @@ mod tests {
             ]
         );
         assert!(plan.vpp_cli.is_empty());
+    }
+
+    #[test]
+    fn translates_a_wifi_configuration_to_an_nm_ap_connection() {
+        // AG-11: a fork-model WiFi configuration
+        // designates NetworkManager bring-up — one AP
+        // connection owning radio and addressing, no host
+        // `ip` commands for the device.
+        let names = HashMap::from([("pci:0000:00:0a.0".to_string(), "wlan0".to_string())]);
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": "pci:0000:00:0a.0", "deviceType": "wifi", "type": "LAN",
+                "dhcp": "no", "addr": "192.168.9.1/24", "addr6": "",
+                "configuration": {
+                    "5GHz": {"enable": true, "ssid": "site-lan", "password": "correct horse",
+                             "operationMode": "ac", "channel": "36", "bandwidth": "20",
+                             "securityMode": "wpa2-psk", "hideSsid": false,
+                             "encryption": "aes-ccmp", "region": "JP"},
+                    "2.4GHz": {"enable": false}
+                }
+            }}),
+        ];
+        let plan = translate(&requests, &names).unwrap();
+        assert!(plan.host_commands.is_empty(), "{:?}", plan.host_commands);
+        assert_eq!(plan.nm_connections.len(), 1);
+        let conn = &plan.nm_connections[0];
+        assert_eq!(conn.name, "reflexion-pci-0000-00-0a-0-wifi");
+        assert_eq!(conn.ifname, "wlan0");
+        let props: Vec<(&str, &str, bool)> = conn
+            .properties
+            .iter()
+            .map(|p| (p.key.as_str(), p.value.as_str(), p.secret))
+            .collect();
+        assert!(props.contains(&("802-11-wireless.mode", "ap", false)));
+        assert!(props.contains(&("802-11-wireless.ssid", "site-lan", false)));
+        assert!(props.contains(&("802-11-wireless.band", "a", false)));
+        assert!(props.contains(&("802-11-wireless.channel", "36", false)));
+        assert!(props.contains(&("802-11-wireless-security.key-mgmt", "wpa-psk", false)));
+        assert!(props.contains(&("802-11-wireless-security.proto", "rsn", false)));
+        assert!(props.contains(&("802-11-wireless-security.psk", "correct horse", true)));
+        assert!(props.contains(&("ipv4.method", "manual", false)));
+        assert!(props.contains(&("ipv4.addresses", "192.168.9.1/24", false)));
+        assert!(props.contains(&("ipv6.method", "disabled", false)));
+        // Counted degradations are noted, never silent,
+        // and the secret is in no note.
+        assert!(plan.notes.iter().any(|note| note.contains("region JP")));
+        assert!(plan
+            .notes
+            .iter()
+            .any(|note| note.contains("operationMode ac")));
+        assert!(!plan.notes.iter().any(|note| note.contains("correct horse")));
+    }
+
+    #[test]
+    fn wifi_dual_band_and_short_password_are_refused() {
+        let names = HashMap::from([("pci:0000:00:0a.0".to_string(), "wlan0".to_string())]);
+        let dual = vec![
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": "pci:0000:00:0a.0", "deviceType": "wifi", "type": "LAN",
+                "dhcp": "no", "addr": "192.168.9.1/24", "addr6": "",
+                "configuration": {
+                    "5GHz": {"enable": true, "ssid": "a", "securityMode": "open"},
+                    "2.4GHz": {"enable": true, "ssid": "b", "securityMode": "open"}
+                }
+            }}),
+        ];
+        let err = translate(&dual, &names).unwrap_err();
+        assert!(format!("{err}").contains("both bands"), "{err}");
+        let short = vec![
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": "pci:0000:00:0a.0", "deviceType": "wifi", "type": "LAN",
+                "dhcp": "no", "addr": "192.168.9.1/24", "addr6": "",
+                "configuration": {
+                    "2.4GHz": {"enable": true, "ssid": "a", "password": "short",
+                               "securityMode": "wpa2-psk", "channel": "6"}
+                }
+            }}),
+        ];
+        let err = translate(&short, &names).unwrap_err();
+        assert!(format!("{err}").contains("shorter than 8"), "{err}");
+        assert!(!format!("{err}").contains("short\""), "{err}");
+    }
+
+    #[test]
+    fn disabled_wifi_configuration_desires_no_connection() {
+        let names = HashMap::from([("pci:0000:00:0a.0".to_string(), "wlan0".to_string())]);
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": "pci:0000:00:0a.0", "deviceType": "wifi", "type": "LAN",
+                "dhcp": "no", "addr": "192.168.9.1/24", "addr6": "",
+                "configuration": {"5GHz": {"enable": false}, "2.4GHz": {"enable": false}}
+            }}),
+        ];
+        let plan = translate(&requests, &names).unwrap();
+        assert!(plan.nm_connections.is_empty());
+        assert!(plan.host_commands.is_empty(), "{:?}", plan.host_commands);
+        assert!(plan
+            .notes
+            .iter()
+            .any(|note| note.contains("configuration is disabled")));
+    }
+
+    #[test]
+    fn translates_an_lte_configuration_and_add_lte_to_a_gsm_connection() {
+        // AG-11: the interface configuration and the
+        // add-lte verb describe one bearer; the verb
+        // upserts over the interface form.
+        let names = HashMap::from([("usb:1-2".to_string(), "wwan0".to_string())]);
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": "usb:1-2", "deviceType": "lte", "type": "WAN",
+                "dhcp": "yes", "addr": "", "addr6": "", "metric": 50,
+                "configuration": {"enable": true, "apn": "internet.example",
+                                  "auth": "CHAP", "user": "u1",
+                                  "password": "p1-secret", "pin": "1234"}
+            }}),
+            json!({"entity": "agent", "message": "add-lte", "params": {
+                "dev_id": "usb:1-2", "enable": true, "apn": "internet.example",
+                "auth": "CHAP", "user": "u1", "password": "p1-secret",
+                "pin": "1234", "metric": "50"
+            }}),
+        ];
+        let plan = translate(&requests, &names).unwrap();
+        assert!(plan.host_commands.is_empty(), "{:?}", plan.host_commands);
+        assert_eq!(plan.nm_connections.len(), 1);
+        let conn = &plan.nm_connections[0];
+        assert_eq!(conn.name, "reflexion-usb-1-2-gsm");
+        let props: Vec<(&str, &str, bool)> = conn
+            .properties
+            .iter()
+            .map(|p| (p.key.as_str(), p.value.as_str(), p.secret))
+            .collect();
+        assert!(props.contains(&("gsm.apn", "internet.example", false)));
+        assert!(props.contains(&("gsm.username", "u1", false)));
+        assert!(props.contains(&("gsm.password", "p1-secret", true)));
+        assert!(props.contains(&("gsm.pin", "1234", true)));
+        assert!(props.contains(&("ppp.refuse-chap", "no", false)));
+        assert!(props.contains(&("ppp.refuse-pap", "yes", false)));
+        assert!(props.contains(&("ipv4.method", "auto", false)));
+        assert!(props.contains(&("ipv4.route-metric", "50", false)));
+        assert!(!plan.notes.iter().any(|note| note.contains("p1-secret")));
+    }
+
+    #[test]
+    fn remove_lte_and_remove_interface_drop_the_nm_connection() {
+        let names = HashMap::from([("usb:1-2".to_string(), "wwan0".to_string())]);
+        let add = json!({"entity": "agent", "message": "add-interface", "params": {
+            "dev_id": "usb:1-2", "deviceType": "lte", "type": "WAN",
+            "dhcp": "yes", "addr": "", "addr6": "",
+            "configuration": {"enable": true, "apn": "internet.example"}
+        }});
+        let plan = translate(
+            &[
+                add.clone(),
+                json!({"entity": "agent", "message": "remove-lte", "params": {
+                    "dev_id": "usb:1-2"
+                }}),
+            ],
+            &names,
+        )
+        .unwrap();
+        assert!(plan.nm_connections.is_empty());
+        let plan = translate(
+            &[
+                add,
+                json!({"entity": "agent", "message": "remove-interface", "params": {
+                    "dev_id": "usb:1-2", "addr": "", "addr6": ""
+                }}),
+            ],
+            &names,
+        )
+        .unwrap();
+        assert!(plan.nm_connections.is_empty());
+        assert!(plan.host_commands.is_empty(), "{:?}", plan.host_commands);
     }
 
     #[test]

@@ -1145,3 +1145,54 @@ it can return. If a device acknowledged a rotation but
 never reconnected (its identity was lost in between), post
 the rotation again while it is offline: the same pending
 token is re-armed for delivery on its next connection.
+
+### 5.7 LTE and WiFi interfaces (NetworkManager)
+
+LTE and WiFi devices are kernel-owned: the agent grows no
+modem tooling of its own. What happens depends on whether
+the interface's management model carries a
+`configuration`:
+
+- **No configuration:** the interface is configured as a
+  plain host interface (static addresses and link-up as
+  host `ip` commands, DHCP acquired on the device
+  itself). NetworkManager is not involved and need not be
+  installed.
+- **With a configuration** (WiFi band settings, or LTE
+  APN/credentials): the interface is brought up through
+  NetworkManager. WiFi becomes an access-point connection
+  (band, channel, SSID, WPA/WPA2-PSK, hidden SSID); LTE
+  becomes a GSM bearer connection (APN, user/password,
+  SIM PIN, PPP authentication choice, route metric).
+  Addressing rides the same connection (DHCP, static, or
+  disabled per family) — the agent does not also program
+  the device with `ip` commands.
+
+Provision NetworkManager with the Edge Ansible opt-in
+`edge_networkmanager=true`. The playbook installs it,
+renders a drop-in so it does not invent connections for
+the host's other interfaces (and leaves the designated
+management interface unmanaged), and starts the unit. An
+LTE/WiFi configuration applied to an edge without
+NetworkManager fails naming the absence and that
+variable; other configurations are unaffected.
+
+Ownership rules: the agent only ever creates, recreates
+or deletes its own connections, named
+`reflexion-<dev_id>-wifi` / `reflexion-<dev_id>-gsm` and
+recorded in the agent state directory
+(`nm-connections.json`, mode 0600). A pre-existing
+connection with one of those names that the agent did
+not create refuses the apply instead of being adopted,
+and a designated connection bound to the management
+interface is refused outright. Disabling the
+configuration in the model (both WiFi bands off, LTE
+`enable: false`) or removing the interface retracts the
+connection. The WiFi PSK, APN password and SIM PIN never
+appear in plan text, notes or logs.
+
+Two model fields are noted, not applied: the WiFi
+`region` (the kernel regulatory domain is host-global,
+not per-connection — set it on the host) and
+`operationMode` (expressed as the band only; the PHY
+generation within the band is the driver's choice).

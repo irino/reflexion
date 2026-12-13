@@ -632,6 +632,53 @@
         state: started
       when: edge_strongswan | bool
 
+    # ------------------------------------------------ NetworkManager (AG-11)
+    # The channel for kernel-owned LTE/WiFi bring-up: the
+    # agent drives nmcli for interfaces whose management
+    # model carries a WiFi/LTE configuration. Opt-in like
+    # the runtimes above. The conf.d drop-in lands before
+    # the service starts, so NM never auto-creates
+    # connections for the dataplane/management interfaces
+    # and never manages the designated management
+    # interface at all.
+    - name: Install NetworkManager (the LTE/WiFi bring-up channel)
+      ansible.builtin.apt:
+        name: "{{ networkmanager_packages }}"
+        state: present
+        update_cache: true
+      when: edge_networkmanager | bool
+
+    - name: Ensure the NetworkManager conf.d directory exists
+      ansible.builtin.file:
+        path: /etc/NetworkManager/conf.d
+        state: directory
+        mode: "0755"
+      when: edge_networkmanager | bool
+
+    - name: Render the reflexion NetworkManager drop-in
+      ansible.builtin.copy:
+        dest: /etc/NetworkManager/conf.d/reflexion.conf
+        mode: "0644"
+        content: |
+          # reflexion (AG-11): NetworkManager exists on
+          # this edge only for agent-designated LTE/WiFi
+          # connections. It must not invent connections
+          # for the host's other interfaces.
+          [main]
+          no-auto-default=*
+          {% if edge_mgmt_interface %}
+          [keyfile]
+          unmanaged-devices=interface-name:{{ edge_mgmt_interface }}
+          {% endif %}
+      when: edge_networkmanager | bool
+
+    - name: Enable and start NetworkManager
+      ansible.builtin.systemd:
+        name: NetworkManager
+        enabled: true
+        state: started
+      when: edge_networkmanager | bool
+
     # -------------------------------------------------- reflexion-agent
     - name: Check the agent binary source exists
       ansible.builtin.stat:
