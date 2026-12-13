@@ -1854,6 +1854,24 @@ pub async fn serve(
     settings: UiSettings,
     tls: Option<UiTlsSettings>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let addr = SocketAddr::new(settings.bind, settings.port);
+    let listener = TcpListener::bind(addr).await?;
+    serve_on(listener, config, settings, tls).await
+}
+
+/// Serves the UI on an already-bound listener. Split from
+/// [`serve`] so tests can bind port 0 themselves and hand the
+/// listener over: probing for a free port, dropping the probe
+/// socket, and rebinding races every other test that binds an
+/// ephemeral port in between — the loser of that race connects
+/// to a stranger's listener and sees its handshake reset when
+/// that listener goes away.
+async fn serve_on(
+    listener: TcpListener,
+    config: AgentConfig,
+    settings: UiSettings,
+    tls: Option<UiTlsSettings>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let netplan_dir = std::env::var("REFLEXION_UI_NETPLAN_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("/etc/netplan"));
@@ -1864,8 +1882,6 @@ pub async fn serve(
         sessions: SessionStore::new(),
         tls_active: tls.is_some(),
     };
-    let addr = SocketAddr::new(ui.settings.bind, ui.settings.port);
-    let listener = TcpListener::bind(addr).await?;
     if ui.settings.forced_loopback {
         eprintln!(
             "reflexion-agent ui: a non-loopback bind was requested without a UI password; \
@@ -2093,12 +2109,14 @@ mod tests {
         assert_eq!(key, "/flag/key.pem");
     }
 
-    fn free_port() -> u16 {
-        std::net::TcpListener::bind(("127.0.0.1", 0))
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
+    /// Binds an ephemeral loopback listener for a serve test.
+    /// The listener itself is handed to `serve_on`, so the port
+    /// is held from bind to serve with no drop-and-rebind gap
+    /// for a parallel test to claim it in between.
+    async fn bound_listener() -> (TcpListener, u16) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        (listener, port)
     }
 
     fn serve_test_config(dir: &Path) -> AgentConfig {
@@ -2142,9 +2160,12 @@ mod tests {
     ) -> String {
         let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
             .await
-            .unwrap();
+            .expect("connect to the test UI listener");
         let domain = rustls::pki_types::ServerName::try_from("localhost").unwrap();
-        let mut stream = connector.connect(domain, tcp).await.unwrap();
+        let mut stream = connector
+            .connect(domain, tcp)
+            .await
+            .expect("TLS handshake with the test UI");
         stream.write_all(request.as_bytes()).await.unwrap();
         let mut raw = Vec::new();
         tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut raw))
@@ -2157,7 +2178,7 @@ mod tests {
     #[tokio::test]
     async fn https_login_flow_uses_a_secure_session_cookie() {
         let dir = tempfile::tempdir().unwrap();
-        let port = free_port();
+        let (listener, port) = bound_listener().await;
         let settings = resolve_settings(
             Some(IpAddr::from([127, 0, 0, 1])),
             port,
@@ -2168,13 +2189,15 @@ mod tests {
             .expect("the fixture pair configures TLS");
         let config = serve_test_config(dir.path());
         tokio::spawn(async move {
-            let _ = serve(config, settings, Some(tls)).await;
+            let _ = serve_on(listener, config, settings, Some(tls)).await;
         });
         let connector = tokio_rustls::TlsConnector::from(tls_client_config());
 
-        // Wait until the listener is up, then log in over TLS:
-        // the handshake verifies against the fixture CA, and
-        // the issued session cookie must carry Secure.
+        // The listener is already bound, so the connection
+        // queues in its backlog until the serve task accepts;
+        // no readiness probe is needed. Log in over TLS: the
+        // handshake verifies against the fixture CA, and the
+        // issued session cookie must carry Secure.
         let body = "username=admin&password=ui-test-password";
         let login_request = format!(
             "POST /login HTTP/1.1\r\nHost: localhost:{port}\r\n\
@@ -2182,17 +2205,7 @@ mod tests {
              Content-Length: {}\r\n\r\n{body}",
             body.len()
         );
-        let mut login = String::new();
-        for _ in 0..50 {
-            if tokio::net::TcpStream::connect(("127.0.0.1", port))
-                .await
-                .is_ok()
-            {
-                login = tls_request(&connector, port, &login_request).await;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        let login = tls_request(&connector, port, &login_request).await;
         assert!(login.starts_with("HTTP/1.1 303"), "{login}");
         assert!(login.contains("Set-Cookie: reflexion_session="), "{login}");
         assert!(login.contains("; Secure"), "{login}");
@@ -2214,31 +2227,27 @@ mod tests {
     #[tokio::test]
     async fn plain_http_still_serves_without_tls() {
         let dir = tempfile::tempdir().unwrap();
-        let port = free_port();
+        let (listener, port) = bound_listener().await;
         let settings = resolve_settings(Some(IpAddr::from([127, 0, 0, 1])), port, None);
         let config = serve_test_config(dir.path());
         tokio::spawn(async move {
-            let _ = serve(config, settings, None).await;
+            let _ = serve_on(listener, config, settings, None).await;
         });
-        let mut response = String::new();
-        for _ in 0..50 {
-            if let Ok(mut stream) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
-                stream
-                    .write_all(
-                        format!("GET / HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n").as_bytes(),
-                    )
-                    .await
-                    .unwrap();
-                let mut raw = Vec::new();
-                tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut raw))
-                    .await
-                    .expect("the UI answers in time")
-                    .unwrap();
-                response = String::from_utf8_lossy(&raw).into_owned();
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        // Already bound: the connection queues in the backlog
+        // until the serve task accepts, no probe needed.
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        stream
+            .write_all(format!("GET / HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut raw = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut raw))
+            .await
+            .expect("the UI answers in time")
+            .unwrap();
+        let response = String::from_utf8_lossy(&raw).into_owned();
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         // No password → no login wall and no session cookie.
         assert!(!response.contains("Set-Cookie"), "{response}");
