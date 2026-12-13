@@ -433,6 +433,19 @@ impl Ctx {
                     entry["metric"] = json!(metric);
                 }
                 entry["useStun"] = json!(b(iface, "useStun").unwrap_or(true));
+                // General outbound NAT (F4): the fork
+                // backend never sends these and the agent
+                // defaults NAT on; pass stored values
+                // through when present so an explicit
+                // opt-out or pool survives apply.
+                if let Some(enabled) = b(iface, "wanNatEnabled") {
+                    entry["wanNatEnabled"] = json!(enabled);
+                }
+                let nat_addresses: Vec<Value> =
+                    arr(iface, "wanNatAddresses").into_iter().cloned().collect();
+                if !nat_addresses.is_empty() {
+                    entry["wanNatAddresses"] = json!(nat_addresses);
+                }
                 if let Some(mon) = get(iface, "monitorInternet") {
                     entry["monitorInternet"] = mon.clone();
                 }
@@ -1885,6 +1898,7 @@ mod tests {
             "IPv4Mask": "24", "gateway": "192.168.1.1", "metric": 100,
             "pathlabels": ["label1"], "qosPolicy": "qos1",
             "monitorInternet": "mon1", "deviceType": "dpdk", "mtu": 1500,
+            "wanNatEnabled": false, "wanNatAddresses": ["192.168.1.99"],
         });
         let lan = json!({
             "_id": "if-lan-a", "devId": "pci:0000:00:09.00", "name": "enp0s9",
@@ -2106,6 +2120,10 @@ mod tests {
         assert_eq!(wan["addr"], "192.168.1.78/24");
         assert_eq!(wan["gateway"], "192.168.1.1");
         assert_eq!(wan["multilink"]["labels"][0], "dia-a");
+        // Stored WAN NAT opt-out/pool pass through (F4);
+        // absent fields stay absent (agent defaults on).
+        assert_eq!(wan["wanNatEnabled"], false);
+        assert_eq!(wan["wanNatAddresses"][0], "192.168.1.99");
         assert_eq!(interfaces[1]["addr6"], "fd00:50::1/64");
         assert_eq!(interfaces[2]["dev_id"], "loopback:0");
         // Tunnel: derived /31 pair, PSK SAs, keys to persist.

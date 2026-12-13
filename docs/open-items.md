@@ -259,6 +259,16 @@ idempotent with aggregated failures and recorded retryable
 partial state, static-route gateways bind to connected
 interfaces, and routes resolving via the management
 interface are refused. No sub-entry passes; count stays 21.
+Patch 86 (2026-12-13) then fixed findings F3+F4 in code:
+the kernel plane now programs `addr6`, carries forwarding
+sysctl intent the real target applies with prior-value
+record/restore (Edge Ansible owns the persistent
+baseline), and generates LAN-subnet masquerade bound to
+each NAT-enabled WAN (management-interface NAT refused;
+cradle rendering parity with the disclosed nftables
+fallback; VPP planes gain the general NAT44 feature and
+interface pool address). No sub-entry passes; count stays
+21 parents.
 
 ---
 
@@ -431,12 +441,24 @@ interface are refused. No sub-entry passes; count stays 21.
   management-interface resolution preflight, and empty
   zebra-rs document retraction — verified by sync-engine,
   translator and real-target tests including the tranche-1
-  tunnel-removal scenario. Findings F2 (DPDK bind
-  persistence), F3/F4 (kernel forwarding/addr6/masquerade),
-  F6 (VPP plugin deployment) and F7 (tunnel statistics) still
-  gate their sub-entries, so ED-02 remains open with every
-  dotted sub-entry unpassed; live re-validation of F1/F5 is
-  the next tranche.
+  tunnel-removal scenario. Findings F3/F4 (kernel plane did
+  not enable IPv4/IPv6 forwarding, dropped `addr6`, and
+  generated no general LAN NAT masquerade) are fixed in
+  code by patch 86 — plan-carried forwarding sysctl intent
+  with prior-value record/restore in the real target (Edge
+  Ansible owns the persistent baseline), `addr6` host
+  programming, LAN-subnet masquerade bound to each
+  NAT-enabled WAN (original default on, `wanNatEnabled`
+  opt-out and pool addresses passed through by the
+  backend), a management-interface NAT refusal, cradle
+  rendering parity with the disclosed nftables fallback,
+  and the VPP planes' general NAT44 feature + interface
+  pool address — verified by translator, real-target and
+  backend generation tests. Findings F2 (DPDK bind
+  persistence), F6 (VPP plugin deployment) and F7 (tunnel
+  statistics) still gate their sub-entries, so ED-02
+  remains open with every dotted sub-entry unpassed; live
+  re-validation of F1/F3/F4/F5 is the next tranche.
 - Confidence: high for a–g; ED-02h = needs coordinator check (how much of the 2026-12-05 run closes it).
 
 ### ED-04 — zebra-rs targets: only a static route ever verified live (the one-document apply + readback is implemented)

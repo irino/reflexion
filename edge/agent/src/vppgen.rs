@@ -31,6 +31,7 @@
 //! |---|---|---|
 //! | `nat44_interface_add_del_feature` | `plugins/nat44_ed.api.json` | `0xf3699b83` |
 //! | `nat44_add_del_static_mapping` | `plugins/nat44_ed.api.json` | `0x5ae5f03e` |
+//! | `nat44_add_del_interface_addr` | `plugins/nat44_ed.api.json` | `0x4aed50c0` |
 //! | `vrrp_vr_add_del` | `plugins/vrrp.api.json` | `0xc5cf15aa` |
 //! | `vrrp_vr_start_stop` | `plugins/vrrp.api.json` | `0x0662a3b7` |
 //! | `ikev2_profile_add_del` | `plugins/ikev2.api.json` | `0x2c925b55` |
@@ -177,6 +178,20 @@ pub fn nat44_interface_feature_body(is_add: bool, flags: u8, sw_if_index: u32) -
     body.u8(is_add as u8);
     body.u8(flags);
     body.u32(sw_if_index);
+    body.0
+}
+
+/// The body of `nat44_add_del_interface_addr`:
+/// `{bool is_add, vl_api_interface_index_t sw_if_index,
+/// vl_api_nat_config_flags_t flags}` — the interface's
+/// own address joins (or leaves) the NAT44 pool, the
+/// general outbound NAT programming (F4). Flags are 0:
+/// not twice-NAT.
+pub fn nat44_interface_addr_body(is_add: bool, sw_if_index: u32) -> Vec<u8> {
+    let mut body = BeWriter::default();
+    body.u8(is_add as u8);
+    body.u32(sw_if_index);
+    body.u8(0);
     body.0
 }
 
@@ -1580,6 +1595,13 @@ mod tests {
             nat44_interface_feature_body(true, NAT_FLAG_OUTSIDE, 3),
             vec![1, 16, 0, 0, 0, 3]
         );
+    }
+
+    #[test]
+    fn nat44_interface_addr_body_matches_the_api_definition() {
+        // {bool is_add, u32 sw_if_index, u8 flags=0}
+        assert_eq!(nat44_interface_addr_body(true, 3), vec![1, 0, 0, 0, 3, 0]);
+        assert_eq!(nat44_interface_addr_body(false, 3), vec![0, 0, 0, 0, 3, 0]);
     }
 
     #[test]

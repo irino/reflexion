@@ -116,6 +116,23 @@
       notify: Apply sysctl settings
       when: edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp']
 
+    # Kernel-family planes forward in the kernel (or, on
+    # cradle, fall back to it for the host nftables
+    # policy): the persistent baseline is Ansible's, the
+    # runtime value while a routed plan is applied is
+    # the agent's — it records and restores the prior
+    # value, so this baseline survives plan changes (F3).
+    - name: Enable kernel forwarding (kernel-family data planes)
+      ansible.builtin.copy:
+        dest: /etc/sysctl.d/82-reflexion-forwarding.conf
+        mode: "0644"
+        content: |
+          # reflexion kernel-family edge: routed forwarding
+          net.ipv4.ip_forward=1
+          net.ipv6.conf.all.forwarding=1
+      notify: Apply sysctl settings
+      when: edge_dataplane in ['kernel', 'cradle']
+
     - name: Back up the packaged startup.conf once (the .baseline habit of the original)
       ansible.builtin.copy:
         src: /etc/vpp/startup.conf

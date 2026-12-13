@@ -264,6 +264,44 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Fixed
 
+- **カーネルプレーンが転送し、addr6 を設定し、LAN
+  トラフィックを WAN へ NAT する**（agent＋backend＋
+  Edge Ansible、パッチ86、Phase 6 発見事項 F3+F4）：
+  カーネル変換は IPv4 インタフェースアドレスしか
+  設定せず、`addr6` はパース・保存されても描画されず、
+  `net.ipv4.ip_forward`／
+  `net.ipv6.conf.all.forwarding` は 0 のままで、一般
+  outbound NAT も生成されなかったため、LAN 送信元は
+  無変換で出て、通過トラフィックはエッジ自体が応答
+  する一方で黒穴化していました。plan はルーティング
+  される set（LAN+WAN、トンネル、静的経路。IPv6 を
+  含む set では IPv6 も）に対して転送 sysctl の意図を
+  持ち、`addr6` をホストインタフェースへ設定し
+  （addr6 のみのインタフェース含む）、NAT 有効な各
+  WAN インタフェースへ束縛した LAN サブネット限定
+  マスカレードを `reflexion` nftables テーブルに、
+  個別の 1:1／ポートフォワード規則の後ろへ描画
+  します。WAN NAT は原典エッジの既定（`wanNatEnabled`
+  が false でない限り有効。backend は保存済み
+  `wanNatEnabled`／`wanNatAddresses` を通し、プール
+  アドレスは SNAT 送信元になります）に従います。
+  所有分担：適用中 plan が要求する間は agent が実行時
+  sysctl 値を所有し、撤回時に記録した元の値を復元
+  します。Edge Ansible は永続ベースライン
+  （kernel/cradle 選択時の
+  `82-reflexion-forwarding.conf`、teardown で除去）を
+  所有します。実ターゲットは管理インタフェースへ
+  束縛された outbound NAT を拒否します。cradle は
+  同じ描画で、開示付きホスト nftables フォールバック
+  注記付きです（eBPF 転送トラフィックは netfilter を
+  通りません）。VPP プレーンにも原典が add-interface
+  時に適用する一般 NAT 設定（NAT44 feature in/out＋
+  WAN インタフェースアドレスの NAT プール投入、
+  `nat44_add_del_interface_addr`）が入りました。
+  従来はポートフォワード／1:1 規則があるときだけ
+  feature 行が出て、プール投入はありませんでした。
+  コードとテストのみで、実機再検証は Phase 6 次
+  トランシェ、登録簿の項目は閉じていません。
 - **管理 apply がデータプレーンの request set を生成**
   （backend＋agent、パッチ84、Phase 6 発見事項 F1）：
   従来の apply は `{version, device, interfaces}` だけを

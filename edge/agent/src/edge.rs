@@ -476,6 +476,18 @@ struct Iface {
     /// kernel dummy device), so its teardown deletes the
     /// device, not just its addresses.
     edge_loopback: bool,
+    /// Whether general outbound NAT is enabled on this
+    /// (WAN) interface: the request's `wanNatEnabled`,
+    /// defaulting to true as on the original edge (its
+    /// backend never sends the field, so a WAN interface
+    /// NATs LAN traffic unless explicitly disabled).
+    /// Rendered in `finish`, once the set's LAN subnets
+    /// are all known (F4).
+    wan_nat_enabled: bool,
+    /// Extra NAT pool addresses (`wanNatAddresses` in
+    /// the request): outbound NAT sources from these
+    /// instead of the interface address when present.
+    wan_nat_addresses: Vec<String>,
 }
 
 /// The VPP loopback instance range the original edge
@@ -975,6 +987,33 @@ impl Translator {
 }
 
 impl Translator {
+    /// The request's `wanNatEnabled` (bool or the
+    /// string forms the fork shapes carry); absent means
+    /// enabled, the original agent's default.
+    fn wan_nat_enabled_of(params: &Value) -> bool {
+        match params.get("wanNatEnabled") {
+            Some(Value::Bool(value)) => *value,
+            Some(Value::String(text)) => !matches!(text.as_str(), "no" | "false" | "0" | ""),
+            _ => true,
+        }
+    }
+
+    /// The request's `wanNatAddresses` pool, as strings.
+    fn wan_nat_addresses_of(params: &Value) -> Vec<String> {
+        params
+            .get("wanNatAddresses")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Allocates the next linux-cp host name (`vpp<N>`).
     fn alloc_host(&mut self) -> String {
         let name = format!("vpp{}", self.host_seq);
@@ -1105,7 +1144,8 @@ impl Translator {
         let addr = addr_cidr
             .as_deref()
             .map(|value| strip_prefix(value).to_string());
-        let addr_programmed = !dhcp && member_of.is_none() && addr.is_some();
+        let addr_programmed =
+            !dhcp && member_of.is_none() && (addr.is_some() || addr6_cidr.is_some());
         self.ifaces.push(Iface {
             dev_id: dev_id.to_string(),
             host_name,
@@ -1118,6 +1158,8 @@ impl Translator {
             ml_labels,
             kernel_owned: false,
             edge_loopback: false,
+            wan_nat_enabled: Self::wan_nat_enabled_of(params),
+            wan_nat_addresses: Self::wan_nat_addresses_of(params),
         });
         // Link monitoring (ED-15) attaches through the
         // WAN interface's `monitorInternet` setting —
@@ -1239,6 +1281,8 @@ impl Translator {
             ml_labels: Vec::new(),
             kernel_owned: false,
             edge_loopback: true,
+            wan_nat_enabled: false,
+            wan_nat_addresses: Vec::new(),
         });
         if routing_includes_ospf(params) {
             let area = params
@@ -1351,6 +1395,8 @@ impl Translator {
             ml_labels: Vec::new(),
             kernel_owned: true,
             edge_loopback: false,
+            wan_nat_enabled: Self::wan_nat_enabled_of(params),
+            wan_nat_addresses: Self::wan_nat_addresses_of(params),
         });
         // A kernel-owned WAN device (an LTE modem is
         // the original's monitored case) attaches to
@@ -1773,6 +1819,8 @@ impl Translator {
             ml_labels: Vec::new(),
             kernel_owned: false,
             edge_loopback: false,
+            wan_nat_enabled: false,
+            wan_nat_addresses: Vec::new(),
         });
         let local = LocalIface {
             tap_id,
@@ -5974,13 +6022,76 @@ impl Translator {
             // device-creation lines lead: a device must
             // exist before it is addressed.
             let mut ip_cmds = std::mem::take(&mut self.local_creates);
+            // Routed forwarding (F3): the kernel forwards
+            // only when told to, and nothing told it — a
+            // LAN/WAN set, tunnels or static routes all
+            // silently black-holed transit traffic while
+            // the edge itself answered. The plan carries
+            // the sysctl intent; the real target records
+            // the prior value and restores it on
+            // retraction (the agent owns the runtime
+            // value while the plan requires it, Ansible
+            // owns the persistent baseline — it does not
+            // fight an operator value it did not set).
+            // IPv6 forwarding follows the same rule when
+            // the set carries IPv6 addressing or routes.
+            let has_lan = self.ifaces.iter().any(|iface| iface.iface_type == "LAN");
+            let has_wan = self.ifaces.iter().any(|iface| iface.iface_type == "WAN");
+            let routed = (has_lan && has_wan)
+                || !self.tunnels.is_empty()
+                || !self.frr_routes.is_empty()
+                || !self.zebra_static.is_empty();
+            let has_v4 = self.ifaces.iter().any(|iface| iface.addr_cidr.is_some())
+                || !self.tunnels.is_empty()
+                || self
+                    .frr_routes
+                    .iter()
+                    .chain(self.zebra_static.iter())
+                    .any(|route| !route.prefix.contains(':'));
+            let has_v6 = self.ifaces.iter().any(|iface| iface.addr6_cidr.is_some())
+                || self
+                    .frr_routes
+                    .iter()
+                    .chain(self.zebra_static.iter())
+                    .any(|route| route.prefix.contains(':'));
+            let mut sysctl_cmds: Vec<String> = Vec::new();
+            if routed && has_v4 {
+                sysctl_cmds.push("sysctl -w net.ipv4.ip_forward=1".to_string());
+            }
+            if routed && has_v6 {
+                sysctl_cmds.push("sysctl -w net.ipv6.conf.all.forwarding=1".to_string());
+            }
+            sysctl_cmds.extend(ip_cmds);
+            ip_cmds = sysctl_cmds;
             for iface in &self.ifaces {
+                if iface.kernel_owned || iface.edge_loopback {
+                    // Addressed and raised by their own
+                    // host commands already.
+                    continue;
+                }
                 if iface.addr_programmed {
                     if let Some(cidr) = &iface.addr_cidr {
                         ip_cmds.push(format!("ip address add {cidr} dev {}", iface.resolved_name));
                     }
-                    ip_cmds.push(format!("ip link set dev {} up", iface.resolved_name));
+                    // F3: addr6 was parsed and stored but
+                    // never programmed on kernel-family
+                    // planes (only the IPv4 line rendered).
+                    if let Some(cidr) = &iface.addr6_cidr {
+                        ip_cmds.push(format!("ip address add {cidr} dev {}", iface.resolved_name));
+                    }
+                } else if let Some(cidr) = &iface.addr6_cidr {
+                    // A switch member's addresses live on
+                    // the bridge BVI, which carries no
+                    // IPv6 form in this rendering; disclose
+                    // instead of dropping silently.
+                    if iface.addr_cidr.is_some() {
+                        notes.push(format!(
+                            "add-interface {}: addr6 {cidr} is not programmed — the interface is a switch member and the bridge rendering carries no IPv6 address",
+                            iface.dev_id
+                        ));
+                    }
                 }
+                ip_cmds.push(format!("ip link set dev {} up", iface.resolved_name));
             }
             // On the kernel data plane the multilink
             // lines are not VPP operations: they are the
@@ -6016,6 +6127,143 @@ impl Translator {
             vpp_api = kept_api;
             ip_cmds.extend(host_commands);
             host_commands = ip_cmds;
+            // General outbound NAT (F4): a WAN interface
+            // NATs LAN traffic unless `wanNatEnabled` is
+            // false — the original edge's default, which
+            // its backend never overrides. Nothing
+            // generated it on kernel-family planes, so
+            // LAN sources left untranslated. The rule is
+            // scoped to each LAN subnet and bound to the
+            // WAN interface by name; it lands after the
+            // firewall/LAN-NAT rules already in the plan,
+            // so the specific 1:1/port-forward translations
+            // keep precedence in the postrouting chain.
+            // The real target refuses a masquerade bound
+            // to the management interface.
+            let lan_subnets: Vec<String> = self
+                .ifaces
+                .iter()
+                .filter(|iface| iface.iface_type == "LAN" && !iface.edge_loopback)
+                .filter_map(|iface| iface.addr_cidr.as_deref().and_then(subnet_of))
+                .collect();
+            let mut masquerade_rules: Vec<String> = Vec::new();
+            for iface in &self.ifaces {
+                if iface.iface_type != "WAN" || !iface.wan_nat_enabled {
+                    continue;
+                }
+                if lan_subnets.is_empty() {
+                    notes.push(format!(
+                        "add-interface {}: WAN NAT is enabled but the set carries no LAN subnet to translate; no masquerade generated",
+                        iface.dev_id
+                    ));
+                    continue;
+                }
+                for subnet in &lan_subnets {
+                    if let Some(pool) = iface.wan_nat_addresses.first() {
+                        masquerade_rules.push(format!(
+                            "nft add rule ip reflexion postrouting oifname \"{}\" ip saddr {subnet} snat to {pool}",
+                            iface.resolved_name
+                        ));
+                    } else {
+                        masquerade_rules.push(format!(
+                            "nft add rule ip reflexion postrouting oifname \"{}\" ip saddr {subnet} masquerade",
+                            iface.resolved_name
+                        ));
+                    }
+                }
+                if iface.wan_nat_addresses.len() > 1 {
+                    notes.push(format!(
+                        "add-interface {}: {} wanNatAddresses pool addresses are not generated on this data plane (the first is the SNAT source; a pool range is not rendered)",
+                        iface.dev_id,
+                        iface.wan_nat_addresses.len() - 1
+                    ));
+                }
+            }
+            if !masquerade_rules.is_empty() {
+                if self.dataplane == DataPlane::Cradle {
+                    notes.push(format!(
+                        "WAN NAT: cradle data plane: the {} masquerade rule(s) are enforced by the host nftables table, not by cradle's NAT (immature for router use — phase5-dataplane-comparison.md); traffic cradle forwards in eBPF does not traverse netfilter, so this is the disclosed fallback, as for the firewall policy",
+                        masquerade_rules.len()
+                    ));
+                }
+                if !self.nft_nat_done {
+                    self.nft_nat_done = true;
+                    if !self.nft_table_done {
+                        self.nft_table_done = true;
+                        host_commands.push("nft add table ip reflexion".to_string());
+                    }
+                    host_commands.push(
+                        "nft add chain ip reflexion prerouting { type nat hook prerouting priority -100 ; }"
+                            .to_string(),
+                    );
+                    host_commands.push(
+                        "nft add chain ip reflexion postrouting { type nat hook postrouting priority 100 ; }"
+                            .to_string(),
+                    );
+                }
+                host_commands.extend(masquerade_rules);
+            }
+        } else {
+            // VPP planes, general outbound NAT (F4): the
+            // same WAN-NAT default the original edge
+            // applies at add-interface — NAT44 feature
+            // out on each NAT-enabled WAN, in on each
+            // LAN, and the WAN interface address in the
+            // NAT pool. Previously the feature lines only
+            // appeared when a port-forward/1:1 rule
+            // existed and the pool address never did, so
+            // general LAN->WAN translation had no
+            // programming at all. Lines already emitted
+            // by the firewall path are not duplicated.
+            let nat_wans: Vec<&Iface> = self
+                .ifaces
+                .iter()
+                .filter(|iface| {
+                    iface.iface_type == "WAN" && iface.wan_nat_enabled && !iface.kernel_owned
+                })
+                .collect();
+            for iface in &self.ifaces {
+                if iface.iface_type == "WAN" && iface.wan_nat_enabled && iface.kernel_owned {
+                    notes.push(format!(
+                        "add-interface {}: WAN NAT is enabled on a kernel-owned interface; general outbound NAT for it is not generated on a VPP data plane (the LAN side forwards in VPP, the WAN side in the kernel)",
+                        iface.dev_id
+                    ));
+                }
+            }
+            if !nat_wans.is_empty() {
+                for iface in &self.ifaces {
+                    if iface.kernel_owned || iface.edge_loopback {
+                        continue;
+                    }
+                    let direction = match iface.iface_type.as_str() {
+                        "WAN" if iface.wan_nat_enabled => Some("out"),
+                        "LAN" => Some("in"),
+                        _ => None,
+                    };
+                    if let Some(direction) = direction {
+                        let line = format!(
+                            "nat44 interface feature {} {direction}",
+                            iface.resolved_name
+                        );
+                        if !vpp_api.contains(&line) {
+                            vpp_api.push(line);
+                        }
+                    }
+                }
+                for iface in &nat_wans {
+                    let line = format!("nat44 interface address {}", iface.resolved_name);
+                    if !vpp_api.contains(&line) {
+                        vpp_api.push(line);
+                    }
+                    if !iface.wan_nat_addresses.is_empty() {
+                        notes.push(format!(
+                            "add-interface {}: {} wanNatAddresses pool address(es) are not generated (the interface address is the NAT pool; an address-range rendering is not implemented)",
+                            iface.dev_id,
+                            iface.wan_nat_addresses.len()
+                        ));
+                    }
+                }
+            }
         }
         if self.dataplane == DataPlane::Cradle {
             if self.plane == ControlPlane::ZebraRs {
@@ -6920,6 +7168,24 @@ fn cidr_contains(cidr: &str, addr: std::net::IpAddr) -> bool {
     }
 }
 
+/// The network prefix of an IPv4 CIDR (`192.168.1.1/24`
+/// -> `192.168.1.0/24`), for NAT source matching.
+fn subnet_of(cidr: &str) -> Option<String> {
+    let (addr, prefix) = cidr.split_once('/')?;
+    let addr: std::net::Ipv4Addr = addr.parse().ok()?;
+    let prefix: u32 = prefix.parse().ok()?;
+    if prefix > 32 {
+        return None;
+    }
+    let mask = if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix)
+    };
+    let network = std::net::Ipv4Addr::from(u32::from(addr) & mask);
+    Some(format!("{network}/{prefix}"))
+}
+
 fn tunnel_peer(addr: &str) -> Option<String> {
     match strip_prefix(addr).parse::<std::net::IpAddr>().ok()? {
         std::net::IpAddr::V4(ip) => Some(std::net::Ipv4Addr::from(u32::from(ip) ^ 1).to_string()),
@@ -7688,6 +7954,10 @@ mod tests {
                 "ikev2 profile set tunnel-3 esp-proposal crypto aes-cbc-128 integ sha1-96",
                 "ikev2 profile set tunnel-3 lifetime ike 86400 child 3600 pfs true",
                 "ikev2 initiate tunnel-3",
+                // General WAN NAT (F4) rides every set with
+                // a NAT-enabled WAN interface.
+                "nat44 interface feature GigabitEthernet0/8/0 out",
+                "nat44 interface address GigabitEthernet0/8/0",
             ]
         );
         // The anti-replay window rides as a vpp_cli line
@@ -8389,6 +8659,9 @@ mod tests {
                 "acl-apply GigabitEthernet0/9/0 input fw-r1",
                 "acl fw-default-allow permit src any sport any dst any proto any dport any",
                 "acl-apply GigabitEthernet0/9/0 input fw-default-allow",
+                "nat44 interface feature GigabitEthernet0/9/0 in",
+                "nat44 interface feature GigabitEthernet0/8/0 out",
+                "nat44 interface address GigabitEthernet0/8/0",
             ]
         );
     }
@@ -8423,6 +8696,7 @@ mod tests {
                 "nat44 interface feature GigabitEthernet0/9/0 in",
                 "acl fw-pf1 deny src any sport any dst any proto any dport any",
                 "acl-apply GigabitEthernet0/8/0 input fw-pf1",
+                "nat44 interface address GigabitEthernet0/8/0",
             ]
         );
     }
@@ -8492,6 +8766,8 @@ mod tests {
                 "qos policy gold interface GigabitEthernet0/8/0 inbound-policer high 90 medium 70 low 50 rx-kbps 100000",
                 "qos policy gold interface GigabitEthernet0/8/0 outbound-queue realtimeQueue limit-percent 30 dscp-rewrite CS0",
                 "qos policy gold interface GigabitEthernet0/8/0 outbound-queue bestEffortQueue weight 10 dscp-rewrite CS0",
+                "nat44 interface feature GigabitEthernet0/8/0 out",
+                "nat44 interface address GigabitEthernet0/8/0",
             ]
         );
         // The degradation is disclosed, with counts:
@@ -9588,6 +9864,9 @@ mod tests {
             plan.vpp_api,
             vec![
                 "vrrp vr add interface GigabitEthernet0/8/0 vr-id 51 priority 110 interval 100 virtual-ip 203.0.113.1 preempt true accept false",
+                "nat44 interface feature GigabitEthernet0/9/0 in",
+                "nat44 interface feature GigabitEthernet0/8/0 out",
+                "nat44 interface address GigabitEthernet0/8/0",
             ]
         );
     }
@@ -10012,6 +10291,123 @@ mod tests {
         assert!(cmds.contains(
             &"nft add rule ip reflexion input iifname \"GigabitEthernet0/8/0\" drop".to_string()
         ));
+    }
+
+    #[test]
+    fn kernel_dataplane_forwards_addr6_and_masquerades() {
+        // F3+F4, the tranche-1 P6-03c/P6-04c shape: a
+        // LAN/WAN set with IPv6 addressing must program
+        // addr6 on the host interfaces, enable IPv4 and
+        // IPv6 forwarding, and masquerade the LAN subnet
+        // out of the WAN interface.
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": "pci:0000:00:08.0", "deviceType": "dpdk", "type": "WAN",
+                "dhcp": "no", "addr": "203.0.113.2/30", "addr6": "2001:db8:1::2/64"
+            }}),
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": "pci:0000:00:09.0", "deviceType": "dpdk", "type": "LAN",
+                "dhcp": "no", "addr": "192.168.50.1/24", "addr6": "fd00:50::1/64"
+            }}),
+        ];
+        for dataplane in [DataPlane::Kernel, DataPlane::Cradle] {
+            let plan =
+                translate_with_options(&requests, &names(), ControlPlane::ZebraRs, dataplane)
+                    .unwrap();
+            let cmds = &plan.host_commands;
+            assert!(
+                cmds.contains(&"sysctl -w net.ipv4.ip_forward=1".to_string()),
+                "{dataplane:?}: {cmds:?}"
+            );
+            assert!(
+                cmds.contains(&"sysctl -w net.ipv6.conf.all.forwarding=1".to_string()),
+                "{dataplane:?}: {cmds:?}"
+            );
+            assert!(
+                cmds.contains(&"ip address add fd00:50::1/64 dev GigabitEthernet0/9/0".to_string())
+            );
+            assert!(cmds
+                .contains(&"ip address add 2001:db8:1::2/64 dev GigabitEthernet0/8/0".to_string()));
+            assert!(cmds.contains(&"nft add table ip reflexion".to_string()));
+            assert!(cmds.contains(
+                &"nft add rule ip reflexion postrouting oifname \"GigabitEthernet0/8/0\" ip saddr 192.168.50.0/24 masquerade"
+                    .to_string()
+            ));
+            if dataplane == DataPlane::Cradle {
+                // Parity of rendering, disclosed fallback
+                // of enforcement (ED-08).
+                assert!(plan
+                    .notes
+                    .iter()
+                    .any(|note| note.contains("cradle data plane: the 1 masquerade rule(s)")));
+            }
+        }
+    }
+
+    #[test]
+    fn wan_nat_opt_out_and_pool_addresses() {
+        // `wanNatEnabled: false` suppresses the general
+        // NAT on both plane families; a pool address
+        // becomes the SNAT source on the kernel plane.
+        let mut wan = wan_interface();
+        wan["params"]["wanNatEnabled"] = json!(false);
+        let requests = vec![wan, lan_interface()];
+        let plan =
+            translate_with_options(&requests, &names(), ControlPlane::Frr, DataPlane::Kernel)
+                .unwrap();
+        assert!(!plan
+            .host_commands
+            .iter()
+            .any(|line| line.contains("masquerade")));
+        let plan = translate(&requests, &names()).unwrap();
+        assert!(!plan
+            .vpp_api
+            .iter()
+            .any(|line| line.starts_with("nat44 interface")));
+
+        let mut wan = wan_interface();
+        wan["params"]["wanNatAddresses"] = json!(["203.0.113.9", "203.0.113.10"]);
+        let requests = vec![wan, lan_interface()];
+        let plan =
+            translate_with_options(&requests, &names(), ControlPlane::Frr, DataPlane::Kernel)
+                .unwrap();
+        assert!(plan.host_commands.contains(
+            &"nft add rule ip reflexion postrouting oifname \"GigabitEthernet0/8/0\" ip saddr 192.168.1.0/24 snat to 203.0.113.9"
+                .to_string()
+        ));
+        assert!(plan
+            .notes
+            .iter()
+            .any(|note| note.contains("1 wanNatAddresses pool addresses are not generated")));
+    }
+
+    #[test]
+    fn kernel_addr6_only_interface_is_programmed() {
+        // An interface carrying only addr6 still counts
+        // as addressed (F3): the address and the link-up
+        // render, and IPv6 forwarding follows.
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": "pci:0000:00:08.0", "deviceType": "dpdk", "type": "WAN",
+                "dhcp": "no", "addr": "", "addr6": "2001:db8:1::2/64"
+            }}),
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": "pci:0000:00:09.0", "deviceType": "dpdk", "type": "LAN",
+                "dhcp": "no", "addr": "", "addr6": "fd00:50::1/64"
+            }}),
+        ];
+        let plan =
+            translate_with_options(&requests, &names(), ControlPlane::Frr, DataPlane::Kernel)
+                .unwrap();
+        assert!(plan
+            .host_commands
+            .contains(&"ip address add fd00:50::1/64 dev GigabitEthernet0/9/0".to_string()));
+        assert!(plan
+            .host_commands
+            .contains(&"sysctl -w net.ipv6.conf.all.forwarding=1".to_string()));
+        assert!(!plan
+            .host_commands
+            .contains(&"sysctl -w net.ipv4.ip_forward=1".to_string()));
     }
 
     #[test]

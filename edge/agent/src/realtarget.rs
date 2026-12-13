@@ -402,6 +402,16 @@ pub trait VppApiOps: Send {
     fn nat44_static_mapping_delete(&mut self, _mapping: &Nat44Mapping) -> Result<(), String> {
         Ok(())
     }
+    /// Adds the interface's own address to the NAT44
+    /// pool (general outbound NAT, F4).
+    fn nat44_interface_address(&mut self, _interface: &str) -> Result<(), String> {
+        Ok(())
+    }
+    /// Removes the interface's address from the NAT44
+    /// pool (already absent is success).
+    fn nat44_interface_address_delete(&mut self, _interface: &str) -> Result<(), String> {
+        Ok(())
+    }
     /// Applies one IKEv2 profile operation.
     fn ikev2(&mut self, op: &Ikev2Op) -> Result<(), String>;
     /// Programs one VRRP virtual router.
@@ -1003,6 +1013,24 @@ impl ProdVppApiOps {
         )
     }
 
+    fn nat44_interface_addr(&mut self, interface: &str, is_add: bool) -> Result<(), String> {
+        let sw_if_index = match self.if_index(interface) {
+            Ok(index) => index,
+            Err(_) if !is_add => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        let body = vppgen::nat44_interface_addr_body(is_add, sw_if_index);
+        self.call_checked(
+            "nat44_add_del_interface_addr",
+            &body,
+            if is_add {
+                &[RETVAL_ENTRY_ALREADY_EXISTS]
+            } else {
+                &[RETVAL_NO_SUCH_ENTRY]
+            },
+        )
+    }
+
     fn nat44_mapping(&mut self, mapping: &Nat44Mapping, is_add: bool) -> Result<(), String> {
         let (external_ip, external_port) = vppgen::split_host_port(&mapping.external)?;
         let (local_ip, local_port) = vppgen::split_host_port(&mapping.local)?;
@@ -1175,6 +1203,14 @@ impl VppApiOps for ProdVppApiOps {
 
     fn nat44_static_mapping_delete(&mut self, mapping: &Nat44Mapping) -> Result<(), String> {
         self.nat44_mapping(mapping, false)
+    }
+
+    fn nat44_interface_address(&mut self, interface: &str) -> Result<(), String> {
+        self.nat44_interface_addr(interface, true)
+    }
+
+    fn nat44_interface_address_delete(&mut self, interface: &str) -> Result<(), String> {
+        self.nat44_interface_addr(interface, false)
     }
 
     fn vrrp_vr(&mut self, vr: &VrrpVr) -> Result<(), String> {
@@ -1700,6 +1736,14 @@ impl VppApiOps for FakeVppApiOps {
         ))
     }
 
+    fn nat44_interface_address(&mut self, interface: &str) -> Result<(), String> {
+        self.record(format!("nat44_interface_address {interface}"))
+    }
+
+    fn nat44_interface_address_delete(&mut self, interface: &str) -> Result<(), String> {
+        self.record(format!("nat44_interface_address_delete {interface}"))
+    }
+
     fn ikev2(&mut self, op: &Ikev2Op) -> Result<(), String> {
         self.record(format!("ikev2 {op:?}"))
     }
@@ -2012,6 +2056,7 @@ enum ApiOp {
     AclApply { interface: String, tag: String },
     NatFeature(Nat44Feature),
     NatMapping(Nat44Mapping),
+    NatInterfaceAddress(String),
     Ikev2(Ikev2Op),
     Vrrp(VrrpVr),
 }
@@ -2048,6 +2093,9 @@ fn parse_api_line(line: &str) -> Result<ApiOp, String> {
                 interface: interface.to_string(),
                 direction: direction.to_string(),
             }))
+        }
+        ["nat44", "interface", "address", interface] => {
+            Ok(ApiOp::NatInterfaceAddress(interface.to_string()))
         }
         ["nat44", "static-mapping", "proto", proto, "external", external, "local", local] => {
             Ok(ApiOp::NatMapping(Nat44Mapping {
@@ -2728,6 +2776,20 @@ fn tc_interface_name(line: &str) -> Option<String> {
         .map(|pair| pair[1].to_string())
 }
 
+/// A `sysctl -w <key>=<value>` plan line's assignment
+/// (the kernel-family forwarding intent, F3), when the
+/// line is one.
+pub fn sysctl_assignment(line: &str) -> Option<(String, String)> {
+    let toks: Vec<&str> = line.split_whitespace().collect();
+    match toks.as_slice() {
+        ["sysctl", "-w", assignment] => {
+            let (key, value) = assignment.split_once('=')?;
+            (!key.is_empty() && !value.is_empty()).then(|| (key.to_string(), value.to_string()))
+        }
+        _ => None,
+    }
+}
+
 /// The mechanical inverse of one `host_commands` line,
 /// for delta retraction:
 ///
@@ -2831,6 +2893,17 @@ pub fn invert_host_command(line: &str) -> Result<Option<Vec<String>>, String> {
                     "ip", "xfrm", "policy", "delete", "src", src, "dst", dst, "proto", proto,
                     "dir", dir,
                 ])),
+                _ => Err(uninvertible()),
+            }
+        }
+        ["sysctl", "-w", assignment] => {
+            // The mechanical flip; the executor normally
+            // restores the recorded prior value instead
+            // (see `exec_host_delta`), so an operator
+            // value the agent did not set survives.
+            match assignment.split_once('=') {
+                Some((key, "1")) => Ok(owned(&["sysctl", "-w", &format!("{key}=0")])),
+                Some((key, "0")) => Ok(owned(&["sysctl", "-w", &format!("{key}=1")])),
                 _ => Err(uninvertible()),
             }
         }
@@ -3474,6 +3547,9 @@ impl RealTarget {
                 ApiOp::AclApply { interface, tag } => self.vpp.acl_apply(&interface, &tag)?,
                 ApiOp::NatFeature(feature) => self.vpp.nat44_interface_feature(&feature)?,
                 ApiOp::NatMapping(mapping) => self.vpp.nat44_static_mapping(&mapping)?,
+                ApiOp::NatInterfaceAddress(interface) => {
+                    self.vpp.nat44_interface_address(&interface)?
+                }
                 ApiOp::Ikev2(op) => self.vpp.ikev2(&op)?,
                 ApiOp::Vrrp(vr) => self.vpp.vrrp_vr(&vr)?,
             }
@@ -3541,6 +3617,9 @@ impl RealTarget {
                 Ok(ApiOp::AclApply { interface, tag }) => self.vpp.acl_detach(&interface, &tag),
                 Ok(ApiOp::NatFeature(feature)) => self.vpp.nat44_interface_feature_delete(&feature),
                 Ok(ApiOp::NatMapping(mapping)) => self.vpp.nat44_static_mapping_delete(&mapping),
+                Ok(ApiOp::NatInterfaceAddress(interface)) => {
+                    self.vpp.nat44_interface_address_delete(&interface)
+                }
                 Ok(ApiOp::Ikev2(Ikev2Op::AddProfile(name))) => {
                     self.vpp.ikev2(&Ikev2Op::DelProfile(name))
                 }
@@ -3821,6 +3900,78 @@ impl RealTarget {
         Ok(())
     }
 
+    /// The recorded prior values of the forwarding
+    /// sysctls this target has set (F3): key -> the
+    /// value found before the agent first set it. The
+    /// agent owns the runtime value while the applied
+    /// plan requires forwarding; retraction restores
+    /// exactly this, so an operator/Ansible baseline of
+    /// 1 is never switched off by a plan change, and a
+    /// baseline of 0 does not stay on after the last
+    /// routed plan leaves.
+    fn forwarding_prior(&self) -> std::collections::BTreeMap<String, String> {
+        let path = self.cfg.state_dir.join("forwarding-prior.json");
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_forwarding_prior(
+        &self,
+        record: &std::collections::BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        let path = self.cfg.state_dir.join("forwarding-prior.json");
+        if record.is_empty() {
+            match fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(format!("forwarding record removal failed: {err}")),
+            }
+        } else {
+            let text = serde_json::to_string(record)
+                .map_err(|err| format!("forwarding record encode failed: {err}"))?;
+            staged_write(&path, text.as_bytes())
+        }
+    }
+
+    /// Applies one `sysctl -w key=value` plan line,
+    /// recording the prior value first when this target
+    /// has not set the key before.
+    fn apply_sysctl(&mut self, line: &str) -> Result<(), String> {
+        let (key, _value) = sysctl_assignment(line)
+            .ok_or_else(|| format!("host command `{line}` is not a sysctl assignment"))?;
+        let mut record = self.forwarding_prior();
+        if !record.contains_key(&key) {
+            let output = self.run(&["sysctl", "-n", &key])?;
+            if !output.success {
+                return Err(format!(
+                    "reading sysctl {key} before setting it failed: {}",
+                    output.stderr.trim()
+                ));
+            }
+            record.insert(key.clone(), output.stdout.trim().to_string());
+            self.save_forwarding_prior(&record)?;
+        }
+        let argv = split_argv(line)?;
+        self.run_host_argv(&argv, line)
+    }
+
+    /// Retracts one `sysctl -w key=value` plan line by
+    /// restoring the recorded prior value (0 when no
+    /// record exists — the value a host that never
+    /// routed carries, and the safe direction).
+    fn retract_sysctl(&mut self, line: &str) -> Result<(), String> {
+        let (key, _value) = sysctl_assignment(line)
+            .ok_or_else(|| format!("host command `{line}` is not a sysctl assignment"))?;
+        let mut record = self.forwarding_prior();
+        let prior = record.remove(&key).unwrap_or_else(|| "0".to_string());
+        let restore = format!("sysctl -w {key}={prior}");
+        let argv = split_argv(&restore)?;
+        self.run_host_argv(&argv, &restore)?;
+        self.save_forwarding_prior(&record)
+    }
+
     /// Host-command convergence for both delta and
     /// full replacement (F5): retracted lines invert in
     /// reverse construction order (a tunnel's address
@@ -3839,6 +3990,14 @@ impl RealTarget {
         for line in retract.host_commands.iter().rev() {
             if is_nft_line(line) || is_tc_line(line) {
                 continue; // rebuild-managed below
+            }
+            // A forwarding sysctl restores its recorded
+            // prior value, never a blind flip (F3).
+            if sysctl_assignment(line).is_some() {
+                if let Err(err) = self.retract_sysctl(line) {
+                    errors.push(err);
+                }
+                continue;
             }
             // An mtu set has no inverse: the resulting
             // plan's own set overrides it, or the device
@@ -3860,6 +4019,10 @@ impl RealTarget {
         for line in apply_lines {
             if is_nft_line(line) || is_tc_line(line) {
                 continue; // rebuild-managed below
+            }
+            if sysctl_assignment(line).is_some() {
+                self.apply_sysctl(line)?;
+                continue;
             }
             let argv = split_argv(line)?;
             self.run_host_argv(&argv, line)?;
@@ -4136,6 +4299,47 @@ impl RealTarget {
         Ok(())
     }
 
+    /// Management-path NAT preflight (F4): a general
+    /// outbound NAT rule (masquerade/SNAT in the
+    /// postrouting chain) bound to the management
+    /// interface is refused — LAN traffic must never be
+    /// translated onto, or egress, the management path
+    /// because a WAN role was misassigned. Specific
+    /// 1:1/port-forward rules name their interface the
+    /// same way and are checked too. The management
+    /// interface is the configured/detected one (F5);
+    /// with none identified there is no management path
+    /// to protect.
+    fn nat_preflight(&mut self, plan: &EdgePlan, retract: &EdgePlan) -> Result<(), String> {
+        let mut bound: Vec<String> = Vec::new();
+        for line in &plan.host_commands {
+            if !is_nft_line(line) {
+                continue;
+            }
+            let toks: Vec<&str> = line.split_whitespace().collect();
+            if !toks.contains(&"postrouting") {
+                continue;
+            }
+            if let Some(pos) = toks.iter().position(|tok| *tok == "oifname") {
+                if let Some(name) = toks.get(pos + 1) {
+                    bound.push(name.trim_matches('"').to_string());
+                }
+            }
+        }
+        if bound.is_empty() {
+            return Ok(());
+        }
+        let Some(management) = self.management_interface(plan, retract) else {
+            return Ok(());
+        };
+        if bound.contains(&management) {
+            return Err(format!(
+                "outbound NAT is bound to the management interface {management}; refusing to translate LAN traffic onto the management path"
+            ));
+        }
+        Ok(())
+    }
+
     fn apply_inner(&mut self, plan: &EdgePlan, mode: ApplyMode) -> Result<(), String> {
         // The displaced state this apply retracts (F5):
         // a delta's retract half, or — for a full
@@ -4168,6 +4372,7 @@ impl RealTarget {
         }
         self.exec_vpp_api_retract(&retract.vpp_api, &plan.vpp_api)?;
         self.exec_vpp_cli_retract(&retract.vpp_cli, &plan.vpp_cli)?;
+        self.nat_preflight(plan, &retract)?;
         self.exec_host_delta(&apply_host, &retract, plan)?;
         // Host files next (ED-10): the sections below
         // reference them — the VPP IKEv2 profile's auth
@@ -5271,6 +5476,12 @@ mod tests {
         assert_eq!(
             inv("ip tuntap del dev vpp-vpn1 mode tap"),
             v(&["ip", "tuntap", "add", "name", "vpp-vpn1", "mode", "tap"])
+        );
+        // The forwarding sysctl's mechanical flip (the
+        // executor restores the recorded prior instead).
+        assert_eq!(
+            inv("sysctl -w net.ipv4.ip_forward=1"),
+            v(&["sysctl", "-w", "net.ipv4.ip_forward=0"])
         );
         // nft lines are the flush-and-rebuild case.
         assert_eq!(inv("nft add table ip reflexion"), None);
@@ -6850,6 +7061,128 @@ mod tests {
         };
         let err = target.apply_full(&plan).unwrap_err();
         assert!(err.contains("bound to the management interface"), "{err}");
+    }
+
+    #[test]
+    fn forwarding_sysctls_record_and_restore_the_prior_value() {
+        // F3 ownership: the agent sets forwarding while
+        // the plan requires it and restores exactly what
+        // it found — an operator baseline of 1 survives
+        // retraction, a baseline of 0 is restored.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner(Arc::new(Mutex::new(
+            FakeRunner::new()
+                .respond("sysctl -n net.ipv4.ip_forward", CmdOutput::ok("0\n"))
+                .respond(
+                    "sysctl -n net.ipv6.conf.all.forwarding",
+                    CmdOutput::ok("1\n"),
+                ),
+        )));
+        let mut target = make_target(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::Kernel,
+        );
+        let plan = EdgePlan {
+            dataplane: DataPlane::Kernel,
+            host_commands: vec![
+                "sysctl -w net.ipv4.ip_forward=1".to_string(),
+                "sysctl -w net.ipv6.conf.all.forwarding=1".to_string(),
+                "ip address add 192.168.50.1/24 dev lan0".to_string(),
+                "nft add table ip reflexion".to_string(),
+                "nft add chain ip reflexion postrouting { type nat hook postrouting priority 100 ; }"
+                    .to_string(),
+                "nft add rule ip reflexion postrouting oifname \"wan0\" ip saddr 192.168.50.0/24 masquerade"
+                    .to_string(),
+            ],
+            ..Default::default()
+        };
+        target.apply_full(&plan).unwrap();
+        // Re-apply is idempotent and does not re-read or
+        // overwrite the recorded priors.
+        target.apply_full(&plan).unwrap();
+        let joined: Vec<String> = runner
+            .calls()
+            .iter()
+            .map(|(argv, _)| argv.join(" "))
+            .collect();
+        assert_eq!(
+            joined
+                .iter()
+                .filter(|c| c.as_str() == "sysctl -n net.ipv4.ip_forward")
+                .count(),
+            1,
+            "{joined:?}"
+        );
+        assert!(dir.path().join("forwarding-prior.json").exists());
+
+        // Retracting the whole plan restores the priors.
+        target
+            .apply_full_replacing(&EdgePlan::default(), &plan)
+            .unwrap();
+        let joined: Vec<String> = runner
+            .calls()
+            .iter()
+            .map(|(argv, _)| argv.join(" "))
+            .collect();
+        assert!(
+            joined
+                .iter()
+                .any(|c| c == "sysctl -w net.ipv4.ip_forward=0"),
+            "{joined:?}"
+        );
+        assert!(
+            joined
+                .iter()
+                .any(|c| c == "sysctl -w net.ipv6.conf.all.forwarding=1"),
+            "{joined:?}"
+        );
+        assert!(!dir.path().join("forwarding-prior.json").exists());
+        // Retracting again is success (absent state).
+        target
+            .apply_full_replacing(&EdgePlan::default(), &plan)
+            .unwrap();
+    }
+
+    #[test]
+    fn masquerade_bound_to_management_is_refused() {
+        // F4 safety: outbound NAT on the management
+        // interface never runs.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner::default();
+        let cfg = TargetConfig {
+            management_interface: Some("mgmt0".to_string()),
+            ..cfg_for(dir.path())
+        };
+        let mut target = RealTarget::new(
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            dir.path(),
+            cfg,
+            ControlPlane::Frr,
+            DataPlane::Kernel,
+            None,
+        )
+        .unwrap();
+        let plan = EdgePlan {
+            dataplane: DataPlane::Kernel,
+            host_commands: vec![
+                "nft add table ip reflexion".to_string(),
+                "nft add rule ip reflexion postrouting oifname \"mgmt0\" ip saddr 192.168.50.0/24 masquerade"
+                    .to_string(),
+            ],
+            ..Default::default()
+        };
+        let err = target.apply_full(&plan).unwrap_err();
+        assert!(err.contains("management interface mgmt0"), "{err}");
+        assert!(
+            !runner
+                .calls()
+                .iter()
+                .any(|(argv, _)| argv.first().map(String::as_str) == Some("nft")),
+            "no nft command may run"
+        );
     }
 
     #[test]

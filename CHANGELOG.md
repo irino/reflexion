@@ -280,6 +280,44 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **Kernel plane forwards, programs addr6, and NATs LAN
+  traffic out of the WAN** (agent + backend + Edge
+  Ansible, patch 86, Phase 6 findings F3+F4): the kernel
+  translation programmed only IPv4 interface addresses —
+  `addr6` was parsed and stored but never rendered —
+  left `net.ipv4.ip_forward` /
+  `net.ipv6.conf.all.forwarding` at 0, and generated no
+  general outbound NAT, so LAN sources left untranslated
+  and transit traffic black-holed while the edge itself
+  answered. The plan now carries the forwarding sysctl
+  intent for routed sets (LAN+WAN, tunnels or static
+  routes; IPv6 when the set carries IPv6), programs
+  `addr6` on the host interfaces (including addr6-only
+  interfaces), and renders a LAN-subnet-scoped
+  masquerade bound to each NAT-enabled WAN interface in
+  the `reflexion` nftables table, after the specific
+  1:1/port-forward rules. WAN NAT follows the original
+  edge's default (on unless `wanNatEnabled` is false;
+  the backend passes stored `wanNatEnabled` /
+  `wanNatAddresses` through, a pool address becoming the
+  SNAT source). Ownership: the agent owns the runtime
+  sysctl value while the applied plan requires it,
+  recording and restoring the prior value on retraction;
+  Edge Ansible owns the persistent baseline
+  (`82-reflexion-forwarding.conf` for kernel/cradle
+  selections, removed by teardown). The real target
+  refuses outbound NAT bound to the management
+  interface. Cradle renders identically with the
+  disclosed host-nftables fallback note (eBPF-forwarded
+  traffic does not traverse netfilter). The VPP planes
+  gain the same general-NAT programming the original
+  applies at add-interface (NAT44 feature in/out plus
+  the WAN interface address in the NAT pool,
+  `nat44_add_del_interface_addr`), which previously only
+  appeared with a port-forward/1:1 rule and never
+  included the pool. Code and tests only: live
+  re-validation is the next Phase 6 tranche, and no
+  register item closes.
 - **Sync retraction is idempotent and dataplane routes cannot
   leak onto the management path** (agent, patch 85, Phase 6
   finding F5): a full sync is now a replacement — state

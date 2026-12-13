@@ -129,12 +129,13 @@
         - /etc/apt/sources.list.d/ntop.sources
         - /etc/apt/keyrings/ntop.asc
 
-    - name: Remove the hugepage sysctl and vfio modprobe files
+    - name: Remove the hugepage/forwarding sysctl and vfio modprobe files
       ansible.builtin.file:
         path: "{{ item }}"
         state: absent
       loop:
         - /etc/sysctl.d/81-reflexion-hugepages.conf
+        - /etc/sysctl.d/82-reflexion-forwarding.conf
         - /etc/modprobe.d/vfio-reflexion.conf
 
     - name: Remove the rendered VPP configuration files
