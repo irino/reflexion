@@ -136,12 +136,29 @@ changing the selection forces a full sync. The design record is
 [architecture.md](architecture.md) §6 and
 [edge/phase5/phase5-design.md](edge/phase5/phase5-design.md) §12.
 
+**Each cell is its own claim (patch 83).** A verification result
+moves only the cell (and feature row) whose register sub-entry
+passed: kernel-plane traffic passing does not verify the
+VPP+DPDK cell, VPP+AF-XDP passing (including over veth in the
+single-VM variant) does not verify VPP+DPDK, and FRR passing
+does not verify zebra-rs, or vice versa. No combination is
+"verified" by another combination's evidence, and the
+data-plane claim as a whole is production-verified only when
+every required sub-entry in
+[open-items.md](open-items.md) ED-02/ML-01 has passed. The one
+N/A cell (FRR × cradle) is not a gap to be closed by evidence:
+cradle requires zebra-rs by construction.
+
 |  | VPP+DPDK (default) | VPP+AF_XDP | kernel | cradle |
 |---|---|---|---|---|
 | **FRR** (default) | The original-compatible base. Edge Ansible live run on the VM (VPP + FRR installed and running, agent registered and applying). **Forwarding under traffic not verified (ED-02).** | Same plan as DPDK; only NIC attachment differs. Rendering verified; no live AF_XDP run recorded. | Rendering + executor tests (VXLAN, GRE+xfrm, nftables, tc HTB, route-level multilink steering). Real route manipulation needs privileges the development environment lacks; live behaviour is ED-02. | Not supported — cradle requires zebra-rs. |
 | **zebra-rs** | Rendering verified; linux-cp carries zebra-rs's kernel routes into VPP as it does FRR's. Whether nexthop-object / seg6 routes survive linux-cp conversion is unverified (ED-09). | Rendering verified; same linux-cp caveat. | Rendering verified. Live zebra-rs verification to date covers a static route applied and read back; OSPF/BGP/policy YAML readback is outstanding (ED-04). | Verb wiring implemented (native bridge via the zebra-rs document; tunnels/firewall/NAT as the disclosed kernel hybrid). Multilink steering has no cradle form (ED-08). No live cradle run recorded. |
 
-Feature form by data plane, where it differs:
+Feature form by data plane, where it differs. The "VPP planes"
+column describes the shared VPP form; verification of that form
+is still per attachment (AF-XDP and DPDK are separate register
+sub-entries), so a feature verified on one VPP attachment is
+recorded as such and does not upgrade the other:
 
 | Feature | VPP planes | kernel | cradle |
 |---|---|---|---|
@@ -177,13 +194,17 @@ Three levels, kept separate everywhere in this project:
   apt-repository install; plugin throughput (the single global
   mutex, ML-04, is unmeasured until traffic exists); real
   Docker/ntopng and strongSwan negotiation. This is ED-02 and its
-  sub-items, and it gates any production claim for the data plane.
+  sub-entries (kernel / VPP+AF-XDP / VPP+DPDK / cradle, per
+  topical set), and it gates any production claim for the data
+  plane: the claim moves one sub-entry at a time, never by
+  extrapolation from a neighbouring plane.
 
 ## Known limitations
 
 The user-facing subset of [open-items.md](open-items.md) (21 open
-entries). Anything not listed here but open there is process or
-proposal bookkeeping.
+parent entries; required-variant sub-entries are tracked beneath
+each parent there and are not added to the count). Anything not
+listed here but open there is process or proposal bookkeeping.
 
 - **No production-verified data plane** (ED-02/ML-01): see the
   verification boundary above. This is the limitation that matters

@@ -32,6 +32,39 @@ How to read an entry:
   ambiguous or split between sources; those entries say what to
   check. Do not act on them blindly.
 
+**Closure rule (patch 83, maintainer instruction 2026-12-13): no
+item closes on a subset of its required variants.** Where an item
+must pass on more than one data-plane variant (kernel,
+VPP+AF-XDP, VPP+DPDK, cradle), control-plane form (FRR,
+zebra-rs), or other form (e.g. iOS vs Android, PSK vs
+certificate), the item carries lettered sub-entries — one per
+required variant, each with its own pass state — and the parent
+item closes only when every required sub-entry has passed. A
+variant that is genuinely not applicable is listed as **N/A with
+its reason**, never silently dropped; an N/A can be created or
+removed only by a recorded maintainer decision that also narrows
+the corresponding claim (e.g. in `compatibility.md`). Partial
+progress is recorded against the sub-entry that passed
+("ML-01a passed; ML-01 remains open"), never as parent closure
+or as an unqualified narrowing of the parent. Where two forms
+are *alternatives* rather than both required (ED-18, OP-01),
+the entry says so explicitly: the parent then closes when one
+alternative is done **and** the other is recorded as superseded
+or N/A by decision — implementing one alternative while leaving
+the other's disposition unrecorded does not close it either.
+
+Counting: the headline count counts **parent items once** (21),
+because parents are the decision/closure units this register has
+always counted and changing the unit would break the count's
+history. Sub-entries are pass gates beneath a parent, tracked in
+the entry itself; they are not added to the headline, and a
+parent with some sub-entries passed is still one open item
+until the last required sub-entry passes. Mirrored sub-entries
+(ED-04 mirrors ED-02f, ED-14 mirrors ED-02d, ED-05 mirrors
+ED-02g, ML-01 overlaps ED-02b) share one evidence run; the
+mirror exists so neither parent can be closed from the other's
+wording alone.
+
 Counts (2026-12-05; updated 2026-12-12): Backend 1, Frontend 1,
 Agent 2, Edge and dataplane 7, Multilink 3, Deployment and
 operations 7, Project/process and licensing 0 — 21 open entries,
@@ -203,7 +236,11 @@ first live run remains OP-03's remainder, not BE-05's.
 The item that gates almost everything else on the
 edge side was **ED-01** (no generic real PlanTarget), resolved by
 patch 39 — what remains on the edge side is its live execution on
-the VM, **ED-02**.
+the VM, **ED-02**. Patch 83 (2026-12-13) changed no claim and
+closed nothing: it audited this register and the Phase 6 runbook
+for places where one variant's pass could close or narrow an
+item that requires several, and added the closure rule and
+per-variant sub-entries below. The count stays 21 parents.
 
 ---
 
@@ -214,7 +251,12 @@ the VM, **ED-02**.
   (frontend widget + backend `captcha.rs` verification, fail-closed).
 - Evidence: PLAN §5.16 — "live captcha verification (against a Backend configured with CAPTCHA_KEY and a site key) has not been performed; to be done when the environment is rebuilt"; verify-full `backend/src/captcha.rs`, `docs/golden-master-decisions.md` item 20.
 - Why deferred: Needed a rebuilt environment with real keys; local work used `CAPTCHA_ENFORCED=false`.
-- Unblocks: A backend instance configured with a Turnstile key pair + one login/register run.
+- Unblocks: A backend instance configured with a Turnstile key pair + one login run and one registration run (BE-01a and BE-01b).
+- Sub-entries (patch 83): **BE-01a** login with live Turnstile
+  keys; **BE-01b** registration with live Turnstile keys. The
+  previous wording ("one login/register run") would have let
+  either flow's pass close the item; both flows verify captcha
+  on separate code paths, so both are required.
 - Confidence: high.
 
 ---
@@ -226,6 +268,11 @@ the VM, **ED-02**.
 - Evidence: PLAN §0 item 9 "mobile comes later", §3.1 "mobile is out of the initial scope… only the shell separation is preserved", §4 Phase 2.
 - Why deferred: Explicit user decision 2026-11-27; web+desktop first.
 - Unblocks: User re-prioritising mobile; shell separation is already kept.
+- Sub-entries (patch 83): **FE-01a** iOS target; **FE-01b**
+  Android target. Shipping one mobile platform narrows FE-01 to
+  the other; it does not close it. A platform can leave the list
+  only as N/A by maintainer decision with the mobile claim
+  narrowed to match.
 - Confidence: high.
 
 ## Agent
@@ -236,40 +283,112 @@ the VM, **ED-02**.
 - Evidence: `edge/agent/src/sysinfo.rs` live-read collectors and their parser tests; `edge/agent/src/client.rs` dispatch and the rewritten `runtime_reads_answer_the_empty_shapes` handler test; `backend/src/generic.rs` device sub-resource routes (`device_logs`, `device_traces`, …).
 - Why deferred: Phase 3 closed the *backend* side of these operations against the fork's shapes; the agent-side collection was left as stubs. Patch 38 closed the half that is collectable from the host today; the remainder each waits on something outside the agent (a live VPP, a zebra-rs surface).
 - Unblocks: For traces, a Phase 6 live-VPP session to verify the trace sequence plus an out-of-band collection design; for zebra-rs BGP, a verified vtyctl show-bgp surface (Phase 6). For LTE/WiFi, nothing — decided by design in AG-08. Runbook: [phase6-validation-runbook.md](phase6-validation-runbook.md) P6-15 step 3 (BGP surface) and P6-16 (trace sequence) — surface capture only; neither half closes without the implementation.
+- Sub-entries (patch 83): **AG-09a.1** packet traces on
+  VPP+AF-XDP (sequence verified, verb implemented, re-tested);
+  **AG-09a.2** packet traces on VPP+DPDK (same three steps —
+  the trace node names and input arc differ by attachment, so
+  an AF-XDP sequence does not prove the DPDK form, or vice
+  versa); **AG-09b** `get-bgp-status` on zebra-rs (surface
+  verified, verb implemented, re-tested). Kernel/cradle traces
+  are N/A: the verb's non-VPP form is the documented `[]`, not
+  a missing implementation. The FRR form of `get-bgp-status`
+  is already implemented (patch 38) and is not a sub-entry.
+  AG-09 closes only when a.1, a.2 and b have all passed;
+  P6-15/P6-16 surface capture passes none of them by itself.
 - Confidence: high.
 
 ### AG-11 — NetworkManager channel for kernel-owned interfaces (future candidate)
 - Permitted, not implemented: the AG-08 kernel-delegation decision (2026-12-09) allows NetworkManager (`nmcli`) as the channel for instructing the kernel for LTE/WiFi — and kernel-owned interfaces in general — in particular where raw `ip` commands cannot express connection bring-up. The range the translation currently emits (addresses, link state) is fully covered by the existing host `ip` path, so no `nmcli` lines are generated today.
 - The boundary stands: ModemManager/QMI/AT-command modem tooling is not introduced under any reading of the permission — the agent's scope is what NetworkManager can treat as a kernel network device.
 - Unblocks: A concrete deployment need for NM-style bring-up (e.g. a modem or WiFi device whose connection the `ip` path cannot raise), at which point the translator gains an `nmcli` form and the real target the matching execution/inversion arms.
+- Sub-entries (patch 83): **AG-11a** WiFi bring-up through
+  NetworkManager; **AG-11b** LTE/modem-as-kernel-device
+  bring-up through NetworkManager. Each is trigger-dependent:
+  a concrete need for one form unblocks only that sub-entry,
+  and implementing it does not close the other. The parent
+  closes when both have passed, or when the maintainer records
+  a form as N/A (out of scope) — not by silence.
 - Confidence: high.
 
 ## Edge and dataplane
 
 ### ED-02 — Real-traffic / real-VM validation (Phase 6) — the umbrella open item ★ core item
 - Missing, as sub-items (all need a real VM/hardware, most need a LAN peer the current VM lacks —
-  its LAN NIC is an internal network with no counterpart, link down):
-  - ED-02a End-to-end traffic through the edge (forwarding, NAT, tunnels) — never observed.
+  its LAN NIC is an internal network with no counterpart, link down). Patch 83 sub-numbering:
+  ED-02a–ED-02i are the topical sub-items that already existed (ED-02i is new — the applications
+  legs were assigned to ED-02 by the runbook but appeared in no sub-item); beneath each, dotted
+  sub-entries are the required variants, in the fixed plane order **.1 kernel, .2 VPP+AF-XDP,
+  .3 VPP+DPDK, .4 cradle** where that order applies. ED-02 closes only when every required
+  dotted sub-entry below has passed (N/A entries excepted, with their reasons). Passing the
+  kernel path does not pass the DPDK/VPP path, or vice versa; the single-VM netns variant can
+  pass .1/.2 sub-entries (medium recorded) but never .3, ED-02a.5, ED-02c.2 or ML-04a.
+  - ED-02a End-to-end traffic through the edge — never observed. Each variant requires the
+    full topical set in that variant's form: forwarding, NAT (masquerade), firewall deny/restore,
+    IPv6 forwarding, tunnels, LAN-NAT 1:1, QoS form, IKEv2 form (see runbook P6-03–P6-07,
+    P6-12, P6-13). Previously the coverage map closed ED-02a on P6-03/04/05/12 alone, silently
+    omitting the LAN-NAT, QoS and IKEv2 legs the runbook assigned to it, and no leg named the
+    AF-XDP or cradle variant at all.
+    - ED-02a.1 kernel (nftables NAT/firewall/LAN-NAT, VXLAN and GRE+xfrm tunnels, tc HTB QoS,
+      strongSwan IKEv2 — PSK and certificate forms are separate runbook sub-entries P6-13a/b,
+      both required).
+    - ED-02a.2 VPP+AF-XDP (VPP NAT/firewall, LAN-NAT plugin, QoS applied subset, VPP ikev2).
+    - ED-02a.3 VPP+DPDK (same VPP forms on the DPDK attachment).
+    - ED-02a.4 cradle (native bridge forwarding; tunnels/firewall/LAN-NAT in the disclosed
+      kernel-hybrid form; tc HTB QoS; strongSwan IKEv2). The runbook previously made the
+      cradle run an optional smoke that closed nothing; it is now a required variant.
+    - ED-02a.5 managed-both-ends shape: two registered reflexion edges applying mirrored
+      configuration from one backend (tunnel both ends, per-edge policy direction). The
+      single-VM variant's plain-Linux peer cannot pass this sub-entry.
   - ED-02b Multilink under traffic: per-packet counters moving, enforcement direction, fallback
     under traffic, quality-driven re-selection, carrier-down failover. Sandbox traffic injection
     was blocked (tap `TUNSETIFF` not permitted; packet-generator stream syntax rejected on both
     26.06 and 27.02), so only ml-core unit tests + live control plane were verified.
-  - ED-02c DPDK PMD binding: `dpdk_mode=vm-nic` (vfio-pci whitelist) on a real/VM NIC.
+    - ED-02b.1 kernel route-level steering (incl. quality re-selection and IPv6 steering;
+      load balancing in its disclosed ECMP form).
+    - ED-02b.2 VPP+AF-XDP plugin form (mirrors ML-01a).
+    - ED-02b.3 VPP+DPDK plugin form (mirrors ML-01b).
+    - ED-02b.4 cradle — **N/A, with reason**: no multilink steering form exists on cradle
+      (ED-08); this sub-entry becomes required only if ED-08a/b are implemented.
+  - ED-02c DPDK PMD binding: `dpdk_mode=vm-nic` (vfio-pci whitelist). The previous wording
+    ("on a real/VM NIC") let either medium close it.
+    - ED-02c.1 binding on VM (virtio) NICs, surviving reboot.
+    - ED-02c.2 binding on physical NICs (mirrors OP-08b; PMD, IOMMU grouping, hugepages).
   - ED-02d FRR live application: generated FRR text applied via vtysh to a *running* FRR and read
     back (in-sandbox only `vtysh -C` syntax acceptance was reached; daemons couldn't run under
-    the sandbox's capability limits).
+    the sandbox's capability limits). Mirrors ED-14a/b/c.
+    - ED-02d.1 FRR with kernel FIB (adjacency/session, routes installed, change convergence,
+      `get-bgp-status` FRR form returning live data).
+    - ED-02d.2 FRR + VPP+AF-XDP (routes visible in VPP via linux-cp).
+    - ED-02d.3 FRR + VPP+DPDK (linux-cp leg on the DPDK attachment).
+    - ED-02d.4 FRR + cradle — **N/A, with reason**: cradle requires zebra-rs.
   - ED-02e `FRR_NAME_PREFIX` on hardware: the constant `"flexiwan"` (from the original's
-    `frr.config_prefix`) is assumed, not confirmed on a real device.
+    `frr.config_prefix`) is assumed, not confirmed on a real device. No variant split: the
+    prefix is an FRR construct; zebra-rs is N/A for this sub-item.
   - ED-02f zebra-rs YAML live readback beyond a static route (OSPF/BGP/prefix/policy YAML —
-    see ED-04).
+    see ED-04). Mirrors ED-04a–d; the runbook previously named no data plane for this leg.
+    - ED-02f.1 zebra-rs + kernel. ED-02f.2 zebra-rs + VPP+AF-XDP. ED-02f.3 zebra-rs + VPP+DPDK.
+      ED-02f.4 zebra-rs + cradle.
   - ED-02g zebra-rs apt repository end-to-end via `apt` on a real VM (see ED-05).
+    - ED-02g.1 zebra-rs package. ED-02g.2 cradle-rs package (previously conditional in the
+      runbook, so it could be skipped while ED-02g closed).
   - ED-02h Edge Ansible full run + generated-plan VPP CLI syntax check on a real 26.04 VM —
     partially overtaken by the 2026-12-05 first VM run (playbook ran, bugs 15/16 found/fixed,
     backend+agent+apply path verified), but the verify-full docs still carry the pre-run status
-    (see Appendix note) and the dataplane-traffic parts above remain undone.
+    (see Appendix note) and the dataplane-traffic parts above remain undone. Convergence on one
+    plane selection does not prove another selection's playbook path:
+    - ED-02h.1 FRR + VPP+DPDK selection (the 2026-12-05 form; re-run on the current tree).
+    - ED-02h.2 kernel selection. ED-02h.3 VPP+AF-XDP selection.
+    - ED-02h.4 zebra-rs + cradle selection (zebra-rs/cradle-rs install and convergence).
+    Teardown convergence is OP-04a/b, not ED-02h.
+  - ED-02i Applications live start (new in patch 83; runbook P6-17/P6-18 assigned these legs to
+    ED-02 with no sub-item to close against).
+    - ED-02i.1 Docker container-form addon lifecycle through the job path (remotevpn form).
+    - ED-02i.2 ntopng host-resident addon, agent half (cli-injected lifecycle + tap wiring).
+    - ED-02i.3 ntopng management-triggered half (backend sends the job) — currently blocked:
+      the fork backend has no monitorntop logic. ED-02i.2 passing does not pass ED-02i.3.
 - Evidence: `README.md` Project status — "What remains is Phase 6: verification on real hardware / a real VM — actual traffic through the multilink node, DPDK on physical NICs, the Edge Ansible run end to end"; `docs/user-guide.md` §5.3; phase5-design §9/§10; PLAN §5.38 "verification on real hardware is Phase 6", §5.52 (FRR vtysh cross-check not performed), multilink D3/D4 notes (traffic injection blocked; "leftovers handed to real hardware: forwarding and counter verification under real traffic, real-NIC/DPDK forwarding, real traffic over tunnel loopbacks, failover on carrier down").
 - Why deferred: Sandbox cannot do tap/DPDK/real-NIC traffic; the user's VM work only started 2026-12-05 and its LAN segment has no peer yet.
-- Unblocks: A LAN peer (second VM/host on the internal network), `vm-nic` PCI passthrough config, and Phase 6 run time. Runbook: [phase6-validation-runbook.md](phase6-validation-runbook.md) P6-01–P6-13 (topology in section 1). The single-VM netns variant (runbook section 12, patch 82) removes the second-VM requirement for everything except the DPDK traffic legs and performance numbers: clients/peer become namespaces inside the existing VM, impairment is `tc netem`; register effects from variant runs are recorded at the strength the medium supports.
+- Unblocks: A LAN peer (second VM/host on the internal network), `vm-nic` PCI passthrough config, and Phase 6 run time. Runbook: [phase6-validation-runbook.md](phase6-validation-runbook.md) P6-01–P6-21 with per-variant sub-entries (topology in section 1, coverage map in section 11). The single-VM netns variant (runbook section 12, patch 82) removes the second-VM requirement for the kernel and VPP+AF-XDP sub-entries only: clients/peer become namespaces inside the existing VM, impairment is `tc netem`; the DPDK sub-entries (.3), ED-02a.5, ED-02c.2 and performance numbers still need the multi-VM topology or hardware, and ED-02 stays open until they pass.
 - Confidence: high for a–g; ED-02h = needs coordinator check (how much of the 2026-12-05 run closes it).
 
 ### ED-04 — zebra-rs targets: only a static route ever verified live (the one-document apply + readback is implemented)
@@ -285,6 +404,15 @@ the VM, **ED-02**.
 - Evidence: PLAN §5.50 "cross-checking the YAML form on real hardware… is Phase 6"; §5.52 + phase5-design §12.2 (static route applied + read back in a 26.04 container; "readback is required, because the apply exit code alone cannot decide the result"); phase5-design §11.7 "cross-checking on real hardware is Phase 6"; patch 39 (`realtarget.rs` `exec_zebra`).
 - Why deferred: Container verification was the Muse-side limit; full readback needs the VM.
 - Unblocks: ED-02f — a `--plane zebrars` run on the VM exercising OSPF/BGP/prefix/policy YAML. Runbook: [phase6-validation-runbook.md](phase6-validation-runbook.md) P6-15.
+- Sub-entries (patch 83; mirror ED-02f, one evidence run):
+  **ED-04a** zebra-rs + kernel; **ED-04b** zebra-rs + VPP+AF-XDP
+  (linux-cp into VPP); **ED-04c** zebra-rs + VPP+DPDK (linux-cp
+  into VPP); **ED-04d** zebra-rs + cradle (tee into the eBPF
+  engine). Each sub-entry requires the full topical set (OSPF,
+  BGP, prefix-set/policy, dropped-knob notes) read back live on
+  that combination. P6-15 previously named no data plane, so a
+  kernel-only run could have closed ED-04 with the VPP and
+  cradle combinations unproven.
 - Confidence: high.
 
 ### ED-05 — zebra-rs apt-repo: end-to-end `apt` install on a real VM not yet confirmed
@@ -294,6 +422,11 @@ the VM, **ED-02**.
 - Evidence: PLAN §5.52 "an end-to-end apt run on a real VM is a Phase 6 leftover"; phase5-design §12.2 same.
 - Why deferred: Sandbox proxy limitation.
 - Unblocks: One Edge Ansible run with `edge_control_plane=zebrars` on the VM. Runbook: [phase6-validation-runbook.md](phase6-validation-runbook.md) P6-14.
+- Sub-entries (patch 83; mirror ED-02g): **ED-05a** zebra-rs
+  package installed end to end by apt; **ED-05b** cradle-rs
+  package likewise. The runbook previously made the cradle-rs
+  package conditional ("if the cradle plane is selected"), so
+  ED-05 could close with the cradle pin never fetched by apt.
 - Confidence: high.
 
 ### ED-08 — Cradle dataplane: verb wiring is done (patch 62); multilink steering has no cradle form
@@ -321,6 +454,12 @@ the VM, **ED-02**.
 - Why deferred: The remaining piece waits on a steering surface that does not exist yet.
 - Unblocks: A zebra-rs/cradle steering surface (e.g. SR-policy programming over the tee), or
   a sync-engine-owned injection channel the steering loop can drive.
+- Sub-entries (patch 83): **ED-08a** IPv4 multilink steering
+  on cradle; **ED-08b** IPv6 multilink steering on cradle
+  (the kernel form steers both families, patches 61/68, so a
+  v4-only cradle form would be a silent parity gap). Both
+  require the quality/failover behaviour, not only static
+  nexthop selection.
 - Confidence: high.
 
 ### ED-09 — SRv6: deferral lifted for the cradle plane (patch 62); VPP conversion range and any verb-level requirement remain
@@ -336,6 +475,17 @@ the VM, **ED-02**.
   phase5-design §1, §10, §12.4; `phase5-frr-vpp-sync-findings.md` item 1.
 - Why deferred: (1) is a VPP-plane verification question; (2) has no requirement behind it.
 - Unblocks: A requirement that uses SRv6 on a VPP plane, or a verb-level SRv6 requirement.
+- Sub-entries (patch 83): **ED-09a** zebra-rs nexthop-object
+  / seg6-encap routes surviving linux-cp conversion into VPP,
+  verified live (attachment form — AF-XDP vs DPDK — is N/A as a
+  separate sub-entry: conversion is the control path into VPP,
+  identical for both attachments; the run records which
+  attachment carried the traffic check); **ED-09b**
+  cradle-tee + linux-cp mutual exclusivity enforced and
+  verified (selecting cradle cannot leave linux-cp programming
+  VPP, and vice versa); **ED-09c** verb-level SRv6 design, if
+  a requirement appears. ED-09a/b are verification gates,
+  ED-09c is requirement-triggered; none closes another.
 - Confidence: high.
 
 ### ED-14 — FRR live-daemon verification gap carries into the VM era
@@ -346,6 +496,13 @@ the VM, **ED-02**.
 - Evidence: PLAN §5.52 "the FRR-side vtysh cross-check has not been performed (…Podman cannot be used in this VM)"; alignment record of `vtysh -C` exit-0-only verification.
 - Why deferred: Capability limits in sandbox; VM Phase 6 just started.
 - Unblocks: One apply of a translator-generated OSPF+static config on the VM's FRR with readback. Runbook: [phase6-validation-runbook.md](phase6-validation-runbook.md) P6-11.
+- Sub-entries (patch 83; mirror ED-02d, one evidence run):
+  **ED-14a** FRR live apply + readback with kernel FIB;
+  **ED-14b** FRR + VPP+AF-XDP (routes visible in VPP via
+  linux-cp); **ED-14c** FRR + VPP+DPDK (same linux-cp leg on
+  the DPDK attachment). FRR + cradle is N/A: cradle requires
+  zebra-rs. A kernel-FIB-only pass (the single-VM variant's
+  standalone leg) passes ED-14a only.
 - Confidence: needs coordinator check.
 
 ---
@@ -357,6 +514,15 @@ the VM, **ED-02**.
 - Evidence: phase5-design §11.8's QoS alternatives (this proposal sits between "policer caps" and the HQoS re-port in weight: no VPP fork, but the WAN port exits the DPDK fast path).
 - Why deferred: Proposal only, a future candidate. Recorded costs: that port leaves the DPDK fast path, so the WAN path's throughput ceiling becomes kernel+tap rates; an extra managed hop for Ansible and the watchdog; per-tunnel granularity bounded by DSCP keying (classes key on marks, not on tunnel objects).
 - Unblocks: A deployment that hard-requires egress scheduling on the VPP plane (the §11.8 re-examination condition). Design work starts only then.
+- Sub-entries (patch 83) — **alternatives, not both
+  required**: **ED-18a** WAN as af-packet + tc HTB (leading
+  candidate); **ED-18b** AF-XDP receive-only + tap egress +
+  tc HTB (fallback). ED-18 closes when one alternative is
+  designed, implemented and validated under traffic **and**
+  the other is recorded here as superseded/N/A by maintainer
+  decision. Validating one while the other's disposition is
+  unrecorded leaves ED-18 open; that is the only sense in
+  which a single variant can ever close this item.
 - Confidence: high (that this is a proposal record, not a design).
 
 ## Multilink
@@ -369,7 +535,23 @@ the VM, **ED-02**.
   against extracted VPP 26.06 and pinned 27.02 in the sandbox — with all counters at 0.
 - Evidence: PLAN D3 note ("traffic injection is blocked in this sandbox… leftovers handed to real hardware"), D4/D5 notes ("all that remains is the real-traffic verification on the user's VM, shared with the main body of D4 (including counter movement and quality-driven re-selection)"); `edge/vpp-plugin-multilink/README.md` (~108–114); multilink design status header (said "D5 open" until patch 22 corrected it).
 - Why deferred: Traffic injection is impossible in the sandbox (see ED-02b).
-- Unblocks: ED-02 VM setup with two interfaces/links and a traffic generator or peer. Runbook: [phase6-validation-runbook.md](phase6-validation-runbook.md) P6-08/P6-09. The single-VM netns variant (runbook section 12) supplies both links and the peer inside the existing VM and unblocks the quality re-selection leg via `tc netem` (no impairment VM); forwarding/counters/failover/quality can close there on the vpp-af-xdp plane, performance remains ML-04/hardware.
+- Unblocks: ED-02 VM setup with two interfaces/links and a traffic generator or peer. Runbook: [phase6-validation-runbook.md](phase6-validation-runbook.md) P6-08/P6-09. The single-VM netns variant (runbook section 12) supplies both links and the peer inside the existing VM and unblocks the quality re-selection leg via `tc netem` (no impairment VM); forwarding/counters/failover/quality can pass ML-01a there on the vpp-af-xdp plane; ML-01 itself stays open until ML-01b (DPDK) and ML-01c (managed both ends) pass, and performance remains ML-04/hardware.
+- Sub-entries (patch 83): **ML-01a** plugin real traffic on
+  VPP+AF-XDP; **ML-01b** plugin real traffic on VPP+DPDK;
+  **ML-01c** managed-both-ends direction independence (two
+  registered edges, each following its own policy — needs the
+  multi-VM topology; the attachment used is recorded, and one
+  attachment suffices for this leg because the policy machinery
+  is the plugin's, not the attachment's). Each of a/b requires
+  the full topical set: forwarding, counters, enforcement,
+  tunnel-loopback traffic, carrier-down failover, quality
+  re-selection, IPv6 form, per-policy overrides,
+  load-balancing group. Kernel multilink is not ML-01 (it is
+  ED-02b.1); cradle is N/A (no steering form, ED-08). The
+  previous wording let the single-VM variant close ML-01 on
+  vpp-af-xdp over veth alone; under the closure rule that
+  passes ML-01a (minus ML-01c) and ML-01 stays open until
+  ML-01b and ML-01c pass.
 - Confidence: high.
 
 ### ML-04 — Plugin data path uses a single global mutex (recorded simplification)
@@ -379,6 +561,15 @@ the VM, **ED-02**.
 - Evidence: `docs/internal-design.md` §7 — "a recorded simplification of the design's per-worker sharding (design section 4, D3 notes)"; PLAN D3 note (same, with revisit condition "revisit if multicore throughput becomes a problem").
 - Why deferred: Simplicity/safety for D3; revisit only if multicore throughput becomes a problem.
 - Unblocks: ML-01 performance results showing contention. Runbook: [phase6-validation-runbook.md](phase6-validation-runbook.md) P6-10 (observation during ML-01). Single-VM netns variant numbers (section 12) do not close this item: veth/CPU bounds arrive before the mutex.
+- Sub-entries (patch 83): **ML-04a** throughput/mutex
+  measurement on VPP+DPDK (the higher-rate attachment; the
+  measurement that can close or sustain this item).
+  VPP+AF-XDP is **N/A, with reason**: the mutex is in the
+  plugin frame path common to both attachments, and a bound
+  established at DPDK rates bounds the lower-ceiling AF-XDP
+  form; if ML-04a shows contention and the plugin is sharded,
+  re-measurement is again ML-04a. Kernel/cradle are N/A (no
+  plugin). Single-VM netns numbers pass nothing here.
 - Confidence: high.
 
 ### ML-06 — CLI transport cannot create ACLs / reset stats on this VPP build (binary API is the only full path)
@@ -388,6 +579,12 @@ the VM, **ED-02**.
 - Evidence: PLAN D5 note; `docs/internal-design.md` §4 `multilink.rs` — "CLI transport for bring-up, which cannot create ACLs on this VPP build and says so".
 - Why deferred: VPP build limitation; binary API is the primary transport by design (§5.3).
 - Unblocks: Nothing on reflexion's side unless the VPP build gains those CLIs.
+- Sub-entries (patch 83): **ML-06a** ACL-creation CLI appears
+  on the pinned VPP build (and the CLI transport uses it);
+  **ML-06b** stats-reset CLI likewise. One CLI appearing
+  narrows ML-06 to the other sub-entry; the parent closes
+  only when both exist or the maintainer revisits the
+  keep-open decision for the remainder.
 - Confidence: high.
 - Decision (2026-12-11): offered closure as a recorded limitation, the maintainer chose
   to keep ML-06 open as a visible limitation. It remains open by choice until the VPP
@@ -401,6 +598,11 @@ the VM, **ED-02**.
 - Evidence: Project decision recorded 2026-12-01 (deployment last; free domain/VPS undecided) — carried in project memory; no deployment section exists in verify-full docs beyond local run instructions.
 - Why deferred: Explicit user decision to defer deployment until the implementation/verification phases finish.
 - Unblocks: User decision on domain/hosting, after Phase 6.
+- Sub-entries (patch 83): none — the hosting options are
+  alternatives, not required variants. OP-01 closes on the
+  maintainer's deployment decision plus the chosen form being
+  live; unchosen options need no disposition beyond the
+  decision record.
 - Confidence: needs coordinator check (evidence is in project memory/PLAN context, not in verify-full docs).
 
 ### OP-03 — aikonlee (Node) Ansible: live-host full run of setup-26.04.yml and teardown.yml never done
@@ -411,6 +613,13 @@ the VM, **ED-02**.
 - Evidence: PLAN §5.14 verification results; §5.22 residual list — "an end-to-end run of setup-26.04.yml on a real host, a live run of teardown.yml" (still listed as residual there; no later PLAN section closes it).
 - Why deferred: 24.04 run sufficed to rebuild the live-interop environment (§5.22).
 - Unblocks: One real-host (or fresh VM) run of each. Note: this is the *Node reference* env, not reflexion itself — low product value unless the interop rig is rebuilt on 26.04. Runbook: [phase6-validation-runbook.md](phase6-validation-runbook.md) P6-20 step 2.
+- Sub-entries (patch 83): **OP-03a** aikonlee
+  `setup-26.04.yml` full live run; **OP-03b** aikonlee
+  `teardown.yml` live run. (setup-24.04.yml already ran live
+  and is not a sub-entry.) One playbook's pass does not close
+  the other. The management-Ansible first live run is a
+  separate remainder (BE-05 appendix; runbook P6-20a) and
+  passes neither sub-entry.
 - Confidence: high.
 
 ### OP-04 — Edge Ansible teardown.yml live run not recorded
@@ -419,6 +628,12 @@ the VM, **ED-02**.
 - Evidence: PLAN 2026-12-05 patch-15/16 section (setup only); `ansible/edge/README.md` verification-status section (rewritten in patch 22 after the first live run; teardown itself still has no live run).
 - Why deferred: Setup verification took priority in the first VM run.
 - Unblocks: Running teardown on the VM after Phase 6 testing. Runbook: [phase6-validation-runbook.md](phase6-validation-runbook.md) P6-21.
+- Sub-entries (patch 83): **OP-04a** teardown after a
+  DPDK-bound install (NICs unbound back to kernel drivers —
+  the form P6-21 was written for); **OP-04b** teardown after
+  a non-DPDK install (kernel / VPP+AF-XDP / cradle: units,
+  state and host networking restored, no unbind leg). A
+  teardown recorded on one form does not prove the other.
 - Confidence: needs coordinator check.
 
 ### OP-05 — VPP pin is a master daily; switch to fdio/2702 on the 27.02 release is future work
@@ -429,6 +644,12 @@ the VM, **ED-02**.
 - Evidence: `ansible/edge/README.md` VPP section; phase5-design §8; PLAN §5.43, D4-prep note ("the in-tree build is 27.02-only; the 26.06 build uses the tree as of D3").
 - Why deferred: 27.02 had not shipped at decision time.
 - Unblocks: The 27.02 release appearing in fdio/2702.
+- Sub-entries (patch 83): **OP-05a** `fdio_repo` switched to
+  `2702` and the pin re-pinned on the 27.02 release, Edge
+  Ansible converging on it; **OP-05b** multilink plugin
+  build + load verified against the released 27.02;
+  **OP-05c** LAN-NAT plugin build + load likewise. The repo
+  switch alone (or one plugin) does not close OP-05.
 - Confidence: high.
 
 ### OP-07 — No installation media or virtual-appliance images (download distribution implemented, patch 77)
@@ -436,6 +657,17 @@ the VM, **ED-02**.
 - Evidence: flexiWAN docs walk, Installation (System Requirements; Supported platforms; Getting & Installing; Installing) and Guides > Baremetal / VM installation; `scripts/package-release.sh` + `.github/workflows/release.yml` (patch 77).
 - Why deferred: OP-01 (deployment considered last); source + Ansible sufficed for development and Phase 6. The maintainer entered the deployment cluster on 2026-12-11 and chose the distribution half first.
 - Unblocks: An image-building slice (ISO/appliance tooling) plus a hypervisor to validate the images on; separately, the maintainer's first tag or dispatch run to prove the release workflow live.
+- Sub-entries (patch 83): **OP-07a** release workflow proven
+  live on GitHub (first tag or dispatch dry run — until then
+  the distribution half is local-verified only); **OP-07b**
+  ISO installer image, validated by installing from it;
+  **OP-07c** VirtualBox appliance image, validated by booting
+  it; **OP-07d** KVM appliance image likewise; **OP-07e**
+  VMware appliance image likewise. A hypervisor form can
+  leave the list only as N/A by maintainer decision with the
+  compatibility doc's appliance claim narrowed to the forms
+  that exist. Shipping the ISO alone, or one appliance form,
+  narrows OP-07; it does not close it.
 - Confidence: high.
 
 ### OP-08 — Baremetal path provided, validation pending (narrowed by patch 78)
@@ -443,13 +675,28 @@ the VM, **ED-02**.
 - Evidence: patch 78 fixtures (VM mode passes; management == WAN, missing PCI device, and default noiommu on baremetal all refused; assertion logic for PCI-address seizure exercised); no baremetal host run recorded.
 - Why deferred: Phase 6 uses the user's VirtualBox VM by design; the first baremetal host is a validation exercise.
 - Unblocks: One baremetal host run with console access (shares most of ED-02's validation).
+- Sub-entries (patch 83): **OP-08a** baremetal installer flow
+  + serial console + management-interface protection live on a
+  real host; **OP-08b** DPDK PMD binding / IOMMU grouping /
+  hugepage allocation on physical NICs (mirrors ED-02c.2);
+  **OP-08c** baremetal run on a non-DPDK plane (kernel or
+  VPP+AF-XDP — management protection and convergence without
+  the DPDK legs). The VM shape passing, or a DPDK baremetal
+  run alone, does not close OP-08.
 - Confidence: high.
 
 ### OP-09 — Host-OS upgrade absent; agent self-upgrade implemented, first live run pending (narrowed by patch 79)
 - Missing: The agent half is done: an `upgdSched` schedule carrying `version` + `sha256` queues the original's `upgrade-device-sw` job with the checksum pinned over the authenticated device channel (the trust anchor; a reflexion protocol extension — the fork's params carry only `version`), the agent downloads the edge tarball at the scheduled time with jitter, refuses checksum mismatches and unforced downgrades, swaps the versioned install layout, and the launcher systemd starts it through health-gates the new binary on its backend reconnect, rolling back to `previous` on crash-on-start or reconnect timeout. Attempts/outcomes are audited (`upgrade.json`, local UI, stats reply, device document). The agent/backend compatibility window is documented (compatibility doc: same `0.MINOR` freely, one minor apart during migration, never more; MAJOR terms after 1.0.0). What remains: (1) host-OS upgrade (`upgrade-linux-sw` is a named refusal on the agent; the original documents scheduled/host-OS upgrades), and (2) the first live device upgrade and a forced-rollback drill — verification so far is a local fake release server plus launcher fixtures, no real device has upgraded.
 - Evidence: patch 79 tests (happy-path swap, checksum-mismatch and downgrade refusals, crash-on-start and reconnect-timeout rollbacks, scheduled-time jitter; backend job-queue contract test); fork `applyUpgrade.js` for the original trigger shape; user guide section 5.4.
 - Why deferred: Host-OS upgrade is a separate, heavier mechanism (distro upgrade on a forwarding appliance) and was split off by the maintainer's decision; the live run shares Phase 6.
-- Unblocks: Phase 6 for the live upgrade + rollback drill; a host-OS upgrade design (package source, reboot orchestration, dataplane restore) for the rest. Runbook: [phase6-validation-runbook.md](phase6-validation-runbook.md) P6-19.
+- Unblocks: Phase 6 for OP-09a.1–a.4 (live upgrade + rollback drill); a host-OS upgrade design (package source, reboot orchestration, dataplane restore) for the rest. Runbook: [phase6-validation-runbook.md](phase6-validation-runbook.md) P6-19.
+- Sub-entries (patch 83): **OP-09a.1** first live agent
+  upgrade (happy path); **OP-09a.2** checksum-mismatch refusal
+  live; **OP-09a.3** forced-rollback drill live; **OP-09a.4**
+  unforced-downgrade refusal live; **OP-09b** host-OS upgrade
+  (`upgrade-linux-sw`) designed and implemented. P6-19 covers
+  a.1–a.4 only; passing it narrows OP-09 to OP-09b, never
+  closes the parent.
 - Confidence: high.
 
 ## Appendix — Resolved / not open (mentioned as pending in older text, later completed)

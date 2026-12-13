@@ -142,56 +142,86 @@ Edge 側の大部分を塞いでいた **ED-01**（汎用実 PlanTarget の不�
 凡例: 「解除条件」は項目を閉じる最小の一手。`intentional-deviation`
 は意図的な差異（再発見防止のため記載）。
 
+**クローズ規則（パッチ83、2026-12-13 本人指示）：必須変種の
+部分集合では、どの項目も閉じません。** 複数のデータプレーン変種
+（kernel、VPP+AF-XDP、VPP+DPDK、cradle）、制御プレーン形態
+（FRR、zebra-rs）、その他の形態（iOS と Android、PSK と証明書等）
+で合格が必要な項目は、必須変種毎に文字付きサブ項目を持ち、
+各自が合格状態を持ちます。親項目は必須サブ項目全件が合格した
+時だけ閉じます。真に該当しない変種は**理由付き N/A** として
+列挙し、黙って落としません。N/A の新設・解除は、対応する主張の
+縮小を伴う本人の決定記録によります。部分進捗は合格した
+サブ項目に対して記録し（「ML-01a 合格。ML-01 は開いたまま」）、
+親のクローズや無条件の縮小としては記録しません。2形態が
+*代替*であって両方必須でない場合（ED-18、OP-01）はその旨を
+明記します。その場合、親は一方が完了し**かつ**他方が決定により
+置換済み／N/A と記録された時に閉じます。
+
+件数：見出し件数は**親項目を1件として数えます**（21件）。親が
+この登録簿が従来数えてきた判断・クローズ単位であり、単位を
+変えると件数の履歴が壊れるためです。サブ項目は親の下の合格
+ゲートとして項目内に追跡し、見出しには加えません。一部
+サブ項目が合格した親は、最後の必須サブ項目が合格するまで
+未決1件のままです。鏡像サブ項目（ED-04 は ED-02f、ED-14 は
+ED-02d、ED-05 は ED-02g の鏡像、ML-01 は ED-02b と重複）は
+証拠実行を共有します。鏡像があるのは、どちらの親も他方の
+文言だけで閉じられないようにするためです。
+
+パッチ83（2026-12-13）は主張を変えず何も閉じていません。本登録簿と
+Phase 6 ランブックを監査し、複数変種を要する項目を1変種の合格で
+閉じる／縮小できる箇所を洗い出し、上記規則と変種毎サブ項目を
+追加しました。件数は親21件のままです。
+
 ## Backend
 
 | ID | 項目 | 現状と理由 | 解除条件 |
 |---|---|---|---|
-| BE-01 | captcha の実地検証 | Turnstile の実装（fail-closed）はあるが、実キーを設定した Backend 相手のログイン／登録の通し確認は未実施。ローカルは `CAPTCHA_ENFORCED=false` で運用していた | 実キー対を設定した Backend で1回通す |
+| BE-01 | captcha の実地検証 | Turnstile の実装（fail-closed）はあるが、実キーを設定した Backend 相手のログイン／登録の通し確認は未実施。ローカルは `CAPTCHA_ENFORCED=false` で運用していた | 実キー対を設定した Backend で1回通す サブ項目（パッチ83）：**BE-01a** 実キーでのログイン、**BE-01b** 実キーでの登録。従来の「1回通す」ではどちらか一方の合格で閉じられた。両フローとも別経路で captcha を検証するため両方必須。 |
 
 ## Frontend
 
 | ID | 項目 | 現状と理由 | 解除条件 |
 |---|---|---|---|
-| FE-01 | モバイル対象 | Dioxus の初期対象は Web＋デスクトップのみ（2026-11-27 本人決定）。殻の分離だけ守っている | 本人がモバイルを再優先する |
+| FE-01 | モバイル対象 | Dioxus の初期対象は Web＋デスクトップのみ（2026-11-27 本人決定）。殻の分離だけ守っている | 本人がモバイルを再優先する サブ項目（パッチ83）：**FE-01a** iOS、**FE-01b** Android。一方の出荷は他方への縮小であってクローズではない。プラットフォームを外すのは主張縮小を伴う本人決定による N/A のみ。 |
 
 ## Agent
 
 | ID | 項目 | 現状と理由 | 解除条件 |
 |---|---|---|---|
-| AG-09 | 実読み取り verb の残り | パッチ38で実装済み：`get-device-os-routes`（`ip -json route`）、`get-device-logs`（ホワイトリスト済み filter の journal 読み、未対応 filter はエラー）、`get-bgp-status`（FRR 面は vtysh 通過）。`reset-lte`／`modify-lte-pin` は偽成功をやめエラー化（パッチ58以降、理由はカーネル委任の方針を明示）。残り：VPP 面のパケットトレース（実 VPP 検証済み手順＋非同期収集設計が必要、現状は未実装エラー）、zebra-rs 面の BGP 状態（検証済み vtyctl surface が必要、Phase 6）。LTE/WiFi verb は AG-08 のカーネル委任により設計として確定（残件ではない） | トレースは Phase 6 の実 VPP 検証、zebra-rs BGP は vtyctl surface の検証。LTE/WiFi は確定済み ランブック：[phase6-validation-runbook.ja.md](phase6-validation-runbook.ja.md) P6-15手順3（BGP表面）とP6-16（トレース手順）。表面採取のみで、実装なしにはどちらも閉じない |
-| AG-11 | カーネル所有インタフェース向け NetworkManager チャネル（将来候補） | 許容済み・未実装：AG-08 のカーネル委任の決定（2026-12-09）は、LTE/WiFi およびカーネル所有インタフェース全般について、カーネルへの指示チャネルとして NetworkManager（nmcli）の使用を許容する（特に `ip` 直叩きでは接続 bring-up の意味が足りない箇所）。現行の変換が emit する範囲（アドレス、リンク状態）は既存のホスト `ip` 経路で足りるため、nmcli 行は生成していない。境界は不変：ModemManager／QMI／AT コマンド等のモデム固有ツールは許容のどの読み方でも導入しない（agent の範囲は NM がカーネル netdev として扱える範囲） | NM 式 bring-up の具体的な配備上の必要（`ip` 経路では上げられないモデム／WiFi 接続）が生じた時点 |
+| AG-09 | 実読み取り verb の残り | パッチ38で実装済み：`get-device-os-routes`（`ip -json route`）、`get-device-logs`（ホワイトリスト済み filter の journal 読み、未対応 filter はエラー）、`get-bgp-status`（FRR 面は vtysh 通過）。`reset-lte`／`modify-lte-pin` は偽成功をやめエラー化（パッチ58以降、理由はカーネル委任の方針を明示）。残り：VPP 面のパケットトレース（実 VPP 検証済み手順＋非同期収集設計が必要、現状は未実装エラー）、zebra-rs 面の BGP 状態（検証済み vtyctl surface が必要、Phase 6）。LTE/WiFi verb は AG-08 のカーネル委任により設計として確定（残件ではない） | トレースは Phase 6 の実 VPP 検証、zebra-rs BGP は vtyctl surface の検証。LTE/WiFi は確定済み ランブック：[phase6-validation-runbook.ja.md](phase6-validation-runbook.ja.md) P6-15手順3（BGP表面）とP6-16（トレース手順）。表面採取のみで、実装なしにはどちらも閉じない サブ項目（パッチ83）：**AG-09a.1** VPP+AF-XDP のトレース（手順検証＋verb 実装＋再テスト）、**AG-09a.2** VPP+DPDK のトレース（同3段。ノード名・入力アークが接続方式で異なるため一方は他方を証明しない）、**AG-09b** zebra-rs の `get-bgp-status`。kernel/cradle のトレースは N/A（非 VPP 形態は文書化された `[]`）。FRR 形態は実装済み（パッチ38）。P6-15/P6-16 の表面採取単独ではどれも合格しない。 |
+| AG-11 | カーネル所有インタフェース向け NetworkManager チャネル（将来候補） | 許容済み・未実装：AG-08 のカーネル委任の決定（2026-12-09）は、LTE/WiFi およびカーネル所有インタフェース全般について、カーネルへの指示チャネルとして NetworkManager（nmcli）の使用を許容する（特に `ip` 直叩きでは接続 bring-up の意味が足りない箇所）。現行の変換が emit する範囲（アドレス、リンク状態）は既存のホスト `ip` 経路で足りるため、nmcli 行は生成していない。境界は不変：ModemManager／QMI／AT コマンド等のモデム固有ツールは許容のどの読み方でも導入しない（agent の範囲は NM がカーネル netdev として扱える範囲） | NM 式 bring-up の具体的な配備上の必要（`ip` 経路では上げられないモデム／WiFi 接続）が生じた時点 サブ項目（パッチ83）：**AG-11a** WiFi の NM bring-up、**AG-11b** LTE（カーネルデバイスとしてのモデム）の NM bring-up。各々トリガー依存で、一方の必要・実装は他方を閉じない。親は両方合格、または一方を本人決定で N/A（範囲外）と記録した時に閉じる。 |
 
 ## Edge・データプレーン
 
 | ID | 項目 | 現状と理由 | 解除条件 |
 |---|---|---|---|
-| ED-02 | 実トラフィック／実 VM 検証（Phase 6） | 傘項目。(a) 転送・NAT・トンネルの通し、(b) multilink のカウンタ増減・品質再選択・キャリアダウン切替、(c) DPDK PMD バインド（vm-nic）、(d) FRR のライブ投入＋読み戻し、(e) `FRR_NAME_PREFIX` の実機照合、(f) zebra-rs の静的経路以外の読み戻し、(g) zebra-rs apt の通し、(h) Edge Ansible の通し（2026-12-05 に初回実行済みで 15/16 のバグを修正。残りはデータプレーン系）。サンドボックスでは tap 作成とパケット注入が塞がれていた | LAN 対向（第2 VM／ホスト）、PCI パススルー設定、Phase 6 の実行時間 ランブック：[phase6-validation-runbook.ja.md](phase6-validation-runbook.ja.md) P6-01〜P6-13（トポロジは第1節）。単一 VM netns 版（ランブック第12節、パッチ82）は、DPDK トラフィック脚と性能数値を除く全てについて第2 VM の要件を取り除く：クライアント／対向は既存 VM 内の namespace になり、劣化は `tc netem`。単一 VM 版実行の登録簿への効果は媒体が支える強さで記録する |
-| ED-04 | zebra-rs のライブ検証は静的経路のみ | 一文書適用＋読み戻しはパッチ39で実装済み（`system_config`＋`routing_yaml` を1文書に組み fsync+rename で stage、`vtyctl apply --filename`、`show running-config` 読み戻しでトップレベル行の存在を検証。フェイクによる単体検証済み）。残るのはライブ半分のみ: OSPF/BGP/prefix/policy と注記落ちするノブは実 zebra-rs で未読み戻し | ED-02f（VM で `--plane zebrars` の通し） ランブック：[phase6-validation-runbook.ja.md](phase6-validation-runbook.ja.md) P6-15 |
-| ED-05 | zebra-rs apt の通し未確認 | サンドボックスではプロキシ都合で apt 取得できず .deb 直取得で検証。playbook の keyring＋deb822＋pin の通しは実 VM 未実施 | VM で `edge_control_plane=zebrars` の Ansible 実行 ランブック：[phase6-validation-runbook.ja.md](phase6-validation-runbook.ja.md) P6-14 |
-| ED-08 | cradle の verb 配線は完了（パッチ62）。残るは multilink 操舵 | パッチ62（2026-12-09）で verb ごとの形を設計 §12.4 に確定：`add-switch` は cradle ネイティブ（zebra 文書のブリッジドメイン＝`bridge:` 一覧＋ポートの `bridge:` リーフの段階的バインド、転送は eBPF。ブリッジデバイスとアドレスはホストコマンド — 同一コミットで作成されるデバイスへの interface アドレスは zebra-rs が落とすことが YANG に明記され、bridge 作成（CREATE｜REPLACE）がホスト作成分を引き継ぐ）。経路 verb は構造上ネイティブ（zebra-rs の経路が tee で cradle に届く）。トンネル（none/psk）・ファイアウォール・LAN-NAT は §12.1 のカーネルハイブリッドのままで、cradle 固有の開示注記（数つき）を追加（cradle に ESP と経路トンネルの形はなく、policy ステージは k8s 寄りで等価未検証、NAT はルータ用途で未成熟 — 比較ドキュメント要点1・2）。ブリッジドメインの EVPN 拡張は描画しない（VNI や対向を運ぶ verb が無い）。残件は multilink 操舵のみ：zebra-rs の RIB／設定文書への agent 専有の書き込み経路が要るが、文書は sync エンジンが所有し（二重の書き手）、設定モデルに品質駆動のネクストホップ選択の面が無い | zebra-rs／cradle に操舵の面（tee 経由の SR ポリシー等）が生まれるか、sync エンジン所有の注入経路が設計されること |
-| ED-09 | SRv6：cradle プレーンは先送り解除（パッチ62）。残るは VPP 変換範囲と verb レベルの要件 | パッチ62で縮小：cradle の制御プレーン（zebra-rs）は SRv6 ネイティブ（ロケータ、EVPN over SRv6）で、§12.4 の配線も同じモデルの上にあるため、「SRv6 は使わない」という全体の先送りは cradle プレーンには適用しない。ただし verb から SRv6 構成を描画する箇所は全プレーンで無い（verb 集合にロケータ／SID／VNI のフィールドが無い）。残り：(1) zebra-rs の seg6 encap 経路が linux-cp の変換を通るか未検証（cradle tee と linux-cp の同時有効化は禁止のまま）、(2) verb レベルで SRv6 を要求する将来の要件への設計 | VPP プレーンで SRv6 を使う要件、または verb レベルの SRv6 要件 |
-| ED-14 | FRR ライブ検証の不足 | サンドボックスでは権限不足で FRR デーモンを起動できず、生成設定のライブ投入＋読み戻しは未記録（`vtysh -C` の構文受理まで） | VM の FRR へ生成済み OSPF＋静的設定を投入し読み戻す ランブック：[phase6-validation-runbook.ja.md](phase6-validation-runbook.ja.md) P6-11 |
-| ED-18 | カーネル tc ホップ経由の VPP+DPDK 送出スケジューリング（提案・未設計） | 本人提案（2026-12-08）: WAN ポートを DPDK に bind せずカーネル所有のままにし、VPP から tap で接続、物理 WAN netdev の tc HTB で送出スケジューリングする（分類は VPP 側が既に書く DSCP マーク、HTB クラスが subport/pipe の代わり）。VPP フォークは不要だが、そのポートは DPDK 高速経路を外れ上限はカーネル＋tap のレートになり、Ansible／ウォッチドッグの管理ホップが増え、トンネル粒度は DSCP キーイングの範囲に限られる。提案の記録のみで未設計。設計書 §11.8 に相互参照あり。変種の確認（2026-12-08）: AF-XDP の送信はカーネル qdisc を迂回するため、WAN=AF-XDP だけでは tc は VPP の送出に効かない。LAN=DPDK のまま使える変種は (a) WAN を af-packet にし送信を dev_queue_xmit 経由にする（af-packet 級の速度、WAN 回線速度が天井なら十分）、(b) AF-XDP を受信専用に保ち送出を tap→カーネルブリッジ→WAN netdev に逃がす（高速受信を保てるがトポロジが大幅に複雑化）。いずれも提案への注記で未設計。本人は変種 (a) を現時点の本命候補と指定（2026-12-08）、(b) はフォールバックとして残す。ステータスは提案・未設計のまま | VPP プレーンで送出スケジューリングが必須になる配置の具体化（§11.8 の再検討条件） |
+| ED-02 | 実トラフィック／実 VM 検証（Phase 6） | 傘項目。(a) 転送・NAT・トンネルの通し、(b) multilink のカウンタ増減・品質再選択・キャリアダウン切替、(c) DPDK PMD バインド（vm-nic）、(d) FRR のライブ投入＋読み戻し、(e) `FRR_NAME_PREFIX` の実機照合、(f) zebra-rs の静的経路以外の読み戻し、(g) zebra-rs apt の通し、(h) Edge Ansible の通し（2026-12-05 に初回実行済みで 15/16 のバグを修正。残りはデータプレーン系）。サンドボックスでは tap 作成とパケット注入が塞がれていた | LAN 対向（第2 VM／ホスト）、PCI パススルー設定、Phase 6 の実行時間 ランブック：[phase6-validation-runbook.ja.md](phase6-validation-runbook.ja.md) P6-01〜P6-13（トポロジは第1節）。単一 VM netns 版（ランブック第12節、パッチ82）は、DPDK トラフィック脚と性能数値を除く全てについて第2 VM の要件を取り除く：クライアント／対向は既存 VM 内の namespace になり、劣化は `tc netem`。単一 VM 版実行の登録簿への効果は媒体が支える強さで記録する サブ項目（パッチ83）：話題別 ED-02a〜i（i は新規。applications 脚はランブックが ED-02 に割り当てていたが閉じる先のサブ項目が無かった）の下に、必須変種をドット付きで列挙。平面順序は **.1 kernel、.2 VPP+AF-XDP、.3 VPP+DPDK、.4 cradle**。ED-02 は必須ドット項目全件合格でのみ閉じる。カーネル合格は DPDK/VPP を、AF-XDP 合格（単一 VM 版 veth 上を含む）は DPDK を合格させない。単一 VM 版で合格できるのは .1/.2 のみ（媒体記録）。**ED-02a** 転送・NAT・firewall・IPv6・トンネル・LAN-NAT 1:1・QoS・IKEv2 の話題一式を各変種の形態で：a.1 kernel（nft、VXLAN と GRE+xfrm 両形式、tc HTB、strongSwan PSK＋証明書両形式）、a.2 VPP+AF-XDP、a.3 VPP+DPDK、a.4 cradle（ネイティブブリッジ＋開示付きカーネルハイブリッド。従来は任意スモークで何も閉じなかった）、a.5 両端管理（登録済み2エッジの鏡像適用。単一 VM 版では合格不可）。従来カバレッジマップは P6-03/04/05/12 のみで ED-02a を閉じ、LAN-NAT/QoS/IKEv2 脚と AF-XDP/cradle 脚を黙って欠いていた。**ED-02b** multilink：b.1 kernel 操舵（品質再選択・IPv6・ECMP 形式含む）、b.2 AF-XDP プラグイン（ML-01a 鏡像）、b.3 DPDK プラグイン（ML-01b 鏡像）、b.4 cradle は **N/A（理由：操舵形態が無い、ED-08）**。**ED-02c** DPDK バインド：c.1 VM（virtio）NIC＋再起動跨ぎ、c.2 物理 NIC（OP-08b 鏡像）。従来「実/VM NIC」ではどちらでも閉じられた。**ED-02d** FRR ライブ（ED-14 鏡像）：d.1 カーネル FIB、d.2 FRR+AF-XDP（linux-cp）、d.3 FRR+DPDK（linux-cp）、d.4 FRR+cradle は **N/A（cradle は zebra-rs 必須）**。**ED-02e** `FRR_NAME_PREFIX`（変種分割なし。zebra-rs は N/A）。**ED-02f** zebra-rs 読み戻し（ED-04 鏡像）：f.1 kernel、f.2 AF-XDP、f.3 DPDK、f.4 cradle。従来ランブックはデータプレーンを名指ししておらず単一組み合わせで閉じられた。**ED-02g** apt 通し：g.1 zebra-rs パッケージ、g.2 cradle-rs パッケージ（従来条件付きで飛ばせた）。**ED-02h** Edge Ansible 収束：h.1 FRR+DPDK 選択、h.2 kernel 選択、h.3 AF-XDP 選択、h.4 zebra-rs+cradle 選択（teardown は OP-04a/b）。**ED-02i** applications：i.1 Docker コンテナ形式、i.2 ntopng agent 半分（cli 注入）、i.3 ntopng 管理トリガー半分（fork backend にロジック無く blocked。i.2 合格は i.3 を合格させない）。 |
+| ED-04 | zebra-rs のライブ検証は静的経路のみ | 一文書適用＋読み戻しはパッチ39で実装済み（`system_config`＋`routing_yaml` を1文書に組み fsync+rename で stage、`vtyctl apply --filename`、`show running-config` 読み戻しでトップレベル行の存在を検証。フェイクによる単体検証済み）。残るのはライブ半分のみ: OSPF/BGP/prefix/policy と注記落ちするノブは実 zebra-rs で未読み戻し | ED-02f（VM で `--plane zebrars` の通し） ランブック：[phase6-validation-runbook.ja.md](phase6-validation-runbook.ja.md) P6-15 サブ項目（パッチ83、ED-02f 鏡像、証拠共有）：**ED-04a** zebra-rs+kernel、**ED-04b** zebra-rs+VPP+AF-XDP、**ED-04c** zebra-rs+VPP+DPDK、**ED-04d** zebra-rs+cradle。各々 OSPF/BGP/prefix・policy/注記落ちノブ一式のライブ読み戻し必須。従来 P6-15 はデータプレーン未指定で、kernel 単独実行で ED-04 を閉じられた。 |
+| ED-05 | zebra-rs apt の通し未確認 | サンドボックスではプロキシ都合で apt 取得できず .deb 直取得で検証。playbook の keyring＋deb822＋pin の通しは実 VM 未実施 | VM で `edge_control_plane=zebrars` の Ansible 実行 ランブック：[phase6-validation-runbook.ja.md](phase6-validation-runbook.ja.md) P6-14 サブ項目（パッチ83、ED-02g 鏡像）：**ED-05a** zebra-rs パッケージの apt 通し、**ED-05b** cradle-rs パッケージの apt 通し。従来 cradle-rs は条件付きで、apt 未取得のまま ED-05 を閉じられた。 |
+| ED-08 | cradle の verb 配線は完了（パッチ62）。残るは multilink 操舵 | パッチ62（2026-12-09）で verb ごとの形を設計 §12.4 に確定：`add-switch` は cradle ネイティブ（zebra 文書のブリッジドメイン＝`bridge:` 一覧＋ポートの `bridge:` リーフの段階的バインド、転送は eBPF。ブリッジデバイスとアドレスはホストコマンド — 同一コミットで作成されるデバイスへの interface アドレスは zebra-rs が落とすことが YANG に明記され、bridge 作成（CREATE｜REPLACE）がホスト作成分を引き継ぐ）。経路 verb は構造上ネイティブ（zebra-rs の経路が tee で cradle に届く）。トンネル（none/psk）・ファイアウォール・LAN-NAT は §12.1 のカーネルハイブリッドのままで、cradle 固有の開示注記（数つき）を追加（cradle に ESP と経路トンネルの形はなく、policy ステージは k8s 寄りで等価未検証、NAT はルータ用途で未成熟 — 比較ドキュメント要点1・2）。ブリッジドメインの EVPN 拡張は描画しない（VNI や対向を運ぶ verb が無い）。残件は multilink 操舵のみ：zebra-rs の RIB／設定文書への agent 専有の書き込み経路が要るが、文書は sync エンジンが所有し（二重の書き手）、設定モデルに品質駆動のネクストホップ選択の面が無い | zebra-rs／cradle に操舵の面（tee 経由の SR ポリシー等）が生まれるか、sync エンジン所有の注入経路が設計されること サブ項目（パッチ83）：**ED-08a** cradle の IPv4 multilink 操舵、**ED-08b** IPv6 操舵（kernel 形式は両ファミリ操舵のため v4 のみは黙ったパリティ不足）。両方とも静的ネクストホップ選択だけでなく品質・フェイルオーバ挙動必須。 |
+| ED-09 | SRv6：cradle プレーンは先送り解除（パッチ62）。残るは VPP 変換範囲と verb レベルの要件 | パッチ62で縮小：cradle の制御プレーン（zebra-rs）は SRv6 ネイティブ（ロケータ、EVPN over SRv6）で、§12.4 の配線も同じモデルの上にあるため、「SRv6 は使わない」という全体の先送りは cradle プレーンには適用しない。ただし verb から SRv6 構成を描画する箇所は全プレーンで無い（verb 集合にロケータ／SID／VNI のフィールドが無い）。残り：(1) zebra-rs の seg6 encap 経路が linux-cp の変換を通るか未検証（cradle tee と linux-cp の同時有効化は禁止のまま）、(2) verb レベルで SRv6 を要求する将来の要件への設計 | VPP プレーンで SRv6 を使う要件、または verb レベルの SRv6 要件 サブ項目（パッチ83）：**ED-09a** zebra-rs nexthop/seg6 経路の linux-cp 変換生存をライブ検証（AF-XDP/DPDK 接続方式の分割は N/A。変換は VPP への制御経路で両方式共通。実行した接続方式は記録）、**ED-09b** cradle tee と linux-cp の相互排他を強制・検証、**ED-09c** verb レベル SRv6 設計（要件発生時）。どれも他を閉じない。 |
+| ED-14 | FRR ライブ検証の不足 | サンドボックスでは権限不足で FRR デーモンを起動できず、生成設定のライブ投入＋読み戻しは未記録（`vtysh -C` の構文受理まで） | VM の FRR へ生成済み OSPF＋静的設定を投入し読み戻す ランブック：[phase6-validation-runbook.ja.md](phase6-validation-runbook.ja.md) P6-11 サブ項目（パッチ83、ED-02d 鏡像）：**ED-14a** FRR ライブ＋カーネル FIB、**ED-14b** FRR+VPP+AF-XDP（linux-cp）、**ED-14c** FRR+VPP+DPDK（linux-cp）。FRR+cradle は N/A（zebra-rs 必須）。単一 VM 版のカーネル FIB 単独合格は ED-14a のみ。 |
+| ED-18 | カーネル tc ホップ経由の VPP+DPDK 送出スケジューリング（提案・未設計） | 本人提案（2026-12-08）: WAN ポートを DPDK に bind せずカーネル所有のままにし、VPP から tap で接続、物理 WAN netdev の tc HTB で送出スケジューリングする（分類は VPP 側が既に書く DSCP マーク、HTB クラスが subport/pipe の代わり）。VPP フォークは不要だが、そのポートは DPDK 高速経路を外れ上限はカーネル＋tap のレートになり、Ansible／ウォッチドッグの管理ホップが増え、トンネル粒度は DSCP キーイングの範囲に限られる。提案の記録のみで未設計。設計書 §11.8 に相互参照あり。変種の確認（2026-12-08）: AF-XDP の送信はカーネル qdisc を迂回するため、WAN=AF-XDP だけでは tc は VPP の送出に効かない。LAN=DPDK のまま使える変種は (a) WAN を af-packet にし送信を dev_queue_xmit 経由にする（af-packet 級の速度、WAN 回線速度が天井なら十分）、(b) AF-XDP を受信専用に保ち送出を tap→カーネルブリッジ→WAN netdev に逃がす（高速受信を保てるがトポロジが大幅に複雑化）。いずれも提案への注記で未設計。本人は変種 (a) を現時点の本命候補と指定（2026-12-08）、(b) はフォールバックとして残す。ステータスは提案・未設計のまま | VPP プレーンで送出スケジューリングが必須になる配置の具体化（§11.8 の再検討条件） サブ項目（パッチ83）——**代替であり両方必須ではない**：**ED-18a** WAN af-packet＋tc HTB（本命）、**ED-18b** AF-XDP 受信専用＋tap 送出＋tc HTB（フォールバック）。ED-18 は一方が設計・実装・実トラフィック検証され、**かつ**他方が本人決定で置換済み／N/A と記録された時に閉じる。一方の検証のみで他方の処分が未記録なら開いたまま。 |
 
 ## Multilink
 
 | ID | 項目 | 現状と理由 | 解除条件 |
 |---|---|---|---|
-| ML-01 | プラグインの実トラフィック検証 | 制御面・CLI・バイナリ API・full sync／noop／撤回は実 VPP で確認済みだが、転送・カウンタ増減・強制方向・トンネル loopback のトラフィック・品質再選択・キャリアダウン切替は未観測（値は全て0のまま） | ED-02 の VM 構成（2リンク＋トラフィック源） ランブック：[phase6-validation-runbook.ja.md](phase6-validation-runbook.ja.md) P6-08/P6-09。単一 VM netns 版（ランブック第12節）は両リンクと対向を既存 VM 内に用意し、品質再選択脚を `tc netem` で blocked 解除する（劣化 VM 不要）。転送／カウンタ／フェイルオーバ／品質は vpp-af-xdp プレーンでそこで閉じられ、性能は ML-04／ハードウェアに残る |
-| ML-04 | 単一 Mutex の簡略化 | 設計の worker 別シャードではなく、フレーム毎に1回の単一 Mutex。マルチコアのスループット影響は未測定 | ML-01 の性能結果で競合が見えたら ランブック：[phase6-validation-runbook.ja.md](phase6-validation-runbook.ja.md) P6-10（ML-01中の観測）。単一 VM netns 版（第12節）の数値では本項目は閉じない：veth/CPU の律速が Mutex より先に来る |
-| ML-06 | CLI トランスポートの制限 | この VPP ビルドには ACL 作成と統計リセットの CLI がなく、CLI 経路は精密なエラーを返す。完全なのはバイナリ API 経路のみ。本人決定（2026-12-11）: 制限として記録して閉じる案も提示されたが、見える制限として開いたままにすることを選択。VPP ビルドに該当 CLI が生えるか本人が再検討するまで、選択により未決のまま | VPP ビルド側に CLI が生える以外はなし（見える化済み） |
+| ML-01 | プラグインの実トラフィック検証 | 制御面・CLI・バイナリ API・full sync／noop／撤回は実 VPP で確認済みだが、転送・カウンタ増減・強制方向・トンネル loopback のトラフィック・品質再選択・キャリアダウン切替は未観測（値は全て0のまま） | ED-02 の VM 構成（2リンク＋トラフィック源） ランブック：[phase6-validation-runbook.ja.md](phase6-validation-runbook.ja.md) P6-08/P6-09。単一 VM netns 版（ランブック第12節）は両リンクと対向を既存 VM 内に用意し、品質再選択脚を `tc netem` で blocked 解除する（劣化 VM 不要）。転送／カウンタ／フェイルオーバ／品質は vpp-af-xdp プレーンで ML-01a を合格させられるが、ML-01 自体は ML-01b（DPDK）と ML-01c（両端管理）合格まで開いたままで、性能は ML-04／ハードウェアに残る サブ項目（パッチ83）：**ML-01a** VPP+AF-XDP プラグイン実トラフィック、**ML-01b** VPP+DPDK、**ML-01c** 両端管理の方向独立性（登録済み2エッジ、複数 VM 必須。接続方式は記録し、この脚はプラグインのポリシー機構の話なので一方で足りる）。a/b 各々転送・カウンタ・強制・トンネル loopback・キャリア断・品質再選択・IPv6・ポリシー毎オーバーライド・負荷分散一式必須。kernel multilink は ML-01 ではなく ED-02b.1、cradle は N/A（ED-08）。従来文言では単一 VM 版 veth 上 vpp-af-xdp 単独で ML-01 を閉じられたが、規則下では ML-01a（ML-01c を除く）合格に留まり、ML-01b/c 合格まで ML-01 は開いたまま。 |
+| ML-04 | 単一 Mutex の簡略化 | 設計の worker 別シャードではなく、フレーム毎に1回の単一 Mutex。マルチコアのスループット影響は未測定 | ML-01 の性能結果で競合が見えたら ランブック：[phase6-validation-runbook.ja.md](phase6-validation-runbook.ja.md) P6-10（ML-01中の観測）。単一 VM netns 版（第12節）の数値では本項目は閉じない：veth/CPU の律速が Mutex より先に来る サブ項目（パッチ83）：**ML-04a** VPP+DPDK でのスループット/Mutex 計測（閉じる／存続を決められる唯一の項目）。VPP+AF-XDP は **N/A（理由：Mutex は両接続方式共通のプラグインフレーム経路にあり、DPDK レートでの上限が低天井の AF-XDP 形式を律する。競合が見えてシャード化した場合の再計測も ML-04a）**。kernel/cradle は N/A（プラグイン無し）。単一 VM 版数値では何も合格しない。 |
+| ML-06 | CLI トランスポートの制限 | この VPP ビルドには ACL 作成と統計リセットの CLI がなく、CLI 経路は精密なエラーを返す。完全なのはバイナリ API 経路のみ。本人決定（2026-12-11）: 制限として記録して閉じる案も提示されたが、見える制限として開いたままにすることを選択。VPP ビルドに該当 CLI が生えるか本人が再検討するまで、選択により未決のまま | VPP ビルド側に CLI が生える以外はなし（見える化済み） サブ項目（パッチ83）：**ML-06a** ACL 作成 CLI の出現＋CLI トランスポートでの使用、**ML-06b** 統計リセット CLI 同様。一方の出現は他方への縮小。親は両方揃うか、本人が残りについて開いたまま決定を再検討した時に閉じる。 |
 
 ## 運用・デプロイ
 
 | ID | 項目 | 現状と理由 | 解除条件 |
 |---|---|---|---|
-| OP-01 | reflexion 自体のデプロイ未決 | 本番の置き場所（無料ドメイン／無料 VPS 等）は未決で、「デプロイは最後に考える」が本人決定 | Phase 6 の後に本人が決定 |
-| OP-03 | aikonlee Ansible の実ホスト通し | 参照環境側: setup-26.04.yml はコンテナのパッケージ層まで、teardown.yml は構文のみ。setup-24.04 は実地済み | 実ホスト／新規 VM で各1回（参照環境のため優先度低） ランブック：[phase6-validation-runbook.ja.md](phase6-validation-runbook.ja.md) P6-20手順2 |
-| OP-04 | Edge teardown の実地未記録 | Edge Ansible は setup の初回実地（2026-12-05）までで、teardown の実行記録がない（要確認） | Phase 6 後に VM で teardown を実行 ランブック：[phase6-validation-runbook.ja.md](phase6-validation-runbook.ja.md) P6-21 |
-| OP-05 | VPP は master daily の pin | 27.02-rc0 の daily を pin＋hold 中。27.02 正式後は fdio/2702 への切替と再 pin が必要。プラグインのツリー内ビルドも 27.02 専用 | fdio/2702 に 27.02 が出たら |
-| OP-07 | インストール媒体・イメージなし（ダウンロード配布はパッチ77で実装） | ISO インストーラと仮想アプライアンス（VMware/KVM/VirtualBox）はない。ダウンロード配布は完了：`vX.Y.Z` タグで管理（backend＋frontend バンドル）とエッジ（agent）の tarball を SHA256SUMS＋ビルド来歴アテステーション付きで GitHub Release に公開し、既存の手動／Ansible 導入経路へ入る。残るのは媒体／イメージ（構築ツールとハイパーバイザ検証が必要）。リリースワークフロー自体は GitHub 上で未実行 | イメージ構築スライス＋検証用ハイパーバイザ。別途、本人の初回タグまたは dispatch ドライランでワークフローを実証 |
-| OP-08 | ベアメタル経路は提供済み・検証待ち（パッチ78で縮小） | `edge_target: baremetal` opt-in＋管理インタフェース保護チェック＋導入ガイド（ユーザーガイド2.3節）は完了。実機（実 NIC と DPDK PMD、IOMMU、hugepages、インストーラ、シリアル）での通しは未実施 | コンソールのある実機1台での通し（ED-02 と大半共有） |
-| OP-09 | ホスト OS アップグレードなし。agent 自己アップグレードは実装済み・初回実地待ち（パッチ79で縮小） | `version`＋`sha256` 付きスケジュールが原典の `upgrade-device-sw` ジョブをキューし、チェックサムは認証済みチャネル経由（信頼の錨、reflexion 拡張）。予定時刻＋ジッタで取得、不一致・強制なしダウングレード拒否、版数レイアウト差し替え、launcher が再接続でヘルスゲートしクラッシュ／タイムアウトで自動ロールバック。監査は `upgrade.json`・ローカル UI・統計応答・デバイス文書。互換ウィンドウ文書化済み（同じ `0.MINOR` は自由、移行中は1マイナー違いまで）。残るのはホスト OS アップグレード（`upgrade-linux-sw` は明示拒否）と、初回実デバイスアップグレード＋強制ロールバック訓練（検証はフェイクリリースサーバと launcher フィクスチャまで） | Phase 6 で実地アップグレード＋訓練。ホスト OS 分は別途設計 ランブック：[phase6-validation-runbook.ja.md](phase6-validation-runbook.ja.md) P6-19 |
+| OP-01 | reflexion 自体のデプロイ未決 | 本番の置き場所（無料ドメイン／無料 VPS 等）は未決で、「デプロイは最後に考える」が本人決定 | Phase 6 の後に本人が決定 サブ項目（パッチ83）：なし。ホスティング選択肢は代替であり必須変種ではない。本人の配備決定＋選択形態の稼働で閉じる。 |
+| OP-03 | aikonlee Ansible の実ホスト通し | 参照環境側: setup-26.04.yml はコンテナのパッケージ層まで、teardown.yml は構文のみ。setup-24.04 は実地済み | 実ホスト／新規 VM で各1回（参照環境のため優先度低） ランブック：[phase6-validation-runbook.ja.md](phase6-validation-runbook.ja.md) P6-20手順2 サブ項目（パッチ83）：**OP-03a** aikonlee `setup-26.04.yml` 実地通し、**OP-03b** `teardown.yml` 実地（setup-24.04 は実地済みでサブ項目ではない）。一方の合格は他方を閉じない。管理 Ansible 初回実地は別残件（BE-05 付録、P6-20a）で、どちらも合格させない。 |
+| OP-04 | Edge teardown の実地未記録 | Edge Ansible は setup の初回実地（2026-12-05）までで、teardown の実行記録がない（要確認） | Phase 6 後に VM で teardown を実行 ランブック：[phase6-validation-runbook.ja.md](phase6-validation-runbook.ja.md) P6-21 サブ項目（パッチ83）：**OP-04a** DPDK バインド済み導入後の teardown（NIC アンバインド。P6-21 の従来形式）、**OP-04b** 非 DPDK 導入（kernel/AF-XDP/cradle）後の teardown。一形式の記録は他形式を証明しない。 |
+| OP-05 | VPP は master daily の pin | 27.02-rc0 の daily を pin＋hold 中。27.02 正式後は fdio/2702 への切替と再 pin が必要。プラグインのツリー内ビルドも 27.02 専用 | fdio/2702 に 27.02 が出たら サブ項目（パッチ83）：**OP-05a** `fdio/2702` 切替＋再 pin＋Edge Ansible 収束、**OP-05b** multilink プラグインの正式 27.02 ビルド＋ロード、**OP-05c** LAN-NAT プラグイン同様。リポジトリ切替単独や一方のプラグインでは閉じない。 |
+| OP-07 | インストール媒体・イメージなし（ダウンロード配布はパッチ77で実装） | ISO インストーラと仮想アプライアンス（VMware/KVM/VirtualBox）はない。ダウンロード配布は完了：`vX.Y.Z` タグで管理（backend＋frontend バンドル）とエッジ（agent）の tarball を SHA256SUMS＋ビルド来歴アテステーション付きで GitHub Release に公開し、既存の手動／Ansible 導入経路へ入る。残るのは媒体／イメージ（構築ツールとハイパーバイザ検証が必要）。リリースワークフロー自体は GitHub 上で未実行 | イメージ構築スライス＋検証用ハイパーバイザ。別途、本人の初回タグまたは dispatch ドライランでワークフローを実証 サブ項目（パッチ83）：**OP-07a** リリースワークフローの GitHub 実証（初回タグか dispatch。未了の間、配布半分はローカル検証のみ）、**OP-07b** ISO インストーラ（導入して検証）、**OP-07c** VirtualBox アプライアンス（起動検証）、**OP-07d** KVM 同様、**OP-07e** VMware 同様。ハイパーバイザ形式を外すのは互換マトリクスの主張縮小を伴う本人決定 N/A のみ。ISO 単独や一形式の出荷は縮小であってクローズではない。 |
+| OP-08 | ベアメタル経路は提供済み・検証待ち（パッチ78で縮小） | `edge_target: baremetal` opt-in＋管理インタフェース保護チェック＋導入ガイド（ユーザーガイド2.3節）は完了。実機（実 NIC と DPDK PMD、IOMMU、hugepages、インストーラ、シリアル）での通しは未実施 | コンソールのある実機1台での通し（ED-02 と大半共有） サブ項目（パッチ83）：**OP-08a** 実機でのインストーラ＋シリアル＋管理インタフェース保護、**OP-08b** 物理 NIC の DPDK PMD/IOMMU/hugepages（ED-02c.2 鏡像）、**OP-08c** 非 DPDK プレーン（kernel か AF-XDP）でのベアメタル通し。VM 形状の合格や DPDK ベアメタル単独では閉じない。 |
+| OP-09 | ホスト OS アップグレードなし。agent 自己アップグレードは実装済み・初回実地待ち（パッチ79で縮小） | `version`＋`sha256` 付きスケジュールが原典の `upgrade-device-sw` ジョブをキューし、チェックサムは認証済みチャネル経由（信頼の錨、reflexion 拡張）。予定時刻＋ジッタで取得、不一致・強制なしダウングレード拒否、版数レイアウト差し替え、launcher が再接続でヘルスゲートしクラッシュ／タイムアウトで自動ロールバック。監査は `upgrade.json`・ローカル UI・統計応答・デバイス文書。互換ウィンドウ文書化済み（同じ `0.MINOR` は自由、移行中は1マイナー違いまで）。残るのはホスト OS アップグレード（`upgrade-linux-sw` は明示拒否）と、初回実デバイスアップグレード＋強制ロールバック訓練（検証はフェイクリリースサーバと launcher フィクスチャまで） | Phase 6 で実地アップグレード＋訓練。ホスト OS 分は別途設計 ランブック：[phase6-validation-runbook.ja.md](phase6-validation-runbook.ja.md) P6-19 サブ項目（パッチ83）：**OP-09a.1** 初回ライブ agent アップグレード、**OP-09a.2** チェックサム不一致拒否、**OP-09a.3** 強制ロールバック訓練、**OP-09a.4** 強制なしダウングレード拒否、**OP-09b** ホスト OS アップグレード設計・実装。P6-19 は a.1〜a.4 のみで、合格しても OP-09 は OP-09b に縮小するだけで閉じない。 |
 
 ## 解決済み（再掲しないための付録）
 

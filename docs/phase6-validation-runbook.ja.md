@@ -10,8 +10,8 @@ Ansible 収束と agent 登録）は
 [compatibility.ja.md](compatibility.ja.md) の検証境界に記録済みです。
 本ランブックは、[open-items.ja.md](open-items.ja.md) の実機待ち項目を
 閉じるための順序付き手順集で、実行結果が後から考古学なしに記録
-できるよう、各テストに「閉じる／縮小する登録簿項目」「合否基準」
-「採取する証拠」を明記します。
+できるよう、各テストに「合格させられる登録簿サブ項目」
+「必須変種毎の合否基準」「採取する証拠」を明記します。
 
 現時点の状態：**準備済み・未実行。** 本書の記述は主張ではなく、
 第9節の結果テンプレートは実行するまで空です。
@@ -20,13 +20,23 @@ Ansible 収束と agent 登録）は
 使えない場合、他のマシンはその中の network namespace になり、
 DPDK 経路（と性能数値）以外はそこで実行できます。
 
-全体を貫く正直さの規律は2つです。
+全体を貫く正直さの規律は3つです。
 
 - 設計どおり実行できないテスト（対向不在、未実装 verb、存在しない
   道具）は理由付きで **blocked** と記録し、黙って飛ばしたり部分証拠で
   合格にしたりしない。
 - 実装がまだ存在しない箇所では、手順はその旨を明言し、将来の実装が
   必要とする表面の採取に留める（P6-15、P6-16 が該当）。
+- **必須変種の部分集合では、どの項目も閉じない**（パッチ83、
+  2026-12-13 本人指示）。複数のデータプレーン変種（kernel、
+  VPP+AF-XDP、VPP+DPDK、cradle）、制御プレーン形態（FRR、
+  zebra-rs）、その他の形態で合格が必要な場合、テストと登録簿
+  項目は必須変種毎に文字付きサブ項目を持ち、各自が合格状態を
+  持ちます。親は必須サブ項目全件合格でのみ閉じます。特に、
+  カーネル経路の合格は DPDK/VPP 経路も要する項目を決して閉じず、
+  VPP+AF-XDP の合格（単一 VM 版の veth 上を含む）は VPP+DPDK の
+  要件を決して閉じません。真に該当しない変種は理由付き N/A と
+  サブ項目一覧に明記し、黙って落としません。
 
 ## 1. トポロジとアドレス計画
 
@@ -189,9 +199,31 @@ Docker の状態を採取し、`SHA256SUMS` で封をして tar 化します。
 カウンタ証拠は常に**ペア**です。採取→トラフィック→再採取。
 単一スナップショットは増減について何も証明しません。
 
-結果は第9節テンプレートにテスト毎1行で記録し、そこから登録簿と
-互換マトリクスへ反映します（第10節）。生バンドルは実行記録と共に
-保管し、本リポジトリにはコミットしません。
+結果は第9節テンプレートに**サブ項目毎1行**（テスト毎1行では
+ありません）で記録し、そこから登録簿と互換マトリクスへ反映
+します（第10節）。生バンドルは実行記録と共に保管し、本
+リポジトリにはコミットしません。
+
+**クローズ規律（パッチ83）。** 以下の各テストは**サブ項目**——
+必須変種と、それが合格させる登録簿サブ項目の対応——を列挙
+します。手順は通常1変種（そのブロックのプレーン）について
+書かれていますが、脚に別段の記載が無い限り、同じ手順と合格
+基準を必須サブ項目全件について、プレーン選択を変えサブ項目毎に
+証拠バンドルを採取して繰り返します。テストの話題脚は各変種内で
+全件必須です。実行した脚だけで変種は合格しません。記録規則：
+
+- サブ項目の結果は pass / fail / blocked / N/A（理由付き）です。
+  「部分合格」は結果ではありません。合格した脚は測定値欄に
+  記録し、サブ項目は開いたまま、欠けた脚を名指しします。
+- 登録簿への効果欄はサブ項目を名指しします（「ED-02a.1 合格。
+  ED-02 は a.2〜a.5 で開いたまま」）。親単独の「クローズ」は、
+  その親の必須サブ項目全件が合格し真に閉じる場合のみです。
+- 媒体は結果の一部です。単一 VM netns 版で合格したサブ項目は
+  その旨記録し、一媒体／接続方式の合格を他（kernel ≠ AF-XDP ≠
+  DPDK ≠ cradle、netns 対向 ≠ 管理された第2エッジ、VM NIC ≠
+  物理 NIC）の合格として転記しません。
+- 代替が例外になるのは登録簿がそう明記した場合のみ（ED-18、
+  OP-01）で、一方の完了＋他方の置換済み／N/A 決定記録が必要です。
 
 ## 4. 準備
 
@@ -199,6 +231,7 @@ Docker の状態を採取し、`SHA256SUMS` で封をして tar 化します。
 
 - **項目：** 直接は無し。全テストの前提。ED-02h（実 26.04 VM での
   Edge Ansible 通し。初回は 2026-12-05）を部分的に果たします。
+- **サブ項目（パッチ83）：** **P6-01a** FRR+VPP+DPDK 構築（ED-02h.1）、**P6-01b** kernel 収束（ED-02h.2、第6節切替時）、**P6-01c** VPP+AF-XDP 収束（ED-02h.3）、**P6-01d** zebra-rs+cradle 収束（ED-02h.4、第7節切替時）。各々その選択での playbook 収束＋冪等性＋agent 適用必須。一選択の収束はそのサブ項目のみ合格させます。
 - **手順：**
   1. `client1`、`edge2`、`client2` を 1.1/1.2節どおり構築。
      クライアント静的アドレスとゲートウェイ設定（1.3節）、
@@ -230,6 +263,7 @@ Docker の状態を採取し、`SHA256SUMS` で封をして tar 化します。
 ### P6-02 — DPDK PMD バインド
 
 - **項目：** ED-02c。
+- **サブ項目（パッチ83）：** **P6-02a** VM（virtio）NIC の DPDK バインド（ED-02c.1）、**P6-02b** 物理 NIC のバインド（ED-02c.2／OP-08b、ベアメタル実機で本ラボの VM トポロジ外）。P6-02a 合格は P6-02b を合格させません。従来の「実/VM NIC」ではどちらでも ED-02c を閉じられました。
 - **手順：** `edge1`/`edge2` でデータ NIC 3枚の `lspci -k`、
   `vppctl show hardware-interfaces`、`vppctl show interface`、
   `grep HugePages /proc/meminfo`。`edge1` を再起動して繰り返し
@@ -244,6 +278,7 @@ Docker の状態を採取し、`SHA256SUMS` で封をして tar 化します。
 ### P6-03 — LAN クライアントトラフィック：転送・NAT・firewall
 
 - **項目：** ED-02a（転送／NAT 半分）。
+- **サブ項目（パッチ83）：** **P6-03a** VPP+DPDK、**P6-03b** VPP+AF-XDP（繰り返し）、**P6-03c** kernel（P6-12 脚2）、**P6-03d** cradle（zebra-rs+cradle で繰り返し。NAT/firewall は開示付きカーネルハイブリッド形式）。P6-04〜P6-07、P6-12、P6-13 と合わせて ED-02a.1〜a.4 をそれぞれ合格させます。単一プレーンの合格で ED-02a は閉じません。
 - **手順：**
   1. DIA 構成：`client1` → `client2` LAN へ WAN-A 経由ルーティング
      （トンネル無し）、`edge1` で LAN NAT（masquerade）。
@@ -265,6 +300,7 @@ Docker の状態を採取し、`SHA256SUMS` で封をして tar 化します。
 ### P6-04 — IPv6 転送
 
 - **項目：** ED-02a（IPv6 半分）。
+- **サブ項目（パッチ83）：** **P6-04a** VPP+DPDK、**P6-04b** VPP+AF-XDP、**P6-04c** kernel（P6-12 脚5。パッチ83以前はこの脚が無く kernel IPv6 転送にテストが無かった）、**P6-04d** cradle。IPv6 転送は全プレーンで合格必須です。
 - **手順：** P6-03 脚1を IPv6 で繰り返す
   （`fd00:50::10` → `fd00:60::10`）。ping6、iperf3 `-6`。
   前後で両エッジの `vppctl show ip6 fib`。
@@ -276,12 +312,14 @@ Docker の状態を採取し、`SHA256SUMS` で封をして tar 化します。
 ### P6-05 — トンネルトラフィック
 
 - **項目：** ED-02a（トンネル半分）。
+- **サブ項目（パッチ83）：** **P6-05a** VPP+DPDK トンネル、**P6-05b** VPP+AF-XDP、**P6-05c** kernel VXLAN（P6-12 脚1）、**P6-05d** kernel GRE+xfrm（P6-12 脚1。従来「設定されていれば」で飛ばせたが両形式必須）、**P6-05e** cradle ハイブリッド、**P6-05f** 両端管理トンネル（登録済み2エッジ、ED-02a.5）。トンネル内 IPv6 の可否はサブ項目毎に記録し、運べない形式はそのサブ項目の制限として記録します（黙った欠落にしません）。
 - **手順：**
   1. 管理ワークフローで WAN-A 上に `edge1`↔`edge2` トンネルを
      設定（現行設定モデルが既定とするトンネル種別。どれかを
      記録）。`lan1`↔`lan2` をそこへ向ける。
-  2. iperf3＋ping 双方向 v4。トンネル形式が運ぶなら v6 も
-     （答えはどちらでも記録）。
+  2. iperf3＋ping 双方向 v4。次に v6。トンネル形式が v6 を運べない
+     場合は、そのサブ項目の制限として記録します（脚を黙って
+     落としません）。
   3. カプセル化が実在することの確認：DPDK NIC 上には tcpdump
      できるカーネル側が無いため、カウンタ会計で確認します。
      両エッジのトンネルインタフェースカウンタがトラフィック量
@@ -298,6 +336,7 @@ Docker の状態を採取し、`SHA256SUMS` で封をして tar 化します。
 ### P6-06 — LAN-NAT 1:1 の実トラフィック
 
 - **項目：** ED-02a（LAN-NAT 脚。ED-03 解決のプラグイン半分）。
+- **サブ項目（パッチ83）：** **P6-06a** VPP+DPDK プラグイン、**P6-06b** VPP+AF-XDP プラグイン、**P6-06c** kernel nftables 1:1（P6-12 脚5。従来未検証で P6-12 の NAT 脚はマスカレードのみだった）、**P6-06d** cradle nftables ハイブリッド 1:1。
 - **手順：**
   1. `client1` の LAN-NAT 1:1 マッピング
      （`192.168.50.10` ↔ WAN 側アドレス）を管理ワークフローで
@@ -323,6 +362,7 @@ Docker の状態を採取し、`SHA256SUMS` で封をして tar 化します。
   スケジューリングは VPP プレーンでは計数開示で未適用です
   （互換マトリクス）。本テストをその検証として記録しては
   いけません。
+- **サブ項目（パッチ83）：** **P6-07a** VPP+DPDK 適用済み部分集合、**P6-07b** VPP+AF-XDP 同様、**P6-07c** kernel tc HTB（P6-12 脚3）、**P6-07d** cradle tc HTB。VPP outbound 階層スケジューリングは a/b では開示・未適用のままで合格可能な脚ではなく（提案は ED-18）、a/b 合格を送出スケジューリング検証済みと記録してはいけません。
 - **手順：**
   1. アプリケーション識別＋QoS ポリシーで iperf3 フローを分類・
      適用。プラン注記が outbound スケジューリング行を黙って
@@ -341,6 +381,7 @@ Docker の状態を採取し、`SHA256SUMS` で封をして tar 化します。
 ### P6-08 — multilink 転送とカウンタ
 
 - **項目：** ML-01（転送／カウンタ／強制方向）、ED-02b。
+- **サブ項目（パッチ83）：** **P6-08a** VPP+DPDK プラグイン転送／カウンタ（P6-09a と合わせて ML-01b／ED-02b.3 の話題一式）、**P6-08b** VPP+AF-XDP（ML-01a／ED-02b.2）、**P6-08c** kernel 操舵（P6-12 脚4、ED-02b.1。負荷分散は ECMP 形式でその旨記録）、**P6-08d** cradle は **N/A（理由：操舵形態が無い、ED-08／ED-02b.4）**、**P6-08e** 両端管理の方向独立性（脚4を登録済み2エッジで、ML-01c／ED-02a.5）。負荷分散脚（5）は a、b、c 各形式内で必須です。
 - **手順：**
   1. 両 WAN アップ。両経路にパス ラベル、`lan2` 宛の経路選択
      ポリシー（priority グループ、WAN-A 先・WAN-B 後）を適用。
@@ -366,6 +407,7 @@ Docker の状態を採取し、`SHA256SUMS` で封をして tar 化します。
 
 - **項目：** ML-01（フェイルオーバ／品質）、ED-02b、ML-04
   （観測脚。P6-10 参照）。
+- **サブ項目（パッチ83）：** **P6-09a** VPP+DPDK でフェイルオーバ／品質再選択／IPv6／ポリシー毎オーバーライド、**P6-09b** VPP+AF-XDP で同一一式、**P6-09c** kernel 操舵のフェイルオーバ**と品質再選択**（P6-12 脚6。従来 kernel はケーブル切断再操舵のみで品質再選択の脚が無かった）、**P6-09d** cradle は **N/A（理由は P6-08d と同じ）**。話題4脚は a 内でも b 内でも全件必須です。
 - **手順：**
   1. **キャリアダウン切替（計時）。** タイムスタンプ付き連続 ping
      client1→client2（`ping -D -i 0.2`）＋長時間 iperf3。
@@ -404,6 +446,7 @@ Docker の状態を採取し、`SHA256SUMS` で封をして tar 化します。
 
 - **項目：** ML-04（観測のみ。項目は競合が見えるかで閉じる／
   開いたままかが決まります。解除条件どおり）。
+- **サブ項目（パッチ83）：** **P6-10a** VPP+DPDK 計測（ML-04a。ML-04 を閉じる／存続させる唯一の項目）、**P6-10b** VPP+AF-XDP は **N/A（理由は登録簿 ML-04）**。kernel/cradle は N/A（プラグイン無し）。他接続方式・媒体（AF-XDP、netns veth）の数値は観測であって ML-04 の証拠ではありません。
 - **手順：** P6-08/P6-09 トラフィック中に、並行ストリーム数と
   パケットサイズを増やして iperf3（UDP 小パケットで pps 圧力：
   `iperf3 -u -l 256 -b 0`）。達成スループット／pps、VPP worker
@@ -421,6 +464,7 @@ Docker の状態を採取し、`SHA256SUMS` で封をして tar 化します。
 ### P6-11 — FRR ライブデーモン挙動
 
 - **項目：** ED-14、ED-02d、ED-02e。
+- **サブ項目（パッチ83）：** **P6-11a** FRR ライブ適用＋読み戻し＋隣接／セッション＋BGP 読み取り verb、カーネル FIB（ED-02d.1／ED-14a）、**P6-11b** FRR+VPP+AF-XDP linux-cp 脚（ED-02d.2／ED-14b）、**P6-11c** FRR+VPP+DPDK linux-cp 脚（ED-02d.3／ED-14c）、**P6-11d** `FRR_NAME_PREFIX` 確認（ED-02e、脚3）、**P6-11e** FRR+cradle は **N/A（cradle は zebra-rs 必須）**。BGP 読み取り verb の zebra-rs 形式は P6-15e／AG-09b で、FRR 合格は AG-09 を閉じません。
 - **手順：**
   1. FRR プレーン適用状態（WAN-A 上のエッジ間 OSPF＋静的経路）で
      `edge1` にて `vtysh -c 'show running-config'`、
@@ -453,10 +497,12 @@ agent `--dataplane kernel`、プレーン変更時の full sync（ユーザー
 
 ### P6-12 — カーネルプレーン：トンネル、NAT/firewall、tc HTB、multilink 操舵
 
-- **項目：** ED-02a のカーネルプレーン脚（互換マトリクスは
-  カーネル描画検証済み、ライブ挙動は ED-02 と記載）。
+- **項目：** ED-02a.1／ED-02b.1 kernel 脚と、脚7で ED-02a.4
+  cradle（互換マトリクスはカーネル描画検証済み、ライブ挙動は
+  ED-02 と記載）。
+- **サブ項目（パッチ83）：** **P6-12a** kernel トンネル（VXLAN と GRE+xfrm、脚1）、**P6-12b** kernel NAT/firewall（脚2）、**P6-12c** kernel tc HTB QoS（脚3）、**P6-12d** kernel multilink 操舵（脚4）、**P6-12e** kernel IPv6 転送＋LAN-NAT 1:1（脚5、パッチ83新規）、**P6-12f** kernel 品質駆動再選択（脚6、新規）、**P6-12g** cradle で該当脚を繰り返し（脚7。従来は何も閉じない任意スモークだったが、現在は ED-02a.4 の必須証拠実行）。P6-12a〜f 合格は kernel サブ項目のみを合格させ、VPP プレーンについては何も言いません。逆も同様です。
 - **手順：**
-  1. **トンネル＋線形式。** VXLAN（設定すれば GRE+xfrm も）
+  1. **トンネル＋線形式。** VXLAN と GRE+xfrm の両形式
      トンネル edge1↔edge2、トラフィック client1↔client2。
      エッジ WAN netdev の tcpdump で線上のカプセル化を証明
      （DPDK プレーンでは得られない採取）。
@@ -475,22 +521,36 @@ agent `--dataplane kernel`、プレーン変更時の full sync（ユーザー
      WAN-B へ再操舵し、P6-09 と同様に計時 ping。
      load-balancing グループは ECMP として描画（フロー
      ハッシュ配分を記録。開示済みの意味差）。
+  5. **IPv6＋LAN-NAT 1:1（パッチ83）。** kernel プレーンで P6-04 を
+     繰り返し（ping6/iperf3 `-6`、カーネル FIB 採取）、P6-06 の
+     1:1 マッピングを nftables 形式で（双方向、削除で空へ収束）。
+  6. **品質駆動再選択（パッチ83）。** P6-09 脚2と同様に WAN-A を
+     劣化させ、キャリア喪失時だけでなく適格性により WAN-B へ
+     再操舵すること。IPv6 操舵も同様。
+  7. **cradle 繰り返し（パッチ83）。** `edge_dataplane: cradle`
+     （zebra-rs 制御）に切り替え、脚1〜6を cradle 形式で繰り返し：
+     ネイティブブリッジ転送、ハイブリッドのトンネル/firewall/
+     LAN-NAT、tc HTB、IPv6。multilink 操舵は N/A（ED-08）と記録し、
+     試行して失敗扱いにしません。本脚は ED-02a.4 の必須証拠で、
+     任意スモークではありません。
 - **合格：** 各脚が VPP 対応物と同様に振る舞い、開示済みの差異2件
   （ECMP フローハッシュ、wan-rx は計数のみ）が驚きでなく文書
-  どおりに観測される。
+  どおりに観測される。サブ項目 P6-12a〜g は各自の脚で合否が
+  決まります。
 - **証拠：** tcpdump カプセル化抜粋、nft/tc/ip-rule 採取、
   iperf3 JSON、再操舵の計時 ping ログ。
 
 ### P6-13 — strongSwan IKEv2 ネゴシエーション
 
-- **項目：** ED-02（IKEv2 脚。互換マトリクス：26.04 でのライブ
-  ネゴシエーション未実施）。
+- **項目：** ED-02a のプレーン毎 IKEv2 脚（互換マトリクス：
+  26.04 でのライブネゴシエーション未実施）。
+- **サブ項目（パッチ83）：** **P6-13a** strongSwan PSK 形式・kernel、**P6-13b** strongSwan 証明書形式・kernel（従来「時間が許せば」で PSK 合格が証明書未検証のまま IKEv2 脚を閉じられた。両方必須）、**P6-13c** cradle 上 strongSwan、**P6-13d** VPP+DPDK の VPP ikev2（手順4）、**P6-13e** VPP+AF-XDP の VPP ikev2。合格基準の「両形式」は全5サブ項目を意味します。
 - **前提：** 両エッジで `edge_strongswan: true`、カーネル
   （または cradle）プレーン。strongSwan はカーネル系 IKEv2 形式
   です。VPP プレーンの ikev2 プラグインは別脚（手順4）。
 - **手順：**
-  1. 管理ワークフローで IPsec ピアを設定（まず PSK 形式。時間が
-     許せば証明書形式も。どちらかを記録）。適用。
+  1. 管理ワークフローで IPsec ピアを設定（P6-13a は PSK 形式、
+     P6-13b は証明書形式。その順で両方必須）。適用。
   2. `swanctl --list-conns` に描画された接続
      （`/etc/swanctl/conf.d/reflexion.conf`、0600）、
      `swanctl --list-sas` に IKE SA 確立と期待トラフィック
@@ -518,12 +578,13 @@ agent `--dataplane kernel`、プレーン変更時の full sync（ユーザー
 ### P6-14 — zebra-rs apt 導入の通し
 
 - **項目：** ED-05、ED-02g。
+- **サブ項目（パッチ83）：** **P6-14a** zebra-rs パッケージ apt 通し（ED-05a／ED-02g.1）、**P6-14b** cradle-rs パッケージ apt 通し（ED-05b／ED-02g.2。必須であり、他テストで cradle 選択かどうかで条件付きにはなりません）。
 - **手順：** 新規エッジ VM（または zebra 導入前スナップショットに
   戻した `edge2`）で `edge_control_plane: zebrars` の Edge
   Ansible を実行。playbook の keyring＋deb822＋pin の流れが、
   手作業ダウンロードの `.deb` 無しに、apt 自身でプロジェクトの
-  apt リポジトリから zebra-rs `26.12.1`（cradle プレーン選択時は
-  cradle-rs `1.1.10` も）を取得すること。後に
+  apt リポジトリから zebra-rs `26.12.1` と cradle-rs `1.1.10`
+  （両方必須サブ項目、パッチ83）を取得すること。後に
   `apt-cache policy zebra-rs cradle-rs`。pin が
   `apt-get upgrade --dry-run` に対して保持されること。
 - **合格：** apt がピン版数を単独で導入し、pin がアップグレード
@@ -534,6 +595,7 @@ agent `--dataplane kernel`、プレーン変更時の full sync（ユーザー
 
 - **項目：** ED-04、ED-02f。AG-09（zebra-rs BGP 半分。表面採取
   のみ。下記）。
+- **サブ項目（パッチ83）：** **P6-15a** zebra-rs 読み戻し一式（OSPF、BGP、prefix/policy、注記落ちノブ）を kernel で（ED-04a／ED-02f.1）、**P6-15b** zebra-rs+VPP+AF-XDP（ED-04b／ED-02f.2）、**P6-15c** zebra-rs+VPP+DPDK（ED-04c／ED-02f.3）、**P6-15d** zebra-rs+cradle（ED-04d／ED-02f.4）、**P6-15e** AG-09 BGP 読み取り表面採取（手順3。単独では登録簿サブ項目を合格させない）。従来このテストはデータプレーン未指定で、単一組み合わせで ED-04 を閉じられました。
 - **手順：**
   1. agent を `--plane zebrars` に。管理ワークフローで順に適用：
      静的経路（既知良好ベースライン）、OSPF、ピアへの BGP
@@ -569,6 +631,7 @@ agent `--dataplane kernel`、プレーン変更時の full sync（ユーザー
   必要です（トレース待ちは同期チャネルハンドラ内では実行不可）。
   本テストは手順を手作業で検証し、実装が事実の上に建つように
   します。
+- **サブ項目（パッチ83）：** **P6-16a** VPP+AF-XDP トレース手順、**P6-16b** VPP+DPDK トレース手順（ノード名・入力アークが接続方式で異なる）。両方とも AG-09a.1/a.2 の表面採取で、その接続方式で verb 実装＋再テストするまで登録簿サブ項目は合格しません。
 - **手順：** `edge1`（VPP プレーン、P6-03/P6-08 形のトラフィック
   稼働中）で、ピン版数ビルド上の正しいトレースコマンドを確定
   します。候補形 `vppctl trace add <node> <count>`、トラフィック
@@ -579,9 +642,9 @@ agent `--dataplane kernel`、プレーン変更時の full sync（ユーザー
   確認。
 - **合格：** 実出力付きの動作する記録済みトレース手順、または
   ピン版数ビルドのトレース表面が異なるという記録済み所見
-  （トランスクリプト付き）。AG-09 トレース半分は、この証拠の
-  上に verb が実装され再テストされて初めて閉じます。本テスト
-  単独では閉じません。
+  （トランスクリプト付き）。AG-09a.1/a.2 は、この証拠の上に verb が
+  実装され各接続方式で再テストされて初めて合格します。本テスト
+  単独では合格せず、AG-09 には AG-09b も必要です。
 - **証拠：** vppctl 全トランスクリプト、トレース出力サンプル、
   フロントエンドエラー採取。
 
@@ -589,8 +652,9 @@ agent `--dataplane kernel`、プレーン変更時の full sync（ユーザー
 
 ### P6-17 — Docker アドオンのライブ起動（remotevpn 形式）
 
-- **項目：** ED-02（アプリケーション脚。互換マトリクス：実
-  Docker/ntopng 起動は実ホスト確認項目）。
+- **項目：** ED-02i.1（互換マトリクス：実 Docker/ntopng 起動は
+  実ホスト確認項目）。
+- **サブ項目（パッチ83）：** 単一形式（ED-02i.1）。ホスト常駐形式は P6-18／ED-02i.2〜i.3 で、P6-17 合格はそれらを縮小しません。
 - **前提：** `edge1` で `edge_docker: true`。
 - **手順：** 管理ワークフロー（app store 購入／`add-app-install`
   ジョブ経路）でコンテナ形式アプリケーションを導入。agent が
@@ -607,7 +671,8 @@ agent `--dataplane kernel`、プレーン変更時の full sync（ユーザー
 
 ### P6-18 — ntopng ホスト常駐アドオン
 
-- **項目：** ED-02（アプリケーション脚）。
+- **項目：** ED-02i.2（agent 半分）と ED-02i.3（管理トリガー半分、blocked）。
+- **サブ項目（パッチ83）：** **P6-18a** agent 半分・cli 注入（ED-02i.2）、**P6-18b** 管理トリガー半分（ED-02i.3、backend がジョブを送るまで blocked）。cli 注入合格は P6-18a のみで、applications 脚のクローズと記録してはいけません。
 - **前提：** `edge_ntop: true`（PF_RING DKMS＋ntopng は playbook が
   ホスト側で維持。agent は apt 導入しません）。VM が強制する場合は
   ユーザーガイドの Secure Boot／DKMS 注意を参照。
@@ -636,6 +701,7 @@ agent `--dataplane kernel`、プレーン変更時の full sync（ユーザー
 
 - **項目：** OP-09（ライブ実行半分。ホスト OS アップグレードは
   いずれにせよ開いたまま）。
+- **サブ項目（パッチ83）：** **P6-19a** 正常系アップグレード（OP-09a.1）、**P6-19b** チェックサム拒否（OP-09a.2）、**P6-19c** 強制ロールバック（OP-09a.3）、**P6-19d** ダウングレード拒否（OP-09a.4）。4件全て必須。ホスト OS アップグレード（OP-09b）は本テスト外で、P6-19 の結果によらず OP-09 はそれで開いたままです。
 - **前提：** アップグレード元／先のリリース tarball ペア。初回
   タグが存在するまで（OP-07 残件）は、`scripts/package-release.sh`
   で版数付きエッジ tarball を2つローカルビルドし（実行中版数と
@@ -676,6 +742,7 @@ agent `--dataplane kernel`、プレーン変更時の full sync（ユーザー
   残件として記録された管理 Ansible 初回実走（これは OP-03 では
   ありません。OP-03 は Node 参照環境です。両者とも新規 VM が要る
   ためここで一緒に実行します）。
+- **サブ項目（パッチ83）：** **P6-20a** 管理 Ansible 実走（手順1、BE-05 付録残件。setup＋プレースホルダ assert＋登録＋冪等性全件必須）、**P6-20b** aikonlee `setup-26.04.yml`（OP-03a）、**P6-20c** aikonlee `teardown.yml`（OP-03b）。どのサブ項目の合格も他を代替しません。
 - **手順：**
   1. `mgmt`（新規 Ubuntu 26.04）で `ansible/management/setup.yml`
      を通し実行。backend サービス稼働、プレースホルダ秘密鍵
@@ -696,6 +763,7 @@ agent `--dataplane kernel`、プレーン変更時の full sync（ユーザー
 ### P6-21 — Edge teardown 実走（最後）
 
 - **項目：** OP-04。
+- **サブ項目（パッチ83）：** **P6-21a** DPDK バインド済み導入後の teardown（OP-04a）、**P6-21b** 非 DPDK 導入（kernel／VPP+AF-XDP／cradle）後の teardown（OP-04b）。DPDK 形式のみの記録では OP-04 は開いたままです。
 - **前提：** 他のエッジテストが完了または明示的に放棄済み、証拠を
   VM 外へコピー済み、スナップショット点 (e)。
 - **手順：** 同じ `vpp_pci_devices` リストで `edge1` に
@@ -712,9 +780,13 @@ agent `--dataplane kernel`、プレーン変更時の full sync（ユーザー
 
 ## 9. 結果記録テンプレート
 
-実行毎、テスト毎に1行。この表を実行記録（証拠バンドルと共に保管する
-日付付きファイル）へコピーしてください。結果を本ランブックへ
-編集してはいけません。
+実行毎、**サブ項目毎に1行**（パッチ83）。必須変種全件に各自の行が
+あり、N/A サブ項目も含みます（結果欄に理由付き N/A を事前記入し、
+変種が不在ではなく処分済みであることを見える形にします）。この表を
+実行記録（証拠バンドルと共に保管する日付付きファイル）へコピー
+してください。結果を本ランブックへ編集してはいけません。一部
+サブ項目のみ実行した実行では他は空欄／blocked のままにします。
+空欄は合格を意味しません。
 
 実行ヘッダ（実行毎1回）：
 
@@ -724,31 +796,112 @@ agent `--dataplane kernel`、プレーン変更時の full sync（ユーザー
 | reflexion コミット（agent/backend ビルド元） | |
 | reflexion 版数／プロトコル／golden master リビジョン | `0.1.0` / `6.5.1` / `6.5.1-reflexion.1`（変われば更新） |
 | 観測ピン | 導入済み VPP / FRR / zebra-rs / cradle-rs 版数 |
+| トポロジ／媒体 | 複数 VM、または単一 VM netns 版（第12節） |
 | VM 形状 | マシン毎 vCPU/RAM、VirtualBox 版数 |
 | 取得スナップショット名 | |
 
-テスト毎：
+サブ項目毎：
 
-| テスト | 日付 | プレーン（制御 × データ） | 結果（pass / fail / blocked） | 主要測定値 | 証拠バンドル | 登録簿への効果 |
+| サブ項目 | 日付 | プレーン（制御 × データ）／形式 | 結果（pass / fail / blocked / N/A） | 主要測定値 | 証拠バンドル | 登録簿への効果 |
 |---|---|---|---|---|---|---|
-| P6-01 | | | | | | |
-| P6-02 | | | | | | |
-| … | | | | | | |
+| P6-01a | | FRR × VPP+DPDK | | | | |
+| P6-01b | | FRR × kernel | | | | |
+| P6-01c | | FRR × VPP+AF-XDP | | | | |
+| P6-01d | | zebra-rs × cradle | | | | |
+| P6-02a | | VPP+DPDK, VM NIC | | | | |
+| P6-02b | | VPP+DPDK, physical NIC | | | | |
+| P6-03a | | FRR × VPP+DPDK | | | | |
+| P6-03b | | FRR × VPP+AF-XDP | | | | |
+| P6-03c | | FRR × kernel | | | | |
+| P6-03d | | zebra-rs × cradle | | | | |
+| P6-04a | | FRR × VPP+DPDK | | | | |
+| P6-04b | | FRR × VPP+AF-XDP | | | | |
+| P6-04c | | FRR × kernel | | | | |
+| P6-04d | | zebra-rs × cradle | | | | |
+| P6-05a | | FRR × VPP+DPDK | | | | |
+| P6-05b | | FRR × VPP+AF-XDP | | | | |
+| P6-05c | | FRR × kernel VXLAN | | | | |
+| P6-05d | | FRR × kernel GRE+xfrm | | | | |
+| P6-05e | | zebra-rs × cradle | | | | |
+| P6-05f | | managed both ends | | | | |
+| P6-06a | | FRR × VPP+DPDK | | | | |
+| P6-06b | | FRR × VPP+AF-XDP | | | | |
+| P6-06c | | FRR × kernel | | | | |
+| P6-06d | | zebra-rs × cradle | | | | |
+| P6-07a | | FRR × VPP+DPDK | | | | |
+| P6-07b | | FRR × VPP+AF-XDP | | | | |
+| P6-07c | | FRR × kernel | | | | |
+| P6-07d | | zebra-rs × cradle | | | | |
+| P6-08a | | FRR × VPP+DPDK | | | | |
+| P6-08b | | FRR × VPP+AF-XDP | | | | |
+| P6-08c | | FRR × kernel | | | | |
+| P6-08d | | cradle — N/A (ED-08) | | | | |
+| P6-08e | | managed both ends | | | | |
+| P6-09a | | FRR × VPP+DPDK | | | | |
+| P6-09b | | FRR × VPP+AF-XDP | | | | |
+| P6-09c | | FRR × kernel | | | | |
+| P6-09d | | cradle — N/A (ED-08) | | | | |
+| P6-10a | | VPP+DPDK | | | | |
+| P6-10b | | VPP+AF-XDP — N/A (ML-04) | | | | |
+| P6-11a | | FRR × kernel | | | | |
+| P6-11b | | FRR × VPP+AF-XDP | | | | |
+| P6-11c | | FRR × VPP+DPDK | | | | |
+| P6-11d | | FRR name prefix | | | | |
+| P6-11e | | FRR × cradle — N/A | | | | |
+| P6-12a | | FRR × kernel tunnels | | | | |
+| P6-12b | | FRR × kernel NAT/FW | | | | |
+| P6-12c | | FRR × kernel tc HTB | | | | |
+| P6-12d | | FRR × kernel steering | | | | |
+| P6-12e | | FRR × kernel IPv6/LAN-NAT | | | | |
+| P6-12f | | FRR × kernel quality | | | | |
+| P6-12g | | zebra-rs × cradle | | | | |
+| P6-13a | | strongSwan PSK × kernel | | | | |
+| P6-13b | | strongSwan cert × kernel | | | | |
+| P6-13c | | strongSwan × cradle | | | | |
+| P6-13d | | VPP ikev2 × DPDK | | | | |
+| P6-13e | | VPP ikev2 × AF-XDP | | | | |
+| P6-14a | | zebra-rs apt | | | | |
+| P6-14b | | cradle-rs apt | | | | |
+| P6-15a | | zebra-rs × kernel | | | | |
+| P6-15b | | zebra-rs × VPP+AF-XDP | | | | |
+| P6-15c | | zebra-rs × VPP+DPDK | | | | |
+| P6-15d | | zebra-rs × cradle | | | | |
+| P6-15e | | AG-09 BGP surface | | | | |
+| P6-16a | | VPP+AF-XDP traces | | | | |
+| P6-16b | | VPP+DPDK traces | | | | |
+| P6-17 | | Docker addon | | | | |
+| P6-18a | | ntopng agent half | | | | |
+| P6-18b | | ntopng mgmt half | | | | |
+| P6-19a | | upgrade happy path | | | | |
+| P6-19b | | checksum refusal | | | | |
+| P6-19c | | forced rollback | | | | |
+| P6-19d | | downgrade refusal | | | | |
+| P6-20a | | management Ansible | | | | |
+| P6-20b | | aikonlee setup-26.04 | | | | |
+| P6-20c | | aikonlee teardown | | | | |
+| P6-21a | | teardown, DPDK install | | | | |
+| P6-21b | | teardown, non-DPDK install | | | | |
 
-「登録簿への効果」は記録時点で登録簿自身の言葉で書きます。例：
-「ED-02c クローズ」「ML-01 は品質再選択へ縮小（劣化 VM 不在）」
-「AG-09 不変——表面採取済み、実装依然必要」。fail は所見と生む
-フォローアップ項目を、blocked はブロッカーを記録します。測定値には
-条件（パケットサイズ、ストリーム数、vCPU）を付けます。条件の無い
-数値は測定ではありません。
+「登録簿への効果」は記録時点で登録簿自身の言葉で、サブ項目粒度で
+書きます。例：「ED-02c.1 合格。ED-02 は c.2 と .3 サブ項目で
+開いたまま」「ML-01a 合格（netns、veth）。ML-01 は ML-01b/ML-01c で
+開いたまま」「AG-09 不変——表面採取済み、実装依然必要」。親項目を
+クローズと書けるのは、その行で最後の必須サブ項目が完了した場合
+のみで、効果欄にそれを閉じたサブ項目を列挙します。fail は所見と
+生むフォローアップ項目を、blocked はブロッカーを記録します。
+測定値には条件（パケットサイズ、ストリーム数、vCPU、媒体）を
+付けます。条件の無い数値は測定ではありません。
 
 ## 10. 結果の反映
 
 実行後（部分実行も記録します）：
 
-1. [open-items.ja.md](open-items.ja.md) と英語版を更新：結果表の
-   登録簿効果欄どおり各項目を閉じる／縮小し、実行日と証拠所在を
-   引用。件数は項目が実際に閉じた時だけ変わります。
+1. [open-items.ja.md](open-items.ja.md) と英語版を更新：結果表
+   どおり各**サブ項目**を合格／失敗／blocked と記録し、実行日・
+   媒体・証拠所在を引用。親項目が解決済み付録へ移るのは必須
+   サブ項目全件が合格した（または主張縮小を伴う決定で N/A と
+   記録された）場合のみで、それまでは残存サブ項目を名指しして
+   親を残します。見出し件数は親が実際に閉じた時だけ変わります。
 2. [compatibility.ja.md](compatibility.ja.md) と英語版を更新：
    検証境界節とプレーン／機能表の主張を「未検証」から、日付と
    条件付きの測定済み記述へ移します。証拠が示す範囲を超えません。
@@ -760,33 +913,57 @@ agent `--dataplane kernel`、プレーン変更時の full sync（ユーザー
 
 ## 11. カバレッジマップ
 
-| 登録簿項目 | テスト | 閉じる条件 |
+| 登録簿サブ項目 | テストサブ項目 | 合格条件 |
 |---|---|---|
-| ED-02a 転送／NAT／トンネル／IPv6 | P6-03、P6-04、P6-05、P6-12 | 全脚合格 |
-| ED-02b トラフィック下 multilink | P6-08、P6-09 | カウンタ、フェイルオーバ、品質脚が合格 |
-| ED-02c DPDK PMD バインド | P6-02 | バインドが再起動を生き延びる |
-| ED-02d / ED-14 FRR ライブ | P6-11 | 適用＋読み戻し＋隣接／セッションがライブ |
-| ED-02e `FRR_NAME_PREFIX` | P6-11 手順3 | ライブデーモンで名前確認 |
-| ED-02f / ED-04 zebra-rs 読み戻し | P6-15 | OSPF/BGP/ポリシーがライブ読み戻し |
-| ED-02g / ED-05 zebra-rs apt | P6-14 | apt がピン版数を単独導入 |
-| ED-02h Edge Ansible 通し | P6-01（再実行）、P6-21 | 現行ツリー収束＋teardown 記録 |
-| ML-01 プラグイン実トラフィック | P6-08、P6-09 | 転送／カウンタ／フェイルオーバ／品質を観測 |
-| ML-04 単一 Mutex | P6-10 | 測定表を記録。条件次第で閉じる／残す |
-| AG-09 トレース | P6-16 | **本実行単独では閉じない**——手順採取済み、verb 実装＋再テスト必要 |
-| AG-09 zebra-rs BGP | P6-15 手順3 | **本実行単独では閉じない**——表面採取済み、実装必要 |
-| OP-03 aikonlee Ansible | P6-20 手順2 | setup-26.04＋teardown がライブ |
-| OP-04 Edge teardown | P6-21 | teardown ライブ記録 |
-| OP-09 ライブアップグレード | P6-19 | アップグレード＋ロールバック訓練がライブ（ホスト OS 半分は開いたまま） |
-| 管理 Ansible 実走（BE-05 付録残件） | P6-20 手順1 | setup ライブ＋assert 証明 |
+| ED-02a.1 kernel トラフィック一式 | P6-03c、P6-04c、P6-05c、P6-05d、P6-06c、P6-07c、P6-12a〜f、P6-13a、P6-13b | 転送/NAT/firewall/IPv6/両トンネル形式/LAN-NAT/QoS/strongSwan PSK＋証明書が kernel で全て合格 |
+| ED-02a.2 VPP+AF-XDP 一式 | P6-03b、P6-04b、P6-05b、P6-06b、P6-07b、P6-13e | 同じ話題一式を VPP 形式・AF-XDP 接続で |
+| ED-02a.3 VPP+DPDK 一式 | P6-03a、P6-04a、P6-05a、P6-06a、P6-07a、P6-13d | 同じ話題一式を VPP 形式・DPDK 接続で |
+| ED-02a.4 cradle 一式 | P6-03d、P6-04d、P6-05e、P6-06d、P6-07d、P6-12g、P6-13c | ネイティブブリッジ＋開示付きハイブリッド形式がライブ合格 |
+| ED-02a.5 両端管理 | P6-05f、P6-08e | 登録済み2エッジ、鏡像適用、方向独立性 |
+| ED-02b.1 kernel multilink | P6-08c、P6-09c | 操舵、フェイルオーバ、品質再選択、IPv6、ECMP 形式記録 |
+| ED-02b.2 / ML-01a AF-XDP multilink | P6-08b、P6-09b | AF-XDP 接続で話題一式 |
+| ED-02b.3 / ML-01b DPDK multilink | P6-08a、P6-09a | DPDK 接続で話題一式 |
+| ED-02b.4 cradle multilink | P6-08d、P6-09d | **N/A**——cradle 操舵形式が無い（ED-08） |
+| ML-01c 両端方向 | P6-08e | ED-02a.5 と同じ |
+| ED-02c.1 DPDK バインド・VM NIC | P6-02a | バインドが再起動を生き延びる |
+| ED-02c.2 / OP-08b DPDK バインド・物理 NIC | P6-02b | ベアメタルで PMD/IOMMU/hugepages |
+| ED-02d.1 / ED-14a FRR カーネル FIB | P6-11a | 適用＋読み戻し＋隣接／セッション＋BGP verb がライブ |
+| ED-02d.2 / ED-14b FRR+AF-XDP | P6-11b | linux-cp 経路が VPP に見える（AF-XDP） |
+| ED-02d.3 / ED-14c FRR+DPDK | P6-11c | linux-cp 経路が VPP に見える（DPDK） |
+| ED-02e `FRR_NAME_PREFIX` | P6-11d | ライブデーモンで名前確認 |
+| ED-02f.1〜f.4 / ED-04a〜d zebra-rs 読み戻し | P6-15a〜d | kernel、AF-XDP、DPDK、cradle の**各々**で OSPF/BGP/policy/注記をライブ読み戻し |
+| ED-02g.1 / ED-05a zebra-rs apt | P6-14a | apt がピン版数 zebra-rs を単独導入 |
+| ED-02g.2 / ED-05b cradle-rs apt | P6-14b | apt がピン版数 cradle-rs を単独導入 |
+| ED-02h.1〜h.4 Edge Ansible 収束 | P6-01a〜d | 現行ツリーが**各**プレーン選択で収束＋冪等 |
+| ED-02i.1 Docker アドオン | P6-17 | ジョブ経路でライフサイクル |
+| ED-02i.2 ntopng agent 半分 | P6-18a | cli 注入ライフサイクル＋tap＋観測トラフィック |
+| ED-02i.3 ntopng 管理半分 | P6-18b | backend トリガー導入——現在 **blocked** |
+| ML-04a Mutex 計測（DPDK） | P6-10a | 測定表を記録。条件次第で閉じる／残す |
+| ML-04b Mutex（AF-XDP） | P6-10b | **N/A**——理由は登録簿 ML-04 |
+| AG-09a.1 トレース AF-XDP | P6-16a＋実装 | **本実行単独では閉じない**——手順の後、verb＋再テスト |
+| AG-09a.2 トレース DPDK | P6-16b＋実装 | **本実行単独では閉じない**——a.1 同様、DPDK 接続で |
+| AG-09b zebra-rs BGP verb | P6-15e＋実装 | **本実行単独では閉じない**——表面の後、verb＋再テスト |
+| OP-03a aikonlee setup-26.04 | P6-20b | 実地通し |
+| OP-03b aikonlee teardown | P6-20c | ライブ teardown が setup 生成物を除去 |
+| OP-04a Edge teardown（DPDK 導入） | P6-21a | teardown ライブ、NIC アンバインド |
+| OP-04b Edge teardown（非 DPDK 導入） | P6-21b | teardown ライブ、ホスト復元 |
+| OP-09a.1〜a.4 ライブアップグレード訓練 | P6-19a〜d | 4挙動全てライブ（ホスト OS 半分 OP-09b は開いたまま） |
+| 管理 Ansible 実走（BE-05 付録残件） | P6-20a | setup ライブ＋assert 証明＋登録＋冪等性 |
 
-設計として Phase 6 の対象外：BE-01（実 Turnstile キー必要）、
-ED-08（cradle multilink 操舵——表面が存在しない）、ED-09（SRv6
-変換範囲——要件必要）、ED-18（提案）、FE-01/AG-11/ML-06/OP-01/
-OP-05/OP-07/OP-08（判断、トリガー、または本ラボに無いハードウェア）。
-cradle プレーン自体は P6-12 の枠でスモーク実行でき
-（`edge_dataplane: cradle`、zebra-rs 必須）、初回ライブ挙動を記録
-できますが、ED-02 のプレーン範囲を縮小する以上に登録簿項目は
-閉じません。実行したら追加行として記録してください。
+親項目（ED-02、ML-01、ED-04、ED-05、ED-14、AG-09、OP-03、
+OP-04、OP-09）は、上表で自らに属する行全件が合格した時だけ
+閉じます。本表がチェックリストであり、部分合格の親は残存
+サブ項目で記録し、名指しなしの「縮小」とは記録しません。
+
+設計として Phase 6 の対象外：BE-01a/b（実 Turnstile キー必要）、
+ED-08a/b（cradle multilink 操舵——表面が存在しない）、
+ED-09a〜c（SRv6 変換範囲——要件必要）、ED-18a/b（代替・提案）、
+FE-01a/b、AG-11a/b、ML-06a/b、OP-01、OP-05a〜c、OP-07a〜e、
+OP-08a/c（判断、トリガー、または本ラボに無いハードウェア。
+OP-08b は ED-02c.2 として上表にあります）。cradle プレーンは
+もはや P6-12 枠内の任意スモークではありません。P6-12g と上記
+cradle サブ項目は ED-02a.4 の必須証拠で、各自のテンプレート行に
+記録します。
 
 ## 12. 単一 VM 版（network namespace）
 
@@ -802,9 +979,12 @@ network namespace になり、リンク劣化は別途のブリッジ VM では
 より数値の意味が変わる」と明記する場合を除き、そのまま有効です。
 
 単一 VM 版の実行は結果テンプレートにその旨を記録してください
-（VM 形状の行：「単一 VM netns 版、第12節」）。以下の登録簿への
-効果のいくつかは、まさに媒体の理由で「クローズ」ではなく
-「縮小」になるからです。
+（トポロジの行：「単一 VM netns 版、第12節」）。クローズ規律
+（第3節）下では、単一 VM 版実行は kernel（.1）と VPP+AF-XDP（.2）
+サブ項目を合格させられますが（媒体記録）、VPP+DPDK（.3）
+サブ項目、ED-02a.5/ML-01c（両端管理）、ED-02c.2（物理 NIC）、
+ML-04a（性能）は決して合格させられません。それらは単一 VM 版が
+全て成功した後も名指しで開いたままで、親項目は閉じません。
 
 ### 12.1 単一 VM 版で証明できること／できないこと
 
@@ -866,8 +1046,9 @@ edge1 の egress ポリシーであり、対向側は素のルーティングで
 または zebra-rs、strongSwan）。遠端として手で設定します。
 本版で証明できないのは*両端管理*の形です：1つの backend から
 鏡像設定を適用する2台の reflexion デバイス。合否基準が両
-エッジのポリシーに言及するテストは12.5節で適応され、登録簿
-への効果はそれに応じて縮小として記録します。
+エッジのポリシーに言及するテストは12.5節で適応されます。両端
+サブ項目（ED-02a.5、ML-01c、P6-05f、P6-08e）は単一 VM 版実行後も
+開いたままで、残存として名指しします。
 
 トラフィックツール（1.4節）は namespace 内で実行します：
 `iperf3 -s` は `p6-client2`、`iperf3 -c` とタイムスタンプ付き
@@ -974,37 +1155,41 @@ name book の投入経路自体が、このような実行で確認されるま�
 
 | テスト | 分類 | 本版での適応／基準の意味 |
 |---|---|---|
-| P6-01 構築 | 適応 | `phase6-netns.sh setup` が client/edge2 VM 構築を置換。登録デバイスは1台、対向は素の Linux（12.2）。ベースライン ping は `p6-client1` から。冪等性の脚：`setup` 再実行で重複なし。 |
-| P6-02 DPDK PMD | そのまま | プレーン切替前に VM の virtio NIC で実行。対向不要。バインド／再起動基準は不変。 |
-| P6-03 転送/NAT/firewall | 適応 | veth 上のカーネルプレーン（または VPP-af-xdp、12.1）。対向 namespace が遠側で、そこの tcpdump が NAT 送信元書き換えを証明。iperf3 レートは機能証拠のみ。DPDK 形式：ハードウェア。 |
+| P6-01 構築 | 適応 | `phase6-netns.sh setup` が client/edge2 VM 構築を置換。登録デバイスは1台、対向は素の Linux（12.2）。ベースライン ping は `p6-client1` から。冪等性の脚：`setup` 再実行で重複なし。プレーン選択収束サブ項目 P6-01b/c/d は VM 切替に伴いここで合格可能。P6-01a（FRR+DPDK 選択）は切替前に記録する導入状態。 |
+| P6-02 DPDK PMD | そのまま | P6-02a をプレーン切替前に VM の virtio NIC で実行。対向不要。バインド／再起動基準は不変。P6-02b（物理 NIC）はハードウェアに残る。 |
+| P6-03 転送/NAT/firewall | 適応 | **両形式とも必須サブ項目**：veth 上 kernel（P6-03c）**と** veth 上 VPP-af-xdp（P6-03b）。従来の「（または VPP-af-xdp）」は一方の合格を両方の代わりにできた。対向 namespace が遠側で、そこの tcpdump が NAT 送信元書き換えを証明。iperf3 レートは機能証拠のみ。DPDK 形式（P6-03a）：ハードウェア。cradle 形式（P6-03d）も同様に適応（veth 上 zebra-rs+cradle）。 |
 | P6-04 IPv6 転送 | 適応 | P6-03 と同様に `fd00:50::/64` → `fd00:60::/64`。 |
-| P6-05 トンネル | 適応 | トンネルは `p6-edge2` の素の Linux で終端（カーネル VXLAN/GRE または IPsec）。線形式 tcpdump は DPDK と違いホスト veth 端で可能。両端管理の形は未証明。登録簿への効果は縮小。 |
-| P6-06 LAN-NAT 1:1 | 適応、条件付き | VPP プレーン必須：veth 上の `vpp-af-xdp`。ピン版数ビルドで veth 上 AF_XDP が失敗する場合は本版では blocked。DPDK 形式はハードウェア。 |
-| P6-07 VPP QoS 部分集合 | 適応、条件付き | P6-06 と同様。ポリサキャップは観測された無整形 veth レートより低く（12.4）設定しないと脚は VM を測る。 |
-| P6-08 multilink 転送 | 適応、条件付き | `p6-wan-a`/`p6-wan-b` 上の VPP-af-xdp。カウンタと egress がポリシーに従う基準は不変。負荷分散の分割は機能証拠のみ。逆方向独立性の脚は対向の素のルーティングに縮小——縮小として記録。 |
-| P6-09 フェイルオーバ/品質 | 適応 | キャリアダウン＝`carrier wan-a down`。品質再選択は `netem wan-a delay400`——劣化 VM 待ちで**blocked ではなくなります**。中断時間は意味を持ちます。IPv6 とポリシー毎オーバーライド脚は記載どおり。 |
+| P6-05 トンネル | 適応 | トンネルは `p6-edge2` の素の Linux で終端（カーネル VXLAN/GRE または IPsec）。線形式 tcpdump は DPDK と違いホスト veth 端で可能。P6-05b/c/d/e はここで合格可能。P6-05a（DPDK）はハードウェア、P6-05f（両端管理、ED-02a.5）は本版では合格不可。 |
+| P6-06 LAN-NAT 1:1 | 適応、条件付き | P6-06b は VPP プレーン必須：veth 上の `vpp-af-xdp`。ピン版数ビルドで veth 上 AF_XDP が失敗する場合は本版では blocked。P6-06c（kernel nft）と P6-06d（cradle）は本版に固有。P6-06a（DPDK）はハードウェア。 |
+| P6-07 VPP QoS 部分集合 | 適応、条件付き | P6-07b は P6-06b と同様。P6-07c/d（tc HTB）は固有。P6-07a（DPDK）はハードウェア。ポリサキャップは観測された無整形 veth レートより低く（12.4）設定しないと脚は VM を測る。 |
+| P6-08 multilink 転送 | 適応、条件付き | `p6-wan-a`/`p6-wan-b` 上の VPP-af-xdp（P6-08b）。カウンタと egress がポリシーに従う基準は不変。負荷分散の分割は機能証拠のみ。kernel 形式 P6-08c も同様に適応。逆方向独立性（P6-08e／ML-01c）は対向が素のルーティングのためここでは合格不可で、P6-08a（DPDK）はハードウェア。 |
+| P6-09 フェイルオーバ/品質 | 適応 | キャリアダウン＝`carrier wan-a down`。品質再選択は `netem wan-a delay400`——劣化 VM 待ちで**blocked ではなくなります**。P6-09b（AF-XDP）と P6-09c（kernel）はここで合格可能。P6-09a（DPDK）はハードウェア。中断時間は意味を持ちます。IPv6 とポリシー毎オーバーライド脚は各サブ項目内で記載どおり。 |
 | P6-10 スループット/Mutex | ハードウェア | 観測は記録可能だが、veth/CPU の律速が先に来る。ML-04 は単一 VM 版の数値では閉じない。 |
-| P6-11 FRR ライブ | 適応 | edge1 の FRR、`p6-edge2` の対向 FRR で OSPF/BGP 隣接。読み戻しと名前プレフィックス脚は不変。linux-cp で VPP へ入る脚は VPP プレーン必須（P6-06 と同様に条件付き）。カーネル FIB 脚は単独で成立。 |
-| P6-12 カーネルプレーン | 適応 | 本版に固有：veth 上のトンネル/NAT/nft/tc HTB/`ip rule` 操舵。再操舵は `carrier` で計時。手順はそれ以外記載どおり。 |
-| P6-13 strongSwan IKEv2 | 適応 | `p6-edge2` の対向 strongSwan。ESP tcpdump はホスト veth 端。VPP ikev2 脚は P6-06 と同様に条件付き。 |
-| P6-14 zebra-rs apt | そのまま | VM 自体で、先にスナップショット。対向不要。 |
-| P6-15 zebra-rs 読み戻し | 適応 | edge1 の zebra-rs、`p6-edge2` の対向デーモン。読み戻し／注記／BGP 表面脚は不変。AG-09 は依然表面のみ。 |
-| P6-16 VPP トレース | 適応、条件付き | veth トラフィックのある af-xdp VPP でトレース手順。依然表面採取のみで AG-09 は閉じない。 |
+| P6-11 FRR ライブ | 適応 | edge1 の FRR、`p6-edge2` の対向 FRR で OSPF/BGP 隣接。読み戻しと名前プレフィックス脚は不変。P6-11a（カーネル FIB）と P6-11d はここで合格可能。linux-cp で VPP へ入る脚は af-xdp プレーンでのみ P6-11b を合格させ（P6-06 と同様に条件付き）、P6-11c（DPDK 接続）はハードウェアに残る。カーネル FIB 脚単独の合格は ED-02d も ED-14 も閉じない。 |
+| P6-12 カーネルプレーン | 適応 | 本版に固有：veth 上の P6-12a〜f（トンネル/NAT/nft/tc HTB/`ip rule` 操舵/IPv6/LAN-NAT/品質）。再操舵は `carrier` で計時。P6-12g（cradle 繰り返し）も veth 上で同様に適応。手順はそれ以外記載どおり。 |
+| P6-13 strongSwan IKEv2 | 適応 | `p6-edge2` の対向 strongSwan。ESP tcpdump はホスト veth 端。P6-13a/b/c はここで合格可能。VPP ikev2 脚 P6-13e は P6-06b と同様に条件付き。P6-13d（DPDK）はハードウェア。 |
+| P6-14 zebra-rs apt | そのまま | P6-14a と P6-14b を VM 自体で、先にスナップショット。対向不要。 |
+| P6-15 zebra-rs 読み戻し | 適応 | edge1 の zebra-rs、`p6-edge2` の対向デーモン。読み戻し／注記／BGP 表面脚は不変。P6-15a（kernel）、P6-15b（AF-XDP、P6-06b と同様に条件付き）、P6-15d（cradle）、P6-15e はここで合格可能。P6-15c（DPDK）はハードウェア。AG-09 は依然表面のみ。 |
+| P6-16 VPP トレース | 適応、条件付き | P6-16a トレース手順を veth トラフィックのある af-xdp VPP で。P6-16b（DPDK）はハードウェア。依然表面採取のみで AG-09 は閉じない。 |
 | P6-17 Docker アドオン | そのまま | VM 上の Docker。機能スモークは `p6-client1` の LAN アドレスへ到達。 |
-| P6-18 ntopng アドオン | 適応 | ホスト常駐形式は記載どおり。tap は `p6-lan1` セグメントを観測。backend 半分のブロッカーは不変。 |
+| P6-18 ntopng アドオン | 適応 | P6-18a ホスト常駐形式は記載どおり。tap は `p6-lan1` セグメントを観測。P6-18b backend 半分のブロッカーは不変。 |
 | P6-19 アップグレード訓練 | そのまま | VM 上で。ping 中断は `p6-client1` から測定。 |
-| P6-20 Ansible 実走 | 適応、条件付き | 新規 VM 無し：可能なら systemd コンテナで、無ければスナップショットを挟んで本 VM 上で逐次実行。systemd の無いコンテナはユニット挙動を証明できない——どちらの形式で実行したか記録し、逐次形式しか可能でなかった場合、新規ホストの側面は開いたまま。 |
-| P6-21 Edge teardown | そのまま | VM 上で、最後に、先にスナップショット。namespace ラボも撤去し両方記録。 |
+| P6-20 Ansible 実走 | 適応、条件付き | 新規 VM 無し：可能なら systemd コンテナで、無ければスナップショットを挟んで本 VM 上で逐次実行。systemd の無いコンテナはユニット挙動を証明できない——どちらの形式で実行したか記録し、逐次／コンテナ形式しか可能でなかった場合、P6-20a/b/c は部分証拠として記録し、新規ホストの側面でサブ項目は開いたまま。 |
+| P6-21 Edge teardown | そのまま | VM 上で、最後に、先にスナップショット。namespace ラボも撤去し両方記録。P6-21a/P6-21b のどちらを合格させるかは撤去した導入形式次第で、他方は残る。 |
 
 ### 12.6 単一 VM 版結果の記録
 
 実行ヘッダに単一 VM 版である旨を記して第9節テンプレートを
-使い、登録簿への効果は媒体が支える強さで書きます。例：
-「ED-02a カーネルプレーン脚をクローズ（単一 VM netns 版）。
-DPDK 脚は残存」「ML-01 の転送／カウンタ／フェイルオーバ／品質を
-veth 上 vpp-af-xdp でクローズ。性能は ML-04／ハードウェアに
-残存」「P6-09 品質再選択は netem で blocked 解除され合格」。
-単一 VM 版の合格がスループット、PMD、ベアメタルの主張を
-格上げすることは決してなく、互換マトリクスの検証境界の文言は
-主張に媒体を付けたままにしなければなりません（「ハード
-ウェアで検証済み」ではなく「単一 VM 内 veth 上で検証済み」）。
+サブ項目毎1行で使い、登録簿への効果はサブ項目粒度で書きます。
+例：「ED-02a.1 合格（単一 VM netns 版）。ED-02 は a.2〜a.5 で
+開いたまま」「ML-01a が veth 上 vpp-af-xdp で合格。ML-01 は
+ML-01b（DPDK）と ML-01c（両端）で開いたまま。性能は
+ML-04a／ハードウェアに残存」「P6-09b 品質再選択が netem で
+blocked 解除され合格。P6-09a は残存」。パッチ83以前の例
+（「ML-01 の……を veth 上 vpp-af-xdp でクローズ」）は、まさに
+クローズ規律が禁じる単一変種クローズです。単一 VM 版の合格が
+スループット、PMD、ベアメタルの主張を格上げすることは決して
+なく、互換マトリクスの検証境界の文言は主張に媒体を付けたままに
+しなければならず（「ハードウェアで検証済み」ではなく「単一 VM 内
+veth 上で検証済み」）、動かすのは合格したサブ項目のマトリクス
+セルだけです。

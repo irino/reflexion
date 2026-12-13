@@ -12,9 +12,9 @@ registration — is recorded in
 runbook is the ordered procedure set that closes the
 real-machine-pending entries in [open-items.md](open-items.md),
 written so a run produces evidence that can be recorded without
-archaeology: every test names the register item(s) it closes or
-narrows, its pass/fail criteria, and the exact evidence to
-capture.
+archaeology: every test names the register sub-entries it can
+pass, its pass/fail criteria per required variant, and the
+exact evidence to capture.
 
 Status at this writing: **prepared, not yet run.** No result in
 this document is a claim; the results template in section 9 is
@@ -25,7 +25,7 @@ the existing edge VM is available, the other machines become
 network namespaces inside it and everything except the DPDK
 path (and performance numbers) can still be exercised there.
 
-Two honesty rules govern the whole runbook:
+Three honesty rules govern the whole runbook:
 
 - A test that cannot be executed as designed (a missing peer, an
   unimplemented verb, a tool that does not exist) is recorded as
@@ -34,6 +34,19 @@ Two honesty rules govern the whole runbook:
 - Where the implementation is known not to exist yet, the
   procedure says so and limits itself to capturing the surface a
   future implementation needs (P6-15 and P6-16 are the two cases).
+- **No item closes on a subset of its required variants**
+  (patch 83, maintainer instruction 2026-12-13). Where closure
+  requires several data-plane variants (kernel, VPP+AF-XDP,
+  VPP+DPDK, cradle), control-plane forms (FRR, zebra-rs) or
+  other forms, the test and the register item carry lettered
+  sub-entries — one per required variant, each with its own
+  pass state — and the parent closes only when every required
+  sub-entry has passed. In particular, passing the kernel path
+  never closes an item that also requires the DPDK/VPP path,
+  and passing VPP+AF-XDP (including over veth in the single-VM
+  variant) never closes the VPP+DPDK requirement. A variant
+  that is genuinely not applicable is marked N/A with its
+  reason in the sub-entry list, never silently dropped.
 
 ## 1. Topology and addressing plan
 
@@ -213,10 +226,38 @@ counter before/after pairs). Counter evidence is always a
 **pair**: capture counters, run the traffic, capture again —
 a single snapshot proves nothing about movement.
 
-Results are recorded in the template in section 9, one row per
-test, and from there into the register and compatibility doc
-(section 10). Raw bundles are kept with the run's records, not
-committed to this repository.
+Results are recorded in the template in section 9, **one row
+per sub-entry** (not one row per test), and from there into the
+register and compatibility doc (section 10). Raw bundles are
+kept with the run's records, not committed to this repository.
+
+**Closure discipline (patch 83).** Every test below lists its
+**Sub-entries**: the required variants, each mapped to the
+register sub-entry it passes. The procedure as written is
+usually spelled out for one variant (the block's plane); unless
+a leg says otherwise, the same procedure and pass criteria are
+repeated for every required sub-entry, with the plane selection
+changed and an evidence bundle captured per sub-entry. All
+topical legs of a test are required within each variant — a
+variant does not pass on the legs that happened to be run.
+Recording rules:
+
+- A sub-entry's outcome is pass / fail / blocked / N/A (with
+  reason). "Partially passed" is not an outcome: the legs that
+  passed are recorded in the measurements column, the sub-entry
+  stays open, and the missing legs are named.
+- The register effect column names sub-entries ("ED-02a.1
+  passed; ED-02 remains open on a.2–a.5"), never the parent
+  alone, unless every required sub-entry of that parent has
+  now passed and the parent genuinely closes.
+- The medium is part of the result: a sub-entry passed in the
+  single-VM netns variant is recorded as such, and a pass on
+  one medium/attachment is never transcribed as a pass on
+  another (kernel ≠ AF-XDP ≠ DPDK ≠ cradle; netns peer ≠
+  managed second edge; VM NIC ≠ physical NIC).
+- Alternatives are the only exception, and only where the
+  register says so (ED-18, OP-01): one alternative done plus
+  the other recorded superseded/N/A by decision.
 
 ## 4. Preparation
 
@@ -225,6 +266,14 @@ committed to this repository.
 - **Items:** none directly; precondition for all. Partially
   discharges ED-02h (Edge Ansible full run on a real 26.04 VM —
   first run 2026-12-05; this re-run records the current tree).
+- **Sub-entries (patch 83):** **P6-01a** FRR + VPP+DPDK
+  bring-up as written (passes ED-02h.1); **P6-01b** kernel-plane
+  convergence (ED-02h.2, executed at the section 6 plane
+  switch); **P6-01c** VPP+AF-XDP convergence (ED-02h.3);
+  **P6-01d** zebra-rs + cradle convergence (ED-02h.4, at the
+  section 7 switch). Each requires playbook convergence +
+  idempotence + agent apply on that selection; convergence on
+  one selection passes only its own sub-entry.
 - **Procedure:**
   1. Build `client1`, `edge2`, `client2` per section 1.1/1.2;
      set client static addressing and gateways (section 1.3);
@@ -258,6 +307,12 @@ committed to this repository.
 ### P6-02 — DPDK PMD binding
 
 - **Items:** ED-02c.
+- **Sub-entries (patch 83):** **P6-02a** DPDK binding on VM
+  (virtio) NICs as written (ED-02c.1); **P6-02b** binding on
+  physical NICs (ED-02c.2 / OP-08b — baremetal host, outside
+  this lab's VM topology). P6-02a passing does not pass
+  P6-02b; the previous "real/VM NIC" wording let either close
+  ED-02c.
 - **Procedure:** On `edge1`/`edge2`: `lspci -k` for the three
   data NICs; `vppctl show hardware-interfaces`;
   `vppctl show interface`; `grep HugePages /proc/meminfo`;
@@ -273,6 +328,13 @@ committed to this repository.
 ### P6-03 — LAN client traffic: forwarding, NAT, firewall
 
 - **Items:** ED-02a (forwarding/NAT half).
+- **Sub-entries (patch 83):** **P6-03a** VPP+DPDK as written;
+  **P6-03b** VPP+AF-XDP (repeat); **P6-03c** kernel (executed
+  as P6-12 leg 2); **P6-03d** cradle (repeat with
+  zebra-rs + cradle; NAT/firewall in the disclosed
+  kernel-hybrid form). Together with P6-04–P6-07, P6-12 and
+  P6-13 these pass ED-02a.1–a.4 respectively; no single plane's
+  pass closes ED-02a.
 - **Procedure:**
   1. DIA configuration: `client1` → `client2`'s LAN via WAN-A
      routed (no tunnel), with LAN NAT (masquerade) on `edge1`.
@@ -298,6 +360,11 @@ committed to this repository.
 ### P6-04 — IPv6 forwarding
 
 - **Items:** ED-02a (IPv6 half).
+- **Sub-entries (patch 83):** **P6-04a** VPP+DPDK as written;
+  **P6-04b** VPP+AF-XDP; **P6-04c** kernel (P6-12 leg 5 — this
+  leg did not exist before patch 83, so kernel IPv6 forwarding
+  had no test); **P6-04d** cradle. IPv6 forwarding must pass
+  on every plane, not only the DPDK block's.
 - **Procedure:** Repeat P6-03 leg 1 over IPv6
   (`fd00:50::10` → `fd00:60::10`): ping6, iperf3 `-6`.
   `vppctl show ip6 fib` on both edges before/after.
@@ -310,13 +377,24 @@ committed to this repository.
 ### P6-05 — Tunnel traffic
 
 - **Items:** ED-02a (tunnel half).
+- **Sub-entries (patch 83):** **P6-05a** VPP+DPDK tunnel as
+  written; **P6-05b** VPP+AF-XDP; **P6-05c** kernel VXLAN
+  (P6-12 leg 1); **P6-05d** kernel GRE+xfrm (P6-12 leg 1 —
+  previously "if configured", i.e. skippable while ED-02a
+  closed; both kernel tunnel forms are required);
+  **P6-05e** cradle hybrid tunnel form; **P6-05f**
+  managed-both-ends tunnel (two registered edges; ED-02a.5).
+  The IPv6-in-tunnel answer is recorded per sub-entry: a form
+  that does not carry v6 is a recorded limitation of that
+  sub-entry, not a silent omission.
 - **Procedure:**
   1. Configure a tunnel `edge1`↔`edge2` over WAN-A through the
      management workflow (the tunnel type the current
      configuration model defaults to; record which). Route
      `lan1`↔`lan2` through it.
-  2. iperf3 + ping both directions, v4; then v6 if the tunnel
-     form carries it (record the answer either way).
+  2. iperf3 + ping both directions, v4; then v6 — if the tunnel
+     form does not carry v6, record that as a limitation of
+     this sub-entry (it does not silently drop the leg).
   3. Verify encapsulation is real: on the kernel side there is
      nothing to tcpdump on a DPDK NIC, so verify by counter
      accounting — tunnel interface counters on both edges move
@@ -336,6 +414,11 @@ committed to this repository.
 
 - **Items:** ED-02a (LAN-NAT leg; the plugin half of ED-03's
   resolution).
+- **Sub-entries (patch 83):** **P6-06a** LAN-NAT plugin on
+  VPP+DPDK as written; **P6-06b** plugin on VPP+AF-XDP;
+  **P6-06c** kernel nftables 1:1 (P6-12 leg 5 — previously
+  untested: P6-12's NAT leg was masquerade only);
+  **P6-06d** cradle nftables hybrid 1:1.
 - **Procedure:**
   1. Configure a LAN-NAT 1:1 mapping for `client1`
      (`192.168.50.10` ↔ a WAN-side address) through the
@@ -363,6 +446,13 @@ committed to this repository.
   hierarchical scheduling is counted-and-disclosed, not applied,
   on VPP planes (compatibility doc) — this test must not be
   recorded as verifying it.
+- **Sub-entries (patch 83):** **P6-07a** VPP QoS applied
+  subset on VPP+DPDK as written; **P6-07b** same on VPP+AF-XDP;
+  **P6-07c** kernel tc HTB (P6-12 leg 3); **P6-07d** cradle
+  tc HTB. VPP outbound hierarchical scheduling remains
+  disclosed-not-applied on a/b — it is not a passable leg on
+  the VPP planes (ED-18 is the proposal), and a/b passing must
+  not be recorded as egress scheduling verified.
 - **Procedure:**
   1. Application identification + QoS policy classifying the
      iperf3 flow; apply. Confirm the plan notes count the
@@ -382,6 +472,17 @@ committed to this repository.
 
 - **Items:** ML-01 (forwarding/counters/enforcement direction),
   ED-02b.
+- **Sub-entries (patch 83):** **P6-08a** plugin forwarding/
+  counters on VPP+DPDK as written (ML-01b / ED-02b.3 topical
+  set with P6-09a); **P6-08b** plugin on VPP+AF-XDP (ML-01a /
+  ED-02b.2); **P6-08c** kernel steering form (P6-12 leg 4;
+  ED-02b.1 — load balancing in ECMP form, recorded as such);
+  **P6-08d** cradle — **N/A, with reason**: no cradle
+  multilink steering form exists (ED-08; ED-02b.4);
+  **P6-08e** managed-both-ends direction independence (leg 4
+  with two registered edges; ML-01c / ED-02a.5). The
+  load-balancing leg (5) is required within a, b and c (in
+  each form's semantics), not an optional variant.
 - **Procedure:**
   1. Both WANs up. Path labels on both tunnel/DIA paths;
      path-selection policy for the `lan2` destination with a
@@ -409,6 +510,16 @@ committed to this repository.
 
 - **Items:** ML-01 (failover/quality), ED-02b, ML-04
   (observation leg — see P6-10).
+- **Sub-entries (patch 83):** **P6-09a** failover / quality
+  re-selection / IPv6 / per-policy overrides on VPP+DPDK as
+  written; **P6-09b** same set on VPP+AF-XDP; **P6-09c**
+  kernel steering failover **and quality re-selection**
+  (P6-12 leg 6 — previously only cable-disconnect re-steering
+  was tested on kernel, so kernel quality re-selection had no
+  leg); **P6-09d** cradle — **N/A, with reason** as P6-08d.
+  All four topical legs are required within a and within b;
+  e.g. carrier-down passing without the quality leg leaves
+  that sub-entry open.
 - **Procedure:**
   1. **Carrier-down failover, timed.** Continuous timestamped
      ping client1→client2 (`ping -D -i 0.2`) plus a long
@@ -458,6 +569,13 @@ committed to this repository.
 - **Items:** ML-04 (observation only — the item closes or
   stays open on whether contention is visible, per its own
   unblock condition).
+- **Sub-entries (patch 83):** **P6-10a** measurement on
+  VPP+DPDK (ML-04a, the only sub-entry that can close or
+  sustain ML-04); **P6-10b** VPP+AF-XDP — **N/A, with reason**
+  (register ML-04: common plugin frame path, DPDK bound
+  covers the lower-ceiling form). Kernel/cradle N/A (no
+  plugin). Numbers from any other attachment or medium
+  (AF-XDP, netns veth) are observations, not ML-04 evidence.
 - **Procedure:** During P6-08/P6-09 traffic, run iperf3 at
   increasing parallel-stream counts and packet sizes (UDP,
   small packets for pps pressure: `iperf3 -u -l 256 -b 0`).
@@ -479,6 +597,15 @@ committed to this repository.
 ### P6-11 — FRR live daemon behaviour
 
 - **Items:** ED-14, ED-02d, ED-02e.
+- **Sub-entries (patch 83):** **P6-11a** FRR live apply +
+  readback + adjacency/session + BGP read verb, kernel FIB
+  (ED-02d.1 / ED-14a); **P6-11b** FRR + VPP+AF-XDP linux-cp
+  leg (ED-02d.2 / ED-14b); **P6-11c** FRR + VPP+DPDK linux-cp
+  leg (ED-02d.3 / ED-14c); **P6-11d** `FRR_NAME_PREFIX` check
+  (ED-02e, leg 3); **P6-11e** FRR + cradle — **N/A, with
+  reason**: cradle requires zebra-rs. The BGP read verb's
+  zebra-rs form is P6-15e / AG-09b, not this test; FRR passing
+  it does not close AG-09.
 - **Procedure:**
   1. With the FRR plane applied (OSPF between the edges over
      WAN-A plus a static route), on `edge1`:
@@ -487,7 +614,9 @@ committed to this repository.
      `vtysh -c 'show ip route'`; confirm the generated
      configuration is what the daemons run, the OSPF adjacency
      is Full, and routes are installed in the kernel FIB and
-     visible in VPP (`vppctl show ip fib` — the linux-cp path).
+     visible in VPP (`vppctl show ip fib` — the linux-cp path; this leg is
+     P6-11b or P6-11c depending on attachment, and both
+     attachments are required sub-entries).
   2. Change the configuration through the management workflow
      (add/remove a static route, change an OSPF parameter);
      apply; read back again — the running config must track
@@ -516,8 +645,20 @@ re-run, agent `--dataplane kernel`, full sync on plane change
 
 ### P6-12 — Kernel plane: tunnels, NAT/firewall, tc HTB, multilink steering
 
-- **Items:** ED-02a kernel-plane legs (the compatibility matrix
-  marks kernel rendering verified, live behaviour ED-02).
+- **Items:** ED-02a.1 / ED-02b.1 kernel-plane legs and, in
+  leg 7, ED-02a.4 cradle (the compatibility matrix marks
+  kernel rendering verified, live behaviour ED-02).
+- **Sub-entries (patch 83):** **P6-12a** kernel tunnels
+  (VXLAN and GRE+xfrm, leg 1); **P6-12b** kernel NAT/firewall
+  (leg 2); **P6-12c** kernel tc HTB QoS (leg 3); **P6-12d**
+  kernel multilink steering (leg 4); **P6-12e** kernel IPv6
+  forwarding + LAN-NAT 1:1 (leg 5, new in patch 83);
+  **P6-12f** kernel quality-driven re-selection (leg 6, new);
+  **P6-12g** cradle repeat of the applicable legs (leg 7 —
+  previously an optional smoke that closed nothing; now the
+  required ED-02a.4 / ED-02b.4-N/A evidence run). Passing
+  P6-12a–f passes the kernel sub-entries only; it says
+  nothing about the VPP planes, and vice versa.
 - **Procedure:**
   1. **Tunnels + wire format.** VXLAN (and GRE+xfrm if
      configured) tunnel edge1↔edge2; traffic client1↔client2;
@@ -540,25 +681,50 @@ re-run, agent `--dataplane kernel`, full sync on plane change
      with timed ping as in P6-09; load-balancing group renders
      as ECMP (record the flow-hash split, the disclosed
      semantic difference).
+  5. **IPv6 + LAN-NAT 1:1 (patch 83).** Repeat P6-04 over the
+     kernel plane (ping6/iperf3 `-6`, kernel FIB captures) and
+     P6-06's 1:1 mapping in nftables form (both directions,
+     delete converges to empty).
+  6. **Quality-driven re-selection (patch 83).** As P6-09
+     leg 2 (impairment on WAN-A), traffic must re-steer to
+     WAN-B by eligibility, not only on carrier loss; IPv6
+     steering likewise.
+  7. **Cradle repeat (patch 83).** Switch to
+     `edge_dataplane: cradle` (zebra-rs control) and repeat
+     legs 1–6 in cradle form: native bridge forwarding,
+     hybrid tunnels/firewall/LAN-NAT, tc HTB, IPv6. Multilink
+     steering is recorded N/A (ED-08), not attempted-and-
+     failed. This leg is required evidence for ED-02a.4, not
+     an optional smoke.
 - **Pass:** each leg behaves as its VPP counterpart did, with
   the two disclosed differences (ECMP flow hashing, wan-rx
   counted-not-applied) observed as documented, not as
-  surprises.
+  surprises. Each sub-entry P6-12a–g passes or fails on its
+  own legs.
 - **Evidence:** tcpdump encapsulation excerpt, nft/tc/ip-rule
   captures, iperf3 JSON, timed ping log for re-steering.
 
 ### P6-13 — strongSwan IKEv2 negotiation
 
-- **Items:** ED-02 (IKEv2 leg; compatibility doc: no live
-  26.04 negotiation run yet).
+- **Items:** ED-02a IKEv2 legs per plane (compatibility doc:
+  no live 26.04 negotiation run yet).
+- **Sub-entries (patch 83):** **P6-13a** strongSwan PSK form,
+  kernel plane; **P6-13b** strongSwan certificate form, kernel
+  plane (previously "if time permits" — a PSK pass could
+  close the IKEv2 leg with the certificate form untested;
+  both are required); **P6-13c** strongSwan on cradle (same
+  rendering, cradle forwarding path); **P6-13d** VPP ikev2
+  plugin on VPP+DPDK (step 4); **P6-13e** VPP ikev2 on
+  VPP+AF-XDP. "Both forms" in the pass criteria means all
+  five sub-entries, not one kernel form plus one VPP form.
 - **Precondition:** `edge_strongswan: true` on both edges,
   kernel (or cradle) plane — strongSwan is the kernel-family
   IKEv2 form; the VPP plane's ikev2 plugin is a separate leg
   (step 4).
 - **Procedure:**
   1. IPsec peer configured through the management workflow
-     (PSK form first; certificate form if time permits — record
-     which). Apply.
+     (PSK form for P6-13a, certificate form for P6-13b — both
+     required, in that order). Apply.
   2. `swanctl --list-conns` shows the rendered connection
      (`/etc/swanctl/conf.d/reflexion.conf`, mode 0600);
      `swanctl --list-sas` shows IKE SA established and CHILD SA
@@ -590,11 +756,15 @@ Snapshot point (c) first.
 ### P6-14 — zebra-rs apt install end to end
 
 - **Items:** ED-05, ED-02g.
+- **Sub-entries (patch 83):** **P6-14a** zebra-rs package by
+  apt (ED-05a / ED-02g.1); **P6-14b** cradle-rs package by apt
+  (ED-05b / ED-02g.2 — required, no longer conditional on the
+  cradle plane being selected for other tests).
 - **Procedure:** On a fresh edge VM (or `edge2` reverted to a
   pre-zebra snapshot): run the Edge Ansible with
   `edge_control_plane: zebrars`. The playbook's keyring +
-  deb822 + pin flow must fetch zebra-rs `26.12.1` (and
-  cradle-rs `1.1.10` if the cradle plane is selected) from the
+  deb822 + pin flow must fetch zebra-rs `26.12.1` and
+  cradle-rs `1.1.10` (both required sub-entries, patch 83) from the
   project's apt repository through apt itself — no manually
   downloaded `.deb`s. `apt-cache policy zebra-rs cradle-rs`
   afterwards; confirm the pin holds against `apt-get upgrade
@@ -608,6 +778,15 @@ Snapshot point (c) first.
 
 - **Items:** ED-04, ED-02f; AG-09 (zebra-rs BGP half —
   surface capture only, see below).
+- **Sub-entries (patch 83):** **P6-15a** zebra-rs readback
+  set (OSPF, BGP, prefix/policy, dropped-knob notes) on
+  kernel (ED-04a / ED-02f.1); **P6-15b** same set zebra-rs +
+  VPP+AF-XDP (ED-04b / ED-02f.2); **P6-15c** zebra-rs +
+  VPP+DPDK (ED-04c / ED-02f.3); **P6-15d** zebra-rs + cradle
+  (ED-04d / ED-02f.4); **P6-15e** AG-09 BGP read-surface
+  capture (step 3 — passes no register sub-entry by itself).
+  This test previously named no data plane, so any single
+  combination could have closed ED-04.
 - **Procedure:**
   1. Agent on `--plane zebrars`. Apply, in sequence, through
      the management workflow: static route (known-good
@@ -639,6 +818,12 @@ Snapshot point (c) first.
 ### P6-16 — VPP packet traces: sequence verification
 
 - **Items:** AG-09 (trace half — sequence capture only).
+- **Sub-entries (patch 83):** **P6-16a** trace sequence on
+  VPP+AF-XDP; **P6-16b** trace sequence on VPP+DPDK (node
+  names/input arc differ by attachment). Both are surface
+  capture for AG-09a.1/a.2; neither passes its register
+  sub-entry until the verb is implemented and re-tested on
+  that attachment.
 - **Reality check:** `get-device-packet-traces` on a VPP plane
   currently answers `err("packet traces not implemented")` by
   design; a real implementation needs a live-verified
@@ -657,9 +842,10 @@ Snapshot point (c) first.
   frontend trace view currently surfaces the named error.
 - **Pass:** a working, recorded trace sequence with real
   output, or a recorded finding that the pinned build's trace
-  surface differs (with the transcript). AG-09's trace half
-  closes only after the verb is implemented on this evidence
-  and re-tested — not by this test alone.
+  surface differs (with the transcript). AG-09a.1/a.2 pass
+  only after the verb is implemented on this evidence and
+  re-tested on each attachment — not by this test alone, and
+  AG-09 also needs AG-09b.
 - **Evidence:** full vppctl transcript, trace output sample,
   frontend error capture.
 
@@ -667,8 +853,11 @@ Snapshot point (c) first.
 
 ### P6-17 — Docker addon live start (remotevpn form)
 
-- **Items:** ED-02 (applications leg; compatibility doc: real
-  Docker/ntopng startup is a real-host confirmation item).
+- **Items:** ED-02i.1 (compatibility doc: real Docker/ntopng
+  startup is a real-host confirmation item).
+- **Sub-entries (patch 83):** single form (ED-02i.1). The
+  host-resident form is P6-18 / ED-02i.2–i.3; P6-17 passing
+  does not narrow those.
 - **Precondition:** `edge_docker: true` on `edge1`.
 - **Procedure:** Install a container-form application through
   the management workflow (app store purchase / `add-app-install`
@@ -687,7 +876,13 @@ Snapshot point (c) first.
 
 ### P6-18 — ntopng host-resident addon
 
-- **Items:** ED-02 (applications leg).
+- **Items:** ED-02i.2 (agent half) and ED-02i.3
+  (management-triggered half, blocked).
+- **Sub-entries (patch 83):** **P6-18a** agent half,
+  cli-injected (ED-02i.2); **P6-18b** management-triggered
+  half (ED-02i.3 — blocked until a backend sends the job).
+  A cli-injected pass is P6-18a only and must not be recorded
+  as the applications leg closing.
 - **Precondition:** `edge_ntop: true` (PF_RING DKMS + ntopng
   maintained host-side by the playbook; the agent never
   apt-installs them). Note the Secure Boot / DKMS caveat from
@@ -718,6 +913,12 @@ Snapshot point (c) first.
 
 - **Items:** OP-09 (live-run half; host-OS upgrade remains
   open regardless).
+- **Sub-entries (patch 83):** **P6-19a** happy-path upgrade
+  (OP-09a.1); **P6-19b** checksum refusal (OP-09a.2);
+  **P6-19c** forced rollback (OP-09a.3); **P6-19d** downgrade
+  refusal (OP-09a.4). All four are required; host-OS upgrade
+  (OP-09b) is not in this test and OP-09 stays open on it
+  regardless of P6-19's outcome.
 - **Precondition:** a release tarball pair to upgrade between.
   Until the first tag exists (OP-07 remainder), build two
   versioned edge tarballs locally with
@@ -764,6 +965,12 @@ Snapshot point (c) first.
   the register's BE-05 appendix row (it is not OP-03 — OP-03 is
   the Node reference environment; the two are run together
   here because both want a fresh VM).
+- **Sub-entries (patch 83):** **P6-20a** management Ansible
+  live run (step 1; BE-05 appendix remainder — setup +
+  placeholder assert + registration + idempotence, all
+  required); **P6-20b** aikonlee `setup-26.04.yml` (OP-03a);
+  **P6-20c** aikonlee `teardown.yml` (OP-03b). No sub-entry's
+  pass substitutes for another's.
 - **Procedure:**
   1. On `mgmt` (fresh Ubuntu 26.04): run
      `ansible/management/setup.yml` end to end; backend service
@@ -787,6 +994,10 @@ Snapshot point (c) first.
 ### P6-21 — Edge teardown live run (last)
 
 - **Items:** OP-04.
+- **Sub-entries (patch 83):** **P6-21a** teardown after a
+  DPDK-bound install as written (OP-04a); **P6-21b** teardown
+  after a non-DPDK install — kernel / VPP+AF-XDP / cradle
+  (OP-04b). Recording only the DPDK form leaves OP-04 open.
 - **Precondition:** all other edge tests complete or explicitly
   abandoned; evidence copied off the VMs; snapshot point (e).
 - **Procedure:** `ansible-playbook -i inventory teardown.yml`
@@ -804,9 +1015,14 @@ Snapshot point (c) first.
 
 ## 9. Results-recording template
 
-One row per test per run. Copy this table into the run record
+One row per **sub-entry** per run (patch 83) — every required
+variant gets its own row, including N/A sub-entries (outcome
+pre-filled N/A with the reason, so the variant is visibly
+disposed of, not absent). Copy this table into the run record
 (a dated file kept with the evidence bundles); do not edit
-results into this runbook.
+results into this runbook. A run that executed only some
+sub-entries leaves the others blank/blocked; blank never
+means passed.
 
 Run header (once per run):
 
@@ -816,33 +1032,117 @@ Run header (once per run):
 | reflexion commit (agent/backend built from) | |
 | reflexion version / protocol / golden-master revision | `0.1.0` / `6.5.1` / `6.5.1-reflexion.1` (update if changed) |
 | Pins observed | VPP / FRR / zebra-rs / cradle-rs versions as installed |
+| Topology / medium | multi-VM, or single-VM netns variant (section 12) |
 | VM shapes | vCPU/RAM per machine, VirtualBox version |
 | Snapshot names taken | |
 
-Per test:
+Per sub-entry:
 
-| Test | Date | Plane (control × data) | Outcome (pass / fail / blocked) | Key measurements | Evidence bundle(s) | Register effect |
+| Sub-entry | Date | Plane (control × data) / form | Outcome (pass / fail / blocked / N/A) | Key measurements | Evidence bundle(s) | Register effect |
 |---|---|---|---|---|---|---|
-| P6-01 | | | | | | |
-| P6-02 | | | | | | |
-| … | | | | | | |
+| P6-01a | | FRR × VPP+DPDK | | | | |
+| P6-01b | | FRR × kernel | | | | |
+| P6-01c | | FRR × VPP+AF-XDP | | | | |
+| P6-01d | | zebra-rs × cradle | | | | |
+| P6-02a | | VPP+DPDK, VM NIC | | | | |
+| P6-02b | | VPP+DPDK, physical NIC | | | | |
+| P6-03a | | FRR × VPP+DPDK | | | | |
+| P6-03b | | FRR × VPP+AF-XDP | | | | |
+| P6-03c | | FRR × kernel | | | | |
+| P6-03d | | zebra-rs × cradle | | | | |
+| P6-04a | | FRR × VPP+DPDK | | | | |
+| P6-04b | | FRR × VPP+AF-XDP | | | | |
+| P6-04c | | FRR × kernel | | | | |
+| P6-04d | | zebra-rs × cradle | | | | |
+| P6-05a | | FRR × VPP+DPDK | | | | |
+| P6-05b | | FRR × VPP+AF-XDP | | | | |
+| P6-05c | | FRR × kernel VXLAN | | | | |
+| P6-05d | | FRR × kernel GRE+xfrm | | | | |
+| P6-05e | | zebra-rs × cradle | | | | |
+| P6-05f | | managed both ends | | | | |
+| P6-06a | | FRR × VPP+DPDK | | | | |
+| P6-06b | | FRR × VPP+AF-XDP | | | | |
+| P6-06c | | FRR × kernel | | | | |
+| P6-06d | | zebra-rs × cradle | | | | |
+| P6-07a | | FRR × VPP+DPDK | | | | |
+| P6-07b | | FRR × VPP+AF-XDP | | | | |
+| P6-07c | | FRR × kernel | | | | |
+| P6-07d | | zebra-rs × cradle | | | | |
+| P6-08a | | FRR × VPP+DPDK | | | | |
+| P6-08b | | FRR × VPP+AF-XDP | | | | |
+| P6-08c | | FRR × kernel | | | | |
+| P6-08d | | cradle — N/A (ED-08) | | | | |
+| P6-08e | | managed both ends | | | | |
+| P6-09a | | FRR × VPP+DPDK | | | | |
+| P6-09b | | FRR × VPP+AF-XDP | | | | |
+| P6-09c | | FRR × kernel | | | | |
+| P6-09d | | cradle — N/A (ED-08) | | | | |
+| P6-10a | | VPP+DPDK | | | | |
+| P6-10b | | VPP+AF-XDP — N/A (ML-04) | | | | |
+| P6-11a | | FRR × kernel | | | | |
+| P6-11b | | FRR × VPP+AF-XDP | | | | |
+| P6-11c | | FRR × VPP+DPDK | | | | |
+| P6-11d | | FRR name prefix | | | | |
+| P6-11e | | FRR × cradle — N/A | | | | |
+| P6-12a | | FRR × kernel tunnels | | | | |
+| P6-12b | | FRR × kernel NAT/FW | | | | |
+| P6-12c | | FRR × kernel tc HTB | | | | |
+| P6-12d | | FRR × kernel steering | | | | |
+| P6-12e | | FRR × kernel IPv6/LAN-NAT | | | | |
+| P6-12f | | FRR × kernel quality | | | | |
+| P6-12g | | zebra-rs × cradle | | | | |
+| P6-13a | | strongSwan PSK × kernel | | | | |
+| P6-13b | | strongSwan cert × kernel | | | | |
+| P6-13c | | strongSwan × cradle | | | | |
+| P6-13d | | VPP ikev2 × DPDK | | | | |
+| P6-13e | | VPP ikev2 × AF-XDP | | | | |
+| P6-14a | | zebra-rs apt | | | | |
+| P6-14b | | cradle-rs apt | | | | |
+| P6-15a | | zebra-rs × kernel | | | | |
+| P6-15b | | zebra-rs × VPP+AF-XDP | | | | |
+| P6-15c | | zebra-rs × VPP+DPDK | | | | |
+| P6-15d | | zebra-rs × cradle | | | | |
+| P6-15e | | AG-09 BGP surface | | | | |
+| P6-16a | | VPP+AF-XDP traces | | | | |
+| P6-16b | | VPP+DPDK traces | | | | |
+| P6-17 | | Docker addon | | | | |
+| P6-18a | | ntopng agent half | | | | |
+| P6-18b | | ntopng mgmt half | | | | |
+| P6-19a | | upgrade happy path | | | | |
+| P6-19b | | checksum refusal | | | | |
+| P6-19c | | forced rollback | | | | |
+| P6-19d | | downgrade refusal | | | | |
+| P6-20a | | management Ansible | | | | |
+| P6-20b | | aikonlee setup-26.04 | | | | |
+| P6-20c | | aikonlee teardown | | | | |
+| P6-21a | | teardown, DPDK install | | | | |
+| P6-21b | | teardown, non-DPDK install | | | | |
 
 "Register effect" is written at recording time, in the
-register's own terms: e.g. "ED-02c closed", "ML-01 narrowed to
-quality re-selection (impairment VM absent)", "AG-09 unchanged —
-surface captured, implementation still required". A fail records
-the finding and the follow-up item it creates; a blocked records
-the blocker. Measurements carry their conditions (packet size,
-streams, vCPUs) or they are not measurements.
+register's own terms and at sub-entry granularity: e.g.
+"ED-02c.1 passed; ED-02 remains open on c.2 and the .3
+sub-entries", "ML-01a passed (netns, veth); ML-01 remains open
+on ML-01b/ML-01c", "AG-09 unchanged — surface captured,
+implementation still required". Writing a parent item as
+closed is allowed only when the row completes its last
+required sub-entry, and the effect column then lists the
+sub-entries that closed it. A fail records the finding and
+the follow-up item it creates; a blocked records the blocker.
+Measurements carry their conditions (packet size, streams,
+vCPUs, medium) or they are not measurements.
 
 ## 10. Feeding results back
 
 After a run (or a partial run — record partial runs too):
 
-1. Update [open-items.md](open-items.md) / `.ja.md`: close or
-   narrow each item per the results table's register-effect
-   column, citing the run date and evidence location. Counts
-   change only when an entry actually closes.
+1. Update [open-items.md](open-items.md) / `.ja.md`: mark each
+   **sub-entry** passed/failed/blocked per the results table,
+   citing the run date, medium and evidence location. A parent
+   item moves to the resolved appendix only when every
+   required sub-entry has passed (or been recorded N/A by
+   decision with its claim narrowed); until then the parent
+   stays in place with its remaining sub-entries named.
+   Headline counts change only when a parent actually closes.
 2. Update [compatibility.md](compatibility.md) / `.ja.md`:
    the verification-boundary section and the plane/feature
    tables move claims from "not verified" to the measured
@@ -856,35 +1156,59 @@ After a run (or a partial run — record partial runs too):
 
 ## 11. Coverage map
 
-| Register item | Test(s) | Closes when |
+| Register sub-entry | Test sub-entry | Passes when |
 |---|---|---|
-| ED-02a forwarding/NAT/tunnels/IPv6 | P6-03, P6-04, P6-05, P6-12 | All legs pass |
-| ED-02b multilink under traffic | P6-08, P6-09 | Counters, failover, quality legs pass |
-| ED-02c DPDK PMD binding | P6-02 | Binding survives reboot |
-| ED-02d / ED-14 FRR live | P6-11 | Apply + readback + adjacency/session live |
-| ED-02e `FRR_NAME_PREFIX` | P6-11 step 3 | Names confirmed on live daemons |
-| ED-02f / ED-04 zebra-rs readback | P6-15 | OSPF/BGP/policy read back live |
-| ED-02g / ED-05 zebra-rs apt | P6-14 | apt installs pinned versions unaided |
-| ED-02h Edge Ansible full run | P6-01 (re-run), P6-21 | Current tree converges + teardown recorded |
-| ML-01 plugin real traffic | P6-08, P6-09 | Forwarding/counters/failover/quality observed |
-| ML-04 single mutex | P6-10 | Measurement table recorded; closes or stays per its condition |
-| AG-09 traces | P6-16 | **Not by this run alone** — sequence captured; verb implementation + re-test required |
-| AG-09 zebra-rs BGP | P6-15 step 3 | **Not by this run alone** — surface captured; implementation required |
-| OP-03 aikonlee Ansible | P6-20 step 2 | setup-26.04 + teardown live |
-| OP-04 Edge teardown | P6-21 | Teardown live-recorded |
-| OP-09 live upgrade | P6-19 | Upgrade + rollback drill live (host-OS half stays open) |
-| Management Ansible live run (BE-05 appendix remainder) | P6-20 step 1 | setup live + assert proven |
+| ED-02a.1 kernel traffic set | P6-03c, P6-04c, P6-05c, P6-05d, P6-06c, P6-07c, P6-12a–f, P6-13a, P6-13b | Forwarding/NAT/firewall/IPv6/both tunnel forms/LAN-NAT/QoS/strongSwan PSK+cert all pass on kernel |
+| ED-02a.2 VPP+AF-XDP traffic set | P6-03b, P6-04b, P6-05b, P6-06b, P6-07b, P6-13e | Same topical set in VPP form on AF-XDP attachment |
+| ED-02a.3 VPP+DPDK traffic set | P6-03a, P6-04a, P6-05a, P6-06a, P6-07a, P6-13d | Same topical set in VPP form on DPDK attachment |
+| ED-02a.4 cradle traffic set | P6-03d, P6-04d, P6-05e, P6-06d, P6-07d, P6-12g, P6-13c | Native bridge + disclosed hybrid forms pass live |
+| ED-02a.5 managed both ends | P6-05f, P6-08e | Two registered edges, mirrored apply, direction independence |
+| ED-02b.1 kernel multilink | P6-08c, P6-09c | Steering, failover, quality re-selection, IPv6, ECMP form recorded |
+| ED-02b.2 / ML-01a AF-XDP multilink | P6-08b, P6-09b | Full topical set on AF-XDP attachment |
+| ED-02b.3 / ML-01b DPDK multilink | P6-08a, P6-09a | Full topical set on DPDK attachment |
+| ED-02b.4 cradle multilink | P6-08d, P6-09d | **N/A** — no cradle steering form (ED-08) |
+| ML-01c both-ends direction | P6-08e | As ED-02a.5 |
+| ED-02c.1 DPDK binding, VM NIC | P6-02a | Binding survives reboot |
+| ED-02c.2 / OP-08b DPDK binding, physical NIC | P6-02b | PMD/IOMMU/hugepages on baremetal |
+| ED-02d.1 / ED-14a FRR kernel FIB | P6-11a | Apply + readback + adjacency/session + BGP verb live |
+| ED-02d.2 / ED-14b FRR + AF-XDP | P6-11b | linux-cp routes visible in VPP (AF-XDP) |
+| ED-02d.3 / ED-14c FRR + DPDK | P6-11c | linux-cp routes visible in VPP (DPDK) |
+| ED-02e `FRR_NAME_PREFIX` | P6-11d | Names confirmed on live daemons |
+| ED-02f.1–f.4 / ED-04a–d zebra-rs readback | P6-15a–d | OSPF/BGP/policy/notes read back live on **each** of kernel, AF-XDP, DPDK, cradle |
+| ED-02g.1 / ED-05a zebra-rs apt | P6-14a | apt installs pinned zebra-rs unaided |
+| ED-02g.2 / ED-05b cradle-rs apt | P6-14b | apt installs pinned cradle-rs unaided |
+| ED-02h.1–h.4 Edge Ansible convergence | P6-01a–d | Current tree converges + idempotent on **each** plane selection |
+| ED-02i.1 Docker addon | P6-17 | Lifecycle through job path |
+| ED-02i.2 ntopng agent half | P6-18a | cli-injected lifecycle + tap + observed traffic |
+| ED-02i.3 ntopng management half | P6-18b | Backend-triggered install — **blocked** today |
+| ML-04a mutex measurement (DPDK) | P6-10a | Measurement table recorded; closes or stays per its condition |
+| ML-04b mutex (AF-XDP) | P6-10b | **N/A** — reason in register ML-04 |
+| AG-09a.1 traces AF-XDP | P6-16a + implementation | **Not by this run alone** — sequence, then verb + re-test |
+| AG-09a.2 traces DPDK | P6-16b + implementation | **Not by this run alone** — as a.1, DPDK attachment |
+| AG-09b zebra-rs BGP verb | P6-15e + implementation | **Not by this run alone** — surface, then verb + re-test |
+| OP-03a aikonlee setup-26.04 | P6-20b | Full live run |
+| OP-03b aikonlee teardown | P6-20c | Live teardown removes what setup created |
+| OP-04a Edge teardown (DPDK install) | P6-21a | Teardown live, NICs unbound |
+| OP-04b Edge teardown (non-DPDK install) | P6-21b | Teardown live, host restored |
+| OP-09a.1–a.4 live upgrade drill | P6-19a–d | All four behaviours live (host-OS half OP-09b stays open) |
+| Management Ansible live run (BE-05 appendix remainder) | P6-20a | Setup live + assert proven + registration + idempotence |
 
-Not covered by Phase 6, by design: BE-01 (needs real Turnstile
-keys), ED-08 (cradle multilink steering — no surface exists),
-ED-09 (SRv6 conversion range — needs a requirement), ED-18
-(proposal), FE-01/AG-11/ML-06/OP-01/OP-05/OP-07/OP-08 (decisions,
-triggers, or hardware this lab does not have). The cradle plane
-itself can be smoke-run inside P6-12's slot
-(`edge_dataplane: cradle`, requires zebra-rs) to record its
-first live behaviour, but no register item closes on it beyond
-narrowing ED-02's plane coverage — record it as an extra row if
-run.
+Parent items (ED-02, ML-01, ED-04, ED-05, ED-14, AG-09,
+OP-03, OP-04, OP-09) close only when every row above that
+belongs to them has passed; the table is the checklist, and
+a partially passed parent is recorded by its remaining
+sub-entries, not as "narrowed" without naming them.
+
+Not covered by Phase 6, by design: BE-01a/b (need real
+Turnstile keys), ED-08a/b (cradle multilink steering — no
+surface exists), ED-09a–c (SRv6 conversion range — needs a
+requirement), ED-18a/b (alternatives, proposal), FE-01a/b,
+AG-11a/b, ML-06a/b, OP-01, OP-05a–c, OP-07a–e, OP-08a/c
+(decisions, triggers, or hardware this lab does not have;
+OP-08b appears above as ED-02c.2). The cradle plane is no
+longer an optional smoke inside P6-12's slot: P6-12g and the
+cradle sub-entries above are required evidence for
+ED-02a.4, recorded in their own template rows.
 
 ## 12. Single-VM variant (network namespaces)
 
@@ -901,10 +1225,14 @@ addressing plan (section 1.3), the evidence discipline
 criteria stand unless the mapping table in section 12.5 says
 the medium changes what a number means.
 
-Record variant runs as such in the results template (VM shapes
-row: "single-VM netns variant, section 12"), because several
-register effects below are "narrowed", not "closed", precisely
-because of the medium.
+Record variant runs as such in the results template (topology
+row: "single-VM netns variant, section 12"). Under the closure
+rule (section 3) a variant run can pass kernel (.1) and
+VPP+AF-XDP (.2) sub-entries — with the medium recorded — but
+it can never pass a VPP+DPDK (.3) sub-entry, ED-02a.5/ML-01c
+(managed both ends), ED-02c.2 (physical NIC) or ML-04a
+(performance). Those stay open, named, after a fully
+successful variant run; the parent items do not close.
 
 ### 12.1 What the variant can and cannot prove
 
@@ -967,8 +1295,9 @@ in the namespace), configured by hand as the far end. What
 this variant cannot prove is the *managed-both-ends* shape:
 two reflexion devices applying mirrored configuration from
 one backend. Tests whose pass criteria mention both edges'
-policies are adapted in section 12.5 and their register
-effect is recorded as narrowed accordingly.
+policies are adapted in section 12.5; the both-ends
+sub-entries (ED-02a.5, ML-01c, P6-05f, P6-08e) stay open
+after a variant run and are named as remaining.
 
 Traffic tools (section 1.4) run inside the namespaces:
 `iperf3 -s` in `p6-client2`, `iperf3 -c` and the timestamped
@@ -1077,39 +1406,42 @@ may still record an observation).
 
 | Test | Category | Adaptation / criteria meaning in this variant |
 |---|---|---|
-| P6-01 bring-up | adapted | `phase6-netns.sh setup` replaces building client/edge2 VMs; one registered device, peer is plain Linux (12.2). Baseline pings from `p6-client1`. Idempotence leg: re-run `setup`, no duplicates. |
-| P6-02 DPDK PMD | as-is | Runs on the VM's virtio NICs before plane switch; no peer needed. Binding/reboot criteria unchanged. |
-| P6-03 forwarding/NAT/firewall | adapted | Kernel plane over veth (or VPP-af-xdp, 12.1); peer namespace is the far side, tcpdump there proves NAT source rewriting. iperf3 rates are functional only. DPDK form: hardware. |
+| P6-01 bring-up | adapted | `phase6-netns.sh setup` replaces building client/edge2 VMs; one registered device, peer is plain Linux (12.2). Baseline pings from `p6-client1`. Idempotence leg: re-run `setup`, no duplicates. Plane-selection convergence sub-entries P6-01b/c/d can pass here as the VM is switched; P6-01a (FRR+DPDK selection) is the installed state recorded before switching. |
+| P6-02 DPDK PMD | as-is | P6-02a runs on the VM's virtio NICs before plane switch; no peer needed. Binding/reboot criteria unchanged. P6-02b (physical NIC) remains hardware. |
+| P6-03 forwarding/NAT/firewall | adapted | **Both** forms are required sub-entries: kernel over veth (P6-03c) **and** VPP-af-xdp over veth (P6-03b) — the previous "(or VPP-af-xdp)" let one plane's pass stand for both. Peer namespace is the far side, tcpdump there proves NAT source rewriting. iperf3 rates are functional only. DPDK form (P6-03a): hardware. Cradle form (P6-03d): adapted likewise (zebra-rs + cradle over veth). |
 | P6-04 IPv6 forwarding | adapted | As P6-03 over `fd00:50::/64` → `fd00:60::/64`. |
-| P6-05 tunnels | adapted | Tunnel terminates on plain Linux in `p6-edge2` (kernel VXLAN/GRE or IPsec); wire-format tcpdump on host veth end is available here, unlike DPDK. Managed-both-ends shape not proven; register effect narrowed. |
-| P6-06 LAN-NAT 1:1 | adapted, conditional | Needs the VPP plane: `vpp-af-xdp` over veth. If AF_XDP on veth fails on the pinned build, blocked in this variant; DPDK form is hardware. |
-| P6-07 VPP QoS subset | adapted, conditional | As P6-06; policer cap set below observed unshaped veth rate (12.4) or the leg measures the VM. |
-| P6-08 multilink forwarding | adapted, conditional | VPP-af-xdp over `p6-wan-a`/`p6-wan-b`; counters and egress-follows-policy criteria unchanged; load-balancing split is functional evidence only. Reverse-direction independence leg reduces to peer plain routing — record as narrowed. |
-| P6-09 failover/quality | adapted | Carrier-down = `carrier wan-a down`; quality re-selection via `netem wan-a delay400` — **no longer blocked** on an impairment VM. Interruption timing is meaningful; IPv6 and per-policy override legs as written. |
+| P6-05 tunnels | adapted | Tunnel terminates on plain Linux in `p6-edge2` (kernel VXLAN/GRE or IPsec); wire-format tcpdump on host veth end is available here, unlike DPDK. P6-05b/c/d/e can pass here; P6-05a (DPDK) is hardware and P6-05f (managed both ends, ED-02a.5) cannot pass in this variant. |
+| P6-06 LAN-NAT 1:1 | adapted, conditional | P6-06b needs the VPP plane: `vpp-af-xdp` over veth. If AF_XDP on veth fails on the pinned build, blocked in this variant. P6-06c (kernel nft) and P6-06d (cradle) are native to the variant; P6-06a (DPDK) is hardware. |
+| P6-07 VPP QoS subset | adapted, conditional | P6-07b as P6-06b; P6-07c/d (tc HTB) native; P6-07a (DPDK) hardware. Policer cap set below observed unshaped veth rate (12.4) or the leg measures the VM. |
+| P6-08 multilink forwarding | adapted, conditional | VPP-af-xdp over `p6-wan-a`/`p6-wan-b` (P6-08b); counters and egress-follows-policy criteria unchanged; load-balancing split is functional evidence only. Kernel form P6-08c likewise adapted. Reverse-direction independence (P6-08e / ML-01c) cannot pass here — peer is plain routing — and P6-08a (DPDK) is hardware. |
+| P6-09 failover/quality | adapted | Carrier-down = `carrier wan-a down`; quality re-selection via `netem wan-a delay400` — **no longer blocked** on an impairment VM. P6-09b (AF-XDP) and P6-09c (kernel) can pass here; P6-09a (DPDK) is hardware. Interruption timing is meaningful; IPv6 and per-policy override legs as written, within each sub-entry. |
 | P6-10 throughput/mutex | hardware | Observation may be recorded, but veth/CPU bounds arrive first; ML-04 does not close on variant numbers. |
-| P6-11 FRR live | adapted | FRR on edge1, peer FRR in `p6-edge2` for OSPF/BGP adjacency; readback and name-prefix legs unchanged. The linux-cp-into-VPP leg needs the VPP plane (conditional as P6-06); kernel-FIB leg stands alone. |
-| P6-12 kernel plane | adapted | Native to the variant: tunnels/NAT/nft/tc HTB/`ip rule` steering over veth; re-steering timed with `carrier`. Procedures otherwise as written. |
-| P6-13 strongSwan IKEv2 | adapted | Peer strongSwan in `p6-edge2`; ESP tcpdump on host veth end. VPP ikev2 leg conditional as P6-06. |
-| P6-14 zebra-rs apt | as-is | On the VM itself, snapshot first; no peer involved. |
-| P6-15 zebra-rs readback | adapted | zebra-rs on edge1, peer daemon in `p6-edge2`; readback/notes/BGP-surface legs unchanged. AG-09 still surface-only. |
-| P6-16 VPP traces | adapted, conditional | Trace sequence on the af-xdp VPP with veth traffic; still surface capture only, AG-09 does not close. |
+| P6-11 FRR live | adapted | FRR on edge1, peer FRR in `p6-edge2` for OSPF/BGP adjacency; readback and name-prefix legs unchanged. P6-11a (kernel FIB) and P6-11d can pass here; the linux-cp-into-VPP leg passes P6-11b only on the af-xdp plane (conditional as P6-06) — P6-11c (DPDK attachment) remains hardware. The kernel-FIB leg passing alone closes neither ED-02d nor ED-14. |
+| P6-12 kernel plane | adapted | Native to the variant: P6-12a–f (tunnels/NAT/nft/tc HTB/`ip rule` steering/IPv6/LAN-NAT/quality) over veth; re-steering timed with `carrier`. P6-12g (cradle repeat) likewise adapted over veth. Procedures otherwise as written. |
+| P6-13 strongSwan IKEv2 | adapted | Peer strongSwan in `p6-edge2`; ESP tcpdump on host veth end. P6-13a/b/c can pass here; VPP ikev2 leg P6-13e conditional as P6-06b; P6-13d (DPDK) is hardware. |
+| P6-14 zebra-rs apt | as-is | P6-14a and P6-14b on the VM itself, snapshot first; no peer involved. |
+| P6-15 zebra-rs readback | adapted | zebra-rs on edge1, peer daemon in `p6-edge2`; readback/notes/BGP-surface legs unchanged. P6-15a (kernel), P6-15b (AF-XDP, conditional as P6-06b), P6-15d (cradle) and P6-15e can pass here; P6-15c (DPDK) is hardware. AG-09 still surface-only. |
+| P6-16 VPP traces | adapted, conditional | P6-16a trace sequence on the af-xdp VPP with veth traffic; P6-16b (DPDK) is hardware. Still surface capture only, AG-09 does not close. |
 | P6-17 Docker addon | as-is | Docker on the VM; functional smoke reaches `p6-client1`'s LAN address. |
-| P6-18 ntopng addon | adapted | Host-resident form as written; tap observes the `p6-lan1` segment. Backend-half blocker unchanged. |
+| P6-18 ntopng addon | adapted | P6-18a host-resident form as written; tap observes the `p6-lan1` segment. P6-18b backend-half blocker unchanged. |
 | P6-19 upgrade drill | as-is | On the VM; ping interruption measured from `p6-client1`. |
-| P6-20 Ansible live runs | adapted, conditional | No fresh VM: run in a systemd container if available, else sequentially on this VM between snapshots. A container without systemd cannot prove unit behaviour — record which form ran; the fresh-host aspect stays open if only the sequential form was possible. |
-| P6-21 Edge teardown | as-is | On the VM, last, snapshot first; also tear the namespace lab down and record both. |
+| P6-20 Ansible live runs | adapted, conditional | No fresh VM: run in a systemd container if available, else sequentially on this VM between snapshots. A container without systemd cannot prove unit behaviour — record which form ran; if only the sequential/container form was possible, P6-20a/b/c are recorded as partial evidence and their sub-entries stay open on the fresh-host aspect. |
+| P6-21 Edge teardown | as-is | On the VM, last, snapshot first; also tear the namespace lab down and record both. Which of P6-21a/P6-21b it passes depends on the install form torn down; the other remains. |
 
 ### 12.6 Recording variant results
 
 Use the section 9 template with the variant noted in the run
-header, and write register effects at the strength the
-medium supports, for example: "ED-02a kernel-plane legs
-closed (single-VM netns variant); DPDK legs remain",
-"ML-01 forwarding/counters/failover/quality closed on
-vpp-af-xdp over veth; performance remains ML-04/hardware",
-"P6-09 quality re-selection unblocked and passed via netem".
-A variant pass never upgrades a throughput, PMD or
-baremetal claim, and the compatibility doc's
-verification-boundary wording must keep the medium attached
-to the claim ("verified over veth in a single VM", not
-"verified on hardware").
+header, one row per sub-entry, and write register effects at
+sub-entry granularity, for example: "ED-02a.1 passed
+(single-VM netns variant); ED-02 remains open on a.2–a.5",
+"ML-01a passed on vpp-af-xdp over veth; ML-01 remains open on
+ML-01b (DPDK) and ML-01c (both ends); performance remains
+ML-04a/hardware", "P6-09b quality re-selection unblocked and
+passed via netem; P6-09a remains". The pre-patch-83 examples
+("ML-01 … closed on vpp-af-xdp over veth") are exactly the
+single-variant closure the closure rule forbids. A variant
+pass never upgrades a throughput, PMD or baremetal claim, and
+the compatibility doc's verification-boundary wording must
+keep the medium attached to the claim ("verified over veth
+in a single VM", not "verified on hardware") and must move
+only the matrix cell whose sub-entry passed.

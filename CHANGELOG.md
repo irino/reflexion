@@ -55,6 +55,19 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Added
 
+- **Validation closure criteria: per-variant sub-numbering**
+  (patch 83): the Phase 6 runbook and the open-items register
+  (EN+JA) now state the closure rule — no item closes on a
+  subset of its required variants — and carry lettered
+  sub-entries per required data-plane/control-plane/other form
+  (kernel, VPP+AF-XDP, VPP+DPDK, cradle; FRR vs zebra-rs),
+  each with its own pass state, N/A only with a recorded
+  reason, and a results template with one row per sub-entry.
+  The audit closed single-variant loopholes such as ML-01
+  closing on vpp-af-xdp over veth alone, ED-02a closing
+  without its LAN-NAT/QoS/IKEv2 legs or any AF-XDP/cradle leg,
+  and P6-15 naming no data plane. Documentation only: no
+  verification claim changes, open count stays 21 parents.
 - **Phase 6 validation runbook** (`docs/phase6-validation-runbook.md`,
   EN+JA, patch 81): the ordered real-traffic test procedures
   (P6-01–P6-21) for the maintainer's VirtualBox lab — topology and
