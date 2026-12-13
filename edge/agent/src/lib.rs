@@ -25,6 +25,7 @@ pub mod cli;
 pub mod client;
 pub mod config;
 pub mod control;
+pub mod cradleml;
 pub mod daemonconf;
 pub mod dump;
 pub mod edge;

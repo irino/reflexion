@@ -508,9 +508,9 @@ async fn run_channel(config: &AgentConfig, args: &ParsedArgs) -> ExitCode {
     // and feeds the plug-in's quality values, on its own
     // thread with its own binary-API connection (the socket
     // is the same default cli::build_engine's target config
-    // uses). Cradle planes compose no multilink component,
-    // so there is nothing to feed there; the file target
-    // and `simulate` never start it.
+    // uses). The kernel/cradle steering loops run their
+    // own monitor instances; the file target and
+    // `simulate` never start any of them.
     let _quality_monitor = if real_target && dataplane.uses_vpp() {
         Some(reflexion_agent::monitor::spawn_quality_monitor(
             config.state_dir.clone(),
@@ -531,6 +531,24 @@ async fn run_channel(config: &AgentConfig, args: &ParsedArgs) -> ExitCode {
     let _kernel_steering = if real_target && dataplane == reflexion_agent::edge::DataPlane::Kernel {
         Some(reflexion_agent::kernelml::spawn_kernel_steering(
             config.state_dir.clone(),
+        ))
+    } else {
+        None
+    };
+    // ED-08: on the cradle data plane, the resident
+    // multilink steering loop: same quality monitor and
+    // ml-core eligibility as the kernel form, but the
+    // selections are applied as zebra-rs static routes
+    // merged into the sync engine's document (re-applied
+    // only when a selection changes). Real target only,
+    // like the kernel loop.
+    let _cradle_steering = if real_target && dataplane == reflexion_agent::edge::DataPlane::Cradle {
+        Some(reflexion_agent::cradleml::spawn_cradle_steering(
+            config.state_dir.clone(),
+            reflexion_agent::realtarget::TargetConfig::default().vtyctl,
+            std::env::var("REFLEXION_MANAGEMENT_INTERFACE")
+                .ok()
+                .filter(|value| !value.is_empty()),
         ))
     } else {
         None

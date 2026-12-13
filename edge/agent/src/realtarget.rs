@@ -3164,6 +3164,7 @@ pub struct RealTarget {
     fallback: FileTarget,
     multilink: Option<MultilinkTarget>,
     kernel_ml: Option<crate::kernelml::KernelMultilinkTarget>,
+    cradle_ml: Option<crate::cradleml::CradleMultilinkTarget>,
     cfg: TargetConfig,
     names: NameBook,
     /// Detected management interface, persisted in the
@@ -3215,6 +3216,7 @@ impl RealTarget {
             fallback: FileTarget::new(state_dir)?,
             multilink,
             kernel_ml: None,
+            cradle_ml: None,
             cfg,
             names,
             detected_management,
@@ -3231,6 +3233,16 @@ impl RealTarget {
     /// multilink component holds on VPP planes.
     pub fn set_kernel_multilink(&mut self, target: crate::kernelml::KernelMultilinkTarget) {
         self.kernel_ml = Some(target);
+    }
+
+    /// Composes the cradle-plane multilink steering
+    /// component (ED-08): on the cradle data plane the
+    /// plan's multilink lines are converged as zebra-rs
+    /// static routes merged into the document this
+    /// target applies (the sync-engine-owned injection
+    /// channel; the document stays single-writer).
+    pub fn set_cradle_multilink(&mut self, target: crate::cradleml::CradleMultilinkTarget) {
+        self.cradle_ml = Some(target);
     }
 
     /// The control plane this target was built for
@@ -3890,10 +3902,15 @@ impl RealTarget {
         self.cfg.state_dir.join("zebra-config.yaml")
     }
 
-    fn exec_zebra(&mut self, plan: &EdgePlan, had_previous: bool) -> Result<(), String> {
+    fn exec_zebra(
+        &mut self,
+        plan: &EdgePlan,
+        routing_yaml: &[String],
+        had_previous: bool,
+    ) -> Result<(), String> {
         let mut doc: Vec<&str> = Vec::new();
         doc.extend(plan.system_config.iter().map(String::as_str));
-        doc.extend(plan.routing_yaml.iter().map(String::as_str));
+        doc.extend(routing_yaml.iter().map(String::as_str));
         if doc.is_empty() && !had_previous && !self.zebra_path().exists() {
             return Ok(());
         }
@@ -4645,12 +4662,27 @@ impl RealTarget {
         if let Some(kernel_ml) = &mut self.kernel_ml {
             kernel_ml.converge_plan(plan, &mut *self.runner)?;
         }
+        // Cradle steering (ED-08): the merged document
+        // (plan routing YAML + steering static routes)
+        // is computed here, inside the target, so the
+        // document the sync engine applies stays
+        // single-writer; the preflight below judges the
+        // merged routes like any other static route.
+        let merged_routing_yaml = if self.cradle_ml.is_some() {
+            let management = self.management_interface(plan, &retract);
+            let cradle_ml = self.cradle_ml.as_mut().expect("checked above");
+            cradle_ml.merged_routing_yaml(plan, &mut *self.runner, management.as_deref())?
+        } else {
+            plan.routing_yaml.clone()
+        };
         // Routing last (F5): the interfaces exist, the
         // retracted routes are gone, and the preflight
         // can judge where each resulting nexthop resolves.
-        self.route_preflight(plan, &retract)?;
+        let mut effective = plan.clone();
+        effective.routing_yaml = merged_routing_yaml.clone();
+        self.route_preflight(&effective, &retract)?;
         if plan.plane == ControlPlane::ZebraRs {
-            self.exec_zebra(plan, had_previous_zebra)?;
+            self.exec_zebra(plan, &merged_routing_yaml, had_previous_zebra)?;
         } else {
             self.exec_frr_apply(&apply_frr)?;
         }
@@ -7324,6 +7356,84 @@ mod tests {
         let report = engine.sync(&set, false).unwrap();
         assert_eq!(report.mode, SyncMode::Noop);
         assert_eq!(runner.calls_matching("ip rule"), before);
+    }
+
+    // -- cradle multilink steering (ED-08) ------------
+
+    #[test]
+    fn engine_cradle_plane_merges_steering_routes_into_the_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner(Arc::new(Mutex::new(FakeRunner::new().respond(
+            "show running-config",
+            CmdOutput::ok("system:\ninterface:\n- if-name: pci-1\n- if-name: pci-2\nrouter:\n"),
+        ))));
+        let mut cfg = cfg_for(dir.path());
+        cfg.management_interface = Some("mgmt0".to_string());
+        let mut target = RealTarget::new(
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            dir.path(),
+            cfg,
+            ControlPlane::ZebraRs,
+            DataPlane::Cradle,
+            None,
+        )
+        .unwrap();
+        let steering = crate::cradleml::CradleMultilinkTarget::with_link_states(
+            dir.path(),
+            Box::new(AllUsable),
+        )
+        .unwrap();
+        target.set_cradle_multilink(steering);
+        let engine = SyncEngine::with_options_and_target(
+            dir.path(),
+            ControlPlane::ZebraRs,
+            DataPlane::Cradle,
+            Box::new(target),
+        )
+        .unwrap();
+        let wan = |dev_id: &str, addr: &str, gateway: &str, label: &str| {
+            json!({
+                "entity": "interfaces", "message": "add-interface",
+                "params": {
+                    "dev_id": dev_id, "deviceType": "dpdk", "type": "WAN",
+                    "addr": addr, "gateway": gateway, "isAssigned": true,
+                    "multilink": {"labels": [label]},
+                },
+            })
+        };
+        let set = vec![
+            wan("pci:1", "203.0.113.2/24", "203.0.113.1", "gold"),
+            wan("pci:2", "198.51.100.2/24", "198.51.100.1", "backup"),
+            json!({
+                "entity": "agent", "message": "add-multilink-policy",
+                "params": {
+                    "id": "mlp1",
+                    "rules": [{
+                        "id": "mlr1", "priority": 10,
+                        "classification": {"prefix": {"ip": "10.50.0.0/16", "ports": "", "protocols": []}},
+                        "apply-on-wan-rx": false, "override-default-route": true,
+                        "action": {"links": ["gold", "backup"], "fallback": "by-destination", "order": "priority"}
+                    }],
+                },
+            }),
+        ];
+        let report = engine.sync(&set, false).unwrap();
+        assert_eq!(report.mode, SyncMode::Full);
+        // The applied zebra-rs document carries the
+        // steering static route (priority: gold first),
+        // merged by the target — the plan itself does
+        // not.
+        let document = fs::read_to_string(dir.path().join("zebra-config.yaml")).unwrap();
+        assert!(document.contains("- prefix: 10.50.0.0/16"), "{document}");
+        assert!(document.contains("- address: 203.0.113.1"), "{document}");
+        assert!(dir.path().join("cradle-multilink.json").exists());
+        // Removing the policy retracts the steering
+        // route by absence in the next document.
+        let report = engine.sync(&set[..2], false).unwrap();
+        assert_ne!(report.mode, SyncMode::Noop);
+        let document = fs::read_to_string(dir.path().join("zebra-config.yaml")).unwrap();
+        assert!(!document.contains("10.50.0.0/16"), "{document}");
     }
 
     #[test]

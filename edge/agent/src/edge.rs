@@ -1170,6 +1170,15 @@ impl Translator {
                 .and_then(Value::as_str)
                 .filter(|value| !value.is_empty())
                 .unwrap_or("?");
+            if via == "?" && self.dataplane == DataPlane::Cradle {
+                // No zebra-rs nexthop form keys an
+                // interface-only link (ED-08): the link
+                // is recorded but unusable for cradle
+                // steering until a gateway is known.
+                self.notes.push(format!(
+                    "add-interface {dev_id}: multilink link has no gateway; zebra-rs nexthops are keyed by address, so the link cannot steer on the cradle data plane"
+                ));
+            }
             self.vpp_api.push(format!(
                 "multilink link add {dev_id} labels {} via {via} if {vpp_name}",
                 ml_labels.join(",")
@@ -2517,7 +2526,8 @@ impl Translator {
         mtu: u64,
     ) -> Result<(), EdgeError> {
         let ml_labels = ml_labels_of(lb);
-        if !ml_labels.is_empty() && self.dataplane != DataPlane::Kernel {
+        if !ml_labels.is_empty() && !matches!(self.dataplane, DataPlane::Kernel | DataPlane::Cradle)
+        {
             self.notes.push(format!(
                 "add-tunnel {tunnel_id}: multilink labels {} have no kernel data-plane equivalent; not generated",
                 ml_labels.join(",")
@@ -2561,9 +2571,11 @@ impl Translator {
                     ikev2_profile: None,
                     kernel_sa: None,
                 });
-                if self.dataplane == DataPlane::Kernel && !ml_labels.is_empty() {
-                    // The kernel steering target's link
-                    // record (ED-07): the tunnel device is
+                if matches!(self.dataplane, DataPlane::Kernel | DataPlane::Cradle)
+                    && !ml_labels.is_empty()
+                {
+                    // The route-steering target's link
+                    // record (ED-07/ED-08): the tunnel device is
                     // the steering nexthop, the peer the
                     // probe target — the same content the
                     // VPP form programs, in the same line.
@@ -2647,7 +2659,9 @@ impl Translator {
                     ikev2_profile: None,
                     kernel_sa: Some((src.to_string(), dst.to_string(), local_spi, remote_spi)),
                 });
-                if self.dataplane == DataPlane::Kernel && !ml_labels.is_empty() {
+                if matches!(self.dataplane, DataPlane::Kernel | DataPlane::Cradle)
+                    && !ml_labels.is_empty()
+                {
                     let via = tunnel_peer(addr).unwrap_or_else(|| "?".to_string());
                     self.vpp_api.push(format!(
                         "multilink link add tunnel-{tunnel_id} labels {} via {via} if {dev}",
@@ -2696,7 +2710,9 @@ impl Translator {
                     ikev2_profile: Some(format!("tunnel-{tunnel_id}")),
                     kernel_sa: None,
                 });
-                if self.dataplane == DataPlane::Kernel && !ml_labels.is_empty() {
+                if matches!(self.dataplane, DataPlane::Kernel | DataPlane::Cradle)
+                    && !ml_labels.is_empty()
+                {
                     let via = tunnel_peer(addr).unwrap_or_else(|| "?".to_string());
                     self.vpp_api.push(format!(
                         "multilink link add tunnel-{tunnel_id} labels {} via {via} if {dev}",
@@ -5038,39 +5054,29 @@ impl Translator {
                 continue;
             };
             if !self.dataplane.uses_vpp() {
-                if self.dataplane == DataPlane::Cradle {
-                    // Cradle's forwarding is its own eBPF
-                    // pipeline (XDP -> TC -> egress) fed by
-                    // zebra-rs over the gRPC tee; it does not
-                    // consult kernel policy rules, so route
-                    // steering cannot compose with it
-                    // (ED-08's area, not ED-07's).
-                    self.notes.push(format!(
-                        "add-multilink-policy rule {id}: multilink steering is not rendered on the cradle data plane (cradle's eBPF forwarding does not consult kernel policy rules; its routes arrive from zebra-rs over the gRPC tee); not generated"
-                    ));
-                    continue;
-                }
-                // The kernel form is route-level steering
-                // (ED-07): the return direction is the peer
-                // site's decision, so a wan-rx rule has no
+                // The kernel-family forms are route-level
+                // steering (ED-07 kernel, ED-08 cradle):
+                // the return direction is the peer site's
+                // decision, so a wan-rx rule has no
                 // route-level expression — a counted
                 // degradation, never a silent drop.
+                let plane = self.dataplane.as_str();
                 if rule
                     .get("apply-on-wan-rx")
                     .and_then(Value::as_bool)
                     .unwrap_or(false)
                 {
                     self.notes.push(format!(
-                        "add-multilink-policy rule {id}: wan-rx attach is not expressible at route level on the kernel data plane; the rule is not generated (counted degradation, ED-07)"
+                        "add-multilink-policy rule {id}: wan-rx attach is not expressible at route level on the {plane} data plane; the rule is not generated (counted degradation)"
                     ));
                     continue;
                 }
                 // Load balancing at route level is ECMP:
-                // the kernel distributes *flows* by hash,
-                // not packets — the semantic difference
-                // from the VPP form's per-packet selection
-                // is disclosed wherever the policy is
-                // rendered (ED-07).
+                // flows are distributed by hash, not
+                // packets — the semantic difference from
+                // the VPP form's per-packet selection is
+                // disclosed wherever the policy is
+                // rendered (ED-07/ED-08).
                 let action_peek = rule.get("action").cloned().unwrap_or(Value::Null);
                 let groups_peek = ml_groups(&action_peek);
                 if ml_order_token(action_peek.get("order").and_then(Value::as_str))
@@ -5080,7 +5086,7 @@ impl Translator {
                         .any(|(order, _)| *order == "load-balancing")
                 {
                     self.notes.push(format!(
-                        "add-multilink-policy rule {id}: load-balancing renders as ECMP multipath on the kernel data plane (the kernel distributes flows by hash, not packets, unlike the VPP form's per-packet selection)"
+                        "add-multilink-policy rule {id}: load-balancing renders as ECMP multipath on the {plane} data plane (flows are distributed by hash, not packets, unlike the VPP form's per-packet selection)"
                     ));
                 }
             }
@@ -6170,28 +6176,30 @@ impl Translator {
                 }
                 ip_cmds.push(format!("ip link set dev {} up", iface.resolved_name));
             }
-            // On the kernel data plane the multilink
-            // lines are not VPP operations: they are the
-            // route-steering target's input (ED-07) and
-            // stay in the plan's API section, where that
-            // target parses them exactly as the VPP
-            // multilink target parses them on VPP planes.
-            // Only the remaining VPP-shaped lines are
-            // counted as not generated.
-            let (kept_api, dropped_api) = if self.dataplane == DataPlane::Kernel {
-                let mut kept = Vec::new();
-                let mut dropped = 0usize;
-                for line in std::mem::take(&mut vpp_api) {
-                    if is_multilink_plan_line(&line) {
-                        kept.push(line);
-                    } else {
-                        dropped += 1;
+            // On the kernel-family data planes the
+            // multilink lines are not VPP operations:
+            // they are the route-steering target's input
+            // (ED-07 kernel, ED-08 cradle) and stay in
+            // the plan's API section, where that target
+            // parses them exactly as the VPP multilink
+            // target parses them on VPP planes. Only the
+            // remaining VPP-shaped lines are counted as
+            // not generated.
+            let (kept_api, dropped_api) =
+                if matches!(self.dataplane, DataPlane::Kernel | DataPlane::Cradle) {
+                    let mut kept = Vec::new();
+                    let mut dropped = 0usize;
+                    for line in std::mem::take(&mut vpp_api) {
+                        if is_multilink_plan_line(&line) {
+                            kept.push(line);
+                        } else {
+                            dropped += 1;
+                        }
                     }
-                }
-                (kept, dropped)
-            } else {
-                (Vec::new(), vpp_api.len())
-            };
+                    (kept, dropped)
+                } else {
+                    (Vec::new(), vpp_api.len())
+                };
             if !vpp_cli.is_empty() || dropped_api > 0 {
                 notes.push(format!(
                     "dataplane {}: {} VPP CLI lines and {} VPP API operations not generated (some constructs have no equivalent on this data plane)",
@@ -9406,11 +9414,13 @@ mod tests {
     }
 
     #[test]
-    fn multilink_policy_is_noted_not_rendered_on_the_cradle_plane() {
-        // Cradle keeps the precise note (ED-08's area):
-        // its eBPF forwarding does not consult kernel
-        // policy rules, so route steering cannot
-        // compose with it.
+    fn multilink_policy_renders_for_steering_on_the_cradle_plane() {
+        // ED-08: cradle steering rides zebra-rs static
+        // routes merged into the document by the sync
+        // engine's target, so the translator renders
+        // the same steering-input lines as the kernel
+        // plane (the eBPF pipeline consults the RIB the
+        // tee feeds, not kernel policy rules).
         let requests = vec![
             json!({"entity": "agent", "message": "add-multilink-policy", "params": {
                 "id": "mlp1",
@@ -9418,7 +9428,12 @@ mod tests {
                     "id": "mlr1", "priority": 10,
                     "classification": {"prefix": {"ip": "10.50.0.0/16", "ports": "", "protocols": []}},
                     "apply-on-wan-rx": false, "override-default-route": true,
-                    "action": {"links": ["label-a", "label-b"], "fallback": "by-destination", "order": "priority"}
+                    "action": {"links": ["label-a", "label-b"], "fallback": "by-destination", "order": "load-balancing"}
+                }, {
+                    "id": "mlr2", "priority": 20,
+                    "classification": {"prefix": {"ip": "10.60.0.0/16", "ports": "", "protocols": []}},
+                    "apply-on-wan-rx": true, "override-default-route": false,
+                    "action": {"links": ["label-a"], "fallback": "drop", "order": "priority"}
                 }]
             }}),
         ];
@@ -9429,10 +9444,33 @@ mod tests {
             DataPlane::Cradle,
         )
         .unwrap();
-        assert!(plan.vpp_api.is_empty(), "{:?}", plan.vpp_api);
+        assert!(
+            plan.vpp_api
+                .iter()
+                .any(|line| line.starts_with("multilink policy rule mlr1 ")),
+            "{:?}",
+            plan.vpp_api
+        );
+        // wan-rx is a counted degradation, and
+        // load-balancing discloses its ECMP semantics.
+        assert!(
+            !plan
+                .vpp_api
+                .iter()
+                .any(|line| line.starts_with("multilink policy rule mlr2 ")),
+            "{:?}",
+            plan.vpp_api
+        );
         assert!(
             plan.notes.iter().any(|note| note.contains(
-                "rule mlr1: multilink steering is not rendered on the cradle data plane"
+                "rule mlr2: wan-rx attach is not expressible at route level on the cradle data plane"
+            )),
+            "{:?}",
+            plan.notes
+        );
+        assert!(
+            plan.notes.iter().any(|note| note.contains(
+                "rule mlr1: load-balancing renders as ECMP multipath on the cradle data plane"
             )),
             "{:?}",
             plan.notes

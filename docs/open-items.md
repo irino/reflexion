@@ -518,8 +518,10 @@ pass); count stays 21 parents.
       load balancing in its disclosed ECMP form).
     - ED-02b.2 VPP+AF-XDP plugin form (mirrors ML-01a).
     - ED-02b.3 VPP+DPDK plugin form (mirrors ML-01b).
-    - ED-02b.4 cradle — **N/A, with reason**: no multilink steering form exists on cradle
-      (ED-08); this sub-entry becomes required only if ED-08a/b are implemented.
+    - ED-02b.4 cradle steering (ED-08, patch 98): zebra-rs static-route injection form —
+      quality re-selection, carrier-down failover, IPv6 steering, ECMP form, and the
+      tunnel-link egress question (kernel tunnel device is not an eBPF port). Required
+      since ED-08a/b are implemented; previously N/A while no steering form existed.
   - ED-02c DPDK PMD binding: `dpdk_mode=vm-nic` (vfio-pci whitelist). The previous wording
     ("on a real/VM NIC") let either medium close it.
     - ED-02c.1 binding on VM (virtio) NICs, surviving reboot.
@@ -676,7 +678,7 @@ pass); count stays 21 parents.
   ED-05 could close with the cradle pin never fetched by apt.
 - Confidence: high.
 
-### ED-08 — Cradle dataplane: verb wiring is done (patch 62); multilink steering has no cradle form
+### ED-08 — Cradle dataplane: verb wiring done (patch 62); multilink steering implemented (patch 98), live leg remains
 - Resolved part (patch 62, 2026-12-09): the per-verb wiring is fixed in phase5-design §12.4.
   `add-switch` renders cradle-native — the bridge domain is declared in the zebra-rs document
   (`bridge:` list + member ports' `bridge:` leaves, a staged bind) and forwarding runs in the
@@ -689,24 +691,40 @@ pass); count stays 21 parents.
   Kubernetes-oriented with flexiWAN equivalence unverified; its NAT is immature for router
   use — `phase5-dataplane-comparison.md` reading points 1–2). EVPN extension of a bridge
   domain is not rendered: no flexiWAN verb carries a VNI or a fabric peer.
-- Still missing: multilink steering on cradle (folded in from ED-07 by patch 61). Steering
-  would need an agent-owned write channel into zebra-rs's RIB / config document; the document
-  is owned by the sync engine (a steering loop writing it would be a second writer), and
-  zebra-rs's config model has no quality-driven nexthop-selection surface. The per-rule note
-  in the plan names this precisely.
-- Evidence: phase5-design §12.4 (the per-verb mapping table); zebra-rs `config.yang` (bridge
-  / vxlan lists, the interface `bridge` leaf, the same-commit address limitation) and the
-  `bgp-evpn-*` playset fixtures; `edge/agent/src/edge.rs` cradle fixtures (native bridge,
-  late join, FRR fallback, tunnel/firewall/NAT disclosures).
-- Why deferred: The remaining piece waits on a steering surface that does not exist yet.
-- Unblocks: A zebra-rs/cradle steering surface (e.g. SR-policy programming over the tee), or
-  a sync-engine-owned injection channel the steering loop can drive.
-- Sub-entries (patch 83): **ED-08a** IPv4 multilink steering
-  on cradle; **ED-08b** IPv6 multilink steering on cradle
-  (the kernel form steers both families, patches 61/68, so a
-  v4-only cradle form would be a silent parity gap). Both
-  require the quality/failover behaviour, not only static
-  nexthop selection.
+- Steering implemented (patch 98, 2026-12-13, design §12.10): the sync-engine-owned
+  injection channel this entry waited for. Cradle forwarding does not consult kernel policy
+  rules, but it consults zebra-rs's RIB (routes are teed into the eBPF pipeline), so a
+  selection becomes a zebra-rs static route for the rule's prefix, merged into the plan's
+  `routing_yaml` by the component composed into the real target — the document stays
+  single-writer. Desired set, ml-core eligibility, quality monitor, staleness and
+  fail-safe discipline are the kernel form's, reused. The resident loop re-applies the
+  derived document only when a selection changes, skipping a cycle if a sync landed
+  meanwhile; after 3 failed cycles it retracts the steering routes. Fallback
+  by-destination omits the route; fallback drop renders the nexthop-key `blackhole`
+  discard form (upstream `config-static.yang` verified at implementation time).
+- Stated differences, not hidden parity: load-balancing is ECMP (flow hash, not
+  per-packet); wan-rx is a counted degradation; a link without a known gateway cannot
+  steer (zebra-rs nexthops are keyed by address, no interface-only form) and the plan
+  notes it; one FIB means longest-prefix wins and same-prefix rules resolve to the first
+  in evaluation order; a steering prefix colliding with an operator static route is
+  refused by name; management-interface egress is excluded and refused (F5), and the
+  merged document passes the nexthop preflight.
+- Still missing: the live leg only. Whether the pinned zebra-rs 26.12.1 accepts the
+  merged document (including the `interface:` nexthop leaf the translator already emits
+  for operator routes and the `blackhole` key), whether cradle forwards a steering route
+  whose egress is a kernel tunnel device (not an eBPF port — punt or drop), and quality
+  re-selection / carrier-down failover under traffic are unverified.
+- Evidence: phase5-design §12.4 + §12.10; upstream zebra-rs `config.yang` /
+  `config-static.yang` (static ipv4/ipv6 route lists, nexthop keyed by address,
+  `blackhole`/`unreachable` enumeration, ECMP weight); `edge/agent/src/cradleml.rs`
+  merge/selection/refusal tests and the engine integration test (document carries the
+  steering route; policy removal retracts by absence).
+- Why deferred: implementation is done; the remainder needs a live cradle VM.
+- Unblocks: ED-02b.4 live run (which is also ED-08a/b's closing evidence).
+- Sub-entries (patch 83): **ED-08a** IPv4 multilink steering on cradle — implemented,
+  live leg ED-02b.4; **ED-08b** IPv6 multilink steering on cradle — implemented in the
+  same injection form, live leg ED-02b.4. Both require the quality/failover behaviour,
+  not only static nexthop selection, so neither closes on code alone.
 - Confidence: high.
 
 ### ED-09 — SRv6: deferral lifted for the cradle plane (patch 62); VPP conversion range and any verb-level requirement remain
@@ -787,7 +805,7 @@ pass); count stays 21 parents.
   tunnel-loopback traffic, carrier-down failover, quality
   re-selection, IPv6 form, per-policy overrides,
   load-balancing group. Kernel multilink is not ML-01 (it is
-  ED-02b.1); cradle is N/A (no steering form, ED-08). The
+  ED-02b.1); cradle steering is ED-02b.4 (ED-08). The
   previous wording let the single-VM variant close ML-01 on
   vpp-af-xdp over veth alone; under the closure rule that
   passes ML-01a (minus ML-01c) and ML-01 stays open until

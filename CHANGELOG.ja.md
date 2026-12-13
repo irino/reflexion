@@ -54,6 +54,19 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Added
 
+- **cradle multilink 操舵**（パッチ98、未決事項
+  ED-08）：cradle データプレーンの multilink ポリシーが
+  注記ではなく操舵するようになりました。cradle の転送は
+  カーネルポリシー経路を参照しませんが zebra-rs の RIB を
+  参照するため、agent は選択したネクストホップを
+  zebra-rs 設定文書へ静的経路としてマージします
+  （IPv4／IPv6、load-balancing は ECMP、fallback drop は
+  `blackhole` 破棄）。適格性・品質モニタ・フェイルセーフは
+  kernel 形式と共用し、常駐ループが選択変化時に導出文書を
+  再適用します。明記する制限：wan-rx は数えて注記、
+  gateway の分からないリンクは操舵不可、実 cradle 転送
+  （トンネルリンク含む）は Phase 6 検証で未観測
+  （ED-02b.4）。
 - **リリースワークフローが VPP プラグインをビルド**
   （パッチ96、未決事項 OP-07f）：GitHub リリース
   ワークフローは、エッジ tarball を宣言付きプラグイン

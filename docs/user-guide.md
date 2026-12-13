@@ -843,10 +843,13 @@ than hidden: load-balancing renders as ECMP multipath (the
 kernel distributes flows by hash, not packets, unlike the
 VPP form's per-packet selection), and a rule asking for
 wan-rx attach cannot be expressed at route level — it is
-counted in the plan's notes. On the cradle plane a multilink
-policy has no equivalent (cradle's forwarding does not
-consult kernel policy routes) and the plan says so in its
-notes.
+counted in the plan's notes. On the cradle plane the same
+route-level form steers through zebra-rs static routes
+merged into the configuration document the sync engine
+applies (cradle's forwarding consults the RIB zebra-rs
+tees into it, not kernel policy routes), with the same
+ECMP and wan-rx disclosures; a link without a known
+gateway cannot steer there, which the plan notes.
 
 ### 4.2 QoS
 
@@ -929,10 +932,10 @@ rollback` restores the previous configuration snapshot.
   forwarding under traffic, DPDK on physical NICs, carrier-down
   failover) is Phase 6 and pending a real VM/hardware — see the
   project status in `README.md`.
-- On the cradle data plane, multilink policies are noted in
-  the plan instead of applied. (The kernel data plane steers
-  them at route level — section 4.1 — and QoS is rendered
-  as tc HTB trees — section 4.2.)
+- Cradle multilink steering is implemented (section 4.1)
+  but its live forwarding behaviour — including tunnel
+  links, whose egress device is not an eBPF port — is
+  Phase 6 verification, not yet observed.
 - The frontend's per-field editors model the golden master's
   declared fields; subtrees the spec itself leaves free-form
   (QoS outbound/inbound, policy classification, a purchased

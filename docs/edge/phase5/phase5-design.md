@@ -423,12 +423,12 @@ Kernel でも multilink を持つ）を受け、パッチ60 で記録した
   3サイクル連続で失敗したら、帯域内の自前の rule／
   テーブルを全て外して通常経路へ戻す（陳腐な操舵を
   残さない）。
-- Cradle には適用しない: cradle の転送は独自の eBPF
-  パイプライン（XDP→TC→egress）で、経路は zebra-rs から
-  gRPC tee で供給され、カーネルのポリシー経路を参照しない
-  （phase5-dataplane-comparison.md）。したがって Cradle では
-  multilink は精密な注記のままとし、この残件は ED-08
-  （cradle の verb 配線なし）に畳む。
+- Cradle にはこの形式を適用しない: cradle の転送は独自の
+  eBPF パイプライン（XDP→TC→egress）で、経路は zebra-rs
+  から gRPC tee で供給され、カーネルのポリシー経路を
+  参照しない（phase5-dataplane-comparison.md）。cradle
+  形式は §12.10（パッチ98 / ED-08）: 同じ選択機械で、
+  zebra-rs 静的経路として文書へ注入する。
 - 検証境界: 操舵判断と reconcile はフェイクの品質供給と
   フェイクのコマンドランナーで検証済み（適格性の切替、
   フォールバック、フェイルセーフ撤去、冪等な reconcile、
@@ -461,7 +461,7 @@ phase5-dataplane-comparison.md（読み取り要点1・2）と zebra-rs の
 | add-firewall-policy | ハイブリッド: ホスト nftables ＋ 開示注記（ルール数つき） | cradle の policy ステージは k8s 寄りで flexiWAN 等価は未検証（比較ドキュメント） |
 | add-lan-nat-policy | ハイブリッド: ホスト nftables ＋ 開示注記（ルール数つき） | cradle の NAT はルータ用途では未成熟（比較ドキュメント要点2） |
 | add-qos-policy／add-qos-traffic-map | ハイブリッド: tc HTB（§12.3） | トラフィックマップは §12.6 の識別導出が消費する。識別の無い集合では数えて注記（パッチ64 で更新） |
-| add-multilink-policy | **注記のみ（ED-08 の残件）** | 操舵には zebra-rs の RIB／設定文書への agent 専有の書き込み経路が要るが、文書は sync エンジンが所有し（二重の書き手になる）、zebra-rs の設定モデルに品質駆動のネクストホップ選択の面は無い。解除条件: zebra-rs／cradle に操舵の面（tee 経由の SR ポリシー等）が生まれるか、sync エンジン所有の注入経路が設計されること |
+| add-multilink-policy | **ネイティブ（注入）**: §12.10（パッチ98） | sync エンジン所有の注入経路: 選択を zebra-rs 静的経路として文書へマージし単一の書き手で適用。wan-rx は数えて注記、load-balancing は ECMP 開示、gateway 無しリンクは操舵不可を開示。実転送は ED-02b.4 |
 | add-dhcp-config | プレーン非依存: ホストサービスの設定 | 従来どおり |
 | add-vrrp-group | 数えて未生成（全カーネル系プレーン共通） | cradle では仮想 MAC と XDP attach の干渉が未検証（比較ドキュメント） |
 | add-application／remove-application | ハイブリッド: ホスト nftables 分類（§12.6） | cradle の eBPF 転送は netfilter forward フックを通らない可能性があり、その場合はホスト転送分にのみ効く（firewall と同じ留保）。パッチ64 で ED-11 解決 |
@@ -1146,3 +1146,59 @@ reflexion の実装:
 （トンネルの再収束と履歴不記録）。実トンネルでの
 実修復は Phase 6／ED-02 の領分で、この環境では
 実施できない。
+
+### 12.10 Cradle multilink 操舵（2026-12-13、パッチ98 / ED-08）
+
+ED-08 の残件（cradle の multilink 操舵）を、sync
+エンジン所有の注入経路として実装した。cradle の転送は
+カーネルポリシー経路を参照しないが、zebra-rs の RIB は
+参照する（経路は gRPC tee で eBPF パイプラインへ届く）。
+したがって操舵は、sync エンジンが既に所有する zebra-rs
+設定文書への静的経路として表現する。
+
+形態:
+
+- 変換: cradle プレーンでも multilink リンク／ポリシー行を
+  plan の API セクションに残す（kernel 形式と同じ操舵入力）。
+  wan-rx は数えて注記する縮退、load-balancing は ECMP
+  である旨を開示する（フロー単位ハッシュでパケット単位
+  ではない）。gateway の無いインタフェースリンクは、
+  zebra-rs の nexthop がアドレスでキー付けされ
+  インタフェースのみの形が無いため操舵に使えず、変換時に
+  開示する。
+- 選択: kernel 形式と同一の望ましい集合・ml-core
+  適格性エンジン・品質モニタ・陳腐化／フェイルセーフ
+  規律を再利用する（`kernelml` の部品、`cradleml` が
+  cradle 固有部）。
+- 注入: 実ターゲットに合成した cradle 操舵コンポーネントが
+  適用時に選択を計算し、plan の `routing_yaml` に
+  `router/static/{ipv4,ipv6}/route` の操舵経路を
+  マージした文書を返し、ターゲットがそれを適用する
+  （文書は単一の書き手のまま）。常駐操舵ループは選択が
+  変わった時だけ同じ導出文書を再適用し、計算中に sync が
+  着地していたらその周期を飛ばす（古い導出で新しい plan を
+  上書きしない）。fallback by-destination は操舵経路を
+  置かない（通常の RIB が決める）、fallback drop は
+  nexthop キー `blackhole` の破棄形式（上流
+  `config-static.yang` で確認。ピン留め zebra-rs
+  26.12.1 の受理は Phase 6 実機脚）。
+- 単一 FIB の意味差: kernel 形式のルール毎テーブルと違い
+  cradle は FIB が1つなので、重なるプレフィックスは
+  最長一致が勝ち、同一プレフィックスの複数ルールは
+  評価順の最初が勝つ。運用者の静的経路と同一
+  プレフィックスの操舵は、黙って置換せず名指しで拒否する。
+- 安全性: 管理インタフェースへ出る選択は除外＋拒否
+  （F5）。マージ後文書も実ターゲットの nexthop 事前検査を
+  通る。撤回は宣言的（ルールの無い plan は自身の文書に
+  マージされ、操舵経路は不在で消える）。ループが
+  3サイクル連続失敗したら操舵経路なしの文書を再適用する。
+- 未検証として明記する点: トンネルリンクの操舵経路は
+  出口デバイスがカーネルトンネルデバイス（eBPF ポート
+  ではない）になる。cradle がそれをカーネルへ
+  パントするのか落とすのかは実機でしか分からず、
+  パリティとは主張しない。IPv6 操舵（ED-08b）も同じ
+  注入経路で描画するが、受理と転送は実機脚。
+
+検証境界: マージ・選択・拒否・撤回はフェイク
+ランナーと engine 統合テストで検証済み。実 cradle
+転送・品質再選択・キャリア断切替は ED-02b.4／Phase 6。

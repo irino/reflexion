@@ -95,12 +95,14 @@
 //! so state written before the extension loads as the
 //! IPv4 set it was.
 //!
-//! Cradle planes do not take this steering (recorded in
-//! ED-08): cradle's forwarding is its own eBPF pipeline
-//! fed by zebra-rs over the gRPC tee and does not
-//! consult kernel policy rules, so route steering
-//! cannot compose with it; the translator notes the
-//! policies there instead.
+//! Cradle planes do not take this steering form:
+//! cradle's forwarding is its own eBPF pipeline fed by
+//! zebra-rs over the gRPC tee and does not consult
+//! kernel policy rules, so route steering cannot
+//! compose with it. The cradle form (ED-08, patch 98)
+//! reuses this module's desired set, selection engine
+//! and quality discipline, and steers through zebra-rs
+//! static routes instead (see [`crate::cradleml`]).
 //!
 //! Live route manipulation is not exercisable in the
 //! development environment (no `CAP_NET_ADMIN`): the
@@ -345,37 +347,48 @@ pub struct KernelMlState {
     pub selections: HashMap<String, SteeringSelection>,
 }
 
-fn state_path(state_dir: &Path) -> PathBuf {
-    state_dir.join(STATE_FILE)
-}
-
 /// Loads the persisted steering state (the default,
 /// empty state when none was ever written).
 pub fn load_state(state_dir: &Path) -> Result<KernelMlState, String> {
-    match std::fs::read_to_string(state_path(state_dir)) {
+    load_state_from(state_dir, STATE_FILE)
+}
+
+/// [`load_state`] for a named state file (the cradle
+/// form keeps its own file, same shape).
+pub(crate) fn load_state_from(state_dir: &Path, file: &str) -> Result<KernelMlState, String> {
+    match std::fs::read_to_string(state_dir.join(file)) {
         Ok(text) => {
-            serde_json::from_str(&text).map_err(|err| format!("cannot parse {}: {err}", STATE_FILE))
+            serde_json::from_str(&text).map_err(|err| format!("cannot parse {file}: {err}"))
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(KernelMlState::default()),
-        Err(err) => Err(format!("cannot read {}: {err}", STATE_FILE)),
+        Err(err) => Err(format!("cannot read {file}: {err}")),
     }
 }
 
 /// Persists the steering state (stage + fsync +
 /// rename, the state store's discipline).
 pub fn save_state(state_dir: &Path, state: &KernelMlState) -> Result<(), String> {
-    let staging = state_dir.join(format!("{STATE_FILE}.staging"));
-    let target = state_path(state_dir);
+    save_state_to(state_dir, STATE_FILE, state)
+}
+
+/// [`save_state`] for a named state file.
+pub(crate) fn save_state_to(
+    state_dir: &Path,
+    file: &str,
+    state: &KernelMlState,
+) -> Result<(), String> {
+    let staging = state_dir.join(format!("{file}.staging"));
+    let target = state_dir.join(file);
     let write = (|| -> std::io::Result<()> {
         let mut file = std::fs::File::create(&staging)?;
         file.write_all(serde_json::to_string(state).unwrap_or_default().as_bytes())?;
         file.sync_all()?;
         std::fs::rename(&staging, &target)
     })();
-    write.map_err(|err| format!("cannot persist {STATE_FILE}: {err}"))
+    write.map_err(|err| format!("cannot persist {file}: {err}"))
 }
 
-fn now_unix() -> u64 {
+pub(crate) fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -384,7 +397,10 @@ fn now_unix() -> u64 {
 
 /// The quality view a computation may use at `now`:
 /// only samples fed within [`QUALITY_STALE_SECS`].
-fn fresh_quality_view(state: &KernelMlState, now: u64) -> HashMap<String, (f64, f64, f64)> {
+pub(crate) fn fresh_quality_view(
+    state: &KernelMlState,
+    now: u64,
+) -> HashMap<String, (f64, f64, f64)> {
     state
         .quality
         .iter()
@@ -424,7 +440,10 @@ impl LinkStateSource for SysLinkState {
     }
 }
 
-fn usable_map(desired: &KernelDesired, source: &mut dyn LinkStateSource) -> HashMap<String, bool> {
+pub(crate) fn usable_map(
+    desired: &KernelDesired,
+    source: &mut dyn LinkStateSource,
+) -> HashMap<String, bool> {
     desired
         .links
         .iter()
@@ -1045,7 +1064,7 @@ fn reconcile_family(
 /// through a link of that family in the desired set at
 /// all (the override gate's input). Best-effort: any
 /// failure reads as "unknown" (None).
-fn default_via_label(
+pub(crate) fn default_via_label(
     runner: &mut dyn CommandRunner,
     desired: &KernelDesired,
     v6: bool,
@@ -1166,7 +1185,7 @@ impl KernelMultilinkTarget {
 
 /// The monitor view of the desired set: the persisted
 /// shapes the ML-07 quality monitor consumes.
-fn monitor_view(desired: &KernelDesired) -> MultilinkState {
+pub(crate) fn monitor_view(desired: &KernelDesired) -> MultilinkState {
     let mut view = MultilinkState::default();
     for link in &desired.links {
         view.links.insert(
@@ -1206,13 +1225,13 @@ fn monitor_view(desired: &KernelDesired) -> MultilinkState {
 /// steering computation is the consumer here. Interface
 /// indexes are synthetic (desired order); the monitor
 /// only needs a stable name <-> index mapping.
-struct CaptureFeed {
+pub(crate) struct CaptureFeed {
     indexes: HashMap<String, u32>,
-    quality: HashMap<String, (f64, f64, f64)>,
+    pub(crate) quality: HashMap<String, (f64, f64, f64)>,
 }
 
 impl CaptureFeed {
-    fn new(desired: &KernelDesired) -> Self {
+    pub(crate) fn new(desired: &KernelDesired) -> Self {
         CaptureFeed {
             indexes: desired
                 .links

@@ -1,0 +1,948 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Cradle-plane multilink: steering through zebra-rs
+//! static routes (ED-08, patch 98; phase5-design
+//! section 12.10).
+//!
+//! Cradle's forwarding is its own eBPF pipeline fed by
+//! zebra-rs over the gRPC tee; it does not consult
+//! kernel policy rules, so the kernel form's
+//! `ip rule` / table steering ([`crate::kernelml`])
+//! cannot compose with it. What cradle does consult is
+//! zebra-rs's RIB: a static route in the zebra-rs
+//! configuration document is teed into the eBPF
+//! pipeline like every other route. The cradle form
+//! therefore steers at route level through the
+//! document the sync engine already owns — the
+//! sync-engine-owned injection channel ED-08 waited
+//! for:
+//!
+//! - the translator renders the multilink link/policy
+//!   lines into the plan exactly as on the kernel
+//!   plane (the steering input), with the same counted
+//!   degradations (`wan-rx` has no route-level
+//!   expression; `load-balancing` is ECMP multipath —
+//!   zebra-rs distributes flows by hash, not packets);
+//! - the desired set, the ml-core selection engine
+//!   (SLA eligibility, hysteresis, best-effort), the
+//!   quality monitor and the fail-safe discipline are
+//!   the kernel form's, reused unchanged;
+//! - a selection becomes a zebra-rs static route for
+//!   the rule's classification prefix, merged into the
+//!   plan's `routing_yaml` before the real target
+//!   applies the document, so the document stays
+//!   single-writer: the steering component composed
+//!   into the target computes the merged document, the
+//!   target applies it, and the resident loop only
+//!   re-applies the same derived document when a
+//!   selection changes (the kernel loop's discipline,
+//!   one level up). The loop re-reads the applied
+//!   state after computing and skips its apply if a
+//!   sync landed meanwhile, so it never overwrites a
+//!   newer plan with a stale derivation;
+//! - fallback `by-destination` omits the steering
+//!   route (the normal RIB decides), fallback `drop`
+//!   renders the nexthop-key `blackhole` discard form
+//!   of zebra-rs's static-route model
+//!   (`router/static/{ipv4,ipv6}/route`, verified
+//!   against upstream `config-static.yang` at
+//!   implementation time; acceptance by the pinned
+//!   zebra-rs 26.12.1 is a Phase 6 live leg);
+//! - overlapping rules share one FIB, unlike the
+//!   kernel form's per-rule tables: the longest prefix
+//!   wins by FIB construction, and two rules for the
+//!   same prefix resolve to the first in evaluation
+//!   order (priority, then rule ID), the other
+//!   contributing nothing. A steering prefix that
+//!   collides with an operator static route in the
+//!   same plan is refused by name instead of silently
+//!   replacing it;
+//! - a link with no known next hop (a WAN interface
+//!   without a gateway in the request) cannot be a
+//!   zebra-rs nexthop — the model keys nexthops by
+//!   address and has no interface-only form — so such
+//!   a link is unusable for cradle steering (the
+//!   translator discloses it); tunnel links steer
+//!   toward the tunnel peer address, and the egress
+//!   device is the kernel tunnel device, which is not
+//!   an eBPF port (the tunnel verbs' standing cradle
+//!   disclosure): whether cradle punts such a route to
+//!   the kernel or drops it is exactly what the live
+//!   leg must establish, and the register records it
+//!   as unverified rather than claiming parity;
+//! - a selection whose egress device is the
+//!   management interface is refused (F5), and the
+//!   merged document still passes the real target's
+//!   nexthop preflight, so an unresolved steering
+//!   gateway cannot leak onto the management path.
+//!
+//! Fail-safe mirrors the kernel form: stale quality is
+//! never trusted, and after [`FAILSAFE_FAILURES`]
+//! consecutive failed cycles the loop re-applies the
+//! document without steering routes — stale steering
+//! must not outlive the loop's knowledge. Retraction
+//! is declarative: a plan without multilink rules
+//! merges to its own document, which removes the
+//! steering routes by absence (patch 85 discipline).
+
+use crate::applier::Applier;
+use crate::edge::{DataPlane, EdgePlan};
+use crate::kernelml::{
+    compute_selections, default_via_label, desired_from_plan, fresh_quality_view, load_state_from,
+    monitor_view, now_unix, save_state_to, usable_map, CaptureFeed, KernelDesired, KernelMlState,
+    LinkStateSource, QualitySample, SteeringEngine, SteeringSelection, FAILSAFE_FAILURES,
+};
+use crate::monitor::{IcmpProbe, ProbeTransport, QualityMonitor};
+use crate::realtarget::{CmdOutput, CommandRunner, SystemRunner};
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+/// The state file's name in the agent state directory
+/// (same shape as the kernel form's, separate file so
+/// a plane change never mixes the two).
+pub const STATE_FILE: &str = "cradle-multilink.json";
+
+/// One steering route to merge into the zebra-rs
+/// document: the rule's prefix and its selected
+/// nexthops (empty nexthops with `blackhole` set is
+/// the fallback-drop discard form).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SteeringRoute {
+    /// The classification destination prefix.
+    pub prefix: String,
+    /// Whether the prefix is IPv6.
+    pub v6: bool,
+    /// The selected nexthops (more than one is ECMP).
+    pub hops: Vec<crate::kernelml::Nexthop>,
+    /// Render the discard (`blackhole`) form.
+    pub blackhole: bool,
+}
+
+/// The steering routes for one evaluation, in rule
+/// evaluation order. `ByDestination` selections
+/// contribute no route; two rules for the same prefix
+/// resolve to the first in evaluation order (one FIB,
+/// unlike the kernel form's per-rule tables).
+pub fn steering_routes(
+    desired: &KernelDesired,
+    selections: &HashMap<String, SteeringSelection>,
+) -> Vec<SteeringRoute> {
+    let mut out: Vec<SteeringRoute> = Vec::new();
+    for rule in &desired.rules {
+        if out.iter().any(|route| route.prefix == rule.prefix) {
+            continue;
+        }
+        match selections.get(&rule.rule_id) {
+            Some(SteeringSelection::Forward(hops)) if !hops.is_empty() => {
+                out.push(SteeringRoute {
+                    prefix: rule.prefix.clone(),
+                    v6: rule.v6,
+                    hops: hops.clone(),
+                    blackhole: false,
+                });
+            }
+            Some(SteeringSelection::Drop) => {
+                out.push(SteeringRoute {
+                    prefix: rule.prefix.clone(),
+                    v6: rule.v6,
+                    hops: Vec::new(),
+                    blackhole: true,
+                });
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Renders one steering route in the zebra-rs static
+/// YAML shape the translator already emits for
+/// operator routes (`- prefix:` / `nexthop:` /
+/// `- address:` + `interface:`), at route-list
+/// indentation. The discard form keys the nexthop by
+/// the `blackhole` enumeration value, as upstream's
+/// model defines it.
+fn render_route(route: &SteeringRoute) -> Vec<String> {
+    let mut out = vec![format!("      - prefix: {}", route.prefix)];
+    out.push("        nexthop:".to_string());
+    if route.blackhole {
+        out.push("        - address: blackhole".to_string());
+    } else {
+        for hop in &route.hops {
+            // A hop without a via cannot be keyed in
+            // the zebra-rs model; such links are
+            // unusable for cradle steering and never
+            // reach a selection (see `cradle_usable`).
+            if let Some(via) = &hop.via {
+                out.push(format!("        - address: {via}"));
+                out.push(format!("          interface: {}", hop.dev));
+            }
+        }
+    }
+    out
+}
+
+/// Finds the line index of `needle` at exactly
+/// `indent` spaces within `lines[start..end]`.
+fn find_line(
+    lines: &[String],
+    start: usize,
+    end: usize,
+    indent: usize,
+    needle: &str,
+) -> Option<usize> {
+    (start..end).find(|&idx| {
+        let line = &lines[idx];
+        line.len() - line.trim_start().len() == indent && line.trim() == needle
+    })
+}
+
+/// The end of the block that starts at `start` (a line
+/// at `indent`): the first following line indented no
+/// deeper, or the end of the document.
+fn block_end(lines: &[String], start: usize, indent: usize) -> usize {
+    let mut idx = start + 1;
+    while idx < lines.len() {
+        let line = &lines[idx];
+        if !line.trim().is_empty() && line.len() - line.trim_start().len() <= indent {
+            break;
+        }
+        idx += 1;
+    }
+    idx
+}
+
+/// Merges steering routes into a plan's `routing_yaml`
+/// (the translator's own rendering, whose shape this
+/// merge relies on): routes land in
+/// `router/static/{ipv4,ipv6}/route`, creating the
+/// sections that do not exist yet and appending to the
+/// ones that do. A steering prefix that already has
+/// an operator static route in the same family is
+/// refused by name — replacing an operator route
+/// silently would be a second writer in effect.
+pub fn merge_steering_yaml(
+    base: &[String],
+    routes: &[SteeringRoute],
+) -> Result<Vec<String>, String> {
+    let mut lines: Vec<String> = base.to_vec();
+    for route in routes {
+        let family = if route.v6 { "ipv6:" } else { "ipv4:" };
+        // Locate (or create) router/static/<family>/route.
+        let router = match find_line(&lines, 0, lines.len(), 0, "router:") {
+            Some(idx) => idx,
+            None => {
+                lines.push("router:".to_string());
+                lines.len() - 1
+            }
+        };
+        let router_end = block_end(&lines, router, 0);
+        let static_idx = match find_line(&lines, router + 1, router_end, 2, "static:") {
+            Some(idx) => idx,
+            None => {
+                lines.insert(router_end, "  static:".to_string());
+                router_end
+            }
+        };
+        let static_end = block_end(&lines, static_idx, 2);
+        let family_idx = match find_line(&lines, static_idx + 1, static_end, 4, family) {
+            Some(idx) => idx,
+            None => {
+                lines.insert(static_end, format!("    {family}"));
+                static_end
+            }
+        };
+        let family_end = block_end(&lines, family_idx, 4);
+        let route_idx = match find_line(&lines, family_idx + 1, family_end, 6, "route:") {
+            Some(idx) => idx,
+            None => {
+                lines.insert(family_end, "      route:".to_string());
+                family_end
+            }
+        };
+        // Route entries sit at the same indent as the
+        // `route:` key itself (YAML list style), so the
+        // block ends at the first line shallower than
+        // the entries, not at the first entry.
+        let route_end = block_end(&lines, route_idx, 5);
+        // Conflict: an existing route entry for the
+        // same prefix in this family.
+        let prefix_line = format!("- prefix: {}", route.prefix);
+        if find_line(&lines, route_idx + 1, route_end, 6, &prefix_line).is_some() {
+            return Err(format!(
+                "cradle multilink: steering prefix {} collides with an operator static route in the same plan; refusing to replace it",
+                route.prefix
+            ));
+        }
+        for (offset, line) in render_route(route).into_iter().enumerate() {
+            lines.insert(route_end + offset, line);
+        }
+    }
+    Ok(lines)
+}
+
+/// The usable map for cradle steering: the kernel
+/// form's operstate view, minus links with no known
+/// next hop (no zebra-rs nexthop form keys them) and
+/// minus the management interface (F5: steering must
+/// never egress the management path; a selection that
+/// still names it is refused in `converge`).
+fn cradle_usable(
+    desired: &KernelDesired,
+    source: &mut dyn LinkStateSource,
+    management: Option<&str>,
+) -> HashMap<String, bool> {
+    let mut usable = usable_map(desired, source);
+    for link in &desired.links {
+        let via_known = link
+            .next_hop
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|addr| !addr.is_unspecified());
+        if !via_known || management == Some(link.if_name.as_str()) {
+            usable.insert(link.if_name.clone(), false);
+        }
+    }
+    usable
+}
+
+/// Refuses a selection set that egresses the
+/// management interface. `cradle_usable` already
+/// excludes it, so this is the belt to that brace: a
+/// stale persisted selection must not slip through.
+fn refuse_management_egress(
+    selections: &HashMap<String, SteeringSelection>,
+    management: Option<&str>,
+) -> Result<(), String> {
+    let Some(management) = management else {
+        return Ok(());
+    };
+    for selection in selections.values() {
+        if let SteeringSelection::Forward(hops) = selection {
+            if hops.iter().any(|hop| hop.dev == management) {
+                return Err(format!(
+                    "cradle multilink: steering selection egresses the management interface {management}; refusing"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The cradle multilink component of the real target:
+/// computes the merged zebra-rs document (the plan's
+/// `routing_yaml` plus the current steering routes)
+/// whenever a cradle plan is applied. Selections use
+/// the steering loop's last fed quality when fresh;
+/// the persisted state only advances after the merged
+/// document is computed without refusal, mirroring the
+/// kernel target's discipline. The caller applies the
+/// returned document (single writer: the target).
+pub struct CradleMultilinkTarget {
+    state_dir: PathBuf,
+    state: KernelMlState,
+    link_states: Box<dyn LinkStateSource>,
+    engine: SteeringEngine,
+}
+
+impl CradleMultilinkTarget {
+    /// A target over `state_dir`, restoring the
+    /// persisted steering state when present.
+    pub fn load(state_dir: impl AsRef<Path>) -> Result<Self, String> {
+        let state_dir = state_dir.as_ref().to_path_buf();
+        let state = load_state_from(&state_dir, STATE_FILE)?;
+        Ok(CradleMultilinkTarget {
+            state_dir,
+            state,
+            link_states: Box::new(crate::kernelml::SysLinkState),
+            engine: SteeringEngine::default(),
+        })
+    }
+
+    /// A target with a scripted link-state source
+    /// (tests).
+    #[cfg(test)]
+    pub(crate) fn with_link_states(
+        state_dir: impl AsRef<Path>,
+        link_states: Box<dyn LinkStateSource>,
+    ) -> Result<Self, String> {
+        let mut target = Self::load(state_dir)?;
+        target.link_states = link_states;
+        Ok(target)
+    }
+
+    /// The merged `routing_yaml` for `plan`: the plan's
+    /// own lines with the current steering routes
+    /// merged in. Non-cradle plans merge to themselves.
+    /// `runner` answers the default-route lookups the
+    /// override-default-route gate reads.
+    pub fn merged_routing_yaml(
+        &mut self,
+        plan: &EdgePlan,
+        runner: &mut dyn CommandRunner,
+        management: Option<&str>,
+    ) -> Result<Vec<String>, String> {
+        if plan.dataplane != DataPlane::Cradle {
+            return Ok(plan.routing_yaml.clone());
+        }
+        let snapshot = self.state.clone();
+        let result = (|| {
+            let desired = desired_from_plan(plan)?;
+            let quality = fresh_quality_view(&self.state, now_unix());
+            let usable = cradle_usable(&desired, &mut *self.link_states, management);
+            let default4 = default_via_label(runner, &desired, false);
+            let default6 = default_via_label(runner, &desired, true);
+            let selections = compute_selections(
+                &mut self.engine,
+                &desired,
+                &quality,
+                &usable,
+                (default4.as_deref(), default6.as_deref()),
+            );
+            refuse_management_egress(&selections, management)?;
+            let merged =
+                merge_steering_yaml(&plan.routing_yaml, &steering_routes(&desired, &selections))?;
+            self.state.desired = desired;
+            self.state.selections = selections;
+            save_state_to(&self.state_dir, STATE_FILE, &self.state)?;
+            Ok(merged)
+        })();
+        if result.is_err() {
+            self.state = snapshot;
+        }
+        result
+    }
+}
+
+/// Applies one zebra-rs document (system config +
+/// routing YAML) through `vtyctl`, with the real
+/// target's readback discipline: the running config
+/// must contain the document's top-level lines. An
+/// empty document applies as `{}` (declarative
+/// retraction, F5). The steering loop's writer; the
+/// sync path applies through the real target instead.
+fn apply_document(
+    runner: &mut dyn CommandRunner,
+    vtyctl: &Path,
+    path: &Path,
+    system_config: &[String],
+    routing_yaml: &[String],
+) -> Result<(), String> {
+    let doc: Vec<&str> = system_config
+        .iter()
+        .chain(routing_yaml.iter())
+        .map(String::as_str)
+        .collect();
+    let text = if doc.is_empty() {
+        "{}\n".to_string()
+    } else {
+        let mut text = doc.join("\n");
+        text.push('\n');
+        text
+    };
+    let staging = path.with_extension("yaml.staging");
+    let write = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&staging)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&staging, path)
+    })();
+    write.map_err(|err| format!("cannot stage zebra-rs document: {err}"))?;
+    let vtyctl = vtyctl.display().to_string();
+    let file = path.display().to_string();
+    let output = runner.run(&[&vtyctl, "apply", "--filename", &file], None)?;
+    check(&output, "vtyctl apply")?;
+    let output = runner.run(&[&vtyctl, "vtysh", "-c", "show running-config"], None)?;
+    check(&output, "vtyctl readback")?;
+    let present: Vec<String> = output
+        .stdout
+        .lines()
+        .map(|line| line.trim().to_string())
+        .collect();
+    for line in &doc {
+        let key = line.trim();
+        if key.is_empty() || line.starts_with([' ', '\t']) {
+            continue;
+        }
+        if !present.iter().any(|seen| seen == key) {
+            return Err(format!(
+                "zebra-rs readback does not contain the applied line `{key}`"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check(output: &CmdOutput, what: &str) -> Result<(), String> {
+    if output.success {
+        Ok(())
+    } else {
+        Err(format!(
+            "{what} failed: {}",
+            if output.stderr.trim().is_empty() {
+                output.stdout.trim()
+            } else {
+                output.stderr.trim()
+            }
+        ))
+    }
+}
+
+/// One steering cycle (see [`spawn_cradle_steering`]).
+/// Factored out of the thread so tests can drive it
+/// with fakes. Applies the derived document only when
+/// the selections changed since the last converged
+/// state, and only if the applied plan did not change
+/// under the computation.
+#[allow(clippy::too_many_arguments)]
+fn steering_cycle<P: ProbeTransport>(
+    state_dir: &Path,
+    applier: &Applier,
+    runner: &mut dyn CommandRunner,
+    link_states: &mut dyn LinkStateSource,
+    monitor: &mut QualityMonitor<P>,
+    engine: &mut SteeringEngine,
+    vtyctl: &Path,
+    management: Option<&str>,
+) -> Result<(), String> {
+    let mut stored = load_state_from(state_dir, STATE_FILE)?;
+    let applied = applier.applied_state().map_err(|err| err.to_string())?;
+    let Some(applied) = applied else {
+        // No applied configuration: nothing may stay
+        // steered. The document itself is the sync
+        // engine's to retract; only the steering state
+        // is cleared here.
+        if !stored.desired.rules.is_empty() {
+            stored = KernelMlState::default();
+            save_state_to(state_dir, STATE_FILE, &stored)?;
+        }
+        return Ok(());
+    };
+    if applied.plan.dataplane != DataPlane::Cradle {
+        return Ok(());
+    }
+    let desired = desired_from_plan(&applied.plan)?;
+    if desired.rules.is_empty() {
+        if !stored.desired.rules.is_empty() {
+            stored.desired = KernelDesired::default();
+            stored.selections.clear();
+            save_state_to(state_dir, STATE_FILE, &stored)?;
+        }
+        return Ok(());
+    }
+    // Probe and capture quality exactly as the kernel
+    // loop does (the monitor feeds only while a
+    // link-quality group exists).
+    let view = monitor_view(&desired);
+    let mut feed = CaptureFeed::new(&desired);
+    monitor.cycle(&view, &mut feed)?;
+    let now = now_unix();
+    crate::monitor::publish_quality_snapshot(monitor, state_dir, now);
+    for (if_name, values) in &feed.quality {
+        stored.quality.insert(
+            if_name.clone(),
+            QualitySample {
+                loss_pct: values.0,
+                delay_ms: values.1,
+                jitter_ms: values.2,
+                at_unix: now,
+            },
+        );
+    }
+    let quality = fresh_quality_view(&stored, now);
+    let usable = cradle_usable(&desired, link_states, management);
+    let default4 = default_via_label(runner, &desired, false);
+    let default6 = default_via_label(runner, &desired, true);
+    let selections = compute_selections(
+        engine,
+        &desired,
+        &quality,
+        &usable,
+        (default4.as_deref(), default6.as_deref()),
+    );
+    refuse_management_egress(&selections, management)?;
+    if selections != stored.selections || desired != stored.desired {
+        // A sync may have landed while probing: never
+        // overwrite a newer plan with a stale
+        // derivation. The next cycle re-derives from
+        // whatever is applied then.
+        let current = applier.applied_state().map_err(|err| err.to_string())?;
+        let unchanged = current
+            .as_ref()
+            .is_some_and(|state| state.plan == applied.plan);
+        if unchanged {
+            let merged = merge_steering_yaml(
+                &applied.plan.routing_yaml,
+                &steering_routes(&desired, &selections),
+            )?;
+            apply_document(
+                runner,
+                vtyctl,
+                &state_dir.join("zebra-config.yaml"),
+                &applied.plan.system_config,
+                &merged,
+            )?;
+        }
+    }
+    stored.desired = desired;
+    stored.selections = selections;
+    save_state_to(state_dir, STATE_FILE, &stored)?;
+    Ok(())
+}
+
+/// The fail-safe retraction: re-apply the applied
+/// plan's document without steering routes.
+fn retract_steering(
+    state_dir: &Path,
+    applier: &Applier,
+    runner: &mut dyn CommandRunner,
+    vtyctl: &Path,
+) -> Result<(), String> {
+    let applied = applier.applied_state().map_err(|err| err.to_string())?;
+    let Some(applied) = applied else {
+        return Ok(());
+    };
+    if applied.plan.dataplane != DataPlane::Cradle {
+        return Ok(());
+    }
+    apply_document(
+        runner,
+        vtyctl,
+        &state_dir.join("zebra-config.yaml"),
+        &applied.plan.system_config,
+        &applied.plan.routing_yaml,
+    )?;
+    let mut stored = load_state_from(state_dir, STATE_FILE)?;
+    stored.selections.clear();
+    save_state_to(state_dir, STATE_FILE, &stored)
+}
+
+/// Spawns the production steering thread for the
+/// cradle plane: every monitor tick it re-reads the
+/// persisted applied state, probes the applied links
+/// through the ML-07 quality monitor, re-evaluates the
+/// selections with the shared ml-core eligibility,
+/// and re-applies the derived zebra-rs document when
+/// a selection changes. After [`FAILSAFE_FAILURES`]
+/// consecutive failed cycles it retracts the steering
+/// routes (see the module documentation).
+pub fn spawn_cradle_steering(
+    state_dir: PathBuf,
+    vtyctl: PathBuf,
+    management: Option<String>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let applier = match Applier::new(&state_dir) {
+            Ok(applier) => applier,
+            Err(err) => {
+                eprintln!("cradle multilink steering: cannot open state dir: {err}");
+                return;
+            }
+        };
+        let mut runner = SystemRunner;
+        let mut link_states = crate::kernelml::SysLinkState;
+        let mut monitor = QualityMonitor::new(IcmpProbe::new());
+        let mut engine = SteeringEngine::default();
+        let mut failures = 0u32;
+        loop {
+            match steering_cycle(
+                &state_dir,
+                &applier,
+                &mut runner,
+                &mut link_states,
+                &mut monitor,
+                &mut engine,
+                &vtyctl,
+                management.as_deref(),
+            ) {
+                Ok(()) => failures = 0,
+                Err(err) => {
+                    failures += 1;
+                    eprintln!("cradle multilink steering: cycle failed: {err}");
+                    if failures >= FAILSAFE_FAILURES {
+                        if let Err(err) =
+                            retract_steering(&state_dir, &applier, &mut runner, &vtyctl)
+                        {
+                            eprintln!(
+                                "cradle multilink steering: fail-safe retraction failed: {err}"
+                            );
+                        }
+                        failures = 0;
+                    }
+                }
+            }
+            std::thread::sleep(crate::monitor::TICK);
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::edge::ControlPlane;
+    use crate::kernelml::{KernelLink, KernelRule, Nexthop};
+
+    fn hop(dev: &str, via: &str) -> Nexthop {
+        Nexthop {
+            dev: dev.to_string(),
+            via: Some(via.to_string()),
+        }
+    }
+
+    fn route(prefix: &str, v6: bool, hops: Vec<Nexthop>) -> SteeringRoute {
+        SteeringRoute {
+            prefix: prefix.to_string(),
+            v6,
+            hops,
+            blackhole: false,
+        }
+    }
+
+    #[test]
+    fn merge_creates_the_router_static_tree() {
+        let merged = merge_steering_yaml(
+            &["system:".to_string(), "  ebpf:".to_string()],
+            &[route(
+                "10.50.0.0/16",
+                false,
+                vec![hop("eth1", "203.0.113.1")],
+            )],
+        )
+        .unwrap();
+        assert_eq!(
+            merged.join("\n"),
+            "system:\n  ebpf:\nrouter:\n  static:\n    ipv4:\n      route:\n      - prefix: 10.50.0.0/16\n        nexthop:\n        - address: 203.0.113.1\n          interface: eth1"
+        );
+    }
+
+    #[test]
+    fn merge_appends_beside_operator_routes_and_other_sections() {
+        let base: Vec<String> = [
+            "router:",
+            "  static:",
+            "    ipv4:",
+            "      route:",
+            "      - prefix: 10.20.0.0/16",
+            "        nexthop:",
+            "        - address: 192.0.2.1",
+            "  ospf:",
+            "    router-id: 10.0.0.1",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let merged = merge_steering_yaml(
+            &base,
+            &[
+                route(
+                    "10.50.0.0/16",
+                    false,
+                    vec![hop("eth1", "203.0.113.1"), hop("eth2", "198.51.100.1")],
+                ),
+                SteeringRoute {
+                    prefix: "2001:db8:50::/48".to_string(),
+                    v6: true,
+                    hops: vec![hop("eth1", "2001:db8::1")],
+                    blackhole: false,
+                },
+                SteeringRoute {
+                    prefix: "10.60.0.0/16".to_string(),
+                    v6: false,
+                    hops: Vec::new(),
+                    blackhole: true,
+                },
+            ],
+        )
+        .unwrap();
+        let text = merged.join("\n");
+        // ECMP: both nexthops under one route entry,
+        // appended inside the existing ipv4 list, the
+        // ospf section untouched after it.
+        assert!(text.contains(
+            "      - prefix: 10.50.0.0/16\n        nexthop:\n        - address: 203.0.113.1\n          interface: eth1\n        - address: 198.51.100.1\n          interface: eth2\n      - prefix: 10.60.0.0/16\n        nexthop:\n        - address: blackhole"
+        ), "{text}");
+        assert!(text.contains("  ospf:\n    router-id: 10.0.0.1"), "{text}");
+        // IPv6 gets its own family section.
+        assert!(text.contains(
+            "    ipv6:\n      route:\n      - prefix: 2001:db8:50::/48\n        nexthop:\n        - address: 2001:db8::1\n          interface: eth1"
+        ), "{text}");
+    }
+
+    #[test]
+    fn merge_refuses_an_operator_route_collision_by_name() {
+        let base: Vec<String> = [
+            "router:",
+            "  static:",
+            "    ipv4:",
+            "      route:",
+            "      - prefix: 10.50.0.0/16",
+            "        nexthop:",
+            "        - address: 192.0.2.1",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let err = merge_steering_yaml(
+            &base,
+            &[route(
+                "10.50.0.0/16",
+                false,
+                vec![hop("eth1", "203.0.113.1")],
+            )],
+        )
+        .unwrap_err();
+        assert!(err.contains("10.50.0.0/16"), "{err}");
+        assert!(err.contains("operator static route"), "{err}");
+    }
+
+    fn desired() -> KernelDesired {
+        KernelDesired {
+            links: vec![
+                KernelLink {
+                    key: "pci:1".to_string(),
+                    if_name: "eth1".to_string(),
+                    next_hop: "203.0.113.1".to_string(),
+                    labels: vec!["gold".to_string()],
+                },
+                KernelLink {
+                    key: "pci:2".to_string(),
+                    if_name: "eth2".to_string(),
+                    next_hop: "0.0.0.0".to_string(),
+                    labels: vec!["backup".to_string()],
+                },
+            ],
+            rules: vec![KernelRule {
+                rule_id: "mlr1".to_string(),
+                v6: false,
+                prefix: "10.50.0.0/16".to_string(),
+                priority: 10,
+                fallback_drop: false,
+                order: "priority".to_string(),
+                override_route: true,
+                class: "default".to_string(),
+                requirements: None,
+                groups: vec![(
+                    "priority".to_string(),
+                    vec!["backup".to_string(), "gold".to_string()],
+                )],
+            }],
+        }
+    }
+
+    #[derive(Default)]
+    struct AllUsable;
+    impl LinkStateSource for AllUsable {
+        fn usable(&mut self, _if_name: &str) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn a_link_without_a_next_hop_is_unusable_for_cradle_steering() {
+        // eth2 (backup, first in the group) has no
+        // gateway: no zebra-rs nexthop form keys it, so
+        // selection falls to gold on eth1.
+        let desired = desired();
+        let usable = cradle_usable(&desired, &mut AllUsable, None);
+        assert_eq!(usable.get("eth2"), Some(&false));
+        let mut engine = SteeringEngine::default();
+        let selections = compute_selections(
+            &mut engine,
+            &desired,
+            &HashMap::new(),
+            &usable,
+            (None, None),
+        );
+        let routes = steering_routes(&desired, &selections);
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].hops, vec![hop("eth1", "203.0.113.1")]);
+    }
+
+    #[test]
+    fn management_egress_is_excluded_and_refused() {
+        let desired = desired();
+        let usable = cradle_usable(&desired, &mut AllUsable, Some("eth1"));
+        assert_eq!(usable.get("eth1"), Some(&false));
+        let mut selections = HashMap::new();
+        selections.insert(
+            "mlr1".to_string(),
+            SteeringSelection::Forward(vec![hop("eth1", "203.0.113.1")]),
+        );
+        let err = refuse_management_egress(&selections, Some("eth1")).unwrap_err();
+        assert!(err.contains("management interface eth1"), "{err}");
+    }
+
+    #[test]
+    fn same_prefix_rules_resolve_to_the_first_in_evaluation_order() {
+        let mut desired = desired();
+        let mut second = desired.rules[0].clone();
+        second.rule_id = "mlr2".to_string();
+        second.priority = 20;
+        desired.rules.push(second);
+        let mut selections = HashMap::new();
+        selections.insert(
+            "mlr1".to_string(),
+            SteeringSelection::Forward(vec![hop("eth1", "203.0.113.1")]),
+        );
+        selections.insert("mlr2".to_string(), SteeringSelection::Drop);
+        let routes = steering_routes(&desired, &selections);
+        assert_eq!(routes.len(), 1);
+        assert!(!routes[0].blackhole);
+    }
+
+    /// A runner that answers the default-route lookups
+    /// with no default and records vtyctl applies.
+    #[derive(Default)]
+    struct FakeRunner {
+        calls: Vec<Vec<String>>,
+    }
+    impl CommandRunner for FakeRunner {
+        fn run(&mut self, argv: &[&str], _stdin: Option<&str>) -> Result<CmdOutput, String> {
+            self.calls
+                .push(argv.iter().map(|s| s.to_string()).collect());
+            if argv.contains(&"show") {
+                return Ok(CmdOutput::ok("system:\nrouter:\n"));
+            }
+            Ok(CmdOutput::ok(""))
+        }
+    }
+
+    fn cradle_plan() -> EdgePlan {
+        EdgePlan {
+            plane: ControlPlane::ZebraRs,
+            dataplane: DataPlane::Cradle,
+            system_config: vec!["system:".to_string()],
+            routing_yaml: Vec::new(),
+            vpp_api: vec![
+                "acl ml-mlr1 permit src any sport any dst 10.50.0.0/16 proto any dport any".to_string(),
+                "multilink link add pci:1 labels gold via 203.0.113.1 if eth1".to_string(),
+                "multilink policy rule mlr1 priority 10 acl ml-mlr1 fallback by-destination order priority attach lan-rx override-default-route true class default groups priority:gold requirements -".to_string(),
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn converge_merges_the_steering_route_into_the_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut target =
+            CradleMultilinkTarget::with_link_states(dir.path(), Box::new(AllUsable)).unwrap();
+        let mut runner = FakeRunner::default();
+        let merged = target
+            .merged_routing_yaml(&cradle_plan(), &mut runner, Some("mgmt0"))
+            .unwrap();
+        let text = merged.join("\n");
+        assert!(text.contains("- prefix: 10.50.0.0/16"), "{text}");
+        assert!(text.contains("- address: 203.0.113.1"), "{text}");
+        // State persisted for the loop.
+        let stored = load_state_from(dir.path(), STATE_FILE).unwrap();
+        assert_eq!(stored.desired.rules.len(), 1);
+        // A plan without rules merges to itself:
+        // retraction by absence.
+        let mut empty = cradle_plan();
+        empty.vpp_api.clear();
+        let merged = target
+            .merged_routing_yaml(&empty, &mut runner, Some("mgmt0"))
+            .unwrap();
+        assert!(merged.is_empty(), "{merged:?}");
+    }
+}

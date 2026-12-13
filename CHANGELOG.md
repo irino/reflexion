@@ -55,6 +55,22 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Added
 
+- **Cradle multilink steering** (patch 98, open item
+  ED-08): multilink policies on the cradle data plane
+  now steer instead of being noted away. Cradle
+  forwarding does not consult kernel policy routes, but
+  it consults zebra-rs's RIB, so the agent merges the
+  selected nexthops into the zebra-rs configuration
+  document as static routes (IPv4 and IPv6, ECMP for
+  load-balancing, `blackhole` discard for fallback
+  drop), reusing the kernel form's ml-core eligibility,
+  quality monitor and fail-safe discipline; a resident
+  loop re-applies the derived document when a selection
+  changes. Stated limits: wan-rx is a counted
+  degradation, a link without a known gateway cannot
+  steer, and live cradle forwarding (including tunnel
+  links) is Phase 6 verification, not yet observed
+  (ED-02b.4).
 - **Release workflow builds the VPP plugins** (patch 96,
   open item OP-07f): the GitHub release workflow no
   longer packages the edge tarball with the declared

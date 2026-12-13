@@ -557,7 +557,9 @@ pub fn target_is_real(args: &ParsedArgs) -> Result<bool, String> {
 /// on VPP data planes; on the kernel data plane the
 /// kernel steering component is composed instead (the
 /// plan's multilink lines are its input, ED-07), and on
-/// cradle no multilink component exists (ED-08).
+/// cradle the cradle steering component merges its
+/// selections into the zebra-rs document as static
+/// routes (ED-08).
 pub fn build_engine(
     config: &AgentConfig,
     plane: ControlPlane,
@@ -618,6 +620,11 @@ pub fn build_engine(
         let steering = crate::kernelml::KernelMultilinkTarget::load(&config.state_dir)
             .map_err(crate::applier::ApplyError::Invalid)?;
         target.set_kernel_multilink(steering);
+    }
+    if dataplane == DataPlane::Cradle {
+        let steering = crate::cradleml::CradleMultilinkTarget::load(&config.state_dir)
+            .map_err(crate::applier::ApplyError::Invalid)?;
+        target.set_cradle_multilink(steering);
     }
     crate::sync::SyncEngine::with_options_and_target(
         &config.state_dir,
