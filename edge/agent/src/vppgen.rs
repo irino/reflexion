@@ -56,9 +56,15 @@
 //! | `af_packet_dump` | `plugins/af_packet.api.json` | `0x51077d14` |
 //! | `af_packet_details` | `plugins/af_packet.api.json` | `0x58c7c042` |
 //!
-//! Field conventions measured from the same tree's vapi
-//! headers: a `string` field is a `u32` length plus the
-//! bytes (never fixed-padded); `vl_api_address_t` is an
+//! Field conventions measured from the same tree's
+//! headers (F17 probe): a `string[N]` field is a fixed
+//! `u8[N]`, NUL-padded — the IKEv2 and policer `name`
+//! fields are `string[64]`, and encoding them as a
+//! length-prefixed `vl_api_string_t` undersized every
+//! such message and the pinned VPP never answered it
+//! (the same class as the NAT44 tag, F16); only a
+//! bare `string` (the dump `name_filter`) is a `u32`
+//! length plus the bytes. `vl_api_address_t` is an
 //! address-family byte (`0` = IPv4, `1` = IPv6) plus a
 //! 16-byte union (IPv4 in the first four bytes).
 //!
@@ -643,20 +649,20 @@ pub const IKEV2_AUTH_RSA_SIG: u8 = 1;
 pub const IKEV2_AUTH_SHARED_KEY: u8 = 2;
 
 /// The body of `ikev2_profile_add_del`:
-/// `{string name, bool is_add}`.
+/// `{string[64] name, bool is_add}`.
 pub fn ikev2_profile_add_del_body(name: &str, is_add: bool) -> Vec<u8> {
     let mut body = BeWriter::default();
-    body.string(name);
+    body.fixed_string(name, 64);
     body.u8(is_add as u8);
     body.0
 }
 
-/// The body of `ikev2_profile_set_auth`: `{string name,
+/// The body of `ikev2_profile_set_auth`: `{string[64] name,
 /// u8 auth_method, bool is_hex, u32 data_len,
 /// u8 data[data_len]}`.
 pub fn ikev2_profile_set_auth_body(name: &str, method: u8, data: &[u8]) -> Vec<u8> {
     let mut body = BeWriter::default();
-    body.string(name);
+    body.fixed_string(name, 64);
     body.u8(method);
     body.u8(0);
     body.u32(data.len() as u32);
@@ -664,12 +670,12 @@ pub fn ikev2_profile_set_auth_body(name: &str, method: u8, data: &[u8]) -> Vec<u
     body.0
 }
 
-/// The body of `ikev2_profile_set_id`: `{string name,
+/// The body of `ikev2_profile_set_id`: `{string[64] name,
 /// bool is_local, u8 id_type, u32 data_len,
 /// u8 data[data_len]}`.
 pub fn ikev2_profile_set_id_body(name: &str, is_local: bool, id_type: u8, data: &[u8]) -> Vec<u8> {
     let mut body = BeWriter::default();
-    body.string(name);
+    body.fixed_string(name, 64);
     body.u8(is_local as u8);
     body.u8(id_type);
     body.u32(data.len() as u32);
@@ -677,7 +683,7 @@ pub fn ikev2_profile_set_id_body(name: &str, is_local: bool, id_type: u8, data: 
     body.0
 }
 
-/// The body of `ikev2_profile_set_ts`: `{string name,
+/// The body of `ikev2_profile_set_ts`: `{string[64] name,
 /// vl_api_ikev2_ts_t ts}` where the ts is `{u32
 /// sa_index, u32 child_sa_index, bool is_local,
 /// u8 protocol_id, u16 start_port, u16 end_port,
@@ -703,7 +709,7 @@ pub fn ikev2_profile_set_ts_body(
     }
     let (start_port, end_port) = ports.unwrap_or((0, 65535));
     let mut body = BeWriter::default();
-    body.string(name);
+    body.fixed_string(name, 64);
     body.u32(0);
     body.u32(0);
     body.u8(is_local as u8);
@@ -716,27 +722,27 @@ pub fn ikev2_profile_set_ts_body(
 }
 
 /// The body of `ikev2_set_tunnel_interface`:
-/// `{string name, vl_api_interface_index_t sw_if_index}`.
+/// `{string[64] name, vl_api_interface_index_t sw_if_index}`.
 pub fn ikev2_set_tunnel_interface_body(name: &str, sw_if_index: u32) -> Vec<u8> {
     let mut body = BeWriter::default();
-    body.string(name);
+    body.fixed_string(name, 64);
     body.u32(sw_if_index);
     body.0
 }
 
-/// The body of `ikev2_set_responder`: `{string name,
+/// The body of `ikev2_set_responder`: `{string[64] name,
 /// vl_api_ikev2_responder_t responder}` where the
 /// responder is `{interface_index sw_if_index,
 /// vl_api_address_t addr}`.
 pub fn ikev2_set_responder_body(name: &str, sw_if_index: u32, addr: &[u8; 17]) -> Vec<u8> {
     let mut body = BeWriter::default();
-    body.string(name);
+    body.fixed_string(name, 64);
     body.u32(sw_if_index);
     body.bytes(addr);
     body.0
 }
 
-/// The body of `ikev2_set_ike_transforms`: `{string
+/// The body of `ikev2_set_ike_transforms`: `{string[64]
 /// name, vl_api_ikev2_ike_transforms_t tr}` where the
 /// transforms are `{u8 crypto_alg, u32 crypto_key_size,
 /// u8 integ_alg, u8 prf_alg, u8 dh_group}`. The PRF
@@ -750,7 +756,7 @@ pub fn ikev2_set_ike_transforms_body(
     dh_group: u8,
 ) -> Vec<u8> {
     let mut body = BeWriter::default();
-    body.string(name);
+    body.fixed_string(name, 64);
     body.u8(crypto_alg);
     body.u32(crypto_key_size);
     body.u8(integ_alg);
@@ -759,7 +765,7 @@ pub fn ikev2_set_ike_transforms_body(
     body.0
 }
 
-/// The body of `ikev2_set_esp_transforms`: `{string
+/// The body of `ikev2_set_esp_transforms`: `{string[64]
 /// name, vl_api_ikev2_esp_transforms_t tr}` where the
 /// transforms are `{u8 crypto_alg, u32 crypto_key_size,
 /// u8 integ_alg}`.
@@ -770,21 +776,21 @@ pub fn ikev2_set_esp_transforms_body(
     integ_alg: u8,
 ) -> Vec<u8> {
     let mut body = BeWriter::default();
-    body.string(name);
+    body.fixed_string(name, 64);
     body.u8(crypto_alg);
     body.u32(crypto_key_size);
     body.u8(integ_alg);
     body.0
 }
 
-/// The body of `ikev2_set_sa_lifetime`: `{string name,
+/// The body of `ikev2_set_sa_lifetime`: `{string[64] name,
 /// u64 lifetime, u32 lifetime_jitter, u32 handover,
 /// u64 lifetime_maxdata}`. Jitter and handover take the
 /// original agent's constants (10 s / 5 s); maxdata is
 /// unlimited (0), as on the original.
 pub fn ikev2_set_sa_lifetime_body(name: &str, lifetime: u64) -> Vec<u8> {
     let mut body = BeWriter::default();
-    body.string(name);
+    body.fixed_string(name, 64);
     body.u64(lifetime);
     body.u32(10);
     body.u32(5);
@@ -792,10 +798,10 @@ pub fn ikev2_set_sa_lifetime_body(name: &str, lifetime: u64) -> Vec<u8> {
     body.0
 }
 
-/// The body of `ikev2_initiate_sa_init`: `{string name}`.
+/// The body of `ikev2_initiate_sa_init`: `{string[64] name}`.
 pub fn ikev2_initiate_sa_init_body(name: &str) -> Vec<u8> {
     let mut body = BeWriter::default();
-    body.string(name);
+    body.fixed_string(name, 64);
     body.0
 }
 
@@ -1293,7 +1299,7 @@ pub fn qos_classification_policer_config(
 }
 
 /// The body of `policer_add_del`: `{bool is_add,
-/// string name, u32 cir, u32 eir, u64 cb, u64 eb,
+/// string[64] name, u32 cir, u32 eir, u64 cb, u64 eb,
 /// rate_type, round_type, type, bool color_aware,
 /// conform_action, exceed_action, violate_action}`
 /// (each action is `{u8 type, u8 dscp}`). Rates are
@@ -1303,7 +1309,7 @@ pub fn qos_classification_policer_config(
 pub fn policer_add_del_body(is_add: bool, name: &str, config: &PolicerConfig) -> Vec<u8> {
     let mut body = BeWriter::default();
     body.u8(is_add as u8);
-    body.string(name);
+    body.fixed_string(name, 64);
     body.u32(config.cir_kbps);
     body.u32(config.eir_kbps);
     body.u64(config.cb);
@@ -1323,13 +1329,13 @@ pub fn policer_add_del_body(is_add: bool, name: &str, config: &PolicerConfig) ->
     body.0
 }
 
-/// The body of `policer_input`: `{string name,
+/// The body of `policer_input`: `{string[64] name,
 /// sw_if_index, bool apply}` — the upstream input
 /// feature attach, the counterpart of the fork's
 /// `ip4_policer_add_del` attach.
 pub fn policer_input_body(name: &str, sw_if_index: u32, apply: bool) -> Vec<u8> {
     let mut body = BeWriter::default();
-    body.string(name);
+    body.fixed_string(name, 64);
     body.u32(sw_if_index);
     body.u8(apply as u8);
     body.0
@@ -1878,18 +1884,18 @@ mod tests {
 
     #[test]
     fn ikev2_bodies_match_the_api_definitions() {
-        // profile_add_del: string name + is_add.
+        // profile_add_del: string[64] name + is_add.
         let mut expected = Vec::new();
-        expected.extend(8u32.to_be_bytes());
         expected.extend(b"tunnel-3");
+        expected.extend([0u8; 56]); // string[64], NUL-padded
         expected.push(1);
         assert_eq!(ikev2_profile_add_del_body("tunnel-3", true), expected);
 
         // set_auth: name + method + is_hex + len + data.
         let body = ikev2_profile_set_auth_body("tunnel-3", IKEV2_AUTH_SHARED_KEY, b"shared-secret");
         let mut expected = Vec::new();
-        expected.extend(8u32.to_be_bytes());
         expected.extend(b"tunnel-3");
+        expected.extend([0u8; 56]); // string[64], NUL-padded
         expected.extend([2, 0]);
         expected.extend(13u32.to_be_bytes());
         expected.extend(b"shared-secret");
@@ -1899,8 +1905,8 @@ mod tests {
         // ports + the default whole-IPv4 range.
         let body = ikev2_profile_set_ts_body("tunnel-3", true, None, None, None).unwrap();
         let mut expected = Vec::new();
-        expected.extend(8u32.to_be_bytes());
         expected.extend(b"tunnel-3");
+        expected.extend([0u8; 56]); // string[64], NUL-padded
         expected.extend(0u32.to_be_bytes());
         expected.extend(0u32.to_be_bytes());
         expected.extend([1, 0]);
@@ -1923,8 +1929,8 @@ mod tests {
             ikev2_dh_group("modp2048").unwrap(),
         );
         let mut expected = Vec::new();
-        expected.extend(8u32.to_be_bytes());
         expected.extend(b"tunnel-3");
+        expected.extend([0u8; 56]); // string[64], NUL-padded
         expected.push(12);
         expected.extend(128u32.to_be_bytes());
         expected.extend([2, 2, 14]);
@@ -1934,8 +1940,8 @@ mod tests {
         // original's jitter/handover + unlimited data.
         let body = ikev2_set_sa_lifetime_body("tunnel-3", 3600);
         let mut expected = Vec::new();
-        expected.extend(8u32.to_be_bytes());
         expected.extend(b"tunnel-3");
+        expected.extend([0u8; 56]); // string[64], NUL-padded
         expected.extend(3600u64.to_be_bytes());
         expected.extend(10u32.to_be_bytes());
         expected.extend(5u32.to_be_bytes());
@@ -2128,8 +2134,8 @@ mod tests {
         assert_eq!(config.policer_type, POLICER_TYPE_1R2C);
         let body = policer_add_del_body(true, "reflexion-qos-ge0", &config);
         let mut expected = vec![1u8];
-        expected.extend(17u32.to_be_bytes()); // name length
         expected.extend(b"reflexion-qos-ge0");
+        expected.extend([0u8; 47]); // string[64], NUL-padded
         expected.extend(100_000u32.to_be_bytes()); // cir
         expected.extend(0u32.to_be_bytes()); // eir
         expected.extend(1_250_000u64.to_be_bytes()); // cb
@@ -2151,8 +2157,8 @@ mod tests {
         assert_eq!(config.policer_type, POLICER_TYPE_2R3C_RFC2698);
         let body = policer_add_del_body(true, "reflexion-qos-clfr-ge0", &config);
         let mut expected = vec![1u8];
-        expected.extend(22u32.to_be_bytes());
         expected.extend(b"reflexion-qos-clfr-ge0");
+        expected.extend([0u8; 42]); // string[64], NUL-padded
         expected.extend(50_000u32.to_be_bytes());
         expected.extend(70_000u32.to_be_bytes());
         expected.extend(625_000u64.to_be_bytes());
@@ -2171,8 +2177,8 @@ mod tests {
         // policer_input: name, index, apply.
         let body = policer_input_body("reflexion-qos-ge0", 7, true);
         let mut expected = Vec::new();
-        expected.extend(17u32.to_be_bytes());
         expected.extend(b"reflexion-qos-ge0");
+        expected.extend([0u8; 47]); // string[64], NUL-padded
         expected.extend(7u32.to_be_bytes());
         expected.push(1);
         assert_eq!(body, expected);

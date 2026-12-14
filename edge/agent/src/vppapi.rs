@@ -84,12 +84,106 @@ pub enum VppApiError {
 /// numeric code still prints).
 fn retval_name(code: i32) -> Option<&'static str> {
     match code {
+        -1 => Some("VNET_API_ERROR_UNSPECIFIED"),
         -6 => Some("VNET_API_ERROR_NO_SUCH_ENTRY"),
+        -54 => Some("VNET_API_ERROR_NO_MATCHING_INTERFACE"),
+        -65 => Some("VNET_API_ERROR_NO_SUCH_TABLE"),
+        -73 => Some("VNET_API_ERROR_INVALID_ARGUMENT"),
+        -81 => Some("VNET_API_ERROR_VALUE_EXIST"),
         -116 => Some("VNET_API_ERROR_ENTRY_ALREADY_EXISTS"),
         -126 => Some("VNET_API_ERROR_UNSUPPORTED"),
         -170 => Some("VNET_API_ERROR_FEATURE_ALREADY_ENABLED"),
         _ => None,
     }
+}
+
+/// What a binary-API call is trying to make true, for
+/// idempotence classification ([`idempotent_retval`]):
+/// the executors converge by re-applying the whole
+/// resulting plan, so an add that finds its object
+/// already programmed and a delete that finds it
+/// already gone are success — but only for the exact
+/// (call, intent, retval) combinations the pinned VPP
+/// was measured to answer for that situation (F17).
+/// Enable / start / attach map to `Add`, disable /
+/// stop / detach to `Delete`; replace-style setters
+/// are `Set`; one-shot operations (initiate, reset
+/// stats) are `Action`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallIntent {
+    /// Create / enable / start / attach.
+    Add,
+    /// Delete / disable / stop / detach / clear.
+    Delete,
+    /// Replace-style setter (re-apply answers 0).
+    Set,
+    /// One-shot operation, not convergent state.
+    Action,
+}
+
+/// The (call, intent, retval) combinations that mean
+/// "the desired state already holds" and are success,
+/// measured against the extracted pinned VPP
+/// 27.02-rc0~975-g84d995637 (add, re-add, delete,
+/// re-delete per family; F17 probe, 2026-12-14).
+/// Every other combination is a real error: in
+/// particular a retval that also signals
+/// misconfiguration for the same call and intent is
+/// never listed (the table-driven audit test in this
+/// module enumerates every call the agent makes and
+/// the decision for each, including the explicit
+/// not-tolerated entries). Notable measured answers
+/// behind the table: the NAT44 interface-address and
+/// static-mapping adds and the policer add answer
+/// -81 `VALUE_EXIST` on re-add (not -116, which only
+/// `vrrp_vr_add_del` answers); the classify table
+/// delete and the policer-classify detach answer -65
+/// `NO_SUCH_TABLE` when already gone (not -6); the
+/// IKEv2 profile add/delete answer -1 `UNSPECIFIED`
+/// for exists/absent (the call carries only a name,
+/// so no other misconfiguration is expressible);
+/// `policer_input` detach answers -73 when not
+/// attached and -6 when the policer itself is gone
+/// (either way it is not attached; the apply side's
+/// -6 is a real missing policer and is not listed);
+/// `qos_mark_enable_disable` disable answers -81 on
+/// re-disable but -54 when the interface was never
+/// marked (only -81 is listed). Calls whose re-apply
+/// already answers 0 in VPP (the NAT44 feature add,
+/// the IKEv2 setters, QoS map update/delete, ACL
+/// list set/clear, classify session add, the
+/// reflexion plugins' replace-style adds) need no
+/// entry; the fwabf plugin collapses every error to
+/// -73, so its deletes are deliberately not listed —
+/// absent is indistinguishable from invalid there.
+const IDEMPOTENT_RETVALS: &[(&str, CallIntent, i32)] = &[
+    ("nat44_ed_plugin_enable_disable", CallIntent::Add, -170),
+    ("nat44_interface_add_del_feature", CallIntent::Delete, -6),
+    ("nat44_add_del_interface_addr", CallIntent::Add, -81),
+    ("nat44_add_del_interface_addr", CallIntent::Delete, -6),
+    ("nat44_add_del_static_mapping", CallIntent::Add, -81),
+    ("nat44_add_del_static_mapping", CallIntent::Delete, -6),
+    ("ikev2_profile_add_del", CallIntent::Add, -1),
+    ("ikev2_profile_add_del", CallIntent::Delete, -1),
+    ("vrrp_vr_add_del", CallIntent::Add, -116),
+    ("vrrp_vr_add_del", CallIntent::Delete, -6),
+    ("vrrp_vr_start_stop", CallIntent::Delete, -6),
+    ("policer_add_del", CallIntent::Add, -81),
+    ("policer_add_del", CallIntent::Delete, -6),
+    ("policer_input", CallIntent::Delete, -73),
+    ("policer_input", CallIntent::Delete, -6),
+    ("qos_mark_enable_disable", CallIntent::Delete, -81),
+    ("classify_add_del_table", CallIntent::Delete, -65),
+    ("policer_classify_set_interface", CallIntent::Delete, -65),
+    ("acl_del", CallIntent::Delete, -6),
+];
+
+/// Whether `retval` from `call` under `intent` means
+/// the desired state already holds (convergent
+/// re-apply success), per the measured classification
+/// table in this module.
+pub fn idempotent_retval(call: &str, intent: CallIntent, retval: i32) -> bool {
+    IDEMPOTENT_RETVALS.contains(&(call, intent, retval))
 }
 
 impl std::fmt::Display for VppApiError {
@@ -827,6 +921,392 @@ mod tests {
         // A truncated reply names the call too.
         let err = check_retval("some_call", &[0u8; 4], 6).unwrap_err();
         assert!(err.to_string().contains("some_call"), "{err}");
+    }
+
+    /// The F17 systematic audit: every binary-API call
+    /// the agent makes (realtarget + fwabf families;
+    /// the dumps — `sw_interface_dump`,
+    /// `af_packet_dump`, `reflexion_lannat_*_dump`,
+    /// `fwabf_*_dump` — are read-only and carry no
+    /// retval), the intents it is made under, and the
+    /// retvals classified as already-in-desired-state
+    /// for each. Decisions are from the pinned-tree
+    /// probe (add / re-add / delete / re-delete) unless
+    /// the reason says source-read (the reflexion
+    /// plugins, which are not in the extracted tree).
+    /// An empty list is an explicit not-tolerated
+    /// decision, with its reason.
+    #[test]
+    fn idempotence_audit_covers_every_call() {
+        use CallIntent::{Action, Add, Delete, Set};
+        // (call, intent, tolerated retvals, reason)
+        let audit: &[(&str, CallIntent, &[i32], &str)] = &[
+            (
+                "nat44_ed_plugin_enable_disable",
+                Add,
+                &[-170],
+                "re-enable answers -170 (F16)",
+            ),
+            (
+                "nat44_interface_add_del_feature",
+                Add,
+                &[],
+                "re-add answers 0 in VPP",
+            ),
+            (
+                "nat44_interface_add_del_feature",
+                Delete,
+                &[-6],
+                "re-delete answers -6",
+            ),
+            (
+                "nat44_add_del_interface_addr",
+                Add,
+                &[-81],
+                "re-add answers -81 VALUE_EXIST (F17)",
+            ),
+            (
+                "nat44_add_del_interface_addr",
+                Delete,
+                &[-6],
+                "re-delete answers -6",
+            ),
+            (
+                "nat44_add_del_static_mapping",
+                Add,
+                &[-81],
+                "re-add answers -81, both mapping forms",
+            ),
+            (
+                "nat44_add_del_static_mapping",
+                Delete,
+                &[-6],
+                "re-delete answers -6",
+            ),
+            (
+                "ikev2_profile_add_del",
+                Add,
+                &[-1],
+                "exists answers -1 UNSPECIFIED; name-only call",
+            ),
+            (
+                "ikev2_profile_add_del",
+                Delete,
+                &[-1],
+                "absent answers -1 UNSPECIFIED; name-only call",
+            ),
+            (
+                "ikev2_profile_set_auth",
+                Set,
+                &[],
+                "re-set answers 0; -1 is a missing profile",
+            ),
+            (
+                "ikev2_profile_set_id",
+                Set,
+                &[],
+                "re-set answers 0; error is a missing profile",
+            ),
+            (
+                "ikev2_profile_set_ts",
+                Set,
+                &[],
+                "re-set answers 0; error is a missing profile",
+            ),
+            (
+                "ikev2_set_tunnel_interface",
+                Set,
+                &[],
+                "re-set answers 0; error is a missing profile",
+            ),
+            (
+                "ikev2_set_responder",
+                Set,
+                &[],
+                "re-set answers 0; error is a missing profile",
+            ),
+            (
+                "ikev2_set_ike_transforms",
+                Set,
+                &[],
+                "re-set answers 0; error is a missing profile",
+            ),
+            (
+                "ikev2_set_esp_transforms",
+                Set,
+                &[],
+                "re-set answers 0; error is a missing profile",
+            ),
+            (
+                "ikev2_set_sa_lifetime",
+                Set,
+                &[],
+                "re-set answers 0; error is a missing profile",
+            ),
+            (
+                "ikev2_initiate_sa_init",
+                Action,
+                &[],
+                "one-shot; -1 is an incomplete/missing profile",
+            ),
+            (
+                "vrrp_vr_add_del",
+                Add,
+                &[-116],
+                "re-add answers -116 ENTRY_ALREADY_EXISTS",
+            ),
+            ("vrrp_vr_add_del", Delete, &[-6], "re-delete answers -6"),
+            (
+                "vrrp_vr_start_stop",
+                Add,
+                &[],
+                "re-start answers 0; -6 start-absent is real",
+            ),
+            (
+                "vrrp_vr_start_stop",
+                Delete,
+                &[-6],
+                "stop of an absent VR answers -6 (re-stop is 0)",
+            ),
+            (
+                "policer_add_del",
+                Add,
+                &[-81],
+                "re-add answers -81 (not -116); appid recreates on it",
+            ),
+            ("policer_add_del", Delete, &[-6], "re-delete answers -6"),
+            (
+                "policer_input",
+                Add,
+                &[],
+                "re-apply answers 0; -6 is a missing policer",
+            ),
+            (
+                "policer_input",
+                Delete,
+                &[-73, -6],
+                "re-detach -73, policer gone -6: not attached either way",
+            ),
+            ("qos_egress_map_update", Set, &[], "re-update answers 0"),
+            (
+                "qos_egress_map_delete",
+                Delete,
+                &[],
+                "delete of an absent map answers 0",
+            ),
+            ("qos_mark_enable_disable", Add, &[], "re-enable answers 0"),
+            (
+                "qos_mark_enable_disable",
+                Delete,
+                &[-81],
+                "re-disable -81; never-marked -54 is real",
+            ),
+            (
+                "classify_add_del_table",
+                Add,
+                &[],
+                "duplicate mask creates a second table (0)",
+            ),
+            (
+                "classify_add_del_table",
+                Delete,
+                &[-65],
+                "re-delete answers -65 NO_SUCH_TABLE (not -6)",
+            ),
+            (
+                "classify_add_del_session",
+                Add,
+                &[],
+                "re-add answers 0; the agent never deletes sessions",
+            ),
+            (
+                "policer_classify_set_interface",
+                Add,
+                &[],
+                "re-attach answers 0; error is a missing table",
+            ),
+            (
+                "policer_classify_set_interface",
+                Delete,
+                &[-65],
+                "re-detach answers -65",
+            ),
+            (
+                "acl_add_replace",
+                Add,
+                &[],
+                "create always allocates a new index",
+            ),
+            (
+                "acl_add_replace",
+                Set,
+                &[],
+                "replace by recorded index; error is a stale index",
+            ),
+            (
+                "acl_interface_set_acl_list",
+                Set,
+                &[],
+                "re-set of the same list answers 0",
+            ),
+            (
+                "acl_interface_set_acl_list",
+                Delete,
+                &[],
+                "re-clear answers 0",
+            ),
+            ("acl_del", Delete, &[-6], "re-delete answers -6"),
+            (
+                "reflexion_lannat_action_add_del",
+                Set,
+                &[],
+                "source-read: add replaces the whole array",
+            ),
+            (
+                "reflexion_lannat_action_add_del",
+                Delete,
+                &[],
+                "source-read: delete is clear-all, answers 0",
+            ),
+            (
+                "reflexion_lannat_attach_detach_match_acls",
+                Add,
+                &[],
+                "source-read: attach replaces the list",
+            ),
+            (
+                "reflexion_lannat_attach_detach_match_acls",
+                Delete,
+                &[],
+                "source-read: detach clears; -73 is a bad index",
+            ),
+            (
+                "fwabf_link_add_del",
+                Add,
+                &[],
+                "source-read: plugin add is replace/idempotent",
+            ),
+            (
+                "fwabf_link_add_del",
+                Delete,
+                &[],
+                "source-read: absent collapses to -73, as does invalid",
+            ),
+            (
+                "fwabf_link6_add_del",
+                Add,
+                &[],
+                "source-read: plugin add is replace/idempotent",
+            ),
+            (
+                "fwabf_link6_add_del",
+                Delete,
+                &[],
+                "source-read: absent collapses to -73, as does invalid",
+            ),
+            (
+                "fwabf_policy_add_del",
+                Add,
+                &[],
+                "source-read: plugin add is replace/idempotent",
+            ),
+            (
+                "fwabf_policy_add_del",
+                Delete,
+                &[],
+                "source-read: absent collapses to -73, as does invalid",
+            ),
+            (
+                "fwabf_attach_add_del",
+                Add,
+                &[],
+                "source-read: re-attach answers 0 in the plugin",
+            ),
+            (
+                "fwabf_attach_add_del",
+                Delete,
+                &[],
+                "source-read: not-attached collapses to -73, as does invalid",
+            ),
+            (
+                "fwabf_attach6_add_del",
+                Add,
+                &[],
+                "source-read: re-attach answers 0 in the plugin",
+            ),
+            (
+                "fwabf_attach6_add_del",
+                Delete,
+                &[],
+                "source-read: not-attached collapses to -73, as does invalid",
+            ),
+            (
+                "fwabf_quality_set",
+                Set,
+                &[],
+                "source-read: setter; -73 is a real rejection",
+            ),
+            (
+                "fwabf_quality_requirements_set",
+                Set,
+                &[],
+                "source-read: setter; -73 is a real rejection",
+            ),
+            (
+                "fwabf_policy_quality_requirements_set",
+                Set,
+                &[],
+                "source-read: set/clear; -73 is a real rejection",
+            ),
+            (
+                "fwabf_policy_reset_stats",
+                Action,
+                &[],
+                "source-read: one-shot; absent policy is real",
+            ),
+            (
+                "fwabf_policy6_reset_stats",
+                Action,
+                &[],
+                "source-read: one-shot; absent policy is real",
+            ),
+            (
+                "fwabf_label_reset_stats",
+                Action,
+                &[],
+                "source-read: one-shot; absent label is real",
+            ),
+            (
+                "fwabf_label6_reset_stats",
+                Action,
+                &[],
+                "source-read: one-shot; absent label is real",
+            ),
+        ];
+        // Every candidate retval the audit considered,
+        // plus 0 (success is check_retval's business,
+        // never a tolerated error).
+        let candidates = [0, -1, -6, -54, -65, -73, -81, -116, -126, -170];
+        for (call, intent, tolerated, reason) in audit {
+            assert!(!reason.is_empty(), "{call} {intent:?} needs a reason");
+            for code in candidates {
+                assert_eq!(
+                    idempotent_retval(call, *intent, code),
+                    tolerated.contains(&code),
+                    "{call} {intent:?} retval {code}: {reason}"
+                );
+            }
+        }
+        // The classification table carries no entry the
+        // audit does not enumerate.
+        for (call, intent, code) in IDEMPOTENT_RETVALS {
+            assert!(
+                audit.iter().any(|(c, i, tolerated, _)| {
+                    c == call && i == intent && tolerated.contains(code)
+                }),
+                "unaudited classification {call} {intent:?} {code}"
+            );
+        }
     }
 
     #[test]

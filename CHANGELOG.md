@@ -561,6 +561,28 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **VPP binary-API re-applies are idempotence-classified**
+  (agent, patch 112, Phase 6 tranche-3 finding F17): every
+  full sync after the first failed
+  `nat44_add_del_interface_addr` with retval -81
+  `VALUE_EXIST` (HTTP 502; routes never installed,
+  P6-03b/04b/05b blocked). A central classification
+  (call + intent + retval, measured add/re-add/delete/
+  re-delete against the extracted pinned VPP for every
+  binary-API call the agent makes) now treats
+  already-in-desired-state answers as success — including
+  the static-mapping and policer adds (-81, not -116),
+  the classify-table delete and policer-classify detach
+  (-65), and the IKEv2 profile add/delete (-1) — while
+  retvals that signal real misconfiguration stay errors.
+  The probe also found the IKEv2/policer `name` fields
+  (`string[64]`) and the ACL list `n_input` byte were
+  mis-encoded and went unanswered; both are fixed.
+  Verified by the table-driven audit test, NAT44 re-apply
+  tests against a fake socksvr, and the pinned-tree
+  probe; live confirmation remains Phase 6 tranche 4 and
+  no register item closes.
+
 - **VPP NAT44 applies enable the NAT44-ED plugin first**
   (agent, patch 111, Phase 6 tranche-2 finding F16):
   the AF-XDP DIA apply failed deterministically with

@@ -815,6 +815,23 @@ disposition waits for validation under D8). Count stays
   pass is recorded here either: the AF-XDP DIA apply
   and the P6-01c/03b/04b/05b legs are re-validated
   live in tranche 3.
+- Finding F17 (Phase 6 tranche 3, 2026-12-14: every
+  full sync after the first failed
+  `nat44_add_del_interface_addr` with retval -81
+  `VALUE_EXIST`, HTTP 502, routes never installed,
+  P6-03b/04b/05b blocked) is fixed in code by
+  patch 112 — a central idempotence classification
+  (call + intent + retval) covering every binary-API
+  call the agent makes, measured add/re-add/delete/
+  re-delete against the extracted pinned VPP tree,
+  plus the probe-found IKEv2/policer `string[64]`
+  name and ACL-list `n_input` encoding fixes —
+  verified by the table-driven audit test, NAT44
+  re-apply tests against a fake socksvr, and the
+  pinned-tree probe. No sub-entry pass is recorded
+  here and the open count stays 21: the AF-XDP DIA
+  re-apply and the P6-03b/04b/05b legs are
+  re-validated live in tranche 4.
 - Confidence: high for a–g; ED-02h = needs coordinator check (how much of the 2026-12-05 run closes it).
 
 ### ED-04 — zebra-rs targets: only a static route ever verified live (the one-document apply + readback is implemented)

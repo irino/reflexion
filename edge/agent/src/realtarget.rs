@@ -195,7 +195,7 @@ use crate::edge::{ControlPlane, DataPlane, EdgePlan, HostFile, SWANCTL_CONF_PATH
 use crate::fwabf::{AclRule, ApiTransport, FwabfTransport};
 use crate::multilink::MultilinkTarget;
 use crate::sync::{diff_plans, FileTarget, PlanTarget};
-use crate::vppapi::{BeWriter, VppApiClient};
+use crate::vppapi::{BeWriter, CallIntent, VppApiClient};
 use crate::vppgen::{self, Ikev2Setting};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -615,22 +615,6 @@ pub struct QosPolicyIface {
     pub classification_attached: bool,
 }
 
-/// `VNET_API_ERROR_ENTRY_ALREADY_EXISTS` (the pinned
-/// tree's `vnet/error.h`). The real target's executors
-/// converge stateful sections by re-applying the whole
-/// resulting plan, so an add that finds its object
-/// already programmed is success, not failure.
-const RETVAL_ENTRY_ALREADY_EXISTS: i32 = -116;
-/// `VNET_API_ERROR_NO_SUCH_ENTRY` (same source); the
-/// mirror tolerance for deletes.
-const RETVAL_NO_SUCH_ENTRY: i32 = -6;
-/// `VNET_API_ERROR_FEATURE_ALREADY_ENABLED` (same
-/// source): re-enabling the NAT44-ED plugin (an agent
-/// restart against a VPP that kept it enabled) is
-/// success, measured on the extracted pinned tree
-/// (F16).
-const RETVAL_FEATURE_ALREADY_ENABLED: i32 = -170;
-
 /// The production [`VppApiOps`]: the ACL family over the
 /// fwabf transport's binary-API encodings (the
 /// `acl_add_replace` encoding generalised from
@@ -752,11 +736,14 @@ impl ProdVppApiOps {
             .ok_or_else(|| format!("interface {interface} not in the dataplane"))
     }
 
-    /// One binary-API call whose standard reply retval is
-    /// checked, tolerating the given retval codes as
-    /// success (convergent re-apply; see
-    /// [`RETVAL_ENTRY_ALREADY_EXISTS`]).
-    fn call_checked(&mut self, name: &str, body: &[u8], tolerate: &[i32]) -> Result<(), String> {
+    /// One binary-API call whose standard reply retval
+    /// is checked under `intent`: a retval the central
+    /// classification ([`crate::vppapi::idempotent_retval`],
+    /// F17) lists for this call and intent means the
+    /// desired state already holds (convergent
+    /// re-apply) and is success; anything else is the
+    /// named error.
+    fn call_checked(&mut self, name: &str, intent: CallIntent, body: &[u8]) -> Result<(), String> {
         let reply = self
             .client
             .call(name, body)
@@ -766,7 +753,7 @@ impl ProdVppApiOps {
             Err(err)
                 if err
                     .retval_code()
-                    .is_some_and(|code| tolerate.contains(&code)) =>
+                    .is_some_and(|code| crate::vppapi::idempotent_retval(name, intent, code)) =>
             {
                 Ok(())
             }
@@ -796,7 +783,7 @@ impl ProdVppApiOps {
             Ikev2Setting::TunnelInterface(interface) => {
                 let sw_if_index = self.if_index(interface)?;
                 let body = vppgen::ikev2_set_tunnel_interface_body(name, sw_if_index);
-                self.call_checked("ikev2_set_tunnel_interface", &body, &[])
+                self.call_checked("ikev2_set_tunnel_interface", CallIntent::Set, &body)
             }
             Ikev2Setting::Gateway { interface, address } => {
                 // The plan's gateway binding (the
@@ -808,7 +795,7 @@ impl ProdVppApiOps {
                 let sw_if_index = self.if_index(interface)?;
                 let (addr, _) = vppgen::address_bytes(address)?;
                 let body = vppgen::ikev2_set_responder_body(name, sw_if_index, &addr);
-                self.call_checked("ikev2_set_responder", &body, &[])
+                self.call_checked("ikev2_set_responder", CallIntent::Set, &body)
             }
             Ikev2Setting::AuthSharedKey(psk) => {
                 let body = vppgen::ikev2_profile_set_auth_body(
@@ -816,7 +803,7 @@ impl ProdVppApiOps {
                     vppgen::IKEV2_AUTH_SHARED_KEY,
                     psk.as_bytes(),
                 );
-                self.call_checked("ikev2_profile_set_auth", &body, &[])
+                self.call_checked("ikev2_profile_set_auth", CallIntent::Set, &body)
             }
             Ikev2Setting::AuthCertificate(remote_id) => {
                 // The original's auth data is the remote
@@ -833,7 +820,7 @@ impl ProdVppApiOps {
                     vppgen::IKEV2_AUTH_RSA_SIG,
                     path.to_string_lossy().as_bytes(),
                 );
-                self.call_checked("ikev2_profile_set_auth", &body, &[])
+                self.call_checked("ikev2_profile_set_auth", CallIntent::Set, &body)
             }
             Ikev2Setting::ReplayCheck(enabled) => {
                 eprintln!(
@@ -852,7 +839,7 @@ impl ProdVppApiOps {
             Ikev2Setting::Id { local, value } => {
                 let (id_type, data) = vppgen::ikev2_id_data(value);
                 let body = vppgen::ikev2_profile_set_id_body(name, *local, id_type, &data);
-                self.call_checked("ikev2_profile_set_id", &body, &[])
+                self.call_checked("ikev2_profile_set_id", CallIntent::Set, &body)
             }
             Ikev2Setting::TrafficSelector {
                 local,
@@ -865,7 +852,7 @@ impl ProdVppApiOps {
                     .map(|(start, end)| (start.as_str(), end.as_str()));
                 let body =
                     vppgen::ikev2_profile_set_ts_body(name, *local, *proto, addr_refs, *ports)?;
-                self.call_checked("ikev2_profile_set_ts", &body, &[])
+                self.call_checked("ikev2_profile_set_ts", CallIntent::Set, &body)
             }
             Ikev2Setting::IkeProposal { crypto, integ, dh } => {
                 let (alg, bits) = vppgen::ikev2_crypto_alg(crypto)?;
@@ -875,13 +862,13 @@ impl ProdVppApiOps {
                     None => 0,
                 };
                 let body = vppgen::ikev2_set_ike_transforms_body(name, alg, bits, integ, dh);
-                self.call_checked("ikev2_set_ike_transforms", &body, &[])
+                self.call_checked("ikev2_set_ike_transforms", CallIntent::Set, &body)
             }
             Ikev2Setting::EspProposal { crypto, integ } => {
                 let (alg, bits) = vppgen::ikev2_crypto_alg(crypto)?;
                 let integ = vppgen::ikev2_integ_alg(integ)?;
                 let body = vppgen::ikev2_set_esp_transforms_body(name, alg, bits, integ);
-                self.call_checked("ikev2_set_esp_transforms", &body, &[])
+                self.call_checked("ikev2_set_esp_transforms", CallIntent::Set, &body)
             }
             Ikev2Setting::Lifetime { ike, child, pfs } => {
                 if let Some(seconds) = ike {
@@ -905,7 +892,7 @@ impl ProdVppApiOps {
                 match child {
                     Some(seconds) => {
                         let body = vppgen::ikev2_set_sa_lifetime_body(name, *seconds);
-                        self.call_checked("ikev2_set_sa_lifetime", &body, &[])
+                        self.call_checked("ikev2_set_sa_lifetime", CallIntent::Set, &body)
                     }
                     None => Ok(()),
                 }
@@ -952,7 +939,7 @@ impl ProdVppApiOps {
         let (retval, index) = self.call_for_index("policer_add_del", &body)?;
         match retval {
             0 => Ok(index),
-            RETVAL_ENTRY_ALREADY_EXISTS => {
+            code if crate::vppapi::idempotent_retval("policer_add_del", CallIntent::Add, code) => {
                 self.qos_delete_policer(name)?;
                 let (retval, index) = self.call_for_index("policer_add_del", &body)?;
                 if retval == 0 {
@@ -973,7 +960,7 @@ impl ProdVppApiOps {
     /// absence (convergent teardown).
     fn qos_delete_policer(&mut self, name: &str) -> Result<(), String> {
         let body = vppgen::policer_add_del_body(false, name, &vppgen::PolicerConfig::default());
-        self.call_checked("policer_add_del", &body, &[RETVAL_NO_SUCH_ENTRY])
+        self.call_checked("policer_add_del", CallIntent::Delete, &body)
     }
 
     /// Programs one policy interface's QoS (design
@@ -1027,21 +1014,21 @@ impl ProdVppApiOps {
                 .as_ref()
                 .expect("an inbound record implies a record");
             let body = vppgen::policer_input_body(&applied.interface_policer, sw_if_index, false);
-            self.call_checked("policer_input", &body, &[])?;
+            self.call_checked("policer_input", CallIntent::Delete, &body)?;
             self.qos_delete_policer(&applied.interface_policer)?;
             self.qos_delete_policer(&applied.classification_policer)?;
         }
         let body = vppgen::qos_egress_map_update_body(map_id, &rows);
-        self.call_checked("qos_egress_map_update", &body, &[])?;
+        self.call_checked("qos_egress_map_update", CallIntent::Set, &body)?;
         let body =
             vppgen::qos_mark_enable_disable_body(true, sw_if_index, map_id, vppgen::QOS_SOURCE_IP);
-        self.call_checked("qos_mark_enable_disable", &body, &[])?;
+        self.call_checked("qos_mark_enable_disable", CallIntent::Add, &body)?;
         if let Some(inbound) = &policy.inbound {
             let config = vppgen::qos_interface_policer_config(inbound.rx_kbps);
             let body = vppgen::policer_add_del_body(true, &interface_policer, &config);
-            self.call_checked("policer_add_del", &body, &[RETVAL_ENTRY_ALREADY_EXISTS])?;
+            self.call_checked("policer_add_del", CallIntent::Add, &body)?;
             let body = vppgen::policer_input_body(&interface_policer, sw_if_index, true);
-            self.call_checked("policer_input", &body, &[])?;
+            self.call_checked("policer_input", CallIntent::Add, &body)?;
             if !policy.classification_attached {
                 let config = vppgen::qos_classification_policer_config(
                     inbound.rx_kbps,
@@ -1049,7 +1036,7 @@ impl ProdVppApiOps {
                     inbound.medium,
                 );
                 let body = vppgen::policer_add_del_body(true, &classification_policer, &config);
-                self.call_checked("policer_add_del", &body, &[RETVAL_ENTRY_ALREADY_EXISTS])?;
+                self.call_checked("policer_add_del", CallIntent::Add, &body)?;
             }
         }
         self.qos_applied.insert(
@@ -1086,11 +1073,11 @@ impl ProdVppApiOps {
                 applied.map_id,
                 vppgen::QOS_SOURCE_IP,
             );
-            self.call_checked("qos_mark_enable_disable", &body, &[])?;
+            self.call_checked("qos_mark_enable_disable", CallIntent::Delete, &body)?;
             if applied.policy.inbound.is_some() {
                 let body =
                     vppgen::policer_input_body(&applied.interface_policer, sw_if_index, false);
-                self.call_checked("policer_input", &body, &[])?;
+                self.call_checked("policer_input", CallIntent::Delete, &body)?;
             }
         }
         if applied.policy.inbound.is_some() {
@@ -1098,7 +1085,7 @@ impl ProdVppApiOps {
             self.qos_delete_policer(&applied.classification_policer)?;
         }
         let body = vppgen::qos_egress_map_delete_body(applied.map_id);
-        self.call_checked("qos_egress_map_delete", &body, &[])?;
+        self.call_checked("qos_egress_map_delete", CallIntent::Delete, &body)?;
         self.qos_applied.remove(interface);
         Ok(())
     }
@@ -1120,11 +1107,7 @@ impl ProdVppApiOps {
             return Ok(());
         }
         let body = vppgen::nat44_ed_plugin_enable_body();
-        self.call_checked(
-            "nat44_ed_plugin_enable_disable",
-            &body,
-            &[RETVAL_FEATURE_ALREADY_ENABLED],
-        )?;
+        self.call_checked("nat44_ed_plugin_enable_disable", CallIntent::Add, &body)?;
         self.nat44_enabled = true;
         Ok(())
     }
@@ -1148,12 +1131,12 @@ impl ProdVppApiOps {
         let body = vppgen::nat44_interface_feature_body(is_add, flags, sw_if_index);
         self.call_checked(
             "nat44_interface_add_del_feature",
-            &body,
             if is_add {
-                &[RETVAL_ENTRY_ALREADY_EXISTS]
+                CallIntent::Add
             } else {
-                &[RETVAL_NO_SUCH_ENTRY]
+                CallIntent::Delete
             },
+            &body,
         )
     }
 
@@ -1167,12 +1150,12 @@ impl ProdVppApiOps {
         let body = vppgen::nat44_interface_addr_body(is_add, sw_if_index);
         self.call_checked(
             "nat44_add_del_interface_addr",
-            &body,
             if is_add {
-                &[RETVAL_ENTRY_ALREADY_EXISTS]
+                CallIntent::Add
             } else {
-                &[RETVAL_NO_SUCH_ENTRY]
+                CallIntent::Delete
             },
+            &body,
         )
     }
 
@@ -1200,12 +1183,12 @@ impl ProdVppApiOps {
         );
         self.call_checked(
             "nat44_add_del_static_mapping",
-            &body,
             if is_add {
-                &[RETVAL_ENTRY_ALREADY_EXISTS]
+                CallIntent::Add
             } else {
-                &[RETVAL_NO_SUCH_ENTRY]
+                CallIntent::Delete
             },
+            &body,
         )
     }
 
@@ -1247,12 +1230,12 @@ impl ProdVppApiOps {
                 flags,
                 std::slice::from_ref(&addr),
             );
-            self.call_checked("vrrp_vr_add_del", &body, &[RETVAL_ENTRY_ALREADY_EXISTS])?;
+            self.call_checked("vrrp_vr_add_del", CallIntent::Add, &body)?;
             let body = vppgen::vrrp_vr_start_stop_body(sw_if_index, vr_id, is_v6, true);
-            self.call_checked("vrrp_vr_start_stop", &body, &[])
+            self.call_checked("vrrp_vr_start_stop", CallIntent::Add, &body)
         } else {
             let body = vppgen::vrrp_vr_start_stop_body(sw_if_index, vr_id, is_v6, false);
-            self.call_checked("vrrp_vr_start_stop", &body, &[RETVAL_NO_SUCH_ENTRY])?;
+            self.call_checked("vrrp_vr_start_stop", CallIntent::Delete, &body)?;
             let body = vppgen::vrrp_vr_add_del_body(
                 false,
                 sw_if_index,
@@ -1262,7 +1245,7 @@ impl ProdVppApiOps {
                 flags,
                 std::slice::from_ref(&addr),
             );
-            self.call_checked("vrrp_vr_add_del", &body, &[RETVAL_NO_SUCH_ENTRY])
+            self.call_checked("vrrp_vr_add_del", CallIntent::Delete, &body)
         }
     }
 }
@@ -1297,18 +1280,18 @@ impl VppApiOps for ProdVppApiOps {
             .map(|(index, _)| index)
             .ok_or_else(|| format!("acl-apply: interface {interface} not in the dataplane"))?;
         // vl_api_acl_interface_set_acl_list_t:
-        // {sw_if_index, count, acls[count]}.
+        // {sw_if_index, count, n_input, acls[count]} —
+        // the first n_input ACLs are input, the rest
+        // output; the plan's acl-apply is input. The
+        // n_input byte was missing (F17 probe): the
+        // message was undersized and the pinned VPP
+        // never answered it.
         let mut body = BeWriter::default();
         body.u32(sw_if_index);
-        body.u8(1);
+        body.u8(1); // count
+        body.u8(1); // n_input
         body.u32(acl_index);
-        let reply = self
-            .client
-            .call("acl_interface_set_acl_list", &body.0)
-            .map_err(|err| err.to_string())?;
-        crate::vppapi::check_retval("acl_interface_set_acl_list", &reply, 6)
-            .map_err(|err| err.to_string())?;
-        Ok(())
+        self.call_checked("acl_interface_set_acl_list", CallIntent::Set, &body.0)
     }
 
     fn acl_detach(&mut self, interface: &str, _tag: &str) -> Result<(), String> {
@@ -1320,14 +1303,9 @@ impl VppApiOps for ProdVppApiOps {
         };
         let mut body = BeWriter::default();
         body.u32(sw_if_index);
-        body.u8(0);
-        let reply = self
-            .client
-            .call("acl_interface_set_acl_list", &body.0)
-            .map_err(|err| err.to_string())?;
-        crate::vppapi::check_retval("acl_interface_set_acl_list", &reply, 6)
-            .map_err(|err| err.to_string())?;
-        Ok(())
+        body.u8(0); // count
+        body.u8(0); // n_input
+        self.call_checked("acl_interface_set_acl_list", CallIntent::Delete, &body.0)
     }
 
     fn acl_delete(&mut self, tag: &str) -> Result<(), String> {
@@ -1373,19 +1351,15 @@ impl VppApiOps for ProdVppApiOps {
         match op {
             Ikev2Op::AddProfile(name) => {
                 let body = vppgen::ikev2_profile_add_del_body(name, true);
-                self.call_checked(
-                    "ikev2_profile_add_del",
-                    &body,
-                    &[RETVAL_ENTRY_ALREADY_EXISTS],
-                )
+                self.call_checked("ikev2_profile_add_del", CallIntent::Add, &body)
             }
             Ikev2Op::DelProfile(name) => {
                 let body = vppgen::ikev2_profile_add_del_body(name, false);
-                self.call_checked("ikev2_profile_add_del", &body, &[RETVAL_NO_SUCH_ENTRY])
+                self.call_checked("ikev2_profile_add_del", CallIntent::Delete, &body)
             }
             Ikev2Op::Initiate(name) => {
                 let body = vppgen::ikev2_initiate_sa_init_body(name);
-                self.call_checked("ikev2_initiate_sa_init", &body, &[])
+                self.call_checked("ikev2_initiate_sa_init", CallIntent::Action, &body)
             }
             Ikev2Op::SetProfile(name, rest) => {
                 let setting = vppgen::parse_ikev2_setting(rest)?;
@@ -1415,11 +1389,15 @@ impl VppApiOps for ProdVppApiOps {
             match call {
                 LanNatCall::Detach(index) => {
                     let body = vppgen::lannat_attach_body(false, index, &[], 0);
-                    self.call_checked("reflexion_lannat_attach_detach_match_acls", &body, &[])?;
+                    self.call_checked(
+                        "reflexion_lannat_attach_detach_match_acls",
+                        CallIntent::Delete,
+                        &body,
+                    )?;
                 }
                 LanNatCall::SetActions(actions) => {
                     let body = vppgen::lannat_action_add_del_body(!actions.is_empty(), &actions);
-                    self.call_checked("reflexion_lannat_action_add_del", &body, &[])?;
+                    self.call_checked("reflexion_lannat_action_add_del", CallIntent::Set, &body)?;
                 }
                 LanNatCall::Attach {
                     sw_if_index,
@@ -1429,7 +1407,11 @@ impl VppApiOps for ProdVppApiOps {
                     let mut all = input.clone();
                     all.extend(output.iter().copied());
                     let body = vppgen::lannat_attach_body(true, sw_if_index, &all, input.len());
-                    self.call_checked("reflexion_lannat_attach_detach_match_acls", &body, &[])?;
+                    self.call_checked(
+                        "reflexion_lannat_attach_detach_match_acls",
+                        CallIntent::Add,
+                        &body,
+                    )?;
                 }
             }
         }
@@ -1503,13 +1485,13 @@ impl VppApiOps for ProdVppApiOps {
                 if let Ok(sw_if_index) = self.if_index(interface) {
                     let body =
                         vppgen::policer_classify_set_interface_body(sw_if_index, *head, false);
-                    self.call_checked("policer_classify_set_interface", &body, &[])?;
+                    self.call_checked("policer_classify_set_interface", CallIntent::Delete, &body)?;
                 }
             }
             for table_index in applied.table_indexes.iter().rev() {
                 let body =
                     vppgen::classify_add_del_table_body(false, *table_index, u32::MAX, &[0u8; 32]);
-                self.call_checked("classify_add_del_table", &body, &[RETVAL_NO_SUCH_ENTRY])?;
+                self.call_checked("classify_add_del_table", CallIntent::Delete, &body)?;
             }
             for (name, _) in &applied.desired.policers {
                 self.qos_delete_policer(name)?;
@@ -1555,7 +1537,7 @@ impl VppApiOps for ProdVppApiOps {
                     let policer_index = policer_indexes[policer_name];
                     let body =
                         vppgen::classify_add_del_session_body(true, index, policer_index, matched);
-                    self.call_checked("classify_add_del_session", &body, &[])?;
+                    self.call_checked("classify_add_del_session", CallIntent::Add, &body)?;
                 }
             }
         }
@@ -1569,7 +1551,7 @@ impl VppApiOps for ProdVppApiOps {
             let head = table_indexes[head_position];
             let sw_if_index = self.if_index(interface)?;
             let body = vppgen::policer_classify_set_interface_body(sw_if_index, head, true);
-            self.call_checked("policer_classify_set_interface", &body, &[])?;
+            self.call_checked("policer_classify_set_interface", CallIntent::Add, &body)?;
             attached.insert(interface.clone(), head);
         }
         self.appid_applied = Some(AppIdApplied {
@@ -5971,6 +5953,76 @@ mod tests {
         // The enable body is the fixture-pinned one.
         let received = fake.received.lock().unwrap();
         assert_eq!(received[0].1, vppgen::nat44_ed_plugin_enable_body());
+    }
+
+    /// F17: a full sync re-applies the NAT44 state, so
+    /// the interface-address and static-mapping adds
+    /// answer -81 `VALUE_EXIST` and the deletes answer
+    /// -6 `NO_SUCH_ENTRY` when the desired state
+    /// already holds (measured on the extracted pinned
+    /// tree; tranche 3's every-re-apply 502). Both are
+    /// success under their intent — and only under
+    /// their intent: -6 on an add and -81 on a delete
+    /// stay errors.
+    #[test]
+    fn nat44_reapply_tolerates_already_in_desired_state() {
+        use crate::vppapi::test_support::{FakeAction, FakeVpp};
+        let start = |addr_add: i32, addr_del: i32| {
+            FakeVpp::start(
+                &[
+                    "sw_interface_dump",
+                    "sw_interface_details",
+                    "nat44_ed_plugin_enable_disable",
+                    "nat44_interface_add_del_feature",
+                    "nat44_add_del_interface_addr",
+                    "nat44_add_del_static_mapping",
+                ],
+                move |name, body| match name {
+                    "sw_interface_dump" => {
+                        let mut row = crate::vppapi::BeWriter::default();
+                        row.u32(2);
+                        row.bytes(&[0u8; 93]);
+                        row.fixed_string("p6-wan-a/1", 64);
+                        FakeAction::Details(vec![row.0])
+                    }
+                    // The body's first byte is is_add for
+                    // the feature / address / mapping calls.
+                    "nat44_add_del_interface_addr" => {
+                        FakeAction::Retval(if body[0] == 1 { addr_add } else { addr_del })
+                    }
+                    "nat44_add_del_static_mapping" => {
+                        FakeAction::Retval(if body[0] == 1 { -81 } else { -6 })
+                    }
+                    "nat44_interface_add_del_feature" => {
+                        FakeAction::Retval(if body[0] == 1 { 0 } else { -6 })
+                    }
+                    _ => FakeAction::Retval(0),
+                },
+            )
+        };
+        let mapping = Nat44Mapping {
+            proto: Some(6),
+            external: "10.10.1.1:8080".into(),
+            local: "192.168.50.10:80".into(),
+        };
+        // Re-apply against state VPP already holds.
+        let fake = start(-81, -6);
+        let mut ops = ProdVppApiOps::new(fake.path.clone());
+        ops.nat44_interface_address("p6-wan-a/1").unwrap();
+        ops.nat44_static_mapping(&mapping).unwrap();
+        ops.nat44_interface_address_delete("p6-wan-a/1").unwrap();
+        ops.nat44_static_mapping_delete(&mapping).unwrap();
+        // Cross-intent retvals are real errors.
+        let fake = start(-6, -81);
+        let mut ops = ProdVppApiOps::new(fake.path.clone());
+        let err = ops.nat44_interface_address("p6-wan-a/1").unwrap_err();
+        assert!(err.contains("nat44_add_del_interface_addr"), "{err}");
+        assert!(err.contains("-6"), "{err}");
+        let err = ops
+            .nat44_interface_address_delete("p6-wan-a/1")
+            .unwrap_err();
+        assert!(err.contains("-81"), "{err}");
+        assert!(err.contains("VALUE_EXIST"), "{err}");
     }
     use serde_json::json;
     use std::sync::{Arc, Mutex};

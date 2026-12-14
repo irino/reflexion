@@ -34,7 +34,7 @@
 //! length validation, so an undersized message is not
 //! merely rejected (see the design doc, section 5.3).
 
-use crate::vppapi::{BeReader, BeWriter, VppApiClient, VppApiError};
+use crate::vppapi::{BeReader, BeWriter, CallIntent, VppApiClient, VppApiError};
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
@@ -664,7 +664,12 @@ impl ApiTransport {
         let _context = r.u32()?;
         let new_index = r.u32()?;
         let retval = r.i32()?;
-        if retval != 0 {
+        let intent = if acl_index == u32::MAX {
+            CallIntent::Add
+        } else {
+            CallIntent::Set
+        };
+        if retval != 0 && !crate::vppapi::idempotent_retval("acl_add_replace", intent, retval) {
             return Err(VppApiError::Retval {
                 call: "acl_add_replace".into(),
                 code: retval,
@@ -676,9 +681,25 @@ impl ApiTransport {
 }
 
 /// Checks a standard plug-in reply's retval (at offset
-/// 6: `{u16 id, u32 context, i32 retval}`).
-fn plugin_retval(call: &str, reply: &[u8]) -> Result<(), FwabfError> {
-    crate::vppapi::check_retval(call, reply, 6).map_err(FwabfError::Api)
+/// 6: `{u16 id, u32 context, i32 retval}`) under
+/// `intent`: a retval the central classification
+/// ([`crate::vppapi::idempotent_retval`], F17) lists
+/// for this call and intent is already-in-desired-state
+/// success (only `acl_del` of an absent ACL, -6, in
+/// this family — the fwabf plugin collapses its own
+/// errors to -73, so its deletes are not classified).
+fn plugin_retval(call: &str, intent: CallIntent, reply: &[u8]) -> Result<(), FwabfError> {
+    match crate::vppapi::check_retval(call, reply, 6) {
+        Ok(()) => Ok(()),
+        Err(err)
+            if err
+                .retval_code()
+                .is_some_and(|code| crate::vppapi::idempotent_retval(call, intent, code)) =>
+        {
+            Ok(())
+        }
+        Err(err) => Err(FwabfError::Api(err)),
+    }
 }
 
 impl FwabfTransport for ApiTransport {
@@ -718,7 +739,7 @@ impl FwabfTransport for ApiTransport {
             }
         }
         let reply = self.client.call("fwabf_policy_add_del", &body.0)?;
-        plugin_retval("fwabf_policy_add_del", &reply)
+        plugin_retval("fwabf_policy_add_del", CallIntent::Add, &reply)
     }
 
     fn policy_del(&mut self, policy_id: u32) -> Result<(), FwabfError> {
@@ -740,7 +761,7 @@ impl FwabfTransport for ApiTransport {
             body.bytes(&[0u8; 32]);
         }
         let reply = self.client.call("fwabf_policy_add_del", &body.0)?;
-        plugin_retval("fwabf_policy_add_del", &reply)
+        plugin_retval("fwabf_policy_add_del", CallIntent::Delete, &reply)
     }
 
     fn attach_add(
@@ -786,7 +807,7 @@ impl FwabfTransport for ApiTransport {
         let mut body = BeWriter::default();
         body.u32(acl_index);
         let reply = self.client.call("acl_del", &body.0)?;
-        plugin_retval("acl_del", &reply)
+        plugin_retval("acl_del", CallIntent::Delete, &reply)
     }
 
     fn set_quality(
@@ -802,7 +823,7 @@ impl FwabfTransport for ApiTransport {
         body.f64(delay_ms);
         body.f64(jitter_ms);
         let reply = self.client.call("fwabf_quality_set", &body.0)?;
-        plugin_retval("fwabf_quality_set", &reply)
+        plugin_retval("fwabf_quality_set", CallIntent::Set, &reply)
     }
 
     fn set_quality_requirements(
@@ -822,7 +843,7 @@ impl FwabfTransport for ApiTransport {
         let reply = self
             .client
             .call("fwabf_quality_requirements_set", &body.0)?;
-        plugin_retval("fwabf_quality_requirements_set", &reply)
+        plugin_retval("fwabf_quality_requirements_set", CallIntent::Set, &reply)
     }
 
     fn set_policy_quality_requirements(
@@ -850,7 +871,11 @@ impl FwabfTransport for ApiTransport {
         let reply = self
             .client
             .call("fwabf_policy_quality_requirements_set", &body.0)?;
-        plugin_retval("fwabf_policy_quality_requirements_set", &reply)
+        plugin_retval(
+            "fwabf_policy_quality_requirements_set",
+            CallIntent::Set,
+            &reply,
+        )
     }
 
     fn dump_policies(&mut self) -> Result<Vec<(u32, PolicyCounters)>, FwabfError> {
@@ -869,7 +894,7 @@ impl FwabfTransport for ApiTransport {
         let mut body = BeWriter::default();
         body.u8(label_id);
         let reply = self.client.call("fwabf_label_reset_stats", &body.0)?;
-        plugin_retval("fwabf_label_reset_stats", &reply)
+        plugin_retval("fwabf_label_reset_stats", CallIntent::Action, &reply)
     }
 
     fn dump_policies6(&mut self) -> Result<Vec<(u32, PolicyCounters)>, FwabfError> {
@@ -888,7 +913,7 @@ impl FwabfTransport for ApiTransport {
         let mut body = BeWriter::default();
         body.u8(label_id);
         let reply = self.client.call("fwabf_label6_reset_stats", &body.0)?;
-        plugin_retval("fwabf_label6_reset_stats", &reply)
+        plugin_retval("fwabf_label6_reset_stats", CallIntent::Action, &reply)
     }
 
     fn interfaces(&mut self) -> Result<Vec<(u32, String)>, FwabfError> {
@@ -946,7 +971,15 @@ impl ApiTransport {
         body.u8(link.label_ids.len() as u8);
         body.bytes(&link.label_ids);
         let reply = self.client.call(message, &body.0)?;
-        plugin_retval(message, &reply)
+        plugin_retval(
+            message,
+            if is_add {
+                CallIntent::Add
+            } else {
+                CallIntent::Delete
+            },
+            &reply,
+        )
     }
 
     fn attach_add_del(
@@ -968,7 +1001,15 @@ impl ApiTransport {
             "fwabf_attach_add_del"
         };
         let reply = self.client.call(message, &body.0)?;
-        plugin_retval(message, &reply)
+        plugin_retval(
+            message,
+            if is_add {
+                CallIntent::Add
+            } else {
+                CallIntent::Delete
+            },
+            &reply,
+        )
     }
 
     fn dump_policies_named(
@@ -1034,7 +1075,7 @@ impl ApiTransport {
         let mut body = BeWriter::default();
         body.u32(policy_id);
         let reply = self.client.call(message, &body.0)?;
-        plugin_retval(message, &reply)
+        plugin_retval(message, CallIntent::Action, &reply)
     }
 }
 
