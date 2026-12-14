@@ -774,7 +774,26 @@ disposition waits for validation under D8). Count stays
   the manual `addr6`-deletion workaround), the
   plane-switch retraction into the AF-XDP leg, and final
   cleanup retraction are re-validated live in tranche 3,
-  alongside F15/F16.
+  alongside F15/F16. Finding F15 is fixed in code by
+  patch 110 — a tunnel-device route reference
+  (`fwvx<N>` / `fwg<N>`, the `ifname` form the management
+  workflow names) resolves in `finish` to the tunnel's
+  routing host instead of being refused as an unknown
+  dev_id, and a tunnel-peer gateway explicitly bound to
+  the physical WAN is rebound, with a note, to the
+  tunnel whose connected subnet contains it (the
+  tranche-2 `ip route 192.168.60.0/24 10.100.0.5
+  p6-wan-a` that never installed); unknown references
+  stay refused and bindings never name anything outside
+  the resulting set, so the F5 management-route safety
+  holds — verified by VXLAN/GRE translation fixtures
+  (explicit reference and WAN-bound forms, FRR and
+  zebra-rs), unknown-interface refusals, and
+  management-exclusion regressions in the agent tests.
+  No sub-entry pass is recorded here either: the kernel
+  VXLAN (P6-05c) and GRE+xfrm (P6-05d) legs, with the
+  managed tunnel route instead of the manual injection,
+  are re-validated live in tranche 3, alongside F16.
 - Confidence: high for a–g; ED-02h = needs coordinator check (how much of the 2026-12-05 run closes it).
 
 ### ED-04 — zebra-rs targets: only a static route ever verified live (the one-document apply + readback is implemented)

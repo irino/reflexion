@@ -840,7 +840,28 @@ struct StaticRoute {
     prefix: String,
     via: String,
     host: Option<String>,
+    /// A tunnel-device reference (`fwvx<N>` / `fwg<N>`, the
+    /// kernel device name the management workflow names in
+    /// `ifname`) awaiting resolution in `finish`: the route
+    /// verb precedes the tunnel verb in a sync set, so the
+    /// tunnel is not yet in the table when the route is
+    /// translated (F15).
+    tunnel_ref: Option<String>,
     remove: bool,
+}
+
+/// The tunnel number a tunnel-device reference names
+/// (`fwvx<N>` for a VXLAN tunnel device, `fwg<N>` for a
+/// GRE one — the kernel-family device names), or `None`
+/// when `dev_id` is not of that form.
+fn tunnel_ref_number(dev_id: &str) -> Option<u64> {
+    let digits = dev_id
+        .strip_prefix("fwvx")
+        .or_else(|| dev_id.strip_prefix("fwg"))?;
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
 }
 
 /// Mutable translation state for one request set.
@@ -1168,6 +1189,27 @@ impl Translator {
             .find(|iface| iface.dev_id == dev_id)
             .map(|iface| iface.host_name.clone())
             .ok_or_else(|| EdgeError::Invalid(format!("unknown dev_id {dev_id}")))
+    }
+
+    /// The binding a static route's `dev_id` names, as
+    /// `(host, tunnel_ref)`: a physical interface already
+    /// in the set resolves to its host name at once; a
+    /// tunnel-device reference (`fwvx<N>` / `fwg<N>`) is
+    /// carried to `finish`, where the tunnel verb has run
+    /// and the reference resolves to the tunnel's routing
+    /// host (the tunnel device itself on kernel-family
+    /// planes, its loopback pair on VPP planes) — or is
+    /// refused there as an unknown dev_id when the set
+    /// carries no such tunnel (F15). Anything else is an
+    /// unknown dev_id here, as before.
+    fn route_binding(&self, dev_id: &str) -> Result<(Option<String>, Option<String>), EdgeError> {
+        if self.ifaces.iter().any(|iface| iface.dev_id == dev_id) {
+            return Ok((Some(self.host_name_for(dev_id)?), None));
+        }
+        if tunnel_ref_number(dev_id).is_some() {
+            return Ok((None, Some(dev_id.to_string())));
+        }
+        Err(EdgeError::Invalid(format!("unknown dev_id {dev_id}")))
     }
 
     fn add_interface(
@@ -2058,14 +2100,15 @@ impl Translator {
         }
         let via = params.get("via").and_then(Value::as_str).unwrap_or("");
         let mut host = None;
+        let mut tunnel_ref = None;
         if let Some(dev_id) = params
             .get("dev_id")
             .and_then(Value::as_str)
             .filter(|value| !value.is_empty())
         {
-            host = Some(self.host_name_for(dev_id)?);
+            (host, tunnel_ref) = self.route_binding(dev_id)?;
         }
-        if via.is_empty() && host.is_none() {
+        if via.is_empty() && host.is_none() && tunnel_ref.is_none() {
             return Err(EdgeError::Invalid(format!(
                 "add-route {addr} has neither a gateway nor an interface"
             )));
@@ -2088,6 +2131,7 @@ impl Translator {
             prefix: addr.to_string(),
             via: via.to_string(),
             host,
+            tunnel_ref,
             remove: false,
         });
         self.note_route_monitor(params, addr, remove);
@@ -2101,12 +2145,13 @@ impl Translator {
         let addr = str_field(params, "addr")?;
         let via = params.get("via").and_then(Value::as_str).unwrap_or("");
         let mut host = None;
+        let mut tunnel_ref = None;
         if let Some(dev_id) = params.get("dev_id").and_then(Value::as_str) {
             if !dev_id.is_empty() {
-                host = Some(self.host_name_for(dev_id)?);
+                (host, tunnel_ref) = self.route_binding(dev_id)?;
             }
         }
-        if via.is_empty() && host.is_none() {
+        if via.is_empty() && host.is_none() && tunnel_ref.is_none() {
             return Err(EdgeError::Invalid(format!(
                 "add-route {addr} has neither a gateway nor an interface"
             )));
@@ -2123,6 +2168,7 @@ impl Translator {
             prefix: addr.to_string(),
             via: via.to_string(),
             host,
+            tunnel_ref,
             remove,
         });
         self.note_route_monitor(params, addr, remove);
@@ -6510,15 +6556,35 @@ impl Translator {
         out
     }
 
-    /// Pins every unbound static-route gateway that lies in
-    /// a connected subnet of the resulting set to that
-    /// subnet's host interface. Interface and tunnel verbs
-    /// may arrive after the route verb, so this runs in
-    /// `finish`; gateways outside every connected subnet
-    /// stay unbound for the real target's management-route
+    /// Resolves every static route's interface binding
+    /// against the resulting set. Interface and tunnel
+    /// verbs may arrive after the route verb, so this runs
+    /// in `finish`:
+    ///
+    /// - a tunnel-device reference (`fwvx<N>` / `fwg<N>`)
+    ///   resolves to that tunnel's routing host, and is
+    ///   refused as an unknown dev_id when the set carries
+    ///   no such tunnel (F15);
+    /// - an unbound gateway inside a connected subnet is
+    ///   pinned to that subnet's host interface (F5);
+    /// - a gateway explicitly bound to an interface whose
+    ///   connected subnet does not contain it, while
+    ///   another connected subnet of the set does, is
+    ///   rebound to that subnet's host: the management
+    ///   workflow binds a tunnel route to the physical WAN
+    ///   (the only interface it offers), and the resulting
+    ///   `ip route <prefix> <tunnel-peer> <wan>` never
+    ///   installs because the nexthop is not on the WAN
+    ///   subnet (F15). The rebind is noted, never silent.
+    ///
+    /// Gateways outside every connected subnet keep their
+    /// explicit binding (an on-link intent) or stay
+    /// unbound for the real target's management-route
     /// preflight (it refuses a resolution leaving via the
-    /// management interface).
-    fn bind_static_routes(&mut self) {
+    /// management interface). Bindings only ever name
+    /// interfaces and tunnels of the resulting set, so a
+    /// rebind can never resolve via management.
+    fn bind_static_routes(&mut self) -> Result<(), EdgeError> {
         let mut connected: Vec<(String, String)> = Vec::new();
         for iface in &self.ifaces {
             if let Some(cidr) = &iface.addr_cidr {
@@ -6531,25 +6597,63 @@ impl Translator {
         for tunnel in &self.tunnels {
             connected.push((tunnel.loop0_addr.clone(), tunnel.routing_host.clone()));
         }
+        let mut notes = Vec::new();
         for route in self
             .frr_routes
             .iter_mut()
             .chain(self.zebra_static.iter_mut())
         {
-            if route.host.is_some() || route.via.is_empty() {
+            if let Some(dev_ref) = route.tunnel_ref.take() {
+                let number = tunnel_ref_number(&dev_ref).unwrap_or_default();
+                let Some(tunnel) = self.tunnels.iter().find(|tunnel| tunnel.id == number) else {
+                    return Err(EdgeError::Invalid(format!("unknown dev_id {dev_ref}")));
+                };
+                if tunnel.routing_host != dev_ref {
+                    notes.push(format!(
+                        "add-route {}: tunnel device {dev_ref} resolves to {} on this data plane",
+                        route.prefix, tunnel.routing_host
+                    ));
+                }
+                route.host = Some(tunnel.routing_host.clone());
+            }
+            if route.via.is_empty() {
                 continue;
             }
             let Ok(via) = route.via.parse::<std::net::IpAddr>() else {
                 continue;
             };
-            if let Some((_, host)) = connected.iter().find(|(cidr, _)| cidr_contains(cidr, via)) {
-                route.host = Some(host.clone());
+            let Some((_, connected_host)) =
+                connected.iter().find(|(cidr, _)| cidr_contains(cidr, via))
+            else {
+                continue;
+            };
+            match &route.host {
+                None => route.host = Some(connected_host.clone()),
+                Some(host) if host != connected_host => {
+                    // The explicit binding stands only when
+                    // the gateway is also on that interface's
+                    // connected subnet (overlapping subnets:
+                    // the operator's choice wins).
+                    let on_explicit = connected
+                        .iter()
+                        .any(|(cidr, name)| name == host && cidr_contains(cidr, via));
+                    if !on_explicit {
+                        notes.push(format!(
+                            "add-route {}: gateway {} is not on the connected subnet of {host}; binding to {connected_host} instead",
+                            route.prefix, route.via
+                        ));
+                        route.host = Some(connected_host.clone());
+                    }
+                }
+                Some(_) => {}
             }
         }
+        self.notes.extend(notes);
+        Ok(())
     }
 
-    fn finish(mut self) -> EdgePlan {
-        self.bind_static_routes();
+    fn finish(mut self) -> Result<EdgePlan, EdgeError> {
+        self.bind_static_routes()?;
         // Application identification (ED-11) renders
         // here, with the set's QoS state complete (the
         // DSCP derivation reads the traffic map and the
@@ -7031,7 +7135,7 @@ impl Translator {
         }
         if self.plane == ControlPlane::ZebraRs {
             let routing_yaml = self.zebra_yaml();
-            return EdgePlan {
+            return Ok(EdgePlan {
                 plane: self.plane,
                 dataplane: self.dataplane,
                 system_config,
@@ -7049,7 +7153,7 @@ impl Translator {
                 nm_connections,
                 physical_interfaces,
                 notes,
-            };
+            });
         }
         let mut frr_config = Vec::new();
         if !self.frr_prefix_lists.is_empty() {
@@ -7097,7 +7201,7 @@ impl Translator {
             frr_config.extend(self.frr_general.iter().cloned());
             frr_config.push("!".to_string());
         }
-        EdgePlan {
+        Ok(EdgePlan {
             plane: self.plane,
             dataplane: self.dataplane,
             system_config,
@@ -7115,10 +7219,9 @@ impl Translator {
             nm_connections,
             physical_interfaces,
             notes,
-        }
+        })
     }
 }
-
 /// Extracts the remote peer's certificate PEM from an
 /// ikev2 parameter object (ED-10): the backend carries
 /// it as one string or as a list of string fragments
@@ -8446,7 +8549,7 @@ pub fn translate_with_physical_names(
             other => return Err(EdgeError::Unsupported(other.to_string())),
         }
     }
-    Ok(translator.finish())
+    translator.finish()
 }
 
 #[cfg(test)]
@@ -11933,6 +12036,259 @@ mod tests {
         assert!(plan
             .frr_config
             .contains(&"ip route 10.60.0.0/16 192.0.2.1".to_string()));
+    }
+
+    /// The tranche-2 kernel set in sync order: the WAN
+    /// interface, the static route, then the VXLAN tunnel
+    /// (fwvx1, 10.100.0.4/31) — the route verb precedes
+    /// the tunnel verb.
+    fn kernel_vxlan_route_set(dev_id: &str) -> Vec<Value> {
+        vec![
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": "pci:0000:00:08.0", "deviceType": "dpdk", "type": "WAN",
+                "dhcp": "no", "addr": "10.10.1.1/30", "addr6": ""
+            }}),
+            json!({"entity": "agent", "message": "add-route", "params": {
+                "addr": "192.168.60.0/24", "via": "10.100.0.5", "dev_id": dev_id
+            }}),
+            json!({"entity": "agent", "message": "add-tunnel", "params": {
+                "tunnel-id": 1, "encryption-mode": "none",
+                "src": "10.10.1.1", "dst": "10.10.1.2",
+                "loopback-iface": {"addr": "10.100.0.4/31", "mac": "02:00:27:fd:00:04",
+                    "mtu": 1450, "routing": "static"}
+            }}),
+        ]
+    }
+
+    fn kernel_names() -> HashMap<String, String> {
+        HashMap::from([("pci:0000:00:08.0".to_string(), "p6-wan-a".to_string())])
+    }
+
+    #[test]
+    fn tunnel_device_route_reference_resolves_to_the_tunnel() {
+        // F15: `ifname: fwvx1` (the tunnel device the
+        // management workflow names) was refused as an
+        // unknown dev_id, because only physical interfaces
+        // were in the route-binding table and the tunnel
+        // verb had not run yet. It now resolves in finish
+        // to the tunnel's routing host.
+        let plan = translate_with_options(
+            &kernel_vxlan_route_set("fwvx1"),
+            &kernel_names(),
+            ControlPlane::Frr,
+            DataPlane::Kernel,
+        )
+        .unwrap();
+        assert!(
+            plan.frr_config
+                .contains(&"ip route 192.168.60.0/24 10.100.0.5 fwvx1".to_string()),
+            "{:?}",
+            plan.frr_config
+        );
+        assert!(!plan.frr_config.iter().any(|line| line.contains("p6-wan-a")));
+        // GRE form: fwg3 names the PSK tunnel's GRE device.
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": "pci:0000:00:08.0", "deviceType": "dpdk", "type": "WAN",
+                "dhcp": "no", "addr": "203.0.113.2/30", "addr6": ""
+            }}),
+            json!({"entity": "agent", "message": "add-route", "params": {
+                "addr": "192.168.60.0/24", "via": "10.100.0.6", "dev_id": "fwg3"
+            }}),
+            psk_tunnel(),
+        ];
+        let plan = translate_with_options(
+            &requests,
+            &kernel_names(),
+            ControlPlane::Frr,
+            DataPlane::Kernel,
+        )
+        .unwrap();
+        assert!(
+            plan.frr_config
+                .contains(&"ip route 192.168.60.0/24 10.100.0.6 fwg3".to_string()),
+            "{:?}",
+            plan.frr_config
+        );
+        // VPP plane: the same reference resolves to the
+        // tunnel loopback's Linux pair (the WAN took vpp0),
+        // never to a kernel device that does not exist
+        // there.
+        let plan = translate(&kernel_vxlan_route_set("fwvx1"), &names()).unwrap();
+        assert!(
+            plan.frr_config
+                .contains(&"ip route 192.168.60.0/24 10.100.0.5 vpp1".to_string()),
+            "{:?}",
+            plan.frr_config
+        );
+        assert!(plan
+            .notes
+            .iter()
+            .any(|note| note.contains("fwvx1 resolves to vpp1")));
+        // zebra-rs rendering carries the resolved binding
+        // as the nexthop interface.
+        let plan = translate_with_options(
+            &kernel_vxlan_route_set("fwvx1"),
+            &kernel_names(),
+            ControlPlane::ZebraRs,
+            DataPlane::Kernel,
+        )
+        .unwrap();
+        assert!(
+            plan.routing_yaml
+                .iter()
+                .any(|line| line.trim() == "interface: fwvx1"),
+            "{:?}",
+            plan.routing_yaml
+        );
+    }
+
+    #[test]
+    fn tunnel_gateway_bound_to_the_wan_rebinds_to_the_tunnel() {
+        // F15 as observed live: the management workflow
+        // bound the tunnel route to the physical WAN,
+        // rendering `ip route 192.168.60.0/24 10.100.0.5
+        // p6-wan-a`, which never installs (the nexthop is
+        // not on the WAN subnet). The gateway lies in the
+        // tunnel's connected /31, so the binding is
+        // corrected to the tunnel device and noted.
+        let plan = translate_with_options(
+            &kernel_vxlan_route_set("pci:0000:00:08.0"),
+            &kernel_names(),
+            ControlPlane::Frr,
+            DataPlane::Kernel,
+        )
+        .unwrap();
+        assert!(
+            plan.frr_config
+                .contains(&"ip route 192.168.60.0/24 10.100.0.5 fwvx1".to_string()),
+            "{:?}",
+            plan.frr_config
+        );
+        assert!(!plan
+            .frr_config
+            .iter()
+            .any(|line| line.contains("10.100.0.5 p6-wan-a")));
+        assert!(
+            plan.notes
+                .iter()
+                .any(|note| note.contains("binding to fwvx1 instead")),
+            "{:?}",
+            plan.notes
+        );
+        // GRE+xfrm form: same correction to fwg3.
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": "pci:0000:00:08.0", "deviceType": "dpdk", "type": "WAN",
+                "dhcp": "no", "addr": "203.0.113.2/30", "addr6": ""
+            }}),
+            json!({"entity": "agent", "message": "add-route", "params": {
+                "addr": "192.168.60.0/24", "via": "10.100.0.6",
+                "dev_id": "pci:0000:00:08.0"
+            }}),
+            psk_tunnel(),
+        ];
+        let plan = translate_with_options(
+            &requests,
+            &kernel_names(),
+            ControlPlane::Frr,
+            DataPlane::Kernel,
+        )
+        .unwrap();
+        assert!(
+            plan.frr_config
+                .contains(&"ip route 192.168.60.0/24 10.100.0.6 fwg3".to_string()),
+            "{:?}",
+            plan.frr_config
+        );
+    }
+
+    #[test]
+    fn unknown_route_interfaces_are_still_refused() {
+        // A tunnel reference naming no tunnel of the set,
+        // a malformed reference, and an unknown physical
+        // dev_id all stay hard refusals (F15 accepts the
+        // tunnel form, not arbitrary names).
+        for dev_id in ["fwvx99", "fwg99", "fwvx", "fwg", "pci:0000:00:ff.0"] {
+            let err = translate_with_options(
+                &kernel_vxlan_route_set(dev_id),
+                &kernel_names(),
+                ControlPlane::Frr,
+                DataPlane::Kernel,
+            )
+            .unwrap_err();
+            assert_eq!(
+                err,
+                EdgeError::Invalid(format!("unknown dev_id {dev_id}")),
+                "{dev_id}"
+            );
+        }
+        // fwvx1 with no tunnel in the set at all.
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-route", "params": {
+                "addr": "192.168.60.0/24", "via": "10.100.0.5", "dev_id": "fwvx1"
+            }}),
+        ];
+        assert_eq!(
+            translate_with_options(
+                &requests,
+                &kernel_names(),
+                ControlPlane::Frr,
+                DataPlane::Kernel
+            )
+            .unwrap_err(),
+            EdgeError::Invalid("unknown dev_id fwvx1".to_string())
+        );
+    }
+
+    #[test]
+    fn route_binding_never_resolves_via_management() {
+        // F5 regression beside F15: a gateway in no
+        // connected subnet keeps its explicit binding (an
+        // on-link intent) or stays unbound for the real
+        // target's management preflight — the translator
+        // never invents a binding outside the resulting
+        // set, so it cannot resolve via management.
+        let mut requests = kernel_vxlan_route_set("pci:0000:00:08.0");
+        requests[1]["params"]["via"] = json!("192.0.2.1");
+        let plan = translate_with_options(
+            &requests,
+            &kernel_names(),
+            ControlPlane::Frr,
+            DataPlane::Kernel,
+        )
+        .unwrap();
+        assert!(plan
+            .frr_config
+            .contains(&"ip route 192.168.60.0/24 192.0.2.1 p6-wan-a".to_string()));
+        let mut requests = kernel_vxlan_route_set("");
+        requests[1]["params"]["via"] = json!("192.0.2.1");
+        let plan = translate_with_options(
+            &requests,
+            &kernel_names(),
+            ControlPlane::Frr,
+            DataPlane::Kernel,
+        )
+        .unwrap();
+        assert!(plan
+            .frr_config
+            .contains(&"ip route 192.168.60.0/24 192.0.2.1".to_string()));
+        // Overlapping subnets: the gateway is on both the
+        // WAN's connected subnet and the tunnel's, so the
+        // operator's explicit WAN binding stands.
+        let mut requests = kernel_vxlan_route_set("pci:0000:00:08.0");
+        requests[0]["params"]["addr"] = json!("10.100.0.4/30");
+        let plan = translate_with_options(
+            &requests,
+            &kernel_names(),
+            ControlPlane::Frr,
+            DataPlane::Kernel,
+        )
+        .unwrap();
+        assert!(plan
+            .frr_config
+            .contains(&"ip route 192.168.60.0/24 10.100.0.5 p6-wan-a".to_string()));
+        assert!(!plan.notes.iter().any(|note| note.contains("instead")));
     }
 
     #[test]

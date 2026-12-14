@@ -561,6 +561,36 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **Static routes via a tunnel bind to the tunnel device**
+  (agent, patch 110, Phase 6 tranche-2 finding F15): a
+  route whose gateway is the tunnel peer was bound to the
+  physical WAN the management workflow names, rendering
+  `ip route 192.168.60.0/24 10.100.0.5 p6-wan-a`, which
+  never installs because the nexthop is not on the WAN
+  subnet, and naming the tunnel device itself
+  (`ifname: fwvx1`) was refused as an unknown dev_id —
+  the route-binding table held only physical interfaces
+  and the route verb precedes the tunnel verb in a sync
+  set. Tunnel-device references (`fwvx<N>` / `fwg<N>`)
+  now resolve in `finish` to the tunnel's routing host
+  (the tunnel device on kernel-family planes, its
+  loopback pair on VPP planes; zebra-rs carries the same
+  binding), a reference naming no tunnel of the set is
+  still refused as an unknown dev_id, and a gateway
+  explicitly bound to an interface whose connected
+  subnet does not contain it is rebound — with a note —
+  to the connected interface or tunnel whose subnet
+  does. Bindings only ever name the resulting set's
+  interfaces and tunnels, so the F5 management-route
+  safety is preserved. Verified by VXLAN and GRE
+  translation fixtures (explicit tunnel reference and
+  the tranche-2 WAN-bound form, FRR and zebra-rs),
+  unknown-interface refusals, and
+  management-exclusion/on-link/overlap regressions; live
+  re-validation of the kernel tunnel legs (P6-05c/d,
+  managed route instead of the manual injection) is
+  Phase 6 tranche 3, and no register item closes.
+
 - **Kernel address apply/retract is idempotent again, and
   a failed apply no longer drops the nft table** (agent,
   patch 109, Phase 6 tranche-2 finding F14): the F5
