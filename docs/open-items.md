@@ -734,6 +734,32 @@ disposition waits for validation under D8). Count stays
   remains open with every dotted sub-entry unpassed; live
   re-validation of F1–F6 (P6-02a reboot leg included) is
   the next tranche.
+- Phase 6 tranche 2 (2026-12-14, single-VM netns variant) ran
+  the DPDK, kernel and AF-XDP legs with manual workarounds
+  where the playbook could not complete: P6-01a (DPDK
+  convergence) and P6-01c (AF-XDP convergence) failed on two
+  new Edge Ansible defects — F12 (plugin install passed the
+  manifest's `sha256:<64 hex>` to `ansible.builtin.copy`'s
+  SHA1-only `checksum`, so it always failed despite an
+  intact transfer) and F13 (the `show plugins` verification
+  `until` expression crashed on the output's blank line and
+  mis-parsed the numbered entries, so it could never pass)
+  — while P6-01b (kernel convergence), P6-03c/04c (kernel
+  forwarding/NAT/firewall and IPv6, with a recorded F14
+  workaround) and the P6-02a binding+persistence criteria
+  (except link, a lab-carrier limit) were met in the
+  tranche record. Findings F12/F13 are fixed in code by
+  patch 108 — sha256 verified after the copy via `stat`'s
+  `checksum_algorithm`, plugin names extracted from
+  numbered/unnumbered `show plugins` output in the shell —
+  verified by `scripts/test-vpp-plugin-ansible.sh`, which
+  extracts the real tasks from `setup.yml` and runs them
+  against stub plugins and a stub `vppctl` in the
+  tranche-2 output shape. No sub-entry pass is recorded
+  here and ED-02 remains open: P6-01a/01c convergence
+  (including second-run idempotence) is re-validated live
+  in tranche 3, alongside the remaining tranche-2 findings
+  F14–F16.
 - Confidence: high for a–g; ED-02h = needs coordinator check (how much of the 2026-12-05 run closes it).
 
 ### ED-04 — zebra-rs targets: only a static route ever verified live (the one-document apply + readback is implemented)

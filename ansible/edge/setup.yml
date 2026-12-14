@@ -302,6 +302,20 @@
     # manifest. Installed before startup.conf renders
     # and VPP starts, so the first start already loads
     # them; a changed plugin restarts VPP.
+    #
+    # The sha256 verification is a stat task after the
+    # copy, not copy's own `checksum` option (F12,
+    # Phase 6 tranche 2): ansible.builtin.copy's
+    # checksum is a SHA1 (40 hex) with no algorithm
+    # selector, so passing the manifest's
+    # "sha256:<64 hex>" made every install fail with
+    # "Copied file does not match the expected
+    # checksum" even though the transfer was intact
+    # (the reported checksum was the file's SHA1).
+    # The manifest carries sha256, so verify that
+    # digest with the mechanism that supports it:
+    # stat's checksum_algorithm. Copy's internal
+    # change detection is unaffected.
     - name: Install the reflexion VPP plugins
       ansible.builtin.copy:
         src: "{{ reflexion_vpp_plugins_src }}/{{ item.file }}"
@@ -309,7 +323,6 @@
         owner: root
         group: root
         mode: "0644"
-        checksum: "sha256:{{ item.sha256 }}"
       loop: "{{ reflexion_vpp_manifest.plugins }}"
       loop_control:
         label: "{{ item.file }}"
@@ -317,6 +330,39 @@
       when:
         - edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp', 'vpp-dpdk-afpacket-wan']
         - reflexion_vpp_plugins_required | bool
+
+    - name: Stat the installed reflexion VPP plugins (sha256)
+      ansible.builtin.stat:
+        path: "{{ reflexion_vpp_plugin_dir }}/{{ item.file }}"
+        checksum_algorithm: sha256
+        get_checksum: true
+      loop: "{{ reflexion_vpp_manifest.plugins }}"
+      loop_control:
+        label: "{{ item.file }}"
+      register: reflexion_vpp_plugin_stats
+      when:
+        - edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp', 'vpp-dpdk-afpacket-wan']
+        - reflexion_vpp_plugins_required | bool
+
+    - name: Fail when an installed reflexion VPP plugin fails its sha256
+      ansible.builtin.fail:
+        msg: >-
+          {{ reflexion_vpp_plugin_dir }}/{{ item.item.file }}
+          sha256 is {{ item.stat.checksum | default('(missing)') }},
+          but the plugin manifest records
+          {{ item.item.sha256 }}. The installed plugin does
+          not match the manifest; rebuild the plugins with
+          scripts/build-vpp-plugins.sh against the pinned
+          VPP tree ({{ vpp_version }}) or point
+          reflexion_vpp_plugins_src at an intact tarball
+          extract, then re-run.
+      loop: "{{ reflexion_vpp_plugin_stats.results | default([]) }}"
+      loop_control:
+        label: "{{ item.item.file }}"
+      when:
+        - edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp', 'vpp-dpdk-afpacket-wan']
+        - reflexion_vpp_plugins_required | bool
+        - item.stat.checksum | default('') != item.item.sha256
 
     - name: Set the hugepage count (original flexiEdge default)
       ansible.builtin.copy:
@@ -570,10 +616,28 @@
           reflexion_vpp_plugins_required | bool
           or edge_dataplane == 'vpp-dpdk-afpacket-wan'
 
+    # `show plugins` prints a blank line, then numbered
+    # entries (" 64. reflexion_fwabf_plugin.so  0.1.0
+    # ..."), so the plugin name is the second field of
+    # a numbered line, not the first token of every
+    # line (F13, Phase 6 tranche 2: the old
+    # map('split')|map('first') until-expression
+    # crashed on the blank line -- "No first item,
+    # sequence was empty" -- and would have collected
+    # list numbers, not names, had it not). Extract
+    # the names in the shell, one per line, so
+    # stdout_lines is exactly the loaded-plugin list
+    # the until/fail expressions below compare
+    # against. An unnumbered "<name>.so ..." line is
+    # also accepted, so a VPP that drops the numbering
+    # does not break the check; blank and header lines
+    # match neither rule and are ignored.
     - name: Verify the reflexion VPP plugins loaded
       ansible.builtin.shell: |
-        vppctl -s /run/vpp/cli.sock show plugins 2>/dev/null \
-          || vppctl -s /run/vpp/cli.sock show plugin
+        (vppctl -s /run/vpp/cli.sock show plugins 2>/dev/null \
+          || vppctl -s /run/vpp/cli.sock show plugin) \
+          | awk '$1 ~ /^[0-9]+\.$/ { print $2; next }
+                 $1 ~ /\.so$/ { print $1 }'
       args:
         executable: /bin/bash
       register: reflexion_vpp_plugins_loaded
@@ -585,7 +649,7 @@
       until: >-
         reflexion_vpp_plugins | difference(
           reflexion_vpp_plugins_loaded.stdout_lines
-          | map('split') | map('first') | list) | length == 0
+          | default([])) | length == 0
       when:
         - edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp', 'vpp-dpdk-afpacket-wan']
         - reflexion_vpp_plugins_required | bool
@@ -596,7 +660,7 @@
           VPP is running but does not list
           {{ reflexion_vpp_plugins | difference(
                reflexion_vpp_plugins_loaded.stdout_lines
-               | map('split') | map('first') | list) | join(', ') }}
+               | default([])) | join(', ') }}
           in `show plugins`. The plugin files are in
           {{ reflexion_vpp_plugin_dir }} and enabled in
           /etc/vpp/startup.conf; check /var/log/vpp/vpp.log
@@ -608,7 +672,7 @@
         - >-
           reflexion_vpp_plugins | difference(
             reflexion_vpp_plugins_loaded.stdout_lines
-            | map('split') | map('first') | list) | length > 0
+            | default([])) | length > 0
 
     # ED-18a post-start verification, mirroring the plugin
     # check above: every af-packet WAN interface must

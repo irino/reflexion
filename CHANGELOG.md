@@ -561,6 +561,31 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **Edge Ansible VPP plugin install and load verification
+  can now succeed** (Edge Ansible, patch 108, Phase 6
+  tranche-2 findings F12/F13): the plugin install task
+  passed the manifest's `sha256:<64 hex>` to
+  `ansible.builtin.copy`'s `checksum`, which is a SHA1
+  (40 hex) with no algorithm selector, so every VPP-plane
+  run failed at plugin install despite an intact transfer;
+  the sha256 is now verified after the copy with `stat`'s
+  `checksum_algorithm: sha256`, failing with the file
+  named on mismatch. The post-restart `show plugins`
+  check crashed its `until` expression on the output's
+  blank line and would have collected the numbered
+  entries' list numbers instead of plugin names; the
+  names are now extracted in the shell (numbered or
+  unnumbered entries, blank/header lines ignored) and
+  compared as a list. Verified by a new fixture script
+  (`scripts/test-vpp-plugin-ansible.sh`) that extracts
+  the real tasks from `setup.yml` and runs them against
+  stub plugins and a stub `vppctl` in the tranche-2
+  output shape (install, idempotent re-run, tampered-dest
+  restore, manifest-mismatch failure, missing-plugin and
+  empty-output failures naming the plugins); live
+  re-validation is Phase 6 tranche 3 (P6-01a/01c
+  convergence), and no register item closes.
+
 - **Device-document writes no longer resurrect concurrent
   transitions** (backend, patch 106): every writer of a
   device document loaded the record, edited its payload,
