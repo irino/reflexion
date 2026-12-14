@@ -147,8 +147,19 @@ is told via `--dataplane` in its unit):
   fastest on physical NICs, and the original-compatible base.
 - `vpp-af-xdp` — VPP attached via AF_XDP; the kernel keeps
   owning the NICs. List the host interfaces in
-  `edge_af_xdp_interfaces`; they are created from a VPP
-  startup exec file. Performance depends heavily on the
+  `edge_af_xdp_interfaces` (required non-empty, never the
+  management interface, `lo` or `tailscale0`); they are
+  created from a VPP startup exec file. The playbook
+  refuses an empty/management-naming list, prepares each
+  listed netdev (link up, no IP configuration) through
+  the `reflexion-af-xdp` oneshot before VPP starts —
+  boot included — and passes the list to the agent unit
+  (`REFLEXION_AF_XDP_INTERFACES`) so the agent re-asserts
+  link-up on every apply: Phase 6 tranche 3 (finding
+  F18) left the host netdevs link-DOWN across a plane
+  switch while every sync reported success. Switching
+  plane away stops/disables the oneshot and removes the
+  creation exec. Performance depends heavily on the
   driver's zero-copy support.
 - `vpp-dpdk-afpacket-wan` — the ED-18a hybrid: LAN ports
   stay on DPDK (`vpp_pci_devices` lists LAN devices only,
@@ -171,9 +182,11 @@ is told via `--dataplane` in its unit):
   The list is passed to the agent unit
   (`REFLEXION_AF_PACKET_WAN_INTERFACES`): the agent
   resolves WAN names through `af_packet_dump` (never by
-  assumed spelling) and pre-flights every apply against
-  the list — unlisted type-WAN interfaces, listed netdevs
-  absent/admin-down/globally addressed, a missing
+  assumed spelling), re-asserts link-up on every listed
+  netdev on every apply (F18), and pre-flights every
+  apply against the list — unlisted type-WAN interfaces,
+  listed netdevs absent/still admin-down/globally
+  addressed, a missing
   af-packet interface, unproven qdisc-bypass-off, or `tc`
   not answering all refuse the apply by name before
   anything is programmed. A QoS policy bound to an

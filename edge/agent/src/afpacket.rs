@@ -77,6 +77,19 @@ pub const PREFLIGHT_REFUSAL: &str = "af-packet WAN pre-flight refused";
 /// is the caller's decision (on the hybrid plane it is
 /// refused at apply time, design section 4.3 item 3).
 pub fn parse_wan_list(text: &str) -> Result<Vec<String>, String> {
+    parse_netdev_list(text, "af-packet WAN")
+}
+
+/// [`parse_wan_list`] for the other kernel-owned host
+/// netdev list the agent is handed: the AF_XDP plane's
+/// `edge_af_xdp_interfaces`, passed as
+/// `REFLEXION_AF_XDP_INTERFACES` (finding F18). Same
+/// strictness, same reasoning — the list is the explicit
+/// set of netdevs the plane owns, and a malformed entry
+/// must fail loudly at startup rather than silently
+/// widen or narrow that set. `label` names the list in
+/// every error.
+pub fn parse_netdev_list(text: &str, label: &str) -> Result<Vec<String>, String> {
     let mut list: Vec<String> = Vec::new();
     if text.trim().is_empty() {
         return Ok(list);
@@ -90,11 +103,11 @@ pub fn parse_wan_list(text: &str) -> Result<Vec<String>, String> {
                 .any(|ch| ch.is_whitespace() || ch == '/' || ch == '=')
         {
             return Err(format!(
-                "af-packet WAN interface list entry {entry:?} is not a kernel netdev name"
+                "{label} interface list entry {entry:?} is not a kernel netdev name"
             ));
         }
         if list.iter().any(|seen| seen == name) {
-            return Err(format!("af-packet WAN interface list names {name} twice"));
+            return Err(format!("{label} interface list names {name} twice"));
         }
         list.push(name.to_string());
     }
@@ -472,6 +485,15 @@ mod tests {
         assert!(parse_wan_list("eth1,,eth2").is_err());
         assert!(parse_wan_list("eth 1").is_err());
         assert!(parse_wan_list("a-very-long-netdev-name").is_err());
+        // The AF_XDP list (F18) parses under its own
+        // label with the same strictness.
+        assert_eq!(
+            parse_netdev_list("p6-lan1,p6-wan-a", "AF_XDP").unwrap(),
+            vec!["p6-lan1".to_string(), "p6-wan-a".to_string()]
+        );
+        assert!(parse_netdev_list("eth1,eth1", "AF_XDP")
+            .unwrap_err()
+            .contains("AF_XDP interface list names eth1 twice"));
     }
 
     #[test]

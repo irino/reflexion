@@ -561,6 +561,32 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **AF-XDP host netdevs are brought administratively up**
+  (agent + `ansible/edge/`, patch 113, Phase 6 tranche-3
+  finding F18): the AF_XDP host interfaces were left
+  link-DOWN after the plane switch — XDP attached, every
+  sync reporting success, VPP transmit failing — because
+  nothing in Ansible or the agent brought the
+  kernel-owned netdevs up. Both layers now own their
+  half, mirroring the ED-18a af-packet WAN preparation:
+  the `reflexion-af-xdp` oneshot brings exactly the
+  `edge_af_xdp_interfaces` netdevs up before VPP starts
+  (boot and playbook runs; plane switch away and
+  teardown remove it), and the list is passed to the
+  agent (`REFLEXION_AF_XDP_INTERFACES`) so the agent
+  re-asserts link-up on every apply/full sync — a later
+  link-down heals instead of silently persisting. The
+  ED-18a af-packet WAN netdevs get the same apply-time
+  re-assert. Only the explicit list is ever touched:
+  the management interface, `lo` and `tailscale0` are
+  refused by name in the playbook checks, the oneshot
+  and the agent, and an empty AF_XDP list now refuses
+  instead of applying interface-less. Verified by agent
+  selection/re-assert/management-exclusion tests and
+  `scripts/test-af-xdp-ansible.sh` (rendering, stub-`ip`
+  behaviour, refusal fixtures); live confirmation
+  remains Phase 6 tranche 4 and no register item closes.
+
 - **VPP binary-API re-applies are idempotence-classified**
   (agent, patch 112, Phase 6 tranche-3 finding F17): every
   full sync after the first failed

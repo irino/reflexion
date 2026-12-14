@@ -529,6 +529,32 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Fixed
 
+- **AF-XDP ホスト netdev が管理的に up されるように
+  なりました**（agent＋`ansible/edge/`、パッチ113、
+  Phase 6 第3弾の発見事項 F18）：プレーン切替後も
+  AF-XDP ホストインタフェースが link-DOWN のまま
+  残っていました。XDP は attach 済みで全同期が成功を
+  報告する一方、VPP の送信が失敗していました。
+  カーネル所有の netdev を up する仕組みが Ansible にも
+  agent にも無かったためです。ED-18a の af-packet WAN
+  準備に倣い、両層がそれぞれの半分を持ちます。
+  `reflexion-af-xdp` oneshot が VPP 起動前（ブートと
+  playbook 実行時）に `edge_af_xdp_interfaces` の
+  netdev だけを up し（プレーン切替・teardown で除去）、
+  リストは agent にも渡され
+  （`REFLEXION_AF_XDP_INTERFACES`）、agent が適用／
+  フル同期のたびに link-up を再主張します。後から
+  落ちたリンクも黙って残らず回復します。ED-18a の
+  af-packet WAN netdev にも同じ適用時再主張を
+  適用しました。触れるのは明示リストだけです。
+  管理インタフェース・`lo`・`tailscale0` は playbook
+  チェック・oneshot・agent の各層で名指し拒否され、
+  空の AF-XDP リストはインタフェース無し適用ではなく
+  拒否になります。検証は agent の選択／再主張／管理除外
+  テストと `scripts/test-af-xdp-ansible.sh`（描画、
+  stub `ip` 挙動、拒否 fixture）まで。ライブ確認は
+  Phase 6 第4弾に残り、登録簿の項目は閉じません。
+
 - **VPP バイナリ API の再適用が冪等分類されるように
   なりました**（agent、パッチ112、Phase 6 第3弾の
   発見事項 F17）：初回以降の全同期が

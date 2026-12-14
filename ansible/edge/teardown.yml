@@ -77,6 +77,27 @@
         - /usr/local/sbin/reflexion-af-packet-wan
         - /etc/vpp/af-packet-wan.conf
 
+    # F18: remove the AF_XDP host-prep state setup
+    # created -- the creation exec and the oneshot
+    # that brought the listed netdevs up. Runtime link
+    # state is not restored (nothing implicitly
+    # restored).
+    - name: Stop and disable the AF_XDP host preparation unit (F18)
+      ansible.builtin.systemd:
+        name: reflexion-af-xdp
+        state: stopped
+        enabled: false
+      failed_when: false
+
+    - name: Remove the AF_XDP host preparation files (F18)
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/systemd/system/reflexion-af-xdp.service
+        - /usr/local/sbin/reflexion-af-xdp
+        - /etc/vpp/af-xdp.conf
+
     - name: Stop and disable VPP and the routing daemon
       ansible.builtin.systemd:
         name: "{{ item }}"

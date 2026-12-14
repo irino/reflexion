@@ -598,6 +598,20 @@ pub fn build_engine(
                 .map_err(crate::applier::ApplyError::Invalid)?,
             _ => Vec::new(),
         },
+        // F18: the AF_XDP plane's kernel-owned host
+        // netdevs (edge_af_xdp_interfaces, passed by
+        // the Ansible unit); the agent re-asserts them
+        // administratively up on every apply. A
+        // malformed list fails loudly at startup; on
+        // the AF_XDP plane an empty list refuses at
+        // apply time.
+        af_xdp_interfaces: match std::env::var("REFLEXION_AF_XDP_INTERFACES") {
+            Ok(text) if !text.trim().is_empty() => {
+                crate::afpacket::parse_netdev_list(&text, "AF_XDP")
+                    .map_err(crate::applier::ApplyError::Invalid)?
+            }
+            _ => Vec::new(),
+        },
         ..TargetConfig::default()
     };
     let multilink = if dataplane.uses_vpp() {

@@ -2065,6 +2065,16 @@ pub struct TargetConfig {
     /// configuration; on the hybrid plane an empty list
     /// refuses the apply.
     pub af_packet_wan_interfaces: Vec<String>,
+    /// The kernel-owned host netdevs of the AF_XDP
+    /// plane (`edge_af_xdp_interfaces`, passed by the
+    /// Ansible unit as `REFLEXION_AF_XDP_INTERFACES`;
+    /// finding F18). Empty on every other data plane.
+    /// The agent re-asserts these netdevs
+    /// administratively up on every apply: the kernel
+    /// keeps owning them, nothing else brings them up,
+    /// and a link left down silently blackholes the
+    /// plane (XDP attached, VPP transmit failing).
+    pub af_xdp_interfaces: Vec<String>,
     /// The sysfs net class root kernel counter reads
     /// (F7) and inventory probes use.
     pub sys_class_net: PathBuf,
@@ -2093,6 +2103,7 @@ impl Default for TargetConfig {
             management_interface: None,
             interface_map: Vec::new(),
             af_packet_wan_interfaces: Vec::new(),
+            af_xdp_interfaces: Vec::new(),
             sys_class_net: PathBuf::from("/sys/class/net"),
             nmcli: PathBuf::from("nmcli"),
         }
@@ -2186,6 +2197,44 @@ impl NameBook {
         }
         (changed, refused)
     }
+}
+
+/// The host netdevs a link-up re-assert may touch
+/// (finding F18): exactly the plane's explicit list,
+/// de-duplicated in list order, and nothing else — the
+/// mechanism never enumerates host interfaces. The
+/// management interface, `lo` and `tailscale0` are
+/// refused by name even when listed: a configuration
+/// error there must fail the apply loudly, never put
+/// the management path under dataplane control.
+/// `label` names the list (`AF_XDP`, `af-packet WAN`)
+/// in every refusal. Selection is all-or-nothing: one
+/// refused entry means no netdev is touched.
+fn host_netdev_up_targets(
+    listed: &[String],
+    management: Option<&str>,
+    label: &str,
+) -> Result<Vec<String>, String> {
+    let mut targets: Vec<String> = Vec::new();
+    for name in listed {
+        if management == Some(name.as_str()) {
+            return Err(format!(
+                "{label} interface {name} is the management interface; \
+                 refusing to bring it up as a dataplane netdev \
+                 (nothing applied)"
+            ));
+        }
+        if name == "lo" || name == "tailscale0" {
+            return Err(format!(
+                "{label} interface {name} can never be a dataplane \
+                 netdev; refusing to touch it (nothing applied)"
+            ));
+        }
+        if !targets.contains(name) {
+            targets.push(name.clone());
+        }
+    }
+    Ok(targets)
 }
 
 /// Parses `REFLEXION_INTERFACE_MAP`: comma-separated
@@ -5100,6 +5149,80 @@ impl RealTarget {
         evidence
     }
 
+    /// Host netdev link-up re-assert (finding F18),
+    /// run at the head of every apply on the planes
+    /// whose data netdevs stay kernel-owned: AF_XDP
+    /// (`edge_af_xdp_interfaces`) and the ED-18a
+    /// hybrid's af-packet WANs
+    /// (`edge_af_packet_wan_interfaces`). Ansible owns
+    /// provisioning and boot (the
+    /// `reflexion-af-xdp` / `reflexion-af-packet-wan`
+    /// oneshots bring the listed netdevs up before VPP
+    /// starts); the agent owns the runtime, because
+    /// only an apply-time re-assert heals a link that
+    /// went down after provisioning — tranche 3 left
+    /// the AF_XDP host netdevs link-DOWN across a plane
+    /// switch with XDP attached and every sync
+    /// reporting success while VPP transmit failed.
+    /// `ip link set dev <name> up` on an already-up
+    /// netdev succeeds, so the re-assert is idempotent
+    /// and unconditional; every listed netdev is
+    /// attempted and failures are aggregated by name.
+    /// Only the explicit list is ever touched (see
+    /// [`host_netdev_up_targets`]): the management
+    /// interface and `tailscale0` are refused even when
+    /// listed. On the AF_XDP plane an empty list
+    /// refuses the apply — the plane has no data
+    /// netdevs to attach to, and silently applying
+    /// anyway is the F18 shape; the af-packet empty
+    /// list keeps its existing pre-flight refusal.
+    /// Other planes (DPDK owns its NICs, kernel/cradle
+    /// addressing brings its devices up) are untouched.
+    fn host_netdevs_up(&mut self, plan: &EdgePlan, retract: &EdgePlan) -> Result<(), String> {
+        let (listed, label) = match plan.dataplane {
+            DataPlane::VppAfXdp => {
+                if self.cfg.af_xdp_interfaces.is_empty() {
+                    return Err("dataplane vpp-af-xdp has an empty AF_XDP interface \
+                         list (edge_af_xdp_interfaces / \
+                         REFLEXION_AF_XDP_INTERFACES); VPP would attach to \
+                         no host netdev and no link could be brought up \
+                         (finding F18) — list the kernel-owned data \
+                         netdevs (nothing applied)"
+                        .to_string());
+                }
+                (self.cfg.af_xdp_interfaces.clone(), "AF_XDP")
+            }
+            DataPlane::VppDpdkAfPacketWan => {
+                (self.cfg.af_packet_wan_interfaces.clone(), "af-packet WAN")
+            }
+            _ => return Ok(()),
+        };
+        let management = self.management_interface(plan, retract);
+        let targets = host_netdev_up_targets(&listed, management.as_deref(), label)?;
+        let mut failures: Vec<String> = Vec::new();
+        for name in &targets {
+            match self.run(&["ip", "link", "set", "dev", name, "up"]) {
+                Ok(output) if output.success => {}
+                Ok(output) => failures.push(format!(
+                    "{label} host netdev {name}: `ip link set dev {name} up` \
+                     failed ({})",
+                    output.stderr.trim()
+                )),
+                Err(err) => failures.push(format!(
+                    "{label} host netdev {name}: cannot run `ip` ({err})"
+                )),
+            }
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "host netdev link-up failed (nothing applied):\n- {}",
+                failures.join("\n- ")
+            ))
+        }
+    }
+
     /// The ED-18a af-packet pre-flight (step 2, design
     /// sections 4.3 and 5), run before anything is
     /// programmed or retracted — the patch 87 plugin
@@ -5195,9 +5318,11 @@ impl RealTarget {
             match self.netdev_admin_up(name) {
                 Ok(true) => {}
                 Ok(false) => refusals.push(format!(
-                    "af-packet WAN interface {name} is admin-down; the \
-                     host preparation (reflexion-af-packet-wan) brings \
-                     listed WAN netdevs up before VPP starts"
+                    "af-packet WAN interface {name} is still admin-down \
+                     after the agent re-asserted link-up on every listed \
+                     WAN netdev (finding F18); the host preparation \
+                     (reflexion-af-packet-wan) also brings them up \
+                     before VPP starts"
                 )),
                 Err(err) => refusals.push(format!(
                     "af-packet WAN interface {name}: cannot prove the \
@@ -5515,6 +5640,16 @@ impl RealTarget {
                 false,
             ),
         };
+        // Host netdev link-up re-assert (finding F18)
+        // before anything moves: on the planes whose
+        // data netdevs stay kernel-owned (AF_XDP, and
+        // the ED-18a af-packet WANs) the listed netdevs
+        // are brought administratively up on every
+        // apply, so a link left down — by a plane
+        // switch, a reboot ordering gap, or an operator
+        // action — cannot silently persist behind an
+        // otherwise successful sync.
+        self.host_netdevs_up(plan, &retract)?;
         // Af-packet pre-flight before anything moves
         // (ED-18a step 2): on the hybrid plane the WAN
         // list, the netdevs, their VPP interfaces and
@@ -8679,6 +8814,10 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
             af_packet_cfg(dir.path()),
         );
         target.apply_full(&af_packet_plan()).unwrap();
+        // F18: the listed WAN netdev is re-asserted
+        // administratively up on every apply, before
+        // the pre-flight judges it.
+        assert_eq!(runner.calls_matching("ip link set dev eth1 up"), 1);
         assert_eq!(runner.calls_matching("tc qdisc show dev eth1"), 1);
         assert_eq!(
             runner.calls_matching("show hardware-interfaces host-eth1"),
@@ -8689,6 +8828,146 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
             book.physical.get("pci:0000:00:08.00").map(String::as_str),
             Some("eth1")
         );
+    }
+
+    // -- F18: host netdev link-up re-assert --
+
+    fn af_xdp_cfg(dir: &Path, listed: &[&str]) -> TargetConfig {
+        TargetConfig {
+            af_xdp_interfaces: listed.iter().map(|name| name.to_string()).collect(),
+            management_interface: Some("enp0s17".to_string()),
+            ..cfg_for(dir)
+        }
+    }
+
+    fn af_xdp_plan() -> EdgePlan {
+        EdgePlan {
+            dataplane: DataPlane::VppAfXdp,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn host_netdev_up_targets_is_the_explicit_list_only() {
+        let listed = vec![
+            "p6-lan1".to_string(),
+            "p6-wan-a".to_string(),
+            "p6-lan1".to_string(),
+        ];
+        assert_eq!(
+            host_netdev_up_targets(&listed, Some("enp0s17"), "AF_XDP").unwrap(),
+            vec!["p6-lan1".to_string(), "p6-wan-a".to_string()]
+        );
+        assert_eq!(
+            host_netdev_up_targets(&[], Some("enp0s17"), "AF_XDP").unwrap(),
+            Vec::<String>::new()
+        );
+        // The management interface is refused even when
+        // listed, and selection is all-or-nothing.
+        let err = host_netdev_up_targets(
+            &["p6-lan1".to_string(), "enp0s17".to_string()],
+            Some("enp0s17"),
+            "AF_XDP",
+        )
+        .unwrap_err();
+        assert!(err.contains("enp0s17 is the management interface"), "{err}");
+        for untouchable in ["lo", "tailscale0"] {
+            let err = host_netdev_up_targets(&[untouchable.to_string()], Some("enp0s17"), "AF_XDP")
+                .unwrap_err();
+            assert!(err.contains(untouchable), "{err}");
+        }
+    }
+
+    #[test]
+    fn af_xdp_apply_reasserts_listed_host_netdevs_up() {
+        // Tranche 3 (F18): the AF_XDP host netdevs were
+        // left link-DOWN across the plane switch while
+        // every sync reported success. Every apply now
+        // brings exactly the listed netdevs up —
+        // idempotently, so a re-apply re-asserts — and
+        // never touches the management interface or
+        // tailscale0.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner::default();
+        let mut target = make_target_with_cfg(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::VppAfXdp,
+            af_xdp_cfg(dir.path(), &["p6-lan1", "p6-wan-a"]),
+        );
+        target.apply_full(&af_xdp_plan()).unwrap();
+        target.apply_full(&af_xdp_plan()).unwrap();
+        assert_eq!(runner.calls_matching("ip link set dev p6-lan1 up"), 2);
+        assert_eq!(runner.calls_matching("ip link set dev p6-wan-a up"), 2);
+        assert_eq!(runner.calls_matching("enp0s17"), 0);
+        assert_eq!(runner.calls_matching("tailscale0"), 0);
+    }
+
+    #[test]
+    fn af_xdp_apply_refuses_management_empty_and_failed_link_up() {
+        // Management listed: refused by name, and no
+        // netdev is touched at all.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner::default();
+        let mut target = make_target_with_cfg(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::VppAfXdp,
+            af_xdp_cfg(dir.path(), &["p6-lan1", "enp0s17"]),
+        );
+        let err = target.apply_full(&af_xdp_plan()).unwrap_err();
+        assert!(err.contains("enp0s17 is the management interface"), "{err}");
+        assert_eq!(runner.calls_matching("ip link set"), 0);
+
+        // Empty list on the AF_XDP plane: refused, not
+        // silently applied interface-less.
+        let dir = tempfile::tempdir().unwrap();
+        let mut target = make_target_with_cfg(
+            dir.path(),
+            boxed(FakeRunner::new()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::VppAfXdp,
+            af_xdp_cfg(dir.path(), &[]),
+        );
+        let err = target.apply_full(&af_xdp_plan()).unwrap_err();
+        assert!(err.contains("REFLEXION_AF_XDP_INTERFACES"), "{err}");
+
+        // A failed link-up names the netdev, fails the
+        // apply, and the other listed netdev is still
+        // attempted.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner::default();
+        runner.fail_on("ip link set dev p6-wan-a up");
+        let mut target = make_target_with_cfg(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::VppAfXdp,
+            af_xdp_cfg(dir.path(), &["p6-lan1", "p6-wan-a"]),
+        );
+        let err = target.apply_full(&af_xdp_plan()).unwrap_err();
+        assert!(err.contains("p6-wan-a"), "{err}");
+        assert_eq!(runner.calls_matching("ip link set dev p6-lan1 up"), 1);
+    }
+
+    #[test]
+    fn host_netdev_link_up_is_scoped_to_kernel_owned_planes() {
+        // A DPDK plan never issues host link commands,
+        // even with a stale AF_XDP list configured:
+        // DPDK owns its NICs outright.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner::default();
+        let mut target = make_target_with_cfg(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::VppDpdk,
+            af_xdp_cfg(dir.path(), &["p6-lan1"]),
+        );
+        target.apply_full(&EdgePlan::default()).unwrap();
+        assert_eq!(runner.calls_matching("ip link set"), 0);
     }
 
     #[test]

@@ -188,7 +188,18 @@ edge_dataplane: vpp-dpdk
 
 # Host interfaces VPP attaches to via AF_XDP when
 # edge_dataplane is "vpp-af-xdp" (created from the VPP
-# startup exec file; the kernel keeps owning the devices).
+# startup exec file; the kernel keeps owning the
+# devices). Required non-empty on that plane, and
+# never the management interface, lo or tailscale0:
+# the reflexion-af-xdp oneshot brings exactly these
+# netdevs administratively up before VPP starts (boot
+# and playbook runs), and the list is passed to the
+# agent unit (REFLEXION_AF_XDP_INTERFACES) so the
+# agent re-asserts link-up on every apply -- tranche
+# 3 (finding F18) left them link-DOWN across a plane
+# switch while every sync reported success. No IP
+# configuration is placed on them; addressing lives
+# on the VPP interface / linux-cp tap.
 edge_af_xdp_interfaces: []
 #   - eth1
 
@@ -215,7 +226,10 @@ edge_af_xdp_interfaces: []
 # agent resolves each WAN dev_id through af_packet_dump and
 # pre-flights every apply against this list -- a type-WAN
 # interface not listed, a listed netdev that is absent,
-# admin-down, globally addressed, or not proven
+# still admin-down after the agent re-asserts link-up
+# on every listed netdev (finding F18, the AF_XDP
+# plane's link-down defect, covered here too),
+# globally addressed, or not proven
 # qdisc-bypass-disabled in VPP refuses the apply by name.
 edge_af_packet_wan_interfaces: []
 #   - eth1

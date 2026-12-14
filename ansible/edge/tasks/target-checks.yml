@@ -138,6 +138,36 @@
     - vpp_pci_devices | length > 0
     - reflexion_pci_probe_af_packet.stdout is search('\|\|')
 
+# AF_XDP plane refusals (finding F18), checked before
+# anything is installed, on either target shape: the
+# listed host netdevs are brought administratively up
+# by the reflexion-af-xdp oneshot and re-asserted by
+# the agent on every apply, so the list is the exact
+# set of netdevs the plane may touch -- it must be
+# non-empty (an AF_XDP plane with no host netdevs
+# attaches to nothing), duplicate-free, and must never
+# name the management interface, lo or tailscale0.
+- name: Refuse an invalid AF_XDP configuration (F18)
+  ansible.builtin.assert:
+    that:
+      - edge_af_xdp_interfaces | length > 0
+      - >-
+        edge_af_xdp_interfaces | unique | length
+        == edge_af_xdp_interfaces | length
+      - "'lo' not in edge_af_xdp_interfaces"
+      - "'tailscale0' not in edge_af_xdp_interfaces"
+      - "'' not in edge_af_xdp_interfaces"
+      - edge_mgmt_interface not in edge_af_xdp_interfaces
+    fail_msg: >-
+      edge_dataplane vpp-af-xdp requires a non-empty,
+      duplicate-free edge_af_xdp_interfaces (host netdev
+      names, never the management interface
+      "{{ edge_mgmt_interface }}", lo or tailscale0);
+      the listed netdevs are brought up before VPP
+      starts and re-asserted on every agent apply
+      (got interfaces={{ edge_af_xdp_interfaces }}).
+  when: edge_dataplane == 'vpp-af-xdp'
+
 # Whenever a management interface is designated -- required
 # on baremetal, optional but recommended on a VM -- it must
 # not be among the DPDK devices by PCI address either. The

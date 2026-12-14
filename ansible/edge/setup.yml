@@ -137,6 +137,28 @@
         - edge_dataplane != 'vpp-dpdk-afpacket-wan'
         - item != edge_mgmt_interface
 
+    # F18 convergence: re-running with a different data
+    # plane must not leave the AF_XDP creation exec or
+    # the host-prep unit behind -- the rendered
+    # startup.conf no longer references the exec, and
+    # the unit would keep bringing up netdevs the new
+    # plane owns differently. Runtime link state is
+    # not restored (nothing implicitly restored; the
+    # new plane's own setup decides).
+    - name: Stop and disable the AF_XDP host prep when another plane is selected (F18)
+      ansible.builtin.systemd:
+        name: reflexion-af-xdp
+        state: stopped
+        enabled: false
+      failed_when: false
+      when: edge_dataplane != 'vpp-af-xdp'
+
+    - name: Remove the AF_XDP creation exec when another plane is selected (F18)
+      ansible.builtin.file:
+        path: /etc/vpp/af-xdp.conf
+        state: absent
+      when: edge_dataplane != 'vpp-af-xdp'
+
     - name: Stop and disable FRR when zebra-rs is the control plane (ED-09b)
       ansible.builtin.systemd:
         name: frr
@@ -418,6 +440,43 @@
           {% endfor %}
       when: edge_dataplane == 'vpp-af-xdp'
       notify: Restart vpp
+
+    # F18: the listed host netdevs stay kernel-owned
+    # and nothing brought them administratively up --
+    # tranche 3 left them link-DOWN across the plane
+    # switch with XDP attached. Host prep (link up,
+    # no IP; management/lo/tailscale0 refused) is a
+    # oneshot unit so it also holds at boot, before
+    # VPP starts, mirroring the ED-18a af-packet WAN
+    # preparation; the agent re-asserts link-up on
+    # every apply. The list is also passed to the
+    # agent unit (REFLEXION_AF_XDP_INTERFACES).
+    - name: Install the AF_XDP host preparation script (F18)
+      ansible.builtin.template:
+        src: reflexion-af-xdp.sh.j2
+        dest: /usr/local/sbin/reflexion-af-xdp
+        mode: "0755"
+      when: edge_dataplane == 'vpp-af-xdp'
+      notify: Restart af-xdp host prep
+
+    - name: Install the AF_XDP host preparation unit (F18)
+      ansible.builtin.template:
+        src: reflexion-af-xdp.service.j2
+        dest: /etc/systemd/system/reflexion-af-xdp.service
+        mode: "0644"
+      when: edge_dataplane == 'vpp-af-xdp'
+      notify: Restart af-xdp host prep
+
+    # Starting the oneshot brings the listed netdevs
+    # up now, before VPP starts below; a failure fails
+    # the playbook here, naming the netdev.
+    - name: Enable and start the AF_XDP host preparation unit (F18)
+      ansible.builtin.systemd:
+        name: reflexion-af-xdp
+        enabled: true
+        state: started
+        daemon_reload: true
+      when: edge_dataplane == 'vpp-af-xdp'
 
     # --------------------------------- ED-18a af-packet WAN plane
     # The WAN netdevs stay kernel-owned; VPP attaches
@@ -1086,6 +1145,13 @@
         name: reflexion-vfio-bind
         state: restarted
         daemon_reload: true
+
+    - name: Restart af-xdp host prep
+      ansible.builtin.systemd:
+        name: reflexion-af-xdp
+        state: restarted
+        daemon_reload: true
+      when: edge_dataplane == 'vpp-af-xdp'
 
     - name: Restart af-packet WAN host prep
       ansible.builtin.systemd:

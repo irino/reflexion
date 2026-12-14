@@ -832,6 +832,32 @@ disposition waits for validation under D8). Count stays
   here and the open count stays 21: the AF-XDP DIA
   re-apply and the P6-03b/04b/05b legs are
   re-validated live in tranche 4.
+- Finding F18 (Phase 6 tranche 3, 2026-12-14: the
+  AF_XDP host interfaces were left link-DOWN after
+  the plane switch — XDP attached, client route
+  linkdown, VPP TX syscall failures; manual
+  `ip link set up` restored reachability; nothing in
+  Ansible/agent brought the host netdevs up) is fixed
+  in code by patch 113 — both layers, mirroring the
+  ED-18a af-packet WAN preparation: the
+  `reflexion-af-xdp` oneshot brings exactly the
+  `edge_af_xdp_interfaces` netdevs up before VPP
+  starts (boot and playbook runs, converged away on
+  a plane switch and removed by teardown), and the
+  agent re-asserts link-up on every apply/full sync
+  from the same explicit list
+  (`REFLEXION_AF_XDP_INTERFACES`), with the ED-18a
+  af-packet WAN netdevs covered by the same
+  apply-time re-assert; the management interface,
+  `lo` and `tailscale0` are refused by name at every
+  layer and an empty AF_XDP list refuses — verified
+  by agent selection/re-assert/management-exclusion
+  tests and `scripts/test-af-xdp-ansible.sh`
+  (rendering, stub-`ip` behaviour, refusal fixtures).
+  No sub-entry pass is recorded here and the open
+  count stays 21: the AF-XDP legs (P6-01c/03b/04b/
+  05b, link state without manual intervention) are
+  re-validated live in tranche 4.
 - Confidence: high for a–g; ED-02h = needs coordinator check (how much of the 2026-12-05 run closes it).
 
 ### ED-04 — zebra-rs targets: only a static route ever verified live (the one-document apply + readback is implemented)
