@@ -529,6 +529,37 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Fixed
 
+- **VPP NAT44 の適用が NAT44-ED プラグインを先に有効化する
+  ようになりました**（agent、パッチ111、Phase 6 第2弾の
+  発見事項 F16）：AF-XDP DIA 適用が、インタフェース・
+  アドレス・linux-cp tap の適用後に
+  `vpp api call failed with retval -126` で決定的に失敗し、
+  NAT44 と経路がインストールされませんでした
+  （P6-01c/03b/04b/05b）。ピン留め VPP は NAT44-ED
+  プラグインを無効状態でロードし、
+  `nat44_ed_plugin_enable_disable` が走るまで全 NAT44
+  呼び出し（DIA 順序では先頭の
+  `nat44_interface_add_del_feature`）が
+  `VNET_API_ERROR_UNSUPPORTED`（-126）を返します。agent は
+  これを送っていなかったため、AF-XDP 固有ではなく
+  プレーン非依存（どの VPP プレーンでも最初の NAT44
+  適用）の欠陥でした。プロセスの最初の NAT44 操作が
+  プラグインを有効化します（endpoint-dependent、既定
+  VRF・セッションサイズ。稼働中 VPP に対する agent
+  再起動では有効化済み -170 を許容し、削除も同じゲートを
+  通ります）。バイナリ API のエラーは全てメッセージ名を
+  名指しし（agent が扱うコードはシンボルも）、
+  static-mapping のタグはピン留め定義どおり固定
+  `string[64]` で符号化します（長さ前置文字列では
+  メッセージが 60 バイト不足し応答がありませんでした）。
+  検証は、ピン留めビルドどおりに応答する fake socksvr
+  に対するエラー文脈・NAT44 順序テスト、vppgen バイト
+  fixture、抽出済みピン留め 27.02 ツリーへのバイナリ API
+  プローブ（有効化前 feature/address が -126、後が 0、
+  再有効化 -170、修正後 static mapping 0）まで。VM 上の
+  ライブ確認（AF-XDP DIA 適用と P6-01c/03b/04b/05b 脚）は
+  Phase 6 第3弾に残り、登録簿の項目は閉じません。
+
 - **トンネル経由の静的経路がトンネルデバイスに束縛される
   ようになりました**（agent、パッチ110、Phase 6 第2弾の
   発見事項 F15）：ゲートウェイがトンネル対向の経路が、

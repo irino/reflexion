@@ -561,6 +561,40 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **VPP NAT44 applies enable the NAT44-ED plugin first**
+  (agent, patch 111, Phase 6 tranche-2 finding F16):
+  the AF-XDP DIA apply failed deterministically with
+  `vpp api call failed with retval -126` after the
+  interfaces, addresses and linux-cp taps applied, so
+  NAT44 and the routes never installed (P6-01c/03b/
+  04b/05b). The pinned VPP loads the NAT44-ED plugin
+  disabled, and every NAT44 call —
+  `nat44_interface_add_del_feature` first in the DIA
+  sequence — answers `VNET_API_ERROR_UNSUPPORTED`
+  (-126) until `nat44_ed_plugin_enable_disable` runs;
+  the agent never sent it, so this was
+  plane-independent (any VPP plane's first NAT44
+  apply), not AF-XDP-specific. The first NAT44
+  operation of a process now enables the plugin
+  (endpoint-dependent, default VRFs and session
+  sizing; already-enabled -170 tolerated for an agent
+  restart against a live VPP, deletes gated the same
+  way). Every binary-API error now names its message
+  (and the symbol for the codes the agent acts on),
+  and the static-mapping tag is encoded as the fixed
+  `string[64]` the pinned definition declares instead
+  of a length-prefixed string, which undersized the
+  message by 60 bytes and went unanswered. Verified
+  by error-context and NAT44-ordering tests against a
+  fake socksvr answering like the pinned build, the
+  vppgen byte fixtures, and a binary-API probe of the
+  extracted pinned 27.02 tree (feature/address -126
+  before enable, 0 after; re-enable -170; corrected
+  static mapping 0). Live confirmation on the VM —
+  the AF-XDP DIA apply and the P6-01c/03b/04b/05b
+  legs — remains Phase 6 tranche 3, and no register
+  item closes.
+
 - **Static routes via a tunnel bind to the tunnel device**
   (agent, patch 110, Phase 6 tranche-2 finding F15): a
   route whose gateway is the tunnel peer was bound to the

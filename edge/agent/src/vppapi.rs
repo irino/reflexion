@@ -65,8 +65,31 @@ pub enum VppApiError {
     /// frame, ...).
     Protocol(String),
     /// The call reached VPP and it answered with this
-    /// (negative) return value.
-    Retval(i32),
+    /// (negative) return value. The message name rides
+    /// along (F16): a bare retval does not say which of
+    /// an apply's dozens of calls failed.
+    Retval { call: String, code: i32 },
+    /// A call failed before (or without) a retval —
+    /// socket, framing, unknown message — named the
+    /// same way.
+    Call {
+        name: String,
+        source: Box<VppApiError>,
+    },
+}
+
+/// The symbolic name of a retval the agent acts on or
+/// an operator is likely to meet, from the pinned
+/// tree's `vnet/error.h`; `None` for the rest (the
+/// numeric code still prints).
+fn retval_name(code: i32) -> Option<&'static str> {
+    match code {
+        -6 => Some("VNET_API_ERROR_NO_SUCH_ENTRY"),
+        -116 => Some("VNET_API_ERROR_ENTRY_ALREADY_EXISTS"),
+        -126 => Some("VNET_API_ERROR_UNSUPPORTED"),
+        -170 => Some("VNET_API_ERROR_FEATURE_ALREADY_ENABLED"),
+        _ => None,
+    }
 }
 
 impl std::fmt::Display for VppApiError {
@@ -74,7 +97,38 @@ impl std::fmt::Display for VppApiError {
         match self {
             VppApiError::Io(err) => write!(f, "vpp api socket error: {err}"),
             VppApiError::Protocol(why) => write!(f, "vpp api protocol error: {why}"),
-            VppApiError::Retval(code) => write!(f, "vpp api call failed with retval {code}"),
+            VppApiError::Retval { call, code } => match retval_name(*code) {
+                Some(name) => write!(
+                    f,
+                    "vpp api call `{call}` failed with retval {code} ({name})"
+                ),
+                None => write!(f, "vpp api call `{call}` failed with retval {code}"),
+            },
+            VppApiError::Call { name, source } => write!(f, "vpp api call `{name}`: {source}"),
+        }
+    }
+}
+
+impl VppApiError {
+    /// Attaches the message name to an error that does
+    /// not carry one yet (F16: every API-call error
+    /// names its message). An error already named —
+    /// a retval, or a wrapped call — passes through.
+    fn named(self, name: &str) -> VppApiError {
+        match self {
+            VppApiError::Retval { .. } | VppApiError::Call { .. } => self,
+            other => VppApiError::Call {
+                name: name.to_string(),
+                source: Box::new(other),
+            },
+        }
+    }
+
+    /// The retval code, when this error is one.
+    pub fn retval_code(&self) -> Option<i32> {
+        match self {
+            VppApiError::Retval { code, .. } => Some(*code),
+            _ => None,
         }
     }
 }
@@ -263,7 +317,7 @@ impl VppApiClient {
         if result.is_err() {
             self.drop_connection();
         }
-        result?;
+        result.map_err(|err| err.named(name))?;
         Ok(self.ids.contains_key(name))
     }
 
@@ -294,7 +348,10 @@ impl VppApiClient {
         let _context = r.u32()?;
         let response = r.i32()?;
         if response != 0 {
-            return Err(VppApiError::Retval(response));
+            return Err(VppApiError::Retval {
+                call: "sockclnt_create".into(),
+                code: response,
+            });
         }
         self.client_index = r.u32()?;
         let count = r.u16()?;
@@ -409,7 +466,7 @@ impl VppApiClient {
         if result.is_err() {
             self.drop_connection();
         }
-        result
+        result.map_err(|err| err.named(name))
     }
 
     fn call_inner(&mut self, name: &str, body: &[u8]) -> Result<Vec<u8>, VppApiError> {
@@ -444,7 +501,7 @@ impl VppApiClient {
         if result.is_err() {
             self.drop_connection();
         }
-        result
+        result.map_err(|err| err.named(name))
     }
 
     fn dump_inner(
@@ -506,15 +563,198 @@ impl VppApiClient {
 /// Checks the `retval` of a standard reply payload
 /// (`{u16 id, u32 context, i32 retval, ...}`): the
 /// offset of `retval` from the start of the payload.
-pub fn check_retval(reply: &[u8], retval_offset: usize) -> Result<(), VppApiError> {
-    let raw = reply
-        .get(retval_offset..retval_offset + 4)
-        .ok_or_else(|| VppApiError::Protocol("reply too short to carry a retval".into()))?;
+/// `call` names the message in the error (F16).
+pub fn check_retval(call: &str, reply: &[u8], retval_offset: usize) -> Result<(), VppApiError> {
+    let raw = reply.get(retval_offset..retval_offset + 4).ok_or_else(|| {
+        VppApiError::Protocol(format!("{call}: reply too short to carry a retval"))
+    })?;
     let retval = i32::from_be_bytes(raw.try_into().unwrap());
     if retval == 0 {
         Ok(())
     } else {
-        Err(VppApiError::Retval(retval))
+        Err(VppApiError::Retval {
+            call: call.to_string(),
+            code: retval,
+        })
+    }
+}
+
+/// A fake socksvr for tests (F16): speaks the framing
+/// and the `sockclnt_create` table handshake, records
+/// every call's `(name, body-after-header)` in arrival
+/// order across connections, and answers through the
+/// test's handler — a retval for a normal call, detail
+/// payloads (after `{id, context}`) for a dump. The
+/// real target's NAT44 ordering and the error-context
+/// tests run against it; no live VPP is involved.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::collections::HashMap;
+    use std::io::{Read, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    pub enum FakeAction {
+        /// A standard reply carrying this retval.
+        Retval(i32),
+        /// A dump's detail payloads, each the bytes
+        /// after the `{u16 id, u32 context}` header.
+        Details(Vec<Vec<u8>>),
+    }
+
+    type FakeHandler = dyn FnMut(&str, &[u8]) -> FakeAction + Send;
+    /// The recorded `(name, body)` calls.
+    pub type Received = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+
+    pub struct FakeVpp {
+        pub path: PathBuf,
+        pub received: Received,
+    }
+
+    impl FakeVpp {
+        /// Starts a fake serving `messages` (each also
+        /// gets its `<name>_reply`; `sockclnt_create`
+        /// and `control_ping` are always present).
+        pub fn start<F>(messages: &[&str], handler: F) -> FakeVpp
+        where
+            F: FnMut(&str, &[u8]) -> FakeAction + Send + 'static,
+        {
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let n = NEXT.fetch_add(1, Ordering::SeqCst);
+            let path = std::env::temp_dir().join(format!(
+                "reflexion-fake-vpp-{}-{n}.sock",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&path);
+            let listener = UnixListener::bind(&path).expect("bind fake vpp socket");
+            let mut ids: HashMap<String, u16> = HashMap::new();
+            ids.insert("sockclnt_create".into(), super::SOCKCLNT_CREATE);
+            ids.insert("sockclnt_create_reply".into(), 16);
+            ids.insert("control_ping".into(), 17);
+            ids.insert("control_ping_reply".into(), 18);
+            let mut next = 100u16;
+            for name in messages {
+                ids.insert((*name).to_string(), next);
+                ids.insert(format!("{name}_reply"), next + 1);
+                next += 2;
+            }
+            let received = Arc::new(Mutex::new(Vec::new()));
+            let handler: Arc<Mutex<FakeHandler>> = Arc::new(Mutex::new(handler));
+            let (ids, log, handler) = (Arc::new(ids), received.clone(), handler);
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(stream) = stream else { break };
+                    let (ids, log, handler) = (ids.clone(), log.clone(), handler.clone());
+                    std::thread::spawn(move || serve(stream, &ids, &log, &handler));
+                }
+            });
+            FakeVpp { path, received }
+        }
+
+        /// The recorded call names, in arrival order.
+        pub fn call_names(&self) -> Vec<String> {
+            self.received
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(name, _)| name.clone())
+                .collect()
+        }
+    }
+
+    fn read_frame(stream: &mut UnixStream) -> Option<Vec<u8>> {
+        let mut header = [0u8; 16];
+        stream.read_exact(&mut header).ok()?;
+        let len = u32::from_be_bytes(header[8..12].try_into().unwrap()) as usize;
+        let mut payload = vec![0u8; len];
+        stream.read_exact(&mut payload).ok()?;
+        Some(payload)
+    }
+
+    fn write_frame(stream: &mut UnixStream, payload: &[u8]) {
+        let mut frame = Vec::with_capacity(16 + payload.len());
+        frame.extend_from_slice(&[0u8; 8]);
+        frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&[0u8; 4]);
+        frame.extend_from_slice(payload);
+        let _ = stream.write_all(&frame);
+        let _ = stream.flush();
+    }
+
+    fn serve(
+        mut stream: UnixStream,
+        ids: &HashMap<String, u16>,
+        log: &Mutex<Vec<(String, Vec<u8>)>>,
+        handler: &Mutex<FakeHandler>,
+    ) {
+        let by_id: HashMap<u16, String> =
+            ids.iter().map(|(name, id)| (*id, name.clone())).collect();
+        while let Some(payload) = read_frame(&mut stream) {
+            if payload.len() < 2 {
+                return;
+            }
+            let id = u16::from_be_bytes(payload[..2].try_into().unwrap());
+            let Some(name) = by_id.get(&id).cloned() else {
+                return;
+            };
+            if name == "sockclnt_create" {
+                // {id, client_index, context, response,
+                // index, count, {index, name[64]}...}
+                let mut reply = super::BeWriter::default();
+                reply.u16(ids["sockclnt_create_reply"]);
+                reply.u32(1);
+                reply.u32(0);
+                reply.u32(0);
+                reply.u32(1);
+                reply.u16(ids.len() as u16);
+                let mut entries: Vec<(&String, &u16)> = ids.iter().collect();
+                entries.sort_by_key(|(_, id)| **id);
+                for (entry_name, entry_id) in entries {
+                    reply.u16(*entry_id);
+                    reply.fixed_string(&format!("{entry_name}_00000000"), 64);
+                }
+                write_frame(&mut stream, &reply.0);
+                continue;
+            }
+            // Normal request: {id, client_index, context,
+            // body...}; the ping carries only the context.
+            if payload.len() < 10 {
+                return;
+            }
+            let context = u32::from_be_bytes(payload[6..10].try_into().unwrap());
+            let body = payload[10..].to_vec();
+            if name == "control_ping" {
+                let mut reply = super::BeWriter::default();
+                reply.u16(ids["control_ping_reply"]);
+                reply.u32(context);
+                reply.u32(0);
+                write_frame(&mut stream, &reply.0);
+                continue;
+            }
+            log.lock().unwrap().push((name.clone(), body.clone()));
+            let action = handler.lock().unwrap()(&name, &body);
+            match action {
+                FakeAction::Retval(retval) => {
+                    let mut reply = super::BeWriter::default();
+                    reply.u16(ids[&format!("{name}_reply")]);
+                    reply.u32(context);
+                    reply.u32(retval as u32);
+                    write_frame(&mut stream, &reply.0);
+                }
+                FakeAction::Details(rows) => {
+                    let details = format!("{}_details", name.trim_end_matches("_dump"));
+                    for row in rows {
+                        let mut reply = super::BeWriter::default();
+                        reply.u16(ids[&details]);
+                        reply.u32(context);
+                        reply.bytes(&row);
+                        write_frame(&mut stream, &reply.0);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -556,5 +796,56 @@ mod tests {
         let mut w = BeWriter::default();
         w.fixed_string("longer-than-four", 4);
         assert_eq!(w.0, b"long");
+    }
+
+    #[test]
+    fn retval_errors_name_the_call_and_the_symbol() {
+        // F16: the tranche-2 error was a bare
+        // `retval -126`; it must name the message and
+        // the pinned tree's symbol for the code.
+        let mut reply = BeWriter::default();
+        reply.u16(1);
+        reply.u32(7);
+        reply.u32((-126i32) as u32);
+        let err = check_retval("nat44_interface_add_del_feature", &reply.0, 6).unwrap_err();
+        assert_eq!(err.retval_code(), Some(-126));
+        assert_eq!(
+            err.to_string(),
+            "vpp api call `nat44_interface_add_del_feature` failed with retval -126 \
+             (VNET_API_ERROR_UNSUPPORTED)"
+        );
+        // An unmapped code still names the call.
+        let mut reply = BeWriter::default();
+        reply.u16(1);
+        reply.u32(7);
+        reply.u32((-42i32) as u32);
+        let err = check_retval("some_call", &reply.0, 6).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "vpp api call `some_call` failed with retval -42"
+        );
+        // A truncated reply names the call too.
+        let err = check_retval("some_call", &[0u8; 4], 6).unwrap_err();
+        assert!(err.to_string().contains("some_call"), "{err}");
+    }
+
+    #[test]
+    fn transport_errors_name_the_call() {
+        use test_support::{FakeAction, FakeVpp};
+        let fake = FakeVpp::start(&["known_call"], |_, _| FakeAction::Retval(0));
+        let mut client = VppApiClient::new(fake.path.clone(), "test");
+        // A message the server's table does not carry:
+        // the protocol error names it.
+        let err = client.call("missing_call", &[]).unwrap_err();
+        assert!(err.to_string().contains("missing_call"), "{err}");
+        // And a dump against a missing message likewise.
+        let err = client
+            .dump("missing_dump", "missing_details", &[])
+            .unwrap_err();
+        assert!(err.to_string().contains("missing_dump"), "{err}");
+        // The known call still round-trips.
+        let reply = client.call("known_call", &[1, 2]).unwrap();
+        check_retval("known_call", &reply, 6).unwrap();
+        assert_eq!(fake.call_names(), vec!["known_call".to_string()]);
     }
 }

@@ -665,7 +665,11 @@ impl ApiTransport {
         let new_index = r.u32()?;
         let retval = r.i32()?;
         if retval != 0 {
-            return Err(VppApiError::Retval(retval).into());
+            return Err(VppApiError::Retval {
+                call: "acl_add_replace".into(),
+                code: retval,
+            }
+            .into());
         }
         Ok(new_index)
     }
@@ -673,8 +677,8 @@ impl ApiTransport {
 
 /// Checks a standard plug-in reply's retval (at offset
 /// 6: `{u16 id, u32 context, i32 retval}`).
-fn plugin_retval(reply: &[u8]) -> Result<(), FwabfError> {
-    crate::vppapi::check_retval(reply, 6).map_err(FwabfError::Api)
+fn plugin_retval(call: &str, reply: &[u8]) -> Result<(), FwabfError> {
+    crate::vppapi::check_retval(call, reply, 6).map_err(FwabfError::Api)
 }
 
 impl FwabfTransport for ApiTransport {
@@ -714,7 +718,7 @@ impl FwabfTransport for ApiTransport {
             }
         }
         let reply = self.client.call("fwabf_policy_add_del", &body.0)?;
-        plugin_retval(&reply)
+        plugin_retval("fwabf_policy_add_del", &reply)
     }
 
     fn policy_del(&mut self, policy_id: u32) -> Result<(), FwabfError> {
@@ -736,7 +740,7 @@ impl FwabfTransport for ApiTransport {
             body.bytes(&[0u8; 32]);
         }
         let reply = self.client.call("fwabf_policy_add_del", &body.0)?;
-        plugin_retval(&reply)
+        plugin_retval("fwabf_policy_add_del", &reply)
     }
 
     fn attach_add(
@@ -782,7 +786,7 @@ impl FwabfTransport for ApiTransport {
         let mut body = BeWriter::default();
         body.u32(acl_index);
         let reply = self.client.call("acl_del", &body.0)?;
-        plugin_retval(&reply)
+        plugin_retval("acl_del", &reply)
     }
 
     fn set_quality(
@@ -798,7 +802,7 @@ impl FwabfTransport for ApiTransport {
         body.f64(delay_ms);
         body.f64(jitter_ms);
         let reply = self.client.call("fwabf_quality_set", &body.0)?;
-        plugin_retval(&reply)
+        plugin_retval("fwabf_quality_set", &reply)
     }
 
     fn set_quality_requirements(
@@ -818,7 +822,7 @@ impl FwabfTransport for ApiTransport {
         let reply = self
             .client
             .call("fwabf_quality_requirements_set", &body.0)?;
-        plugin_retval(&reply)
+        plugin_retval("fwabf_quality_requirements_set", &reply)
     }
 
     fn set_policy_quality_requirements(
@@ -846,7 +850,7 @@ impl FwabfTransport for ApiTransport {
         let reply = self
             .client
             .call("fwabf_policy_quality_requirements_set", &body.0)?;
-        plugin_retval(&reply)
+        plugin_retval("fwabf_policy_quality_requirements_set", &reply)
     }
 
     fn dump_policies(&mut self) -> Result<Vec<(u32, PolicyCounters)>, FwabfError> {
@@ -865,7 +869,7 @@ impl FwabfTransport for ApiTransport {
         let mut body = BeWriter::default();
         body.u8(label_id);
         let reply = self.client.call("fwabf_label_reset_stats", &body.0)?;
-        plugin_retval(&reply)
+        plugin_retval("fwabf_label_reset_stats", &reply)
     }
 
     fn dump_policies6(&mut self) -> Result<Vec<(u32, PolicyCounters)>, FwabfError> {
@@ -884,7 +888,7 @@ impl FwabfTransport for ApiTransport {
         let mut body = BeWriter::default();
         body.u8(label_id);
         let reply = self.client.call("fwabf_label6_reset_stats", &body.0)?;
-        plugin_retval(&reply)
+        plugin_retval("fwabf_label6_reset_stats", &reply)
     }
 
     fn interfaces(&mut self) -> Result<Vec<(u32, String)>, FwabfError> {
@@ -942,7 +946,7 @@ impl ApiTransport {
         body.u8(link.label_ids.len() as u8);
         body.bytes(&link.label_ids);
         let reply = self.client.call(message, &body.0)?;
-        plugin_retval(&reply)
+        plugin_retval(message, &reply)
     }
 
     fn attach_add_del(
@@ -964,7 +968,7 @@ impl ApiTransport {
             "fwabf_attach_add_del"
         };
         let reply = self.client.call(message, &body.0)?;
-        plugin_retval(&reply)
+        plugin_retval(message, &reply)
     }
 
     fn dump_policies_named(
@@ -1030,7 +1034,7 @@ impl ApiTransport {
         let mut body = BeWriter::default();
         body.u32(policy_id);
         let reply = self.client.call(message, &body.0)?;
-        plugin_retval(&reply)
+        plugin_retval(message, &reply)
     }
 }
 

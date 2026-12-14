@@ -794,6 +794,27 @@ disposition waits for validation under D8). Count stays
   VXLAN (P6-05c) and GRE+xfrm (P6-05d) legs, with the
   managed tunnel route instead of the manual injection,
   are re-validated live in tranche 3, alongside F16.
+  Finding F16 is fixed in code by patch 111 — the
+  AF-XDP DIA apply's unnamed `retval -126` was
+  `nat44_interface_add_del_feature` (first NAT44 call
+  of the sequence) answering
+  `VNET_API_ERROR_UNSUPPORTED` because the pinned VPP
+  loads the NAT44-ED plugin disabled and the agent
+  never sent `nat44_ed_plugin_enable_disable`; the
+  first NAT44 operation of a process now enables it
+  (once, already-enabled -170 tolerated, deletes gated
+  the same way), every binary-API error names its
+  message, and the static-mapping tag is the fixed
+  `string[64]` of the pinned definition — verified by
+  error-context/NAT44-ordering tests against a fake
+  socksvr, vppgen fixtures, and a binary-API probe of
+  the extracted pinned 27.02 tree (feature/address
+  -126 before enable, 0 after; re-enable -170;
+  corrected static mapping 0; the VM was asleep, so
+  this is not a live-VM confirmation). No sub-entry
+  pass is recorded here either: the AF-XDP DIA apply
+  and the P6-01c/03b/04b/05b legs are re-validated
+  live in tranche 3.
 - Confidence: high for a–g; ED-02h = needs coordinator check (how much of the 2026-12-05 run closes it).
 
 ### ED-04 — zebra-rs targets: only a static route ever verified live (the one-document apply + readback is implemented)

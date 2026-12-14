@@ -195,7 +195,7 @@ use crate::edge::{ControlPlane, DataPlane, EdgePlan, HostFile, SWANCTL_CONF_PATH
 use crate::fwabf::{AclRule, ApiTransport, FwabfTransport};
 use crate::multilink::MultilinkTarget;
 use crate::sync::{diff_plans, FileTarget, PlanTarget};
-use crate::vppapi::{BeWriter, VppApiClient, VppApiError};
+use crate::vppapi::{BeWriter, VppApiClient};
 use crate::vppgen::{self, Ikev2Setting};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -624,6 +624,12 @@ const RETVAL_ENTRY_ALREADY_EXISTS: i32 = -116;
 /// `VNET_API_ERROR_NO_SUCH_ENTRY` (same source); the
 /// mirror tolerance for deletes.
 const RETVAL_NO_SUCH_ENTRY: i32 = -6;
+/// `VNET_API_ERROR_FEATURE_ALREADY_ENABLED` (same
+/// source): re-enabling the NAT44-ED plugin (an agent
+/// restart against a VPP that kept it enabled) is
+/// success, measured on the extracted pinned tree
+/// (F16).
+const RETVAL_FEATURE_ALREADY_ENABLED: i32 = -170;
 
 /// The production [`VppApiOps`]: the ACL family over the
 /// fwabf transport's binary-API encodings (the
@@ -639,6 +645,13 @@ pub struct ProdVppApiOps {
     qos_applied: HashMap<String, QosApplied>,
     qos_next_map_id: u32,
     appid_applied: Option<AppIdApplied>,
+    /// Whether this process has enabled the NAT44-ED
+    /// plugin (F16). The plugin starts disabled in
+    /// the pinned build and every NAT44 call answers
+    /// -126 until enabled; enabling is once per
+    /// process, tolerating already-enabled (a VPP
+    /// that outlived the agent).
+    nat44_enabled: bool,
 }
 
 /// The applied application-identification state
@@ -710,6 +723,7 @@ impl ProdVppApiOps {
             qos_applied: HashMap::new(),
             qos_next_map_id: 1,
             appid_applied: None,
+            nat44_enabled: false,
         }
     }
 
@@ -747,9 +761,15 @@ impl ProdVppApiOps {
             .client
             .call(name, body)
             .map_err(|err| err.to_string())?;
-        match crate::vppapi::check_retval(&reply, 6) {
+        match crate::vppapi::check_retval(name, &reply, 6) {
             Ok(()) => Ok(()),
-            Err(VppApiError::Retval(code)) if tolerate.contains(&code) => Ok(()),
+            Err(err)
+                if err
+                    .retval_code()
+                    .is_some_and(|code| tolerate.contains(&code)) =>
+            {
+                Ok(())
+            }
             Err(err) => Err(err.to_string()),
         }
     }
@@ -905,9 +925,9 @@ impl ProdVppApiOps {
             .client
             .call(name, body)
             .map_err(|err| err.to_string())?;
-        let retval = match crate::vppapi::check_retval(&reply, 6) {
+        let retval = match crate::vppapi::check_retval(name, &reply, 6) {
             Ok(()) => 0,
-            Err(VppApiError::Retval(code)) => code,
+            Err(err) if err.retval_code().is_some() => err.retval_code().unwrap(),
             Err(err) => return Err(err.to_string()),
         };
         let index = reply
@@ -1082,7 +1102,35 @@ impl ProdVppApiOps {
         self.qos_applied.remove(interface);
         Ok(())
     }
+    /// Enables the NAT44-ED plugin once per process
+    /// (F16): the pinned build loads it disabled, and
+    /// the feature / interface-address / static-mapping
+    /// calls all answer `VNET_API_ERROR_UNSUPPORTED`
+    /// (-126) until `nat44_ed_plugin_enable_disable`
+    /// has run — the tranche-2 AF-XDP DIA failure,
+    /// which is plane-independent (any VPP plane's
+    /// first NAT44 apply). Deletes go through the
+    /// same gate: a retraction against a VPP where
+    /// NAT44 was never enabled would otherwise fail
+    /// the same way instead of converging. The plugin
+    /// is never disabled again; with no interfaces
+    /// attached it forwards nothing.
+    fn ensure_nat44_enabled(&mut self) -> Result<(), String> {
+        if self.nat44_enabled {
+            return Ok(());
+        }
+        let body = vppgen::nat44_ed_plugin_enable_body();
+        self.call_checked(
+            "nat44_ed_plugin_enable_disable",
+            &body,
+            &[RETVAL_FEATURE_ALREADY_ENABLED],
+        )?;
+        self.nat44_enabled = true;
+        Ok(())
+    }
+
     fn nat44_feature(&mut self, feature: &Nat44Feature, is_add: bool) -> Result<(), String> {
+        self.ensure_nat44_enabled()?;
         let flags = match feature.direction.as_str() {
             "in" => vppgen::NAT_FLAG_INSIDE,
             "out" => vppgen::NAT_FLAG_OUTSIDE,
@@ -1110,6 +1158,7 @@ impl ProdVppApiOps {
     }
 
     fn nat44_interface_addr(&mut self, interface: &str, is_add: bool) -> Result<(), String> {
+        self.ensure_nat44_enabled()?;
         let sw_if_index = match self.if_index(interface) {
             Ok(index) => index,
             Err(_) if !is_add => return Ok(()),
@@ -1128,6 +1177,7 @@ impl ProdVppApiOps {
     }
 
     fn nat44_mapping(&mut self, mapping: &Nat44Mapping, is_add: bool) -> Result<(), String> {
+        self.ensure_nat44_enabled()?;
         let (external_ip, external_port) = vppgen::split_host_port(&mapping.external)?;
         let (local_ip, local_port) = vppgen::split_host_port(&mapping.local)?;
         let external = vppgen::ip4_bytes(&external_ip)?;
@@ -1256,7 +1306,8 @@ impl VppApiOps for ProdVppApiOps {
             .client
             .call("acl_interface_set_acl_list", &body.0)
             .map_err(|err| err.to_string())?;
-        crate::vppapi::check_retval(&reply, 6).map_err(|err| err.to_string())?;
+        crate::vppapi::check_retval("acl_interface_set_acl_list", &reply, 6)
+            .map_err(|err| err.to_string())?;
         Ok(())
     }
 
@@ -1274,7 +1325,8 @@ impl VppApiOps for ProdVppApiOps {
             .client
             .call("acl_interface_set_acl_list", &body.0)
             .map_err(|err| err.to_string())?;
-        crate::vppapi::check_retval(&reply, 6).map_err(|err| err.to_string())?;
+        crate::vppapi::check_retval("acl_interface_set_acl_list", &reply, 6)
+            .map_err(|err| err.to_string())?;
         Ok(())
     }
 
@@ -5830,6 +5882,96 @@ impl PlanTarget for RealTarget {
 mod tests {
     use super::*;
     use crate::sync::{SyncEngine, SyncMode};
+
+    /// F16: the NAT44-ED plugin starts disabled in
+    /// the pinned build, so the first NAT44 operation
+    /// of a process must enable it before the feature /
+    /// address / mapping call (which otherwise answers
+    /// -126), enabling happens once, a restarted agent
+    /// tolerates the already-enabled -170, and deletes
+    /// are gated the same way. The fake answers like
+    /// the extracted 27.02 tree measured for F16.
+    #[test]
+    fn nat44_ops_enable_the_plugin_first_and_once() {
+        use crate::vppapi::test_support::{FakeAction, FakeVpp};
+        let mut enabled = false;
+        let fake = FakeVpp::start(
+            &[
+                "sw_interface_dump",
+                "sw_interface_details",
+                "nat44_ed_plugin_enable_disable",
+                "nat44_interface_add_del_feature",
+                "nat44_add_del_interface_addr",
+                "nat44_add_del_static_mapping",
+            ],
+            move |name, _body| match name {
+                "sw_interface_dump" => {
+                    // {sw_if_index, 93 bytes, name[64]}
+                    // for p6-lan1/0 (1) and p6-wan-a/1 (2).
+                    let row = |index: u32, ifname: &str| {
+                        let mut row = crate::vppapi::BeWriter::default();
+                        row.u32(index);
+                        row.bytes(&[0u8; 93]);
+                        row.fixed_string(ifname, 64);
+                        row.0
+                    };
+                    FakeAction::Details(vec![row(1, "p6-lan1/0"), row(2, "p6-wan-a/1")])
+                }
+                "nat44_ed_plugin_enable_disable" => {
+                    if enabled {
+                        FakeAction::Retval(-170)
+                    } else {
+                        enabled = true;
+                        FakeAction::Retval(0)
+                    }
+                }
+                _ if !enabled => FakeAction::Retval(-126),
+                _ => FakeAction::Retval(0),
+            },
+        );
+        let feature = |interface: &str, direction: &str| Nat44Feature {
+            interface: interface.into(),
+            direction: direction.into(),
+        };
+        let mut ops = ProdVppApiOps::new(fake.path.clone());
+        ops.nat44_interface_feature(&feature("p6-lan1/0", "in"))
+            .unwrap();
+        ops.nat44_interface_feature(&feature("p6-wan-a/1", "out"))
+            .unwrap();
+        ops.nat44_interface_address("p6-wan-a/1").unwrap();
+        ops.nat44_static_mapping(&Nat44Mapping {
+            proto: Some(6),
+            external: "10.10.1.1:8080".into(),
+            local: "192.168.50.10:80".into(),
+        })
+        .unwrap();
+        // A restarted agent against the same VPP:
+        // enabling answers -170 and is tolerated, and
+        // the delete path is gated identically.
+        let mut ops = ProdVppApiOps::new(fake.path.clone());
+        ops.nat44_interface_feature_delete(&feature("p6-lan1/0", "in"))
+            .unwrap();
+        let nat_calls: Vec<String> = fake
+            .call_names()
+            .into_iter()
+            .filter(|name| name.starts_with("nat44"))
+            .collect();
+        assert_eq!(
+            nat_calls,
+            vec![
+                "nat44_ed_plugin_enable_disable",
+                "nat44_interface_add_del_feature",
+                "nat44_interface_add_del_feature",
+                "nat44_add_del_interface_addr",
+                "nat44_add_del_static_mapping",
+                "nat44_ed_plugin_enable_disable",
+                "nat44_interface_add_del_feature",
+            ]
+        );
+        // The enable body is the fixture-pinned one.
+        let received = fake.received.lock().unwrap();
+        assert_eq!(received[0].1, vppgen::nat44_ed_plugin_enable_body());
+    }
     use serde_json::json;
     use std::sync::{Arc, Mutex};
 

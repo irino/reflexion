@@ -29,6 +29,7 @@
 //!
 //! | Message | File | CRC |
 //! |---|---|---|
+//! | `nat44_ed_plugin_enable_disable` | `plugins/nat44_ed.api.json` | `0xbe17f8dd` |
 //! | `nat44_interface_add_del_feature` | `plugins/nat44_ed.api.json` | `0xf3699b83` |
 //! | `nat44_add_del_static_mapping` | `plugins/nat44_ed.api.json` | `0x5ae5f03e` |
 //! | `nat44_add_del_interface_addr` | `plugins/nat44_ed.api.json` | `0x4aed50c0` |
@@ -171,6 +172,31 @@ pub const NAT_FLAG_INSIDE: u8 = 32;
 pub const NAT_FLAG_STATIC: u8 = 64;
 /// `NAT_IS_ADDR_ONLY` (`nat_config_flags`).
 pub const NAT_FLAG_ADDR_ONLY: u8 = 8;
+/// `NAT44_IS_ENDPOINT_DEPENDENT` (`nat44_config_flags`),
+/// the ED plugin's own mode.
+pub const NAT44_FLAG_ENDPOINT_DEPENDENT: u8 = 1;
+
+/// The body of `nat44_ed_plugin_enable_disable` for
+/// enabling: `{u32 inside_vrf, u32 outside_vrf,
+/// u32 sessions, u32 session_memory, bool enable,
+/// vl_api_nat44_config_flags_t flags}`. VRFs are the
+/// default table (0), session sizing is VPP's default
+/// (0), and the mode is endpoint-dependent — the
+/// `nat44 plugin enable` CLI's defaults. The plugin
+/// starts disabled in the pinned build: every other
+/// NAT44 call answers `VNET_API_ERROR_UNSUPPORTED`
+/// (-126) until this one has run (F16, measured on
+/// the extracted 27.02 tree).
+pub fn nat44_ed_plugin_enable_body() -> Vec<u8> {
+    let mut body = BeWriter::default();
+    body.u32(0); // inside_vrf
+    body.u32(0); // outside_vrf
+    body.u32(0); // sessions (default)
+    body.u32(0); // session_memory (default)
+    body.u8(1); // enable
+    body.u8(NAT44_FLAG_ENDPOINT_DEPENDENT);
+    body.0
+}
 
 /// The body of `nat44_interface_add_del_feature`:
 /// `{bool is_add, vl_api_nat_config_flags_t flags,
@@ -201,9 +227,14 @@ pub fn nat44_interface_addr_body(is_add: bool, sw_if_index: u32) -> Vec<u8> {
 /// `{bool is_add, flags, ip4 local, ip4 external,
 /// u8 protocol, u16 local_port, u16 external_port,
 /// interface_index external_sw_if_index, u32 vrf_id,
-/// string tag}`. `external_sw_if_index` is `~0` (the
-/// mapping is by address, not by interface) and the tag
-/// is empty, as the original agent sends them.
+/// string[64] tag}`. `external_sw_if_index` is `~0`
+/// (the mapping is by address, not by interface) and
+/// the tag is empty, as the original agent sends them.
+/// The tag is a fixed `string[64]`, NUL-padded — not a
+/// length-prefixed `vl_api_string_t`; encoding it as
+/// the latter undersized the message by 60 bytes and
+/// the pinned VPP never answered it (measured on the
+/// extracted 27.02 tree, F16).
 #[allow(clippy::too_many_arguments)]
 pub fn nat44_static_mapping_body(
     is_add: bool,
@@ -224,7 +255,7 @@ pub fn nat44_static_mapping_body(
     body.u16(external_port);
     body.u32(u32::MAX);
     body.u32(0);
-    body.string("");
+    body.fixed_string("", 64);
     body.0
 }
 
@@ -1627,6 +1658,16 @@ mod tests {
     // -- nat44 ------------------------------------------------
 
     #[test]
+    fn nat44_plugin_enable_body_matches_the_api_definition() {
+        // {inside_vrf 0, outside_vrf 0, sessions 0,
+        // session_memory 0, enable 1,
+        // NAT44_IS_ENDPOINT_DEPENDENT 1} (F16).
+        let mut expected = vec![0u8; 16];
+        expected.extend([1, NAT44_FLAG_ENDPOINT_DEPENDENT]);
+        assert_eq!(nat44_ed_plugin_enable_body(), expected);
+    }
+
+    #[test]
     fn nat44_feature_body_matches_the_api_definition() {
         // is_add=1, NAT_IS_INSIDE=32, sw_if_index 7.
         assert_eq!(
@@ -1669,7 +1710,7 @@ mod tests {
         expected.extend(8080u16.to_be_bytes());
         expected.extend(u32::MAX.to_be_bytes()); // external_sw_if_index ~0
         expected.extend(0u32.to_be_bytes()); // vrf_id
-        expected.extend(0u32.to_be_bytes()); // empty tag string
+        expected.extend([0u8; 64]); // empty tag, fixed string[64]
         assert_eq!(body, expected);
 
         // Address-only form: STATIC|ADDR_ONLY, no
