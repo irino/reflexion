@@ -110,6 +110,24 @@
 //! via, the management interface (configured, or
 //! detected from the default route and persisted).
 //!
+//! Idempotence classification (F14, Phase 6 tranche 2):
+//! the F5 intent rule (re-creating present state and
+//! deleting absent state are success) is classified
+//! case-insensitively by `host_command_idempotent`,
+//! because iproute2's spelling varies by family and
+//! version — tranche 2's second apply failed on
+//! `Error: ipv6: address already assigned.` (lowercase,
+//! where the F5 marker was capitalised) and retraction
+//! failed on `ipv6: address not found.` /
+//! `ipv4: Address not found.`, neither of which the F5
+//! delete list named. The rebuild-managed families
+//! (nft, tc) additionally never rebuild on top of a
+//! failed retraction, tc rebuilds before nft, and a
+//! failed nft rebuild restores the previous table — a
+//! failed apply must not drop the firewall table and
+//! leave the recorded previous plan describing state
+//! that is no longer there.
+//!
 //! Plugin discipline (F6, Phase 6 tranche 1): the two
 //! reflexion VPP plugins (LAN NAT, multilink) are
 //! touched only when the configuration uses them —
@@ -2996,6 +3014,77 @@ pub fn is_tc_line(line: &str) -> bool {
     line.split_whitespace().next() == Some("tc")
 }
 
+/// Whether a failed host command is nevertheless the
+/// idempotent success its intent asked for (F5,
+/// classification completed by F14): re-creating what
+/// exists is success for an add/replace, deleting what
+/// is already gone is success for a delete/flush/down.
+///
+/// Matching is case-insensitive because the tools'
+/// spelling is not stable across families or iproute2
+/// versions. The shapes seen live (Phase 6 tranches
+/// 1–2) and their siblings:
+///
+/// - address add, present: `Error: ipv6: address
+///   already assigned.`, `RTNETLINK answers: Address
+///   already assigned`, `RTNETLINK answers: File
+///   exists` (IPv4);
+/// - address del, absent: `Error: ipv6: address not
+///   found.`, `Error: ipv4: Address not found.`,
+///   `Cannot assign requested address` (older IPv4);
+/// - link/tunnel/tuntap add, present: `File exists`;
+///   del, absent: `Cannot find device` / `No such
+///   device`;
+/// - route/rule/xfrm add, present: `File exists`;
+///   del, absent: `No such process` (route), `No such
+///   file or directory` (xfrm state/policy, rule);
+/// - nft flush/delete of an absent table and tc
+///   teardown of an absent qdisc: `No such file or
+///   directory`, `... does not exist`, `Cannot find
+///   specified qdisc ...`.
+///
+/// The intent gate is what keeps this safe: a delete
+/// told `File exists` and an add told `address not
+/// found` are real failures, and a `sysctl -w` (neither
+/// intent; setting a value is naturally idempotent)
+/// tolerates nothing — an unknown key's `No such file
+/// or directory` must fail loudly. Read-only commands
+/// (`show`) likewise tolerate nothing.
+pub(crate) fn host_command_idempotent(argv: &[&str], output: &str) -> bool {
+    let deleting = argv
+        .iter()
+        .any(|tok| matches!(*tok, "del" | "delete" | "flush"))
+        || argv.last() == Some(&"down");
+    let creating = argv
+        .iter()
+        .any(|tok| matches!(*tok, "add" | "replace" | "create"));
+    if !deleting && !creating {
+        return false;
+    }
+    let lower = output.to_ascii_lowercase();
+    let markers: &[&str] = if deleting {
+        &[
+            "cannot find",
+            "no such device",
+            "cannot assign requested address",
+            "address not found",
+            "no such file",
+            "no such process",
+            "does not exist",
+            "not found",
+        ]
+    } else {
+        &[
+            "file exists",
+            "address already assigned",
+            "already exists",
+            "exists already",
+            "duplicate",
+        ]
+    };
+    markers.iter().any(|marker| lower.contains(marker))
+}
+
 /// The interface a tc line addresses (the token after
 /// `dev`), for teardown bookkeeping.
 fn tc_interface_name(line: &str) -> Option<String> {
@@ -3007,7 +3096,7 @@ fn tc_interface_name(line: &str) -> Option<String> {
 
 /// Construction rank of one tc line, for rebuilding a
 /// previous tree whose lines were reconstructed from a
-/// delta (see [`previous_tc_lines`]): the root qdisc
+/// delta (see [`previous_family_lines`]): the root qdisc
 /// first, then the root class, leaf classes and their
 /// filters, then the ingress qdisc and its filters —
 /// the translator's rendering order (patch 60). Lines
@@ -3025,28 +3114,47 @@ fn tc_line_rank(line: &str) -> u8 {
     }
 }
 
-/// The previous plan's tc lines, reconstructed for a
-/// delta apply (ED-18a step 4): the resulting tree
+/// Construction rank of one nft line, for rebuilding a
+/// previous table whose lines were reconstructed from
+/// a delta (see [`previous_family_lines`]): the table
+/// first, then its chains, then the rules that name
+/// them — the translator's rendering order. Lines of
+/// any other shape rank last, in their given order.
+fn nft_line_rank(line: &str) -> u8 {
+    let toks: Vec<&str> = line.split_whitespace().collect();
+    match toks.as_slice() {
+        ["nft", "add", "table", ..] => 0,
+        ["nft", "add", "chain", ..] => 1,
+        ["nft", "add", "rule", ..] => 2,
+        _ => 3,
+    }
+}
+
+/// The previous plan's lines of one rebuild-managed
+/// family (tc, ED-18a step 4; nft, F14), reconstructed
+/// for a delta apply: the resulting family's lines
 /// minus the delta's apply lines, plus the retracted
 /// lines, in construction order. A full replacement
 /// carries the displaced plan itself, so it passes
-/// that plan's tc lines directly; a delta's old tree
-/// is exactly this set difference (the diff is
+/// that plan's family lines directly; a delta's old
+/// family is exactly this set difference (the diff is
 /// occurrence-counted, so the reconstruction removes
-/// one occurrence per apply line). This is the tree a
+/// one occurrence per apply line). This is the state a
 /// partial rebuild failure restores.
-fn previous_tc_lines(
+fn previous_family_lines(
     apply_lines: &[String],
     retract: &EdgePlan,
     resulting: &EdgePlan,
+    family: fn(&str) -> bool,
+    rank: fn(&str) -> u8,
 ) -> Vec<String> {
     let mut lines: Vec<String> = resulting
         .host_commands
         .iter()
-        .filter(|line| is_tc_line(line))
+        .filter(|line| family(line))
         .cloned()
         .collect();
-    for line in apply_lines.iter().filter(|line| is_tc_line(line)) {
+    for line in apply_lines.iter().filter(|line| family(line)) {
         if let Some(pos) = lines.iter().position(|seen| seen == line) {
             lines.remove(pos);
         }
@@ -3055,10 +3163,10 @@ fn previous_tc_lines(
         retract
             .host_commands
             .iter()
-            .filter(|line| is_tc_line(line))
+            .filter(|line| family(line))
             .cloned(),
     );
-    lines.sort_by_key(|line| tc_line_rank(line));
+    lines.sort_by_key(|line| rank(line));
     lines
 }
 
@@ -4239,28 +4347,14 @@ impl RealTarget {
         if output.success {
             return Ok(());
         }
-        // Idempotence by intent (F5): re-creating what
-        // exists is success for an add; deleting what is
-        // already gone is success for a delete. The
-        // tranche-1 failures were exactly these two
-        // shapes (`Address already assigned` on re-apply,
-        // `Cannot find device` after a tunnel delete).
+        // Idempotence by intent (F5, classification
+        // completed by F14): re-creating what exists is
+        // success for an add; deleting what is already
+        // gone is success for a delete. See
+        // `host_command_idempotent` for the live shapes
+        // (tranche 2's lowercase IPv6 forms included).
         let combined = format!("{}{}", output.stdout, output.stderr);
-        let deleting = argv.iter().any(|tok| tok == "del" || tok == "delete")
-            || argv.last().map(String::as_str) == Some("down");
-        let tolerated: &[&str] = if deleting {
-            &[
-                "Cannot find device",
-                "No such device",
-                "Cannot assign requested address",
-                "No such file or directory",
-                "No such process",
-                "does not exist",
-            ]
-        } else {
-            &["File exists", "Address already assigned", "already exists"]
-        };
-        if tolerated.iter().any(|marker| combined.contains(marker)) {
+        if host_command_idempotent(&refs, &combined) {
             return Ok(());
         }
         Err(format!(
@@ -4290,11 +4384,7 @@ impl RealTarget {
             ] {
                 let output = self.run(&argv)?;
                 let combined = format!("{}{}", output.stdout, output.stderr);
-                if !output.success
-                    && !combined.contains("No such file")
-                    && !combined.contains("does not exist")
-                    && !combined.contains("Cannot find device")
-                {
+                if !output.success && !host_command_idempotent(&argv, &combined) {
                     return Err(format!(
                         "tc teardown on {interface} failed: {}",
                         output.stderr.trim()
@@ -4377,18 +4467,54 @@ impl RealTarget {
         self.save_forwarding_prior(&record)
     }
 
+    /// Flush-and-rebuilds the `ip reflexion` nft table
+    /// from `lines`: re-applying `nft add rule` would
+    /// duplicate rules, so any nft change rebuilds the
+    /// whole table. An absent table is success (F14
+    /// classification); an empty `lines` leaves no
+    /// table, which is both a full retraction and the
+    /// restore of a previous plan that had none.
+    fn rebuild_nft(&mut self, lines: &[String]) -> Result<(), String> {
+        for argv in [
+            ["nft", "flush", "table", "ip", "reflexion"],
+            ["nft", "delete", "table", "ip", "reflexion"],
+        ] {
+            let output = self.run(&argv)?;
+            let combined = format!("{}{}", output.stdout, output.stderr);
+            if !output.success && !host_command_idempotent(&argv, &combined) {
+                return Err(format!(
+                    "nft table rebuild failed: {}",
+                    output.stderr.trim()
+                ));
+            }
+        }
+        for line in lines {
+            let argv = split_argv(line)?;
+            self.run_host_argv(&argv, line)?;
+        }
+        Ok(())
+    }
+
     /// Host-command convergence for both delta and
     /// full replacement (F5): retracted lines invert in
     /// reverse construction order (a tunnel's address
     /// goes before its device), every retraction is
     /// attempted and failures aggregate, then the apply
     /// lines run, then the rebuild-managed families
-    /// (nft, tc) rebuild from the resulting plan — after
-    /// the interfaces they name have converged.
+    /// rebuild from the resulting plan — tc first, nft
+    /// last (F14), after the interfaces they name have
+    /// converged. A failed retraction rebuilds neither
+    /// family: the previous table and tree stay in
+    /// place, matching the recorded previous plan the
+    /// sync engine keeps authoritative, instead of the
+    /// tranche-2 outcome where a failed apply dropped
+    /// the nft table and left inconsistent state.
     ///
     /// `previous_tc` is the displaced tree's lines
-    /// (ED-18a step 4), restored if the tc rebuild
-    /// fails part-way. `converge_listed_wan` is set on
+    /// (ED-18a step 4) and `previous_nft` the displaced
+    /// table's lines (F14); each is restored if its
+    /// rebuild fails part-way. `converge_listed_wan`
+    /// is set on
     /// a full apply entering or leaving the af-packet
     /// variant: every listed WAN netdev then joins the
     /// teardown set even when neither plan names it in
@@ -4401,6 +4527,7 @@ impl RealTarget {
         retract: &EdgePlan,
         resulting: &EdgePlan,
         previous_tc: &[String],
+        previous_nft: &[String],
         converge_listed_wan: bool,
     ) -> Result<(), String> {
         let mut errors: Vec<String> = Vec::new();
@@ -4444,34 +4571,6 @@ impl RealTarget {
             let argv = split_argv(line)?;
             self.run_host_argv(&argv, line)?;
         }
-        let nft_touched = apply_lines.iter().any(|line| is_nft_line(line))
-            || retract.host_commands.iter().any(|line| is_nft_line(line));
-        if nft_touched {
-            // Flush-and-rebuild: re-applying `nft add rule`
-            // would duplicate rules, so any nft change
-            // rebuilds the table from the resulting plan.
-            for argv in [
-                vec!["nft", "flush", "table", "ip", "reflexion"],
-                vec!["nft", "delete", "table", "ip", "reflexion"],
-            ] {
-                let refs: Vec<&str> = argv.to_vec();
-                let output = self.run(&refs)?;
-                let combined = format!("{}{}", output.stdout, output.stderr);
-                if !output.success
-                    && !combined.contains("does not exist")
-                    && !combined.contains("No such file")
-                {
-                    return Err(format!(
-                        "nft table rebuild failed: {}",
-                        output.stderr.trim()
-                    ));
-                }
-            }
-            for line in resulting.host_commands.iter().filter(|l| is_nft_line(l)) {
-                let argv = split_argv(line)?;
-                self.run_host_argv(&argv, line)?;
-            }
-        }
         // tc convergence (ED-07, formalised for the
         // af-packet variant in ED-18a step 4): the
         // teardown set is every interface the old or
@@ -4501,7 +4600,7 @@ impl RealTarget {
         let tc_touched = apply_lines.iter().any(|line| is_tc_line(line))
             || retract.host_commands.iter().any(|line| is_tc_line(line))
             || !listed_wan.is_empty();
-        if tc_touched {
+        if tc_touched && errors.is_empty() {
             let mut interfaces: std::collections::BTreeSet<String> =
                 std::collections::BTreeSet::new();
             for line in retract
@@ -4560,11 +4659,40 @@ impl RealTarget {
                 });
             }
         }
+        // nft convergence last (F14): only once the
+        // retraction, the apply lines and the tc
+        // rebuild have all succeeded is the previous
+        // table dropped, and a rebuild that fails
+        // part-way restores the previous table before
+        // the failure propagates — the tc discipline,
+        // extended to the firewall. The apply still
+        // fails hard and the sync engine records it
+        // failed/retryable (and rolls a delta back), but
+        // the edge is never left forwarding without the
+        // previous plan's table in the meantime.
+        let nft_touched = apply_lines.iter().any(|line| is_nft_line(line))
+            || retract.host_commands.iter().any(|line| is_nft_line(line));
+        if nft_touched && errors.is_empty() {
+            let resulting_nft: Vec<String> = resulting
+                .host_commands
+                .iter()
+                .filter(|line| is_nft_line(line))
+                .cloned()
+                .collect();
+            if let Err(err) = self.rebuild_nft(&resulting_nft) {
+                return Err(match self.rebuild_nft(previous_nft) {
+                    Ok(()) => format!("{err}; previous nft table restored"),
+                    Err(restore_err) => format!(
+                        "{err}; restoring the previous nft table also failed: {restore_err}"
+                    ),
+                });
+            }
+        }
         if errors.is_empty() {
             Ok(())
         } else {
             Err(format!(
-                "host command retraction incomplete: {}",
+                "host command retraction incomplete: {};                  nft/tc rebuild skipped, previous table and tree left in place",
                 errors.join("; ")
             ))
         }
@@ -5298,35 +5426,61 @@ impl RealTarget {
         // a delta's retract half, or — for a full
         // replacement — everything the previous plan
         // carried that the resulting plan does not.
-        let (retract, apply_host, apply_frr, had_previous_zebra, previous_tc, converge_listed) =
-            match &mode {
-                ApplyMode::Replace { previous } => (
-                    diff_plans(previous, plan).1,
-                    plan.host_commands.clone(),
-                    plan.frr_config.clone(),
-                    !previous.routing_yaml.is_empty() || !previous.system_config.is_empty(),
-                    previous
-                        .host_commands
-                        .iter()
-                        .filter(|line| is_tc_line(line))
-                        .cloned()
-                        .collect::<Vec<String>>(),
-                    // A full apply entering or leaving the
-                    // af-packet variant converges every
-                    // listed WAN netdev's qdiscs, named
-                    // in a plan or not (ED-18a step 4).
-                    plan.dataplane == DataPlane::VppDpdkAfPacketWan
-                        || previous.dataplane == DataPlane::VppDpdkAfPacketWan,
+        let (
+            retract,
+            apply_host,
+            apply_frr,
+            had_previous_zebra,
+            previous_tc,
+            previous_nft,
+            converge_listed,
+        ) = match &mode {
+            ApplyMode::Replace { previous } => (
+                diff_plans(previous, plan).1,
+                plan.host_commands.clone(),
+                plan.frr_config.clone(),
+                !previous.routing_yaml.is_empty() || !previous.system_config.is_empty(),
+                previous
+                    .host_commands
+                    .iter()
+                    .filter(|line| is_tc_line(line))
+                    .cloned()
+                    .collect::<Vec<String>>(),
+                previous
+                    .host_commands
+                    .iter()
+                    .filter(|line| is_nft_line(line))
+                    .cloned()
+                    .collect::<Vec<String>>(),
+                // A full apply entering or leaving the
+                // af-packet variant converges every
+                // listed WAN netdev's qdiscs, named
+                // in a plan or not (ED-18a step 4).
+                plan.dataplane == DataPlane::VppDpdkAfPacketWan
+                    || previous.dataplane == DataPlane::VppDpdkAfPacketWan,
+            ),
+            ApplyMode::Delta { apply, retract } => (
+                (*retract).clone(),
+                apply.host_commands.clone(),
+                apply.frr_config.clone(),
+                !retract.routing_yaml.is_empty() || !retract.system_config.is_empty(),
+                previous_family_lines(
+                    &apply.host_commands,
+                    retract,
+                    plan,
+                    is_tc_line,
+                    tc_line_rank,
                 ),
-                ApplyMode::Delta { apply, retract } => (
-                    (*retract).clone(),
-                    apply.host_commands.clone(),
-                    apply.frr_config.clone(),
-                    !retract.routing_yaml.is_empty() || !retract.system_config.is_empty(),
-                    previous_tc_lines(&apply.host_commands, retract, plan),
-                    false,
+                previous_family_lines(
+                    &apply.host_commands,
+                    retract,
+                    plan,
+                    is_nft_line,
+                    nft_line_rank,
                 ),
-            };
+                false,
+            ),
+        };
         // Af-packet pre-flight before anything moves
         // (ED-18a step 2): on the hybrid plane the WAN
         // list, the netdevs, their VPP interfaces and
@@ -5355,7 +5509,14 @@ impl RealTarget {
         self.exec_vpp_api_retract(&retract.vpp_api, &plan.vpp_api)?;
         self.exec_vpp_cli_retract(&retract.vpp_cli, &plan.vpp_cli)?;
         self.nat_preflight(plan, &retract)?;
-        self.exec_host_delta(&apply_host, &retract, plan, &previous_tc, converge_listed)?;
+        self.exec_host_delta(
+            &apply_host,
+            &retract,
+            plan,
+            &previous_tc,
+            &previous_nft,
+            converge_listed,
+        )?;
         // NetworkManager connections (AG-11) converge
         // after the host commands (the devices exist) and
         // before routing is judged: a designated
@@ -9347,6 +9508,373 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
             .unwrap();
         // Re-apply over the (already present) state.
         target.apply_full(&tunnel_plan()).unwrap();
+    }
+
+    // -- F14: idempotence classification + nft safety --
+
+    #[test]
+    fn host_idempotence_classification_covers_the_live_shapes() {
+        // The exact tranche-2 strings first (lowercase
+        // IPv6, capitalised IPv4), then the sibling host
+        // families, then the intent-gate negatives.
+        let cases: &[(&[&str], &str, bool)] = &[
+            (
+                &["ip", "address", "add", "fd00:a::1/64", "dev", "p6-wan-a"],
+                "Error: ipv6: address already assigned.",
+                true,
+            ),
+            (
+                &["ip", "address", "add", "10.10.1.1/30", "dev", "p6-wan-a"],
+                "RTNETLINK answers: File exists",
+                true,
+            ),
+            (
+                &["ip", "address", "add", "10.10.1.1/30", "dev", "p6-wan-a"],
+                "Error: ipv4: Address already assigned.",
+                true,
+            ),
+            (
+                &["ip", "address", "del", "fd00:a::1/64", "dev", "p6-wan-a"],
+                "Error: ipv6: address not found.",
+                true,
+            ),
+            (
+                &["ip", "address", "del", "10.10.1.1/30", "dev", "p6-wan-a"],
+                "Error: ipv4: Address not found.",
+                true,
+            ),
+            (
+                &["ip", "address", "del", "10.10.1.1/30", "dev", "p6-wan-a"],
+                "Cannot assign requested address",
+                true,
+            ),
+            (
+                &["ip", "link", "add", "fwvx1", "type", "vxlan"],
+                "RTNETLINK answers: File exists",
+                true,
+            ),
+            (
+                &["ip", "link", "del", "fwvx1"],
+                "Cannot find device \"fwvx1\"",
+                true,
+            ),
+            (&["ip", "tunnel", "del", "fwgre1"], "No such device", true),
+            (
+                &["ip", "tuntap", "del", "dev", "vpp-vpn1", "mode", "tun"],
+                "Cannot find device",
+                true,
+            ),
+            (
+                &["ip", "route", "add", "192.168.60.0/24", "via", "10.0.0.2"],
+                "RTNETLINK answers: File exists",
+                true,
+            ),
+            (
+                &["ip", "route", "del", "192.168.60.0/24", "via", "10.0.0.2"],
+                "RTNETLINK answers: No such process",
+                true,
+            ),
+            (
+                &["ip", "rule", "add", "to", "10.50.0.0/16", "table", "200"],
+                "RTNETLINK answers: File exists",
+                true,
+            ),
+            (
+                &["ip", "rule", "del", "to", "10.50.0.0/16", "table", "200"],
+                "RTNETLINK answers: No such file or directory",
+                true,
+            ),
+            (
+                &["ip", "xfrm", "state", "add", "src", "10.0.0.1"],
+                "RTNETLINK answers: File exists",
+                true,
+            ),
+            (
+                &["ip", "xfrm", "state", "delete", "src", "10.0.0.1"],
+                "RTNETLINK answers: No such file or directory",
+                true,
+            ),
+            (
+                &["ip", "xfrm", "policy", "delete", "src", "10.0.0.1"],
+                "RTNETLINK answers: No such file or directory",
+                true,
+            ),
+            (
+                &["nft", "delete", "table", "ip", "reflexion"],
+                "Error: No such file or directory; did you mean table \
+                 'reflexion' in table ip reflexion?",
+                true,
+            ),
+            (
+                &["nft", "flush", "table", "ip", "reflexion"],
+                "Error: table ip reflexion does not exist",
+                true,
+            ),
+            (
+                &["tc", "qdisc", "del", "dev", "eth1", "root"],
+                "Error: Cannot find specified qdisc on specified device.",
+                true,
+            ),
+            (
+                &["ip", "link", "set", "dev", "fwvx1", "down"],
+                "Cannot find device",
+                true,
+            ),
+            // Intent-gate negatives: the same words under
+            // the opposite intent, a permission failure, a
+            // sysctl unknown key and a read-only command
+            // are all real failures.
+            (
+                &["ip", "address", "add", "fd00:a::1/64", "dev", "p6-wan-a"],
+                "Error: ipv6: address not found.",
+                false,
+            ),
+            (
+                &["ip", "address", "del", "fd00:a::1/64", "dev", "p6-wan-a"],
+                "RTNETLINK answers: File exists",
+                false,
+            ),
+            (
+                &["ip", "address", "add", "fd00:a::1/64", "dev", "p6-wan-a"],
+                "RTNETLINK answers: Operation not permitted",
+                false,
+            ),
+            (
+                &["sysctl", "-w", "net.ipv4.ip_forward=1"],
+                "sysctl: cannot stat /proc/sys/net/ipv4/ip_forward: \
+                 No such file or directory",
+                false,
+            ),
+            (&["ip", "rule", "show"], "File exists", false),
+            (
+                &["ip", "link", "set", "dev", "fwvx1", "up"],
+                "Cannot find device",
+                false,
+            ),
+        ];
+        for (argv, output, expected) in cases {
+            assert_eq!(
+                host_command_idempotent(argv, output),
+                *expected,
+                "{argv:?} / {output:?}"
+            );
+        }
+    }
+
+    fn dia_plan() -> EdgePlan {
+        EdgePlan {
+            dataplane: DataPlane::Kernel,
+            host_commands: vec![
+                "ip address add 192.168.50.1/24 dev p6-lan1".to_string(),
+                "ip address add fd00:50::1/64 dev p6-lan1".to_string(),
+                "ip address add 10.10.1.1/30 dev p6-wan-a".to_string(),
+                "ip address add fd00:a::1/64 dev p6-wan-a".to_string(),
+                "nft add table ip reflexion".to_string(),
+                "nft add chain ip reflexion forward { type filter hook forward priority 0 ; }"
+                    .to_string(),
+                "nft add rule ip reflexion forward accept".to_string(),
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn dia_apply_apply_and_retract_retract_are_idempotent() {
+        // The tranche-2 kernel DIA scenario: the second
+        // apply (routes added to the set) failed on the
+        // already-assigned IPv6 address, and cleanup
+        // retraction failed on the absent addresses.
+        // Both directions now converge twice.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = FakeRunner::new()
+            .respond(
+                "ip address add fd00:",
+                CmdOutput::failed("Error: ipv6: address already assigned."),
+            )
+            .respond(
+                "ip address add",
+                CmdOutput::failed("RTNETLINK answers: File exists"),
+            )
+            .respond(
+                "ip address del fd00:",
+                CmdOutput::failed("Error: ipv6: address not found."),
+            )
+            .respond(
+                "ip address del",
+                CmdOutput::failed("Error: ipv4: Address not found."),
+            )
+            .respond(
+                "nft flush",
+                CmdOutput::failed("Error: table ip reflexion does not exist"),
+            )
+            .respond(
+                "nft delete",
+                CmdOutput::failed("Error: No such file or directory"),
+            );
+        let mut target = make_target(
+            dir.path(),
+            boxed(runner),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::Kernel,
+        );
+        target.apply_full(&dia_plan()).unwrap();
+        target.apply_full(&dia_plan()).unwrap();
+        target
+            .apply_full_replacing(&EdgePlan::default(), &dia_plan())
+            .unwrap();
+        target
+            .apply_full_replacing(&EdgePlan::default(), &dia_plan())
+            .unwrap();
+    }
+
+    #[test]
+    fn failed_retraction_leaves_the_previous_nft_table_in_place() {
+        // F14: a retraction that genuinely fails must
+        // not drop/rebuild the nft table on its way out
+        // — the recorded previous plan stays
+        // authoritative and its table stays installed.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner(Arc::new(Mutex::new(FakeRunner::new().respond(
+            "ip address del",
+            CmdOutput::failed("RTNETLINK answers: Operation not permitted"),
+        ))));
+        let mut target = make_target(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::Kernel,
+        );
+        let previous = EdgePlan {
+            dataplane: DataPlane::Kernel,
+            host_commands: vec![
+                "ip address add 192.168.50.1/24 dev p6-lan1".to_string(),
+                "nft add table ip reflexion".to_string(),
+                "nft add rule ip reflexion forward drop".to_string(),
+            ],
+            ..Default::default()
+        };
+        let resulting = EdgePlan {
+            dataplane: DataPlane::Kernel,
+            host_commands: vec![
+                "nft add table ip reflexion".to_string(),
+                "nft add rule ip reflexion forward accept".to_string(),
+            ],
+            ..Default::default()
+        };
+        let err = target
+            .apply_full_replacing(&resulting, &previous)
+            .unwrap_err();
+        assert!(err.contains("retraction incomplete"), "{err}");
+        assert!(err.contains("rebuild skipped"), "{err}");
+        assert!(
+            !runner
+                .calls()
+                .iter()
+                .any(|(argv, _)| argv.first().map(String::as_str) == Some("nft")),
+            "no nft command may run on a failed retraction: {:?}",
+            runner.calls()
+        );
+    }
+
+    #[test]
+    fn failed_nft_rebuild_restores_the_previous_table() {
+        // F14: the rebuild drops the table before adding
+        // the resulting lines; a failure part-way
+        // restores the previous table (the tc
+        // discipline) instead of leaving no firewall.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner(Arc::new(Mutex::new(FakeRunner::failing(
+            "nft add rule ip reflexion forward accept",
+        ))));
+        let mut target = make_target(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::Kernel,
+        );
+        let previous = EdgePlan {
+            dataplane: DataPlane::Kernel,
+            host_commands: vec![
+                "nft add table ip reflexion".to_string(),
+                "nft add rule ip reflexion forward drop".to_string(),
+            ],
+            ..Default::default()
+        };
+        let resulting = EdgePlan {
+            dataplane: DataPlane::Kernel,
+            host_commands: vec![
+                "nft add table ip reflexion".to_string(),
+                "nft add rule ip reflexion forward accept".to_string(),
+            ],
+            ..Default::default()
+        };
+        let err = target
+            .apply_full_replacing(&resulting, &previous)
+            .unwrap_err();
+        assert!(err.contains("previous nft table restored"), "{err}");
+        let nft_calls: Vec<String> = runner
+            .calls()
+            .iter()
+            .map(|(argv, _)| argv.join(" "))
+            .filter(|call| call.starts_with("nft "))
+            .collect();
+        assert_eq!(
+            nft_calls,
+            [
+                "nft flush table ip reflexion",
+                "nft delete table ip reflexion",
+                "nft add table ip reflexion",
+                "nft add rule ip reflexion forward accept",
+                "nft flush table ip reflexion",
+                "nft delete table ip reflexion",
+                "nft add table ip reflexion",
+                "nft add rule ip reflexion forward drop",
+            ],
+            "{nft_calls:?}"
+        );
+    }
+
+    #[test]
+    fn failed_tc_rebuild_leaves_the_nft_table_untouched() {
+        // F14 ordering: tc rebuilds before nft, so a tc
+        // failure (previous tree restored) never reaches
+        // the table drop.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner(Arc::new(Mutex::new(FakeRunner::failing(
+            "tc class add dev eth1 parent 1:1 classid 1:14 htb rate 30000kbit",
+        ))));
+        let mut target = make_target(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::Kernel,
+        );
+        let plan = |rate: u64| {
+            EdgePlan {
+            dataplane: DataPlane::Kernel,
+            host_commands: vec![
+                "tc qdisc add dev eth1 root handle 1: htb default 14".to_string(),
+                format!(
+                    "tc class add dev eth1 parent 1:1 classid 1:14 htb rate {rate}kbit ceil 100000kbit prio 4"
+                ),
+                "nft add table ip reflexion".to_string(),
+                "nft add rule ip reflexion forward accept".to_string(),
+            ],
+            ..Default::default()
+        }
+        };
+        let err = target
+            .apply_full_replacing(&plan(30000), &plan(20000))
+            .unwrap_err();
+        assert!(err.contains("previous tc tree restored"), "{err}");
+        assert!(
+            !runner
+                .calls()
+                .iter()
+                .any(|(argv, _)| argv.first().map(String::as_str) == Some("nft")),
+            "nft must not be touched when tc fails: {:?}",
+            runner.calls()
+        );
     }
 
     #[test]

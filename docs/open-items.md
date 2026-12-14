@@ -759,7 +759,22 @@ disposition waits for validation under D8). Count stays
   here and ED-02 remains open: P6-01a/01c convergence
   (including second-run idempotence) is re-validated live
   in tranche 3, alongside the remaining tranche-2 findings
-  F14–F16.
+  F14–F16. Finding F14 is fixed in code by patch 109 —
+  host-command idempotence classification is intent-gated
+  and case-insensitive (the tranche-2 lowercase
+  `ipv6: address already assigned.` / `address not
+  found.` shapes and their v4/link/route/rule/xfrm/nft/tc
+  siblings), a failed retraction rebuilds neither nft
+  nor tc, tc rebuilds before nft, and a failed nft
+  rebuild restores the previous table — verified by
+  classification, apply→apply, retract→retract and
+  failed-apply state-consistency fixtures in the agent
+  tests. No sub-entry pass is recorded here either: the
+  kernel DIA/firewall re-apply legs (P6-03c/04c without
+  the manual `addr6`-deletion workaround), the
+  plane-switch retraction into the AF-XDP leg, and final
+  cleanup retraction are re-validated live in tranche 3,
+  alongside F15/F16.
 - Confidence: high for a–g; ED-02h = needs coordinator check (how much of the 2026-12-05 run closes it).
 
 ### ED-04 — zebra-rs targets: only a static route ever verified live (the one-document apply + readback is implemented)

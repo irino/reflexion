@@ -561,6 +561,34 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **Kernel address apply/retract is idempotent again, and
+  a failed apply no longer drops the nft table** (agent,
+  patch 109, Phase 6 tranche-2 finding F14): the F5
+  idempotence classification matched error text
+  case-sensitively and did not name the absent-address
+  shapes, so a second apply failed 502 on
+  `Error: ipv6: address already assigned.` (lowercase,
+  where the marker was capitalised) and retraction
+  failed on `ipv6: address not found.` /
+  `ipv4: Address not found.`; kernel legs needed manual
+  `addr6` deletion before each re-apply. Classification
+  is now one intent-gated, case-insensitive classifier
+  shared by the real target's host commands (address,
+  link, tunnel, tuntap, route, rule, xfrm, nft, tc;
+  `sysctl -w` and read-only commands tolerate nothing)
+  and kernel multilink steering. The rebuild-managed
+  families also converge safely on failure: a failed
+  retraction rebuilds neither nft nor tc (the previous
+  table/tree stays, matching the recorded previous
+  plan), tc rebuilds before nft, and a failed nft
+  rebuild restores the previous table. Verified by
+  classification fixtures in the exact tranche-2
+  strings, apply→apply and retract→retract DIA
+  fixtures, and failed-retraction / failed-nft-rebuild /
+  failed-tc-rebuild state-consistency fixtures; live
+  re-validation is Phase 6 tranche 3, and no register
+  item closes.
+
 - **Edge Ansible VPP plugin install and load verification
   can now succeed** (Edge Ansible, patch 108, Phase 6
   tranche-2 findings F12/F13): the plugin install task

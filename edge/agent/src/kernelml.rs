@@ -114,7 +114,7 @@ use crate::applier::Applier;
 use crate::edge::{DataPlane, EdgePlan};
 use crate::monitor::{IcmpProbe, ProbeTransport, QualityFeed, QualityMonitor};
 use crate::multilink::{parse_desired, AppliedLink, AppliedPolicy, MultilinkState};
-use crate::realtarget::{CmdOutput, CommandRunner, SystemRunner};
+use crate::realtarget::{host_command_idempotent, CmdOutput, CommandRunner, SystemRunner};
 use ml_core::{
     Decision, Engine, Fallback, FibInfo, Group, GroupOrder, Link, Metric, Policy, Quality,
     RequirementOverride, Rng,
@@ -877,7 +877,14 @@ fn run_checked(
     what: &str,
 ) -> Result<CmdOutput, String> {
     let output = runner.run(argv, None)?;
-    if output.success || format!("{}{}", output.stdout, output.stderr).contains("File exists") {
+    // Idempotence by intent (F5/F14), shared with the
+    // real target's host commands: a rule/route add of
+    // present state and a del/flush of absent state are
+    // success; a failed `show` never is. This used to
+    // tolerate `File exists` for every verb, including
+    // deletes and reads.
+    let combined = format!("{}{}", output.stdout, output.stderr);
+    if output.success || host_command_idempotent(argv, &combined) {
         return Ok(output);
     }
     let detail = if output.stderr.trim().is_empty() {
