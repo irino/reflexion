@@ -529,6 +529,27 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Fixed
 
+- **VXLAN トンネル終端への NAT44 identity mapping**
+  （agent、パッチ119、Phase 6 第5弾の発見事項
+  F24）：WAN アドレス宛の inbound VXLAN が、VXLAN
+  decap の前に NAT44 out2in feature で未変換として
+  落とされ（`nat44-ed-out2in-slowpath no
+  translation`）、VPP プレーンのトンネルは隣接解決
+  しませんでした（P6-05b）。抽出済みピン留め VPP
+  27.02 で再現・修正確認済み（packet-generator
+  注入：mapping 無しで drop、有りで decap＋ICMP
+  応答。再追加 -81、再削除 -6）。変換層は組織
+  VXLAN ポートと各トンネルの実効ローカルポートに
+  ついて、NAT44 out feature を持つ全 WAN へ
+  `nat44 identity-mapping <wan> udp <port>` を
+  生成します——原典 agent の `add-vxlan-config`
+  機構をトンネル毎の `dstPort` へ拡張した形です。
+  VPP の全トンネルモードは VXLAN underlay 上に
+  乗る（PSK/IKEv2 の GRE+IPsec はその内側）ため、
+  他の終端 mapping は不要です。カーネルプレーンは
+  無関係です（masquerade は postrouting のみ）。
+  P6-05b の実機再検証は第6弾で、子項目合格は
+  記録しません。
 - **VPP CLI の引数形状：パラメータによるトンネル削除、
   `protect add`、`integ-`、IKEv2 プロファイル名**
   （agent、パッチ118、Phase 6 第4弾の発見事項 F20

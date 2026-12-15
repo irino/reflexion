@@ -163,6 +163,8 @@ const IDEMPOTENT_RETVALS: &[(&str, CallIntent, i32)] = &[
     ("nat44_add_del_interface_addr", CallIntent::Delete, -6),
     ("nat44_add_del_static_mapping", CallIntent::Add, -81),
     ("nat44_add_del_static_mapping", CallIntent::Delete, -6),
+    ("nat44_add_del_identity_mapping", CallIntent::Add, -81),
+    ("nat44_add_del_identity_mapping", CallIntent::Delete, -6),
     ("ikev2_profile_add_del", CallIntent::Add, -1),
     ("ikev2_profile_add_del", CallIntent::Delete, -1),
     ("vrrp_vr_add_del", CallIntent::Add, -116),
@@ -995,6 +997,18 @@ mod tests {
                 Delete,
                 &[-6],
                 "re-delete answers -6",
+            ),
+            (
+                "nat44_add_del_identity_mapping",
+                Add,
+                &[-81],
+                "re-add answers -81 VALUE_EXIST (F24 probe)",
+            ),
+            (
+                "nat44_add_del_identity_mapping",
+                Delete,
+                &[-6],
+                "re-delete answers -6 (F24 probe)",
             ),
             (
                 "ikev2_profile_add_del",

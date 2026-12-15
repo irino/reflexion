@@ -1185,6 +1185,52 @@ disposition waits for validation under D8). Count stays
   create/remove/re-apply and IKEv2 profile +
   anti-replay on the AF-XDP legs) is re-validated in
   tranche 5.
+- Finding F24 (Phase 6 tranche 5, 2026-12-15:
+  P6-03b/04b passed — F19/F20/F21/F22 and patch 118
+  all confirmed live — but P6-05b failed: the ported
+  VXLAN tunnel created, ARP encapsulated and the
+  peer reply returned, yet `vxlan_tunnel0` rx stayed
+  0 and the neighbor never resolved, with
+  `nat44-ed-out2in-slowpath no translation`
+  incrementing on inbound tunnel packets) is
+  code-fixed in patch 119. Isolation on the
+  extracted pinned VPP 27.02 (packet-generator
+  injection into a NAT44-out WAN with a VXLAN
+  tunnel terminating on its address) proved the
+  mechanism: the out2in feature drops inbound
+  tunnel-endpoint UDP before VXLAN decap, and a
+  NAT44 identity mapping for the local VXLAN port
+  lets it decapsulate (ICMP reply through the
+  tunnel; re-add -81 `VALUE_EXIST`, re-delete -6
+  `NO_SUCH_ENTRY`, both classified). The same probe
+  showed IKE UDP 500 without an identity mapping
+  drops the same way and GRE/ESP identity mappings
+  (protocol 47/50, port 0) are accepted and pass
+  traffic to `gre4-input` — but no VPP tunnel mode
+  exposes GRE/ESP/IKE on the WAN (all ride the
+  VXLAN underlay; PSK/IKEv2 GRE+IPsec is inside
+  it), so the fix maps only the VXLAN endpoint:
+  the org VXLAN port and every tunnel's effective
+  local port (`dstPort`, else org port, else 4789)
+  on every WAN carrying the NAT44 out feature
+  (general WAN NAT or the firewall
+  port-forward/1:1 path), mirroring the original
+  agent's `add-vxlan-config` identity mapping on
+  all WAN interfaces and extending it to
+  per-tunnel ports. `nat44 forwarding enable` was
+  rejected: the original explicitly disables
+  forwarding, and it would pass all untranslated
+  inbound traffic, not just the tunnel endpoint.
+  Kernel planes need nothing (masquerade is
+  postrouting-only; local delivery is never
+  intercepted — why P6-05c/d passed). Verified by
+  the pinned-VPP probe and agent unit tests
+  (translator identity lines incl. org/per-tunnel
+  ports and the no-NAT exclusion, body fixture,
+  classification audit); no sub-entry pass is
+  recorded here and the open count stays 21:
+  P6-05b (tunnel traffic + delete/re-apply) is
+  re-validated in tranche 6.
 - Confidence: high for a–g; ED-02h = needs coordinator check (how much of the 2026-12-05 run closes it).
 
 ### ED-04 — zebra-rs targets: only a static route ever verified live (the one-document apply + readback is implemented)

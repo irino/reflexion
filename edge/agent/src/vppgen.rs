@@ -265,6 +265,39 @@ pub fn nat44_static_mapping_body(
     body.0
 }
 
+/// The body of `nat44_add_del_identity_mapping`:
+/// `{bool is_add, flags, ip4 ip_address, u8 protocol,
+/// u16 port, interface_index sw_if_index, u32 vrf_id,
+/// string[64] tag}`. The mapping is by interface (the
+/// original agent's form: `sw_if_index` set, address
+/// ignored), flags 0 (not address-only), VRF `~0`
+/// (default), tag empty. An identity mapping lets
+/// inbound traffic to the interface's own
+/// address:port pass the NAT44 out2in feature
+/// untranslated instead of dropping as `no
+/// translation` — the tunnel-endpoint bypass (F24;
+/// the original programs it for the VXLAN port on
+/// every WAN). Re-add answers -81 `VALUE_EXIST` and
+/// re-delete -6 `NO_SUCH_ENTRY` (probe-measured on
+/// the extracted pinned 27.02, F24).
+pub fn nat44_identity_mapping_body(
+    is_add: bool,
+    protocol: u8,
+    port: u16,
+    sw_if_index: u32,
+) -> Vec<u8> {
+    let mut body = BeWriter::default();
+    body.u8(is_add as u8);
+    body.u8(0); // flags
+    body.bytes(&[0, 0, 0, 0]); // ip_address (ignored: by interface)
+    body.u8(protocol);
+    body.u16(port);
+    body.u32(sw_if_index);
+    body.u32(u32::MAX); // vrf_id: default
+    body.fixed_string("", 64);
+    body.0
+}
+
 // ----------------------------------------------------------------
 // VRRP.
 // ----------------------------------------------------------------
@@ -1692,6 +1725,24 @@ mod tests {
         // {bool is_add, u32 sw_if_index, u8 flags=0}
         assert_eq!(nat44_interface_addr_body(true, 3), vec![1, 0, 0, 0, 3, 0]);
         assert_eq!(nat44_interface_addr_body(false, 3), vec![0, 0, 0, 0, 3, 0]);
+    }
+
+    #[test]
+    fn nat44_identity_mapping_body_matches_the_api_definition() {
+        // {is_add 1, flags 0, ip 0.0.0.0 (by
+        // interface), proto 17, port 4789,
+        // sw_if_index 3, vrf ~0, empty tag[64]} (F24;
+        // the encoding the pinned-VPP probe answered).
+        let body = nat44_identity_mapping_body(true, 17, 4789, 3);
+        let mut expected = vec![1, 0];
+        expected.extend([0, 0, 0, 0]);
+        expected.push(17);
+        expected.extend(4789u16.to_be_bytes());
+        expected.extend(3u32.to_be_bytes());
+        expected.extend(u32::MAX.to_be_bytes());
+        expected.extend([0u8; 64]);
+        assert_eq!(body, expected);
+        assert_eq!(nat44_identity_mapping_body(false, 17, 4789, 3)[0], 0);
     }
 
     #[test]

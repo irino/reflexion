@@ -561,6 +561,28 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **NAT44 identity mapping for the VXLAN tunnel
+  endpoint** (agent, patch 119, Phase 6 tranche-5
+  finding F24): inbound VXLAN to the WAN address was
+  dropped by the NAT44 out2in feature as
+  untranslated (`nat44-ed-out2in-slowpath no
+  translation`) before VXLAN decap, so VPP-plane
+  tunnels never resolved their neighbor (P6-05b).
+  Reproduced and fixed on the extracted pinned VPP
+  27.02 (packet-generator injection: drop without
+  the mapping, decapsulation + ICMP reply with it;
+  re-add -81, re-delete -6). The translator now
+  emits `nat44 identity-mapping <wan> udp <port>`
+  for the org VXLAN port and every tunnel's
+  effective local port on every WAN carrying the
+  NAT44 out feature — the original agent's
+  `add-vxlan-config` mechanism, extended to
+  per-tunnel `dstPort`. All VPP tunnel modes ride
+  the VXLAN underlay (PSK/IKEv2 GRE+IPsec is inside
+  it), so no other endpoint mapping is needed;
+  kernel planes are unaffected (masquerade is
+  postrouting-only). Live re-validation of P6-05b
+  is tranche 6; no sub-entry pass is recorded.
 - **VPP CLI argument shapes: parameter tunnel deletes,
   `protect add`, `integ-`, IKEv2 profile naming**
   (agent, patch 118, follow-up to Phase 6 tranche-4

@@ -388,6 +388,18 @@ pub struct Nat44Mapping {
     pub local: String,
 }
 
+/// A parsed `nat44 identity-mapping <if> <proto> <port>`
+/// line: the tunnel-endpoint NAT44 bypass (F24).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Nat44Identity {
+    /// The VPP interface name (the NAT WAN).
+    pub interface: String,
+    /// IP protocol number (17 for the VXLAN UDP port).
+    pub proto: u8,
+    /// The local port (0 for port-less protocols).
+    pub port: u16,
+}
+
 /// A parsed `ikev2 ...` line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ikev2Op {
@@ -486,6 +498,16 @@ pub trait VppApiOps: Send {
     /// Removes the interface's address from the NAT44
     /// pool (already absent is success).
     fn nat44_interface_address_delete(&mut self, _interface: &str) -> Result<(), String> {
+        Ok(())
+    }
+    /// Programs a NAT44 identity mapping (the
+    /// tunnel-endpoint bypass, F24).
+    fn nat44_identity_mapping(&mut self, _identity: &Nat44Identity) -> Result<(), String> {
+        Ok(())
+    }
+    /// Removes a NAT44 identity mapping (already
+    /// absent is success).
+    fn nat44_identity_mapping_delete(&mut self, _identity: &Nat44Identity) -> Result<(), String> {
         Ok(())
     }
     /// Applies one IKEv2 profile operation.
@@ -1218,6 +1240,26 @@ impl ProdVppApiOps {
         )
     }
 
+    fn nat44_identity(&mut self, identity: &Nat44Identity, is_add: bool) -> Result<(), String> {
+        self.reassert_nat44_enabled()?;
+        let sw_if_index = match self.if_index(&identity.interface) {
+            Ok(index) => index,
+            Err(_) if !is_add => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        let body =
+            vppgen::nat44_identity_mapping_body(is_add, identity.proto, identity.port, sw_if_index);
+        self.call_checked(
+            "nat44_add_del_identity_mapping",
+            if is_add {
+                CallIntent::Add
+            } else {
+                CallIntent::Delete
+            },
+            &body,
+        )
+    }
+
     fn vrrp(&mut self, vr: &VrrpVr, is_add: bool) -> Result<(), String> {
         fn parse<T: std::str::FromStr>(what: &str, text: &str) -> Result<T, String> {
             text.parse()
@@ -1378,6 +1420,14 @@ impl VppApiOps for ProdVppApiOps {
 
     fn nat44_interface_address_delete(&mut self, interface: &str) -> Result<(), String> {
         self.nat44_interface_addr(interface, false)
+    }
+
+    fn nat44_identity_mapping(&mut self, identity: &Nat44Identity) -> Result<(), String> {
+        self.nat44_identity(identity, true)
+    }
+
+    fn nat44_identity_mapping_delete(&mut self, identity: &Nat44Identity) -> Result<(), String> {
+        self.nat44_identity(identity, false)
     }
 
     fn vrrp_vr(&mut self, vr: &VrrpVr) -> Result<(), String> {
@@ -1990,6 +2040,20 @@ impl VppApiOps for FakeVppApiOps {
         self.record(format!("nat44_interface_address_delete {interface}"))
     }
 
+    fn nat44_identity_mapping(&mut self, identity: &Nat44Identity) -> Result<(), String> {
+        self.record(format!(
+            "nat44_identity_mapping {} proto={} port={}",
+            identity.interface, identity.proto, identity.port
+        ))
+    }
+
+    fn nat44_identity_mapping_delete(&mut self, identity: &Nat44Identity) -> Result<(), String> {
+        self.record(format!(
+            "nat44_identity_mapping_delete {} proto={} port={}",
+            identity.interface, identity.proto, identity.port
+        ))
+    }
+
     fn ikev2(&mut self, op: &Ikev2Op) -> Result<(), String> {
         self.record(format!("ikev2 {op:?}"))
     }
@@ -2456,6 +2520,7 @@ enum ApiOp {
     NatFeature(Nat44Feature),
     NatMapping(Nat44Mapping),
     NatInterfaceAddress(String),
+    NatIdentity(Nat44Identity),
     Ikev2(Ikev2Op),
     Vrrp(VrrpVr),
 }
@@ -2495,6 +2560,20 @@ fn parse_api_line(line: &str) -> Result<ApiOp, String> {
         }
         ["nat44", "interface", "address", interface] => {
             Ok(ApiOp::NatInterfaceAddress(interface.to_string()))
+        }
+        ["nat44", "identity-mapping", interface, proto, port] => {
+            let proto = match *proto {
+                "udp" => 17,
+                "tcp" => 6,
+                "gre" => 47,
+                "esp" => 50,
+                _ => return Err(err()),
+            };
+            Ok(ApiOp::NatIdentity(Nat44Identity {
+                interface: interface.to_string(),
+                proto,
+                port: port.parse().map_err(|_| err())?,
+            }))
         }
         ["nat44", "static-mapping", "proto", proto, "external", external, "local", local] => {
             Ok(ApiOp::NatMapping(Nat44Mapping {
@@ -4448,6 +4527,7 @@ impl RealTarget {
                 ApiOp::AclApply { interface, tag } => self.vpp.acl_apply(&interface, &tag)?,
                 ApiOp::NatFeature(feature) => self.vpp.nat44_interface_feature(&feature)?,
                 ApiOp::NatMapping(mapping) => self.vpp.nat44_static_mapping(&mapping)?,
+                ApiOp::NatIdentity(identity) => self.vpp.nat44_identity_mapping(&identity)?,
                 ApiOp::NatInterfaceAddress(interface) => {
                     self.vpp.nat44_interface_address(&interface)?
                 }
@@ -4527,6 +4607,9 @@ impl RealTarget {
                 Ok(ApiOp::AclApply { interface, tag }) => self.vpp.acl_detach(&interface, &tag),
                 Ok(ApiOp::NatFeature(feature)) => self.vpp.nat44_interface_feature_delete(&feature),
                 Ok(ApiOp::NatMapping(mapping)) => self.vpp.nat44_static_mapping_delete(&mapping),
+                Ok(ApiOp::NatIdentity(identity)) => {
+                    self.vpp.nat44_identity_mapping_delete(&identity)
+                }
                 Ok(ApiOp::NatInterfaceAddress(interface)) => {
                     self.vpp.nat44_interface_address_delete(&interface)
                 }

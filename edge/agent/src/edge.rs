@@ -786,6 +786,17 @@ struct Tunnel {
     /// dst .. teb del` (`teb` is part of the identity),
     /// never a name-only delete.
     gre_delete: Option<(String, String)>,
+    /// VPP planes only: the VXLAN tunnel's effective
+    /// local UDP port (`dstPort`, else the org-wide
+    /// VXLAN port, else VPP's 4789 default). Inbound
+    /// tunnel traffic arrives on this port at the WAN
+    /// address, where the NAT44 out2in feature would
+    /// drop it as untranslated before VXLAN decap
+    /// (F24); `finish` emits a NAT44 identity mapping
+    /// for it on every NAT WAN, as the original agent
+    /// does for the org VXLAN port
+    /// (`fwtranslate_add_vxlan_config.py`).
+    vxlan_dst_port: Option<u64>,
     /// Path labels carried by the tunnel's routing
     /// loopback (`multilink.labels` in the loopback
     /// settings), for the multilink link lines.
@@ -2235,7 +2246,7 @@ impl Translator {
         &mut self,
         params: &Value,
         tunnel_id: u64,
-    ) -> Result<(String, VxlanDelete), EdgeError> {
+    ) -> Result<(String, VxlanDelete, u64), EdgeError> {
         let src = str_field(params, "src")?;
         let dst = str_field(params, "dst")?;
         let idx = self.vxlan_seq;
@@ -2257,7 +2268,14 @@ impl Translator {
         cmd.push_str(&format!(" vni {tunnel_id}"));
         self.vpp_cli.push(cmd);
         self.vpp_cli.push(format!("set interface state {name} up"));
-        Ok((name, (src.to_string(), dst.to_string(), src_port)))
+        // The effective local port inbound tunnel
+        // traffic arrives on: the rendered dst_port, or
+        // VPP's default 4789 when none was rendered.
+        Ok((
+            name,
+            (src.to_string(), dst.to_string(), src_port),
+            dst_port.unwrap_or(4789),
+        ))
     }
 
     /// `add-local-interface` (AG-05): the `configure router
@@ -2598,7 +2616,7 @@ impl Translator {
         match mode {
             "none" => {
                 let bridge = self.alloc_bridge();
-                let (vxlan, vxlan_delete) = self.add_vxlan(params, tunnel_id)?;
+                let (vxlan, vxlan_delete, vxlan_dst_port) = self.add_vxlan(params, tunnel_id)?;
                 self.vpp_cli
                     .push(format!("set interface l2 bridge {loop0} {bridge} bvi"));
                 self.vpp_cli
@@ -2618,6 +2636,7 @@ impl Translator {
                     kernel_sa: None,
                     vxlan_delete: Some(vxlan_delete),
                     gre_delete: None,
+                    vxlan_dst_port: Some(vxlan_dst_port),
                 });
             }
             "psk" => {
@@ -2678,7 +2697,7 @@ impl Translator {
                 self.vpp_cli.push(format!(
                     "set interface l2 bridge {transport_loop} {transport_bridge} bvi"
                 ));
-                let (vxlan, vxlan_delete) = self.add_vxlan(params, tunnel_id)?;
+                let (vxlan, vxlan_delete, vxlan_dst_port) = self.add_vxlan(params, tunnel_id)?;
                 self.vpp_cli.push(format!(
                     "set interface l2 bridge {vxlan} {transport_bridge}"
                 ));
@@ -2697,6 +2716,7 @@ impl Translator {
                     kernel_sa: None,
                     vxlan_delete: Some(vxlan_delete),
                     gre_delete: Some(gre_delete),
+                    vxlan_dst_port: Some(vxlan_dst_port),
                 });
             }
             "ikev2" => {
@@ -2741,7 +2761,7 @@ impl Translator {
                 self.vpp_cli.push(format!(
                     "set interface l2 bridge {transport_loop} {transport_bridge} bvi"
                 ));
-                let (vxlan, vxlan_delete) = self.add_vxlan(params, tunnel_id)?;
+                let (vxlan, vxlan_delete, vxlan_dst_port) = self.add_vxlan(params, tunnel_id)?;
                 self.vpp_cli.push(format!(
                     "set interface l2 bridge {vxlan} {transport_bridge}"
                 ));
@@ -2941,6 +2961,7 @@ impl Translator {
                     kernel_sa: None,
                     vxlan_delete: Some(vxlan_delete),
                     gre_delete: Some(gre_delete),
+                    vxlan_dst_port: Some(vxlan_dst_port),
                 });
             }
             other => {
@@ -3079,6 +3100,7 @@ impl Translator {
                     kernel_sa: None,
                     vxlan_delete: None,
                     gre_delete: None,
+                    vxlan_dst_port: None,
                 });
                 if matches!(self.dataplane, DataPlane::Kernel | DataPlane::Cradle)
                     && !ml_labels.is_empty()
@@ -3169,6 +3191,7 @@ impl Translator {
                     kernel_sa: Some((src.to_string(), dst.to_string(), local_spi, remote_spi)),
                     vxlan_delete: None,
                     gre_delete: None,
+                    vxlan_dst_port: None,
                 });
                 if matches!(self.dataplane, DataPlane::Kernel | DataPlane::Cradle)
                     && !ml_labels.is_empty()
@@ -3230,6 +3253,7 @@ impl Translator {
                     kernel_sa: None,
                     vxlan_delete: None,
                     gre_delete: None,
+                    vxlan_dst_port: None,
                 });
                 if matches!(self.dataplane, DataPlane::Kernel | DataPlane::Cradle)
                     && !ml_labels.is_empty()
@@ -7161,6 +7185,57 @@ impl Translator {
                     }
                 }
             }
+            // Tunnel endpoint identity mappings (F24):
+            // inbound VXLAN arrives at the WAN address
+            // on the tunnel's local UDP port, where the
+            // NAT44 out2in feature drops it as
+            // untranslated (`nat44-ed-out2in-slowpath
+            // no translation`) before VXLAN decap —
+            // tranche 5's P6-05b failure, reproduced on
+            // the extracted pinned VPP. The original
+            // agent programs a NAT44 identity mapping
+            // for the org VXLAN port on every WAN
+            // interface (`add-vxlan-config`); do the
+            // same for the org port and for every
+            // tunnel's effective local port, on every
+            // WAN carrying the out feature (general
+            // WAN NAT above, or the firewall
+            // port-forward/1:1 path). All tunnel modes
+            // ride the VXLAN underlay on VPP planes
+            // (PSK/IKEv2 GRE+IPsec is inside it), so
+            // the VXLAN port is the only endpoint
+            // traffic the WAN sees. Kernel planes need
+            // nothing: masquerade is postrouting-only
+            // and local delivery is never intercepted.
+            let mut identity_ports: Vec<u64> = Vec::new();
+            if let Some(port) = self.vxlan_port {
+                identity_ports.push(port);
+            }
+            for tunnel in &self.tunnels {
+                if let Some(port) = tunnel.vxlan_dst_port {
+                    if !identity_ports.contains(&port) {
+                        identity_ports.push(port);
+                    }
+                }
+            }
+            identity_ports.sort_unstable();
+            if !identity_ports.is_empty() {
+                for iface in &self.ifaces {
+                    if iface.iface_type != "WAN"
+                        || iface.kernel_owned
+                        || !(iface.wan_nat_enabled || self.nat_feature_done)
+                    {
+                        continue;
+                    }
+                    for port in &identity_ports {
+                        let line =
+                            format!("nat44 identity-mapping {} udp {port}", iface.resolved_name);
+                        if !vpp_api.contains(&line) {
+                            vpp_api.push(line);
+                        }
+                    }
+                }
+            }
         }
         if self.dataplane == DataPlane::Cradle {
             if self.plane == ControlPlane::ZebraRs {
@@ -8969,6 +9044,10 @@ mod tests {
                 // a NAT-enabled WAN interface.
                 "nat44 interface feature GigabitEthernet0/8/0 out",
                 "nat44 interface address GigabitEthernet0/8/0",
+                // F24: the VXLAN endpoint bypass, or
+                // NAT44 out2in drops inbound tunnel
+                // traffic before decap.
+                "nat44 identity-mapping GigabitEthernet0/8/0 udp 4789",
             ]
         );
         // The anti-replay window rides as a vpp_cli line
@@ -11873,6 +11952,67 @@ mod tests {
         assert!(plan.vpp_cli.contains(
             &"create vxlan tunnel src 203.0.113.2 dst 198.51.100.2 dst_port 4790 vni 2".to_string()
         ));
+    }
+
+    #[test]
+    fn tunnel_endpoint_identity_mappings_ride_nat_wans() {
+        // F24: inbound VXLAN to the WAN address is
+        // dropped by NAT44 out2in (`no translation`)
+        // before decap unless an identity mapping
+        // covers the tunnel's local UDP port — the
+        // original programs one for the org VXLAN port
+        // on every WAN. Org port and per-tunnel
+        // dstPort both appear, deduplicated, on NAT
+        // WANs only.
+        let wan = json!({"entity": "agent", "message": "add-interface", "params": {
+            "dev_id": "pci:0000:00:08.0", "deviceType": "dpdk", "type": "WAN",
+            "dhcp": "no", "addr": "203.0.113.2/30", "addr6": ""
+        }});
+        let tunnel = |id: u64, dst_port: Option<u64>| {
+            let mut params = json!({
+                "tunnel-id": id, "encryption-mode": "none",
+                "src": "203.0.113.2", "dst": "198.51.100.2",
+                "loopback-iface": {"addr": "10.100.0.2/31", "mac": "02:00:27:fd:00:02",
+                    "mtu": 1500, "routing": "ospf"}
+            });
+            if let Some(port) = dst_port {
+                params["dstPort"] = json!(port);
+            }
+            json!({"entity": "agent", "message": "add-tunnel", "params": params})
+        };
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-vxlan-config", "params": {"port": 4790}}),
+            wan.clone(),
+            tunnel(1, None),
+            tunnel(2, Some(4791)),
+        ];
+        let plan = translate(&requests, &names()).unwrap();
+        let identity: Vec<&String> = plan
+            .vpp_api
+            .iter()
+            .filter(|line| line.starts_with("nat44 identity-mapping"))
+            .collect();
+        assert_eq!(
+            identity,
+            vec![
+                "nat44 identity-mapping GigabitEthernet0/8/0 udp 4790",
+                "nat44 identity-mapping GigabitEthernet0/8/0 udp 4791",
+            ]
+        );
+        // No NAT on the WAN: no out2in feature, no
+        // identity mapping needed or emitted.
+        let mut no_nat_wan = wan;
+        no_nat_wan["params"]["wanNatEnabled"] = json!(false);
+        let requests = vec![no_nat_wan, tunnel(1, None)];
+        let plan = translate(&requests, &names()).unwrap();
+        assert!(
+            !plan
+                .vpp_api
+                .iter()
+                .any(|line| line.starts_with("nat44 identity-mapping")),
+            "{:?}",
+            plan.vpp_api
+        );
     }
 
     #[test]
