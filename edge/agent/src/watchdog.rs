@@ -498,9 +498,12 @@ impl Watchdog {
 pub fn plan_markers(plan: &EdgePlan) -> Vec<String> {
     let mut markers = Vec::new();
     for line in &plan.vpp_cli {
-        if line.starts_with("create gre tunnel") {
+        // A tunnel delete is the create form plus a
+        // trailing `del` (patch 118); it implies no
+        // surviving interface and must not marker one.
+        if line.starts_with("create gre tunnel") && !line.ends_with(" del") {
             markers.push("gre".to_string());
-        } else if line.starts_with("create vxlan tunnel") {
+        } else if line.starts_with("create vxlan tunnel") && !line.ends_with(" del") {
             markers.push("vxlan_tunnel".to_string());
         } else if let Some(instance) = line
             .strip_prefix("create loopback interface instance ")
@@ -887,6 +890,16 @@ mod tests {
             ]
         );
         assert!(plan_markers(&EdgePlan::default()).is_empty());
+        // A tunnel delete is the create form plus `del`
+        // (patch 118); it implies no surviving interface.
+        let plan = EdgePlan {
+            vpp_cli: vec![
+                "create gre tunnel src 10.0.0.1 dst 10.0.0.2 teb del".to_string(),
+                "create vxlan tunnel src 10.0.0.1 dst 10.0.0.2 vni 1 del".to_string(),
+            ],
+            ..Default::default()
+        };
+        assert!(plan_markers(&plan).is_empty());
     }
 
     #[test]

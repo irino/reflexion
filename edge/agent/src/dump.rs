@@ -478,7 +478,11 @@ pub static PROBES: &[Probe] = &[
     vppctl("vpp_ipsec_sa", &["vppctl", "show", "ipsec", "sa"]),
     vppctl("vpp_ipsec_tunnel", &["vppctl", "show", "ipsec", "tunnel"]),
     vppctl("vpp_fib", &["vppctl", "show", "ip", "fib"]),
-    vppctl("vpp_fib_entries", &["vppctl", "show", "fib", "entries"]),
+    // `show fib entry`, singular: the plural is unknown
+    // input on the pinned VPP (patch 118 probe). The
+    // neighbouring `show fib paths` / `path-lists`
+    // forms were not probed and stay as rendered.
+    vppctl("vpp_fib_entries", &["vppctl", "show", "fib", "entry"]),
     vppctl("vpp_fib_paths", &["vppctl", "show", "fib", "paths"]),
     vppctl("vpp_fib_pathlists", &["vppctl", "show", "fib", "path-lists"]),
     vppctl("vpp_fwabf_labels", &["vppctl", "show", "fwabf", "label"]),

@@ -561,6 +561,59 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **VPP CLI argument shapes: parameter tunnel deletes,
+  `protect add`, `integ-`, IKEv2 profile naming**
+  (agent, patch 118, follow-up to Phase 6 tranche-4
+  finding F20): a probe of the pinned VPP 27.02
+  (every command a separate `vppctl` invocation, as
+  the agent runs them; `vppctl` exits 0 even on
+  errors, so the stdout text decides) found a family
+  of argument-shape mismatches the F20 audit could
+  not see — that audit covered hyphen-vs-underscore
+  token spellings only, and its "no other mismatch"
+  sentence is superseded for argument shapes, verb
+  order and name charsets. The pinned VPP has no
+  name-only tunnel delete: VXLAN/GRE deletion is the
+  create form plus `del` repeating the identity
+  parameters (VXLAN src/dst/`src_port`/vni —
+  `dst_port` is not identity and is omitted from the
+  delete; GRE src/dst/`teb`), loopback deletion is
+  `delete loopback interface intfc loop<N>`, IPsec
+  protection is `ipsec tunnel protect add <gre>
+  sa-in .. sa-out ..` with a bare `protect del
+  <gre>`, SA integrity tokens are `integ-alg` /
+  `integ-key` (the backend field names stay
+  `integr-*`), the anti-replay line is `ikev2
+  profile set <name> anti-replay-window 512`, and
+  CLI profile names allow only letters, digits and
+  `_`, so the VPP IKEv2 profile is renamed
+  `tunnel-<id>` → `tunnel_<id>` across the binary-API
+  add/set/del lines and the CLI line (the kernel
+  strongSwan connection name keeps the hyphen: the
+  constraint is VPP-CLI-only). Same-set removal now
+  renders the parameter deletes (the tunnel record
+  retains the identity parameters; no new persisted
+  store) and unprotects before the SA/GRE deletes;
+  plan retraction parses the displaced create lines
+  — both port spellings, so pre-F20 plans retract —
+  and synthesises the same deletes, guarded so a
+  tunnel whose normalised parameters are identical
+  in the resulting plan (the spelling-upgrade case)
+  is not deleted, and synthesises `protect del` when
+  a surviving GRE loses its protection. The dump
+  probe `show fib entries` becomes `show fib entry`
+  (the neighbouring `paths`/`path-lists` forms were
+  not probed and stay as rendered), and the
+  retract/apply idempotence markers gain the
+  probe-observed texts (`doesn't exist`, SA/protect
+  `failed: -6` on retract, SA re-add `failed: -116`
+  on apply), intent-gated as before. Verified by
+  the pinned-VPP probe and agent unit tests
+  (rendering, retract synthesis incl. old spellings,
+  the identical-params guard, protect synthesis,
+  marker classification); live confirmation remains
+  Phase 6 tranche 5 and no register item closes.
+
 - **Phase 6 netns lab: veth offloads disabled, so
   AF-XDP legs no longer see partial checksums**
   (lab script + runbook, patch 117, Phase 6

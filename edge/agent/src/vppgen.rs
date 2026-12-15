@@ -1886,15 +1886,15 @@ mod tests {
     fn ikev2_bodies_match_the_api_definitions() {
         // profile_add_del: string[64] name + is_add.
         let mut expected = Vec::new();
-        expected.extend(b"tunnel-3");
+        expected.extend(b"tunnel_3");
         expected.extend([0u8; 56]); // string[64], NUL-padded
         expected.push(1);
-        assert_eq!(ikev2_profile_add_del_body("tunnel-3", true), expected);
+        assert_eq!(ikev2_profile_add_del_body("tunnel_3", true), expected);
 
         // set_auth: name + method + is_hex + len + data.
-        let body = ikev2_profile_set_auth_body("tunnel-3", IKEV2_AUTH_SHARED_KEY, b"shared-secret");
+        let body = ikev2_profile_set_auth_body("tunnel_3", IKEV2_AUTH_SHARED_KEY, b"shared-secret");
         let mut expected = Vec::new();
-        expected.extend(b"tunnel-3");
+        expected.extend(b"tunnel_3");
         expected.extend([0u8; 56]); // string[64], NUL-padded
         expected.extend([2, 0]);
         expected.extend(13u32.to_be_bytes());
@@ -1903,9 +1903,9 @@ mod tests {
 
         // set_ts: name + zero indexes + local + proto +
         // ports + the default whole-IPv4 range.
-        let body = ikev2_profile_set_ts_body("tunnel-3", true, None, None, None).unwrap();
+        let body = ikev2_profile_set_ts_body("tunnel_3", true, None, None, None).unwrap();
         let mut expected = Vec::new();
-        expected.extend(b"tunnel-3");
+        expected.extend(b"tunnel_3");
         expected.extend([0u8; 56]); // string[64], NUL-padded
         expected.extend(0u32.to_be_bytes());
         expected.extend(0u32.to_be_bytes());
@@ -1922,14 +1922,14 @@ mod tests {
         // integ + prf (= integ) + dh.
         let (alg, bits) = ikev2_crypto_alg("aes-cbc-128").unwrap();
         let body = ikev2_set_ike_transforms_body(
-            "tunnel-3",
+            "tunnel_3",
             alg,
             bits,
             ikev2_integ_alg("sha1-96").unwrap(),
             ikev2_dh_group("modp2048").unwrap(),
         );
         let mut expected = Vec::new();
-        expected.extend(b"tunnel-3");
+        expected.extend(b"tunnel_3");
         expected.extend([0u8; 56]); // string[64], NUL-padded
         expected.push(12);
         expected.extend(128u32.to_be_bytes());
@@ -1938,9 +1938,9 @@ mod tests {
 
         // set_sa_lifetime: name + lifetime + the
         // original's jitter/handover + unlimited data.
-        let body = ikev2_set_sa_lifetime_body("tunnel-3", 3600);
+        let body = ikev2_set_sa_lifetime_body("tunnel_3", 3600);
         let mut expected = Vec::new();
-        expected.extend(b"tunnel-3");
+        expected.extend(b"tunnel_3");
         expected.extend([0u8; 56]); // string[64], NUL-padded
         expected.extend(3600u64.to_be_bytes());
         expected.extend(10u32.to_be_bytes());

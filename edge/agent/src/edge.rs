@@ -735,6 +735,10 @@ struct BgpNeighbor {
     custom: Vec<String>,
 }
 
+/// The VXLAN delete identity (src, dst, src_port);
+/// see `Tunnel::vxlan_delete`.
+type VxlanDelete = (String, String, Option<u64>);
+
 /// One tunnel built by the request set, remembered so a
 /// `remove-tunnel` in the same set can tear it down.
 struct Tunnel {
@@ -766,6 +770,22 @@ struct Tunnel {
     /// SA SPIs (src, dst, local SPI, remote SPI) a PSK
     /// tunnel's xfrm teardown needs.
     kernel_sa: Option<(String, String, u64, u64)>,
+    /// VPP planes only: the VXLAN delete identity
+    /// (src, dst, src_port) a same-set removal needs.
+    /// The pinned VPP has no name-only VXLAN delete:
+    /// deletion is the create form plus `del`, repeating
+    /// src/dst/vni (the vni is the tunnel id) and the
+    /// src_port when one was rendered — src_port is part
+    /// of the identity, dst_port is not, so dst_port is
+    /// deliberately not retained (probe-measured on the
+    /// pinned 27.02, patch 118).
+    vxlan_delete: Option<VxlanDelete>,
+    /// VPP planes only: the GRE delete identity
+    /// (src, dst) of a PSK/IKEv2 tunnel, for the same
+    /// reason: deletion is `create gre tunnel src ..
+    /// dst .. teb del` (`teb` is part of the identity),
+    /// never a name-only delete.
+    gre_delete: Option<(String, String)>,
     /// Path labels carried by the tunnel's routing
     /// loopback (`multilink.labels` in the loopback
     /// settings), for the multilink link lines.
@@ -1926,8 +1946,10 @@ impl Translator {
             if self.dataplane.uses_vpp() {
                 self.vpp_cli
                     .push(format!("lcp delete {}", iface.resolved_name));
-                self.vpp_cli
-                    .push(format!("delete loopback interface {}", iface.resolved_name));
+                self.vpp_cli.push(format!(
+                    "delete loopback interface intfc {}",
+                    iface.resolved_name
+                ));
             } else {
                 self.host_commands
                     .push(format!("ip link set dev {} down", iface.resolved_name));
@@ -2201,19 +2223,27 @@ impl Translator {
     }
 
     /// Emits the VXLAN tunnel for one flexiWAN tunnel and
-    /// returns its interface name. The VNI is the tunnel
+    /// returns its interface name plus the delete
+    /// identity (src, dst, src_port) a same-set removal
+    /// repeats in the `create .. del` form (patch 118;
+    /// see `Tunnel::vxlan_delete`). The VNI is the tunnel
     /// number, as on the original edge. The port options
     /// are `src_port` / `dst_port` with underscores in
     /// the pinned VPP syntax (`create vxlan tunnel ?`);
     /// the hyphenated forms parse-error (F20).
-    fn add_vxlan(&mut self, params: &Value, tunnel_id: u64) -> Result<String, EdgeError> {
+    fn add_vxlan(
+        &mut self,
+        params: &Value,
+        tunnel_id: u64,
+    ) -> Result<(String, VxlanDelete), EdgeError> {
         let src = str_field(params, "src")?;
         let dst = str_field(params, "dst")?;
         let idx = self.vxlan_seq;
         self.vxlan_seq += 1;
         let name = format!("vxlan_tunnel{idx}");
+        let src_port = port_field(params, "srcPort");
         let mut cmd = format!("create vxlan tunnel src {src} dst {dst}");
-        if let Some(port) = port_field(params, "srcPort") {
+        if let Some(port) = src_port {
             cmd.push_str(&format!(" src_port {port}"));
         }
         // The destination port falls back to the
@@ -2227,7 +2257,7 @@ impl Translator {
         cmd.push_str(&format!(" vni {tunnel_id}"));
         self.vpp_cli.push(cmd);
         self.vpp_cli.push(format!("set interface state {name} up"));
-        Ok(name)
+        Ok((name, (src.to_string(), dst.to_string(), src_port)))
     }
 
     /// `add-local-interface` (AG-05): the `configure router
@@ -2568,7 +2598,7 @@ impl Translator {
         match mode {
             "none" => {
                 let bridge = self.alloc_bridge();
-                let vxlan = self.add_vxlan(params, tunnel_id)?;
+                let (vxlan, vxlan_delete) = self.add_vxlan(params, tunnel_id)?;
                 self.vpp_cli
                     .push(format!("set interface l2 bridge {loop0} {bridge} bvi"));
                 self.vpp_cli
@@ -2586,6 +2616,8 @@ impl Translator {
                     bgp_remote_asn,
                     ikev2_profile: None,
                     kernel_sa: None,
+                    vxlan_delete: Some(vxlan_delete),
+                    gre_delete: None,
                 });
             }
             "psk" => {
@@ -2618,13 +2650,20 @@ impl Translator {
                 let gre_idx = self.gre_seq;
                 self.gre_seq += 1;
                 let gre_name = format!("gre{gre_idx}");
+                let gre_delete = (
+                    strip_prefix(&internal).to_string(),
+                    strip_prefix(&internal_remote).to_string(),
+                );
                 self.vpp_cli.push(format!(
                     "create gre tunnel src {} dst {} teb",
-                    strip_prefix(&internal),
-                    strip_prefix(&internal_remote)
+                    gre_delete.0, gre_delete.1
                 ));
+                // The verb precedes the interface in the
+                // pinned syntax (`ipsec tunnel protect add
+                // <if> sa-in .. sa-out ..`); the verb-less
+                // form is unknown input (patch 118 probe).
                 self.vpp_cli.push(format!(
-                    "ipsec tunnel protect {gre_name} sa-in {local_id} sa-out {remote_id}"
+                    "ipsec tunnel protect add {gre_name} sa-in {local_id} sa-out {remote_id}"
                 ));
                 self.vpp_cli
                     .push(format!("set interface state {gre_name} up"));
@@ -2639,7 +2678,7 @@ impl Translator {
                 self.vpp_cli.push(format!(
                     "set interface l2 bridge {transport_loop} {transport_bridge} bvi"
                 ));
-                let vxlan = self.add_vxlan(params, tunnel_id)?;
+                let (vxlan, vxlan_delete) = self.add_vxlan(params, tunnel_id)?;
                 self.vpp_cli.push(format!(
                     "set interface l2 bridge {vxlan} {transport_bridge}"
                 ));
@@ -2656,6 +2695,8 @@ impl Translator {
                     bgp_remote_asn,
                     ikev2_profile: None,
                     kernel_sa: None,
+                    vxlan_delete: Some(vxlan_delete),
+                    gre_delete: Some(gre_delete),
                 });
             }
             "ikev2" => {
@@ -2679,10 +2720,13 @@ impl Translator {
                 let gre_idx = self.gre_seq;
                 self.gre_seq += 1;
                 let gre_name = format!("gre{gre_idx}");
+                let gre_delete = (
+                    strip_prefix(&internal).to_string(),
+                    strip_prefix(&internal_remote).to_string(),
+                );
                 self.vpp_cli.push(format!(
                     "create gre tunnel src {} dst {} teb",
-                    strip_prefix(&internal),
-                    strip_prefix(&internal_remote)
+                    gre_delete.0, gre_delete.1
                 ));
                 self.vpp_cli
                     .push(format!("set interface state {gre_name} up"));
@@ -2697,12 +2741,24 @@ impl Translator {
                 self.vpp_cli.push(format!(
                     "set interface l2 bridge {transport_loop} {transport_bridge} bvi"
                 ));
-                let vxlan = self.add_vxlan(params, tunnel_id)?;
+                let (vxlan, vxlan_delete) = self.add_vxlan(params, tunnel_id)?;
                 self.vpp_cli.push(format!(
                     "set interface l2 bridge {vxlan} {transport_bridge}"
                 ));
 
-                let profile = format!("tunnel-{tunnel_id}");
+                // The profile name uses an underscore: the
+                // pinned VPP CLI accepts only letters,
+                // digits and `_` in profile names, so a
+                // hyphenated `tunnel-<id>` profile (which
+                // the binary API happily creates) can
+                // never be named by the CLI anti-replay
+                // line below (patch 118 probe). The name
+                // is renamed across the API add/set/del
+                // lines and the CLI line together; a
+                // displaced old plan's `tunnel-<id>`
+                // profile is deleted by the API
+                // retraction of its add line.
+                let profile = format!("tunnel_{tunnel_id}");
                 self.vpp_api.push(format!("ikev2 profile add {profile}"));
                 self.vpp_api.push(format!(
                     "ikev2 profile set {profile} tunnel-interface {gre_name}"
@@ -2766,7 +2822,7 @@ impl Translator {
                 // upstream windows must be powers of two
                 // (ED-03 finding, design 11.8).
                 self.vpp_cli.push(format!(
-                    "set ikev2 profile {profile} anti-replay-window 512"
+                    "ikev2 profile set {profile} anti-replay-window 512"
                 ));
                 self.notes.push(format!(
                     "add-tunnel {tunnel_id}: ikev2 anti-replay window set to 512 via the VPP CLI after the profile is created (the original's 448 is not a power of two; upstream windows must be)"
@@ -2883,6 +2939,8 @@ impl Translator {
                     bgp_remote_asn,
                     ikev2_profile: Some(profile),
                     kernel_sa: None,
+                    vxlan_delete: Some(vxlan_delete),
+                    gre_delete: Some(gre_delete),
                 });
             }
             other => {
@@ -3019,6 +3077,8 @@ impl Translator {
                     bgp_remote_asn,
                     ikev2_profile: None,
                     kernel_sa: None,
+                    vxlan_delete: None,
+                    gre_delete: None,
                 });
                 if matches!(self.dataplane, DataPlane::Kernel | DataPlane::Cradle)
                     && !ml_labels.is_empty()
@@ -3107,6 +3167,8 @@ impl Translator {
                     bgp_remote_asn,
                     ikev2_profile: None,
                     kernel_sa: Some((src.to_string(), dst.to_string(), local_spi, remote_spi)),
+                    vxlan_delete: None,
+                    gre_delete: None,
                 });
                 if matches!(self.dataplane, DataPlane::Kernel | DataPlane::Cradle)
                     && !ml_labels.is_empty()
@@ -3156,8 +3218,18 @@ impl Translator {
                     loop0_addr: addr.to_string(),
                     routing_host: dev.clone(),
                     bgp_remote_asn,
+                    // The strongSwan connection name keeps
+                    // the hyphenated `tunnel-<id>` form:
+                    // the underscore rename (patch 118) is
+                    // a VPP CLI charset constraint, and
+                    // strongSwan accepts hyphens, so the
+                    // kernel name does not move (renaming
+                    // it would orphan charon's loaded
+                    // connection on upgrade for no gain).
                     ikev2_profile: Some(format!("tunnel-{tunnel_id}")),
                     kernel_sa: None,
+                    vxlan_delete: None,
+                    gre_delete: None,
                 });
                 if matches!(self.dataplane, DataPlane::Kernel | DataPlane::Cradle)
                     && !ml_labels.is_empty()
@@ -3452,14 +3524,43 @@ impl Translator {
             self.vpp_api
                 .push(format!("multilink link del tunnel-{tunnel_id}"));
         }
+        // Tunnel deletion on the pinned VPP is
+        // parameter-based, never name-based (patch 118
+        // probe): VXLAN/GRE delete is the create form
+        // plus `del` repeating the identity parameters
+        // retained in the Tunnel record, and the
+        // loopback delete names its interface with the
+        // `intfc` keyword. The name-only forms rendered
+        // before are unknown input / missing-argument
+        // errors there.
         self.vpp_cli
             .push(format!("set interface state {} down", tunnel.vxlan));
-        self.vpp_cli
-            .push(format!("delete vxlan tunnel {}", tunnel.vxlan));
+        if let Some((src, dst, src_port)) = &tunnel.vxlan_delete {
+            // dst_port is not part of the delete
+            // identity and is omitted; src_port is, and
+            // is repeated when the create rendered one.
+            let mut cmd = format!("create vxlan tunnel src {src} dst {dst}");
+            if let Some(port) = src_port {
+                cmd.push_str(&format!(" src_port {port}"));
+            }
+            cmd.push_str(&format!(" vni {tunnel_id} del"));
+            self.vpp_cli.push(cmd);
+        }
         if let Some(gre_name) = &tunnel.gre {
             self.vpp_cli
                 .push(format!("set interface state {gre_name} down"));
-            self.vpp_cli.push(format!("delete gre tunnel {gre_name}"));
+            if tunnel.sa_ids.is_some() {
+                // PSK mode protected the GRE; unprotect
+                // (the bare `protect del <if>` form — SA
+                // arguments are a parse error there)
+                // before the SA and GRE deletes below.
+                self.vpp_cli
+                    .push(format!("ipsec tunnel protect del {gre_name}"));
+            }
+            if let Some((src, dst)) = &tunnel.gre_delete {
+                self.vpp_cli
+                    .push(format!("create gre tunnel src {src} dst {dst} teb del"));
+            }
         }
         if let Some((local_id, remote_id)) = tunnel.sa_ids {
             self.vpp_cli.push(format!("ipsec sa del {local_id}"));
@@ -3470,11 +3571,11 @@ impl Translator {
         }
         if let Some(loop1) = &tunnel.loop1 {
             self.vpp_cli
-                .push(format!("delete loopback interface {loop1}"));
+                .push(format!("delete loopback interface intfc {loop1}"));
         }
         self.vpp_cli.push(format!("lcp delete {}", tunnel.loop0));
         self.vpp_cli
-            .push(format!("delete loopback interface {}", tunnel.loop0));
+            .push(format!("delete loopback interface intfc {}", tunnel.loop0));
         Ok(())
     }
 
@@ -7507,10 +7608,15 @@ fn ipsec_sa_command(sa: &Value, id: u64) -> Result<String, EdgeError> {
         .ok_or_else(|| EdgeError::Invalid("ipsec SA without a spi".into()))?;
     let crypto_alg = str_field(sa, "crypto-alg")?;
     let crypto_key = str_field(sa, "crypto-key")?;
+    // The backend SA object's field names are
+    // `integr-alg` / `integr-key`; the pinned VPP CLI
+    // tokens are `integ-alg` / `integ-key` (the
+    // `integr-` forms are unexpected arguments, patch
+    // 118 probe). Only the CLI token changes.
     let integr_alg = str_field(sa, "integr-alg")?;
     let integr_key = str_field(sa, "integr-key")?;
     Ok(format!(
-        "ipsec sa add {id} spi {spi} esp crypto-alg {crypto_alg} crypto-key {crypto_key} integr-alg {integr_alg} integr-key {integr_key}"
+        "ipsec sa add {id} spi {spi} esp crypto-alg {crypto_alg} crypto-key {crypto_key} integ-alg {integr_alg} integ-key {integr_key}"
     ))
 }
 
@@ -8700,10 +8806,10 @@ mod tests {
                 "set interface mtu 9000 loop1",
                 "set interface l2 learn loop1 disable",
                 "set interface state loop1 up",
-                "ipsec sa add 100 spi 1020 esp crypto-alg aes-cbc-128 crypto-key 1020aa794f574265564551694d653768 integr-alg sha1-96 integr-key 1020ff4b55523947594d6d3547666b45764e6a58",
-                "ipsec sa add 101 spi 2010 esp crypto-alg aes-cbc-128 crypto-key 2010aa794f574265564551694d653768 integr-alg sha1-96 integr-key 2010ff4b55523947594d6d3547666b45764e6a58",
+                "ipsec sa add 100 spi 1020 esp crypto-alg aes-cbc-128 crypto-key 1020aa794f574265564551694d653768 integ-alg sha1-96 integ-key 1020ff4b55523947594d6d3547666b45764e6a58",
+                "ipsec sa add 101 spi 2010 esp crypto-alg aes-cbc-128 crypto-key 2010aa794f574265564551694d653768 integ-alg sha1-96 integ-key 2010ff4b55523947594d6d3547666b45764e6a58",
                 "create gre tunnel src 10.101.0.7 dst 10.101.0.6 teb",
-                "ipsec tunnel protect gre0 sa-in 100 sa-out 101",
+                "ipsec tunnel protect add gre0 sa-in 100 sa-out 101",
                 "set interface state gre0 up",
                 "set interface l2 bridge loop0 1 bvi",
                 "set interface l2 bridge gre0 1",
@@ -8848,17 +8954,17 @@ mod tests {
         assert_eq!(
             plan.vpp_api,
             vec![
-                "ikev2 profile add tunnel-3",
-                "ikev2 profile set tunnel-3 tunnel-interface gre0",
-                "ikev2 profile set tunnel-3 gateway interface loop1 address 10.101.0.6",
-                "ikev2 profile set tunnel-3 auth shared-key shared-secret",
-                "ikev2 profile set tunnel-3 replay-check on",
-                "ikev2 profile set tunnel-3 id local edge-a",
-                "ikev2 profile set tunnel-3 id remote edge-b",
-                "ikev2 profile set tunnel-3 ike-proposal crypto aes-cbc-128 integ sha1-96 dh modp2048",
-                "ikev2 profile set tunnel-3 esp-proposal crypto aes-cbc-128 integ sha1-96",
-                "ikev2 profile set tunnel-3 lifetime ike 86400 child 3600 pfs true",
-                "ikev2 initiate tunnel-3",
+                "ikev2 profile add tunnel_3",
+                "ikev2 profile set tunnel_3 tunnel-interface gre0",
+                "ikev2 profile set tunnel_3 gateway interface loop1 address 10.101.0.6",
+                "ikev2 profile set tunnel_3 auth shared-key shared-secret",
+                "ikev2 profile set tunnel_3 replay-check on",
+                "ikev2 profile set tunnel_3 id local edge-a",
+                "ikev2 profile set tunnel_3 id remote edge-b",
+                "ikev2 profile set tunnel_3 ike-proposal crypto aes-cbc-128 integ sha1-96 dh modp2048",
+                "ikev2 profile set tunnel_3 esp-proposal crypto aes-cbc-128 integ sha1-96",
+                "ikev2 profile set tunnel_3 lifetime ike 86400 child 3600 pfs true",
+                "ikev2 initiate tunnel_3",
                 // General WAN NAT (F4) rides every set with
                 // a NAT-enabled WAN interface.
                 "nat44 interface feature GigabitEthernet0/8/0 out",
@@ -8870,7 +8976,7 @@ mod tests {
         // defers it until after the profile above exists.
         assert!(plan
             .vpp_cli
-            .contains(&"set ikev2 profile tunnel-3 anti-replay-window 512".to_string()));
+            .contains(&"ikev2 profile set tunnel_3 anti-replay-window 512".to_string()));
         assert!(plan
             .notes
             .iter()
@@ -9120,7 +9226,7 @@ mod tests {
         let plan = translate(&[tunnel], &names()).unwrap();
         assert!(plan
             .vpp_api
-            .contains(&"ikev2 profile set tunnel-3 auth certificate edge-b".to_string()));
+            .contains(&"ikev2 profile set tunnel_3 auth certificate edge-b".to_string()));
         assert_eq!(plan.host_files.len(), 1);
         let cert = &plan.host_files[0];
         assert_eq!(
@@ -9195,25 +9301,68 @@ mod tests {
             json!({"entity": "agent", "message": "remove-tunnel", "params": {"tunnel-id": 3}}),
         ];
         let plan = translate(&requests, &names()).unwrap();
-        let tail = &plan.vpp_cli[plan.vpp_cli.len() - 9..];
+        // Parameter deletes (patch 118): the VXLAN
+        // delete repeats src/dst/src_port/vni and omits
+        // dst_port (not identity), the GRE is
+        // unprotected before its `teb del`, and the
+        // loopback deletes carry `intfc`.
+        let tail = &plan.vpp_cli[plan.vpp_cli.len() - 10..];
         assert_eq!(
             tail,
             [
                 "set interface state vxlan_tunnel0 down",
-                "delete vxlan tunnel vxlan_tunnel0",
+                "create vxlan tunnel src 203.0.113.2 dst 198.51.100.2 src_port 4789 vni 3 del",
                 "set interface state gre0 down",
-                "delete gre tunnel gre0",
+                "ipsec tunnel protect del gre0",
+                "create gre tunnel src 10.101.0.7 dst 10.101.0.6 teb del",
                 "ipsec sa del 100",
                 "ipsec sa del 101",
-                "delete loopback interface loop1",
+                "delete loopback interface intfc loop1",
                 "lcp delete loop0",
-                "delete loopback interface loop0",
+                "delete loopback interface intfc loop0",
             ]
         );
         assert_eq!(
             plan.vpp_cli.last().unwrap(),
-            "delete loopback interface loop0"
+            "delete loopback interface intfc loop0"
         );
+    }
+
+    #[test]
+    fn removes_an_unencrypted_tunnel_with_parameter_delete() {
+        // Non-default ports: src_port is part of the
+        // delete identity and is repeated, dst_port is
+        // not and is omitted (patch 118 probe). No GRE,
+        // no protection, no SAs in this mode.
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-tunnel", "params": {
+                "tunnel-id": 5, "encryption-mode": "none",
+                "src": "203.0.113.2", "dst": "198.51.100.2",
+                "srcPort": 1234, "dstPort": 5678,
+                "loopback-iface": {"addr": "10.100.0.10/31", "mac": "02:00:27:fd:00:0a",
+                    "mtu": 1500, "routing": "ospf"}
+            }}),
+            json!({"entity": "agent", "message": "remove-tunnel", "params": {"tunnel-id": 5}}),
+        ];
+        let plan = translate(&requests, &names()).unwrap();
+        assert!(plan.vpp_cli.contains(
+            &"create vxlan tunnel src 203.0.113.2 dst 198.51.100.2 src_port 1234 dst_port 5678 vni 5"
+                .to_string()
+        ));
+        let tail = &plan.vpp_cli[plan.vpp_cli.len() - 4..];
+        assert_eq!(
+            tail,
+            [
+                "set interface state vxlan_tunnel0 down",
+                "create vxlan tunnel src 203.0.113.2 dst 198.51.100.2 src_port 1234 vni 5 del",
+                "lcp delete loop0",
+                "delete loopback interface intfc loop0",
+            ]
+        );
+        assert!(!plan
+            .vpp_cli
+            .iter()
+            .any(|line| line.contains("protect") || line.contains("gre tunnel")));
     }
 
     #[test]
@@ -13252,7 +13401,7 @@ mod tests {
         assert!(plan.vpp_cli.contains(&"lcp delete loop16290".to_string()));
         assert!(plan
             .vpp_cli
-            .contains(&"delete loopback interface loop16290".to_string()));
+            .contains(&"delete loopback interface intfc loop16290".to_string()));
         // On a kernel-family plane the dummy device goes.
         let plan = translate_with_options(
             &[

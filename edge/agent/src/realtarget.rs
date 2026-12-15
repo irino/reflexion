@@ -29,7 +29,7 @@
 //!   (`vppctl` exits 0 for rejected commands, so the output
 //!   is scanned for the CLI's error markers). One family
 //!   is deferred until after the `vpp_api` section: the
-//!   IKEv2 anti-replay-window lines (`set ikev2 profile
+//!   IKEv2 anti-replay-window lines (`ikev2 profile set
 //!   … anti-replay-window …`), which name a profile the
 //!   binary API creates in the same plan — the window has
 //!   no binary-API setter upstream, so the converter
@@ -2672,7 +2672,7 @@ fn is_qos_line(line: &str) -> bool {
 }
 
 /// Whether a `vpp_cli` line sets an IKEv2 profile's
-/// anti-replay window (`set ikev2 profile <name>
+/// anti-replay window (`ikev2 profile set <name>
 /// anti-replay-window <n>`). These lines are deferred
 /// until after the `vpp_api` section in
 /// [`RealTarget::apply_inner`]: the profile they name is
@@ -2680,9 +2680,209 @@ fn is_qos_line(line: &str) -> bool {
 /// binary-API setter upstream (CLI only, ED-03 /
 /// design 11.8). The match is shape-based (any profile
 /// name, any window value) so it stays correct if the
-/// converter's chosen window changes.
+/// converter's chosen window changes. The pre-patch-118
+/// spelling (`set ikev2 profile <name>
+/// anti-replay-window <n>` — unknown input on the
+/// pinned VPP, whose verb order is `ikev2 profile
+/// set`) is still recognised, so a displaced old plan's
+/// line is deferred/retracted as the same family
+/// instead of running in CLI order; the profile name
+/// is token 3 in both spellings.
 fn is_anti_replay_window_line(line: &str) -> bool {
-    line.starts_with("set ikev2 profile ") && line.contains(" anti-replay-window ")
+    (line.starts_with("ikev2 profile set ") || line.starts_with("set ikev2 profile "))
+        && line.contains(" anti-replay-window ")
+}
+
+/// The marker verdict for one `vppctl` invocation's
+/// output text (patch 118 probe of the pinned VPP
+/// 27.02: `vppctl` exits 0 even for rejected commands,
+/// so the stdout text decides). `Some(Err(marker))` is
+/// a hard rejection under either intent;
+/// `Some(Ok(()))` is the intent's idempotent success
+/// (re-creating what exists on apply, deleting what is
+/// already gone on retract); `None` falls back to the
+/// exit status. The intent gate is load-bearing: an
+/// absent-delete text must not bless an apply line, nor
+/// an already-exists text a retract line, if `vppctl`
+/// ever starts exiting non-zero.
+///
+/// Observed texts behind the markers: VXLAN re-create
+/// `tunnel already exists...` / re-delete `tunnel does
+/// not exist...`; GRE re-create `GRE tunnel already
+/// exists...` / re-delete `GRE tunnel doesn't exist`
+/// (hence `doesn't exist` beside `does not exist`);
+/// loopback re-delete `unknown interface 'loop<N>'`;
+/// IPsec SA re-add `ipsec sa add: failed: -116` and
+/// SA/protect re-delete `failed: -6` (NO_SUCH_ENTRY).
+fn vpp_cli_marker_verdict(text: &str, retract: bool) -> Option<Result<(), &'static str>> {
+    let lower = text.to_ascii_lowercase();
+    for marker in ["unknown input", "parse error", "incomplete"] {
+        if lower.contains(marker) {
+            return Some(Err(marker));
+        }
+    }
+    let markers: &[&str] = if retract {
+        &[
+            "no such",
+            "not found",
+            "does not exist",
+            "doesn't exist",
+            "unknown interface",
+            "invalid interface",
+            "no interface",
+            "failed: -6",
+        ]
+    } else {
+        &[
+            "already exists",
+            "exists already",
+            "duplicate",
+            "failed: -116",
+        ]
+    };
+    if markers.iter().any(|marker| lower.contains(marker)) {
+        return Some(Ok(()));
+    }
+    None
+}
+
+/// One parsed `create vxlan tunnel ..` plan line: the
+/// parameters a retraction needs. Deletion on the
+/// pinned VPP is this same form plus `del`, repeating
+/// src/dst/vni and the src_port when one was rendered
+/// (src_port is part of the tunnel identity, dst_port
+/// and instance are not — patch 118 probe). Both port
+/// spellings parse, so a displaced pre-F20 plan
+/// (`src-port`/`dst-port`) retracts too. Equality is
+/// over the full normalised parameter set, dst_port
+/// included: that is the identical-params guard's
+/// comparison (a dst_port-only change must still
+/// delete and re-create, since the apply's re-create
+/// alone would answer already-exists and keep the old
+/// port).
+#[derive(PartialEq)]
+struct VxlanCreate {
+    src: String,
+    dst: String,
+    src_port: Option<String>,
+    dst_port: Option<String>,
+    vni: String,
+    instance: Option<String>,
+    del: bool,
+}
+
+fn parse_vxlan_create(toks: &[&str]) -> Option<VxlanCreate> {
+    let mut parsed = VxlanCreate {
+        src: String::new(),
+        dst: String::new(),
+        src_port: None,
+        dst_port: None,
+        vni: String::new(),
+        instance: None,
+        del: false,
+    };
+    let mut rest = &toks[3..];
+    while let Some((head, tail)) = rest.split_first() {
+        match *head {
+            "del" => {
+                parsed.del = true;
+                rest = tail;
+            }
+            "src" | "dst" | "vni" | "instance" | "src_port" | "src-port" | "dst_port"
+            | "dst-port" => {
+                let (value, tail) = tail.split_first()?;
+                match *head {
+                    "src" => parsed.src = value.to_string(),
+                    "dst" => parsed.dst = value.to_string(),
+                    "vni" => parsed.vni = value.to_string(),
+                    "instance" => parsed.instance = Some(value.to_string()),
+                    "src_port" | "src-port" => parsed.src_port = Some(value.to_string()),
+                    _ => parsed.dst_port = Some(value.to_string()),
+                }
+                rest = tail;
+            }
+            _ => return None,
+        }
+    }
+    if parsed.src.is_empty() || parsed.dst.is_empty() || parsed.vni.is_empty() {
+        return None;
+    }
+    Some(parsed)
+}
+
+impl VxlanCreate {
+    /// The parameter delete for this create: identity
+    /// parameters only, dst_port/instance omitted.
+    fn delete_line(&self) -> String {
+        let mut cmd = format!("create vxlan tunnel src {} dst {}", self.src, self.dst);
+        if let Some(port) = &self.src_port {
+            cmd.push_str(&format!(" src_port {port}"));
+        }
+        cmd.push_str(&format!(" vni {} del", self.vni));
+        cmd
+    }
+}
+
+/// One parsed `create gre tunnel ..` plan line.
+/// Deletion is the same form plus `del`, and `teb` is
+/// part of the identity (a teb tunnel does not delete
+/// without it, nor an L3 tunnel with it), so the
+/// delete repeats `teb` exactly when the create
+/// carried it; instance is not identity.
+#[derive(PartialEq)]
+struct GreCreate {
+    src: String,
+    dst: String,
+    teb: bool,
+    instance: Option<String>,
+    del: bool,
+}
+
+fn parse_gre_create(toks: &[&str]) -> Option<GreCreate> {
+    let mut parsed = GreCreate {
+        src: String::new(),
+        dst: String::new(),
+        teb: false,
+        instance: None,
+        del: false,
+    };
+    let mut rest = &toks[3..];
+    while let Some((head, tail)) = rest.split_first() {
+        match *head {
+            "del" => {
+                parsed.del = true;
+                rest = tail;
+            }
+            "teb" => {
+                parsed.teb = true;
+                rest = tail;
+            }
+            "src" | "dst" | "instance" => {
+                let (value, tail) = tail.split_first()?;
+                match *head {
+                    "src" => parsed.src = value.to_string(),
+                    "dst" => parsed.dst = value.to_string(),
+                    _ => parsed.instance = Some(value.to_string()),
+                }
+                rest = tail;
+            }
+            _ => return None,
+        }
+    }
+    if parsed.src.is_empty() || parsed.dst.is_empty() {
+        return None;
+    }
+    Some(parsed)
+}
+
+impl GreCreate {
+    fn delete_line(&self) -> String {
+        let teb = if self.teb { " teb" } else { "" };
+        format!(
+            "create gre tunnel src {} dst {}{teb} del",
+            self.src, self.dst
+        )
+    }
 }
 
 /// Groups one parsed QoS policy line into the
@@ -3930,36 +4130,18 @@ impl RealTarget {
             let result = (|| -> Result<(), String> {
                 let output = self.run(&[&vppctl, "-s", &socket, line])?;
                 let text = format!("{}{}", output.stdout, output.stderr);
-                let lower = text.to_ascii_lowercase();
                 // vppctl exits 0 even for rejected commands;
-                // the CLI's own error markers decide.
-                for marker in ["unknown input", "parse error", "incomplete"] {
-                    if lower.contains(marker) {
+                // the CLI's own error markers decide (see
+                // `vpp_cli_marker_verdict`).
+                match vpp_cli_marker_verdict(&text, retract) {
+                    Some(Ok(())) => return Ok(()),
+                    Some(Err(marker)) => {
                         return Err(format!(
                             "vpp cli line `{line}` rejected ({marker}): {}",
                             text.trim()
                         ));
                     }
-                }
-                if retract {
-                    for marker in [
-                        "no such",
-                        "not found",
-                        "does not exist",
-                        "unknown interface",
-                        "invalid interface",
-                        "no interface",
-                    ] {
-                        if lower.contains(marker) {
-                            return Ok(());
-                        }
-                    }
-                } else {
-                    for marker in ["already exists", "exists already", "duplicate"] {
-                        if lower.contains(marker) {
-                            return Ok(());
-                        }
-                    }
+                    None => {}
                 }
                 Self::check(&output, &format!("vppctl `{line}`"))
             })();
@@ -3988,15 +4170,34 @@ impl RealTarget {
     /// or whose object a delete below removes need no
     /// command; a line with no known inverse is an
     /// aggregated error, never a silent skip.
+    ///
+    /// Tunnel deletes are parameter-based (patch 118):
+    /// the displaced create lines carry the full
+    /// parameters textually, so the inverse is parsed
+    /// from them (`create vxlan tunnel src .. dst ..
+    /// [src_port ..] vni .. del`, `create gre tunnel
+    /// src .. dst .. teb del`) — the pinned VPP has no
+    /// name-only tunnel delete. A create whose
+    /// normalised parameters are identical to a create
+    /// in the resulting plan is not deleted: that is
+    /// the spelling-upgrade case (a displaced
+    /// `src-port` line against a resulting `src_port`
+    /// line for the same tunnel), and deleting it would
+    /// kill the surviving tunnel before the apply's
+    /// re-create answers already-exists. The state-down
+    /// lines name their interfaces themselves, so no
+    /// device-name recovery is needed for them; GRE
+    /// names are still recovered from the displaced
+    /// bridge/state lines for one decision only —
+    /// whether a protect line's GRE is itself being
+    /// deleted (then the GRE delete removes the
+    /// protection with it) or survives unprotected
+    /// (then a bare `protect del` is synthesised).
     fn exec_vpp_cli_retract(
         &mut self,
         retract: &[String],
         resulting: &[String],
     ) -> Result<(), String> {
-        // Tunnel device names are not in their create
-        // lines; the displaced plan's bridge/state lines
-        // name them. Consume one name per create line.
-        let mut vxlan_names: Vec<String> = Vec::new();
         let mut gre_names: Vec<String> = Vec::new();
         for line in retract {
             let toks: Vec<&str> = line.split_whitespace().collect();
@@ -4009,33 +4210,57 @@ impl RealTarget {
                 if resulting.iter().any(|line| line.contains(name)) {
                     continue;
                 }
-                if name.starts_with("vxlan_tunnel") && !vxlan_names.iter().any(|seen| seen == name)
-                {
-                    vxlan_names.push(name.to_string());
-                }
                 if name.starts_with("gre") && !gre_names.iter().any(|seen| seen == name) {
                     gre_names.push(name.to_string());
                 }
             }
         }
+        // The resulting plan's tunnel creates, parsed
+        // once for the identical-params guard.
+        let resulting_vxlan: Vec<VxlanCreate> = resulting
+            .iter()
+            .filter_map(|line| {
+                let toks: Vec<&str> = line.split_whitespace().collect();
+                match toks.as_slice() {
+                    ["create", "vxlan", "tunnel", ..] => parse_vxlan_create(&toks),
+                    _ => None,
+                }
+            })
+            .filter(|create| !create.del)
+            .collect();
+        let resulting_gre: Vec<GreCreate> = resulting
+            .iter()
+            .filter_map(|line| {
+                let toks: Vec<&str> = line.split_whitespace().collect();
+                match toks.as_slice() {
+                    ["create", "gre", "tunnel", ..] => parse_gre_create(&toks),
+                    _ => None,
+                }
+            })
+            .filter(|create| !create.del)
+            .collect();
         let mut commands: Vec<String> = Vec::new();
         let mut errors: Vec<String> = Vec::new();
         for line in retract.iter().rev() {
             let toks: Vec<&str> = line.split_whitespace().collect();
             let command: Option<Option<String>> = match toks.as_slice() {
-                ["create", "loopback", "interface", "instance", instance] => {
-                    Some(Some(format!("delete loopback interface loop{instance}")))
-                }
-                ["create", "vxlan", "tunnel", ..] => Some(
-                    vxlan_names
-                        .pop()
-                        .map(|name| format!("delete vxlan tunnel {name}")),
-                ),
-                ["create", "gre", "tunnel", ..] => Some(
-                    gre_names
-                        .pop()
-                        .map(|name| format!("delete gre tunnel {name}")),
-                ),
+                ["create", "loopback", "interface", "instance", instance] => Some(Some(format!(
+                    "delete loopback interface intfc loop{instance}"
+                ))),
+                ["create", "vxlan", "tunnel", ..] => match parse_vxlan_create(&toks) {
+                    // Already a delete (a same-set removal
+                    // line in the displaced plan), or the
+                    // identical tunnel survives in the
+                    // resulting plan: nothing to retract.
+                    Some(create) if create.del || resulting_vxlan.contains(&create) => Some(None),
+                    Some(create) => Some(Some(create.delete_line())),
+                    None => None,
+                },
+                ["create", "gre", "tunnel", ..] => match parse_gre_create(&toks) {
+                    Some(create) if create.del || resulting_gre.contains(&create) => Some(None),
+                    Some(create) => Some(Some(create.delete_line())),
+                    None => None,
+                },
                 ["create", "tap", "id", id, ..] => Some(Some(format!("delete tap tap{id}"))),
                 ["lcp", "create", name, "host-if", _] => Some(Some(format!("lcp delete {name}"))),
                 ["set", "interface", "ip", "address", name, cidr] => {
@@ -4048,29 +4273,54 @@ impl RealTarget {
                     Some(Some(format!("set interface span {src} disable")))
                 }
                 ["ipsec", "sa", "add", id, ..] => Some(Some(format!("ipsec sa del {id}"))),
-                ["ipsec", "tunnel", "protect", gre, ..] => {
-                    if resulting
-                        .iter()
-                        .any(|line| line.starts_with(&format!("ipsec tunnel protect {gre} ")))
-                        || gre_names.iter().any(|name| name == gre)
-                    {
-                        Some(None) // re-protected, or the GRE delete below removes it
+                // The protect add, in both spellings: the
+                // current `protect add <gre> ..` and the
+                // pre-patch-118 verb-less `protect <gre>
+                // ..` a displaced old plan may carry.
+                ["ipsec", "tunnel", "protect", "add", gre, ..]
+                | ["ipsec", "tunnel", "protect", gre, ..]
+                    if *gre != "del" =>
+                {
+                    let re_protected = resulting.iter().any(|line| {
+                        let toks: Vec<&str> = line.split_whitespace().collect();
+                        matches!(
+                            toks.as_slice(),
+                            ["ipsec", "tunnel", "protect", "add", name, ..]
+                                | ["ipsec", "tunnel", "protect", name, ..]
+                                if name == gre && *name != "del"
+                        )
+                    });
+                    if re_protected || gre_names.iter().any(|name| name == gre) {
+                        // Re-protected by the resulting
+                        // plan, or the GRE delete below
+                        // removes the protection with it.
+                        Some(None)
                     } else {
-                        None
+                        // The GRE survives but its
+                        // protection leaves: synthesise
+                        // the bare delete (SA arguments
+                        // are a parse error on `protect
+                        // del`, patch 118 probe).
+                        Some(Some(format!("ipsec tunnel protect del {gre}")))
                     }
                 }
                 // Overridden by the resulting plan, removed
                 // with their interface, or already a delete
-                // the resulting plan supersedes.
+                // the resulting plan supersedes. The
+                // anti-replay arms accept both spellings
+                // (current `ikev2 profile set ..`, the
+                // pre-patch-118 `set ikev2 profile ..`).
                 ["set", "interface", "ip", "address", "del", ..]
                 | ["set", "interface", "state", _, "down"]
                 | ["set", "interface", "mac", "address", ..]
                 | ["set", "interface", "mtu", ..]
                 | ["set", "interface", "l2", ..]
                 | ["set", "interface", "span", _, "disable"]
+                | ["ikev2", "profile", "set", _, "anti-replay-window", _]
                 | ["set", "ikev2", "profile", ..]
                 | ["delete", ..]
                 | ["lcp", "delete", _]
+                | ["ipsec", "tunnel", "protect", "del", _]
                 | ["ipsec", "sa", "del", _] => Some(None),
                 _ => None,
             };
@@ -6705,16 +6955,25 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
 
     #[test]
     fn anti_replay_window_line_shape() {
+        // The current spelling (patch 118).
+        assert!(is_anti_replay_window_line(
+            "ikev2 profile set tunnel_3 anti-replay-window 512"
+        ));
+        assert!(is_anti_replay_window_line(
+            "ikev2 profile set gw anti-replay-window 64"
+        ));
+        // The pre-patch-118 spelling is still recognised
+        // as the same family, for displaced old plans.
         assert!(is_anti_replay_window_line(
             "set ikev2 profile tunnel-3 anti-replay-window 512"
         ));
-        assert!(is_anti_replay_window_line(
-            "set ikev2 profile gw anti-replay-window 64"
-        ));
         assert!(!is_anti_replay_window_line(
-            "ikev2 profile set tunnel-3 replay-check on"
+            "ikev2 profile set tunnel_3 replay-check on"
         ));
         assert!(!is_anti_replay_window_line("set interface state loop0 up"));
+        assert!(!is_anti_replay_window_line(
+            "ikev2 profile set tunnel_3 anti-replay-window"
+        ));
         assert!(!is_anti_replay_window_line(
             "set ikev2 profile tunnel-3 anti-replay-window"
         ));
@@ -6867,9 +7126,9 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
         let plan = EdgePlan {
             vpp_cli: vec![
                 "create loopback interface instance 0".to_string(),
-                "set ikev2 profile tunnel-3 anti-replay-window 512".to_string(),
+                "ikev2 profile set tunnel_3 anti-replay-window 512".to_string(),
             ],
-            vpp_api: vec!["ikev2 profile add tunnel-3".to_string()],
+            vpp_api: vec!["ikev2 profile add tunnel_3".to_string()],
             ..Default::default()
         };
         target.apply_full(&plan).unwrap();
@@ -6896,8 +7155,8 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
         // it would set the window on, so the window line
         // is suppressed entirely.
         let plan = EdgePlan {
-            vpp_cli: vec!["set ikev2 profile tunnel-3 anti-replay-window 512".to_string()],
-            vpp_api: vec!["ikev2 profile del tunnel-3".to_string()],
+            vpp_cli: vec!["ikev2 profile set tunnel_3 anti-replay-window 512".to_string()],
+            vpp_api: vec!["ikev2 profile del tunnel_3".to_string()],
             ..Default::default()
         };
         target.apply_full(&plan).unwrap();
@@ -6913,8 +7172,8 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
         // carries the tunnel applies cleanly and runs no
         // window line against the gone profile.
         let with_profile = EdgePlan {
-            vpp_cli: vec!["set ikev2 profile tunnel-3 anti-replay-window 512".to_string()],
-            vpp_api: vec!["ikev2 profile add tunnel-3".to_string()],
+            vpp_cli: vec!["ikev2 profile set tunnel_3 anti-replay-window 512".to_string()],
+            vpp_api: vec!["ikev2 profile add tunnel_3".to_string()],
             ..Default::default()
         };
         target.apply_full(&with_profile).unwrap();
@@ -6928,6 +7187,249 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
             "{:?}",
             log.events()
         );
+        // Displaced old plan: a pre-patch-118 plan (old
+        // window spelling, hyphenated profile) replaced
+        // by an empty plan retracts cleanly — the window
+        // line is a retraction no-op in either spelling
+        // and the profile delete comes from the API
+        // retraction of its add line.
+        let old_plan = EdgePlan {
+            vpp_cli: vec!["set ikev2 profile tunnel-3 anti-replay-window 512".to_string()],
+            vpp_api: vec!["ikev2 profile add tunnel-3".to_string()],
+            ..Default::default()
+        };
+        log.clear();
+        target.apply_full_replacing(&empty, &old_plan).unwrap();
+        assert!(
+            !log.events()
+                .iter()
+                .any(|event| event.contains("anti-replay-window")),
+            "{:?}",
+            log.events()
+        );
+        assert!(
+            log.events().iter().any(|event| event.contains("api ikev2")),
+            "{:?}",
+            log.events()
+        );
+    }
+
+    // -- patch 118: parameter tunnel deletes ------------
+
+    /// The `vppctl` command lines a runner saw, in
+    /// order (the line is the last argv element).
+    fn vppctl_lines(runner: &SharedRunner) -> Vec<String> {
+        runner
+            .calls()
+            .iter()
+            .filter(|(argv, _)| argv.first().map(String::as_str) == Some("vppctl"))
+            .map(|(argv, _)| argv.last().expect("vppctl line").clone())
+            .collect()
+    }
+
+    fn lines(texts: &[&str]) -> Vec<String> {
+        texts.iter().map(|text| text.to_string()).collect()
+    }
+
+    #[test]
+    fn vpp_cli_retract_synthesises_parameter_tunnel_deletes() {
+        // A displaced pre-patch-118 PSK tunnel plan: old
+        // port spellings, verb-less protect, old
+        // anti-replay spelling. The retraction parses
+        // the create lines and renders the parameter
+        // deletes the pinned VPP accepts — src_port
+        // repeated (identity), dst_port omitted (not
+        // identity), GRE `teb del`, loopback `intfc` —
+        // in reverse construction order. The protect
+        // line needs no delete of its own: its GRE is
+        // being deleted.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner::default();
+        let mut target = make_target(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::VppDpdk,
+        );
+        let retract = lines(&[
+            "create loopback interface instance 1",
+            "ipsec sa add 100 spi 1020 esp crypto-alg aes-cbc-128 crypto-key aa integr-alg sha1-96 integr-key bb",
+            "create gre tunnel src 10.101.0.7 dst 10.101.0.6 teb",
+            "ipsec tunnel protect gre0 sa-in 100 sa-out 101",
+            "set interface state gre0 up",
+            "set interface l2 bridge gre0 1",
+            "create vxlan tunnel src 203.0.113.2 dst 198.51.100.2 src-port 1234 dst-port 5678 vni 5",
+            "set interface state vxlan_tunnel0 up",
+            "set interface l2 bridge vxlan_tunnel0 2",
+            "set ikev2 profile tunnel-3 anti-replay-window 512",
+        ]);
+        target.exec_vpp_cli_retract(&retract, &[]).unwrap();
+        assert_eq!(
+            vppctl_lines(&runner),
+            lines(&[
+                "set interface state vxlan_tunnel0 down",
+                "create vxlan tunnel src 203.0.113.2 dst 198.51.100.2 src_port 1234 vni 5 del",
+                "set interface state gre0 down",
+                "create gre tunnel src 10.101.0.7 dst 10.101.0.6 teb del",
+                "ipsec sa del 100",
+                "delete loopback interface intfc loop1",
+            ])
+        );
+    }
+
+    #[test]
+    fn vpp_cli_retract_identical_params_in_resulting_plan_survive() {
+        // The spelling-upgrade case: the displaced plan
+        // carries the hyphenated create, the resulting
+        // plan the underscore create for the identical
+        // tunnel. Retraction must not delete the
+        // surviving tunnel. A dst_port-only change is
+        // not identical, though: it deletes (and the
+        // apply re-creates), because a re-create alone
+        // would answer already-exists and keep the old
+        // port.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner::default();
+        let mut target = make_target(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::VppDpdk,
+        );
+        let retract = lines(&[
+            "create gre tunnel src 10.101.0.7 dst 10.101.0.6 teb",
+            "create vxlan tunnel src 203.0.113.2 dst 198.51.100.2 src-port 1234 dst-port 5678 vni 5",
+        ]);
+        let resulting = lines(&[
+            "create gre tunnel src 10.101.0.7 dst 10.101.0.6 teb",
+            "create vxlan tunnel src 203.0.113.2 dst 198.51.100.2 src_port 1234 dst_port 5678 vni 5",
+        ]);
+        target.exec_vpp_cli_retract(&retract, &resulting).unwrap();
+        assert!(
+            vppctl_lines(&runner).is_empty(),
+            "{:?}",
+            vppctl_lines(&runner)
+        );
+
+        let resulting = lines(&[
+            "create gre tunnel src 10.101.0.7 dst 10.101.0.6 teb",
+            "create vxlan tunnel src 203.0.113.2 dst 198.51.100.2 src_port 1234 dst_port 9999 vni 5",
+        ]);
+        target.exec_vpp_cli_retract(&retract, &resulting).unwrap();
+        assert_eq!(
+            vppctl_lines(&runner),
+            lines(&[
+                "create vxlan tunnel src 203.0.113.2 dst 198.51.100.2 src_port 1234 vni 5 del",
+            ])
+        );
+    }
+
+    #[test]
+    fn vpp_cli_retract_protect_delete_synthesis() {
+        // The GRE survives (its state/bridge lines are in
+        // the resulting plan) but the protection leaves:
+        // a bare `protect del` is synthesised, for both
+        // the current and the pre-patch-118 protect
+        // spelling. Re-protected in the resulting plan
+        // (either spelling) needs no delete, and a
+        // displaced `protect del` line itself is a no-op.
+        let surviving = lines(&[
+            "set interface state gre0 up",
+            "set interface l2 bridge gre0 1",
+        ]);
+        for protect in [
+            "ipsec tunnel protect add gre0 sa-in 100 sa-out 101",
+            "ipsec tunnel protect gre0 sa-in 100 sa-out 101",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let runner = SharedRunner::default();
+            let mut target = make_target(
+                dir.path(),
+                Box::new(runner.clone()),
+                Box::new(FakeVppApiOps::default()),
+                DataPlane::VppDpdk,
+            );
+            // The real diff shape: only the protect line
+            // is displaced; the GRE's own lines survive
+            // in the resulting plan.
+            target
+                .exec_vpp_cli_retract(&lines(&[protect]), &surviving)
+                .unwrap();
+            assert_eq!(
+                vppctl_lines(&runner),
+                lines(&["ipsec tunnel protect del gre0"]),
+                "{protect}"
+            );
+        }
+        for re_protect in [
+            "ipsec tunnel protect add gre0 sa-in 102 sa-out 103",
+            "ipsec tunnel protect gre0 sa-in 102 sa-out 103",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let runner = SharedRunner::default();
+            let mut target = make_target(
+                dir.path(),
+                Box::new(runner.clone()),
+                Box::new(FakeVppApiOps::default()),
+                DataPlane::VppDpdk,
+            );
+            let retract = lines(&["ipsec tunnel protect add gre0 sa-in 100 sa-out 101"]);
+            let mut resulting = surviving.clone();
+            resulting.push(re_protect.to_string());
+            target.exec_vpp_cli_retract(&retract, &resulting).unwrap();
+            assert!(vppctl_lines(&runner).is_empty(), "{re_protect}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner::default();
+        let mut target = make_target(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::VppDpdk,
+        );
+        target
+            .exec_vpp_cli_retract(&lines(&["ipsec tunnel protect del gre0"]), &[])
+            .unwrap();
+        assert!(vppctl_lines(&runner).is_empty());
+    }
+
+    #[test]
+    fn vpp_cli_marker_verdict_covers_the_probe_texts() {
+        // The exact pinned-VPP texts (patch 118 probe),
+        // intent-gated: an absent-delete text blesses
+        // only a retract, an already-exists text only an
+        // apply, and a hard rejection neither.
+        let absent = [
+            "create vxlan tunnel: tunnel does not exist...",
+            "create gre tunnel: GRE tunnel doesn't exist",
+            "delete loopback interface: unknown interface 'loop5'",
+            "ipsec sa del: failed: -6",
+            "ipsec tunnel protect del: IPsec tunnel protection failed: -6",
+        ];
+        for text in absent {
+            assert_eq!(vpp_cli_marker_verdict(text, true), Some(Ok(())), "{text}");
+            assert_eq!(vpp_cli_marker_verdict(text, false), None, "{text}");
+        }
+        let present = [
+            "create vxlan tunnel: tunnel already exists...",
+            "create gre tunnel: GRE tunnel already exists...",
+            "ipsec sa add: failed: -116",
+        ];
+        for text in present {
+            assert_eq!(vpp_cli_marker_verdict(text, false), Some(Ok(())), "{text}");
+            assert_eq!(vpp_cli_marker_verdict(text, true), None, "{text}");
+        }
+        for text in [
+            "delete: unknown input `vxlan tunnel vxlan_tunnel0'",
+            "create vxlan tunnel: parse error: 'name myvxlan'",
+        ] {
+            assert!(matches!(vpp_cli_marker_verdict(text, true), Some(Err(_))));
+            assert!(matches!(vpp_cli_marker_verdict(text, false), Some(Err(_))));
+        }
+        // Success output is often empty; no marker, the
+        // exit status decides.
+        assert_eq!(vpp_cli_marker_verdict("", true), None);
+        assert_eq!(vpp_cli_marker_verdict("DELETED (1)", true), None);
     }
 
     // -- NetworkManager connections (AG-11) ---------------
@@ -7228,8 +7730,8 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
         );
         let plan = EdgePlan {
             vpp_api: vec![
-                "ikev2 profile add tunnel-3".to_string(),
-                "ikev2 profile set tunnel-3 auth certificate edge-b".to_string(),
+                "ikev2 profile add tunnel_3".to_string(),
+                "ikev2 profile set tunnel_3 auth certificate edge-b".to_string(),
             ],
             host_files: vec![HostFile {
                 path: cert_path.display().to_string(),
@@ -7945,9 +8447,9 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
                 "nat44 interface feature GigabitEthernet0/8/0 out".to_string(),
                 "nat44 static-mapping proto 6 external 203.0.113.2:8080 local 192.168.1.10:80".to_string(),
                 "nat44 static-mapping local 192.168.1.10 external 203.0.113.2".to_string(),
-                "ikev2 profile add tunnel-3".to_string(),
-                "ikev2 profile set tunnel-3 auth shared-key shared-secret".to_string(),
-                "ikev2 initiate tunnel-3".to_string(),
+                "ikev2 profile add tunnel_3".to_string(),
+                "ikev2 profile set tunnel_3 auth shared-key shared-secret".to_string(),
+                "ikev2 initiate tunnel_3".to_string(),
                 "vrrp vr add interface GigabitEthernet0/8/0 vr-id 51 priority 110 interval 100 virtual-ip 203.0.113.1 preempt true accept false".to_string(),
                 // Multilink-owned lines in the same plan:
                 // never dispatched here.
@@ -8033,7 +8535,7 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
             .unwrap_err();
         assert!(!err.contains("pending ED-03"), "{err}");
         let err = ops
-            .ikev2(&Ikev2Op::AddProfile("tunnel-3".to_string()))
+            .ikev2(&Ikev2Op::AddProfile("tunnel_3".to_string()))
             .unwrap_err();
         assert!(!err.contains("pending ED-03"), "{err}");
     }
@@ -10419,7 +10921,7 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
         assert!(calls.iter().any(|call| call.contains("lcp delete loop0")));
         assert!(calls
             .iter()
-            .any(|call| call.contains("delete loopback interface loop0")));
+            .any(|call| call.contains("delete loopback interface intfc loop0")));
     }
 
     #[test]

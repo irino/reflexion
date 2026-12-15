@@ -529,6 +529,57 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Fixed
 
+- **VPP CLI の引数形状：パラメータによるトンネル削除、
+  `protect add`、`integ-`、IKEv2 プロファイル名**
+  （agent、パッチ118、Phase 6 第4弾の発見事項 F20
+  のフォローアップ）：ピン留め VPP 27.02 への
+  プローブ（agent と同じくコマンド毎に個別の
+  `vppctl` 起動。`vppctl` はエラーでも終了コード
+  0 のため stdout のテキストで判定）で、F20 監査
+  では見えなかった引数形状の不一致の族が見つかり
+  ました——あの監査はハイフン／アンダースコアの
+  トークン綴りのみが対象で、「他の不一致は無し」
+  という文は引数形状・動詞順序・名前の文字集合に
+  ついては本項で置き換えられます。ピン留め VPP に
+  名前のみのトンネル削除は無く、VXLAN／GRE の削除
+  は作成形式に `del` を付け同一性パラメータを
+  繰り返す形（VXLAN は src／dst／`src_port`／vni。
+  `dst_port` は同一性でないため削除では省略。GRE
+  は src／dst／`teb`）、ループバック削除は
+  `delete loopback interface intfc loop<N>`、IPsec
+  保護は `ipsec tunnel protect add <gre> sa-in ..
+  sa-out ..` で解除は引数なしの `protect del
+  <gre>`、SA の完全性トークンは `integ-alg`／
+  `integ-key`（backend のフィールド名は `integr-*`
+  のまま）、anti-replay 行は `ikev2 profile set
+  <name> anti-replay-window 512`、CLI のプロファイル
+  名は英数字と `_` のみのため VPP の IKEv2
+  プロファイルはバイナリ API の add／set／del 行と
+  CLI 行を通して `tunnel-<id>` から `tunnel_<id>`
+  へ改名されます（カーネルの strongSwan 接続名は
+  ハイフンのまま。制約は VPP CLI 限定のため）。
+  同一集合内の削除はパラメータ削除を描画し
+  （トンネル記録が同一性パラメータを保持。新しい
+  永続ストアは無し）、SA／GRE 削除の前に保護を
+  解除します。plan 撤回は置き換えられた作成行を
+  解析し——両ポート綴りに対応するため F20 以前の
+  plan も撤回できます——同じ削除を合成します。
+  正規化パラメータが結果 plan と同一のトンネル
+  （綴りアップグレードの場合）は削除しない
+  ガード付きで、存続する GRE が保護を失う場合は
+  `protect del` を合成します。dump プローブ
+  `show fib entries` は `show fib entry` になり
+  （隣の `paths`／`path-lists` 形式は未プローブで
+  描画のまま）、撤回／適用の冪等マーカーには
+  プローブ実測テキスト（`doesn't exist`、撤回時の
+  SA／protect の `failed: -6`、適用時の SA 再追加
+  `failed: -116`）が従来どおり意図ゲート付きで
+  加わります。検証はピン留め VPP プローブと agent
+  unit テスト（描画、旧綴り含む撤回合成、同一
+  パラメータ・ガード、protect 合成、マーカー分類）
+  まで。ライブ確認は Phase 6 第5弾に残り、登録簿
+  項目は閉じません。
+
 - **Phase 6 netns ラボ：veth オフロードを無効化し、
   AF-XDP 脚が部分チェックサムを見なくなりました**
   （ラボスクリプト＋ランブック、パッチ117、Phase 6

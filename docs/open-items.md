@@ -1108,6 +1108,83 @@ disposition waits for validation under D8). Count stays
   `bpftool net list` pre-leg check). Until decided,
   (c) is the guard; no pass is recorded and the open
   count stays 21.
+- Finding F20 follow-up (argument-shape audit,
+  2026-12-15, patch 118): the F20 audit (patch 114)
+  covered hyphen-vs-underscore token spellings only;
+  a probe of the pinned VPP 27.02 — one local
+  instance, every command a separate `vppctl`
+  invocation as the agent runs them, `vppctl`
+  exiting 0 even on errors so the stdout text
+  decides — found the argument shapes behind those
+  tokens were wrong in a whole family, and the F20
+  "no other mismatch" sentence is superseded for
+  argument shapes, verb order and name charsets.
+  Observed: there is no name-only tunnel delete
+  (`delete vxlan tunnel <name>` / `delete gre tunnel
+  <name>` are unknown input); deletion is the create
+  form plus `del` repeating the identity parameters
+  — VXLAN src/dst/vni plus `src_port` when rendered
+  (`src_port` is identity, `dst_port` and instance
+  are not; re-delete answers `tunnel does not
+  exist...`), GRE src/dst/`teb` (`teb` is identity;
+  re-delete answers `GRE tunnel doesn't exist`).
+  Loopback deletion needs the `intfc` keyword
+  (`delete loopback interface intfc loop<N>`;
+  absent answers `unknown interface 'loop<N>'`).
+  IPsec protection takes the verb before the
+  interface (`ipsec tunnel protect add <gre> sa-in
+  .. sa-out ..`, re-add idempotent; bare `protect
+  del <gre>`, SA arguments a parse error, absent
+  protection `failed: -6`), and the SA integrity
+  tokens are `integ-alg` / `integ-key`, not
+  `integr-*` (re-add `failed: -116`, re-delete
+  `failed: -6`; the backend field names stay
+  `integr-*`). The anti-replay line's verb order is
+  `ikev2 profile set <name> anti-replay-window 512`,
+  and CLI profile names allow only letters, digits
+  and `_` — the binary API accepts `tunnel-<id>` but
+  no CLI line can then name it — so the VPP profile
+  is renamed `tunnel_<id>` across API add/set/del
+  and the CLI line, while the kernel strongSwan
+  connection name keeps the hyphen (the constraint
+  is VPP-CLI-only; renaming it would orphan charon's
+  loaded connection on upgrade for no gain). The
+  dump probe `show fib entries` is unknown input;
+  `show fib entry` is the accepted form (the
+  neighbouring `show fib paths` / `path-lists` forms
+  were not probed and stay as rendered, unverified).
+  Patch 118 fixes the rendering (same-set removal
+  retains the identity parameters in the tunnel
+  record — no new persisted store — renders the
+  parameter deletes, omits `dst_port` from the
+  VXLAN delete, and unprotects before the SA/GRE
+  deletes) and the retraction synthesis (parses the
+  displaced create lines in both port spellings, so
+  pre-F20 plans retract; an identical-normalised-
+  params guard keeps the spelling-upgrade tunnel
+  alive, while a `dst_port`-only change still
+  deletes and re-creates; `protect del` is
+  synthesised when a surviving GRE loses its
+  protection, accepting both protect spellings in
+  displaced plans; both anti-replay spellings
+  retract as no-ops), and adds the probe-observed
+  idempotence markers (`doesn't exist`; SA/protect
+  `failed: -6` on retract, SA re-add `failed: -116`
+  on apply), intent-gated. Not probed: deleting a
+  tunnel/loopback while up or bridged (the agent
+  sets state down first), SA delete while still
+  protected (the same-set path now unprotects
+  first; the retraction path still lets the GRE
+  delete carry the protection away), IPv6 tunnel
+  endpoints. Verified by the pinned-VPP probe and
+  agent unit tests (rendering fixtures, retract
+  synthesis incl. old spellings, identical-params
+  guard, protect synthesis, marker classification);
+  no sub-entry pass is recorded here and the open
+  count stays 21: live confirmation (tunnel
+  create/remove/re-apply and IKEv2 profile +
+  anti-replay on the AF-XDP legs) is re-validated in
+  tranche 5.
 - Confidence: high for a–g; ED-02h = needs coordinator check (how much of the 2026-12-05 run closes it).
 
 ### ED-04 — zebra-rs targets: only a static route ever verified live (the one-document apply + readback is implemented)
