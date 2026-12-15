@@ -192,10 +192,10 @@
 
 use crate::applier::ApplyError;
 use crate::edge::{ControlPlane, DataPlane, EdgePlan, HostFile, SWANCTL_CONF_PATH};
-use crate::fwabf::{AclRule, ApiTransport, FwabfTransport};
+use crate::fwabf::{AclRule, ApiTransport, FwabfError, FwabfTransport};
 use crate::multilink::MultilinkTarget;
 use crate::sync::{diff_plans, FileTarget, PlanTarget};
-use crate::vppapi::{BeWriter, CallIntent, VppApiClient};
+use crate::vppapi::{BeReader, BeWriter, CallIntent, VppApiClient};
 use crate::vppgen::{self, Ikev2Setting};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -629,13 +629,6 @@ pub struct ProdVppApiOps {
     qos_applied: HashMap<String, QosApplied>,
     qos_next_map_id: u32,
     appid_applied: Option<AppIdApplied>,
-    /// Whether this process has enabled the NAT44-ED
-    /// plugin (F16). The plugin starts disabled in
-    /// the pinned build and every NAT44 call answers
-    /// -126 until enabled; enabling is once per
-    /// process, tolerating already-enabled (a VPP
-    /// that outlived the agent).
-    nat44_enabled: bool,
 }
 
 /// The applied application-identification state
@@ -707,7 +700,6 @@ impl ProdVppApiOps {
             qos_applied: HashMap::new(),
             qos_next_map_id: 1,
             appid_applied: None,
-            nat44_enabled: false,
         }
     }
 
@@ -924,6 +916,30 @@ impl ProdVppApiOps {
         Ok((retval, index))
     }
 
+    /// Whether every recorded classify table index
+    /// still exists in VPP, from `classify_table_ids`
+    /// (the F19-audit existence probe; the reply is
+    /// `{retval, count, ids[count]}` after the
+    /// standard header).
+    fn classify_tables_present(&mut self, recorded: &[u32]) -> Result<bool, String> {
+        let reply = self
+            .client
+            .call("classify_table_ids", &[])
+            .map_err(|err| err.to_string())?;
+        crate::vppapi::check_retval("classify_table_ids", &reply, 6)
+            .map_err(|err| err.to_string())?;
+        let mut reader = BeReader::new(&reply);
+        let _id = reader.u16().map_err(|err| err.to_string())?;
+        let _context = reader.u32().map_err(|err| err.to_string())?;
+        let _retval = reader.i32().map_err(|err| err.to_string())?;
+        let count = reader.u32().map_err(|err| err.to_string())?;
+        let mut present: Vec<u32> = Vec::new();
+        for _ in 0..count {
+            present.push(reader.u32().map_err(|err| err.to_string())?);
+        }
+        Ok(recorded.iter().all(|index| present.contains(index)))
+    }
+
     /// Creates one application-identification policer
     /// and learns its index from the reply. A
     /// same-named policer left by an earlier agent
@@ -1089,31 +1105,41 @@ impl ProdVppApiOps {
         self.qos_applied.remove(interface);
         Ok(())
     }
-    /// Enables the NAT44-ED plugin once per process
-    /// (F16): the pinned build loads it disabled, and
-    /// the feature / interface-address / static-mapping
+    /// Re-asserts the NAT44-ED plugin enable before
+    /// every NAT44 operation (F16, F19): the pinned
+    /// build loads the plugin disabled, and the
+    /// feature / interface-address / static-mapping
     /// calls all answer `VNET_API_ERROR_UNSUPPORTED`
     /// (-126) until `nat44_ed_plugin_enable_disable`
     /// has run — the tranche-2 AF-XDP DIA failure,
     /// which is plane-independent (any VPP plane's
-    /// first NAT44 apply). Deletes go through the
-    /// same gate: a retraction against a VPP where
-    /// NAT44 was never enabled would otherwise fail
-    /// the same way instead of converging. The plugin
-    /// is never disabled again; with no interfaces
-    /// attached it forwards nothing.
-    fn ensure_nat44_enabled(&mut self) -> Result<(), String> {
-        if self.nat44_enabled {
-            return Ok(());
-        }
+    /// first NAT44 apply). Patch 111 enabled it once
+    /// per agent process; tranche 4 showed that a VPP
+    /// restart under a running agent (the ED-13
+    /// watchdog scenario) then leaves NAT44 disabled
+    /// and every NAT44 apply failing 502 with -126
+    /// until the agent also restarts. Enabling an
+    /// already-enabled plugin answers -170
+    /// `VNET_API_ERROR_FEATURE_ALREADY_ENABLED`
+    /// (probe-measured on the extracted pinned tree,
+    /// F16 and again for F19), which the central
+    /// classification already treats as success, so
+    /// the enable is re-asserted unconditionally —
+    /// the F18/F21 re-assertion pattern — and a
+    /// restarted VPP heals on the next NAT44
+    /// operation. Deletes go through the same gate: a
+    /// retraction against a VPP where NAT44 was never
+    /// enabled would otherwise fail the same way
+    /// instead of converging. The plugin is never
+    /// disabled again; with no interfaces attached it
+    /// forwards nothing.
+    fn reassert_nat44_enabled(&mut self) -> Result<(), String> {
         let body = vppgen::nat44_ed_plugin_enable_body();
-        self.call_checked("nat44_ed_plugin_enable_disable", CallIntent::Add, &body)?;
-        self.nat44_enabled = true;
-        Ok(())
+        self.call_checked("nat44_ed_plugin_enable_disable", CallIntent::Add, &body)
     }
 
     fn nat44_feature(&mut self, feature: &Nat44Feature, is_add: bool) -> Result<(), String> {
-        self.ensure_nat44_enabled()?;
+        self.reassert_nat44_enabled()?;
         let flags = match feature.direction.as_str() {
             "in" => vppgen::NAT_FLAG_INSIDE,
             "out" => vppgen::NAT_FLAG_OUTSIDE,
@@ -1141,7 +1167,7 @@ impl ProdVppApiOps {
     }
 
     fn nat44_interface_addr(&mut self, interface: &str, is_add: bool) -> Result<(), String> {
-        self.ensure_nat44_enabled()?;
+        self.reassert_nat44_enabled()?;
         let sw_if_index = match self.if_index(interface) {
             Ok(index) => index,
             Err(_) if !is_add => return Ok(()),
@@ -1160,7 +1186,7 @@ impl ProdVppApiOps {
     }
 
     fn nat44_mapping(&mut self, mapping: &Nat44Mapping, is_add: bool) -> Result<(), String> {
-        self.ensure_nat44_enabled()?;
+        self.reassert_nat44_enabled()?;
         let (external_ip, external_port) = vppgen::split_host_port(&mapping.external)?;
         let (local_ip, local_port) = vppgen::split_host_port(&mapping.local)?;
         let external = vppgen::ip4_bytes(&external_ip)?;
@@ -1253,10 +1279,25 @@ impl ProdVppApiOps {
 impl VppApiOps for ProdVppApiOps {
     fn acl_replace(&mut self, tag: &str, rules: &[AclRule]) -> Result<u32, String> {
         let index = match self.tags.get(tag) {
-            Some(index) => self
-                .transport
-                .replace_acl(*index, tag, rules)
-                .map_err(String::from)?,
+            Some(index) => match self.transport.replace_acl(*index, tag, rules) {
+                Ok(index) => index,
+                // F19 audit: the recorded index is
+                // in-memory state a VPP restart silently
+                // invalidates; replacing a nonexistent
+                // ACL answers -6 `NO_SUCH_ENTRY`
+                // (probe-measured on the extracted
+                // pinned tree), and without this the
+                // apply would fail the same way until
+                // the agent also restarts. The desired
+                // ACL does not exist, so create it
+                // fresh and record the new index. Any
+                // other error is real and propagates.
+                Err(FwabfError::Api(err)) if err.retval_code() == Some(-6) => self
+                    .transport
+                    .create_acl(tag, rules)
+                    .map_err(String::from)?,
+                Err(err) => return Err(String::from(err)),
+            },
             None => self
                 .transport
                 .create_acl(tag, rules)
@@ -1463,7 +1504,35 @@ impl VppApiOps for ProdVppApiOps {
     ) -> Result<(), String> {
         let desired = appid_desired(apps, attaches, policies)?;
         if self.appid_applied.as_ref().map(|applied| &applied.desired) == Some(&desired) {
-            return Ok(());
+            // F19 audit: an unchanged desired state is
+            // not proof the recorded tables still
+            // exist — a VPP restart under a running
+            // agent drops them (and the policers and
+            // attaches with them) while this record
+            // survives, and the early return would
+            // silently leave classification
+            // unprogrammed until the configuration
+            // moved. Verify the recorded table indexes
+            // against VPP's own table list
+            // (`classify_table_ids`, probe-measured on
+            // the extracted pinned tree: retval, count,
+            // ids) and fall through to the wholesale
+            // rebuild when any is gone; its deletes
+            // tolerate absence, so the rebuild is the
+            // same one a changed desired state takes.
+            let recorded: Vec<u32> = self
+                .appid_applied
+                .as_ref()
+                .expect("the desired state matched a record")
+                .table_indexes
+                .clone();
+            if recorded.is_empty() || self.classify_tables_present(&recorded)? {
+                return Ok(());
+            }
+            eprintln!(
+                "reflexion-agent: appid classify tables {recorded:?} are gone from VPP \
+                 (restart under a running agent?); rebuilding classification"
+            );
         }
         // A changed desired state is rebuilt wholesale
         // (ED-11, design 12.6): a classify table's
@@ -6061,18 +6130,26 @@ mod tests {
     use super::*;
     use crate::sync::{SyncEngine, SyncMode};
 
-    /// F16: the NAT44-ED plugin starts disabled in
-    /// the pinned build, so the first NAT44 operation
-    /// of a process must enable it before the feature /
+    /// F16/F19: the NAT44-ED plugin starts disabled
+    /// in the pinned build, so every NAT44 operation
+    /// re-asserts the enable before the feature /
     /// address / mapping call (which otherwise answers
-    /// -126), enabling happens once, a restarted agent
-    /// tolerates the already-enabled -170, and deletes
-    /// are gated the same way. The fake answers like
-    /// the extracted 27.02 tree measured for F16.
+    /// -126). Patch 111 enabled once per process;
+    /// tranche 4 showed a VPP restart under a running
+    /// agent then 502s every NAT44 apply until the
+    /// agent restarts. Enable-when-enabled answers
+    /// -170 and is tolerated, deletes are gated the
+    /// same way, and flipping the fake's enabled flag
+    /// off mid-test (the VPP restart) heals on the
+    /// next operation of the same process. The fake
+    /// answers like the extracted 27.02 tree measured
+    /// for F16/F19.
     #[test]
-    fn nat44_ops_enable_the_plugin_first_and_once() {
+    fn nat44_ops_reassert_the_plugin_enable() {
         use crate::vppapi::test_support::{FakeAction, FakeVpp};
-        let mut enabled = false;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let enabled = Arc::new(AtomicBool::new(false));
+        let fake_enabled = enabled.clone();
         let fake = FakeVpp::start(
             &[
                 "sw_interface_dump",
@@ -6096,14 +6173,13 @@ mod tests {
                     FakeAction::Details(vec![row(1, "p6-lan1/0"), row(2, "p6-wan-a/1")])
                 }
                 "nat44_ed_plugin_enable_disable" => {
-                    if enabled {
+                    if fake_enabled.swap(true, Ordering::SeqCst) {
                         FakeAction::Retval(-170)
                     } else {
-                        enabled = true;
                         FakeAction::Retval(0)
                     }
                 }
-                _ if !enabled => FakeAction::Retval(-126),
+                _ if !fake_enabled.load(Ordering::SeqCst) => FakeAction::Retval(-126),
                 _ => FakeAction::Retval(0),
             },
         );
@@ -6123,9 +6199,19 @@ mod tests {
             local: "192.168.50.10:80".into(),
         })
         .unwrap();
+        // F19: VPP restarts under the running agent —
+        // the plugin is disabled again, and the same
+        // process's next NAT44 operation re-enables it
+        // instead of failing -126 until an agent
+        // restart. The delete path is gated identically.
+        enabled.store(false, Ordering::SeqCst);
+        ops.nat44_interface_feature(&feature("p6-lan1/0", "in"))
+            .unwrap();
+        enabled.store(false, Ordering::SeqCst);
+        ops.nat44_interface_feature_delete(&feature("p6-lan1/0", "in"))
+            .unwrap();
         // A restarted agent against the same VPP:
-        // enabling answers -170 and is tolerated, and
-        // the delete path is gated identically.
+        // enabling answers -170 and is tolerated.
         let mut ops = ProdVppApiOps::new(fake.path.clone());
         ops.nat44_interface_feature_delete(&feature("p6-lan1/0", "in"))
             .unwrap();
@@ -6134,21 +6220,230 @@ mod tests {
             .into_iter()
             .filter(|name| name.starts_with("nat44"))
             .collect();
+        let enable = "nat44_ed_plugin_enable_disable";
         assert_eq!(
             nat_calls,
             vec![
-                "nat44_ed_plugin_enable_disable",
+                enable,
                 "nat44_interface_add_del_feature",
+                enable,
                 "nat44_interface_add_del_feature",
+                enable,
                 "nat44_add_del_interface_addr",
+                enable,
                 "nat44_add_del_static_mapping",
-                "nat44_ed_plugin_enable_disable",
+                enable,
+                "nat44_interface_add_del_feature",
+                enable,
+                "nat44_interface_add_del_feature",
+                enable,
                 "nat44_interface_add_del_feature",
             ]
         );
         // The enable body is the fixture-pinned one.
         let received = fake.received.lock().unwrap();
         assert_eq!(received[0].1, vppgen::nat44_ed_plugin_enable_body());
+    }
+
+    /// F19 audit: the ACL tag-to-index record is
+    /// in-memory state a VPP restart invalidates.
+    /// Replacing a nonexistent ACL answers -6
+    /// `NO_SUCH_ENTRY` (probe-measured on the
+    /// extracted pinned tree); the recorded tag must
+    /// then be recreated fresh instead of failing
+    /// every apply until the agent restarts.
+    #[test]
+    fn acl_replace_recreates_a_stale_recorded_index() {
+        use crate::vppapi::test_support::{FakeAction, FakeVpp};
+        use std::collections::HashSet;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        // The fake's ACL table, and a restart switch
+        // that empties it (the VPP restart).
+        let restart = Arc::new(AtomicBool::new(false));
+        let fake_restart = restart.clone();
+        let mut existing: HashSet<u32> = HashSet::new();
+        let mut next_index = 0u32;
+        let fake = FakeVpp::start(&["acl_add_replace"], move |name, body| {
+            assert_eq!(name, "acl_add_replace");
+            if fake_restart.swap(false, Ordering::SeqCst) {
+                existing.clear();
+            }
+            // Body: {acl_index, tag[64], count, rules};
+            // reply: {acl_index, retval}.
+            let index = u32::from_be_bytes(body[0..4].try_into().unwrap());
+            let (reply_index, retval) = if index == u32::MAX {
+                let allocated = next_index;
+                next_index += 1;
+                existing.insert(allocated);
+                (allocated, 0)
+            } else if existing.contains(&index) {
+                (index, 0)
+            } else {
+                (index, -6)
+            };
+            let mut reply = crate::vppapi::BeWriter::default();
+            reply.u32(reply_index);
+            reply.u32(retval as u32);
+            FakeAction::Reply(reply.0)
+        });
+        let rules = vec![AclRule {
+            action: 1,
+            src: ("0.0.0.0".parse().unwrap(), 0),
+            dst: ("0.0.0.0".parse().unwrap(), 0),
+            proto: 0,
+            src_ports: (0, 65535),
+            dst_ports: (0, 65535),
+            tcp_flags: (0, 0),
+        }];
+        let mut ops = ProdVppApiOps::new(fake.path.clone());
+        assert_eq!(ops.acl_replace("fw-in", &rules).unwrap(), 0);
+        // Re-apply replaces the recorded index in place.
+        assert_eq!(ops.acl_replace("fw-in", &rules).unwrap(), 0);
+        // VPP restarts: the recorded index is stale,
+        // the replace answers -6, and the ACL is
+        // recreated fresh (a new index is recorded).
+        restart.store(true, Ordering::SeqCst);
+        assert_eq!(ops.acl_replace("fw-in", &rules).unwrap(), 1);
+        assert_eq!(ops.acl_replace("fw-in", &rules).unwrap(), 1);
+        let indexes: Vec<u32> = fake
+            .received
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, body)| u32::from_be_bytes(body[0..4].try_into().unwrap()))
+            .collect();
+        assert_eq!(indexes, vec![u32::MAX, 0, 0, u32::MAX, 1]);
+    }
+
+    /// F19 audit: an unchanged appid desired state
+    /// must not early-return past a VPP restart —
+    /// the recorded classify tables are verified
+    /// against `classify_table_ids`, and a missing
+    /// table rebuilds the classification wholesale
+    /// (the same path a changed desired state
+    /// takes). With the tables present, re-converge
+    /// is the verification call only.
+    #[test]
+    fn appid_converge_rebuilds_after_a_vpp_restart() {
+        use crate::vppapi::test_support::{FakeAction, FakeVpp};
+        use std::collections::HashSet;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let restart = Arc::new(AtomicBool::new(false));
+        let fake_restart = restart.clone();
+        let mut tables: HashSet<u32> = HashSet::new();
+        let mut next_table = 0u32;
+        let mut next_policer = 0u32;
+        let fake = FakeVpp::start(
+            &[
+                "sw_interface_dump",
+                "sw_interface_details",
+                "policer_add_del",
+                "classify_add_del_table",
+                "classify_add_del_session",
+                "policer_classify_set_interface",
+                "classify_table_ids",
+            ],
+            move |name, body| {
+                if fake_restart.swap(false, Ordering::SeqCst) {
+                    tables.clear();
+                }
+                match name {
+                    "sw_interface_dump" => {
+                        let mut row = crate::vppapi::BeWriter::default();
+                        row.u32(1);
+                        row.bytes(&[0u8; 93]);
+                        row.fixed_string("GigabitEthernet0/8/0", 64);
+                        FakeAction::Details(vec![row.0])
+                    }
+                    // Reply: {retval, policer_index}.
+                    "policer_add_del" => {
+                        let index = next_policer;
+                        next_policer += 1;
+                        let mut reply = crate::vppapi::BeWriter::default();
+                        reply.u32(0);
+                        reply.u32(index);
+                        FakeAction::Reply(reply.0)
+                    }
+                    // Body: {is_add, del_chain,
+                    // table_index, ...}; reply:
+                    // {retval, new_table_index, ...}.
+                    "classify_add_del_table" => {
+                        let mut reply = crate::vppapi::BeWriter::default();
+                        if body[0] == 1 {
+                            let index = next_table;
+                            next_table += 1;
+                            tables.insert(index);
+                            reply.u32(0);
+                            reply.u32(index);
+                        } else {
+                            let index = u32::from_be_bytes(body[2..6].try_into().unwrap());
+                            reply.u32(if tables.remove(&index) {
+                                0
+                            } else {
+                                -65i32 as u32
+                            });
+                            reply.u32(u32::MAX);
+                        }
+                        reply.u32(0);
+                        reply.u32(0);
+                        FakeAction::Reply(reply.0)
+                    }
+                    // Reply: {retval, count, ids}.
+                    "classify_table_ids" => {
+                        let mut reply = crate::vppapi::BeWriter::default();
+                        reply.u32(0);
+                        reply.u32(tables.len() as u32);
+                        let mut ids: Vec<u32> = tables.iter().copied().collect();
+                        ids.sort_unstable();
+                        for id in ids {
+                            reply.u32(id);
+                        }
+                        FakeAction::Reply(reply.0)
+                    }
+                    _ => FakeAction::Retval(0),
+                }
+            },
+        );
+        let apps = vec![AppIdApp {
+            id: "dns".to_string(),
+            class: "low-latency".to_string(),
+            importance: "high".to_string(),
+            dscp: 34,
+            rules: vec![AppIdRule {
+                dst_form: true,
+                prefix: "8.8.8.8/32".to_string(),
+                proto: Some(6),
+                ports: Some((53, 53)),
+            }],
+        }];
+        let attaches = vec!["GigabitEthernet0/8/0".to_string()];
+        let mut ops = ProdVppApiOps::new(fake.path.clone());
+        ops.appid_converge(&apps, &attaches, &[]).unwrap();
+        let creates = |fake: &FakeVpp| {
+            fake.received
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(name, body)| name == "classify_add_del_table" && body[0] == 1)
+                .count()
+        };
+        let created = creates(&fake);
+        assert!(created > 0);
+        // Unchanged desired state, tables present:
+        // verification only, no rebuild.
+        ops.appid_converge(&apps, &attaches, &[]).unwrap();
+        assert_eq!(creates(&fake), created);
+        // VPP restarts under the running agent: the
+        // tables are gone, the desired state is
+        // unchanged, and the converge rebuilds
+        // instead of silently leaving classification
+        // unprogrammed.
+        restart.store(true, Ordering::SeqCst);
+        ops.appid_converge(&apps, &attaches, &[]).unwrap();
+        assert_eq!(creates(&fake), created * 2);
+        // And the rebuilt state verifies clean again.
+        ops.appid_converge(&apps, &attaches, &[]).unwrap();
+        assert_eq!(creates(&fake), created * 2);
     }
 
     /// F17: a full sync re-applies the NAT44 state, so

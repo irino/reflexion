@@ -561,6 +561,44 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **NAT44 enable is re-asserted on every NAT44
+  operation** (agent, patch 116, Phase 6 tranche-4
+  finding F19): patch 111 enabled the NAT44-ED
+  plugin once per agent process, so a VPP restart
+  under a running agent (the ED-13 watchdog
+  scenario) left NAT44 disabled and every NAT44
+  apply failed 502 with retval -126 until the agent
+  also restarted. Enabling an already-enabled
+  plugin answers -170 (probe-measured on the
+  extracted pinned VPP 27.02, as in F16), already
+  classified as success, so the enable is now
+  re-asserted before every NAT44 feature /
+  interface-address / static-mapping operation,
+  deletes included — the F18/F21 re-assertion
+  pattern. The same-class audit of once-only /
+  recorded state a VPP restart silently drops
+  fixed two more in this patch: a recorded ACL
+  index gone stale across a restart (replace
+  answers -6, probe-measured) is recreated fresh
+  instead of failing every apply, and an unchanged
+  application-identification desired state now
+  verifies its recorded classify tables against
+  `classify_table_ids` and rebuilds wholesale when
+  they are gone instead of silently leaving
+  classification unprogrammed. QoS, LAN NAT,
+  IKEv2/VRRP, host commands (nft/tc/sysctl), FRR
+  and zebra-rs state already re-assert on a full
+  sync; multilink's recorded-state convergence,
+  NetworkManager record matching, swanctl
+  load-on-change and delta-mode host lines remain
+  listed in the register (ED-02) as the same class
+  not fixed here. Verified by fake-socksvr tests
+  simulating the restart for all three fixes and
+  the pinned-tree probe; live confirmation (VPP
+  restart, then apply without an agent restart)
+  remains Phase 6 tranche 5 and no register item
+  closes.
+
 - **linux-cp address sync (`lcp-sync`) is enabled on
   every VPP plane** (agent + `ansible/edge/`, patch
   115, Phase 6 tranche-4 finding F21): nothing

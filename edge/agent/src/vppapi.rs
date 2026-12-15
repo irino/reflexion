@@ -693,6 +693,12 @@ pub(crate) mod test_support {
     pub enum FakeAction {
         /// A standard reply carrying this retval.
         Retval(i32),
+        /// A nonstandard reply payload: the bytes
+        /// after the `{u16 id, u32 context}` header
+        /// (e.g. `acl_add_replace`'s
+        /// `{acl_index, retval}`, `classify_table_ids`'
+        /// `{retval, count, ids}`).
+        Reply(Vec<u8>),
         /// A dump's detail payloads, each the bytes
         /// after the `{u16 id, u32 context}` header.
         Details(Vec<Vec<u8>>),
@@ -835,6 +841,13 @@ pub(crate) mod test_support {
                     reply.u16(ids[&format!("{name}_reply")]);
                     reply.u32(context);
                     reply.u32(retval as u32);
+                    write_frame(&mut stream, &reply.0);
+                }
+                FakeAction::Reply(payload) => {
+                    let mut reply = super::BeWriter::default();
+                    reply.u16(ids[&format!("{name}_reply")]);
+                    reply.u32(context);
+                    reply.bytes(&payload);
                     write_frame(&mut stream, &reply.0);
                 }
                 FakeAction::Details(rows) => {
@@ -1141,7 +1154,7 @@ mod tests {
                 "acl_add_replace",
                 Set,
                 &[],
-                "replace by recorded index; error is a stale index",
+                "replace by recorded index; -6 is a stale index, recreated fresh (F19 audit)",
             ),
             (
                 "acl_interface_set_acl_list",
@@ -1156,6 +1169,12 @@ mod tests {
                 "re-clear answers 0",
             ),
             ("acl_del", Delete, &[-6], "re-delete answers -6"),
+            (
+                "classify_table_ids",
+                Action,
+                &[],
+                "read-only existence probe (F19 audit); an error is real",
+            ),
             (
                 "reflexion_lannat_action_add_del",
                 Set,

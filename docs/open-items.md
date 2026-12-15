@@ -951,6 +951,94 @@ disposition waits for validation under D8). Count stays
   (forwarding/NAT/firewall and IPv6 without the
   manual lcp-sync workaround, with re-apply) are
   re-validated live in tranche 5.
+- Finding F19 (Phase 6 tranche 4, 2026-12-15: after
+  a diagnostic VPP restart every apply failed 502
+  with `nat44_interface_add_del_feature` retval
+  -126; the NAT44 plugin enable was once per agent
+  process (patch 111), so a VPP restart under a
+  running agent — the ED-13 watchdog scenario —
+  left NAT44 disabled until the agent also
+  restarted; an agent restart plus re-apply
+  recovered) is fixed in code by patch 116 — the
+  enable is re-asserted before every NAT44 feature /
+  interface-address / static-mapping operation,
+  deletes included, the F18/F21 re-assertion
+  pattern; enabling an already-enabled plugin
+  answers -170 `VNET_API_ERROR_FEATURE_ALREADY_ENABLED`
+  (probe-measured again on the extracted pinned
+  27.02 tree), already classified as success by the
+  F17 central classification, so the re-assert is
+  unconditional and a restarted VPP heals on the
+  next NAT44 operation. F19 is the third instance
+  of the once-only class (F16 enable never sent,
+  F18 link-up, F21 lcp-sync), so the whole agent
+  surface was audited for once-only flags and
+  recorded state a VPP restart or host reset would
+  silently drop. Fixed in the same patch, as small
+  and clearly correct: (1) the ACL tag-to-index
+  record — replacing a recorded index a restart
+  invalidated answers -6 `NO_SUCH_ENTRY`
+  (probe-measured), which would have failed every
+  apply until an agent restart; the ACL is now
+  recreated fresh and the new index recorded, other
+  replace errors still propagate; (2) the
+  application-identification early return — an
+  unchanged desired state returned success without
+  touching VPP, so a restart silently left
+  classification (tables, policers, attaches)
+  unprogrammed until the configuration moved; the
+  recorded table indexes are now verified against
+  `classify_table_ids` (probe-measured reply shape)
+  and a missing table falls through to the existing
+  wholesale rebuild, whose deletes tolerate
+  absence. Audited and already re-asserting on a
+  full sync (the watchdog restore form): QoS
+  (egress-map update and marking on an absent map
+  answer 0, probe-measured; policers and
+  `policer_input` re-added), LAN NAT (converged
+  from the plugin's own dumps), IKEv2/VRRP plan
+  lines, `vpp_cli` lines, host commands including
+  the nft/tc rebuilds and forwarding sysctls, FRR
+  config, the zebra-rs document with readback, host
+  files (content/mode compared against disk), and
+  the Ansible-owned startup state (plugin enables
+  and `linux-cp { lcp-sync }` in startup.conf,
+  sysctl.d baselines, vfio bind oneshot) which
+  holds at every VPP/host start. Same class, NOT
+  fixed here, listed with severity for a dedicated
+  patch: (a) high — multilink convergence diffs
+  against persisted recorded state (links,
+  policies, attachments, label registry, policy
+  ids, ACL indexes), so a VPP restart leaves the
+  fwabf plugin empty while convergence reports
+  success; the dumps cover policies/labels only,
+  and resetting the record interacts with label
+  and policy-id allocation, so this needs its own
+  design (dump-verified reprogramming or a
+  connection-generation invalidation across the
+  transports); (b) medium-low — a delta apply
+  re-runs only the delta's host lines (nft/tc
+  rebuild and sysctl re-assert only when touched),
+  so an external host-state reset is healed by the
+  next full sync, not the next delta; (c) low —
+  NetworkManager convergence skips a connection
+  whose record matches the desired state (NM
+  persists connections itself, so this bites only
+  on external deletion or an NM state wipe), and
+  the swanctl configuration is loaded into charon
+  only when the file content moves (a charon
+  restart alone is not healed until the next
+  configuration change). Verified by fake-socksvr
+  tests simulating the restart for the NAT44
+  re-assert, the stale ACL index and the appid
+  rebuild, plus the pinned-tree probe (enable /
+  re-enable 0/-170, stale ACL replace -6, absent
+  QoS map update and mark 0, `classify_table_ids`
+  empty/populated). No sub-entry pass is recorded
+  here and the open count stays 21: live
+  confirmation (VPP restart under a running agent,
+  then apply without an agent restart, with
+  re-apply) is re-validated in tranche 5.
 - Confidence: high for a–g; ED-02h = needs coordinator check (how much of the 2026-12-05 run closes it).
 
 ### ED-04 — zebra-rs targets: only a static route ever verified live (the one-document apply + readback is implemented)
