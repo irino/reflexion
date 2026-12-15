@@ -561,6 +561,25 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **VXLAN tunnel ports use the pinned VPP underscore
+  syntax** (agent, patch 114, Phase 6 tranche-4
+  finding F20): the converter rendered
+  `create vxlan tunnel … src-port <port> dst-port
+  <port>`, which the pinned VPP 27.02 rejects with a
+  parse error — its syntax is `src_port` / `dst_port`
+  — so a ported VXLAN tunnel on a VPP data plane
+  could never be created (P6-05b). Rendering and the
+  unit fixtures that encoded the wrong form are
+  fixed, and every other VPP CLI rendering in the
+  agent was audited for hyphen-vs-underscore
+  mismatches against the pinned tree (help strings
+  and a local pinned-VPP probe): no other
+  hyphen/underscore mismatch was found. Verified by
+  the corrected fixtures and the pinned-tree probe
+  (hyphenated form parse-errors, underscore form
+  creates the tunnel); live confirmation remains
+  Phase 6 tranche 5 and no register item closes.
+
 - **AF-XDP host netdevs are brought administratively up**
   (agent + `ansible/edge/`, patch 113, Phase 6 tranche-3
   finding F18): the AF_XDP host interfaces were left

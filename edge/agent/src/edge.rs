@@ -2202,7 +2202,10 @@ impl Translator {
 
     /// Emits the VXLAN tunnel for one flexiWAN tunnel and
     /// returns its interface name. The VNI is the tunnel
-    /// number, as on the original edge.
+    /// number, as on the original edge. The port options
+    /// are `src_port` / `dst_port` with underscores in
+    /// the pinned VPP syntax (`create vxlan tunnel ?`);
+    /// the hyphenated forms parse-error (F20).
     fn add_vxlan(&mut self, params: &Value, tunnel_id: u64) -> Result<String, EdgeError> {
         let src = str_field(params, "src")?;
         let dst = str_field(params, "dst")?;
@@ -2211,7 +2214,7 @@ impl Translator {
         let name = format!("vxlan_tunnel{idx}");
         let mut cmd = format!("create vxlan tunnel src {src} dst {dst}");
         if let Some(port) = port_field(params, "srcPort") {
-            cmd.push_str(&format!(" src-port {port}"));
+            cmd.push_str(&format!(" src_port {port}"));
         }
         // The destination port falls back to the
         // org-wide VXLAN port from add-vxlan-config when
@@ -2219,7 +2222,7 @@ impl Translator {
         // request preceded the tunnel in the set).
         let dst_port = port_field(params, "dstPort").or(self.vxlan_port);
         if let Some(port) = dst_port {
-            cmd.push_str(&format!(" dst-port {port}"));
+            cmd.push_str(&format!(" dst_port {port}"));
         }
         cmd.push_str(&format!(" vni {tunnel_id}"));
         self.vpp_cli.push(cmd);
@@ -8705,7 +8708,7 @@ mod tests {
                 "set interface l2 bridge loop0 1 bvi",
                 "set interface l2 bridge gre0 1",
                 "set interface l2 bridge loop1 2 bvi",
-                "create vxlan tunnel src 203.0.113.2 dst 198.51.100.2 src-port 4789 dst-port 4789 vni 3",
+                "create vxlan tunnel src 203.0.113.2 dst 198.51.100.2 src_port 4789 dst_port 4789 vni 3",
                 "set interface state vxlan_tunnel0 up",
                 "set interface l2 bridge vxlan_tunnel0 2",
             ]
@@ -11719,7 +11722,7 @@ mod tests {
         ];
         let plan = translate(&requests, &names()).unwrap();
         assert!(plan.vpp_cli.contains(
-            &"create vxlan tunnel src 203.0.113.2 dst 198.51.100.2 dst-port 4790 vni 2".to_string()
+            &"create vxlan tunnel src 203.0.113.2 dst 198.51.100.2 dst_port 4790 vni 2".to_string()
         ));
     }
 

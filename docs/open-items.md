@@ -858,6 +858,39 @@ disposition waits for validation under D8). Count stays
   count stays 21: the AF-XDP legs (P6-01c/03b/04b/
   05b, link state without manual intervention) are
   re-validated live in tranche 4.
+- Finding F20 (Phase 6 tranche 4, 2026-12-15: the
+  tunnel leg's apply failed 502 with a VPP CLI parse
+  error on `create vxlan tunnel src 10.10.1.1 dst
+  10.10.1.2 src-port 4789 dst-port 4789 vni 1`; the
+  pinned VPP syntax is `src_port` / `dst_port` with
+  underscores, so a ported VXLAN tunnel on a VPP
+  data plane could never be created, P6-05b) is
+  fixed in code by patch 114 — the rendering in
+  `add_vxlan` and the unit fixtures that encoded
+  the hyphenated form now use the underscore form.
+  Every other VPP CLI rendering in the agent was
+  audited for hyphen-vs-underscore mismatches
+  against the pinned tree (plugin/binary help
+  strings and a local pinned-VPP probe of the
+  verbatim CLI families: plan `vpp_cli` lines,
+  retraction synthesis, direct `vppctl` calls, dump
+  probes, trace nodes, and the custom fwabf CLI
+  against its in-tree plugin): the hyphenated
+  tokens that remain (`host-if`, `host-if-name`,
+  `sa-in`/`sa-out`, `anti-replay-window`,
+  `crypto-alg`/`crypto-key`, the `show …` probe
+  names, `quality-requirements`) match the pinned
+  syntax and the underscore tokens
+  (`override_default_route`, `select_group`,
+  `af_xdp-input`) match theirs; no other
+  hyphen/underscore mismatch was found — verified
+  by the corrected fixtures and the pinned-tree
+  probe (hyphenated form parse-errors, underscore
+  form creates the tunnel). No sub-entry pass is
+  recorded here and the open count stays 21: the
+  AF-XDP tunnel leg P6-05b (ported VXLAN creation
+  and tunnel traffic, with re-apply) is
+  re-validated live in tranche 5.
 - Confidence: high for a–g; ED-02h = needs coordinator check (how much of the 2026-12-05 run closes it).
 
 ### ED-04 — zebra-rs targets: only a static route ever verified live (the one-document apply + readback is implemented)
