@@ -561,6 +561,36 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **Phase 6 netns lab: veth offloads disabled, so
+  AF-XDP legs no longer see partial checksums**
+  (lab script + runbook, patch 117, Phase 6
+  tranche-4 finding F22): tranche 4's AF-XDP TCP
+  through NAT44 never connected (SYN at client2 with
+  an incorrect checksum, no SYN-ACK, iperf3 v4/v6
+  timeouts, ICMP fine). Isolation showed a lab
+  artifact, not a product defect: the captured
+  checksum field was frozen across retransmits and
+  equals exactly the NAT44 incremental update
+  applied to a `CHECKSUM_PARTIAL` pseudo-header sum —
+  the namespace kernel left TCP/UDP checksum
+  completion to the receiving side over veth, the
+  AF-XDP program took the frame before the host
+  stack could complete it, and VPP updated the
+  partial field as a full checksum (the kernel leg
+  P6-03c passed because the host stack understands
+  the metadata; a real NIC completes the checksum on
+  the wire). `scripts/phase6-netns.sh setup` now
+  disables tx checksum / TSO / GSO / GRO on every
+  lab veth end (re-asserted per run, loud failure),
+  runbook section 12.3 documents the mechanism, the
+  pre-leg verification, and the F23-candidate
+  ordering rule (restart VPP after lab recreate;
+  agent-side detection left as a register decision),
+  and `scripts/test-phase6-netns.sh` stub-tests the
+  setup. No product code changed; live confirmation
+  (P6-03b/04b iperf3 completing) remains Phase 6
+  tranche 5 and no register item closes.
+
 - **NAT44 enable is re-asserted on every NAT44
   operation** (agent, patch 116, Phase 6 tranche-4
   finding F19): patch 111 enabled the NAT44-ED

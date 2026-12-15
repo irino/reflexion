@@ -1039,6 +1039,75 @@ disposition waits for validation under D8). Count stays
   confirmation (VPP restart under a running agent,
   then apply without an agent restart, with
   re-apply) is re-validated in tranche 5.
+- Finding F22 (Phase 6 tranche 4, 2026-12-15: TCP
+  through NAT44 on the AF-XDP plane never connected —
+  iperf3 v4/v6 timeouts, the SYN captured at client2
+  with `cksum 0xd73b (incorrect -> 0xfde6)`, no
+  SYN-ACK, VPP counting `ip4-local bad udp checksum`,
+  while ICMP/NAT-ICMP/firewall-deny passed under the
+  F21 workaround) is isolated as a **lab artifact,
+  not a product defect**, and fixed in the lab by
+  patch 117. Evidence chain: the captured checksum
+  field was frozen at 0xd73b across retransmits whose
+  TCP timestamps (and therefore correct checksums)
+  changed, and 0xd73b is exactly the NAT44 incremental
+  checksum update (source 192.168.50.10 -> 10.10.1.1,
+  port unchanged) applied to 0xef93 — the
+  pseudo-header sum alone, i.e. a `CHECKSUM_PARTIAL`
+  field. The namespace kernel emitted the SYN over
+  veth with tx checksum offload advertised, leaving
+  completion to the receiving side; the AF-XDP
+  program took the frame before the host stack could
+  complete it, and VPP NAT44 updated the partial
+  field as if it were a full checksum. ICMP has no
+  pseudo-header and is checksummed in software, UDP
+  and IPv6 TCP carry the same partial field (hence
+  the bad-UDP counter and the iperf3 -6 failure with
+  no NAT involved), and the kernel leg P6-03c passed
+  the same NAT44 TCP because the host stack
+  understands partial-checksum metadata. On a real
+  NIC the sender completes the checksum on the wire
+  before AF-XDP receives the frame, so no agent/VPP
+  change is warranted. Patch 117 makes
+  `scripts/phase6-netns.sh setup` disable tx
+  checksum / TSO / GSO / GRO on every lab veth end
+  (host and namespace sides, re-asserted per run,
+  loud failure if it cannot), documents the mechanism
+  and the pre-leg verification in runbook section
+  12.3 (EN+JA), and adds a stub test
+  (`scripts/test-phase6-netns.sh`); the ethtool form
+  was verified against a real veth locally. No
+  sub-entry pass is recorded here and the open count
+  stays 21: P6-03b/04b (iperf3 v4/v6 completing, SYN
+  checksum verifying at client2, with re-apply) are
+  re-validated in tranche 5.
+- Finding F23 candidate (Phase 6 tranche 4,
+  2026-12-15, recorded without a number in the
+  tranche-4 results; assessed in patch 117): with
+  VPP's AF_XDP sockets bound to lab veth instances
+  deleted at tranche-3 teardown, applies kept
+  returning success while the data plane was dead
+  (no XDP program on the current veths, ARP FAILED,
+  static rx counters); an Ansible re-run at
+  `changed=0` does not restart VPP and does not heal
+  it. Assessment: this warrants an F23 — silent
+  apply success over a dead data plane is the F18
+  shape, and the production analogue (netdev
+  recreated under a running VPP) is real — but the
+  fix is a decision, not yet implemented: (a) agent
+  apply-time check that each listed AF_XDP netdev
+  carries an XDP program, failing the apply by name
+  (needs the `ip -details link` / netlink form
+  probe-measured on the VM first; detects, does not
+  heal); (b) agent/Ansible healing by recreating the
+  AF_XDP interfaces or restarting VPP on detected
+  staleness (heals, but a VPP restart inside an apply
+  is a large semantic step); (c) lab sequencing only
+  (restart VPP after lab recreate — now the runbook
+  12.3 ordering rule in patch 117, with a
+  `bpftool net list` pre-leg check). Until decided,
+  (c) is the guard; no pass is recorded and the open
+  count stays 21.
 - Confidence: high for a–g; ED-02h = needs coordinator check (how much of the 2026-12-05 run closes it).
 
 ### ED-04 — zebra-rs targets: only a static route ever verified live (the one-document apply + readback is implemented)

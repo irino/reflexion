@@ -22,6 +22,24 @@
 # set here, because the peers are plain Linux, not managed
 # devices.
 #
+# Offloads: setup disables tx checksum / TSO / GSO / GRO on
+# every lab veth end (host and namespace sides). A veth peer
+# advertises checksum offload, so a namespace kernel leaves
+# TCP/UDP checksums partial (CHECKSUM_PARTIAL: the field
+# holds only the pseudo-header sum) expecting the receiving
+# side to complete them. On the kernel plane the host stack
+# understands that metadata and the legs pass; on the
+# AF-XDP plane the XDP program takes the frame before the
+# host stack ever sees it, VPP NAT44 incrementally updates
+# the partial field as if it were a full checksum, and the
+# far client drops the SYN for a bad checksum (Phase 6
+# tranche-4 finding F22 -- a lab artifact, not a product
+# defect: a real NIC completes the checksum on the wire
+# before AF-XDP receives the frame, and ICMP, which has no
+# pseudo-header, was unaffected). Disabling the offloads
+# makes every lab sender emit wire-complete frames, which
+# is what the multi-VM topology's virtual NICs deliver.
+#
 # Safety: this script only ever creates, modifies or deletes
 # objects with the fixed p6- names above. It never touches any
 # other interface; in particular the management interface is
@@ -60,7 +78,7 @@ die() {
 }
 
 usage() {
-    sed -n '2,52p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,65p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 # The management interface is never ours to touch. The script
@@ -81,6 +99,20 @@ check_mgmt() {
 need_root() {
     [ "$(id -u)" = "0" ] || die "must run as root (sudo sh $0 $*)"
     command -v ip >/dev/null 2>&1 || die "iproute2 (ip) not found"
+}
+
+# offloads_off <namespace-or-empty> <interface> -- disable
+# tx checksum / TSO / GSO / GRO (finding F22, header note).
+# Fail loudly: a lab that cannot do this silently re-creates
+# the partial-checksum artifact on the AF-XDP legs.
+offloads_off() {
+    if [ -n "$1" ]; then
+        ip netns exec "$1" ethtool -K "$2" tx off tso off gso off gro off ||
+            die "ethtool -K $2 tx/tso/gso/gro off failed in $1 (finding F22: lab veth offloads must be off)"
+    else
+        ethtool -K "$2" tx off tso off gso off gro off ||
+            die "ethtool -K $2 tx/tso/gso/gro off failed (finding F22: lab veth offloads must be off)"
+    fi
 }
 
 ns_exists() {
@@ -205,6 +237,20 @@ cmd_setup() {
     route "$NS_EDGE2" 192.168.50.0/24 via 10.10.2.1 dev wan-b metric 20
     route6 "$NS_EDGE2" fd00:50::/64 via fd00:a::1 dev wan-a metric 10
     route6 "$NS_EDGE2" fd00:50::/64 via fd00:b::1 dev wan-b metric 20
+
+    # Finding F22: no partial-checksum / GSO frames into
+    # AF-XDP. Every lab veth end, both sides, re-asserted
+    # on every setup run (idempotent convergence).
+    command -v ethtool >/dev/null 2>&1 ||
+        die "ethtool not found (needed to disable lab veth offloads, finding F22)"
+    for host_if in $HOST_IFS; do
+        offloads_off "" "$host_if"
+    done
+    offloads_off "$NS_CLIENT1" eth0
+    offloads_off "$NS_EDGE2" wan-a
+    offloads_off "$NS_EDGE2" wan-b
+    offloads_off "$NS_EDGE2" lan2
+    offloads_off "$NS_CLIENT2" eth0
 
     echo "phase6-netns: lab up (state: $STATE)"
     echo "  host veth ends (unaddressed, agent-owned): $HOST_IFS"

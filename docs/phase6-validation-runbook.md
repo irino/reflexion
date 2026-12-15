@@ -1580,7 +1580,30 @@ recorded objects and restores the prior state. It refuses to
 adopt pre-existing `p6-` objects it did not record, and it
 never operates on any interface outside its fixed `p6-`
 names — set `P6_MGMT_IF=<management-if>` if you want the
-refusal checked explicitly. Impairment and carrier control:
+refusal checked explicitly.
+
+**Lab veth offloads are off (finding F22).** `setup` disables
+tx checksum / TSO / GSO / GRO (`ethtool -K <if> tx off tso
+off gso off gro off`) on every lab veth end, host and
+namespace sides, re-asserted on every run, and fails loudly
+if it cannot. This is load-bearing, not cosmetic: a veth
+peer advertises checksum offload, so a namespace kernel
+emits TCP/UDP frames with a partial checksum
+(`CHECKSUM_PARTIAL` — the field holds only the
+pseudo-header sum) expecting the receiving side to complete
+it. The kernel plane understands that metadata, so P6-03c
+passed; the AF-XDP program takes the frame before the host
+stack sees it, VPP NAT44 incrementally updates the partial
+field as if it were a full checksum, and the far client
+drops the SYN (`cksum incorrect`, no SYN-ACK; ICMP, which
+has no pseudo-header, still passes — tranche 4). That is a
+lab artifact, not a product defect: on a real NIC the
+sender completes the checksum on the wire before AF-XDP
+receives the frame. Verify before AF-XDP traffic legs:
+`ethtool -k p6-lan1` (and the namespace ends) show
+tx-checksumming / TSO / GSO / GRO off, and capture the SYN
+at the far client with `tcpdump -vv` — the checksum must
+verify. Impairment and carrier control:
 
 ```sh
 sudo sh scripts/phase6-netns.sh netem wan-a delay400   # 400ms + 5% loss, peer egress
@@ -1611,6 +1634,25 @@ with the same `vpp_pci_devices` list if the playbook run
 does not. Snapshot before each plane switch (section 2);
 the namespace lab itself is recreated by `setup` after any
 reboot and needs no snapshot.
+
+**Recreated lab veths need a VPP restart (finding F23
+candidate).** AF_XDP sockets bind to the veth instances
+that existed when VPP started. If the lab is torn down and
+recreated (new veth instances, same names) while VPP keeps
+running, VPP stays bound to the deleted instances: applies
+keep returning success, the host netdevs are up, but no
+frame moves and `bpftool net list` shows no XDP program on
+the current veths (tranche 4). An Ansible re-run with
+`changed=0` does not restart VPP and does not heal this.
+So: after any lab teardown/recreate, restart VPP before
+the traffic legs, and confirm `bpftool net list` shows a
+driver XDP program on `p6-lan1` / `p6-wan-a` / `p6-wan-b`
+before applying. Whether the agent should detect this
+itself (apply-time XDP-attachment check) instead of relying
+on lab sequencing is an open decision recorded in the
+register (ED-02); until it is decided, this ordering rule
+is the guard, and a run that skipped it proves nothing
+about the data plane.
 
 **Interface-name resolution preflight.** Management
 configuration references the registered PCI `dev_id`s; the
