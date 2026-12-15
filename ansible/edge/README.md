@@ -6,7 +6,13 @@ by default in a **VM**; baremetal is an explicit opt-in
 pieces, in boot order:
 
 1. **VPP** from the FD.io packagecloud repository, with linux-cp for
-   the FRR -> kernel FIB -> VPP FIB route sync.
+   the FRR -> kernel FIB -> VPP FIB route sync. The rendered
+   `startup.conf` enables linux-cp address sync
+   (`linux-cp { lcp-sync }`, finding F21) on every VPP plane, so the
+   `vpp<N>` taps carry the VPP interfaces' addresses and routing
+   nexthops resolve; the agent also re-asserts `lcp lcp-sync on` at
+   the head of every apply/full sync, healing a VPP started without
+   that configuration.
 2. **The routing control plane**, selectable with
    `edge_control_plane` (see below): FRR by default, or zebra-rs.
    The dataplane (VPP + linux-cp) is identical either way.

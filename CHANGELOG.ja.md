@@ -529,6 +529,39 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Fixed
 
+- **linux-cp のアドレス同期（`lcp-sync`）が全 VPP
+  プレーンで有効になりました**（agent＋
+  `ansible/edge/`、パッチ115、Phase 6 第4弾の
+  発見事項 F21）：どこでも有効化されていなかった
+  ため、linux-cp の tap（`vpp<N>`）にアドレスが
+  無く、FRR 静的経路のネクストホップが解決せず、
+  経路は inactive のまま VPP FIB に決して入って
+  いませんでした（P6-03b/04b。第4弾で手動の
+  `lcp lcp-sync on` により経路・ping v4+v6・
+  NAT44・firewall が通ることを確認）。F18 に倣い
+  両層がそれぞれの半分を持ちます。描画される
+  `startup.conf` が3つの VPP プレーン全て（DPDK、
+  AF-XDP、ED-18a ハイブリッド。linux-cp ペアは
+  3プレーン全てで作成されます）に
+  `linux-cp { lcp-sync }` を持ち VPP 起動のたびに
+  効き、agent は VPP プレーンの適用／フル同期の
+  先頭で `lcp lcp-sync on` を再主張するので、その
+  設定なしに起動した VPP も次回同期で回復し、
+  黙って残り続けることはありません。ピン留め
+  VPP 27.02 には本体の同期スイッチのバイナリ API
+  メッセージが無く（あるのは
+  `lcp_sync_unnumbered_set` のみ）、再主張の手段は
+  CLI です。インタフェース名を指定せずホスト
+  netdev には触れず（管理インタフェース／
+  `tailscale0` は無関係）、再主張が拒否されれば
+  行を名指しして適用が失敗し、plan 状態は一切
+  適用されません。検証は agent の再主張／
+  プレーン限定／失敗テストと Ansible 描画
+  チェック（`scripts/test-af-xdp-ansible.sh`、
+  `scripts/test-af-packet-wan-ansible.sh`、VPP
+  3プレーン分）まで。ライブ確認は Phase 6 第5弾に
+  残り、登録簿の項目は閉じません。
+
 - **VXLAN トンネルのポートがピン留め VPP の
   アンダースコア構文になりました**（agent、
   パッチ114、Phase 6 第4弾の発見事項 F20）：

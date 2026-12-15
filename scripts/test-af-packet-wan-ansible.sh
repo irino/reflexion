@@ -110,6 +110,10 @@ check "startup.conf DPDK list is LAN only" \
   contains "$WORK/startup.conf" "dev 0000:03:00.0"
 check "startup.conf has no no-pci on the hybrid plane" \
   not_contains "$WORK/startup.conf" "no-pci"
+# F21: linux-cp address sync is enabled at provisioning
+# on every VPP plane (the agent re-asserts it per apply).
+check "startup.conf enables linux-cp lcp-sync (F21)" \
+  contains "$WORK/startup.conf" "lcp-sync"
 check "creation exec disables qdisc bypass with physical MAC" \
   contains "$WORK/af-packet-wan.conf" \
   "create host-interface name eth1 num-rx-queues 1 num-tx-queues 1 hw-addr 52:54:00:aa:bb:01 qdisc-bypass-disable"
@@ -139,6 +143,8 @@ check "vpp-dpdk startup.conf has no af_packet plugin" \
   not_contains "$WORK/startup-dpdk.conf" "af_packet_plugin"
 check "vpp-dpdk startup.conf has no af-packet exec" \
   not_contains "$WORK/startup-dpdk.conf" "af-packet-wan.conf"
+check "vpp-dpdk startup.conf enables linux-cp lcp-sync (F21)" \
+  contains "$WORK/startup-dpdk.conf" "lcp-sync"
 check "vpp-dpdk agent unit carries no WAN list" \
   not_contains "$WORK/reflexion-agent.service" \
   "REFLEXION_AF_PACKET_WAN_INTERFACES"

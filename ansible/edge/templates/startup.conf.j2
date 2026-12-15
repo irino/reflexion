@@ -61,6 +61,24 @@ dpdk {
 {% endif %}
 }
 
+linux-cp {
+  ## Finding F21: without lcp-sync the linux-cp taps
+  ## (vpp<N>) carry no addresses, so FRR nexthops never
+  ## resolve, static routes stay inactive and never
+  ## enter the VPP FIB (tranche 4, P6-03b/04b; a manual
+  ## `lcp lcp-sync on` made routes/ping/NAT44/fw pass).
+  ## Nothing enabled it anywhere. This section is the
+  ## provisioning layer -- it holds at every VPP start
+  ## on every VPP plane (DPDK, AF_XDP, the ED-18a
+  ## hybrid; linux-cp pairs are created on all three)
+  ## -- and the agent re-asserts `lcp lcp-sync on` at
+  ## the head of every apply/full sync, so a VPP
+  ## started without this configuration (or an operator
+  ## `lcp-sync off`) heals on the next sync instead of
+  ## silently persisting (the F18 two-layer pattern).
+  lcp-sync
+}
+
 plugins {
   ## Route sync FRR -> kernel FIB -> VPP FIB (design section on
   ## linux-cp). The agent's `lcp create` lines assume these.

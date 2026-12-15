@@ -891,6 +891,66 @@ disposition waits for validation under D8). Count stays
   AF-XDP tunnel leg P6-05b (ported VXLAN creation
   and tunnel traffic, with re-apply) is
   re-validated live in tranche 5.
+- Finding F21 (Phase 6 tranche 4, 2026-12-15: the
+  linux-cp taps vpp0/vpp1 carried no addresses
+  because `lcp-sync` was enabled nowhere — not in
+  Ansible, not in the agent — so FRR showed
+  `192.168.60.0/24 via 10.10.1.2, vpp0 inactive`,
+  static routes never reached the kernel/VPP FIB,
+  and the AF-XDP legs P6-03b/04b could not forward;
+  the diagnostic manual `vppctl lcp lcp-sync on`
+  put addresses on the taps and routes, ping
+  v4/v6, NAT44 ICMP rewrite and firewall deny all
+  worked — a workaround, not a pass; masked until
+  tranche 4 by F16/F17) is fixed in code by
+  patch 115 — both layers, mirroring F18: Ansible
+  renders `linux-cp { lcp-sync }` into
+  startup.conf for all three VPP planes (DPDK,
+  AF-XDP, the ED-18a hybrid; `lcp create` pairs
+  and FRR/zebra-rs nexthop resolution through the
+  taps exist on all three, so the fix is not
+  AF-XDP-scoped), holding at every VPP start, and
+  the agent re-asserts `lcp lcp-sync on` at the
+  head of every apply/full sync on a VPP plane,
+  before anything is programmed, so a VPP started
+  without that configuration (older startup.conf,
+  manual start, operator `lcp-sync off`) heals on
+  the next sync — the hole an Ansible-only fix
+  would leave, of the same shape as F19. Mechanism
+  choice: the pinned VPP 27.02 binary API has no
+  message for the main sync switch (only
+  `lcp_sync_unnumbered_set` in lcp.api.json), so
+  the CLI is the re-assert path, run through the
+  agent's existing `exec_vpp_cli` error-marker
+  handling; enabling an already-enabled sync is a
+  plain setter in the pinned plugin, so the
+  re-assert is idempotent and unconditional, names
+  no interface, and touches no host netdev (the
+  management interface and `tailscale0` are never
+  involved); a rejected re-assert fails the apply
+  naming F21 and the line, with no plan state
+  applied. Kernel/cradle plans issue no such
+  command. Verified by agent tests (re-assert on
+  all three VPP planes incl. re-apply and ordering
+  before the plan's `lcp create`, kernel/cradle
+  scoping, failure applies nothing) and the
+  Ansible rendering checks
+  (`scripts/test-af-xdp-ansible.sh` and
+  `scripts/test-af-packet-wan-ansible.sh` render
+  startup.conf for the AF-XDP, DPDK and hybrid
+  planes and require `lcp-sync`). The pinned-tree
+  probe limit is recorded honestly: the extracted
+  tree's linux_cp plugin cannot load in this VM
+  (libnl absent), so the startup.conf section and
+  repeat-`on` idempotence could not be probed
+  locally; the section/keyword are present in the
+  pinned liblcp config function and the CLI form
+  is the one proven live in tranche 4. No
+  sub-entry pass is recorded here and the open
+  count stays 21: the AF-XDP legs P6-03b/04b
+  (forwarding/NAT/firewall and IPv6 without the
+  manual lcp-sync workaround, with re-apply) are
+  re-validated live in tranche 5.
 - Confidence: high for a–g; ED-02h = needs coordinator check (how much of the 2026-12-05 run closes it).
 
 ### ED-04 — zebra-rs targets: only a static route ever verified live (the one-document apply + readback is implemented)

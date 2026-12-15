@@ -5223,6 +5223,56 @@ impl RealTarget {
         }
     }
 
+    /// linux-cp address-sync re-assert (finding F21),
+    /// run at the head of every apply on every VPP
+    /// plane (DPDK, AF_XDP, the ED-18a hybrid — the
+    /// agent creates `lcp create` pairs on all three,
+    /// and FRR/zebra-rs nexthops resolve through the
+    /// taps on all three). Tranche 4: nothing anywhere
+    /// enabled `lcp-sync`, so the taps (`vpp0`/`vpp1`)
+    /// carried no addresses, FRR static routes stayed
+    /// inactive (`via 10.10.1.2, vpp0 inactive`) and
+    /// never entered the kernel/VPP FIB (P6-03b/04b);
+    /// a manual `lcp lcp-sync on` put the addresses on
+    /// the taps and routes/ping v4+v6/NAT44/firewall
+    /// all passed. Ansible owns provisioning: the
+    /// rendered startup.conf carries
+    /// `linux-cp { lcp-sync }`, which holds at every
+    /// VPP start. The agent owns the runtime, mirroring
+    /// the F18 two-layer pattern: `lcp lcp-sync on` is
+    /// re-asserted before anything is programmed, so a
+    /// VPP started without that configuration — an
+    /// older startup.conf, a manual start, an operator
+    /// `lcp-sync off` — heals on the next apply/full
+    /// sync instead of silently persisting behind
+    /// successful syncs (the F19 hole an Ansible-only
+    /// fix would leave). There is no binary-API message
+    /// for the main sync switch in the pinned VPP
+    /// 27.02 (only `lcp_sync_unnumbered_set`); the CLI
+    /// is the mechanism, run through the same
+    /// `exec_vpp_cli` path as the plan's lines, so a
+    /// rejected command (plugin not loaded) fails the
+    /// apply naming the line, with no plan state
+    /// applied. Enabling an already-enabled sync is a
+    /// plain setter in the pinned plugin, so the
+    /// re-assert is idempotent and unconditional; it
+    /// names no interface and touches no host netdev —
+    /// the management interface and `tailscale0` are
+    /// never involved. Kernel/cradle plans issue no
+    /// such command.
+    fn lcp_sync_on(&mut self, plan: &EdgePlan) -> Result<(), String> {
+        if !plan.dataplane.uses_vpp() {
+            return Ok(());
+        }
+        self.exec_vpp_cli(&["lcp lcp-sync on".to_string()])
+            .map_err(|err| {
+                format!(
+                    "linux-cp lcp-sync re-assert failed (finding F21; \
+                     no plan state applied): {err}"
+                )
+            })
+    }
+
     /// The ED-18a af-packet pre-flight (step 2, design
     /// sections 4.3 and 5), run before anything is
     /// programmed or retracted — the patch 87 plugin
@@ -5664,6 +5714,17 @@ impl RealTarget {
         // about kernel seg6-encap routes linux-cp cannot
         // convert into VPP; never a silent drop.
         self.seg6_preflight(plan, &retract);
+        // linux-cp address-sync re-assert (finding
+        // F21), after the pre-flights (their refusals
+        // issue no VPP command at all) and before
+        // anything is programmed or retracted: on
+        // every VPP plane the taps must carry the VPP
+        // interfaces' addresses or FRR nexthops never
+        // resolve and static routes never reach the
+        // VPP FIB. Ansible renders
+        // `linux-cp { lcp-sync }` into startup.conf;
+        // this heals a VPP started without it.
+        self.lcp_sync_on(plan)?;
         // Retraction first, routing before devices (F5):
         // a route whose nexthop device is about to be
         // deleted must leave the RIB first, or it
@@ -6236,16 +6297,20 @@ mod tests {
         };
         target.apply_full(&plan).unwrap();
         let calls = runner.calls();
-        assert_eq!(calls.len(), 2, "{calls:?}");
-        assert!(calls[0]
-            .0
-            .join(" ")
-            .contains("create loopback interface instance 0"));
+        // The F21 lcp-sync re-assert heads every VPP
+        // apply; the plan's lines follow, one
+        // invocation per line, in order.
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        assert!(calls[0].0.join(" ").contains("lcp lcp-sync on"));
         assert!(calls[1]
             .0
             .join(" ")
+            .contains("create loopback interface instance 0"));
+        assert!(calls[2]
+            .0
+            .join(" ")
             .contains("set interface state loop0 up"));
-        assert!(calls[0].0.join(" ").contains("/run/vpp/cli.sock"));
+        assert!(calls[1].0.join(" ").contains("/run/vpp/cli.sock"));
     }
 
     #[test]
@@ -8968,6 +9033,127 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
         );
         target.apply_full(&EdgePlan::default()).unwrap();
         assert_eq!(runner.calls_matching("ip link set"), 0);
+    }
+
+    // -- F21: linux-cp lcp-sync re-assert --
+
+    #[test]
+    fn vpp_apply_reasserts_lcp_sync_on_every_vpp_plane() {
+        // Tranche 4 (F21): nothing enabled lcp-sync, so
+        // the linux-cp taps carried no addresses and FRR
+        // static routes stayed inactive (P6-03b/04b).
+        // Every apply on every VPP plane now re-asserts
+        // `lcp lcp-sync on` — idempotently, so a
+        // re-apply re-asserts — before the plan's own
+        // CLI lines, and never touches a host netdev.
+        for dataplane in [
+            DataPlane::VppDpdk,
+            DataPlane::VppAfXdp,
+            DataPlane::VppDpdkAfPacketWan,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let runner = if dataplane == DataPlane::VppDpdkAfPacketWan {
+                SharedRunner(Arc::new(Mutex::new(af_packet_runner())))
+            } else {
+                SharedRunner::default()
+            };
+            let cfg = if dataplane == DataPlane::VppAfXdp {
+                af_xdp_cfg(dir.path(), &["p6-lan1"])
+            } else if dataplane == DataPlane::VppDpdkAfPacketWan {
+                af_packet_cfg(dir.path())
+            } else {
+                cfg_for(dir.path())
+            };
+            let ops: Box<dyn VppApiOps> = if dataplane == DataPlane::VppDpdkAfPacketWan {
+                Box::new(af_packet_ops())
+            } else {
+                Box::new(FakeVppApiOps::default())
+            };
+            let mut target =
+                make_target_with_cfg(dir.path(), Box::new(runner.clone()), ops, dataplane, cfg);
+            let plan = if dataplane == DataPlane::VppDpdkAfPacketWan {
+                af_packet_plan()
+            } else {
+                EdgePlan {
+                    dataplane,
+                    vpp_cli: vec!["lcp create loop0 host-if vpp0".to_string()],
+                    ..Default::default()
+                }
+            };
+            target.apply_full(&plan).unwrap();
+            target.apply_full(&plan).unwrap();
+            assert_eq!(
+                runner.calls_matching("lcp lcp-sync on"),
+                2,
+                "{dataplane:?} re-asserts on every apply"
+            );
+            // The re-assert precedes the plan's own
+            // lcp create, so the tap is born synced.
+            let calls: Vec<String> = runner
+                .calls()
+                .iter()
+                .map(|(argv, _)| argv.join(" "))
+                .collect();
+            if dataplane != DataPlane::VppDpdkAfPacketWan {
+                let sync_at = calls
+                    .iter()
+                    .position(|call| call.contains("lcp lcp-sync on"))
+                    .unwrap();
+                let create_at = calls
+                    .iter()
+                    .position(|call| call.contains("lcp create loop0"))
+                    .unwrap();
+                assert!(sync_at < create_at, "{dataplane:?}: {calls:?}");
+            }
+            assert_eq!(runner.calls_matching("enp0s17"), 0);
+            assert_eq!(runner.calls_matching("tailscale0"), 0);
+        }
+    }
+
+    #[test]
+    fn lcp_sync_is_scoped_to_vpp_planes_and_failure_applies_nothing() {
+        // Kernel/cradle plans issue no lcp command.
+        for dataplane in [DataPlane::Kernel, DataPlane::Cradle] {
+            let dir = tempfile::tempdir().unwrap();
+            let runner = SharedRunner::default();
+            let mut target = make_target_with_cfg(
+                dir.path(),
+                Box::new(runner.clone()),
+                Box::new(FakeVppApiOps::default()),
+                dataplane,
+                cfg_for(dir.path()),
+            );
+            let plan = EdgePlan {
+                dataplane,
+                ..Default::default()
+            };
+            target.apply_full(&plan).unwrap();
+            assert_eq!(runner.calls_matching("lcp lcp-sync"), 0, "{dataplane:?}");
+        }
+
+        // A rejected re-assert (linux_cp plugin not
+        // loaded) fails the apply naming F21 and the
+        // line, and no plan state is applied.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner::default();
+        runner.fail_on("lcp lcp-sync on");
+        let mut target = make_target_with_cfg(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::VppDpdk,
+            cfg_for(dir.path()),
+        );
+        let plan = EdgePlan {
+            dataplane: DataPlane::VppDpdk,
+            vpp_cli: vec!["lcp create loop0 host-if vpp0".to_string()],
+            ..Default::default()
+        };
+        let err = target.apply_full(&plan).unwrap_err();
+        assert!(err.contains("F21"), "{err}");
+        assert!(err.contains("lcp lcp-sync on"), "{err}");
+        assert_eq!(runner.calls_matching("lcp create"), 0);
+        assert!(!dir.path().join("plan-current.txt").exists());
     }
 
     #[test]

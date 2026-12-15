@@ -561,6 +561,38 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **linux-cp address sync (`lcp-sync`) is enabled on
+  every VPP plane** (agent + `ansible/edge/`, patch
+  115, Phase 6 tranche-4 finding F21): nothing
+  anywhere enabled it, so the linux-cp taps
+  (`vpp<N>`) carried no addresses, FRR static-route
+  nexthops never resolved, and the routes stayed
+  inactive and never entered the VPP FIB
+  (P6-03b/04b; a manual `lcp lcp-sync on` in
+  tranche 4 made routes/ping v4+v6/NAT44/firewall
+  pass). Both layers now own their half, mirroring
+  F18: the rendered `startup.conf` carries
+  `linux-cp { lcp-sync }` for all three VPP planes
+  (DPDK, AF_XDP, the ED-18a hybrid — linux-cp pairs
+  are created on all three), holding at every VPP
+  start, and the agent re-asserts `lcp lcp-sync on`
+  at the head of every apply/full sync on a VPP
+  plane, so a VPP started without that configuration
+  heals on the next sync instead of silently
+  persisting. There is no binary-API message for the
+  main sync switch in the pinned VPP 27.02 (only
+  `lcp_sync_unnumbered_set`), so the CLI is the
+  re-assert mechanism; it names no interface and
+  touches no host netdev (management/`tailscale0`
+  are never involved), and a rejected re-assert
+  fails the apply naming the line with no plan state
+  applied. Verified by agent re-assert/scoping/
+  failure tests and the Ansible rendering checks
+  (`scripts/test-af-xdp-ansible.sh`,
+  `scripts/test-af-packet-wan-ansible.sh`, all three
+  VPP planes); live confirmation remains Phase 6
+  tranche 5 and no register item closes.
+
 - **VXLAN tunnel ports use the pinned VPP underscore
   syntax** (agent, patch 114, Phase 6 tranche-4
   finding F20): the converter rendered

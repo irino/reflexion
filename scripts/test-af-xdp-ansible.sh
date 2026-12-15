@@ -75,9 +75,17 @@ cat > "$WORK/render.yml" <<EOF
         src: "$PWD/ansible/edge/templates/reflexion-agent.service.j2"
         dest: "$WORK/reflexion-agent.service"
         mode: "0644"
+    - ansible.builtin.template:
+        src: "$PWD/ansible/edge/templates/startup.conf.j2"
+        dest: "$WORK/startup.conf"
+        mode: "0644"
 EOF
 check "variant rendering playbook runs" \
   "$ANSIBLE_PLAYBOOK" -i localhost, "$WORK/render.yml"
+# F21: linux-cp address sync is enabled at provisioning
+# on every VPP plane (the agent re-asserts it per apply).
+check "startup.conf enables linux-cp lcp-sync (F21)" \
+  contains "$WORK/startup.conf" "lcp-sync"
 check "host prep script carries exactly the listed netdevs" \
   contains "$WORK/reflexion-af-xdp" "IFACES=(p6-lan1 p6-wan-a)"
 check "host prep script carries the management exclusion" \
