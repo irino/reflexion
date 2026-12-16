@@ -511,6 +511,19 @@ no code, no behaviour change, no sub-entry pass recorded
 the P6-22b audit, a.3-a.5 are Phase 6, and the ED-18b
 disposition waits for validation under D8). Count stays
 21 parents.
+Patch 121 (2026-12-16) reflects the Phase 6 tranche 1-7
+results (2026-12-13 to 2026-12-16, single-VM netns
+variant) into ED-02 and the compatibility matrix: the
+convergence legs P6-01a/b/c and the kernel/AF-XDP
+forwarding, IPv6 and tunnel legs P6-03b/c, P6-04b/c,
+P6-05b/c/d passed cleanly in their final tranches, and
+P6-02a is partial (binding and reboot persistence
+proven, link criterion unmet in the lab). No parent
+closes: ED-02a.1/a.2 still lack their LAN-NAT, QoS and
+IKEv2 legs, the DPDK traffic legs need a multi-VM or
+hardware topology, and the cradle, multilink,
+zebra-rs, applications and managed-both-ends legs were
+not run. Count stays 21 parents.
 
 ---
 
@@ -580,8 +593,11 @@ disposition waits for validation under D8). Count stays
 ## Edge and dataplane
 
 ### ED-02 — Real-traffic / real-VM validation (Phase 6) — the umbrella open item ★ core item
-- Missing, as sub-items (all need a real VM/hardware, most need a LAN peer the current VM lacks —
-  its LAN NIC is an internal network with no counterpart, link down). Patch 83 sub-numbering:
+- Partially validated (patch 121 reflection of tranches 1-7, 2026-12-13 to 2026-12-16,
+  single-VM netns variant: clients/peer as namespaces in the maintainer's VirtualBox VM,
+  virtio/veth medium, management workflow throughout). The legs actually run and their final
+  verdicts are recorded per sub-entry below and in the tranche summary at the end of this
+  entry; everything not named there was not run and remains missing. Patch 83 sub-numbering:
   ED-02a–ED-02i are the topical sub-items that already existed (ED-02i is new — the applications
   legs were assigned to ED-02 by the runbook but appeared in no sub-item); beneath each, dotted
   sub-entries are the required variants, in the fixed plane order **.1 kernel, .2 VPP+AF-XDP,
@@ -589,7 +605,10 @@ disposition waits for validation under D8). Count stays
   dotted sub-entry below has passed (N/A entries excepted, with their reasons). Passing the
   kernel path does not pass the DPDK/VPP path, or vice versa; the single-VM netns variant can
   pass .1/.2 sub-entries (medium recorded) but never .3, ED-02a.5, ED-02c.2 or ML-04a.
-  - ED-02a End-to-end traffic through the edge — never observed. Each variant requires the
+  - ED-02a End-to-end traffic through the edge — forwarding/NAT/firewall, IPv6 and tunnel
+    traffic now observed on the kernel and VPP+AF-XDP variants (below); the LAN-NAT, QoS and
+    IKEv2 legs of the topical set have not run on any variant, so no ED-02a sub-entry passes
+    yet. Each variant requires the
     full topical set in that variant's form: forwarding, NAT (masquerade), firewall deny/restore,
     IPv6 forwarding, tunnels, LAN-NAT 1:1, QoS form, IKEv2 form (see runbook P6-03–P6-07,
     P6-12, P6-13). Previously the coverage map closed ED-02a on P6-03/04/05/12 alone, silently
@@ -597,15 +616,26 @@ disposition waits for validation under D8). Count stays
     AF-XDP or cradle variant at all.
     - ED-02a.1 kernel (nftables NAT/firewall/LAN-NAT, VXLAN and GRE+xfrm tunnels, tc HTB QoS,
       strongSwan IKEv2 — PSK and certificate forms are separate runbook sub-entries P6-13a/b,
-      both required).
+      both required). **Partial**: P6-03c (forwarding/NAT/firewall), P6-04c (IPv6) and
+      P6-05c/d (VXLAN, GRE+xfrm tunnels) PASS, tranche 3 (2026-12-14), no workarounds.
+      Remaining: LAN-NAT 1:1 (P6-06c), tc HTB QoS (P6-07c/P6-12c), strongSwan IKEv2 PSK and
+      certificate (P6-13a/b).
     - ED-02a.2 VPP+AF-XDP (VPP NAT/firewall, LAN-NAT plugin, QoS applied subset, VPP ikev2).
-    - ED-02a.3 VPP+DPDK (same VPP forms on the DPDK attachment).
+      **Partial**: P6-03b (forwarding/NAT/firewall) and P6-04b (IPv6) PASS, tranche 5
+      (2026-12-15); P6-05b (ported VXLAN tunnel, create/traffic/delete/re-apply, default-MSS
+      both directions) PASS, tranche 7 (2026-12-16). Remaining: LAN-NAT plugin (P6-06b),
+      QoS applied subset (P6-07b), VPP ikev2 (P6-13e).
+    - ED-02a.3 VPP+DPDK (same VPP forms on the DPDK attachment). **Not run**: convergence
+      (P6-01a) and binding (P6-02a, partial) only; the traffic legs P6-03a/04a/05a and the
+      LAN-NAT/QoS/IKEv2 legs P6-06a/07a/13d need a multi-VM or hardware topology — the
+      single-VM netns variant cannot pass them.
     - ED-02a.4 cradle (native bridge forwarding; tunnels/firewall/LAN-NAT in the disclosed
       kernel-hybrid form; tc HTB QoS; strongSwan IKEv2). The runbook previously made the
       cradle run an optional smoke that closed nothing; it is now a required variant.
+      **Not run** in tranches 1-7.
     - ED-02a.5 managed-both-ends shape: two registered reflexion edges applying mirrored
       configuration from one backend (tunnel both ends, per-edge policy direction). The
-      single-VM variant's plain-Linux peer cannot pass this sub-entry.
+      single-VM variant's plain-Linux peer cannot pass this sub-entry. **Not run**.
   - ED-02b Multilink under traffic: per-packet counters moving, enforcement direction, fallback
     under traffic, quality-driven re-selection, carrier-down failover. Sandbox traffic injection
     was blocked (tap `TUNSETIFF` not permitted; packet-generator stream syntax rejected on both
@@ -620,15 +650,25 @@ disposition waits for validation under D8). Count stays
       since ED-08a/b are implemented; previously N/A while no steering form existed.
   - ED-02c DPDK PMD binding: `dpdk_mode=vm-nic` (vfio-pci whitelist). The previous wording
     ("on a real/VM NIC") let either medium close it.
-    - ED-02c.1 binding on VM (virtio) NICs, surviving reboot.
+    - ED-02c.1 binding on VM (virtio) NICs, surviving reboot. **Partial** (P6-02a, tranche 2,
+      2026-12-14): both data NICs vfio-pci before and after reboot, hugepages present,
+      management NIC on its kernel driver, agent reconnected unaided — but the
+      "interfaces up with link" criterion was not met (lab NICs report link down,
+      VirtualBox carrier), so the sub-entry does not pass.
     - ED-02c.2 binding on physical NICs (mirrors OP-08b; PMD, IOMMU grouping, hugepages).
+      **Not run** (no physical NIC/baremetal host).
   - ED-02d FRR live application: generated FRR text applied via vtysh to a *running* FRR and read
     back (in-sandbox only `vtysh -C` syntax acceptance was reached; daemons couldn't run under
     the sandbox's capability limits). Mirrors ED-14a/b/c.
     - ED-02d.1 FRR with kernel FIB (adjacency/session, routes installed, change convergence,
-      `get-bgp-status` FRR form returning live data).
-    - ED-02d.2 FRR + VPP+AF-XDP (routes visible in VPP via linux-cp).
-    - ED-02d.3 FRR + VPP+DPDK (linux-cp leg on the DPDK attachment).
+      `get-bgp-status` FRR form returning live data). **Partial evidence, not passed**:
+      tranches 2-3 installed managed static routes (incl. tunnel routes via fwvx1/fwg1) in
+      the running FRR and kernel FIB through the management workflow, but the P6-11 topical
+      set (OSPF/BGP/prefix/policy readback, `get-bgp-status` live data) was not run.
+    - ED-02d.2 FRR + VPP+AF-XDP (routes visible in VPP via linux-cp). **Partial evidence,
+      not passed**: tranches 5-7 showed addressed linux-cp taps and managed routes in the
+      VPP FIB with no manual lcp-sync; the P6-11b topical set was not run.
+    - ED-02d.3 FRR + VPP+DPDK (linux-cp leg on the DPDK attachment). **Not run**.
     - ED-02d.4 FRR + cradle — **N/A, with reason**: cradle requires zebra-rs.
   - ED-02e `FRR_NAME_PREFIX` on hardware: the constant `"flexiwan"` (from the original's
     `frr.config_prefix`) is assumed, not confirmed on a real device. No variant split: the
@@ -646,8 +686,14 @@ disposition waits for validation under D8). Count stays
     (see Appendix note) and the dataplane-traffic parts above remain undone. Convergence on one
     plane selection does not prove another selection's playbook path:
     - ED-02h.1 FRR + VPP+DPDK selection (the 2026-12-05 form; re-run on the current tree).
-    - ED-02h.2 kernel selection. ED-02h.3 VPP+AF-XDP selection.
+      **Passed** (P6-01a, tranche 3, 2026-12-14: normal run, plugin install + load
+      verification ok, second run changed=0).
+    - ED-02h.2 kernel selection. **Passed** (P6-01b, tranche 3: normal run, plane
+      exclusivity stopped/disabled VPP and the vfio-bind unit, second run changed=0).
+    - ED-02h.3 VPP+AF-XDP selection. **Passed** (P6-01c, tranche 3: normal run, second run
+      changed=0; re-confirmed by the normal runs of tranches 4-7).
     - ED-02h.4 zebra-rs + cradle selection (zebra-rs/cradle-rs install and convergence).
+      **Not run** in tranches 1-7.
     Teardown convergence is OP-04a/b, not ED-02h.
   - ED-02i Applications live start (new in patch 83; runbook P6-17/P6-18 assigned these legs to
     ED-02 with no sub-item to close against).
@@ -1272,7 +1318,35 @@ disposition waits for validation under D8). Count stays
   P6-05b (forward default-MSS iperf3 completion,
   DF large-ping PTB-or-pass, delete/re-apply) is
   re-validated in tranche 7.
-- Confidence: high for a–g; ED-02h = needs coordinator check (how much of the 2026-12-05 run closes it).
+- Tranche 1-7 reflection (patch 121, 2026-12-16). Medium for every verdict below: the
+  single-VM netns variant (runbook section 12) on the maintainer's VirtualBox VM, Ubuntu
+  26.04, virtio management NIC plus veth lab interfaces, FRR control plane, management
+  workflow (backend apply) throughout; evidence in the maintainer-side tranche records
+  (`phase6-results-2026-12-13.md`, `phase6-results-tranche2..7-*.md` with evidence
+  directories). Final verdicts, clean pass cited where an early tranche passed only with a
+  workaround: P6-01a/b/c convergence PASS (tranche 3); P6-02a PARTIAL — binding and reboot
+  persistence proven, link criterion unmet in the lab (tranche 2); P6-03c/04c/05c/05d kernel
+  PASS (tranche 3); P6-03b/04b AF-XDP PASS (tranche 5); P6-05b AF-XDP tunnel PASS
+  (tranche 7). Not run: every DPDK traffic leg (P6-03a/04a/05a, multi-VM/hardware), cradle
+  legs, multilink legs (P6-08/09), LAN-NAT (P6-06), QoS (P6-07), FRR topical set (P6-11,
+  incl. ED-02e), kernel QoS/multilink/quality legs (P6-12c/d/f), IKEv2 (P6-13), zebra-rs
+  apt/readback (P6-14/15), traces (P6-16), applications (P6-17/18), managed-both-ends
+  (P6-05f). The single-VM legs that were in scope are complete; ED-02 stays open on the
+  legs above, and no parent closes.
+- Defect history F1-F25, final state at patch 121: F1-F21 and F24/F25 are fixed in code
+  (patches 84-120 as recorded above) and confirmed live in the tranche that re-ran their
+  leg — F1/F3/F4/F5/F7/F8/F11 by the kernel management-workflow legs (tranche 3), F2 by
+  P6-02a binding/persistence (link criterion excepted), F6/F12/F13 by normal Ansible runs
+  (tranche 3), F9 by the GRE+xfrm workflow leg, F10 by the live token rotation executed in
+  tranche 2 (the tranche-1 exposed token superseded), F14/F15/F16 in tranche 3, F17/F18 in
+  tranche 4, F19/F20/F21 and the patch-118 argument shapes in tranche 5, F24 in tranche 6,
+  F25 in tranche 7. F22 is a lab artifact (veth checksum offload), not a product defect;
+  the lab fix (patch 117) was confirmed live in tranche 5. Still open, deliberately not
+  closed by this reflection: F23 (apply success over a dead data plane — decision options
+  (a) detect, (b) heal, (c) lab sequencing, recorded above; (c) is the current guard) and
+  the multilink convergence-after-VPP-restart item from the F19 audit (high severity,
+  needs its own design; see the F19 finding above).
+- Confidence: high for a–g; ED-02h.1-h.3 passed as recorded above, ED-02h.4 not run.
 
 ### ED-04 — zebra-rs targets: only a static route ever verified live (the one-document apply + readback is implemented)
 - Missing: Only the live half. Live verification to date covers only a static-route YAML;
@@ -1381,7 +1455,10 @@ disposition waits for validation under D8). Count stays
   VPP and its vfio bind unit, and each control-plane selection stops/disables the other
   daemon.
 - Still missing: live verification of (1) and (2) on the VM/hardware (ED-09a/b), and a
-  design for any future verb-level SRv6 requirement (ED-09c).
+  design for any future verb-level SRv6 requirement (ED-09c). Tranche note (patch 121):
+  plane-switch exclusivity was observed live for the kernel selection (tranches 2-3:
+  VPP and the vfio-bind unit stopped/disabled), which is partial evidence toward ED-09b's
+  mechanism only — the cradle-tee half was not run, so ED-09b does not pass.
 - Evidence: PLAN §5.33 user decision "deferred on the premise that SRv6 is not used";
   phase5-design §1, §10, §12.4; `phase5-frr-vpp-sync-findings.md` item 1.
 - Why deferred: (1) is a VPP-plane verification question; (2) has no requirement behind it.
@@ -1414,6 +1491,11 @@ disposition waits for validation under D8). Count stays
   the DPDK attachment). FRR + cradle is N/A: cradle requires
   zebra-rs. A kernel-FIB-only pass (the single-VM variant's
   standalone leg) passes ED-14a only.
+- Tranche 1-7 note (patch 121): the running FRR on the VM accepted and installed managed
+  static routes through the management workflow on the kernel plane (tranches 2-3, incl.
+  tunnel routes) and, via linux-cp, into the VPP FIB on AF-XDP (tranches 5-7). Partial
+  evidence for ED-14a/b only; the P6-11 topical set (OSPF+static apply with readback,
+  prefix/policy, `get-bgp-status` live data) was not run, so no ED-14 sub-entry passes.
 - Confidence: needs coordinator check.
 
 ---

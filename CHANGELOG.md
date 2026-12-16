@@ -53,6 +53,20 @@ has not happened yet (open item ED-02). See
 [docs/compatibility.md](docs/compatibility.md) for the matrix form of
 this state and `docs/open-items.md` for everything still open.
 
+### Changed
+
+- **Phase 6 tranche 1-7 results reflected** (patch 121, open
+  item ED-02): documentation only. The register and the
+  compatibility matrix now record the single-VM netns results
+  (2026-12-13 to 2026-12-16): convergence P6-01a/b/c and the
+  kernel/AF-XDP forwarding, IPv6 and tunnel legs P6-03b/c,
+  P6-04b/c, P6-05b/c/d passed; P6-02a is partial (binding and
+  reboot persistence, link criterion unmet in the lab). No
+  parent item closes (21 remain): DPDK traffic needs a
+  multi-VM or hardware topology, and the cradle, multilink,
+  LAN-NAT, QoS, IKEv2, zebra-rs, applications and
+  managed-both-ends legs were not run.
+
 ### Added
 
 - **ED-18a hybrid data plane, step 5: docs + runbook**

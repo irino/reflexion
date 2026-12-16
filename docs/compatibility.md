@@ -9,13 +9,19 @@ this repository (a design document, a verification note, the
 open-items register); where verification is pending, the matrix says
 so instead of upgrading the claim.
 
-Status at this writing (2026-12-11): **pre-release**. No reflexion
+Status at this writing (2026-12-16): **pre-release**. No reflexion
 release has been cut or tagged; the tree carries version `0.1.0`.
 The management plane and the agent's control paths are exercised
-live; edge forwarding under real traffic has never been observed
-(Phase 6, open item ED-02). The full list of what is open is
-[open-items.md](open-items.md); this document is the user-facing
-summary of it.
+live, and edge forwarding under traffic has now been observed on
+the kernel and VPP+AF-XDP planes in the single-VM netns variant
+of Phase 6 (tranches 1-7, 2026-12-13 to 2026-12-16: forwarding,
+NAT, firewall, IPv6 and tunnels through the management workflow;
+see the verification boundary below for the exact scope). The
+DPDK traffic legs, cradle, multilink-under-traffic, LAN-NAT,
+QoS and IKEv2 legs remain unverified (open item ED-02), so no
+data plane is production-verified. The full list of what is open
+is [open-items.md](open-items.md); this document is the
+user-facing summary of it.
 
 ## Versioning
 
@@ -99,14 +105,14 @@ corrected against its measured behaviour
 |---|---|---|
 | Northbound REST API | All 155 golden-master operations implemented, including undocumented behaviour (login route, `Refresh-JWT` header, `APIKEY` alone = 401). The backend's generated OpenAPI has 157 operations; the two extra are the reflexion device-channel operations, and every shape deviation from the golden master is recorded with a reason in `backend/openapi-deviations.yaml` and diffed in CI. | Contract tests against the golden master; frontend↔backend acceptance run; live captcha with real Turnstile keys not yet performed (BE-01). |
 | Device protocol (agent ↔ backend) | Registration, WebSocket channel, job vocabulary, `sync-device` request sets, zlib+base64 response format with chunking — the fork's shapes, protocol version presented as `6.5.1`. | Live interop both ways that have been run: the reflexion agent against the aikonlee Node backend, and the reflexion agent against the reflexion backend on the maintainer's VM (registration, connection, apply). The **original flexiEdge agent against the reflexion backend has not been run** and is not claimed. |
-| Edge configuration semantics | Request sets translate to the same constructs the original agent produces, with the plane-specific renderings below. Conscious deviations are recorded in the design documents and summarised under [Known limitations](#known-limitations). | Translator fixtures and plan-shape tests; generated FRR text syntax-accepted by `vtysh -C`; live apply-and-readback on a running FRR not yet recorded (ED-14). |
+| Edge configuration semantics | Request sets translate to the same constructs the original agent produces, with the plane-specific renderings below. Conscious deviations are recorded in the design documents and summarised under [Known limitations](#known-limitations). | Translator fixtures and plan-shape tests; generated FRR text syntax-accepted by `vtysh -C`; management-workflow applies installed managed routes in the running FRR (kernel FIB, and into the VPP FIB via linux-cp on AF-XDP) in Phase 6 tranches 2-7, but the FRR topical readback set is not yet recorded (ED-14). |
 | Management UX | Resource surface, per-field editors and the three dashboards cover the original's management screens; the agent's local Web UI reproduces the original's screens. The world map is a coordinate plot without a coastline dataset (stated in the UI). | Frontend host tests and wasm build; desktop compile-verified in CI only; no screenshot set yet (PP-09), no mobile target (FE-01). |
 
 ## Supported platform
 
 | Component | Platform | Notes |
 |---|---|---|
-| Edge host | **Ubuntu 26.04** | A requirement, not a preference (PP-02): the Edge Ansible asserts it, and the VPP/FRR packaging below is the 26.04 packaging. The first live run was on a VirtualBox VM (2026-12-05) and the VM shape is the validated one; baremetal is an explicit opt-in (`edge_target: baremetal`) with management-interface protection checks and an install guide, supported by design with validation pending the first real host (OP-08, narrowed). |
+| Edge host | **Ubuntu 26.04** | A requirement, not a preference (PP-02): the Edge Ansible asserts it, and the VPP/FRR packaging below is the 26.04 packaging. The validated shape is the VirtualBox VM (first live run 2026-12-05; Phase 6 tranches 1-7 on the same VM, single-VM netns variant with veth lab interfaces — not physical NICs); baremetal is an explicit opt-in (`edge_target: baremetal`) with management-interface protection checks and an install guide, supported by design with validation pending the first real host (OP-08, narrowed). |
 | Management backend | Linux; PostgreSQL or embedded SQLite | Runs from the management Ansible or as a single binary with the SQLite store. No PostgreSQL major-version floor is declared yet — the playbook installs the distribution's `postgresql` package, or takes an external database URL. SQLite standalone operation is load-measured with a stated ceiling (250 devices comfortable, 500 ingest-only on the measured host; see [sqlite-standalone.md](sqlite-standalone.md) for conditions and the PostgreSQL migration threshold). |
 | Management frontend | Browser (wasm); desktop build compile-verified in CI | The desktop binary has not been packaged or run. Mobile is deferred (FE-01). |
 | Reference environment | Ubuntu 24.04 / 26.04 (aikonlee Node stack) | The Ansible under `ansible/` for the aikonlee stack rebuilds the *reference* system for interop testing; it is not a reflexion support claim. Its 26.04 full run and teardown have not been recorded (OP-03). |
@@ -151,7 +157,7 @@ cradle requires zebra-rs by construction.
 
 |  | VPP+DPDK (default) | VPP+AF_XDP | VPP+DPDK/af-packet WAN (hybrid, ED-18a) | kernel | cradle |
 |---|---|---|---|---|---|
-| **FRR** (default) | The original-compatible base. Edge Ansible live run on the VM (VPP + FRR installed and running, agent registered and applying). **Forwarding under traffic not verified (ED-02).** | Same plan as DPDK; only NIC attachment differs. Rendering verified; no live AF_XDP run recorded. | Implemented (patches 101-105): LAN DPDK, WAN kernel-owned af-packet, HTB tree on the physical WAN netdev. Plane identity, Ansible rendering/refusals, name resolution, pre-flight, HTB rendering, retraction and watchdog are fixture-verified; **no live run recorded — shaping under traffic, retraction/persistence and performance are not verified (ED-18a.3-a.5, runbook P6-22).** Not an ED-02 variant leg (decision D7); its legs live under ED-18. | Rendering + executor tests (VXLAN, GRE+xfrm, nftables, tc HTB, route-level multilink steering). Real route manipulation needs privileges the development environment lacks; live behaviour is ED-02. | Not supported — cradle requires zebra-rs. |
+| **FRR** (default) | The original-compatible base. Edge Ansible convergence verified live on the VM (P6-01a, second run idempotent) and DPDK vfio binding + reboot persistence proven on virtio NICs except the lab link criterion (P6-02a partial). **Forwarding under traffic not verified — the DPDK traffic legs need a multi-VM or hardware topology (ED-02a.3).** | Same plan as DPDK; only NIC attachment differs. Convergence verified live (P6-01c), and forwarding/NAT/firewall (P6-03b), IPv6 (P6-04b) and the ported VXLAN tunnel (P6-05b) verified under traffic in the single-VM netns variant (veth medium, tranches 5-7). LAN-NAT plugin, QoS subset and VPP ikev2 legs not yet run (ED-02a.2 partial). | Implemented (patches 101-105): LAN DPDK, WAN kernel-owned af-packet, HTB tree on the physical WAN netdev. Plane identity, Ansible rendering/refusals, name resolution, pre-flight, HTB rendering, retraction and watchdog are fixture-verified; **no live run recorded — shaping under traffic, retraction/persistence and performance are not verified (ED-18a.3-a.5, runbook P6-22).** Not an ED-02 variant leg (decision D7); its legs live under ED-18. | Convergence verified live (P6-01b, incl. plane exclusivity), and forwarding/NAT/firewall (P6-03c), IPv6 (P6-04c) and VXLAN + GRE+xfrm tunnels (P6-05c/d) verified under traffic through the management workflow in the single-VM netns variant (tranche 3). LAN-NAT 1:1, tc HTB QoS and strongSwan IKEv2 legs not yet run (ED-02a.1 partial). | Not supported — cradle requires zebra-rs. |
 | **zebra-rs** | Rendering verified; linux-cp carries zebra-rs's kernel routes into VPP as it does FRR's. Whether nexthop-object / seg6 routes survive linux-cp conversion is unverified (ED-09). | Rendering verified; same linux-cp caveat. | Selectable with zebra-rs by the same plane classification; the hybrid fixture evidence above is the claim, with the same linux-cp caveat and no live run recorded (ED-18a.3-a.5). | Rendering verified. Live zebra-rs verification to date covers a static route applied and read back; OSPF/BGP/policy YAML readback is outstanding (ED-04). | Verb wiring implemented (native bridge via the zebra-rs document; tunnels/firewall/NAT as the disclosed kernel hybrid). Multilink steering has no cradle form (ED-08). No live cradle run recorded. |
 
 Feature form by data plane, where it differs. The "VPP planes"
@@ -183,21 +189,33 @@ Three levels, kept separate everywhere in this project:
   verified there — that limit is the reason for the next two levels,
   not an oversight.
 - **Maintainer's VM** (VirtualBox, Ubuntu 26.04, from 2026-12-05):
-  Edge Ansible convergence, pinned VPP + FRR running, backend +
-  PostgreSQL + agent registration and apply. The VM's LAN segment
-  has no peer yet, so traffic tests cannot run there today.
-- **Awaiting real hardware / a LAN peer (Phase 6)**: end-to-end
-  forwarding, NAT and tunnels under traffic; multilink counters,
+  Edge Ansible convergence for the DPDK, kernel and AF-XDP
+  selections (each idempotent on re-run), pinned VPP + FRR
+  running, backend + PostgreSQL + agent registration and apply,
+  live device-token rotation, and — in the single-VM netns
+  variant (runbook section 12: clients/peer as namespaces, veth
+  lab interfaces, FRR control plane, management workflow) —
+  forwarding/NAT/firewall, IPv6 and tunnel traffic on the kernel
+  plane (tranche 3) and the VPP+AF-XDP plane (tranches 5-7),
+  plus DPDK vfio binding and reboot persistence on virtio NICs
+  (link criterion unmet in the lab). This is a VM/veth medium:
+  it proves the management workflow and the forwarding paths,
+  not physical-NIC behaviour, DPDK forwarding, or performance.
+- **Awaiting a multi-VM topology / real hardware (Phase 6
+  remainder)**: DPDK forwarding/NAT/tunnels under traffic;
+  cradle forwarding and steering; multilink counters,
   enforcement direction, quality-driven re-selection and
-  carrier-down failover; DPDK PMD binding on physical NICs; FRR
-  live apply + readback; zebra-rs OSPF/BGP/policy readback and the
-  apt-repository install; plugin throughput (the single global
-  mutex, ML-04, is unmeasured until traffic exists); real
-  Docker/ntopng and strongSwan negotiation; and, for the hybrid
-  plane, live HTB shaping, retraction/reboot persistence and
-  target-hardware performance (ED-18a.3-a.5, runbook P6-22 —
-  a VM performance number does not pass the performance leg).
-  This is ED-02 and its
+  carrier-down failover on every plane; LAN-NAT 1:1, QoS and
+  IKEv2 legs on kernel and AF-XDP; DPDK PMD binding on physical
+  NICs; the FRR topical live readback set; zebra-rs
+  OSPF/BGP/policy readback and the apt-repository install;
+  plugin throughput (the single global mutex, ML-04, is
+  unmeasured until multilink traffic exists); real
+  Docker/ntopng and strongSwan negotiation; managed-both-ends
+  operation; and, for the hybrid plane, live HTB shaping,
+  retraction/reboot persistence and target-hardware performance
+  (ED-18a.3-a.5, runbook P6-22 — a VM performance number does
+  not pass the performance leg). This is ED-02 and its
   sub-entries (kernel / VPP+AF-XDP / VPP+DPDK / cradle, per
   topical set), and it gates any production claim for the data
   plane: the claim moves one sub-entry at a time, never by
@@ -210,9 +228,12 @@ parent entries; required-variant sub-entries are tracked beneath
 each parent there and are not added to the count). Anything not
 listed here but open there is process or proposal bookkeeping.
 
-- **No production-verified data plane** (ED-02/ML-01): see the
-  verification boundary above. This is the limitation that matters
-  most.
+- **No production-verified data plane** (ED-02/ML-01): kernel and
+  AF-XDP forwarding/NAT/IPv6/tunnels are verified only in the
+  single-VM netns variant; DPDK traffic, cradle, multilink under
+  traffic, LAN-NAT, QoS and IKEv2 legs are unverified. See the
+  verification boundary above. This is the limitation that
+  matters most.
 - **Distribution is tarballs only**: tagged releases publish
   management (backend + frontend bundle) and edge (agent)
   tarballs for `x86_64-unknown-linux-gnu` (glibc 2.39 floor)

@@ -52,6 +52,19 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 マトリクス形式は [docs/compatibility.ja.md](docs/compatibility.ja.md)、
 未決の全件は `docs/open-items.ja.md` を参照してください。
 
+### Changed
+
+- **Phase 6 第1〜第7弾結果の反映**（パッチ121、未決事項
+  ED-02）：文書のみ。登録簿と互換マトリクスに単一 VM netns
+  版の結果（2026-12-13〜16）を記録しました：収束
+  P6-01a/b/c と kernel/AF-XDP の転送・IPv6・トンネル脚
+  P6-03b/c、P6-04b/c、P6-05b/c/d は合格、P6-02a は
+  PARTIAL（バインドと再起動永続化は実証、リンク基準は
+  ラボで未達）。親項目は1件も閉じません（21件のまま）：
+  DPDK トラフィックは多 VM／実機構成が必要で、cradle、
+  multilink、LAN-NAT、QoS、IKEv2、zebra-rs、applications、
+  両端管理の各脚は未実施です。
+
 ### Added
 
 - **ED-18a ハイブリッドデータプレーン、手順5:

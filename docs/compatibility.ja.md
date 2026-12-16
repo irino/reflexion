@@ -10,11 +10,17 @@ reflexion が何と互換で、何の上で動き、どのコンポーネント�
 その旨を書きます。英語版 `docs/compatibility.md` が正本で、
 本書はその日本語版です。
 
-現時点（2026-12-11）の状態：**プレリリース**。reflexion の
+現時点（2026-12-16）の状態：**プレリリース**。reflexion の
 リリースはまだ切られておらず、タグもありません。ツリー内の
 版数は `0.1.0` です。管理プレーンと agent の制御経路は
-実地に動かしていますが、エッジの実トラフィック転送は
-未観測です（Phase 6、未決事項 ED-02）。未決の全リストは
+実地に動かしており、エッジの実トラフィック転送は Phase 6
+単一 VM netns 版（第1〜第7弾、2026-12-13〜16）で kernel と
+VPP+AF-XDP プレーンについて観測済みです（管理ワークフロー
+経由の転送・NAT・firewall・IPv6・トンネル。正確な範囲は
+下記検証境界を参照）。DPDK トラフィック脚、cradle、
+multilink 実トラフィック、LAN-NAT、QoS、IKEv2 脚は未検証
+（未決事項 ED-02）で、本番検証済みのデータプレーンは
+ありません。未決の全リストは
 [open-items.ja.md](open-items.ja.md) で、本書はその
 利用者向け要約です。
 
@@ -100,14 +106,14 @@ api-client は Northbound 契約を共有）、コンポーネント毎の
 |---|---|---|
 | Northbound REST API | golden master の全155操作を実装。文書化されていない挙動（ログイン経路、`Refresh-JWT` ヘッダ、`APIKEY` 単独は401）を含む。backend の生成 OpenAPI は157操作で、差の2件は reflexion のデバイスチャネル操作。golden master との形状の乖離はすべて理由付きで `backend/openapi-deviations.yaml` に記録し、CI で diff します。 | golden master に対する契約テスト、frontend↔backend の合格確認。実 Turnstile キーでのライブ captcha は未実施（BE-01）。 |
 | デバイスプロトコル（agent↔backend） | 登録、WebSocket チャネル、ジョブ語彙、`sync-device` リクエストセット、チャンク分割付き zlib+base64 応答形式——fork の形状そのままで、提示プロトコル版数は `6.5.1`。 | 実地に通したのは2方向：reflexion agent↔aikonlee Node backend のライブ相互接続と、本人の VM 上での reflexion agent↔reflexion backend（登録・接続・適用）。**原典 flexiEdge agent↔reflexion backend は未実施で、主張しません。** |
-| エッジ設定の意味論 | リクエストセットは原典 agent が生成するのと同じ構成要素へ変換され、プレーン毎の描画は下記のとおり。意識的な逸脱は設計書に記録し、[既知の制限](#既知の制限)に要約します。 | 変換層フィクスチャとプラン形状テスト。生成 FRR テキストは `vtysh -C` で構文受理。稼働中 FRR へのライブ適用＋読み戻しは未記録（ED-14）。 |
+| エッジ設定の意味論 | リクエストセットは原典 agent が生成するのと同じ構成要素へ変換され、プレーン毎の描画は下記のとおり。意識的な逸脱は設計書に記録し、[既知の制限](#既知の制限)に要約します。 | 変換層フィクスチャとプラン形状テスト。生成 FRR テキストは `vtysh -C` で構文受理。Phase 6 第2〜第7弾で管理ワークフロー適用が稼働中 FRR へ管理経路をインストールした（カーネル FIB と、AF-XDP では linux-cp 経由で VPP FIB）が、FRR 話題一式の読み戻しは未記録（ED-14）。 |
 | 管理 UX | リソース画面、フィールド単位エディタ、3つのダッシュボードで原典の管理画面をカバー。agent ローカル Web UI は原典画面を再現。世界地図は海岸線データセットなしの座標プロット（UI に明記）。 | frontend ホストテストと wasm ビルド。デスクトップは CI でのコンパイル確認のみ。スクリーンショット未整備（PP-09）、モバイル対象なし（FE-01）。 |
 
 ## 対応プラットフォーム
 
 | コンポーネント | プラットフォーム | 備考 |
 |---|---|---|
-| エッジホスト | **Ubuntu 26.04** | 選好ではなく要件です（PP-02）。Edge Ansible が assert し、下記の VPP/FRR パッケージングは 26.04 のものです。初回実地は VirtualBox VM（2026-12-05）で、検証済みの形は VM です。ベアメタルは明示的な opt-in（`edge_target: baremetal`）で、管理インタフェース保護チェックと導入ガイド付きの設計上サポート、実機初回での検証待ちです（OP-08、縮小）。 |
+| エッジホスト | **Ubuntu 26.04** | 選好ではなく要件です（PP-02）。Edge Ansible が assert し、下記の VPP/FRR パッケージングは 26.04 のものです。検証済みの形は VirtualBox VM です（初回実地2026-12-05、Phase 6 第1〜第7弾も同 VM の単一 VM netns 版で veth ラボインタフェース——実 NIC ではありません）。ベアメタルは明示的な opt-in（`edge_target: baremetal`）で、管理インタフェース保護チェックと導入ガイド付きの設計上サポート、実機初回での検証待ちです（OP-08、縮小）。 |
 | 管理 backend | Linux。PostgreSQL または組み込み SQLite | 管理 Ansible から、または SQLite ストアの単一バイナリとして動作。PostgreSQL のメジャー版数の下限は未宣言です（playbook はディストリビューションの `postgresql` パッケージを入れるか、外部 DB URL を受けます）。SQLite 単体形態は上限を明示して負荷実測済みです（実測ホストで250台は余裕、500台は取り込み単体まで。条件と PostgreSQL 移行閾値は [sqlite-standalone.ja.md](sqlite-standalone.ja.md)）。 |
 | 管理 frontend | ブラウザ（wasm）。デスクトップビルドは CI でコンパイル確認 | デスクトップバイナリの梱包・実行は未実施。モバイルは先送り（FE-01）。 |
 | 参照環境 | Ubuntu 24.04 / 26.04（aikonlee Node スタック） | `ansible/` 配下の aikonlee 用 Ansible は相互接続テスト用の*参照*システム再構築であり、reflexion のサポート主張ではありません。26.04 の通し実行と teardown は未記録（OP-03）。 |
@@ -151,7 +157,7 @@ VPP+AF-XDP の合格（単一 VM 版の veth 上を含む）は VPP+DPDK を
 
 |  | VPP+DPDK（既定） | VPP+AF_XDP | VPP+DPDK/af-packet WAN（ハイブリッド、ED-18a） | kernel | cradle |
 |---|---|---|---|---|---|
-| **FRR**（既定） | 原典互換の基本形。VM で Edge Ansible 実地済み（VPP＋FRR 稼働、agent 登録・適用）。**実トラフィック転送は未検証（ED-02）。** | プランは DPDK と同一で NIC 接続方式だけが異なります。描画検証済み、AF_XDP のライブ実行記録なし。 | 実装済み（パッチ101–105）: LAN は DPDK、WAN はカーネル所有 af-packet、HTB ツリーは物理 WAN netdev 上。プレーン同一性、Ansible 描画／拒否、名前解決、事前検査、HTB 描画、撤回、ウォッチドッグは fixture 検証済み。**ライブ実行記録なし——実トラフィック下のシェーピング、撤回／永続化、性能は未検証（ED-18a.3–a.5、ランブック P6-22）。** ED-02 変種脚ではありません（判断 D7）。脚は ED-18 配下にあります。 | 描画＋実行器テスト（VXLAN、GRE+xfrm、nftables、tc HTB、経路レベルの multilink 操舵）。実経路操作には開発環境に無い権限が必要で、ライブ挙動は ED-02。 | 非対応——cradle は zebra-rs が必須です。 |
+| **FRR**（既定） | 原典互換の基本形。VM で Edge Ansible 収束を実地確認済み（P6-01a、2回目冪等）、DPDK vfio バインドと再起動永続化は virtio NIC で実証済み（ラボのリンク基準のみ未達、P6-02a PARTIAL）。**実トラフィック転送は未検証——DPDK トラフィック脚は多 VM／実機構成が必要です（ED-02a.3）。** | プランは DPDK と同一で NIC 接続方式だけが異なります。収束を実地確認済み（P6-01c）で、転送・NAT・firewall（P6-03b）、IPv6（P6-04b）、ポート付き VXLAN トンネル（P6-05b）を単一 VM netns 版（veth 媒体、第5〜第7弾）で実トラフィック検証済み。LAN-NAT プラグイン、QoS 適用部分集合、VPP ikev2 脚は未実施（ED-02a.2 は部分合格）。 | 実装済み（パッチ101–105）: LAN は DPDK、WAN はカーネル所有 af-packet、HTB ツリーは物理 WAN netdev 上。プレーン同一性、Ansible 描画／拒否、名前解決、事前検査、HTB 描画、撤回、ウォッチドッグは fixture 検証済み。**ライブ実行記録なし——実トラフィック下のシェーピング、撤回／永続化、性能は未検証（ED-18a.3–a.5、ランブック P6-22）。** ED-02 変種脚ではありません（判断 D7）。脚は ED-18 配下にあります。 | 収束を実地確認済み（P6-01b、プレーン排他収束含む）で、転送・NAT・firewall（P6-03c）、IPv6（P6-04c）、VXLAN＋GRE+xfrm トンネル（P6-05c/d）を管理ワークフロー経由・単一 VM netns 版（第3弾）で実トラフィック検証済み。LAN-NAT 1:1、tc HTB QoS、strongSwan IKEv2 脚は未実施（ED-02a.1 は部分合格）。 | 非対応——cradle は zebra-rs が必須です。 |
 | **zebra-rs** | 描画検証済み。linux-cp が FRR の場合と同様に zebra-rs のカーネル経路を VPP へ運びます。nexthop オブジェクト／seg6 経路が linux-cp 変換を生き残るかは未検証（ED-09）。 | 描画検証済み。linux-cp の留保は同上。 | 同じプレーン分類で zebra-rs とも選択可能。主張は上記ハイブリッド fixture 証拠であり、linux-cp の留保は同上で、ライブ実行記録はありません（ED-18a.3–a.5）。 | 描画検証済み。zebra-rs のライブ検証は静的経路の適用＋読み戻しまでで、OSPF/BGP/ポリシー YAML の読み戻しは未了（ED-04）。 | verb 配線実装済み（zebra-rs ドキュメント経由のネイティブブリッジ。トンネル/firewall/NAT は開示付きカーネルハイブリッド）。multilink 操舵の cradle 形態はありません（ED-08）。cradle のライブ実行記録なし。 |
 
 データプレーンで形態が変わる機能。「VPP 系」列は共通の VPP 形態を
@@ -182,18 +188,29 @@ VPP+AF-XDP の合格（単一 VM 版の veth 上を含む）は VPP+DPDK を
   実転送を要するものは原理的に検証できません——それが
   次の2水準が存在する理由であり、見落としではありません。
 - **本人の VM**（VirtualBox、Ubuntu 26.04、2026-12-05 から）：
-  Edge Ansible の収束、ピン版数 VPP＋FRR 稼働、backend＋
-  PostgreSQL＋agent の登録と適用。VM の LAN セグメントには
-  まだ対向が無いため、現時点ではトラフィック試験は
-  実行できません。
-- **実機／LAN 対向待ち（Phase 6）**：実トラフィックでの
-  転送・NAT・トンネル、multilink のカウンタ・強制方向・
-  品質駆動の再選択・キャリア断フェイルオーバー、実 NIC
-  での DPDK PMD バインド、FRR ライブ適用＋読み戻し、
-  zebra-rs の OSPF/BGP/ポリシー読み戻しと apt リポジトリ
-  導入、プラグインのスループット（単一グローバル mutex、
-  ML-04 はトラフィックが存在するまで未計測）、実
-  Docker/ntopng と strongSwan 交渉、ハイブリッドプレーンの
+  DPDK・kernel・AF-XDP 各選択の Edge Ansible 収束（各々
+  再実行で冪等）、ピン版数 VPP＋FRR 稼働、backend＋
+  PostgreSQL＋agent の登録と適用、デバイストークンの実
+  ローテーション、そして単一 VM netns 版（ランブック
+  第12節：クライアント／対向は namespace、veth ラボ
+  インタフェース、FRR 制御プレーン、管理ワークフロー）で
+  kernel プレーン（第3弾）と VPP+AF-XDP プレーン
+  （第5〜第7弾）の転送・NAT・firewall・IPv6・トンネル
+  トラフィック、virtio NIC での DPDK vfio バインドと
+  再起動永続化（リンク基準はラボで未達）。これは VM／veth
+  媒体であり、管理ワークフローと転送経路の証明であって、
+  実 NIC 挙動・DPDK 転送・性能の証明ではありません。
+- **多 VM 構成／実機待ち（Phase 6 残り）**：DPDK の
+  転送・NAT・トンネル実トラフィック、cradle 転送と操舵、
+  全プレーンの multilink カウンタ・強制方向・品質駆動の
+  再選択・キャリア断フェイルオーバー、kernel と AF-XDP の
+  LAN-NAT 1:1・QoS・IKEv2 脚、実 NIC での DPDK PMD
+  バインド、FRR 話題一式のライブ読み戻し、zebra-rs の
+  OSPF/BGP/ポリシー読み戻しと apt リポジトリ導入、
+  プラグインのスループット（単一グローバル mutex、ML-04
+  は multilink トラフィックが存在するまで未計測）、実
+  Docker/ntopng と strongSwan 交渉、両端管理運用、
+  ハイブリッドプレーンの
   ライブ HTB シェーピング、撤回／再起動永続化、対象
   ハードウェア性能（ED-18a.3–a.5、ランブック P6-22——VM
   性能数値は性能脚を合格させません）。これは ED-02 とその
@@ -210,7 +227,11 @@ VPP+AF-XDP の合格（単一 VM 版の veth 上を含む）は VPP+DPDK を
 手続きや提案の帳簿です。
 
 - **本番検証済みのデータプレーンが無い**（ED-02/ML-01）：
-  上記の検証境界を参照。これが最も重い制限です。
+  kernel と AF-XDP の転送・NAT・IPv6・トンネルは単一 VM
+  netns 版でのみ検証済みで、DPDK トラフィック、cradle、
+  multilink 実トラフィック、LAN-NAT、QoS、IKEv2 脚は
+  未検証です。上記の検証境界を参照。これが最も重い
+  制限です。
 - **配布は tarball のみ**：タグ付きリリースは管理
   （backend＋frontend バンドル）とエッジ（agent）の tarball
   （`x86_64-unknown-linux-gnu`、glibc 下限 2.39）を
