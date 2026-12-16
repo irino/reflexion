@@ -529,6 +529,34 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Fixed
 
+- **トンネル TCP MSS クランプと loopback MTU 形式**
+  （agent＋backend、パッチ120、Phase 6 第6弾の
+  発見事項 F25）：VPP プレーンの VXLAN トンネルを
+  通る順方向デフォルト MSS TCP がブラックホール
+  していた（P6-05b PARTIAL）。agent は backend が
+  計算する `tcp-mss-clamp` を描画せず（「plan の
+  外で適用」と注記していた）、loopback MTU 行は
+  物理形式 `set interface mtu <n> loop<N>` で、
+  ピン留め VPP が Unsupported として拒否していた
+  （終了コード0で無言）。ルーティング loopback は
+  MTU 9000 のまま、クランプも PTB も無かった。
+  agent は原典 agent のクランプ形式をルーティング
+  loopback へ描画し（`set interface tcp-mss-clamp
+  loop<N> ip4 tx ip4-mss <m> ip6 tx ip6-mss <m>`、
+  全暗号モード）、MTU はプロトコル形式
+  （`set interface mtu packet <n> loop<N>`、ピン
+  留め VPP 27.02 でプローブ実測。クランプの
+  設定／反復／無効化と `show interface
+  tcp-mss-clamp` も同様）になった。backend は
+  クランプ導出時に非暗号トンネルへ実際の VXLAN
+  オーバーヘッド50バイトを計上する（原典は0）。
+  MTU 1500 の WAN ではクランプは1460でなく1410に
+  なり、ジャンボ WAN は不変（1500上限が先に効く）。
+  カーネル系プレーンはクランプ規則を描画しない
+  （トンネルデバイス MTU とカーネル PMTU が
+  セグメントを制限する、P6-05c/d）。P6-05b の
+  実機再検証は第7弾。子項目合格は記録しない。
+
 - **VXLAN トンネル終端への NAT44 identity mapping**
   （agent、パッチ119、Phase 6 第5弾の発見事項
   F24）：WAN アドレス宛の inbound VXLAN が、VXLAN

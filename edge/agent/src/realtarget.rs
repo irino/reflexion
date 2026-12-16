@@ -4393,6 +4393,7 @@ impl RealTarget {
                 | ["set", "interface", "state", _, "down"]
                 | ["set", "interface", "mac", "address", ..]
                 | ["set", "interface", "mtu", ..]
+                | ["set", "interface", "tcp-mss-clamp", ..]
                 | ["set", "interface", "l2", ..]
                 | ["set", "interface", "span", _, "disable"]
                 | ["ikev2", "profile", "set", _, "anti-replay-window", _]

@@ -1231,6 +1231,47 @@ disposition waits for validation under D8). Count stays
   recorded here and the open count stays 21:
   P6-05b (tunnel traffic + delete/re-apply) is
   re-validated in tranche 6.
+- Finding F25 (Phase 6 tranche 6, 2026-12-16:
+  P6-05b PARTIAL — F24 confirmed fixed live
+  (identity mapping present, neighbor resolved,
+  tunnel ping/iperf3-MSS-1200/delete/re-create/
+  repeated apply all pass) but forward
+  default-MSS TCP blackholed, DF ping -s 1472
+  100% loss vs -s 1400 passing) is code-fixed in
+  patch 120. Root causes, both probe-verified on
+  the extracted pinned VPP 27.02: (1) the agent
+  never rendered the backend-computed
+  `tcp-mss-clamp` (a note claimed it was applied
+  outside the plan; the original agent renders
+  `set interface tcp-mss-clamp loop<N> ip4 tx
+  ip4-mss <m> ip6 tx ip6-mss <m>` on the routing
+  loopback — set/repeat/disable and `show
+  interface tcp-mss-clamp` all accepted); (2) the
+  loopback MTU line used the physical form `set
+  interface mtu <n> loop<N>`, rejected as
+  Unsupported (exit 0, no error marker, silently
+  ignored), leaving loop0/vxlan_tunnel0 at MTU
+  9000 with no clamp and no PTB — the protocol
+  form `set interface mtu packet <n> loop<N>`
+  sets the L3 MTU. The backend also now charges
+  the real 50-byte VXLAN overhead (outer Ethernet
+  14 + IP 20 + UDP 8 + VXLAN 8) for unencrypted
+  tunnels in the clamp derivation, a deliberate
+  deviation from the fork's 0: 1500-MTU WAN clamp
+  1410 (was 1460, which plus overhead exceeds the
+  WAN MTU); encrypted keeps 150 (VXLAN+GRE+ESP);
+  jumbo WANs unchanged. Kernel-family planes
+  render no clamp rule (tunnel device MTU +
+  kernel PMTU, why P6-05c/d passed) and the note
+  now says so. Retraction of a clamp line is a
+  no-op (dies with the loopback). Verified by the
+  pinned-VPP probe and agent/backend unit tests
+  (clamp + packet-MTU rendering fixture,
+  tunnel_mtu overhead cases); no sub-entry pass
+  is recorded and the open count stays 21:
+  P6-05b (forward default-MSS iperf3 completion,
+  DF large-ping PTB-or-pass, delete/re-apply) is
+  re-validated in tranche 7.
 - Confidence: high for a–g; ED-02h = needs coordinator check (how much of the 2026-12-05 run closes it).
 
 ### ED-04 — zebra-rs targets: only a static route ever verified live (the one-document apply + readback is implemented)

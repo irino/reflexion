@@ -2222,7 +2222,8 @@ impl Translator {
             .push(format!("set interface ip address {name} {addr}"));
         self.vpp_cli
             .push(format!("set interface mac address {name} {mac}"));
-        self.vpp_cli.push(format!("set interface mtu {mtu} {name}"));
+        self.vpp_cli
+            .push(format!("set interface mtu packet {mtu} {name}"));
         self.vpp_cli
             .push(format!("set interface l2 learn {name} disable"));
         self.vpp_cli.push(format!("set interface state {name} up"));
@@ -2590,7 +2591,8 @@ impl Translator {
                 .push(format!("create loopback interface instance {idx}"));
             self.vpp_cli
                 .push(format!("set interface ip address {name} {addr}"));
-            self.vpp_cli.push(format!("set interface mtu {mtu} {name}"));
+            self.vpp_cli
+                .push(format!("set interface mtu packet {mtu} {name}"));
             self.vpp_cli
                 .push(format!("set interface l2 learn {name} disable"));
             self.vpp_cli.push(format!("set interface state {name} up"));
@@ -2975,8 +2977,18 @@ impl Translator {
         // loopback's Linux pair, as on the original edge.
         self.tunnel_routing_hook(tunnel_id, lb, addr, routing, &host);
         if let Some(mss) = lb.get("tcp-mss-clamp").and_then(Value::as_u64) {
-            self.notes.push(format!(
-                "add-tunnel {tunnel_id}: tcp-mss-clamp {mss} is applied outside the plan for now"
+            // The original agent's form (fwtranslate_add_tunnel):
+            // clamp on the routing loopback, both families, TX.
+            // Without it a LAN host's default-MSS segments exceed
+            // the tunnel MTU and blackhole at the WAN MTU with
+            // no PTB (F25, tranche 6).
+            let loop0 = self
+                .tunnels
+                .last()
+                .map(|tunnel| tunnel.loop0.clone())
+                .unwrap_or_default();
+            self.vpp_cli.push(format!(
+                "set interface tcp-mss-clamp {loop0} ip4 tx ip4-mss {mss} ip6 tx ip6-mss {mss}"
             ));
         }
         Ok(())
@@ -3273,8 +3285,13 @@ impl Translator {
             }
         }
         if let Some(mss) = lb.get("tcp-mss-clamp").and_then(Value::as_u64) {
+            // Kernel-family planes need no clamp rule: the
+            // tunnel device carries the tunnel MTU itself, so
+            // the kernel's PMTU signalling bounds forwarded
+            // segments (P6-05c/d). The value is recorded, not
+            // rendered as a rule.
             self.notes.push(format!(
-                "add-tunnel {tunnel_id}: tcp-mss-clamp {mss} is applied outside the plan for now"
+                "add-tunnel {tunnel_id}: tcp-mss-clamp {mss} not rendered on kernel-family planes; the tunnel device MTU and kernel PMTU bound segments"
             ));
         }
         Ok(())
@@ -5917,7 +5934,8 @@ impl Translator {
             .push(format!("create loopback interface instance {idx}"));
         self.vpp_cli
             .push(format!("set interface ip address {name} {addr}"));
-        self.vpp_cli.push(format!("set interface mtu 1500 {name}"));
+        self.vpp_cli
+            .push(format!("set interface mtu packet 1500 {name}"));
         self.vpp_cli
             .push(format!("set interface l2 learn {name} disable"));
         self.vpp_cli.push(format!("set interface state {name} up"));
@@ -8871,14 +8889,14 @@ mod tests {
                 "create loopback interface instance 0",
                 "set interface ip address loop0 10.100.0.7/31",
                 "set interface mac address loop0 02:00:27:fd:00:07",
-                "set interface mtu 1420 loop0",
+                "set interface mtu packet 1420 loop0",
                 "set interface l2 learn loop0 disable",
                 "set interface state loop0 up",
                 "lcp create loop0 host-if vpp1",
                 "create loopback interface instance 1",
                 "set interface ip address loop1 10.101.0.7/31",
                 "set interface mac address loop1 02:00:27:fe:00:07",
-                "set interface mtu 9000 loop1",
+                "set interface mtu packet 9000 loop1",
                 "set interface l2 learn loop1 disable",
                 "set interface state loop1 up",
                 "ipsec sa add 100 spi 1020 esp crypto-alg aes-cbc-128 crypto-key 1020aa794f574265564551694d653768 integ-alg sha1-96 integ-key 1020ff4b55523947594d6d3547666b45764e6a58",
@@ -8915,7 +8933,7 @@ mod tests {
                 "tunnel-id": 1, "encryption-mode": "none",
                 "src": "203.0.113.2", "dst": "198.51.100.2",
                 "loopback-iface": {"addr": "10.100.0.2/31", "mac": "02:00:27:fd:00:02",
-                    "mtu": 1500, "routing": "ospf"}
+                    "mtu": 1450, "tcp-mss-clamp": 1410, "routing": "ospf"}
             }}),
         ];
         let plan = translate(&requests, &names()).unwrap();
@@ -8925,7 +8943,7 @@ mod tests {
                 "create loopback interface instance 0",
                 "set interface ip address loop0 10.100.0.2/31",
                 "set interface mac address loop0 02:00:27:fd:00:02",
-                "set interface mtu 1500 loop0",
+                "set interface mtu packet 1450 loop0",
                 "set interface l2 learn loop0 disable",
                 "set interface state loop0 up",
                 "lcp create loop0 host-if vpp0",
@@ -8933,6 +8951,9 @@ mod tests {
                 "set interface state vxlan_tunnel0 up",
                 "set interface l2 bridge loop0 1 bvi",
                 "set interface l2 bridge vxlan_tunnel0 1",
+                // F25: the original agent's MSS clamp form on
+                // the routing loopback.
+                "set interface tcp-mss-clamp loop0 ip4 tx ip4-mss 1410 ip6 tx ip6-mss 1410",
             ]
         );
     }
@@ -11385,7 +11406,7 @@ mod tests {
                 "lcp create GigabitEthernet0/8/0 host-if vpp1",
                 "create loopback interface instance 0",
                 "set interface ip address loop0 192.168.2.1/24",
-                "set interface mtu 1500 loop0",
+                "set interface mtu packet 1500 loop0",
                 "set interface l2 learn loop0 disable",
                 "set interface state loop0 up",
                 "lcp create loop0 host-if vpp2",

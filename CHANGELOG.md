@@ -561,6 +561,35 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **Tunnel TCP MSS clamp and loopback MTU form**
+  (agent + backend, patch 120, Phase 6 tranche-6
+  finding F25): forward default-MSS TCP through a
+  VPP-plane VXLAN tunnel blackholed (P6-05b
+  PARTIAL) — the agent never rendered the
+  `tcp-mss-clamp` the backend computes (it noted it
+  as "applied outside the plan"), and its loopback
+  MTU line used the physical form
+  `set interface mtu <n> loop<N>`, which the pinned
+  VPP rejects as Unsupported (silently, exit 0), so
+  the routing loopback stayed at MTU 9000 with no
+  clamp and no PTB. The agent now renders the
+  original agent's clamp form on the routing
+  loopback (`set interface tcp-mss-clamp loop<N>
+  ip4 tx ip4-mss <m> ip6 tx ip6-mss <m>`, all
+  encryption modes) and the protocol MTU form
+  (`set interface mtu packet <n> loop<N>`, probe-
+  verified on pinned VPP 27.02; clamp set/repeat/
+  disable and `show interface tcp-mss-clamp`
+  likewise). The backend now charges the real
+  50-byte VXLAN overhead for unencrypted tunnels
+  when deriving the clamp (fork charged 0): on a
+  1500-MTU WAN the clamp is 1410, not 1460;
+  jumbo WANs are unchanged (1500 cap binds).
+  Kernel-family planes render no clamp rule (the
+  tunnel device MTU + kernel PMTU bound segments,
+  P6-05c/d). Live re-validation of P6-05b is
+  tranche 7; no sub-entry pass is recorded.
+
 - **NAT44 identity mapping for the VXLAN tunnel
   endpoint** (agent, patch 119, Phase 6 tranche-5
   finding F24): inbound VXLAN to the WAN address was

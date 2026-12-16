@@ -1300,10 +1300,17 @@ impl Ctx {
 }
 
 /// Fork tunnel MTU: advancedOptions.mtu, else the smaller
-/// interface MTU minus the encapsulation header (150 encrypted,
-/// 0 for none), clamped to 500..=1500.
+/// interface MTU minus the encapsulation header, clamped to
+/// 500..=1500. Deliberate deviation from the fork (F25): the
+/// fork charges 0 header for unencrypted tunnels, so on a
+/// 1500-MTU WAN the MSS clamp came out 1460 and default-MSS
+/// segments plus the 50-byte VXLAN overhead (outer Ethernet
+/// 14 + IP 20 + UDP 8 + VXLAN 8) blackholed with no PTB.
+/// Charging the real 50 keeps the clamp at 1410 there and
+/// changes nothing on jumbo WANs (the 1500 cap binds first).
+/// Encrypted tunnels keep the fork's 150 (VXLAN + GRE + ESP).
 fn tunnel_mtu(adv: &Value, my: &Value, other: Option<&Value>, encryption: &str) -> (i64, i64) {
-    let header = if encryption == "none" { 0 } else { 150 };
+    let header = if encryption == "none" { 50 } else { 150 };
     let min_iface = i(my, "mtu")
         .unwrap_or(1500)
         .min(other.and_then(|o| i(o, "mtu")).unwrap_or(1500))
@@ -1869,6 +1876,22 @@ fn camel(kebab: &str) -> String {
 mod tests {
     use super::*;
     use crate::store::DocRecord;
+
+    #[test]
+    fn tunnel_mtu_charges_vxlan_overhead_for_unencrypted() {
+        // F25: 1500 WAN, no advancedOptions.mtu: clamp base
+        // 1450 (MSS 1410), not the fork's 1500 (MSS 1460).
+        let adv = json!({});
+        let iface = json!({"mtu": 1500});
+        assert_eq!(tunnel_mtu(&adv, &iface, Some(&iface), "none"), (1500, 1450));
+        assert_eq!(tunnel_mtu(&adv, &iface, Some(&iface), "psk"), (1500, 1350));
+        // Jumbo WAN: the 1500 cap binds, fork value kept.
+        let jumbo = json!({"mtu": 9000});
+        assert_eq!(tunnel_mtu(&adv, &jumbo, Some(&jumbo), "none"), (1500, 1500));
+        // Operator mtu still wins for the loopback MTU.
+        let adv = json!({"mtu": 1450});
+        assert_eq!(tunnel_mtu(&adv, &iface, Some(&iface), "none"), (1450, 1450));
+    }
 
     async fn seeded_store() -> (Store, DeviceRecord) {
         let store = Store::connect("sqlite::memory:").await.unwrap();
