@@ -647,6 +647,22 @@ and name-book records validate against the new
 plane's evidence. No pass is recorded: tranche 9
 re-validates the AF-XDP to kernel switch and back
 without prior cleanup, count stays 21 parents.
+Patch 128 (2026-12-17) reflects the Phase 6 tranche 8
+results (2026-12-16, single-VM netns variant: LAN-NAT
+1:1 P6-06 and QoS P6-07 on the kernel and VPP+AF-XDP
+variants) into ED-02 and the compatibility matrix,
+exactly as judged: P6-06c kernel LAN-NAT 1:1 PASS in
+kernel form (F30 recorded; patch 126 unified the
+saved shape afterward, so the pass is not carried
+forward silently and P6-06c re-validates in tranche
+9), P6-06b FAIL F27, P6-07b FAIL F28, P6-07c FAIL
+F31, the F29 plane-switch wedge, and F26 not observed
+in tranche 8 (not refuted — its re-attach path was
+not exercised). Fixes F26-F31 landed as patches
+122-127, code-fixed with live re-validation pending
+tranche 9; no pass is recorded by this reflection.
+ED-02a.1/a.2 remain partial, no parent closes, count
+stays 21 parents.
 
 ---
 
@@ -716,7 +732,8 @@ without prior cleanup, count stays 21 parents.
 ## Edge and dataplane
 
 ### ED-02 — Real-traffic / real-VM validation (Phase 6) — the umbrella open item ★ core item
-- Partially validated (patch 121 reflection of tranches 1-7, 2026-12-13 to 2026-12-16,
+- Partially validated (patch 121 reflection of tranches 1-7 and patch 128 reflection of
+  tranche 8, 2026-12-13 to 2026-12-16,
   single-VM netns variant: clients/peer as namespaces in the maintainer's VirtualBox VM,
   virtio/veth medium, management workflow throughout). The legs actually run and their final
   verdicts are recorded per sub-entry below and in the tranche summary at the end of this
@@ -729,9 +746,9 @@ without prior cleanup, count stays 21 parents.
   kernel path does not pass the DPDK/VPP path, or vice versa; the single-VM netns variant can
   pass .1/.2 sub-entries (medium recorded) but never .3, ED-02a.5, ED-02c.2 or ML-04a.
   - ED-02a End-to-end traffic through the edge — forwarding/NAT/firewall, IPv6 and tunnel
-    traffic now observed on the kernel and VPP+AF-XDP variants (below); the LAN-NAT, QoS and
-    IKEv2 legs of the topical set have not run on any variant, so no ED-02a sub-entry passes
-    yet. Each variant requires the
+    traffic now observed on the kernel and VPP+AF-XDP variants (below); the LAN-NAT and QoS
+    legs ran in tranche 8 (2026-12-16) with only P6-06c passing, in kernel form (below),
+    and the IKEv2 legs have not run on any variant, so no ED-02a sub-entry passes yet. Each variant requires the
     full topical set in that variant's form: forwarding, NAT (masquerade), firewall deny/restore,
     IPv6 forwarding, tunnels, LAN-NAT 1:1, QoS form, IKEv2 form (see runbook P6-03–P6-07,
     P6-12, P6-13). Previously the coverage map closed ED-02a on P6-03/04/05/12 alone, silently
@@ -741,12 +758,18 @@ without prior cleanup, count stays 21 parents.
       strongSwan IKEv2 — PSK and certificate forms are separate runbook sub-entries P6-13a/b,
       both required). **Partial**: P6-03c (forwarding/NAT/firewall), P6-04c (IPv6) and
       P6-05c/d (VXLAN, GRE+xfrm tunnels) PASS, tranche 3 (2026-12-14), no workarounds.
-      Remaining: LAN-NAT 1:1 (P6-06c), tc HTB QoS (P6-07c/P6-12c), strongSwan IKEv2 PSK and
-      certificate (P6-13a/b).
+      P6-06c (LAN-NAT 1:1) PASS in tranche 8 in kernel form, with F30 recorded; patch 126
+      unified the saved shape afterward, so that pass is not carried forward and P6-06c
+      re-validates in tranche 9. P6-07c (tc HTB QoS) FAIL in tranche 8 (F31, code-fixed in
+      patch 122, re-validation pending). Remaining: LAN-NAT 1:1 re-validation (P6-06c),
+      tc HTB QoS (P6-07c/P6-12c), strongSwan IKEv2 PSK and certificate (P6-13a/b).
     - ED-02a.2 VPP+AF-XDP (VPP NAT/firewall, LAN-NAT plugin, QoS applied subset, VPP ikev2).
       **Partial**: P6-03b (forwarding/NAT/firewall) and P6-04b (IPv6) PASS, tranche 5
       (2026-12-15); P6-05b (ported VXLAN tunnel, create/traffic/delete/re-apply, default-MSS
-      both directions) PASS, tranche 7 (2026-12-16). Remaining: LAN-NAT plugin (P6-06b),
+      both directions) PASS, tranche 7 (2026-12-16). P6-06b (LAN-NAT plugin) FAIL in
+      tranche 8 (F27: translation proven, mapped-prefix advertisement missing; code-fixed
+      in patch 124) and P6-07b (QoS applied subset) FAIL in tranche 8 (F28, code-fixed in
+      patch 123); both re-validate in tranche 9. Remaining: LAN-NAT plugin (P6-06b),
       QoS applied subset (P6-07b), VPP ikev2 (P6-13e).
     - ED-02a.3 VPP+DPDK (same VPP forms on the DPDK attachment). **Not run**: convergence
       (P6-01a) and binding (P6-02a, partial) only; the traffic legs P6-03a/04a/05a and the
@@ -1469,6 +1492,27 @@ without prior cleanup, count stays 21 parents.
   (a) detect, (b) heal, (c) lab sequencing, recorded above; (c) is the current guard) and
   the multilink convergence-after-VPP-restart item from the F19 audit (high severity,
   needs its own design; see the F19 finding above).
+- Tranche 8 reflection (patch 128, 2026-12-17). Medium: the same single-VM netns variant
+  (maintainer's VirtualBox VM, Ubuntu 26.04, virtio/veth, FRR control plane, management
+  workflow; evidence in `phase6-results-tranche8-2026-12-16.md` with its evidence
+  directory). Verdicts exactly as judged: P6-06c kernel LAN-NAT 1:1 PASS in kernel form
+  (bidirectional ping/iperf3, repeated apply idempotent, clean retract) with F30
+  recorded — the same stored rule could not serve both planes, and patch 126 unified
+  the saved shape afterward, so the pass is not carried forward silently and P6-06c
+  re-validates in tranche 9 with the unified shape. P6-06b AF-XDP LAN-NAT 1:1 FAIL F27
+  (plugin translation proven on the wire and under a manual route+neighbor workaround,
+  456/499 Mbit/s, but no mapped-prefix route/neighbor was installed by the product, so
+  return/inbound traffic died; the workaround is not a pass). P6-07b AF-XDP QoS FAIL F28
+  (marker policer creation rejected, apply 502 deterministically). P6-07c kernel QoS
+  tc HTB FAIL F31 (first apply on a default-noqueue interface, tc teardown not
+  absence-tolerant, apply 502). F29: the AF-XDP-to-kernel plane switch without prior
+  cleanup wedged apply until manual state surgery. F26 (lannat re-attach arc
+  duplication, found by the pre-tranche probe) was not observed in tranche 8 — repeated
+  applies kept a single feature entry — which does not refute it, as its re-attach path
+  was not exercised. Fixes F26-F31 landed as patches 122-127 after the tranche,
+  code-fixed (probe/unit verified as recorded in their entries above) with live
+  re-validation pending tranche 9; this reflection records no new pass. ED-02a.1/a.2
+  remain partial, no parent closes, count stays 21 parents.
 - Confidence: high for a–g; ED-02h.1-h.3 passed as recorded above, ED-02h.4 not run.
 
 ### ED-04 — zebra-rs targets: only a static route ever verified live (the one-document apply + readback is implemented)

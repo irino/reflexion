@@ -55,6 +55,19 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Changed
 
+- **Phase 6 tranche 8 results reflected** (patch 128, open
+  item ED-02): documentation only. The register and the
+  compatibility matrix now record the tranche 8 LAN-NAT/QoS
+  results (2026-12-16, single-VM netns variant) exactly as
+  judged: P6-06c kernel LAN-NAT 1:1 passed in kernel form
+  (F30 recorded; the saved shape was unified across planes
+  afterward in patch 126, so the pass is not carried
+  forward and the leg re-validates in tranche 9), P6-06b
+  failed on F27, P6-07b on F28, P6-07c on F31, with the F29
+  plane-switch wedge and F26 not observed (not refuted).
+  Fixes F26-F31 landed as patches 122-127, code-fixed with
+  live re-validation pending tranche 9. No parent item
+  closes (21 remain); ED-02a.1/a.2 stay partial.
 - **Phase 6 tranche 1-7 results reflected** (patch 121, open
   item ED-02): documentation only. The register and the
   compatibility matrix now record the single-VM netns results
