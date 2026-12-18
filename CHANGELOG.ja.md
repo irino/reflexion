@@ -542,6 +542,38 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Fixed
 
+- **LAN-NAT 1:1 マッピング prefix の広告**（agent＋
+  lannat プラグイン、パッチ124、Phase 6 第8弾発見
+  F27）：マッピング（source action）prefix の経路が
+  VPP FIB にも FRR にも無く、plan の注記は
+  「applier が静的経路として広告する」と主張して
+  いましたが実装が無かったため、戻り／内向き
+  トラフィックが届きませんでした（P6-06b）。
+  translator は原典 agent の広告を描画するように
+  なりました：マッピング prefix 毎に VPP の
+  receive 経路（`ip route add <prefix> via rx-ip4
+  <lan-nat-loopback>`。原典の INTERFACE_RX 経路の
+  CLI 形式で、ピン留め VPP 27.02 でプローブ実測
+  済み——パケットは loopback から再入し、戻り
+  match が発火し、静的 neighbor も glean 隣接も
+  不要で、追加／削除の反復は無言で成功）、
+  FRR プレーンでは原典の
+  `ip route <prefix> Null0` と
+  `flexiwan-redist-lan-nat-acl` access-list への
+  prefix 登録、対応する route-map、OSPF の
+  その route-map 経由の再配布（BGP は従来から
+  その route-map 経由で再配布）です。撤回は FRR
+  行を否定し、receive 経路を loopback より先に
+  削除します。繰り返し apply は冪等です。
+  zebra-rs プレーンでは VPP 経路のみで、対向への
+  広告が無いことは plan に注記します。lannat
+  プラグインはインタフェース毎の feature 有効化を
+  追跡するようになり、再 attach でノードが arc に
+  重複せず、空の match list（または detach）では
+  feature が match 無しのまま有効に残らず無効に
+  なります。P6-06b の実機再検証は第9弾で、
+  子項目合格は記録しません。
+
 - **AF-XDP QoS 適用：appid マーカーポリサーの形状**
   （agent、パッチ123、Phase 6 第8弾発見 F28）：
   AF-XDP QoS 適用が決定的に 502 で失敗していました

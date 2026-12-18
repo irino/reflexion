@@ -554,6 +554,30 @@ classification policer clamps zero/inverted percents
 to eir >= cir >= 1. No pass is recorded: P6-07b
 re-validates in tranche 9, ED-02a.2 still lacks its
 QoS leg, count stays 21 parents.
+Patch 124 (2026-12-17) fixes F27 from tranche 8
+(2026-12-16, P6-06b FAIL): the LAN-NAT mapped prefix
+had no route in the VPP FIB or FRR, despite the plan
+note claiming the applier advertised it as a static
+route, so return/inbound traffic died (a manual route
+plus static loopback neighbor made ping/iperf3 pass
+both ways, 456/499 Mbit/s — a workaround, not a pass).
+The original agent's advertisement is now rendered:
+a VPP receive route per mapped prefix
+(`ip route add <prefix> via rx-ip4 <loopback>`, the
+CLI form of the original's INTERFACE_RX path —
+probe-verified on the pinned VPP 27.02, including
+inbound translation with no neighbor state and
+idempotent add/del repeats), the FRR Null0 static
+with the redistribution ACL/route-map and OSPF
+redistribution through it, clean retraction
+(FRR negation, route deleted before its loopback),
+and a zebra-rs note where the peer advertisement has
+no form. The lannat plugin tracks its feature enable
+per interface, so re-attach no longer duplicates the
+arc entry and an empty match list detaches. No pass
+is recorded: P6-06b re-validates in tranche 9,
+ED-02a.2 still lacks its LAN-NAT leg, count stays 21
+parents.
 
 ---
 

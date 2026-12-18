@@ -972,6 +972,15 @@ struct Translator {
     tunnels: Vec<Tunnel>,
     /// The LAN NAT loopback has been created.
     lan_nat_loopback_done: bool,
+    /// The LAN NAT loopback's VPP name, once created;
+    /// the mapped-prefix receive routes name it (F27).
+    lan_nat_loopback_name: Option<String>,
+    /// The LAN NAT source action (mapped) prefixes
+    /// already advertised, deduplicated in first-seen
+    /// order: one VPP receive route and one FRR static
+    /// route per prefix, however many rules share it
+    /// (F27).
+    lan_nat_prefixes: Vec<String>,
     /// The NAT44 interface feature lines have been emitted.
     nat_feature_done: bool,
     /// The nftables table has been created in the plan.
@@ -1135,6 +1144,8 @@ impl Default for Translator {
             sa_seq: 100,
             tunnels: Vec::new(),
             lan_nat_loopback_done: false,
+            lan_nat_loopback_name: None,
+            lan_nat_prefixes: Vec::new(),
             nat_feature_done: false,
             nft_table_done: false,
             nft_nat_done: false,
@@ -3968,8 +3979,9 @@ impl Translator {
             "  redistribute kernel route-map {FRR_NAME_PREFIX}-redist-bgp-rm"
         ));
         // The LAN NAT route-map itself is emitted by the
-        // NAT slice; the original agent always redistributes
-        // static routes through it.
+        // NAT slice in `finish` when the set carries LAN
+        // NAT rules (F27); the original agent always
+        // redistributes static routes through it.
         self.frr_bgp.push(format!(
             "  redistribute static route-map {FRR_NAME_PREFIX}-redist-lan-nat-rm"
         ));
@@ -4746,6 +4758,32 @@ impl Translator {
     /// the translations; the match/action pairs themselves
     /// are API-level (match ACLs bound to NAT actions on
     /// that loopback) and are emitted as `lan-nat` lines.
+    ///
+    /// The mapped (source action) prefixes are also
+    /// advertised, as the original agent advertises them
+    /// (F27: the plan note claimed this for a long time
+    /// with no implementation behind it, and return
+    /// traffic died for want of a route): a VPP FIB
+    /// receive route per prefix
+    /// (`ip route add <prefix> via rx-ip4 <loopback>`,
+    /// the CLI form of the original's `ip_route_add_del`
+    /// INTERFACE_RX path — probe-verified on the pinned
+    /// VPP: the packet re-enters ip4-input on the
+    /// loopback, the return match fires, and no static
+    /// neighbor or glean adjacency is involved), plus,
+    /// on the FRR plane, the original's static
+    /// `ip route <prefix> Null0` with the prefix in the
+    /// `flexiwan-redist-lan-nat-acl` access-list, so the
+    /// routing protocols redistribute it (the route-map
+    /// and the OSPF/BGP redistribution lines are rendered
+    /// in `finish` / `add_routing_bgp`). Only the source
+    /// action prefixes are advertised, exactly as the
+    /// original collects its SNAT prefixes; the
+    /// destination half needs no route (its match is
+    /// translated before lookup). zebra-rs has no
+    /// Null/blackhole static form in this rendering, so
+    /// on that plane the VPP route stands alone and the
+    /// missing advertisement is noted, never silent.
     fn add_lan_nat_policy(
         &mut self,
         params: &Value,
@@ -4773,11 +4811,18 @@ impl Translator {
             self.vpp_cli
                 .push(format!("set interface ip address {name} 169.254.0.1/32"));
             self.vpp_cli.push(format!("set interface state {name} up"));
-            self.notes.push(
-                "add-lan-nat-policy: the action prefixes are advertised as static routes by the applier, as on the original edge"
-                    .to_string(),
-            );
+            self.lan_nat_loopback_name = Some(name);
+            if self.plane == ControlPlane::ZebraRs {
+                self.notes.push(
+                    "add-lan-nat-policy: the mapped prefixes are routed into the VPP FIB via the LAN NAT loopback, but zebra-rs has no Null/blackhole static form in this rendering, so they are not advertised to routing peers on this plane"
+                        .to_string(),
+                );
+            }
         }
+        let loopback = self
+            .lan_nat_loopback_name
+            .clone()
+            .expect("the loopback was just created or already existed");
         for rule in rules {
             if let Some(source) = rule.get("source") {
                 let matched = source.get("match").and_then(Value::as_str).unwrap_or("");
@@ -4788,6 +4833,20 @@ impl Translator {
                     self.vpp_api.push(format!(
                         "lan-nat 1to1 src match {matched} action {action} interface {vpp_name}"
                     ));
+                    if !self.lan_nat_prefixes.iter().any(|seen| seen == action) {
+                        self.lan_nat_prefixes.push(action.to_string());
+                        self.vpp_cli
+                            .push(format!("ip route add {action} via rx-ip4 {loopback}"));
+                        if self.plane == ControlPlane::Frr {
+                            self.frr_routes.push(StaticRoute {
+                                prefix: action.to_string(),
+                                via: String::new(),
+                                host: Some("Null0".to_string()),
+                                tunnel_ref: None,
+                                remove: false,
+                            });
+                        }
+                    }
                 }
             }
             if let Some(destination) = rule.get("destination") {
@@ -7358,16 +7417,50 @@ impl Translator {
             frr_config.push("!".to_string());
         }
         frr_config.extend(self.frr_route_maps.iter().cloned());
+        if !self.lan_nat_prefixes.is_empty() {
+            // The LAN NAT redistribution skeleton (F27),
+            // the original's frr_setup_config shape: the
+            // ACL accumulates the mapped prefixes, the
+            // route-map matches it, and the OSPF block
+            // below (and the BGP address-family, rendered
+            // in add_routing_bgp) redistribute the Null0
+            // statics through it.
+            for prefix in &self.lan_nat_prefixes {
+                frr_config.push(format!(
+                    "access-list {FRR_NAME_PREFIX}-redist-lan-nat-acl permit {prefix}"
+                ));
+            }
+            frr_config.push("!".to_string());
+            frr_config.push(format!(
+                "route-map {FRR_NAME_PREFIX}-redist-lan-nat-rm permit 1"
+            ));
+            frr_config.push(format!(
+                " match ip address {FRR_NAME_PREFIX}-redist-lan-nat-acl"
+            ));
+            frr_config.push("!".to_string());
+        }
         for (name, lines) in &self.frr_interfaces {
             frr_config.push(format!("interface {name}"));
             frr_config.extend(lines.iter().cloned());
             frr_config.push("!".to_string());
         }
-        if !self.frr_interfaces.is_empty() || self.redistribute_static || !self.frr_ospf.is_empty()
+        if !self.frr_interfaces.is_empty()
+            || self.redistribute_static
+            || !self.frr_ospf.is_empty()
+            || !self.lan_nat_prefixes.is_empty()
         {
             frr_config.push("router ospf".to_string());
             if self.redistribute_static {
+                // The plain form already redistributes
+                // every static, the LAN NAT Null0 routes
+                // included; a second route-map form would
+                // replace it in FRR and narrow the
+                // add-route redistribution (F27).
                 frr_config.push(" redistribute static".to_string());
+            } else if !self.lan_nat_prefixes.is_empty() {
+                frr_config.push(format!(
+                    " redistribute static route-map {FRR_NAME_PREFIX}-redist-lan-nat-rm"
+                ));
             }
             frr_config.extend(self.frr_ospf.iter().cloned());
             frr_config.push("!".to_string());
@@ -9877,14 +9970,90 @@ mod tests {
                 "lan-nat 1to1 dst match 100.64.1.0/24 action 10.0.1.0/24",
             ]
         );
-        let tail = &plan.vpp_cli[plan.vpp_cli.len() - 3..];
+        let tail = &plan.vpp_cli[plan.vpp_cli.len() - 4..];
         assert_eq!(
             tail,
             [
                 "create loopback interface instance 0",
                 "set interface ip address loop0 169.254.0.1/32",
                 "set interface state loop0 up",
+                // F27: the mapped prefix routed into the
+                // VPP FIB as a receive route on the LAN
+                // NAT loopback (the original's
+                // INTERFACE_RX path). The destination
+                // action prefix gets no route.
+                "ip route add 100.64.0.0/24 via rx-ip4 loop0",
             ]
+        );
+        // F27: the FRR advertisement — Null0 static,
+        // redistribution ACL and route-map, OSPF
+        // redistribution through the route-map.
+        assert_eq!(
+            plan.frr_config,
+            vec![
+                "access-list flexiwan-redist-lan-nat-acl permit 100.64.0.0/24",
+                "!",
+                "route-map flexiwan-redist-lan-nat-rm permit 1",
+                " match ip address flexiwan-redist-lan-nat-acl",
+                "!",
+                "router ospf",
+                " redistribute static route-map flexiwan-redist-lan-nat-rm",
+                "!",
+                "ip route 100.64.0.0/24 Null0",
+                "!",
+            ]
+        );
+        assert!(
+            !plan
+                .notes
+                .iter()
+                .any(|note| note.contains("advertised as static routes by the applier")),
+            "{:?}",
+            plan.notes
+        );
+    }
+
+    #[test]
+    fn lan_nat_advertisement_deduplicates_and_notes_zebra() {
+        // Two rules sharing one mapped prefix, then a
+        // second policy message repeating it: one route
+        // and one advertisement (F27).
+        let rule = json!({
+            "source": {
+                "interface": "pci:0000:00:09.0",
+                "match": "10.0.0.0/24", "action": "100.64.0.0/24"
+            }
+        });
+        let requests = vec![
+            lan_interface(),
+            json!({"entity": "agent", "message": "add-lan-nat-policy", "params": {
+                "nat44-1to1": [rule.clone(), rule.clone()]
+            }}),
+            json!({"entity": "agent", "message": "add-lan-nat-policy", "params": {
+                "nat44-1to1": [rule]
+            }}),
+        ];
+        let plan = translate(&requests, &names()).unwrap();
+        let count = |lines: &[String], needle: &str| {
+            lines.iter().filter(|line| line.contains(needle)).count()
+        };
+        assert_eq!(count(&plan.vpp_cli, "ip route add 100.64.0.0/24"), 1);
+        assert_eq!(count(&plan.frr_config, "ip route 100.64.0.0/24 Null0"), 1);
+        assert_eq!(count(&plan.frr_config, "access-list"), 1);
+        assert_eq!(count(&plan.vpp_cli, "create loopback"), 1);
+
+        // zebra-rs: the VPP receive route stands, the
+        // missing peer advertisement is noted, and no
+        // FRR form leaks into the plan.
+        let plan = translate_with_plane(&requests, &names(), ControlPlane::ZebraRs).unwrap();
+        assert_eq!(count(&plan.vpp_cli, "ip route add 100.64.0.0/24"), 1);
+        assert!(plan.frr_config.is_empty(), "{:?}", plan.frr_config);
+        assert!(
+            plan.notes
+                .iter()
+                .any(|note| note.contains("not advertised to routing peers")),
+            "{:?}",
+            plan.notes
         );
     }
 

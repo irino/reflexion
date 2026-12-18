@@ -3345,7 +3345,10 @@ pub fn negate_frr(lines: &[String]) -> Result<Vec<String>, String> {
                 in_block = true;
             } else if let Some(stripped) = trimmed.strip_prefix("no ") {
                 out.push(stripped.to_string());
-            } else if trimmed.starts_with("ip route ") || trimmed.starts_with("ip prefix-list ") {
+            } else if trimmed.starts_with("ip route ")
+                || trimmed.starts_with("ip prefix-list ")
+                || trimmed.starts_with("access-list ")
+            {
                 out.push(format!("no {trimmed}"));
             } else {
                 return Err(format!(
@@ -4348,6 +4351,15 @@ impl RealTarget {
                 },
                 ["create", "tap", "id", id, ..] => Some(Some(format!("delete tap tap{id}"))),
                 ["lcp", "create", name, "host-if", _] => Some(Some(format!("lcp delete {name}"))),
+                // The LAN NAT mapped-prefix receive route
+                // (F27): deletion repeats the add form
+                // with `del`, and deleting an absent route
+                // is a silent success on the pinned VPP
+                // (probe-verified), so retraction is
+                // idempotent.
+                ["ip", "route", "add", prefix, "via", "rx-ip4", name] => {
+                    Some(Some(format!("ip route del {prefix} via rx-ip4 {name}")))
+                }
                 ["set", "interface", "ip", "address", name, cidr] => {
                     Some(Some(format!("set interface ip address del {name} {cidr}")))
                 }
@@ -7415,6 +7427,38 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
     }
 
     #[test]
+    fn vpp_cli_retract_deletes_lan_nat_receive_route_first() {
+        // F27: the displaced LAN NAT plan's mapped-prefix
+        // receive route deletes before the loopback it
+        // names (reverse construction order), so the
+        // route never outlives its interface.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner::default();
+        let mut target = make_target(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::VppDpdk,
+        );
+        let retract = lines(&[
+            "create loopback interface instance 0",
+            "set interface ip address loop0 169.254.0.1/32",
+            "set interface state loop0 up",
+            "ip route add 100.64.0.0/24 via rx-ip4 loop0",
+        ]);
+        target.exec_vpp_cli_retract(&retract, &[]).unwrap();
+        assert_eq!(
+            vppctl_lines(&runner),
+            lines(&[
+                "ip route del 100.64.0.0/24 via rx-ip4 loop0",
+                "set interface state loop0 down",
+                "set interface ip address del loop0 169.254.0.1/32",
+                "delete loopback interface intfc loop0",
+            ])
+        );
+    }
+
+    #[test]
     fn vpp_cli_retract_protect_delete_synthesis() {
         // The GRE survives (its state/bridge lines are in
         // the resulting plan) but the protection leaves:
@@ -7924,6 +7968,9 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
             "!",
             "ip route 10.0.0.0/8 192.0.2.1",
             "no ip route 10.9.0.0/16 192.0.2.1",
+            // The LAN NAT advertisement forms (F27).
+            "access-list flexiwan-redist-lan-nat-acl permit 100.64.0.0/24",
+            "ip route 100.64.0.0/24 Null0",
         ]
         .iter()
         .map(|line| line.to_string())
@@ -7944,6 +7991,8 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
                 "exit",
                 "no ip route 10.0.0.0/8 192.0.2.1",
                 "ip route 10.9.0.0/16 192.0.2.1",
+                "no access-list flexiwan-redist-lan-nat-acl permit 100.64.0.0/24",
+                "no ip route 100.64.0.0/24 Null0",
             ]
         );
     }

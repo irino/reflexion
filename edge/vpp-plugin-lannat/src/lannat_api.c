@@ -188,20 +188,51 @@ vl_api_reflexion_lannat_attach_detach_match_acls_t_handler (
 	  prefix_from_api (&dst->dst, &m->dst);
 	  dst->action_index = m->action_index;
 	}
-      rv = vnet_feature_enable_disable ("ip4-unicast", "reflexion-lannat",
-					mp->sw_if_index, 1, 0, 0);
-      if (rv != 0)
-	rv = VNET_API_ERROR_INVALID_ARGUMENT;
+      /* Enable only on the transition (F26/F27): VPP
+	 does not dedupe, so a re-attach without detach
+	 would put the node on the arc twice, and an
+	 attach with an empty match list must leave the
+	 feature disabled, not enabled with no matches. */
+      if (mp->total_match_count > 0 && !iface->feature_enabled)
+	{
+	  rv = vnet_feature_enable_disable ("ip4-unicast",
+					    "reflexion-lannat",
+					    mp->sw_if_index, 1, 0, 0);
+	  if (rv != 0)
+	    rv = VNET_API_ERROR_INVALID_ARGUMENT;
+	  else
+	    iface->feature_enabled = 1;
+	}
+      else if (mp->total_match_count == 0 && iface->feature_enabled)
+	{
+	  rv = vnet_feature_enable_disable ("ip4-unicast",
+					    "reflexion-lannat",
+					    mp->sw_if_index, 0, 0, 0);
+	  if (rv != 0)
+	    rv = VNET_API_ERROR_INVALID_ARGUMENT;
+	  else
+	    iface->feature_enabled = 0;
+	}
     }
   else
     {
-      /* The detach carries no list: clear and disable. */
+      /* The detach carries no list: clear and disable,
+	 but only on the transition — disabling an
+	 already-disabled feature is a no-op success, and
+	 a repeated detach must not eat an enable that a
+	 later attach legitimately made. */
       vec_reset_length (iface->input_matches);
       vec_reset_length (iface->output_matches);
-      rv = vnet_feature_enable_disable ("ip4-unicast", "reflexion-lannat",
-					mp->sw_if_index, 0, 0, 0);
-      if (rv != 0)
-	rv = VNET_API_ERROR_INVALID_ARGUMENT;
+      if (iface->feature_enabled)
+	{
+	  rv = vnet_feature_enable_disable ("ip4-unicast",
+					    "reflexion-lannat",
+					    mp->sw_if_index, 0, 0, 0);
+	  if (rv != 0)
+	    rv = VNET_API_ERROR_INVALID_ARGUMENT;
+	  else
+	    iface->feature_enabled = 0;
+	}
     }
 
 out:

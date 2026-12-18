@@ -49,6 +49,16 @@ typedef struct
 {
   lannat_match_t *input_matches;  /* vec */
   lannat_match_t *output_matches; /* vec */
+  /* The ip4-unicast feature is enabled on this
+     interface. VPP does not dedupe feature enables:
+     enabling twice puts the node on the arc twice
+     (one packet traverses it twice) and a single
+     disable removes only one entry, leaving the
+     feature enabled with empty match lists (F26/F27).
+     The plugin therefore tracks the enable itself and
+     calls vnet_feature_enable_disable only on the
+     transitions. */
+  u8 feature_enabled;
 } lannat_iface_t;
 
 typedef struct

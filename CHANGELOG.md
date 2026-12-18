@@ -575,6 +575,37 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **LAN-NAT 1:1 mapped-prefix advertisement** (agent +
+  lannat plugin, patch 124, Phase 6 tranche-8 finding
+  F27): the mapped (source action) prefixes had no
+  route in the VPP FIB or FRR — the plan note claimed
+  the applier advertised them as static routes, but
+  nothing did, so return/inbound traffic died
+  (P6-06b). The translator now renders the original
+  agent's advertisement: a VPP receive route per
+  mapped prefix (`ip route add <prefix> via rx-ip4
+  <lan-nat-loopback>`, the CLI form of the original's
+  INTERFACE_RX path; probe-verified on the pinned VPP
+  27.02 — the packet re-enters on the loopback, the
+  return match fires, no static neighbor or glean
+  adjacency is involved, and add/del repeats are
+  silent successes), plus on the FRR plane the
+  original's `ip route <prefix> Null0` with the
+  prefix in the `flexiwan-redist-lan-nat-acl`
+  access-list, the matching route-map, and OSPF
+  redistribution through it (BGP already redistributed
+  through that route-map). Retraction negates the
+  FRR lines and deletes the receive route before its
+  loopback; repeated applies are idempotent. On the
+  zebra-rs plane the VPP route stands alone and the
+  missing peer advertisement is noted in the plan.
+  The lannat plugin now tracks its per-interface
+  feature enable: a re-attach no longer duplicates
+  the node on the arc, and an empty match list (or a
+  detach) leaves the feature disabled instead of
+  enabled with no matches. Live re-validation of
+  P6-06b is tranche 9; no sub-entry pass is recorded.
+
 - **AF-XDP QoS apply: appid marker policer shape**
   (agent, patch 123, Phase 6 tranche-8 finding F28):
   the AF-XDP QoS apply failed 502 deterministically —

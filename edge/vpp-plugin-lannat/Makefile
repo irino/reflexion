@@ -71,11 +71,11 @@ $(GEN)/reflexion_lannat.api_json.h $(BUILD_DIR)/reflexion_lannat.api.json: refle
 		--input reflexion_lannat.api \
 		--output $(BUILD_DIR)/reflexion_lannat.api.json JSON
 
-$(BUILD_DIR)/lannat.o: src/lannat.c
+$(BUILD_DIR)/lannat.o: src/lannat.c src/lannat.h
 	@mkdir -p $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/lannat_api.o: src/lannat_api.c $(GEN)/reflexion_lannat.api.c \
+$(BUILD_DIR)/lannat_api.o: src/lannat_api.c src/lannat.h $(GEN)/reflexion_lannat.api.c \
 		$(GEN)/reflexion_lannat.api_json.h
 	@mkdir -p $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
