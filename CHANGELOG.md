@@ -588,6 +588,36 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **Interface-map keys without the `pci:` prefix are
+  no longer silently inert** (agent, patch 129, Phase 6
+  tranche-9 finding F32): `REFLEXION_INTERFACE_MAP`
+  keys were stored verbatim, so a bare PCI address
+  (`0000:00:08.00=p6-wan-a`, the sysfs spelling) seeded
+  a name-book record no `pci:0000:00:08.00` lookup
+  could hit; the mapping did nothing until apply
+  rendered a placeholder name and failed elsewhere
+  (tranche 9: `lcp create pci-0000-00-08-00 ...`
+  unknown input, HTTP 502). Earlier tranches were
+  masked by pre-existing `pci:` records until the F29
+  residue drop removed them. Keys are now normalized
+  to lookup form at parse time — bare PCI gains the
+  `pci:` prefix, PCI hex is lowercased, a one-digit
+  function is zero-padded, a VLAN key's PCI tail
+  (bare or prefixed) and a bare USB path normalize
+  the same way — with a warning log naming the
+  written and normalized forms, so existing
+  hand-written maps keep working. A key with no
+  lookup form (not PCI / VLAN-over-PCI / USB), a
+  whitespace-bearing name, or a duplicate key after
+  normalization fails startup loudly instead of
+  seeding an inert record; seeding a
+  programmatically built map normalizes and refuses
+  the same way, and a mapping naming the management
+  interface is still refused. Verified by agent unit
+  tests (bare key resolves, documented form
+  unchanged, sibling spellings, loud refusal,
+  management refusal); live re-validation is
+  tranche 10, no sub-entry pass is recorded.
 - **Plane-switch retraction no longer wedges apply**
   (agent, patch 127, Phase 6 tranche-8 finding F29):
   switching AF-XDP to kernel wedged the first kernel

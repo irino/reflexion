@@ -663,6 +663,22 @@ not exercised). Fixes F26-F31 landed as patches
 tranche 9; no pass is recorded by this reflection.
 ED-02a.1/a.2 remain partial, no parent closes, count
 stays 21 parents.
+Patch 129 (2026-12-18) fixed finding F32 (Phase 6
+tranche 9, 2026-12-18: interface-map keys without the
+`pci:` prefix were silently inert — stored verbatim,
+never matching a `pci:...` lookup, exposed when the
+F29 residue drop removed the pre-existing `pci:`
+records that had masked them) in code: keys normalize
+to lookup form at parse time (bare PCI gains `pci:`,
+hex lowercased, one-digit function zero-padded, VLAN
+PCI tail and bare USB path likewise) with a warning
+log, keys with no lookup form / whitespace-bearing
+names / post-normalization duplicates fail startup
+loudly, seeding refuses the same way, and the
+management-interface refusal is unchanged. Verified
+by agent unit tests; live re-validation is tranche
+10. No sub-entry pass is recorded; count stays 21
+parents.
 
 ---
 
@@ -1513,6 +1529,23 @@ stays 21 parents.
   code-fixed (probe/unit verified as recorded in their entries above) with live
   re-validation pending tranche 9; this reflection records no new pass. ED-02a.1/a.2
   remain partial, no parent closes, count stays 21 parents.
+- F32 (tranche 9, 2026-12-18: the first DIA applies
+  returned HTTP 502, `lcp create pci-0000-00-08-00
+  host-if vpp0` unknown input, because the lab-guard
+  interface-map keys lacked the `pci:` prefix;
+  `seed_explicit_map` stored them verbatim so no
+  `pci:0000:00:08.00` lookup matched. Earlier tranches
+  were masked by pre-existing `pci:` records; the F29
+  residue drop removed those and exposed the inert
+  seed) is code-fixed in patch 129: normalization to
+  lookup form with a warning log (existing hand-written
+  maps keep working), loud startup refusal for keys
+  with no lookup form, and the sibling silent-inert
+  spellings (unpadded/uppercase PCI, bare VLAN tail,
+  bare USB path, post-normalization duplicates) handled
+  consistently. Verified by agent unit tests; live
+  re-validation is tranche 10. No sub-entry pass is
+  recorded; count stays 21 parents.
 - Confidence: high for a–g; ED-02h.1-h.3 passed as recorded above, ED-02h.4 not run.
 
 ### ED-04 — zebra-rs targets: only a static route ever verified live (the one-document apply + readback is implemented)

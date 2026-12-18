@@ -2363,6 +2363,21 @@ impl NameBook {
         let mut changed = false;
         let mut refused = Vec::new();
         for (dev_id, name) in map {
+            // F32: a key that is not in lookup form
+            // (`pci:0000:00:08.00`) can never match a
+            // registered dev_id; normalize the forms
+            // that have an unambiguous lookup form and
+            // refuse the rest instead of seeding a
+            // silently inert record. `parse_interface_map`
+            // already normalizes the operator surface;
+            // this covers programmatically built maps.
+            let dev_id = match normalize_interface_map_key(dev_id) {
+                Ok(normalized) => normalized,
+                Err(why) => {
+                    refused.push(format!("interface map {dev_id}={name} refused: {why}"));
+                    continue;
+                }
+            };
             if management == Some(name.as_str()) {
                 refused.push(format!(
                     "interface map {dev_id}={name} refused: {name} is the \
@@ -2370,8 +2385,8 @@ impl NameBook {
                 ));
                 continue;
             }
-            if self.records.get(dev_id) != Some(name) {
-                self.records.insert(dev_id.clone(), name.clone());
+            if self.records.get(&dev_id) != Some(name) {
+                self.records.insert(dev_id, name.clone());
                 changed = true;
             }
         }
@@ -2409,10 +2424,13 @@ impl NameBook {
             if proven.contains(name) {
                 continue;
             }
-            if explicit
-                .iter()
-                .any(|(mapped_id, mapped_name)| mapped_id == dev_id && mapped_name == name)
-            {
+            if explicit.iter().any(|(mapped_id, mapped_name)| {
+                // F32: compare in lookup form, so a
+                // bare-PCI explicit key still exempts
+                // the record it seeded.
+                normalize_interface_map_key(mapped_id).as_deref() == Ok(dev_id.as_str())
+                    && mapped_name == name
+            }) {
                 continue;
             }
             dropped.push((dev_id.clone(), name.clone()));
@@ -2462,11 +2480,92 @@ fn host_netdev_up_targets(
     Ok(targets)
 }
 
+/// Normalizes one explicit interface-map key to the
+/// lookup form a registered `dev_id` carries
+/// (`pci:0000:00:08.00`, `vlan.10.pci:0000:00:08.00`,
+/// `usb:usb1/1-2/1-2:1.0` — the forms the inventory
+/// derives and the backend accepts), or explains why
+/// the key can never match one (finding F32).
+///
+/// A bare PCI address (`0000:00:08.00`, the sysfs
+/// spelling) gains the `pci:` prefix, PCI hex is
+/// lowercased and a one-digit function zero-padded
+/// (`pci:0000:00:08.0` -> `pci:0000:00:08.00`), a
+/// VLAN key's PCI tail is normalized the same way
+/// (bare tail included), and a bare USB path
+/// (`usb1/1-2/1-2:1.0`) gains the `usb:` prefix:
+/// each of those spellings previously seeded a
+/// record no lookup could ever hit, silently.
+/// Anything else is refused, so a typo fails loudly
+/// at startup instead of misresolving at apply time.
+fn normalize_interface_map_key(key: &str) -> Result<String, String> {
+    fn pci_tail(tail: &str) -> Option<String> {
+        let (address, function) = tail.split_once('.')?;
+        let fields: Vec<&str> = address.split(':').collect();
+        let hex = |field: &str, lens: &[usize]| {
+            lens.contains(&field.len()) && field.chars().all(|c| c.is_ascii_hexdigit())
+        };
+        let address_ok = match fields.as_slice() {
+            [bus, slot] => hex(bus, &[2]) && hex(slot, &[2]),
+            [domain, bus, slot] => hex(domain, &[2, 4]) && hex(bus, &[2]) && hex(slot, &[2]),
+            _ => false,
+        };
+        if !address_ok || !hex(function, &[1, 2]) {
+            return None;
+        }
+        let function = u8::from_str_radix(function, 16).ok()?;
+        Some(format!("{}.{function:02x}", address.to_ascii_lowercase()))
+    }
+    let lower = key.to_ascii_lowercase();
+    if let Some(tail) = lower.strip_prefix("pci:") {
+        if let Some(tail) = pci_tail(tail) {
+            return Ok(format!("pci:{tail}"));
+        }
+    } else if let Some(rest) = lower.strip_prefix("vlan.") {
+        if let Some((tag, tail)) = rest.split_once('.') {
+            let tail = tail.strip_prefix("pci:").unwrap_or(tail);
+            if let (Ok(tag), Some(tail)) = (tag.parse::<u32>(), pci_tail(tail)) {
+                if (1..=4094).contains(&tag) {
+                    return Ok(format!("vlan.{tag}.pci:{tail}"));
+                }
+            }
+        }
+    } else if let Some(rest) = lower.strip_prefix("usb:") {
+        if !rest.is_empty() && !rest.chars().any(char::is_whitespace) {
+            return Ok(format!("usb:{rest}"));
+        }
+    } else if let Some(tail) = pci_tail(&lower) {
+        return Ok(format!("pci:{tail}"));
+    } else if lower.starts_with("usb")
+        && lower[3..].starts_with(|c: char| c.is_ascii_digit())
+        && lower.contains('/')
+        && !lower.chars().any(char::is_whitespace)
+    {
+        return Ok(format!("usb:{lower}"));
+    }
+    Err(format!(
+        "key {key:?} is not a dev_id in lookup form \
+         (pci:DDDD:BB:SS.FF, vlan.<tag>.pci:DDDD:BB:SS.FF or \
+         usb:...); it could never match a registered interface"
+    ))
+}
+
 /// Parses `REFLEXION_INTERFACE_MAP`: comma-separated
 /// `dev_id=name` pairs, e.g.
 /// `pci:0000:00:08.00=p6-wan-a,pci:0000:00:09.00=p6-lan1`.
+///
+/// Keys are normalized to lookup form (finding F32:
+/// a bare PCI address such as `0000:00:08.00`
+/// previously seeded a record no `pci:...` lookup
+/// could hit, and the mapping was silently inert
+/// until apply rendered a placeholder name). A
+/// normalized key is logged as a warning so the
+/// operator can fix the spelling; a key with no
+/// lookup form, a whitespace-bearing name, or a
+/// duplicate key (after normalization) fails loudly
+/// at startup.
 pub fn parse_interface_map(text: &str) -> Result<Vec<(String, String)>, String> {
-    let mut map = Vec::new();
+    let mut map: Vec<(String, String)> = Vec::new();
     for pair in text
         .split(',')
         .map(str::trim)
@@ -2476,10 +2575,24 @@ pub fn parse_interface_map(text: &str) -> Result<Vec<(String, String)>, String> 
             .split_once('=')
             .ok_or_else(|| format!("interface map entry {pair:?} is not dev_id=name"))?;
         let (dev_id, name) = (dev_id.trim(), name.trim());
-        if dev_id.is_empty() || name.is_empty() {
+        if dev_id.is_empty() || name.is_empty() || name.chars().any(char::is_whitespace) {
             return Err(format!("interface map entry {pair:?} is not dev_id=name"));
         }
-        map.push((dev_id.to_string(), name.to_string()));
+        let normalized = normalize_interface_map_key(dev_id)
+            .map_err(|why| format!("interface map entry {pair:?}: {why}"))?;
+        if normalized != dev_id {
+            eprintln!(
+                "reflexion-agent: interface map key {dev_id} normalized to \
+                 {normalized} (F32); write the pci:/usb: lookup form to \
+                 silence this warning"
+            );
+        }
+        if map.iter().any(|(seen, _)| seen == &normalized) {
+            return Err(format!(
+                "interface map entry {pair:?}: {normalized} is mapped twice"
+            ));
+        }
+        map.push((normalized, name.to_string()));
     }
     Ok(map)
 }
@@ -5742,10 +5855,16 @@ impl RealTarget {
                 .filter_map(|iface| iface.dev_id.map(|dev_id| (dev_id, iface.name)))
                 .collect();
         for (dev_id, name) in &self.cfg.interface_map {
-            let wanted = crate::afpacket::canonical_dev_id(dev_id);
+            // F32: evidence is keyed in lookup form;
+            // a key with no lookup form was refused
+            // at seeding and proves nothing here.
+            let Ok(dev_id) = normalize_interface_map_key(dev_id) else {
+                continue;
+            };
+            let wanted = crate::afpacket::canonical_dev_id(&dev_id);
             evidence
                 .retain(|(candidate, _)| crate::afpacket::canonical_dev_id(candidate) != wanted);
-            evidence.push((dev_id.clone(), name.clone()));
+            evidence.push((dev_id, name.clone()));
         }
         evidence
     }
@@ -10466,6 +10585,92 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
                 .map(String::as_str),
             Some("p6-lan1")
         );
+    }
+
+    #[test]
+    fn interface_map_keys_normalize_to_lookup_form() {
+        // F32 (tranche 9): lab-guard keys without the
+        // `pci:` prefix seeded records no lookup could
+        // hit, silently. Bare PCI keys now normalize
+        // (existing hand-written maps keep working),
+        // the documented form is unchanged, sibling
+        // spellings with an unambiguous lookup form
+        // normalize the same way, and keys with no
+        // lookup form fail loudly at parse time.
+        let map = parse_interface_map("0000:00:08.00=p6-wan-a,pci:0000:00:09.00=p6-lan1").unwrap();
+        assert_eq!(
+            map,
+            vec![
+                ("pci:0000:00:08.00".to_string(), "p6-wan-a".to_string()),
+                ("pci:0000:00:09.00".to_string(), "p6-lan1".to_string()),
+            ]
+        );
+        // The normalized record resolves under the
+        // registered dev_id, and the management
+        // destination is still refused.
+        let mut book = NameBook::default();
+        let (changed, refused) = book.seed_explicit_map(&map, Some("mgmt0"));
+        assert!(changed && refused.is_empty());
+        assert_eq!(
+            book.records.get("pci:0000:00:08.00").map(String::as_str),
+            Some("p6-wan-a")
+        );
+        let mgmt = parse_interface_map("0000:00:0a.00=mgmt0").unwrap();
+        let (_, refused) = book.seed_explicit_map(&mgmt, Some("mgmt0"));
+        assert_eq!(refused.len(), 1);
+        assert!(!book.records.contains_key("pci:0000:00:0a.00"));
+
+        // Sibling silent-inert spellings: unpadded or
+        // uppercase PCI, bare VLAN tail, bare USB path.
+        for (written, lookup) in [
+            ("pci:0000:00:08.0", "pci:0000:00:08.00"),
+            ("PCI:0000:00:0A.00", "pci:0000:00:0a.00"),
+            ("0000:00:08.0", "pci:0000:00:08.00"),
+            ("vlan.10.0000:00:08.00", "vlan.10.pci:0000:00:08.00"),
+            ("vlan.10.pci:0000:00:08.0", "vlan.10.pci:0000:00:08.00"),
+            ("usb1/1-2/1-2:1.0", "usb:usb1/1-2/1-2:1.0"),
+            ("usb:usb1/1-2/1-2:1.0", "usb:usb1/1-2/1-2:1.0"),
+        ] {
+            let parsed = parse_interface_map(&format!("{written}=p6-x")).unwrap();
+            assert_eq!(parsed[0].0, lookup, "written {written}");
+        }
+
+        // No lookup form: refuse loudly, never seed.
+        for written in [
+            "p6-wan-a=p6-x",
+            "pci:0000:00:08=p6-x",
+            "pci:0000:00:08.000=p6-x",
+            "pci:zz:00:08.00=p6-x",
+            "vlan.0.pci:0000:00:08.00=p6-x",
+            "vlan.4095.pci:0000:00:08.00=p6-x",
+            "loopback:0=p6-x",
+            "app_ntop0=p6-x",
+            "pci:0000:00:08.00=p6 wan",
+        ] {
+            assert!(parse_interface_map(written).is_err(), "written {written}");
+        }
+        // The same device spelled two ways is a
+        // duplicate, not a silent last-wins.
+        assert!(parse_interface_map("0000:00:08.00=p6-a,pci:0000:00:08.00=p6-b").is_err());
+
+        // A programmatically built map bypasses the
+        // parser; seeding still normalizes and still
+        // refuses a key with no lookup form.
+        let mut book = NameBook::default();
+        let (changed, refused) = book.seed_explicit_map(
+            &[
+                ("0000:00:08.00".to_string(), "p6-wan-a".to_string()),
+                ("bogus".to_string(), "p6-lan1".to_string()),
+            ],
+            None,
+        );
+        assert!(changed);
+        assert_eq!(refused.len(), 1);
+        assert_eq!(
+            book.records.get("pci:0000:00:08.00").map(String::as_str),
+            Some("p6-wan-a")
+        );
+        assert!(!book.records.contains_key("bogus"));
     }
 
     #[test]
