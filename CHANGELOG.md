@@ -1184,6 +1184,20 @@ this state and `docs/open-items.md` for everything still open.
   api-client/agent/ml-core, frontend on api-client, agent on
   ml-core), and the backend CI workflow also triggers on
   `edge/ml-core/**`.
+- **Agent self-upgrade: spawn retries on `ETXTBSY`**
+  (agent, interrupt patch 122a, reported at patch 122):
+  executing a just-written binary intermittently failed
+  with "Text file busy" — the launcher rolled a healthy
+  upgrade back and the staged `--version` check could fail
+  an upgrade outright. The writer had already closed its
+  handle; the busy holder is a child forked by another
+  thread during the write window, which inherits the write
+  descriptor until its own `execve` closes it. Both spawn
+  sites now retry that one errno for up to two seconds;
+  any other error, and a busy error outlasting the budget,
+  keeps the existing failure path. (Entry appended at the
+  end of this section so the interrupt patch applies on
+  patch 122 without disturbing patch 123's context.)
 
 ### Security
 

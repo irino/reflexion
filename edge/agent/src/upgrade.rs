@@ -576,9 +576,13 @@ impl Executor {
         // The staged binary must at least start and report
         // the target version before it can become current;
         // the launcher's health gate covers the rest.
-        let output = std::process::Command::new(&staged)
+        let mut command = std::process::Command::new(&staged);
+        command
             .arg("--version")
-            .output()
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let output = spawn_retrying_busy(&mut command)
+            .and_then(|child| child.wait_with_output())
             .map_err(|e| format!("staged binary does not run: {e}"))?;
         let reported = String::from_utf8_lossy(&output.stdout);
         if !output.status.success() || !reported.contains(&state.target_version) {
@@ -609,6 +613,64 @@ impl Executor {
             &Path::new("versions").join(&state.target_version),
         )
     }
+}
+
+/// How long a spawn keeps retrying while the binary is
+/// momentarily busy (`ETXTBSY`). The holder is a transient
+/// pre-exec child (below), so this only has to outlast a
+/// scheduling delay, not a real writer.
+const BUSY_RETRY_BUDGET: Duration = Duration::from_secs(2);
+
+/// Spawns `command`, retrying briefly on `ETXTBSY`
+/// ("Text file busy").
+///
+/// Executing a file fails with `ETXTBSY` while *any* process
+/// holds it open for writing — including a child another
+/// thread forked during the write window, which inherits the
+/// write descriptor and holds it until its own `execve`
+/// closes it (`O_CLOEXEC`). The writer here has already
+/// closed its handle; the busy holder is that pre-exec child,
+/// and under load it may not be scheduled to exec for a
+/// while. Neither `fsync` nor write-then-rename helps (the
+/// inherited descriptor names the same inode), and no lock
+/// can stop unrelated threads or processes from forking, so
+/// a bounded retry on this one errno is the fix: the holder
+/// is gone by construction once it execs or exits. Measured
+/// with a spawn-load harness: 935 of 18,000 execs of
+/// just-written scripts failed `ETXTBSY` without the retry.
+///
+/// Both call sites execute a binary this stack just wrote —
+/// the staged `--version` check (the agent process spawns
+/// subprocesses constantly while an upgrade stages) and the
+/// launcher starting `current` — so a spurious busy error
+/// would fail an upgrade, or roll a healthy one back. Any
+/// other error, and a busy error outlasting the budget,
+/// returns immediately to the caller's existing failure path.
+fn spawn_retrying_busy(
+    command: &mut std::process::Command,
+) -> std::io::Result<std::process::Child> {
+    spawn_retrying_busy_within(command, BUSY_RETRY_BUDGET)
+}
+
+fn spawn_retrying_busy_within(
+    command: &mut std::process::Command,
+    budget: Duration,
+) -> std::io::Result<std::process::Child> {
+    let deadline = std::time::Instant::now() + budget;
+    loop {
+        match command.spawn() {
+            Err(err) if is_text_file_busy(&err) && std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+}
+
+fn is_text_file_busy(err: &std::io::Error) -> bool {
+    // ETXTBSY is 26 on Linux; `ErrorKind::ExecutableFileBusy`
+    // is the portable spelling of the same condition.
+    err.kind() == std::io::ErrorKind::ExecutableFileBusy
 }
 
 fn set_executable(path: &Path) -> Result<(), String> {
@@ -801,13 +863,13 @@ pub fn launch(config: &LaunchConfig, args: &[String]) -> i32 {
             }
         }
         let binary = config.install_dir.join("current/reflexion-agent");
-        let mut child = match std::process::Command::new(&binary)
+        let mut command = std::process::Command::new(&binary);
+        command
             .args(args)
             .env("REFLEXION_AGENT_LAUNCHER", "1")
             .env("REFLEXION_AGENT_INSTALL_DIR", &config.install_dir)
-            .env("REFLEXION_AGENT_STATE", &config.state_dir)
-            .spawn()
-        {
+            .env("REFLEXION_AGENT_STATE", &config.state_dir);
+        let mut child = match spawn_retrying_busy(&mut command) {
             Ok(child) => child,
             Err(err) => {
                 eprintln!("launcher: cannot start {}: {err}", binary.display());
@@ -1237,5 +1299,51 @@ mod tests {
         );
         let current = std::fs::read_link(config.install_dir.join("current")).unwrap();
         assert_eq!(current, Path::new("versions/0.1.0"));
+    }
+
+    /// Regression for the patch-122 pre-commit failure:
+    /// `launcher_rolls_back_on_crash_on_start` died with
+    /// ETXTBSY because a child forked by a parallel test
+    /// during `write_script` inherited the write descriptor
+    /// and had not exec'd yet when the launcher spawned the
+    /// just-written script. Holding the file open for
+    /// writing reproduces that holder deterministically.
+    #[test]
+    fn spawn_retries_while_binary_is_text_file_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("reflexion-agent");
+        write_script(&script, "exit 0");
+        // The busy holder: an open write descriptor, released
+        // shortly after the spawn starts retrying.
+        let holder = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&script)
+            .unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            drop(holder);
+        });
+        let mut command = std::process::Command::new(&script);
+        let mut child = spawn_retrying_busy(&mut command)
+            .expect("spawn must outlast the transient busy holder");
+        assert!(child.wait().unwrap().success());
+        releaser.join().unwrap();
+    }
+
+    #[test]
+    fn spawn_busy_retry_is_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("reflexion-agent");
+        write_script(&script, "exit 0");
+        let _holder = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&script)
+            .unwrap();
+        let mut command = std::process::Command::new(&script);
+        let started = std::time::Instant::now();
+        let err = spawn_retrying_busy_within(&mut command, Duration::from_millis(300))
+            .expect_err("a holder that never releases must still fail");
+        assert!(is_text_file_busy(&err), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }
