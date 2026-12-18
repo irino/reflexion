@@ -542,6 +542,29 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Fixed
 
+- **AF-XDP QoS 適用：appid マーカーポリサーの形状**
+  （agent、パッチ123、Phase 6 第8弾発見 F28）：
+  AF-XDP QoS 適用が決定的に 502 で失敗していました
+  ——`policer_add_del: VPP error -7 creating policer
+  reflexion-appid-mark-2-2`。マーカーは 1R2C
+  ポリサーなのに非ゼロの excess burst
+  （`eb = cb = 125,000,000`）を持っていました。
+  ピン留め VPP 27.02 へのバイナリ API プローブで、
+  レートとバースト自体は受理され（cir
+  10,000,000 kbps、cb 125,000,000）、VPP は 1R2C
+  ポリサーに `eir = eb = 0` を要求し、非ゼロ値を
+  -7 で拒否することが分かりました。マーカーと
+  重要度別 threshold ポリサー（同型の欠陥）は
+  `eir`／`eb` をゼロのままにし、レート・
+  バースト・mark-and-transmit／drop アクションは
+  不変です。全4ポリサーコンストラクタの監査：
+  インタフェースポリサーは既に正しい形状で、ゼロの
+  RX 帯域を cir 1 にクランプします（cir 0 も -7）。
+  2R3C 分類ポリサーはゼロまたは逆転した保存
+  パーセントを受理形状（全レート非ゼロ、
+  `eir >= cir`）へクランプします。P6-07b の実機
+  再検証は第9弾で、子項目合格は記録しません。
+
 - **カーネル QoS 初回適用：tc teardown が既定 noqueue
   root を許容**（agent、パッチ122、Phase 6 第8弾発見
   F31）：既定の noqueue qdisc のみを持つカーネル

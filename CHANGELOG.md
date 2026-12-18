@@ -575,6 +575,29 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **AF-XDP QoS apply: appid marker policer shape**
+  (agent, patch 123, Phase 6 tranche-8 finding F28):
+  the AF-XDP QoS apply failed 502 deterministically —
+  `policer_add_del: VPP error -7 creating policer
+  reflexion-appid-mark-2-2`. The marker is a 1R2C
+  policer but carried a nonzero excess burst
+  (`eb = cb = 125,000,000`); a binary-API probe of
+  the pinned VPP 27.02 showed the rate and burst
+  themselves are accepted (cir 10,000,000 kbps,
+  cb 125,000,000) and that VPP requires `eir = eb =
+  0` on a 1R2C policer, rejecting any nonzero value
+  with -7. The marker and the per-importance
+  threshold policers (same defect) now leave
+  `eir`/`eb` zero, keeping their rates, bursts and
+  mark-and-transmit/drop actions unchanged. Audit of
+  all four policer constructors: the interface
+  policer was already in shape and now clamps a zero
+  RX bandwidth to cir 1 (cir 0 is also -7); the 2R3C
+  classification policer clamps zero or inverted
+  stored percents into the accepted shape (all rates
+  nonzero, `eir >= cir`). Live re-validation of
+  P6-07b is tranche 9; no sub-entry pass is recorded.
+
 - **Kernel QoS first apply: tc teardown tolerates the
   default noqueue root** (agent, patch 122, Phase 6
   tranche-8 finding F31): the first QoS apply on a

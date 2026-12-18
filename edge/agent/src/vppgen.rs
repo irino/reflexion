@@ -1291,7 +1291,10 @@ fn kbps_to_bps(kbps: u64) -> u64 {
 /// original's 100 Mbps default).
 pub fn qos_interface_policer_config(rx_kbps: u64) -> PolicerConfig {
     PolicerConfig {
-        cir_kbps: rx_kbps as u32,
+        // VPP rejects a zero CIR with -7 (probed on the
+        // pinned 27.02 for F28); a zero configured RX
+        // bandwidth still has to create the policer.
+        cir_kbps: rx_kbps.max(1) as u32,
         cb: policer_burst_size(kbps_to_bps(rx_kbps)),
         policer_type: POLICER_TYPE_1R2C,
         conform: POLICER_ACTION_TRANSMIT,
@@ -1316,8 +1319,15 @@ pub fn qos_classification_policer_config(
     low_percent: u64,
     medium_percent: u64,
 ) -> PolicerConfig {
-    let cir_kbps = rx_kbps * low_percent / 100;
-    let eir_kbps = rx_kbps * medium_percent / 100;
+    // VPP validates the 2R3C shape and rejects -7 when
+    // any of cir/eir/cb/eb is zero or eir < cir (probed
+    // on the pinned 27.02 for F28), so a zero or
+    // inverted stored percent pair is clamped into the
+    // accepted shape: cir at least 1 kbps, eir at least
+    // cir. The conform boundary (cir) is preserved; an
+    // inverted pair simply never colours exceed.
+    let cir_kbps = (rx_kbps * low_percent / 100).max(1);
+    let eir_kbps = (rx_kbps * medium_percent / 100).max(cir_kbps);
     PolicerConfig {
         cir_kbps: cir_kbps as u32,
         eir_kbps: eir_kbps as u32,
@@ -1451,7 +1461,10 @@ pub fn appid_marker_policer_config(dscp: u8) -> PolicerConfig {
     PolicerConfig {
         cir_kbps: APPID_MARKER_CIR_KBPS,
         cb: policer_burst_size(kbps_to_bps(APPID_MARKER_CIR_KBPS as u64)),
-        eb: policer_burst_size(kbps_to_bps(APPID_MARKER_CIR_KBPS as u64)),
+        // eir/eb stay zero: VPP requires both zero on a
+        // 1R2C policer and rejects any nonzero value
+        // with -7 (F28, probed on the pinned 27.02 —
+        // the rate and burst themselves are accepted).
         policer_type: POLICER_TYPE_1R2C,
         conform: POLICER_ACTION_MARK_AND_TRANSMIT,
         exceed: POLICER_ACTION_MARK_AND_TRANSMIT,
@@ -1493,7 +1506,8 @@ pub fn appid_threshold_policer_config(
     PolicerConfig {
         cir_kbps: cir_kbps as u32,
         cb: policer_burst_size(kbps_to_bps(cir_kbps)),
-        eb: policer_burst_size(kbps_to_bps(cir_kbps)),
+        // eir/eb stay zero, as on the marker: a nonzero
+        // eb on a 1R2C policer is rejected -7 (F28).
         policer_type: POLICER_TYPE_1R2C,
         conform: POLICER_ACTION_MARK_AND_TRANSMIT,
         exceed: over,
@@ -2220,6 +2234,20 @@ mod tests {
         expected.extend([POLICER_ACTION_TRANSMIT, 0]);
         assert_eq!(body, expected);
 
+        // F28 shape clamps: a zero RX bandwidth still
+        // creates the interface policer (cir 0 is -7),
+        // and the classification policer clamps zero or
+        // inverted percents into the 2R3C shape VPP
+        // accepts (all rates nonzero, eir >= cir).
+        assert_eq!(qos_interface_policer_config(0).cir_kbps, 1);
+        let inverted = qos_classification_policer_config(100_000, 70, 50);
+        assert_eq!(inverted.cir_kbps, 70_000);
+        assert_eq!(inverted.eir_kbps, 70_000);
+        let zero = qos_classification_policer_config(100_000, 0, 0);
+        assert_eq!(zero.cir_kbps, 1);
+        assert_eq!(zero.eir_kbps, 1);
+        assert!(zero.cb > 0 && zero.eb > 0);
+
         // The burst floor: a 1 Mbps classification rate
         // bursts at the 128*2048 floor, not 100 ms.
         assert_eq!(policer_burst_size(125_000), 262_144);
@@ -2386,6 +2414,12 @@ mod tests {
     fn appid_policer_configs_mark_and_drop_by_importance() {
         let marker = appid_marker_policer_config(46);
         assert_eq!(marker.policer_type, POLICER_TYPE_1R2C);
+        // F28: a 1R2C policer must carry eir = eb = 0;
+        // the pinned VPP rejects any nonzero value -7.
+        assert_eq!(marker.eir_kbps, 0);
+        assert_eq!(marker.eb, 0);
+        assert_eq!(marker.cir_kbps, APPID_MARKER_CIR_KBPS);
+        assert_eq!(marker.cb, 125_000_000);
         assert_eq!(marker.conform, POLICER_ACTION_MARK_AND_TRANSMIT);
         assert_eq!(marker.exceed, POLICER_ACTION_MARK_AND_TRANSMIT);
         assert_eq!(marker.violate, POLICER_ACTION_MARK_AND_TRANSMIT);
@@ -2399,6 +2433,8 @@ mod tests {
         // drops; high importance never drops.
         let low = appid_threshold_policer_config(200_000, 65, 10, false);
         assert_eq!(low.cir_kbps, 130_000);
+        assert_eq!(low.eir_kbps, 0);
+        assert_eq!(low.eb, 0);
         assert_eq!(low.exceed, POLICER_ACTION_DROP);
         let high = appid_threshold_policer_config(200_000, 100, 10, true);
         assert_eq!(high.exceed, POLICER_ACTION_MARK_AND_TRANSMIT);

@@ -536,6 +536,24 @@ classified; no tc class/filter deletes exist; shell
 teardowns already `|| true`). No pass is recorded:
 P6-07c re-validates in tranche 9, ED-02a.1 still lacks
 its QoS leg, count stays 21 parents.
+Patch 123 (2026-12-17) fixes F28 from tranche 8
+(2026-12-16, P6-07b FAIL): the AF-XDP QoS apply
+failed 502 deterministically on
+`policer_add_del` -7 creating the appid marker
+policer. A binary-API probe of the pinned VPP 27.02
+showed the suspected rate/burst limits do not exist
+in the tested range (cir 100,000,000 kbps and cb
+125,000,000 accepted); VPP validates the shape per
+policer type — 1R2C requires eir = eb = 0, 2R3C
+requires all rates nonzero with eir >= cir, and a
+zero cir/cb is -7. The marker and threshold
+policers (1R2C, previously eb = cb) now leave
+eir/eb zero with rates and actions unchanged; the
+interface policer clamps cir >= 1 and the
+classification policer clamps zero/inverted percents
+to eir >= cir >= 1. No pass is recorded: P6-07b
+re-validates in tranche 9, ED-02a.2 still lacks its
+QoS leg, count stays 21 parents.
 
 ---
 
