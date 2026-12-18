@@ -615,6 +615,29 @@ struct Iface {
     wan_nat_addresses: Vec<String>,
 }
 
+/// One LAN-NAT 1:1 rule in the canonical (original)
+/// shape, normalised by `Translator::lan_nat_entries`
+/// (F30): the source half names the ingress (LAN)
+/// interface and the inside-to-mapped prefix pair; the
+/// optional destination half is an additional forward
+/// DNAT pair, never the inbound return pair (every
+/// renderer derives the return translation from the
+/// source pair). `interface` is `None` only for a
+/// migrated kernel-workaround rule whose LAN interface
+/// could not be inferred uniquely; the kernel-family
+/// rendering of a destination-less rule does not need
+/// it, the VPP rendering refuses it by name.
+struct LanNatEntry {
+    /// Ingress interface dev_id, when known.
+    interface: Option<String>,
+    /// Inside (source match) prefix.
+    src_match: String,
+    /// Mapped (source action) prefix.
+    src_action: String,
+    /// Optional destination (match, action) pair.
+    dst: Option<(String, String)>,
+}
+
 /// The VPP loopback instance range the original edge
 /// reserves for Edge Loopback (logical) interfaces
 /// (`LOOPBACK_ID_LOGICAL_INTERFACE` in the original's
@@ -4753,11 +4776,33 @@ impl Translator {
     }
 
     /// `add-lan-nat-policy`: the 1:1 prefix translations
-    /// of the LAN NAT policy. A dedicated loopback
+    /// of the LAN NAT policy, in the original's saved
+    /// shape on every data plane (F30). One rule is a
+    /// source pair `{interface, match, action}` — the
+    /// ingress (LAN) interface, the inside prefix and
+    /// the mapped prefix — plus an optional destination
+    /// pair `{match, action}`: an additional DNAT on
+    /// the forward path (the original agent's
+    /// `fwtranslate_add_lan_nat_policy`: the forward
+    /// match is source AND destination, the return
+    /// match is the mapped prefix with its source
+    /// pinned to the destination action when a
+    /// destination pair exists, wildcard otherwise).
+    /// The return/inbound translation is always derived
+    /// from the source pair; it is never stored. The
+    /// kernel-workaround shape tranche 8 had to store
+    /// for the old kernel renderer (source interface =
+    /// the WAN egress, destination = the exact inverse
+    /// of the source pair) is migrated on read by
+    /// `lan_nat_entries`, so one saved rule serves the
+    /// VPP, kernel and cradle planes alike.
+    ///
+    /// On VPP planes a dedicated loopback
     /// (169.254.0.1/32, the original's address) anchors
-    /// the translations; the match/action pairs themselves
-    /// are API-level (match ACLs bound to NAT actions on
-    /// that loopback) and are emitted as `lan-nat` lines.
+    /// the translations; the match/action pairs
+    /// themselves are API-level (match ACLs bound to
+    /// NAT actions on that loopback) and are emitted as
+    /// `lan-nat` lines.
     ///
     /// The mapped (source action) prefixes are also
     /// advertised, as the original agent advertises them
@@ -4798,8 +4843,9 @@ impl Translator {
         if rules.is_empty() {
             return Ok(());
         }
+        let entries = self.lan_nat_entries(rules)?;
         if !self.dataplane.uses_vpp() {
-            return self.add_lan_nat_policy_kernel(rules, names);
+            return self.add_lan_nat_policy_kernel(&entries);
         }
         if !self.lan_nat_loopback_done {
             self.lan_nat_loopback_done = true;
@@ -4823,91 +4869,251 @@ impl Translator {
             .lan_nat_loopback_name
             .clone()
             .expect("the loopback was just created or already existed");
-        for rule in rules {
-            if let Some(source) = rule.get("source") {
-                let matched = source.get("match").and_then(Value::as_str).unwrap_or("");
-                let action = source.get("action").and_then(Value::as_str).unwrap_or("");
-                if !matched.is_empty() && !action.is_empty() {
-                    let dev_id = str_field(source, "interface")?;
-                    let vpp_name = self.vpp_name_for(names, dev_id, "add-lan-nat-policy")?;
-                    self.vpp_api.push(format!(
-                        "lan-nat 1to1 src match {matched} action {action} interface {vpp_name}"
-                    ));
-                    if !self.lan_nat_prefixes.iter().any(|seen| seen == action) {
-                        self.lan_nat_prefixes.push(action.to_string());
-                        self.vpp_cli
-                            .push(format!("ip route add {action} via rx-ip4 {loopback}"));
-                        if self.plane == ControlPlane::Frr {
-                            self.frr_routes.push(StaticRoute {
-                                prefix: action.to_string(),
-                                via: String::new(),
-                                host: Some("Null0".to_string()),
-                                tunnel_ref: None,
-                                remove: false,
-                            });
-                        }
-                    }
+        for entry in &entries {
+            let dev_id = entry.interface.as_deref().ok_or_else(|| {
+                EdgeError::Invalid(format!(
+                    "add-lan-nat-policy: rule {} -> {} carries no LAN interface and none could be inferred uniquely; re-save it in the canonical shape (source.interface = the LAN devId, no inverse destination pair) for the VPP data plane",
+                    entry.src_match, entry.src_action
+                ))
+            })?;
+            let vpp_name = self.vpp_name_for(names, dev_id, "add-lan-nat-policy")?;
+            self.vpp_api.push(format!(
+                "lan-nat 1to1 src match {} action {} interface {vpp_name}",
+                entry.src_match, entry.src_action
+            ));
+            if !self
+                .lan_nat_prefixes
+                .iter()
+                .any(|seen| seen == &entry.src_action)
+            {
+                self.lan_nat_prefixes.push(entry.src_action.clone());
+                self.vpp_cli.push(format!(
+                    "ip route add {} via rx-ip4 {loopback}",
+                    entry.src_action
+                ));
+                if self.plane == ControlPlane::Frr {
+                    self.frr_routes.push(StaticRoute {
+                        prefix: entry.src_action.clone(),
+                        via: String::new(),
+                        host: Some("Null0".to_string()),
+                        tunnel_ref: None,
+                        remove: false,
+                    });
                 }
             }
-            if let Some(destination) = rule.get("destination") {
-                let matched = destination
-                    .get("match")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let action = destination
-                    .get("action")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if !matched.is_empty() && !action.is_empty() {
-                    self.vpp_api
-                        .push(format!("lan-nat 1to1 dst match {matched} action {action}"));
-                }
+            if let Some((dst_match, dst_action)) = &entry.dst {
+                self.vpp_api.push(format!(
+                    "lan-nat 1to1 dst match {dst_match} action {dst_action}"
+                ));
             }
         }
         Ok(())
     }
 
+    /// Normalises `nat44-1to1` rules to the canonical
+    /// shape (F30; see `add_lan_nat_policy`). The
+    /// original shape passes through: source
+    /// `{interface, match, action}` with an optional
+    /// destination `{match, action}` (absent, null or
+    /// an empty object all mean no destination pair —
+    /// the original backend omits it, tranche 8's
+    /// driver stored `{}` because syncgen then required
+    /// the key). The kernel-workaround shape is
+    /// recognised and migrated: a destination pair that
+    /// is the exact inverse of the source pair while
+    /// the source interface is not a known LAN
+    /// interface (the tranche-8 driver stored the WAN
+    /// egress there), or a destination-less rule whose
+    /// source interface is a known WAN interface (the
+    /// SNAT-only form of the same workaround). The
+    /// migrated rule drops the inverse destination
+    /// (the return translation is derived) and takes
+    /// the set's single LAN interface as its ingress
+    /// when there is exactly one; with zero or several
+    /// LAN interfaces the ingress stays unknown (the
+    /// kernel-family rendering does not need it, the
+    /// VPP rendering refuses by name) and the migration
+    /// is noted either way, never silent. A rule whose
+    /// source interface is a known LAN interface is
+    /// always read in the original semantics, even
+    /// when its destination pair is the source pair's
+    /// inverse, so no VPP-plane meaning changes. A
+    /// missing source interface likewise infers the
+    /// single LAN interface. An incomplete source pair
+    /// or half a destination pair is an error, as on
+    /// the original agent (which indexes both).
+    fn lan_nat_entries(&mut self, rules: &[Value]) -> Result<Vec<LanNatEntry>, EdgeError> {
+        let single_lan = {
+            let lans: Vec<&str> = self
+                .ifaces
+                .iter()
+                .filter(|iface| iface.iface_type == "LAN")
+                .map(|iface| iface.dev_id.as_str())
+                .collect();
+            match lans.as_slice() {
+                [only] => Some((*only).to_string()),
+                _ => None,
+            }
+        };
+        let mut entries = Vec::new();
+        for rule in rules {
+            let source = rule.get("source").ok_or_else(|| {
+                EdgeError::Invalid("add-lan-nat-policy: rule without a source half".into())
+            })?;
+            let src_match = str_field(source, "match")
+                .map_err(|_| {
+                    EdgeError::Invalid(
+                        "add-lan-nat-policy: source half without a match prefix".into(),
+                    )
+                })?
+                .to_string();
+            let src_action = str_field(source, "action")
+                .map_err(|_| {
+                    EdgeError::Invalid(
+                        "add-lan-nat-policy: source half without an action prefix".into(),
+                    )
+                })?
+                .to_string();
+            let mut interface = source
+                .get("interface")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string);
+            let dst = match rule.get("destination") {
+                None | Some(Value::Null) => None,
+                Some(destination) => {
+                    let dst_match = destination
+                        .get("match")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty());
+                    let dst_action = destination
+                        .get("action")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty());
+                    match (dst_match, dst_action) {
+                        (None, None) => None,
+                        (Some(m), Some(a)) => Some((m.to_string(), a.to_string())),
+                        _ => {
+                            return Err(EdgeError::Invalid(
+                                "add-lan-nat-policy: rule with only half a destination pair".into(),
+                            ))
+                        }
+                    }
+                }
+            };
+            let iface_type = interface.as_deref().and_then(|dev_id| {
+                self.ifaces
+                    .iter()
+                    .find(|iface| iface.dev_id == dev_id)
+                    .map(|iface| iface.iface_type.as_str())
+            });
+            let inverse_destination = dst.as_ref().is_some_and(|(dst_match, dst_action)| {
+                lan_nat_prefix_eq(dst_match, &src_action)
+                    && lan_nat_prefix_eq(dst_action, &src_match)
+            });
+            let kernel_workaround = iface_type != Some("LAN")
+                && (inverse_destination || (dst.is_none() && iface_type == Some("WAN")));
+            let dst = if kernel_workaround {
+                self.notes.push(format!(
+                    "add-lan-nat-policy: rule {src_match} -> {src_action} is stored in the pre-F30 kernel-workaround shape (source.interface is the egress, destination is the inverse pair); it is migrated on read to the canonical shape{} — re-save it with source.interface set to the LAN devId and no inverse destination pair",
+                    match &single_lan {
+                        Some(lan) => format!(", ingress inferred as the set's single LAN interface {lan}"),
+                        None => ", with no LAN interface inferred (the set does not carry exactly one)".to_string(),
+                    }
+                ));
+                interface = single_lan.clone();
+                None
+            } else {
+                if interface.is_none() {
+                    if let Some(lan) = &single_lan {
+                        self.notes.push(format!(
+                            "add-lan-nat-policy: rule {src_match} -> {src_action} carries no source.interface; the set's single LAN interface {lan} is inferred as its ingress"
+                        ));
+                        interface = Some(lan.clone());
+                    }
+                }
+                dst
+            };
+            entries.push(LanNatEntry {
+                interface,
+                src_match,
+                src_action,
+                dst,
+            });
+        }
+        Ok(entries)
+    }
+
     /// `add-lan-nat-policy` on a kernel-family data
-    /// plane: the 1:1 translations as nftables NAT rules
-    /// (the VPP path anchors them on a dedicated loopback
-    /// with match/action ACLs; the kernel needs neither).
-    fn add_lan_nat_policy_kernel(
-        &mut self,
-        rules: &[Value],
-        _names: &HashMap<String, String>,
-    ) -> Result<(), EdgeError> {
+    /// plane (kernel, and cradle by the disclosed
+    /// nftables fallback): the canonical rule rendered
+    /// as nftables NAT, deriving the return translation
+    /// from the source pair exactly as the VPP plugin's
+    /// return match does (F30 — the old rendering used
+    /// `source.interface` as the postrouting `oifname`,
+    /// so a canonical rule's SNAT was bound to the LAN
+    /// egress and never matched, and inbound initiation
+    /// needed the stored inverse destination pair).
+    ///
+    /// Per rule: postrouting SNAT of the inside prefix
+    /// to the mapped prefix (no `oifname`: the VPP
+    /// match is on LAN ingress, whatever the egress;
+    /// the rule precedes the general masquerade, which
+    /// `finish` appends after the policy rules), and
+    /// prerouting DNAT of the mapped prefix back to the
+    /// inside prefix, which is what makes
+    /// inbound-initiated traffic work. With a
+    /// destination pair the forward match also requires
+    /// the destination: prerouting DNAT on the ingress
+    /// interface (`iifname`, available in prerouting)
+    /// from the destination match to its action, the
+    /// SNAT then keyed on the translated destination,
+    /// and the return pair pinned to the destination
+    /// action as its source, mirroring the plugin's
+    /// return match and return action.
+    fn add_lan_nat_policy_kernel(&mut self, entries: &[LanNatEntry]) -> Result<(), EdgeError> {
         if self.dataplane == DataPlane::Cradle {
             self.notes.push(format!(
                 "add-lan-nat-policy: cradle data plane: the {} 1:1 rule(s) are enforced by the host nftables table — cradle's NAT is not used (immature for router use — phase5-dataplane-comparison.md)",
-                rules.len()
+                entries.len()
             ));
         }
-        for rule in rules {
-            if let Some(source) = rule.get("source") {
-                let matched = source.get("match").and_then(Value::as_str).unwrap_or("");
-                let action = source.get("action").and_then(Value::as_str).unwrap_or("");
-                if !matched.is_empty() && !action.is_empty() {
-                    let dev_id = str_field(source, "interface")?;
-                    let name = self.host_name_for(dev_id)?;
-                    self.ensure_nft_nat();
+        for entry in entries {
+            self.ensure_nft_nat();
+            match &entry.dst {
+                None => {
                     self.host_commands.push(format!(
-                        "nft add rule ip reflexion postrouting oifname \"{name}\" ip saddr {matched} snat to {action}"
+                        "nft add rule ip reflexion postrouting ip saddr {} snat to {}",
+                        entry.src_match, entry.src_action
+                    ));
+                    self.host_commands.push(format!(
+                        "nft add rule ip reflexion prerouting ip daddr {} dnat to {}",
+                        entry.src_action, entry.src_match
                     ));
                 }
-            }
-            if let Some(destination) = rule.get("destination") {
-                let matched = destination
-                    .get("match")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let action = destination
-                    .get("action")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if !matched.is_empty() && !action.is_empty() {
-                    self.ensure_nft_nat();
+                Some((dst_match, dst_action)) => {
+                    let dev_id = entry.interface.as_deref().ok_or_else(|| {
+                        EdgeError::Invalid(format!(
+                            "add-lan-nat-policy: rule {} -> {} carries a destination pair but no ingress interface; the kernel-family forward DNAT binds to it by iifname",
+                            entry.src_match, entry.src_action
+                        ))
+                    })?;
+                    let name = self.host_name_for(dev_id)?;
                     self.host_commands.push(format!(
-                        "nft add rule ip reflexion prerouting ip daddr {matched} dnat to {action}"
+                        "nft add rule ip reflexion prerouting iifname \"{name}\" ip saddr {} ip daddr {dst_match} dnat to {dst_action}",
+                        entry.src_match
+                    ));
+                    self.host_commands.push(format!(
+                        "nft add rule ip reflexion postrouting ip saddr {} ip daddr {dst_action} snat to {}",
+                        entry.src_match, entry.src_action
+                    ));
+                    self.host_commands.push(format!(
+                        "nft add rule ip reflexion prerouting ip saddr {dst_action} ip daddr {} dnat to {}",
+                        entry.src_action, entry.src_match
+                    ));
+                    self.host_commands.push(format!(
+                        "nft add rule ip reflexion postrouting ip saddr {dst_action} ip daddr {} snat to {dst_match}",
+                        entry.src_match
                     ));
                 }
             }
@@ -8663,6 +8869,26 @@ fn str_field<'a>(params: &'a Value, key: &str) -> Result<&'a str, EdgeError> {
         .ok_or_else(|| EdgeError::Invalid(format!("missing or empty field {key}")))
 }
 
+/// Whether two LAN-NAT prefix strings name the same
+/// prefix, tolerating a missing `/32` on a host form
+/// (the F30 inverse-destination detection compares a
+/// stored pair written by hand or by a driver against
+/// the source pair). Unparseable strings compare by
+/// exact text only.
+fn lan_nat_prefix_eq(a: &str, b: &str) -> bool {
+    fn parse(text: &str) -> Option<(std::net::Ipv4Addr, u8)> {
+        let (addr, len) = match text.split_once('/') {
+            Some((addr, len)) => (addr, len.parse().ok()?),
+            None => (text, 32),
+        };
+        Some((addr.parse().ok()?, len))
+    }
+    match (parse(a), parse(b)) {
+        (Some(left), Some(right)) => left == right,
+        _ => a == b,
+    }
+}
+
 /// A port field in either wire form: the fork backend
 /// stores ports as strings (`vxlanPort`, tunnel
 /// `srcPort`/`dstPort`), while hand-written request sets
@@ -12301,11 +12527,217 @@ mod tests {
         assert!(plan.vpp_api.is_empty());
         let cmds = &plan.host_commands;
         assert!(cmds.contains(&"nft add table ip reflexion".to_string()));
-        assert!(cmds.contains(&"nft add rule ip reflexion postrouting oifname \"GigabitEthernet0/9/0\" ip saddr 10.0.0.0/24 snat to 100.64.0.0/24".to_string()));
-        assert!(cmds.contains(
-            &"nft add rule ip reflexion prerouting ip daddr 100.64.1.0/24 dnat to 10.0.1.0/24"
+        // F30: the canonical rule (source.interface is
+        // the LAN ingress, destination is the forward
+        // DNAT pair) renders the forward DNAT on the
+        // ingress interface, the SNAT keyed on the
+        // translated destination, and the derived return
+        // pair pinned to the destination action. No
+        // postrouting oifname anywhere: the old rendering
+        // bound the SNAT to the LAN egress, where it
+        // never matched.
+        assert!(cmds.contains(&"nft add rule ip reflexion prerouting iifname \"GigabitEthernet0/9/0\" ip saddr 10.0.0.0/24 ip daddr 100.64.1.0/24 dnat to 10.0.1.0/24".to_string()), "{cmds:?}");
+        assert!(cmds.contains(&"nft add rule ip reflexion postrouting ip saddr 10.0.0.0/24 ip daddr 10.0.1.0/24 snat to 100.64.0.0/24".to_string()), "{cmds:?}");
+        assert!(cmds.contains(&"nft add rule ip reflexion prerouting ip saddr 10.0.1.0/24 ip daddr 100.64.0.0/24 dnat to 10.0.0.0/24".to_string()), "{cmds:?}");
+        assert!(cmds.contains(&"nft add rule ip reflexion postrouting ip saddr 10.0.1.0/24 ip daddr 10.0.0.0/24 snat to 100.64.1.0/24".to_string()), "{cmds:?}");
+        assert!(
+            !cmds.iter().any(|line| line.contains("oifname")),
+            "{cmds:?}"
+        );
+    }
+
+    #[test]
+    fn lan_nat_canonical_shape_renders_on_every_plane() {
+        // F30: one saved rule — the original shape,
+        // source pair only, destination absent — serves
+        // the kernel plane (SNAT without an egress bind
+        // plus the derived inbound DNAT, the pair whose
+        // absence broke inbound initiation in tranche 8)
+        // and the VPP plane (unchanged lines and F27
+        // advertisement) alike.
+        let requests = vec![
+            lan_interface(),
+            wan_interface(),
+            json!({"entity": "agent", "message": "add-lan-nat-policy", "params": {
+                "nat44-1to1": [{
+                    "source": {
+                        "interface": "pci:0000:00:09.0",
+                        "match": "192.168.50.10/32", "action": "10.10.1.10/32"
+                    }
+                }]
+            }}),
+        ];
+        let plan =
+            translate_with_options(&requests, &names(), ControlPlane::Frr, DataPlane::Kernel)
+                .unwrap();
+        assert!(plan.host_commands.contains(
+            &"nft add rule ip reflexion postrouting ip saddr 192.168.50.10/32 snat to 10.10.1.10/32"
                 .to_string()
-        ));
+        ), "{:?}", plan.host_commands);
+        assert!(plan.host_commands.contains(
+            &"nft add rule ip reflexion prerouting ip daddr 10.10.1.10/32 dnat to 192.168.50.10/32"
+                .to_string()
+        ), "{:?}", plan.host_commands);
+        assert!(
+            !plan
+                .notes
+                .iter()
+                .any(|note| note.contains("kernel-workaround")),
+            "{:?}",
+            plan.notes
+        );
+        // Cradle: same nftables rendering, disclosed.
+        let plan = translate_with_options(
+            &requests,
+            &names(),
+            ControlPlane::ZebraRs,
+            DataPlane::Cradle,
+        )
+        .unwrap();
+        assert!(plan.host_commands.contains(
+            &"nft add rule ip reflexion prerouting ip daddr 10.10.1.10/32 dnat to 192.168.50.10/32"
+                .to_string()
+        ), "{:?}", plan.host_commands);
+        assert!(plan.notes.iter().any(|note| note.contains(
+            "cradle data plane: the 1 1:1 rule(s) are enforced by the host nftables table"
+        )));
+        // VPP: the plugin line and the F27 advertisement,
+        // no destination line.
+        let plan = translate(&requests, &names()).unwrap();
+        assert_eq!(
+            plan.vpp_api
+                .iter()
+                .filter(|line| line.starts_with("lan-nat"))
+                .collect::<Vec<_>>(),
+            vec![
+                &"lan-nat 1to1 src match 192.168.50.10/32 action 10.10.1.10/32 interface GigabitEthernet0/9/0"
+                    .to_string(),
+            ]
+        );
+        assert!(plan
+            .vpp_cli
+            .contains(&"ip route add 10.10.1.10/32 via rx-ip4 loop0".to_string()));
+        assert!(plan
+            .frr_config
+            .contains(&"ip route 10.10.1.10/32 Null0".to_string()));
+    }
+
+    #[test]
+    fn lan_nat_kernel_workaround_shape_migrates_on_read() {
+        // F30 migration: the tranche-8 stored shape
+        // (source.interface = the WAN egress, destination
+        // = the exact inverse pair) renders exactly as
+        // the canonical rule on the kernel plane and on
+        // VPP (ingress inferred as the set's single LAN
+        // interface), with the migration noted.
+        let requests = vec![
+            lan_interface(),
+            wan_interface(),
+            json!({"entity": "agent", "message": "add-lan-nat-policy", "params": {
+                "nat44-1to1": [{
+                    "source": {
+                        "interface": "pci:0000:00:08.0",
+                        "match": "192.168.50.10/32", "action": "10.10.1.10/32"
+                    },
+                    "destination": {"match": "10.10.1.10/32", "action": "192.168.50.10/32"}
+                }]
+            }}),
+        ];
+        let plan =
+            translate_with_options(&requests, &names(), ControlPlane::Frr, DataPlane::Kernel)
+                .unwrap();
+        assert!(plan.host_commands.contains(
+            &"nft add rule ip reflexion postrouting ip saddr 192.168.50.10/32 snat to 10.10.1.10/32"
+                .to_string()
+        ), "{:?}", plan.host_commands);
+        assert!(plan.host_commands.contains(
+            &"nft add rule ip reflexion prerouting ip daddr 10.10.1.10/32 dnat to 192.168.50.10/32"
+                .to_string()
+        ), "{:?}", plan.host_commands);
+        assert!(
+            plan.notes
+                .iter()
+                .any(|note| note.contains("kernel-workaround shape")),
+            "{:?}",
+            plan.notes
+        );
+        let plan = translate(&requests, &names()).unwrap();
+        assert_eq!(
+            plan.vpp_api
+                .iter()
+                .filter(|line| line.starts_with("lan-nat"))
+                .collect::<Vec<_>>(),
+            vec![
+                &"lan-nat 1to1 src match 192.168.50.10/32 action 10.10.1.10/32 interface GigabitEthernet0/9/0"
+                    .to_string(),
+            ]
+        );
+        assert!(plan
+            .vpp_cli
+            .contains(&"ip route add 10.10.1.10/32 via rx-ip4 loop0".to_string()));
+        // The SNAT-only workaround form (WAN interface,
+        // destination absent) migrates the same way.
+        let requests = vec![
+            lan_interface(),
+            wan_interface(),
+            json!({"entity": "agent", "message": "add-lan-nat-policy", "params": {
+                "nat44-1to1": [{
+                    "source": {
+                        "interface": "pci:0000:00:08.0",
+                        "match": "192.168.50.10/32", "action": "10.10.1.10/32"
+                    },
+                    "destination": {}
+                }]
+            }}),
+        ];
+        let plan = translate(&requests, &names()).unwrap();
+        assert_eq!(
+            plan.vpp_api
+                .iter()
+                .filter(|line| line.starts_with("lan-nat"))
+                .collect::<Vec<_>>(),
+            vec![
+                &"lan-nat 1to1 src match 192.168.50.10/32 action 10.10.1.10/32 interface GigabitEthernet0/9/0"
+                    .to_string(),
+            ]
+        );
+        // A known LAN interface keeps the original
+        // semantics even with an inverse destination
+        // pair: no migration, the destination line
+        // stands on VPP.
+        let requests = vec![
+            lan_interface(),
+            wan_interface(),
+            json!({"entity": "agent", "message": "add-lan-nat-policy", "params": {
+                "nat44-1to1": [{
+                    "source": {
+                        "interface": "pci:0000:00:09.0",
+                        "match": "192.168.50.10/32", "action": "10.10.1.10/32"
+                    },
+                    "destination": {"match": "10.10.1.10/32", "action": "192.168.50.10/32"}
+                }]
+            }}),
+        ];
+        let plan = translate(&requests, &names()).unwrap();
+        assert_eq!(
+            plan.vpp_api
+                .iter()
+                .filter(|line| line.starts_with("lan-nat"))
+                .collect::<Vec<_>>(),
+            vec![
+                &"lan-nat 1to1 src match 192.168.50.10/32 action 10.10.1.10/32 interface GigabitEthernet0/9/0"
+                    .to_string(),
+                &"lan-nat 1to1 dst match 10.10.1.10/32 action 192.168.50.10/32".to_string(),
+            ]
+        );
+        assert!(
+            !plan
+                .notes
+                .iter()
+                .any(|note| note.contains("kernel-workaround")),
+            "{:?}",
+            plan.notes
+        );
     }
 
     #[test]

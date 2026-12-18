@@ -1550,17 +1550,33 @@ impl Ctx {
                 .and_then(|c| get(c, "destination"))
                 .and_then(|dst| get(dst, "lanNat"))
                 .cloned();
-            match (source, destination) {
-                (Some(source), Some(destination)) => {
-                    entries.push(json!({"source": source, "destination": destination}))
-                }
-                _ => {
-                    return Err(
-                        "apply: lanNat rule without classification source/destination lanNat"
-                            .into(),
-                    )
+            // The canonical saved shape is the original's
+            // (F30): the source pair `{interface, match,
+            // action}` is required, the destination pair
+            // is optional — the fork backend passes
+            // `classification.destination.lanNat` through
+            // as `undefined` when absent, and the return
+            // translation is derived from the source pair
+            // on every data plane, never stored. An absent
+            // or empty destination object is omitted from
+            // the wire entry; a stored pre-F30
+            // kernel-workaround rule (WAN egress in
+            // `source.interface`, inverse destination
+            // pair) passes through verbatim and the agent
+            // migrates it on read.
+            let Some(source) = source else {
+                return Err("apply: lanNat rule without classification source lanNat".into());
+            };
+            let mut entry = json!({"source": source});
+            if let Some(destination) = destination {
+                let empty = destination
+                    .as_object()
+                    .is_some_and(|object| object.is_empty());
+                if !empty && !destination.is_null() {
+                    entry["destination"] = destination;
                 }
             }
+            entries.push(entry);
         }
         requests.push(request(
             "add-lan-nat-policy",
@@ -1961,8 +1977,14 @@ mod tests {
                     "_id": "r-lannat", "priority": 6, "enabled": true,
                     "direction": "lanNat", "action": "allow",
                     "classification": {
-                        "source": {"lanNat": "192.168.50.0/24"},
-                        "destination": {"lanNat": "10.50.0.0/24"},
+                        // Canonical LAN-NAT shape (F30):
+                        // source pair only, destination
+                        // absent as on the original.
+                        "source": {"lanNat": {
+                            "interface": "pci:0000:00:09.00",
+                            "match": "192.168.50.0/24",
+                            "action": "10.50.0.0/24",
+                        }},
                     },
                 }],
                 "appIdentification": {"clients": ["firewall"]},
@@ -2167,6 +2189,18 @@ mod tests {
             json!({"destination": {"ipProtoPort": {"ip": "203.0.113.0/24"}}})
         );
         assert_eq!(outbound[1]["priority"], 10001);
+        // LAN-NAT: the canonical source-only rule passes
+        // through with no destination key (F30 — the
+        // original omits it; syncgen used to error).
+        let lan_nat = verb(&generated.requests, "add-lan-nat-policy").unwrap();
+        assert_eq!(
+            lan_nat["nat44-1to1"],
+            json!([{"source": {
+                "interface": "pci:0000:00:09.00",
+                "match": "192.168.50.0/24",
+                "action": "10.50.0.0/24",
+            }}])
+        );
         // Link monitor threshold: 50% of 4 attempts = 2.
         let monitor = verb(&generated.requests, "add-link-monitor").unwrap();
         assert_eq!(monitor["icmp"]["threshold"], 2);

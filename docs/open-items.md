@@ -597,6 +597,28 @@ a failed toggle unrecoverable by retry; toggles now
 precede the state recording. No pass is recorded:
 the LAN-NAT leg re-validates live in tranche 9
 with P6-06b, count stays 21 parents.
+Patch 126 (2026-12-17) fixes F30 from tranche 8
+(2026-12-16, P6-06c PASS in kernel form only): the
+same stored LAN-NAT rule could not serve both
+planes — the kernel renderer bound the SNAT to
+`source.interface` as postrouting `oifname`, so the
+canonical (original) rule never matched egress and
+inbound initiation died, while the kernel form's
+inverse destination pair pins the VPP return match.
+The saved shape is unified on the original's
+(source pair with the LAN ingress interface,
+optional destination pair as forward DNAT only, the
+return translation derived on every plane); the
+kernel/cradle nftables rendering derives SNAT plus
+inbound DNAT from it, the VPP rendering and the
+patch-124 advertisement are unchanged, stored
+kernel-workaround rules are migrated on read in the
+agent (ingress inferred from a single LAN
+interface, migration noted), and syncgen no longer
+requires the destination half. No pass is recorded:
+P6-06b/c re-validate in tranche 9 with one stored
+rule on both planes, ED-02a.1/a.2 still lack their
+LAN-NAT legs, count stays 21 parents.
 
 ---
 

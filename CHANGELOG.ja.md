@@ -542,6 +542,42 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Fixed
 
+- **LAN-NAT 1:1 保存ルールのプレーン間統一**
+  （agent＋backend、パッチ126、Phase 6 第8弾発見
+  F30）：保存ルール1件で両プレーンを賄えません
+  でした。カーネル描画は `source.interface` を
+  postrouting の `oifname` に使っていたため、正規
+  形式のルールの SNAT は LAN 出口に束縛されて
+  決して一致せず（外向きはマスカレードに落ち、
+  マッピング prefix への内向き開始は100%ロス）、
+  内向きには保存された逆向き destination 対が
+  必要で、それは VPP プラグインの戻り match を
+  固定してそちらの内向き開始を壊しました。保存
+  形式は全プレーンで原典形式に統一しました：
+  source `{interface, match, action}`（入口 LAN
+  インタフェース、内側 prefix、マッピング
+  prefix）＋任意の destination 対（戻り対では
+  なく、順方向の追加 DNAT。戻り変換は導出）。
+  カーネルと cradle の描画は nftables の SNAT
+  （出口束縛なし、一般マスカレードより前）と
+  マッピング prefix の prerouting DNAT として
+  導出し、destination 対は入口インタフェースでの
+  順方向 DNAT と、destination action に固定した
+  戻り対としてプラグインに倣って描画します。VPP
+  描画とパッチ124の広告は不変です。F30以前の
+  カーネル回避策形式で保存されたルール
+  （`source.interface` が WAN 出口、逆向き
+  destination 対、または SNAT のみの形式）は
+  agent が読み取り時に移行し、入口は set 内に
+  LAN インタフェースがちょうど1つの場合にそれを
+  推定、移行は plan に注記します。既知の LAN
+  インタフェース上のルールは常に原典の意味論を
+  保ちます。backend の sync 生成は destination
+  半分を必須としなくなりました（原典は省略）。
+  P6-06b/c の実機再検証は、同一保存ルールを
+  両プレーンで使う形で第9弾です。子項目合格は
+  記録しません。
+
 - **feature arc への再 attach 重複のクローズ**
   （lannat＋multilink プラグイン、パッチ125、
   Phase 6 発見 F26）：パッチ124で lannat

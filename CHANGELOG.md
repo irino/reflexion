@@ -575,6 +575,43 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **LAN-NAT 1:1 saved rule unified across data
+  planes** (agent + backend, patch 126, Phase 6
+  tranche-8 finding F30): one stored rule could not
+  serve both planes. The kernel renderer used
+  `source.interface` as the postrouting `oifname`, so
+  a canonical rule's SNAT was bound to the LAN egress
+  and never matched (outbound fell through to the
+  masquerade, inbound initiation to the mapped prefix
+  was 100% loss), and inbound needed a stored inverse
+  destination pair that pins the VPP plugin's return
+  match and breaks inbound initiation there. The
+  saved shape is now the original's on every plane:
+  source `{interface, match, action}` (ingress LAN
+  interface, inside prefix, mapped prefix) with an
+  optional destination pair that is an additional
+  forward DNAT, never the return pair — the return
+  translation is derived. The kernel and cradle
+  renderings derive it as nftables SNAT (no egress
+  bind, ahead of the general masquerade) plus
+  prerouting DNAT of the mapped prefix, with the
+  destination pair rendered as the forward DNAT on
+  the ingress interface and the return pair pinned to
+  the destination action, mirroring the plugin. The
+  VPP rendering and the patch-124 advertisement are
+  unchanged. Stored pre-F30 kernel-workaround rules
+  (WAN egress in `source.interface`, inverse
+  destination pair, or the SNAT-only form) are
+  migrated on read in the agent, with the ingress
+  inferred as the set's single LAN interface when
+  there is exactly one and the migration noted in the
+  plan; a rule on a known LAN interface always keeps
+  the original semantics. Backend sync generation no
+  longer requires the destination half (the original
+  omits it). Live re-validation of P6-06b/c is
+  tranche 9, with the same stored rule on both
+  planes; no sub-entry pass is recorded.
+
 - **Feature-arc re-attach duplication closed out**
   (lannat + multilink plugins, patch 125, Phase 6
   finding F26): patch 124 already made the lannat
