@@ -524,6 +524,18 @@ IKEv2 legs, the DPDK traffic legs need a multi-VM or
 hardware topology, and the cradle, multilink,
 zebra-rs, applications and managed-both-ends legs were
 not run. Count stays 21 parents.
+Patch 122 (2026-12-17) fixes F31 from tranche 8
+(2026-12-16, P6-07c FAIL): the first kernel QoS apply
+on an interface with only the default noqueue qdisc
+failed 502 because tc teardown's root delete answered
+`Cannot delete qdisc with handle of zero`, a shape the
+F14 intent-gated classifier did not know; it is now
+delete-intent success. The tc teardown audit found no
+other unguarded surface (ingress absence already
+classified; no tc class/filter deletes exist; shell
+teardowns already `|| true`). No pass is recorded:
+P6-07c re-validates in tranche 9, ED-02a.1 still lacks
+its QoS leg, count stays 21 parents.
 
 ---
 

@@ -542,6 +542,24 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Fixed
 
+- **カーネル QoS 初回適用：tc teardown が既定 noqueue
+  root を許容**（agent、パッチ122、Phase 6 第8弾発見
+  F31）：既定の noqueue qdisc のみを持つカーネル
+  プレーンのインタフェースへの初回 QoS 適用が 502 で
+  失敗していました。teardown の
+  `tc qdisc del dev <wan> root` が `Cannot delete
+  qdisc with handle of zero` を返し、F14 の意図ゲート
+  付き冪等性分類がこの不在形状を知らなかったためです。
+  分類器はこれを削除意図の成功として扱います（追加
+  意図では従来どおり失敗）。tc teardown 表面全体の
+  監査：agent が削除するのは root と ingress の qdisc
+  のみ（ingress 不在は `Cannot find specified qdisc`
+  で分類済み）、tc class/filter の削除はどこにも無く
+  （ツリーは root と共に消えます）、Ansible・ラボ
+  スクリプト・applications のシェル teardown は既に
+  `|| true` 付きです。P6-07c の実機再検証は第9弾で、
+  子項目合格は記録しません。
+
 - **トンネル TCP MSS クランプと loopback MTU 形式**
   （agent＋backend、パッチ120、Phase 6 第6弾の
   発見事項 F25）：VPP プレーンの VXLAN トンネルを

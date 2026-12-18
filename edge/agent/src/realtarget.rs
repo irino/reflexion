@@ -3472,7 +3472,12 @@ pub fn is_tc_line(line: &str) -> bool {
 /// - nft flush/delete of an absent table and tc
 ///   teardown of an absent qdisc: `No such file or
 ///   directory`, `... does not exist`, `Cannot find
-///   specified qdisc ...`.
+///   specified qdisc ...` (absent ingress), and
+///   `Cannot delete qdisc with handle of zero` — the
+///   root delete on an interface carrying only the
+///   default noqueue qdisc, whose handle is zero
+///   (F31, Phase 6 tranche 8: the first kernel QoS
+///   apply failed 502 on exactly this).
 ///
 /// The intent gate is what keeps this safe: a delete
 /// told `File exists` and an add told `address not
@@ -3503,6 +3508,7 @@ pub(crate) fn host_command_idempotent(argv: &[&str], output: &str) -> bool {
             "no such process",
             "does not exist",
             "not found",
+            "cannot delete qdisc with handle of zero",
         ]
     } else {
         &[
@@ -8435,6 +8441,46 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
     }
 
     #[test]
+    fn first_qos_apply_tolerates_default_noqueue_root() {
+        // F31 (Phase 6 tranche 8, live): the first
+        // kernel QoS apply on an interface carrying
+        // only the default noqueue qdisc failed 502 —
+        // teardown's root delete answered `Cannot
+        // delete qdisc with handle of zero` and the
+        // classifier did not know the shape. Deleting
+        // the absent tree is success; the rebuild
+        // then installs the HTB tree.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = FakeRunner::new()
+            .respond(
+                "tc qdisc del dev eth1 root",
+                CmdOutput::failed("Error: Cannot delete qdisc with handle of zero."),
+            )
+            .respond(
+                "tc qdisc del dev eth1 ingress",
+                CmdOutput::failed("Error: Cannot find specified qdisc on specified device."),
+            );
+        let mut target = make_target(
+            dir.path(),
+            boxed(runner),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::Kernel,
+        );
+        let plan = EdgePlan {
+            dataplane: DataPlane::Kernel,
+            host_commands: vec![
+                "tc qdisc add dev eth1 root handle 1: htb default 14".to_string(),
+                "tc qdisc add dev eth1 handle ffff: ingress".to_string(),
+            ],
+            ..Default::default()
+        };
+        target.apply_full(&plan).unwrap();
+        // A second apply (teardown now deleting a real
+        // tree, answered success) also converges.
+        target.apply_full(&plan).unwrap();
+    }
+
+    #[test]
     fn delta_uninvertible_retraction_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
         let mut target = make_target(
@@ -11155,6 +11201,19 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
                 "Error: Cannot find specified qdisc on specified device.",
                 true,
             ),
+            // F31 (tranche 8, live): the root delete on
+            // an interface with only the default
+            // noqueue qdisc.
+            (
+                &["tc", "qdisc", "del", "dev", "p6-wan-a", "root"],
+                "Error: Cannot delete qdisc with handle of zero.",
+                true,
+            ),
+            (
+                &["tc", "qdisc", "del", "dev", "eth1", "ingress"],
+                "Error: Cannot find specified qdisc on specified device.",
+                true,
+            ),
             (
                 &["ip", "link", "set", "dev", "fwvx1", "down"],
                 "Cannot find device",
@@ -11186,6 +11245,13 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
                 false,
             ),
             (&["ip", "rule", "show"], "File exists", false),
+            (
+                &[
+                    "tc", "qdisc", "add", "dev", "eth1", "root", "handle", "1:", "htb",
+                ],
+                "Error: Cannot delete qdisc with handle of zero.",
+                false,
+            ),
             (
                 &["ip", "link", "set", "dev", "fwvx1", "up"],
                 "Cannot find device",

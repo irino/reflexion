@@ -575,6 +575,26 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **Kernel QoS first apply: tc teardown tolerates the
+  default noqueue root** (agent, patch 122, Phase 6
+  tranche-8 finding F31): the first QoS apply on a
+  kernel-plane interface carrying only the default
+  noqueue qdisc failed 502 — teardown's
+  `tc qdisc del dev <wan> root` answered `Cannot
+  delete qdisc with handle of zero` and the F14
+  intent-gated idempotence classifier did not know
+  that absent-state shape. The classifier now treats
+  it as delete-intent success (add intent still
+  fails). Audit of the whole tc teardown surface:
+  the agent deletes only the root and ingress qdiscs
+  (ingress absence already classified via `Cannot
+  find specified qdisc`); no tc class/filter deletes
+  exist anywhere (the tree goes with the root), and
+  the Ansible, lab-script and applications shell
+  teardowns already carry `|| true`. Live
+  re-validation of P6-07c is tranche 9; no sub-entry
+  pass is recorded.
+
 - **Tunnel TCP MSS clamp and loopback MTU form**
   (agent + backend, patch 120, Phase 6 tranche-6
   finding F25): forward default-MSS TCP through a
