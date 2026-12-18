@@ -578,6 +578,25 @@ arc entry and an empty match list detaches. No pass
 is recorded: P6-06b re-validates in tranche 9,
 ED-02a.2 still lacks its LAN-NAT leg, count stays 21
 parents.
+Patch 125 (2026-12-17) closes out F26 (the lannat
+re-attach arc duplication found by the P6-06 probe):
+the per-interface feature tracking itself landed in
+patch 124; this patch probe-verifies it on both
+pinned trees (26.06 `26.06.0-36~ga342aed52` and
+27.02 `27.02-rc0~975-g84d995637` — clean build,
+load, three re-attaches keeping one arc entry per
+interface, empty attach disabling, single detach
+clearing, re-detach a no-op success), audits the
+agent side (no cached LAN-NAT state; convergence
+diffs the plugin dumps, so a VPP restart is a fresh
+set + attach and cannot duplicate — pinned by a
+unit test), and fixes the same defect class in the
+multilink plugin, which tracked transitions but
+recorded state before toggling the feature, making
+a failed toggle unrecoverable by retry; toggles now
+precede the state recording. No pass is recorded:
+the LAN-NAT leg re-validates live in tranche 9
+with P6-06b, count stays 21 parents.
 
 ---
 

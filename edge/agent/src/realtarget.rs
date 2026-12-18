@@ -9577,6 +9577,25 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
         let calls = lannat_converge_plan(&[action], &current, &[action], &BTreeMap::new());
         assert_eq!(calls, vec![LanNatCall::Detach(2)]);
 
+        // VPP restart (F26 audit): the dumps come back
+        // empty, so the plan is a fresh set + attach with
+        // no detach - the agent keeps no lannat state of
+        // its own to go stale, and the restarted plugin's
+        // feature tracking starts disabled, so this attach
+        // cannot duplicate the arc entry.
+        let calls = lannat_converge_plan(&[], &BTreeMap::new(), &[action], &desired);
+        assert_eq!(
+            calls,
+            vec![
+                LanNatCall::SetActions(vec![action]),
+                LanNatCall::Attach {
+                    sw_if_index: 2,
+                    input: vec![entry],
+                    output: Vec::new(),
+                },
+            ]
+        );
+
         // Full removal: detach + the clear-all set.
         let calls = lannat_converge_plan(&[action], &current, &[], &BTreeMap::new());
         assert_eq!(

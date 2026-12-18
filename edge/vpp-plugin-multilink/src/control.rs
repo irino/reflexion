@@ -145,32 +145,48 @@ fn attach_ifs(s: &mut crate::state::PluginState, family: Family) -> &mut std::co
 /// arc (`Engine::del_policy` drops the attach entries
 /// itself).
 pub fn del_policy(vm: &BarrierHeldMainRef, policy_id: u32) -> ControlResult {
-    let (existed, orphaned) = with_state(|s| {
-        if !s.policy_ids.remove(&policy_id) {
-            return (false, Vec::new());
+    // The feature toggles go first, before any state is
+    // recorded (F26 audit): recording the delete first and
+    // failing a disable afterwards would leave the feature
+    // enabled with no policy left to retry the delete
+    // against ("no such policy"). Disabling first keeps
+    // the policy intact on failure, so a retry recomputes
+    // the same orphan set; re-disabling an already
+    // disabled feature is a no-op success in VPP (the
+    // lannat plugin's repeated detach proved the same
+    // vnet call). The barrier is held throughout, so no
+    // packet sees the feature off while still attached.
+    let orphaned = with_state(|s| {
+        if !s.policy_ids.contains(&policy_id) {
+            return None;
         }
-        if let Some(lc) = s.acl_contexts.remove(&policy_id) {
-            shim::acl_put_context(lc);
-        }
-        s.engine.del_policy(policy_id);
         let mut orphaned: Vec<(u32, Family)> = Vec::new();
         for family in [Family::V4, Family::V6] {
             let ifs: Vec<u32> = attach_ifs(s, family).iter().copied().collect();
             for i in ifs {
-                if s.engine.attached_policies(i, family).is_empty() {
-                    attach_ifs(s, family).remove(&i);
+                if s.engine.attached_policies(i, family) == [policy_id] {
                     orphaned.push((i, family));
                 }
             }
         }
-        (true, orphaned)
+        Some(orphaned)
     });
-    if !existed {
+    let Some(orphaned) = orphaned else {
         return err("no such policy");
-    }
-    for (if_index, family) in orphaned {
+    };
+    for &(if_index, family) in &orphaned {
         feature_set(vm, family, if_index, false)?;
     }
+    with_state(|s| {
+        s.policy_ids.remove(&policy_id);
+        if let Some(lc) = s.acl_contexts.remove(&policy_id) {
+            shim::acl_put_context(lc);
+        }
+        s.engine.del_policy(policy_id);
+        for &(if_index, family) in &orphaned {
+            attach_ifs(s, family).remove(&if_index);
+        }
+    });
     Ok(())
 }
 
@@ -184,20 +200,29 @@ pub fn attach(
     priority: u32,
     family: Family,
 ) -> ControlResult {
+    // Enable before recording (F26 audit): recording the
+    // attach first and failing the enable afterwards would
+    // make a retry a no-op success ("not first") with the
+    // feature never enabled. The per-interface set is the
+    // transition tracker - a re-attach never re-enables,
+    // so the node cannot land on the arc twice - and it
+    // is only updated once the toggle has succeeded.
     let first = with_state(|s| {
         if !s.policy_ids.contains(&policy_id) {
             return None;
         }
-        let first = !attach_ifs(s, family).contains(&sw_if_index);
-        s.engine.attach(sw_if_index, policy_id, priority, family);
-        attach_ifs(s, family).insert(sw_if_index);
-        Some(first)
+        Some(!attach_ifs(s, family).contains(&sw_if_index))
     });
     match first {
-        None => err("no such policy"),
-        Some(false) => Ok(()),
-        Some(true) => feature_set(vm, family, sw_if_index, true),
+        None => return err("no such policy"),
+        Some(true) => feature_set(vm, family, sw_if_index, true)?,
+        Some(false) => {}
     }
+    with_state(|s| {
+        s.engine.attach(sw_if_index, policy_id, priority, family);
+        attach_ifs(s, family).insert(sw_if_index);
+    });
+    Ok(())
 }
 
 /// Detaches a policy from an interface in one family,
@@ -209,20 +234,28 @@ pub fn detach(
     policy_id: u32,
     family: Family,
 ) -> ControlResult {
-    let (was_attached, now_empty) = with_state(|s| {
-        let was = s.engine.detach(sw_if_index, policy_id, family);
-        let empty = s.engine.attached_policies(sw_if_index, family).is_empty();
-        if empty {
+    // Disable before recording, the mirror of attach
+    // (F26 audit): recording the detach first and failing
+    // the disable afterwards would leave the feature
+    // enabled with the retry answering "not attached".
+    let last = with_state(|s| {
+        let attached = s.engine.attached_policies(sw_if_index, family);
+        if !attached.contains(&policy_id) {
+            return None;
+        }
+        Some(attached == [policy_id])
+    });
+    match last {
+        None => return err("policy not attached to that interface"),
+        Some(true) => feature_set(vm, family, sw_if_index, false)?,
+        Some(false) => {}
+    }
+    with_state(|s| {
+        s.engine.detach(sw_if_index, policy_id, family);
+        if s.engine.attached_policies(sw_if_index, family).is_empty() {
             attach_ifs(s, family).remove(&sw_if_index);
         }
-        (was, empty)
     });
-    if !was_attached {
-        return err("policy not attached to that interface");
-    }
-    if now_empty {
-        feature_set(vm, family, sw_if_index, false)?;
-    }
     Ok(())
 }
 
@@ -266,10 +299,7 @@ pub fn set_requirement(class: &str, requirement: Requirement) -> ControlResult {
 /// reflexion extension). The override merges over the
 /// policy's class profile in both families; clearing
 /// returns the policy to the class profile exactly.
-pub fn set_policy_requirement(
-    policy_id: u32,
-    over: Option<RequirementOverride>,
-) -> ControlResult {
+pub fn set_policy_requirement(policy_id: u32, over: Option<RequirementOverride>) -> ControlResult {
     let applied = with_state(|s| s.engine.set_policy_requirement_override(policy_id, over));
     match applied {
         Ok(true) => Ok(()),

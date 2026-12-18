@@ -575,6 +575,35 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **Feature-arc re-attach duplication closed out**
+  (lannat + multilink plugins, patch 125, Phase 6
+  finding F26): patch 124 already made the lannat
+  plugin track its per-interface feature enable
+  (transitions only, empty attach detaches); this
+  patch verifies that build loads and keeps exactly
+  one arc entry through repeated re-attach, empty
+  attach, detach and re-detach on both pinned VPP
+  trees (26.06 and 27.02 — 26.06 had not been
+  probe-verified with the tracking change). The
+  agent side needed no change: LAN-NAT convergence
+  diffs against the plugin's own dumps and keeps no
+  state of its own, so a VPP restart converges as a
+  fresh set + attach against a plugin whose tracking
+  starts disabled (now pinned by a unit test). The
+  multilink (fwabf) plugin already tracked
+  transitions per interface and family, but recorded
+  attach/detach/policy-delete state before toggling
+  the feature, so a failed toggle was unrecoverable
+  by retry (a repeated attach answered success with
+  the feature never enabled; a repeated detach or
+  policy delete answered "not attached" / "no such
+  policy" with the feature left enabled). The
+  toggles now run before the state is recorded, so
+  a failure leaves the prior state intact and the
+  retry re-attempts the toggle. No sub-entry pass
+  is recorded; live re-validation rides tranche 9
+  with P6-06b.
+
 - **LAN-NAT 1:1 mapped-prefix advertisement** (agent +
   lannat plugin, patch 124, Phase 6 tranche-8 finding
   F27): the mapped (source action) prefixes had no
