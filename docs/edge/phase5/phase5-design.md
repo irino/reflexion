@@ -312,7 +312,7 @@ multilink 操舵は §12.3（パッチ60／61）で実装済みだが、その
 | realtimeQueue の limit-percent | rate＝ceil＝TX×limit％（保証と上限を兼ねる。原典スケジューラで realtime トラフィッククラスのレートがパイプレートの limit％ であり、かつ厳密優先であることの写し）。limit が無い（変換層の欠落時既定 0）場合は上限なし（ポートレート）で描画し注記する（原典自身の「制限なし」値は 100 で、その巻き戻し経路が使っている） |
 | データキューの weight（WRR） | rate＝TX×weight／Σweight（重みの比率による保証）、ceil＝TX（空き帯域の借用可）。重みが全て 0 の場合は重みが何も表していないため、設定済みデータキューで等分する。rate の下限は 1 kbit（HTB に rate 0 のクラスは無いため、表現可能な最小の取り分とする） |
 | 分類（キュー選択） | egress フィルタ（u32、`match ip dsfield <値> 0xfc`）。キーはパケットの DSCP で、キューの dscp-rewrite 値がそのまま分類キーになる（DiffServ エッジとして自己整合する）。原典の分類メタデータ（サービスクラス×重要度）はカーネルでは読む者がいないため、トラフィックマップは行数を数えて注記に落とす（ED-11）。複数キューが同じ DSCP を持つ場合は固定順で最初のキューにだけ分類され、影になるキューは数えて注記する |
-| DSCP マーキング（dscp-rewrite） | 分類フィルタの `action pedit ex munge ip dsfield set <codepoint> retain 0x3`（ECN ビットは保持）。iproute2 の pedit ex の dsfield 形式（コードポイント値＋retain）に従う |
+| DSCP マーキング（dscp-rewrite） | 分類フィルタの `action pedit ex munge ip dsfield set <codepoint << 2> retain 0xfc pipe action csum ip4h`（ECN ビットは保持、IP ヘッダチェックサム再計算付き）。tc-pedit(8) の DSCP 例の形式で、`retain` は set 値が書くビット（DSCP ビット）を名指しする。旧形式 `set <codepoint> retain 0x3` は ECN ビットだけを書き換えてチェックサムを壊した（F35、第9弾 P6-07c、パッチ131で修正） |
 | inbound ポリシング（インタフェースポリサ） | ingress qdisc（ffff:）＋全体フィルタの police（rate＝RX 帯域、burst は原典の規則＝レートの100ms分・下限 128×2048 バイト、超過は drop）。パッチ47 が VPP にプログラムするインタフェースポリサ（1R2C、cir＝RX 全量、conform=transmit／exceed・violate=drop）の写し |
 | inbound 分類ポリサ（重要度別 high／medium／low 閾値） | **写像なし・数えて注記**。原典ではレート帯域で色を付け、色に基づく drop 判定を重要度で変える仕組みだが、重要度は分類器のメタデータであってパケットのフィールドではないため、カーネル側に消費者がいない（VPP 側でも attach が数えて落とされるのと同じ理由。ED-11） |
 | トラフィックマップ（class×importance→queue） | **写像なし・数えて注記**（上記のとおり ED-11 のメタデータ） |

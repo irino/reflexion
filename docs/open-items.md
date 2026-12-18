@@ -709,6 +709,34 @@ initiation without an identity mapping) are NOT
 fixed here: the advertisement design remains open
 for its own design step, and P6-06b stays FAIL. No
 sub-entry pass is recorded; count stays 21 parents.
+Patch 131 (2026-12-18) fixed finding F35 (Phase 6
+tranche 9, 2026-12-18: P6-07c kernel QoS tc HTB
+came up and EF marking reached the wire, but the
+IP header checksum was broken and classified TCP
+blackholed; qos-off recovered) in code. Isolation
+from the tranche-9 evidence: the installed pedit
+keys for both queues read `val 00020000 mask
+fffcffff` and the capture shows tos 0xb8 -> 0xba
+with bad cksum 0x4e83 -> 0x4e81, an error of
+exactly the +2 TOS delta and no pseudo-header
+component, so this is a product defect, not a
+veth-offload or capture artifact. The rendered
+`pedit ex munge ip dsfield set <codepoint> retain
+0x3` misread tc-pedit(8): `retain` names the
+dsfield bits the set value writes, so only the
+ECN bits were rewritten (EF 46 and AF11 10 both
+give `codepoint & 0x3` = 2) with no checksum
+recalculation. The filter now renders `set
+<codepoint << 2> retain 0xfc pipe action csum
+ip4h` (the tc-pedit(8) DSCP form; ECN preserved,
+header checksum recalculated). Verified by agent
+rendering tests (golden tc lines and a simulation
+of the rendered pedit over every matched dsfield
+value); the local kernel lacks sch_htb/cls_u32/
+sch_ingress, so no netns reproduction was possible
+here and live re-validation is tranche 10. P6-07c
+stays FAIL until then. No sub-entry pass is
+recorded; count stays 21 parents.
 
 ---
 

@@ -5962,7 +5962,21 @@ impl Translator {
         // tree a self-consistent DiffServ edge — and,
         // where `assert_dscp` holds, the pedit action
         // asserts that DSCP on egress (the model's
-        // marking element), ECN bits retained. A DSCP
+        // marking element), ECN bits retained. The
+        // pedit form is the tc-pedit(8) DSCP example,
+        // `set <dscp << 2> retain 0xfc`: `retain` names
+        // the dsfield bits the set value writes (the
+        // DSCP bits), not the bits preserved. The
+        // earlier `set <codepoint> retain 0x3` wrote
+        // only the ECN bits, with `codepoint & 0x3`,
+        // and left the IP header checksum stale, so
+        // classified TCP blackholed on a bad checksum
+        // (F35, tranche 9 P6-07c: tos 0xb8 -> 0xba,
+        // checksum off by exactly the +2 ECN delta).
+        // The chained `csum ip4h` recalculates the
+        // header checksum after the edit, so the
+        // assertion stays correct even if a future
+        // classification form lets it change bits. A DSCP
         // shared by several queues
         // classifies into the first of them in the
         // fixed order; the shadowed queues are counted
@@ -5979,8 +5993,9 @@ impl Translator {
             filter_prio += 1;
             if assert_dscp {
                 self.host_commands.push(format!(
-                    "tc filter add dev {ifname} parent 1: protocol ip prio {filter_prio} u32 match ip dsfield {} 0xfc flowid 1:{} action pedit ex munge ip dsfield set {} retain 0x3",
-                    q.dscp << 2, q.minor, q.dscp
+                    "tc filter add dev {ifname} parent 1: protocol ip prio {filter_prio} u32 match ip dsfield {dsfield} 0xfc flowid 1:{} action pedit ex munge ip dsfield set {dsfield} retain 0xfc pipe action csum ip4h",
+                    q.minor,
+                    dsfield = q.dscp << 2
                 ));
             } else {
                 self.host_commands.push(format!(
@@ -10438,11 +10453,11 @@ mod tests {
                 "tc class add dev eth1 parent 1:1 classid 1:12 htb rate 90000kbit ceil 300000kbit prio 2",
                 "tc class add dev eth1 parent 1:1 classid 1:13 htb rate 60000kbit ceil 300000kbit prio 3",
                 "tc class add dev eth1 parent 1:1 classid 1:14 htb rate 30000kbit ceil 300000kbit prio 4",
-                "tc filter add dev eth1 parent 1: protocol ip prio 1 u32 match ip dsfield 184 0xfc flowid 1:10 action pedit ex munge ip dsfield set 46 retain 0x3",
-                "tc filter add dev eth1 parent 1: protocol ip prio 2 u32 match ip dsfield 192 0xfc flowid 1:11 action pedit ex munge ip dsfield set 48 retain 0x3",
-                "tc filter add dev eth1 parent 1: protocol ip prio 3 u32 match ip dsfield 136 0xfc flowid 1:12 action pedit ex munge ip dsfield set 34 retain 0x3",
-                "tc filter add dev eth1 parent 1: protocol ip prio 4 u32 match ip dsfield 72 0xfc flowid 1:13 action pedit ex munge ip dsfield set 18 retain 0x3",
-                "tc filter add dev eth1 parent 1: protocol ip prio 5 u32 match ip dsfield 0 0xfc flowid 1:14 action pedit ex munge ip dsfield set 0 retain 0x3",
+                "tc filter add dev eth1 parent 1: protocol ip prio 1 u32 match ip dsfield 184 0xfc flowid 1:10 action pedit ex munge ip dsfield set 184 retain 0xfc pipe action csum ip4h",
+                "tc filter add dev eth1 parent 1: protocol ip prio 2 u32 match ip dsfield 192 0xfc flowid 1:11 action pedit ex munge ip dsfield set 192 retain 0xfc pipe action csum ip4h",
+                "tc filter add dev eth1 parent 1: protocol ip prio 3 u32 match ip dsfield 136 0xfc flowid 1:12 action pedit ex munge ip dsfield set 136 retain 0xfc pipe action csum ip4h",
+                "tc filter add dev eth1 parent 1: protocol ip prio 4 u32 match ip dsfield 72 0xfc flowid 1:13 action pedit ex munge ip dsfield set 72 retain 0xfc pipe action csum ip4h",
+                "tc filter add dev eth1 parent 1: protocol ip prio 5 u32 match ip dsfield 0 0xfc flowid 1:14 action pedit ex munge ip dsfield set 0 retain 0xfc pipe action csum ip4h",
                 "tc qdisc add dev eth1 handle ffff: ingress",
                 "tc filter add dev eth1 parent ffff: protocol ip prio 1 u32 match u32 0 0 action police rate 200000kbit burst 2500000 conform-exceed drop",
             ]
@@ -10504,7 +10519,7 @@ mod tests {
                 "tc class add dev eth1 parent 1: classid 1:1 htb rate 100000kbit ceil 100000kbit",
                 "tc class add dev eth1 parent 1:1 classid 1:10 htb rate 100000kbit ceil 100000kbit prio 0",
                 "tc class add dev eth1 parent 1:1 classid 1:14 htb rate 100000kbit ceil 100000kbit prio 4",
-                "tc filter add dev eth1 parent 1: protocol ip prio 1 u32 match ip dsfield 0 0xfc flowid 1:10 action pedit ex munge ip dsfield set 0 retain 0x3",
+                "tc filter add dev eth1 parent 1: protocol ip prio 1 u32 match ip dsfield 0 0xfc flowid 1:10 action pedit ex munge ip dsfield set 0 retain 0xfc pipe action csum ip4h",
                 "tc qdisc add dev eth1 handle ffff: ingress",
                 "tc filter add dev eth1 parent ffff: protocol ip prio 1 u32 match u32 0 0 action police rate 100000kbit burst 1250000 conform-exceed drop",
             ]
@@ -10520,6 +10535,80 @@ mod tests {
                 "{needle} missing in {:?}",
                 plan.notes
             );
+        }
+    }
+
+    #[test]
+    fn qos_tc_pedit_assertion_preserves_ecn_and_checksum() {
+        // F35 (tranche 9 P6-07c): the rendered pedit
+        // was `set <codepoint> retain 0x3`. In
+        // tc-pedit(8) semantics `retain` names the
+        // dsfield bits the set value writes, so that
+        // form rewrote only the ECN bits (EF 46 and
+        // AF11 10 both installed val 0x02 / mask
+        // 0xfffcffff) and left the IP header checksum
+        // stale by exactly the ECN delta (wire tos
+        // 0xb8 -> 0xba, bad cksum 0x4e83 -> 0x4e81),
+        // blackholing classified TCP. Simulate the
+        // rendered action over every dsfield value
+        // the filter matches: the assertion must be
+        // the identity (DSCP already the queue's,
+        // ECN untouched), and the chained csum action
+        // must recalculate the header checksum.
+        let names = HashMap::from([("pci:0000:00:08.0".to_string(), "eth1".to_string())]);
+        let requests = vec![
+            wan_interface(),
+            json!({"entity": "agent", "message": "add-qos-policy", "params": {
+                "policies": [{
+                    "name": "gold", "interfaces": ["pci:0000:00:08.0"],
+                    "outbound": {"scheduling": {
+                        "realtimeQueue": {"bandwidthLimitPercent": 30, "dscpRewrite": "EF"},
+                        "bestEffortQueue": {"weight": 10, "dscpRewrite": "AF11"}
+                    }}
+                }]
+            }}),
+        ];
+        let plan = translate_with_options(&requests, &names, ControlPlane::Frr, DataPlane::Kernel)
+            .unwrap();
+        let filters: Vec<String> = tc_lines(&plan)
+            .into_iter()
+            .filter(|line| line.contains("action pedit"))
+            .collect();
+        assert_eq!(filters.len(), 2, "{filters:?}");
+        for line in &filters {
+            assert!(
+                line.ends_with("pipe action csum ip4h"),
+                "pedit without checksum recalculation: {line}"
+            );
+            let field = |key: &str| -> u32 {
+                let toks: Vec<&str> = line.split_whitespace().collect();
+                let pos = toks
+                    .windows(2)
+                    .position(|pair| pair[0] == key)
+                    .unwrap_or_else(|| panic!("{key} missing in {line}"));
+                let raw = toks[pos + 1];
+                match raw.strip_prefix("0x") {
+                    Some(hex) => u32::from_str_radix(hex, 16).unwrap(),
+                    None => raw.parse().unwrap(),
+                }
+            };
+            // `match ip dsfield <v> 0xfc` is the first
+            // dsfield; the pedit `set <v> retain <m>`
+            // pair follows it.
+            let matched = field("dsfield");
+            let set = field("set");
+            let retain = field("retain");
+            assert_eq!(set, matched, "set value is not the matched dsfield: {line}");
+            assert_eq!(retain, 0xfc, "retain does not name the DSCP bits: {line}");
+            for tos in 0..=255u32 {
+                if tos & 0xfc != matched {
+                    continue;
+                }
+                // pedit writes the retain bits from the
+                // set value and preserves the rest.
+                let edited = (tos & !retain) | (set & retain);
+                assert_eq!(edited, tos, "assertion edits dsfield {tos:#x}: {line}");
+            }
         }
     }
 

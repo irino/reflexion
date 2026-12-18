@@ -588,6 +588,35 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **Kernel QoS DSCP marking no longer corrupts the
+  IP header checksum** (agent, patch 131, Phase 6
+  tranche-9 finding F35): the tc classification
+  filters rendered the DSCP assertion as
+  `pedit ex munge ip dsfield set <codepoint> retain
+  0x3`, but in tc-pedit(8) semantics `retain` names
+  the dsfield bits the set value writes, so the
+  action rewrote only the ECN bits (EF 46 and AF11
+  10 both installed `val 00020000 mask fffcffff`)
+  and left the IP header checksum stale by exactly
+  the ECN delta (tranche 9 P6-07c: wire tos 0xb8 ->
+  0xba, bad cksum 0x4e83 -> 0x4e81, classified TCP
+  blackholed while unclassified ping passed and
+  qos-off recovered). The assertion now renders
+  the tc-pedit(8) DSCP form, `set <codepoint << 2>
+  retain 0xfc`, chained with `pipe action csum
+  ip4h` so the header checksum is recalculated
+  after the edit; ECN bits are preserved. This is
+  a product defect, not a capture/offload artifact:
+  the checksum error equals the +2 TOS delta
+  exactly, with no pseudo-header component.
+  Verified by agent rendering tests (golden tc
+  lines plus a simulation of the rendered pedit
+  over every matched dsfield value, asserting the
+  identity edit and the csum chain); the local
+  kernel lacks the tc modules for a netns
+  reproduction, so live re-validation is tranche
+  10 and P6-07c stays FAIL until then, no
+  sub-entry pass is recorded.
 - **FRR retraction no longer wedges apply** (agent,
   patch 130, Phase 6 tranche-9 finding F33, retract
   half only): retracting the LAN NAT advertisement

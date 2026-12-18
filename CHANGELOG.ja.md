@@ -554,6 +554,34 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Fixed
 
+- **カーネル QoS の DSCP マーキングが IP ヘッダ
+  チェックサムを壊さなくなりました**（agent、
+  パッチ131、Phase 6 第9弾発見 F35）：tc 分類
+  フィルタは DSCP 断言を `pedit ex munge ip
+  dsfield set <codepoint> retain 0x3` と描画して
+  いましたが、tc-pedit(8) の意味論では `retain`
+  は set 値が書く dsfield ビットを名指しするため、
+  このアクションは ECN ビットだけを書き換え
+  （EF 46 も AF11 10 も `val 00020000 mask
+  fffcffff` で設置）、IP ヘッダチェックサムを
+  ECN の差分ちょうどだけ古いままにしました
+  （第9弾 P6-07c：ワイヤ tos 0xb8 -> 0xba、
+  bad cksum 0x4e83 -> 0x4e81、分類された TCP が
+  ブラックホールし、未分類 ping は通り、qos-off
+  で回復）。断言は tc-pedit(8) の DSCP 形式
+  `set <codepoint << 2> retain 0xfc` に
+  `pipe action csum ip4h` を連結して描画され、
+  編集後にヘッダチェックサムが再計算されます。
+  ECN ビットは保持されます。これはキャプチャ／
+  オフロードの人工物ではなく製品欠陥です：
+  チェックサム誤差は TOS の +2 差分と正確に一致し、
+  疑似ヘッダ成分はありません。検証は agent 描画
+  テスト（tc 行の golden と、描画された pedit を
+  一致する全 dsfield 値でシミュレーションし恒等
+  編集と csum 連結を assert）までで、ローカル
+  カーネルには netns 再現用の tc モジュールが無い
+  ため実機再検証は第10弾、P6-07c はそれまで FAIL
+  のまま、子項目合格は記録しません。
 - **FRR 撤回が apply を詰まらせなくなりました**
   （agent、パッチ130、Phase 6 第9弾発見 F33 の撤回
   部分のみ）：LAN NAT 広告の撤回は FRR 行を1行ずつ
