@@ -1184,6 +1184,32 @@ impl KernelMultilinkTarget {
         }
         result
     }
+
+    /// Retracts all kernel steering (F29): reconciles
+    /// the live `ip rule` band and its routing tables
+    /// to the empty desired set and clears the
+    /// persisted desired/selections. The real target
+    /// calls this on the first apply after a plane
+    /// switch away from the kernel data plane, where
+    /// this component is not composed: the steering is
+    /// host state that would otherwise outlive the
+    /// plane and keep steering traffic into tables the
+    /// new plane does not own. Idempotent — a second
+    /// call finds an empty band.
+    pub fn retract_steering(&mut self, runner: &mut dyn CommandRunner) -> Result<(), String> {
+        let snapshot = self.state.clone();
+        let result = (|| {
+            let empty = KernelDesired::default();
+            reconcile(runner, &empty, &HashMap::new())?;
+            self.state.desired = empty;
+            self.state.selections = HashMap::new();
+            save_state(&self.state_dir, &self.state)
+        })();
+        if result.is_err() {
+            self.state = snapshot;
+        }
+        result
+    }
 }
 
 // ----------------------------------------------------------------

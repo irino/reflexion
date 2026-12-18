@@ -542,6 +542,40 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Fixed
 
+- **プレーン切替の撤回が apply を詰まらせなくなりました**
+  （agent、パッチ127、Phase 6 第8弾発見 F29）：
+  AF-XDP から kernel への切替で最初の kernel apply
+  が詰まりました。Edge Ansible が既に VPP を停止
+  していた（ED-09b）のに、置き換えられた AF-XDP
+  plan の撤回が VPP API／CLI を呼び続け（接続
+  拒否）、手動で再起動した VPP には旧インタ
+  フェースが無く（`lcp delete` は unknown input）、
+  name-book の VPP 名（`p6-wan-a/1`）がカーネル
+  netdev として解決しました。復旧には
+  `applied.json`／name-book の手作業が必要でした。
+  撤回は全ての切替方向で不在の旧プレーンを許容
+  するようになりました：VPP を使わない結果 plan
+  は VPP API／CLI 経由で撤回せず（ジャーナルに
+  名指し skip。状態は停止したプロセスと共に
+  消えています）、zebra-rs plan では停止した FRR へ
+  否定行を送らず、FRR plan では zebra-rs ドキュ
+  メントを適用しません（永続ファイルはプレーン
+  再選択時に再収束します）。VPP plan では、撤回が
+  VPP 到達不能に当たれば名指し skip となり、
+  適用側は従来どおり明示的に失敗します。
+  インタフェース自体が消えたオブジェクト（VPP
+  バリアント切替は全インタフェースを改名します）
+  は不在として分類され、消えた loopback への
+  `via rx-ip4` 削除がピン留め VPP で parse error
+  になる LAN-NAT 受信経路も含みます（プローブ
+  実測）。kernel プレーンを離れる際は multilink
+  操舵の `ip rule` 帯とテーブルを撤回し、name-book
+  レコードは新プレーンの証拠（カーネル系はホスト
+  インベントリ／明示マップ、VPP はライブ dump）
+  で検証され、残留名は解決せず落ちます。実機
+  再検証は第9弾（cleanup なしの AF-XDP⇔kernel
+  往復）で、子項目合格は記録しません。
+
 - **LAN-NAT 1:1 保存ルールのプレーン間統一**
   （agent＋backend、パッチ126、Phase 6 第8弾発見
   F30）：保存ルール1件で両プレーンを賄えません

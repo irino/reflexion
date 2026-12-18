@@ -575,6 +575,42 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **Plane-switch retraction no longer wedges apply**
+  (agent, patch 127, Phase 6 tranche-8 finding F29):
+  switching AF-XDP to kernel wedged the first kernel
+  apply — the Edge Ansible had already stopped VPP
+  (ED-09b), but retraction of the displaced AF-XDP
+  plan still called the VPP API and CLI (connection
+  refused), a manually restarted VPP had none of the
+  old interfaces (`lcp delete` unknown input), and
+  name-book VPP names (`p6-wan-a/1`) resolved as
+  kernel netdevs; recovery needed manual
+  `applied.json` / name-book surgery. Retraction now
+  tolerates the absent old plane in every switch
+  direction: a resulting plan that runs no VPP never
+  retracts through the VPP API/CLI (named skip in the
+  journal; the state died with the stopped process),
+  FRR lines are not negated into a stopped FRR on a
+  zebra-rs plan and the zebra-rs document is not
+  applied on an FRR plan (persisted files re-converge
+  when the plane is selected again), and on a VPP
+  plan a retraction that finds VPP unreachable is a
+  named skip while the apply side still fails loudly.
+  Objects whose interface is already gone (VPP variant
+  switches rename every interface) classify as
+  absent, including the LAN-NAT receive route whose
+  `via rx-ip4` delete parse-errors against a gone
+  loopback on the pinned VPP (probe-verified).
+  Leaving the kernel plane retracts the multilink
+  steering `ip rule` band and tables, and name-book
+  records are validated against the new plane's
+  evidence (host inventory / explicit map on
+  kernel-family planes, the live dump on VPP planes)
+  so residue names drop instead of resolving. Live
+  re-validation is tranche 9 (AF-XDP to kernel and
+  back without cleanup); no sub-entry pass is
+  recorded.
+
 - **LAN-NAT 1:1 saved rule unified across data
   planes** (agent + backend, patch 126, Phase 6
   tranche-8 finding F30): one stored rule could not

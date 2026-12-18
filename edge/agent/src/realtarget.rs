@@ -140,6 +140,39 @@
 //! stopping mid-apply; a plan using neither applies
 //! cleanly on a VPP that loads neither.
 //!
+//! Plane-switch discipline (F29, Phase 6 tranche 8):
+//! the Edge Ansible stops the non-selected plane's
+//! daemons before the agent's first apply on the new
+//! plane (ED-09b), so retraction of the displaced
+//! plan must tolerate the old dataplane being gone.
+//! A resulting plan that does not use VPP never calls
+//! the VPP API or CLI to retract the displaced VPP
+//! plan — that state died with the stopped process —
+//! and the skip is logged by name; the same holds in
+//! reverse for the control plane (FRR lines are not
+//! negated into a stopped FRR on a zebra-rs plan, and
+//! the zebra-rs document is not applied on an FRR
+//! plan; the persisted files are re-retracted when
+//! the plane is selected again). On a VPP plan, a
+//! retraction that finds VPP unreachable (connection
+//! refused / missing socket) is likewise the absent
+//! state itself and succeeds as a named skip, while
+//! the apply side still fails loudly against the dead
+//! dataplane. Retracted objects whose interface is
+//! already gone (a VPP variant switch renames every
+//! interface) classify as absent, including the
+//! LAN-NAT receive route whose `via rx-ip4` delete
+//! the pinned VPP parse-errors when the loopback is
+//! gone (probe-verified). Leaving the kernel plane
+//! retracts the kernel multilink steering (`ip rule`
+//! band and tables) even though the steering
+//! component is only composed on that plane, and
+//! name-book records are validated against the new
+//! plane's evidence (host inventory / explicit map on
+//! kernel-family planes, the live dump on VPP
+//! planes) so a VPP name never resolves as a netdev
+//! or the reverse.
+//!
 //! Af-packet discipline (ED-18a step 2): on the
 //! `vpp-dpdk-afpacket-wan` hybrid plane, WAN names
 //! resolve `dev_id` -> physical netdev (inventory /
@@ -1942,6 +1975,7 @@ pub struct FakeVppApiOps {
     /// step 2).
     pub af_packet_result: Result<Vec<vppgen::AfPacketInterface>, String>,
     fail_on: Option<String>,
+    fail_message: Option<String>,
     next_acl: u32,
 }
 
@@ -1953,6 +1987,7 @@ impl Default for FakeVppApiOps {
             lan_nat_present: true,
             af_packet_result: Ok(Vec::new()),
             fail_on: None,
+            fail_message: None,
             next_acl: 0,
         }
     }
@@ -1963,6 +1998,15 @@ impl FakeVppApiOps {
     /// description (builder form).
     pub fn failing(mut self, needle: &str) -> Self {
         self.fail_on = Some(needle.to_string());
+        self
+    }
+
+    /// Ops failing calls whose description contains
+    /// `needle` with exactly `message` (builder form;
+    /// the absent-VPP connection-refused shape, F29).
+    pub fn failing_with(mut self, needle: &str, message: &str) -> Self {
+        self.fail_on = Some(needle.to_string());
+        self.fail_message = Some(message.to_string());
         self
     }
 
@@ -1977,7 +2021,10 @@ impl FakeVppApiOps {
         self.calls.push(what.clone());
         if let Some(needle) = &self.fail_on {
             if what.contains(needle.as_str()) {
-                return Err(format!("fake vpp failure injected for `{needle}`"));
+                return Err(self
+                    .fail_message
+                    .clone()
+                    .unwrap_or_else(|| format!("fake vpp failure injected for `{needle}`")));
             }
         }
         Ok(())
@@ -2329,6 +2376,51 @@ impl NameBook {
             }
         }
         (changed, refused)
+    }
+
+    /// Drops records for `dev_ids` whose name the
+    /// current plane's evidence does not prove (F29):
+    /// on kernel-family planes the evidence is the
+    /// host inventory's netdev names, on VPP planes
+    /// the live interface dump. Records are not
+    /// plane-scoped, so without this a VPP name
+    /// persisted before a plane switch (`p6-wan-a/1`)
+    /// resolved as a kernel netdev name afterwards —
+    /// tranche 8 needed manual name-book surgery —
+    /// and a kernel name likewise resolved as a VPP
+    /// name on the way back. An explicit operator
+    /// mapping for the same `dev_id` is exempt: it is
+    /// the operator's current provisioning statement
+    /// (F11), re-seeded at every construction, and
+    /// the lab veth it names may not be in the
+    /// inventory evidence. Returns the dropped
+    /// `(dev_id, name)` pairs for the caller's log.
+    fn drop_unproven_records(
+        &mut self,
+        dev_ids: &[String],
+        proven: &std::collections::HashSet<String>,
+        explicit: &[(String, String)],
+    ) -> Vec<(String, String)> {
+        let mut dropped = Vec::new();
+        for dev_id in dev_ids {
+            let Some(name) = self.records.get(dev_id) else {
+                continue;
+            };
+            if proven.contains(name) {
+                continue;
+            }
+            if explicit
+                .iter()
+                .any(|(mapped_id, mapped_name)| mapped_id == dev_id && mapped_name == name)
+            {
+                continue;
+            }
+            dropped.push((dev_id.clone(), name.clone()));
+        }
+        for (dev_id, _) in &dropped {
+            self.records.remove(dev_id);
+        }
+        dropped
     }
 }
 
@@ -2792,6 +2884,49 @@ fn is_anti_replay_window_line(line: &str) -> bool {
 /// (hence `doesn't exist` beside `does not exist`);
 /// loopback re-delete `unknown interface 'loop<N>'`;
 /// IPsec SA re-add `ipsec sa add: failed: -116` and
+/// Whether an error text says the VPP process itself
+/// is absent (F29): the binary-API connect failure
+/// (`Connection refused (os error 111)`, a missing
+/// socket's `No such file or directory (os error 2)`)
+/// and `vppctl`'s own connect report (`connect:
+/// Connection refused`, exit 1 — probe-verified
+/// against the pinned VPP). A spawn failure (`cannot
+/// run vppctl: ...`) is not absence: the tool the
+/// deployment promises is missing, which must stay
+/// loud even on retraction.
+fn vpp_absent_error(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("cannot run") {
+        return false;
+    }
+    lower.contains("connection refused")
+        || lower.contains("no such file or directory")
+        || (lower.contains("connect:") && lower.contains("no such file"))
+}
+
+/// Whether a retracted VPP CLI line's rejection is
+/// the absent-object shape the marker verdict cannot
+/// see (F29): deleting the LAN-NAT receive route
+/// (`ip route del <prefix> via rx-ip4 <loopback>`)
+/// when the loopback is already gone — a VPP variant
+/// switch, or the loopback delete running first —
+/// is a CLI parse error on the pinned VPP
+/// (probe-verified: the `via rx-ip4` form only
+/// parses against an existing interface, while the
+/// same delete against a present loopback is a
+/// silent success, repeated or not). The route
+/// cannot outlive its receive interface, so the
+/// parse error is the absent state. Apply intent
+/// never classifies this way: creating the route
+/// against a missing loopback stays a hard failure.
+fn vpp_cli_retract_absent(line: &str, text: &str) -> bool {
+    let toks: Vec<&str> = line.split_whitespace().collect();
+    matches!(
+        toks.as_slice(),
+        ["ip", "route", "del", _, "via", "rx-ip4", _]
+    ) && text.to_ascii_lowercase().contains("parse error")
+}
+
 /// SA/protect re-delete `failed: -6` (NO_SUCH_ENTRY).
 fn vpp_cli_marker_verdict(text: &str, retract: bool) -> Option<Result<(), &'static str>> {
     let lower = text.to_ascii_lowercase();
@@ -4224,6 +4359,13 @@ impl RealTarget {
                 match vpp_cli_marker_verdict(&text, retract) {
                     Some(Ok(())) => return Ok(()),
                     Some(Err(marker)) => {
+                        // F29: the receive-route delete
+                        // against a gone loopback parse-
+                        // errors on the pinned VPP; the
+                        // route died with its interface.
+                        if retract && vpp_cli_retract_absent(line, &text) {
+                            return Ok(());
+                        }
                         return Err(format!(
                             "vpp cli line `{line}` rejected ({marker}): {}",
                             text.trim()
@@ -4234,6 +4376,19 @@ impl RealTarget {
                 Self::check(&output, &format!("vppctl `{line}`"))
             })();
             if let Err(err) = result {
+                // F29: VPP itself is gone (stopped by a
+                // plane switch, or crashed): its CLI
+                // state died with the process, so the
+                // remaining retraction is a named skip,
+                // never a wedge. The apply side keeps
+                // failing loudly against the dead
+                // dataplane.
+                if retract && vpp_absent_error(&err) {
+                    eprintln!(
+                        "reflexion-agent: VPP is unreachable ({err});                          skipping the remaining VPP CLI retraction —                          the displaced state died with the process (F29)"
+                    );
+                    return Ok(());
+                }
                 if retract {
                     errors.push(err);
                 } else {
@@ -4644,6 +4799,31 @@ impl RealTarget {
                 Err(err) => Err(err),
             };
             if let Err(err) = result {
+                // F29: VPP itself is gone (stopped by a
+                // plane switch, or crashed): every
+                // object this retraction names died with
+                // the process, so the remaining
+                // retraction is a named skip, never a
+                // wedge. The apply side keeps failing
+                // loudly against the dead dataplane.
+                if vpp_absent_error(&err) {
+                    eprintln!(
+                        "reflexion-agent: VPP is unreachable ({err}); \
+                         skipping the remaining VPP API retraction — \
+                         the displaced state died with the process (F29)"
+                    );
+                    return Ok(());
+                }
+                // F29: the interface the object was
+                // attached to is gone (a VPP variant
+                // switch renames every interface); the
+                // attachment died with it. The delete
+                // paths in the production ops already
+                // classify this where they resolve the
+                // name themselves; this covers the rest.
+                if err.contains("not in the dataplane") {
+                    continue;
+                }
                 errors.push(err);
             }
         }
@@ -6064,6 +6244,7 @@ impl RealTarget {
             previous_tc,
             previous_nft,
             converge_listed,
+            displaced_dataplane,
         ) = match &mode {
             ApplyMode::Replace { previous } => (
                 diff_plans(previous, plan).1,
@@ -6088,6 +6269,7 @@ impl RealTarget {
                 // in a plan or not (ED-18a step 4).
                 plan.dataplane == DataPlane::VppDpdkAfPacketWan
                     || previous.dataplane == DataPlane::VppDpdkAfPacketWan,
+                previous.dataplane,
             ),
             ApplyMode::Delta { apply, retract } => (
                 (*retract).clone(),
@@ -6109,6 +6291,11 @@ impl RealTarget {
                     nft_line_rank,
                 ),
                 false,
+                // A delta never crosses planes: the
+                // engine forces a full replacement on a
+                // plane change, so the displaced state
+                // is on the resulting plan's plane.
+                plan.dataplane,
             ),
         };
         // Host netdev link-up re-assert (finding F18)
@@ -6156,9 +6343,53 @@ impl RealTarget {
         // devices delete last among the retractions.
         if plan.plane == ControlPlane::Frr {
             self.exec_frr_retract(&retract.frr_config)?;
+        } else if !retract.frr_config.is_empty() {
+            // F29: a control-plane switch — the Edge
+            // Ansible already stopped FRR (ED-09b), so
+            // its lines are not negated into a dead
+            // daemon. The persisted FRR configuration
+            // file is re-retracted by the first full
+            // replacement if FRR is selected again.
+            eprintln!(
+                "reflexion-agent: skipping retraction of {} displaced \
+                 FRR line(s): the resulting plan is on the zebra-rs \
+                 control plane and FRR is stopped (F29)",
+                retract.frr_config.len()
+            );
         }
-        self.exec_vpp_api_retract(&retract.vpp_api, &plan.vpp_api)?;
-        self.exec_vpp_cli_retract(&retract.vpp_cli, &plan.vpp_cli)?;
+        if plan.dataplane.uses_vpp() {
+            self.exec_vpp_api_retract(&retract.vpp_api, &plan.vpp_api)?;
+            self.exec_vpp_cli_retract(&retract.vpp_cli, &plan.vpp_cli)?;
+        } else {
+            // F29: the resulting plan runs no VPP, so
+            // the displaced VPP state is never retracted
+            // through the API or CLI — the Edge Ansible
+            // already stopped VPP (ED-09b) and its
+            // runtime state died with the process.
+            // Tranche 8 wedged here: the retraction
+            // called the stopped VPP (connection
+            // refused), and a manually restarted VPP
+            // had none of the old interfaces, so
+            // `lcp delete` was unknown input. The
+            // multilink lines are the kernel/cradle
+            // steering components' input, not VPP
+            // state, and are not counted.
+            let vpp_lines = retract.vpp_cli.len()
+                + retract
+                    .vpp_api
+                    .iter()
+                    .filter(|line| !is_multilink_owned(line))
+                    .count();
+            if vpp_lines > 0 {
+                eprintln!(
+                    "reflexion-agent: skipping retraction of {vpp_lines} \
+                     displaced VPP line(s): the resulting plan is on \
+                     the {} data plane and VPP is stopped; the \
+                     displaced state died with the process (F29)",
+                    plan.dataplane.as_str()
+                );
+            }
+        }
         self.nat_preflight(plan, &retract)?;
         self.exec_host_delta(
             &apply_host,
@@ -6168,6 +6399,33 @@ impl RealTarget {
             &previous_nft,
             converge_listed,
         )?;
+        // Leaving the kernel plane (F29): the kernel
+        // multilink steering (`ip rule` band and its
+        // routing tables) is host state that outlives
+        // the plane, and the steering component is only
+        // composed on the kernel plane — so the first
+        // apply on any other plane retracts it here,
+        // from the persisted steering record, instead
+        // of leaving rules steering traffic into tables
+        // the new plane does not own. Entering the
+        // kernel plane converges it below as before.
+        if displaced_dataplane == DataPlane::Kernel
+            && plan.dataplane != DataPlane::Kernel
+            && self
+                .cfg
+                .state_dir
+                .join(crate::kernelml::STATE_FILE)
+                .exists()
+        {
+            match &mut self.kernel_ml {
+                Some(kernel_ml) => kernel_ml.retract_steering(&mut *self.runner)?,
+                None => {
+                    let mut kernel_ml =
+                        crate::kernelml::KernelMultilinkTarget::load(&self.cfg.state_dir)?;
+                    kernel_ml.retract_steering(&mut *self.runner)?;
+                }
+            }
+        }
         // NetworkManager connections (AG-11) converge
         // after the host commands (the devices exist) and
         // before routing is judged: a designated
@@ -6213,10 +6471,31 @@ impl RealTarget {
                 immediate_cli.push(line.clone());
             }
         }
-        self.exec_vpp_cli(&immediate_cli)?;
-        self.exec_vpp_api(plan, lan_nat_needed)?;
-        if !deferred_cli.is_empty() {
-            self.exec_vpp_cli(&deferred_cli)?;
+        if plan.dataplane.uses_vpp() {
+            self.exec_vpp_cli(&immediate_cli)?;
+            self.exec_vpp_api(plan, lan_nat_needed)?;
+            if !deferred_cli.is_empty() {
+                self.exec_vpp_cli(&deferred_cli)?;
+            }
+        } else if !immediate_cli.is_empty()
+            || !deferred_cli.is_empty()
+            || plan.vpp_api.iter().any(|line| !is_multilink_owned(line))
+        {
+            // F29: a kernel-family plan carries no VPP
+            // sections (its multilink lines are the
+            // steering components' input). Anything
+            // else here is a converter residue from the
+            // displaced plane; it is skipped by name
+            // rather than programmed into a stopped
+            // VPP, so the new plane still converges.
+            eprintln!(
+                "reflexion-agent: skipping VPP sections of a {} plan \
+                 ({} cli line(s), {} api line(s)): no VPP runs on \
+                 this data plane (F29)",
+                plan.dataplane.as_str(),
+                immediate_cli.len() + deferred_cli.len(),
+                plan.vpp_api.len()
+            );
         }
         if let Some(multilink) = &mut self.multilink {
             multilink.converge_plan(plan)?;
@@ -6246,6 +6525,21 @@ impl RealTarget {
         if plan.plane == ControlPlane::ZebraRs {
             self.exec_zebra(plan, &merged_routing_yaml, had_previous_zebra)?;
         } else {
+            if had_previous_zebra {
+                // F29: a control-plane switch away from
+                // zebra-rs — the Ansible stopped it
+                // (ED-09b, cradle with it), so the
+                // displaced document is not applied
+                // into a dead daemon. The persisted
+                // document is re-converged declaratively
+                // if zebra-rs is selected again.
+                eprintln!(
+                    "reflexion-agent: skipping retraction of the \
+                     displaced zebra-rs document: the resulting plan \
+                     is on the FRR control plane and zebra-rs is \
+                     stopped (F29)"
+                );
+            }
             self.exec_frr_apply(&apply_frr)?;
         }
         self.exec_host_config(&plan.host_config)?;
@@ -6277,12 +6571,32 @@ impl PlanTarget for RealTarget {
         // the dump/records below stay authoritative.
         if !self.dataplane.uses_vpp() {
             let ip_json = crate::sysinfo::ip_addr_json();
-            let inventory: Vec<(String, String)> =
-                crate::sysinfo::gather_interfaces(&self.cfg.sys_class_net, ip_json.as_ref())
-                    .into_iter()
-                    .filter_map(|iface| iface.dev_id.map(|dev_id| (dev_id, iface.name)))
-                    .collect();
-            if self.names.seed_from_inventory(&inventory, dev_ids) {
+            let gathered =
+                crate::sysinfo::gather_interfaces(&self.cfg.sys_class_net, ip_json.as_ref());
+            // F29: a record naming no live netdev is
+            // residue from a VPP plane (or a removed
+            // device); drop it before seeding so the
+            // inventory name for the dev_id can take
+            // its place instead of host commands being
+            // rendered against a VPP name.
+            let proven: std::collections::HashSet<String> =
+                gathered.iter().map(|iface| iface.name.clone()).collect();
+            let dropped =
+                self.names
+                    .drop_unproven_records(dev_ids, &proven, &self.cfg.interface_map);
+            for (dev_id, name) in &dropped {
+                eprintln!(
+                    "reflexion-agent: dropping name-book record \
+                     {dev_id} -> {name}: no such netdev on the {} \
+                     data plane (F29 plane-switch residue)",
+                    self.dataplane.as_str()
+                );
+            }
+            let inventory: Vec<(String, String)> = gathered
+                .into_iter()
+                .filter_map(|iface| iface.dev_id.map(|dev_id| (dev_id, iface.name)))
+                .collect();
+            if !dropped.is_empty() || self.names.seed_from_inventory(&inventory, dev_ids) {
                 let _ = self.names.save(&self.cfg.state_dir);
             }
         }
@@ -6300,6 +6614,33 @@ impl PlanTarget for RealTarget {
             if let Ok(dump) = self.vpp.sw_interface_dump() {
                 for (index, name) in &dump {
                     self.names.indexes.insert(name.clone(), *index);
+                }
+                // F29: a record the live dump does not
+                // list is residue from a kernel-family
+                // plane (or a VPP variant whose
+                // interfaces were renamed); drop it so
+                // resolution falls back to the explicit
+                // map / placeholder instead of rendering
+                // a kernel netdev name into VPP lines.
+                // A failed dump proves nothing and drops
+                // nothing (the records stay, as before).
+                let proven: std::collections::HashSet<String> =
+                    dump.iter().map(|(_, name)| name.clone()).collect();
+                let dropped =
+                    self.names
+                        .drop_unproven_records(dev_ids, &proven, &self.cfg.interface_map);
+                for (dev_id, name) in &dropped {
+                    eprintln!(
+                        "reflexion-agent: dropping name-book record \
+                         {dev_id} -> {name}: not in the VPP interface \
+                         dump on the {} data plane (F29 plane-switch \
+                         residue)",
+                        self.dataplane.as_str()
+                    );
+                    let placeholder = self.fallback.interface_names(std::slice::from_ref(dev_id));
+                    if let Some(name) = placeholder.get(dev_id) {
+                        names.insert(dev_id.clone(), name.clone());
+                    }
                 }
                 let _ = self.names.save(&self.cfg.state_dir);
                 // A recorded name confirmed by the dump
@@ -9604,6 +9945,427 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
         );
     }
 
+    // -- F29: plane-switch retraction -------------------
+
+    /// The displaced AF-XDP plan of tranche 8: lcp
+    /// pairs and state lines naming the AF-XDP
+    /// interfaces, NAT44 API lines, the LAN-NAT
+    /// receive route.
+    fn tranche8_af_xdp_plan() -> EdgePlan {
+        EdgePlan {
+            dataplane: DataPlane::VppAfXdp,
+            vpp_cli: vec![
+                "create loopback interface instance 0".to_string(),
+                "set interface state p6-lan1/0 up".to_string(),
+                "lcp create p6-lan1/0 host-if vpp0".to_string(),
+                "set interface state p6-wan-a/1 up".to_string(),
+                "lcp create p6-wan-a/1 host-if vpp1".to_string(),
+                "ip route add 10.10.1.10/32 via rx-ip4 loop0".to_string(),
+            ],
+            vpp_api: vec![
+                "nat44 interface feature p6-lan1/0 in".to_string(),
+                "nat44 interface feature p6-wan-a/1 out".to_string(),
+                "nat44 interface address p6-wan-a/1".to_string(),
+            ],
+            frr_config: vec!["ip route 10.50.0.0/16 10.10.1.2 vpp1".to_string()],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn plane_switch_vpp_to_kernel_never_calls_the_stopped_vpp() {
+        // Tranche 8 (F29): the kernel Ansible stopped
+        // VPP, then the first kernel apply retracted
+        // the AF-XDP plan through the VPP API and CLI
+        // (connection refused) and wedged until manual
+        // state surgery. The resulting kernel plan must
+        // converge without touching VPP at all.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner(Arc::new(Mutex::new(
+            FakeRunner::new().respond("vppctl", CmdOutput::failed("connect: Connection refused")),
+        )));
+        let mut target = make_target(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(
+                FakeVppApiOps::default().failing_with("", "Connection refused (os error 111)"),
+            ),
+            DataPlane::Kernel,
+        );
+        let kernel = dia_plan();
+        target
+            .apply_full_replacing(&kernel, &tranche8_af_xdp_plan())
+            .unwrap();
+        assert_eq!(runner.calls_matching("vppctl"), 0, "{:?}", runner.calls());
+        // The kernel plan itself was programmed.
+        assert_eq!(
+            runner.calls_matching("ip address add 192.168.50.1/24 dev p6-lan1"),
+            1
+        );
+        // And the switch apply is idempotent.
+        target.apply_full_replacing(&kernel, &kernel).unwrap();
+    }
+
+    #[test]
+    fn plane_switch_kernel_to_vpp_tolerates_absent_netdevs() {
+        // The reverse switch: the NICs are vfio-bound
+        // for DPDK, so the kernel plan's netdevs no
+        // longer exist. Host retraction of absent
+        // devices is the absent state, not a wedge;
+        // the nft table and tc tree still converge
+        // away.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner(Arc::new(Mutex::new(
+            FakeRunner::new()
+                .respond(
+                    "ip address del",
+                    CmdOutput::failed("Error: Cannot find device \"p6-lan1\""),
+                )
+                .respond(
+                    "tc qdisc del",
+                    CmdOutput::failed("Error: Cannot find device \"p6-wan-a\""),
+                ),
+        )));
+        let mut target = make_target(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::VppDpdk,
+        );
+        let mut kernel = dia_plan();
+        kernel
+            .host_commands
+            .push("tc qdisc add dev p6-wan-a root handle 1: htb default 10".to_string());
+        let dpdk = EdgePlan {
+            dataplane: DataPlane::VppDpdk,
+            vpp_cli: vec!["set interface state GigabitEthernet0/8/0 up".to_string()],
+            ..Default::default()
+        };
+        target.apply_full_replacing(&dpdk, &kernel).unwrap();
+        assert_eq!(runner.calls_matching("nft delete table ip reflexion"), 1);
+        assert_eq!(runner.calls_matching("tc qdisc del dev p6-wan-a root"), 1);
+    }
+
+    #[test]
+    fn vpp_variant_switch_tolerates_renamed_interfaces() {
+        // AF-XDP -> DPDK: VPP restarted with different
+        // interface names, so every displaced object
+        // names an interface that is gone. The
+        // receive-route delete parse-errors against
+        // the gone loopback (pinned-VPP probe), the
+        // API deletes report the interface absent;
+        // both are the absent state.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner(Arc::new(Mutex::new(
+            FakeRunner::new()
+                .respond(
+                    "ip route del 10.10.1.10/32 via rx-ip4 loop0",
+                    CmdOutput::ok("ip route: parse error `via rx-ip4 loop0'"),
+                )
+                .respond(
+                    "lcp delete",
+                    CmdOutput::ok("lcp delete: unknown interface 'p6-lan1/0'"),
+                )
+                .respond(
+                    "set interface state p6-lan1/0 down",
+                    CmdOutput::ok("set interface state: unknown interface 'p6-lan1/0'"),
+                )
+                .respond(
+                    "set interface state p6-wan-a/1 down",
+                    CmdOutput::ok("set interface state: unknown interface 'p6-wan-a/1'"),
+                )
+                .respond(
+                    "delete loopback interface intfc loop0",
+                    CmdOutput::ok("delete loopback interface: unknown interface 'loop0'"),
+                ),
+        )));
+        let mut target = make_target(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default().failing_with(
+                "nat44_interface_feature_delete",
+                "interface p6-lan1/0 not in the dataplane",
+            )),
+            DataPlane::VppDpdk,
+        );
+        let dpdk = EdgePlan {
+            dataplane: DataPlane::VppDpdk,
+            vpp_cli: vec!["set interface state GigabitEthernet0/8/0 up".to_string()],
+            ..Default::default()
+        };
+        target
+            .apply_full_replacing(&dpdk, &tranche8_af_xdp_plan())
+            .unwrap();
+        assert_eq!(
+            runner.calls_matching("ip route del 10.10.1.10/32 via rx-ip4 loop0"),
+            1
+        );
+    }
+
+    #[test]
+    fn absent_vpp_retraction_is_a_named_skip_apply_stays_loud() {
+        // VPP unreachable mid-retraction (stopped by a
+        // switch, or crashed): the displaced state
+        // died with the process. Both retractors skip
+        // by name; the apply side against the dead
+        // dataplane still fails.
+        let dir = tempfile::tempdir().unwrap();
+        let runner =
+            FakeRunner::new().respond("vppctl", CmdOutput::failed("connect: Connection refused"));
+        let mut target = make_target(
+            dir.path(),
+            boxed(runner),
+            Box::new(
+                FakeVppApiOps::default().failing_with("", "Connection refused (os error 111)"),
+            ),
+            DataPlane::VppDpdk,
+        );
+        target
+            .exec_vpp_api_retract(&tranche8_af_xdp_plan().vpp_api, &[])
+            .unwrap();
+        target
+            .exec_vpp_cli_retract(&tranche8_af_xdp_plan().vpp_cli, &[])
+            .unwrap();
+        let dpdk = EdgePlan {
+            dataplane: DataPlane::VppDpdk,
+            vpp_cli: vec!["set interface state GigabitEthernet0/8/0 up".to_string()],
+            ..Default::default()
+        };
+        let err = target.apply_full(&dpdk).unwrap_err();
+        assert!(err.contains("lcp-sync"), "{err}");
+    }
+
+    #[test]
+    fn control_switch_skips_the_stopped_frr_retraction() {
+        // FRR -> zebra-rs: the Ansible stopped FRR
+        // (ED-09b); its lines are not negated into a
+        // dead daemon, and the zebra-rs document
+        // applies.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner(Arc::new(Mutex::new(FakeRunner::new().respond(
+            "show running-config",
+            CmdOutput::ok("router-id: 10.0.0.1\n"),
+        ))));
+        let mut target = RealTarget::new(
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            dir.path(),
+            cfg_for(dir.path()),
+            ControlPlane::ZebraRs,
+            DataPlane::Kernel,
+            None,
+        )
+        .unwrap();
+        let previous = EdgePlan {
+            plane: ControlPlane::Frr,
+            dataplane: DataPlane::Kernel,
+            frr_config: vec!["ip route 10.50.0.0/16 10.10.1.2 p6-wan-a".to_string()],
+            ..Default::default()
+        };
+        let zebra = EdgePlan {
+            plane: ControlPlane::ZebraRs,
+            dataplane: DataPlane::Kernel,
+            routing_yaml: vec!["router-id: 10.0.0.1".to_string()],
+            ..Default::default()
+        };
+        target.apply_full_replacing(&zebra, &previous).unwrap();
+        assert!(
+            runner.calls().iter().all(|(argv, _)| argv[0] != "vtysh"),
+            "{:?}",
+            runner.calls()
+        );
+        assert_eq!(runner.calls_matching("vtyctl apply"), 1);
+    }
+
+    #[test]
+    fn leaving_the_kernel_plane_retracts_multilink_steering() {
+        // Kernel -> DPDK: the steering `ip rule` band
+        // is host state and the steering component is
+        // not composed on the new plane; the first
+        // apply there retracts it from the persisted
+        // record instead of leaving it steering.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(crate::kernelml::STATE_FILE),
+            r#"{"desired":{"links":[],"rules":[]},"quality":{},"selections":{}}"#,
+        )
+        .unwrap();
+        let runner = SharedRunner(Arc::new(Mutex::new(FakeRunner::new().respond(
+            "rule show",
+            CmdOutput::ok(
+                "0: from all lookup local\n\
+                 20000: from all to 203.0.113.0/24 lookup 200\n\
+                 32766: from all lookup main\n",
+            ),
+        ))));
+        let mut target = make_target(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::VppDpdk,
+        );
+        let kernel = EdgePlan {
+            dataplane: DataPlane::Kernel,
+            ..Default::default()
+        };
+        let dpdk = EdgePlan {
+            dataplane: DataPlane::VppDpdk,
+            ..Default::default()
+        };
+        target.apply_full_replacing(&dpdk, &kernel).unwrap();
+        assert!(
+            runner.calls_matching("rule del to 203.0.113.0/24 priority 20000 table 200") >= 1,
+            "{:?}",
+            runner.calls()
+        );
+        assert!(runner.calls_matching("route flush table 200") >= 1);
+    }
+
+    #[test]
+    fn name_book_records_are_validated_against_the_plane() {
+        // F29: records are not plane-scoped. A VPP
+        // name persisted before a switch to kernel
+        // must not resolve as a netdev; an explicit
+        // operator mapping still wins; a kernel name
+        // must not resolve into VPP lines on the way
+        // back when the live dump does not list it.
+        let dir = tempfile::tempdir().unwrap();
+        let sys = dir.path().join("net");
+        std::fs::create_dir_all(sys.join("p6-wan-a")).unwrap();
+        let cfg = TargetConfig {
+            sys_class_net: sys.clone(),
+            ..cfg_for(dir.path())
+        };
+        let mut target = make_target_with_cfg(
+            dir.path(),
+            boxed(FakeRunner::new()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::Kernel,
+            cfg.clone(),
+        );
+        target.register_interface("pci:0000:00:08.00", "p6-wan-a/1");
+        let names = target.interface_names(&["pci:0000:00:08.00".to_string()]);
+        assert_ne!(names["pci:0000:00:08.00"], "p6-wan-a/1");
+        assert!(
+            !NameBook::load(dir.path())
+                .records
+                .contains_key("pci:0000:00:08.00"),
+            "the residue record is dropped, not just ignored"
+        );
+        // The explicit map is the operator's current
+        // statement and re-seeds over the residue.
+        let cfg = TargetConfig {
+            interface_map: vec![("pci:0000:00:08.00".to_string(), "p6-wan-a".to_string())],
+            ..cfg
+        };
+        let mut target = make_target_with_cfg(
+            dir.path(),
+            boxed(FakeRunner::new()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::Kernel,
+            cfg,
+        );
+        let names = target.interface_names(&["pci:0000:00:08.00".to_string()]);
+        assert_eq!(names["pci:0000:00:08.00"], "p6-wan-a");
+        // Back on VPP: the kernel name is not in the
+        // dump, so it drops instead of rendering into
+        // VPP lines.
+        let ops = FakeVppApiOps {
+            dump_result: Ok(vec![(2, "p6-wan-a/1".to_string())]),
+            ..Default::default()
+        };
+        let mut target = make_target(
+            dir.path(),
+            boxed(FakeRunner::new()),
+            Box::new(ops),
+            DataPlane::VppAfXdp,
+        );
+        let names = target.interface_names(&["pci:0000:00:08.00".to_string()]);
+        assert_ne!(names["pci:0000:00:08.00"], "p6-wan-a");
+    }
+
+    #[test]
+    fn sync_engine_plane_switch_converges_without_state_surgery() {
+        // The tranche-8 wedge at engine level: the
+        // persisted applied plan is AF-XDP, the engine
+        // now runs the kernel plane (Ansible stopped
+        // VPP and restarted the agent), and the first
+        // sync must converge — no applied.json surgery.
+        let dir = tempfile::tempdir().unwrap();
+        let runner =
+            FakeRunner::new().respond("vppctl", CmdOutput::failed("connect: Connection refused"));
+        let target = make_target(
+            dir.path(),
+            boxed(runner),
+            Box::new(
+                FakeVppApiOps::default().failing_with("", "Connection refused (os error 111)"),
+            ),
+            DataPlane::Kernel,
+        );
+        let engine = SyncEngine::with_options_and_target(
+            dir.path(),
+            ControlPlane::Frr,
+            DataPlane::Kernel,
+            Box::new(target),
+        )
+        .unwrap();
+        engine
+            .applier()
+            .save_applied(&crate::applier::AppliedState {
+                requests: Vec::new(),
+                plan: tranche8_af_xdp_plan(),
+                failed: false,
+                multilink: Default::default(),
+            })
+            .unwrap();
+        let report = engine.sync(&[], false).unwrap();
+        assert_eq!(report.mode, SyncMode::Full);
+        // The persisted plan is now the kernel plan.
+        let state = engine.applier().applied_state().unwrap().unwrap();
+        assert_eq!(state.plan.dataplane, DataPlane::Kernel);
+        assert!(!state.failed);
+    }
+
+    #[test]
+    fn plane_switch_vpp_to_cradle_never_calls_the_stopped_vpp() {
+        // The cradle direction of the same class: the
+        // resulting plan runs no VPP (zebra-rs spawns
+        // cradle), so the displaced VPP plan is a named
+        // skip and the zebra-rs document applies.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner(Arc::new(Mutex::new(
+            FakeRunner::new()
+                .respond("vppctl", CmdOutput::failed("connect: Connection refused"))
+                .respond(
+                    "show running-config",
+                    CmdOutput::ok("router-id: 10.0.0.1\n"),
+                ),
+        )));
+        let mut target = RealTarget::new(
+            Box::new(runner.clone()),
+            Box::new(
+                FakeVppApiOps::default().failing_with("", "Connection refused (os error 111)"),
+            ),
+            dir.path(),
+            cfg_for(dir.path()),
+            ControlPlane::ZebraRs,
+            DataPlane::Cradle,
+            None,
+        )
+        .unwrap();
+        let cradle = EdgePlan {
+            plane: ControlPlane::ZebraRs,
+            dataplane: DataPlane::Cradle,
+            routing_yaml: vec!["router-id: 10.0.0.1".to_string()],
+            ..Default::default()
+        };
+        target
+            .apply_full_replacing(&cradle, &tranche8_af_xdp_plan())
+            .unwrap();
+        assert_eq!(runner.calls_matching("vppctl"), 0, "{:?}", runner.calls());
+        assert_eq!(runner.calls_matching("vtyctl apply"), 1);
+    }
+
     // -- interface names ------------------------------------
 
     #[test]
@@ -9747,7 +10509,12 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
         let names = target.interface_names(&["pci:0000:00:08.0".to_string()]);
         assert_eq!(names["pci:0000:00:08.0"], "GigabitEthernet0/8/0");
 
-        // Kernel planes never dump.
+        // Kernel planes never dump — and since F29 a
+        // VPP name recorded before a plane switch no
+        // longer resolves as a netdev there: the
+        // record drops and the placeholder answers
+        // until the inventory or the explicit map
+        // proves a kernel name.
         let mut target = make_target(
             dir.path(),
             boxed(FakeRunner::new()),
@@ -9755,7 +10522,7 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
             DataPlane::Kernel,
         );
         let names = target.interface_names(&["pci:0000:00:08.0".to_string()]);
-        assert_eq!(names["pci:0000:00:08.0"], "GigabitEthernet0/8/0");
+        assert_eq!(names["pci:0000:00:08.0"], "pci-0000-00-08-0");
     }
 
     // -- ED-18a step 2: af-packet resolution + pre-flight --

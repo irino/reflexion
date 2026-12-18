@@ -619,6 +619,34 @@ requires the destination half. No pass is recorded:
 P6-06b/c re-validate in tranche 9 with one stored
 rule on both planes, ED-02a.1/a.2 still lack their
 LAN-NAT legs, count stays 21 parents.
+Patch 127 (2026-12-17) fixes F29 from tranche 8
+(2026-12-16): the AF-XDP to kernel switch wedged the
+first kernel apply (HTTP 502) because retraction of
+the displaced AF-XDP plan called the VPP API/CLI
+after the Ansible had already stopped VPP (ED-09b
+stop-first ordering), a manually restarted VPP had
+none of the old interfaces (`lcp delete` unknown
+input — linux-cp not loaded in that start; the
+`lcp delete <if-name>` form itself is correct per
+the pinned plugin), and name-book VPP names resolved
+as kernel netdevs; recovery was manual applied-state
+and name-book surgery. Retraction now tolerates the
+absent old plane in every direction: non-VPP
+resulting plans never retract through VPP (named
+skip), control-plane switches skip the stopped
+daemon's retraction both ways (persisted files
+re-converge on re-selection), absent-VPP retraction
+on a VPP plan is a named skip while apply stays
+loud, gone-interface objects classify absent
+(including the rx-ip4 receive-route delete, which
+parse-errors against a gone loopback on the pinned
+VPP — probe-verified; the linux-cp-loaded absent
+form could not be probed locally, libnl missing),
+leaving kernel retracts the multilink steering band,
+and name-book records validate against the new
+plane's evidence. No pass is recorded: tranche 9
+re-validates the AF-XDP to kernel switch and back
+without prior cleanup, count stays 21 parents.
 
 ---
 
