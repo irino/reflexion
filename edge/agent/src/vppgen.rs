@@ -1525,12 +1525,18 @@ pub fn appid_threshold_policer_config(
 /// match_n_vectors, u32 next_table_index, u32
 /// miss_next_index, u8 current_data_flag, i16
 /// current_data_offset, u32 mask_len, u8 mask[]}`.
-/// The application-identification tables match on two
-/// vectors (32 bytes from the IPv4 header start: the
-/// protocol byte, one address, and the first four
-/// bytes of the L4 header), skip nothing, and chain
-/// to `next_table_index` on a miss (`~0` ends the
-/// chain). The reply carries the created table's
+/// The application-identification tables skip one
+/// vector and match on the next two: the classify
+/// window is anchored at the packet start, not the
+/// IPv4 header, so the canonical `l3 ip4` form
+/// (probe-measured on the pinned 27.02, F34) skips
+/// the 16 bytes covering the Ethernet header and the
+/// first two IPv4 bytes, and the 32-byte mask window
+/// then holds the protocol byte, both addresses and
+/// the L4 ports at the offsets
+/// [`appid_session_matches`] lays out. The tables
+/// chain to `next_table_index` on a miss (`~0` ends
+/// the chain). The reply carries the created table's
 /// index (`new_table_index`, at the standard reply
 /// offset after `retval`).
 pub fn classify_add_del_table_body(
@@ -1545,7 +1551,7 @@ pub fn classify_add_del_table_body(
     body.u32(table_index);
     body.u32(2); // nbuckets (the API default)
     body.u32(CLASSIFY_TABLE_MEMORY_SIZE);
-    body.u32(0); // skip_n_vectors
+    body.u32(1); // skip_n_vectors: past the Ethernet header (F34)
     body.u32(2); // match_n_vectors
     body.u32(next_table_index);
     body.u32(u32::MAX); // miss_next_index: drop the lookup (no match)
@@ -1562,7 +1568,12 @@ pub fn classify_add_del_table_body(
 /// u32 metadata, u32 match_len, u8 match[]}`. For the
 /// policer-classify feature the hit-next index is the
 /// policer index (see the section header); the action
-/// is NONE and opaque/metadata are unused.
+/// is NONE and opaque/metadata are unused. The match
+/// array spans the skipped vector too, so it is 48
+/// bytes: 16 zero bytes for the skipped vector, then
+/// the 32-byte window (a 32-byte match against a
+/// skip-1 table is rejected -7, probe-measured on
+/// the pinned 27.02, F34).
 pub fn classify_add_del_session_body(
     is_add: bool,
     table_index: u32,
@@ -1577,7 +1588,8 @@ pub fn classify_add_del_session_body(
     body.u32(0); // advance (i32, zero)
     body.u8(0); // action: NONE
     body.u32(0); // metadata
-    body.u32(32); // match_len
+    body.u32(48); // match_len: skipped vector + window
+    body.bytes(&[0u8; 16]);
     body.bytes(match_bytes);
     body.0
 }
@@ -1638,16 +1650,25 @@ pub type AppIdSessionBytes = ([u8; 32], [u8; 32]);
 
 /// The (mask, match) byte pairs of one
 /// application-identification rule, in the classify
-/// tables' 32-byte layout (from the IPv4 header
-/// start): the protocol byte (offset 9), the matched
-/// address (offset 12 destination form / offset 8
-/// source form) under its prefix mask, and the port
-/// field (offset 22 destination / offset 20 source —
-/// the first four bytes of the L4 header) expanded
-/// into one session per dyadic block of the rule's
-/// port range. `proto` is the IP protocol number
-/// (`None` matches any); `ports` is the inclusive
-/// range (`None` matches any).
+/// tables' 32-byte match window. The window starts
+/// 16 bytes into the packet (one skipped vector,
+/// F34), which for an untagged Ethernet frame is two
+/// bytes into the IPv4 header, so the fields sit at
+/// the canonical `l3 ip4` offsets: the protocol byte
+/// at 7, the source address at 10, the destination
+/// address at 14, the source port at 18 and the
+/// destination port at 20. The matched address is
+/// laid out under its prefix mask, and the port
+/// field is expanded into one session per dyadic
+/// block of the rule's port range. `proto` is the IP
+/// protocol number (`None` matches any); `ports` is
+/// the inclusive range (`None` matches any). A
+/// VLAN-tagged attach interface shifts the window
+/// four bytes against the IPv4 header and does not
+/// match this layout (probe-measured, F34); the
+/// tables are shared per scope, so tagged interfaces
+/// are a known limitation, not a silent variant of
+/// this encoding.
 pub fn appid_session_matches(
     prefix: &str,
     proto: Option<u8>,
@@ -1677,17 +1698,17 @@ pub fn appid_session_matches(
     let mut base_mask = [0u8; 32];
     let mut base_match = [0u8; 32];
     if let Some(proto) = proto {
-        base_mask[9] = 0xff;
-        base_match[9] = proto;
+        base_mask[7] = 0xff;
+        base_match[7] = proto;
     }
-    let addr_off = if dst_form { 12 } else { 8 };
+    let addr_off = if dst_form { 14 } else { 10 };
     base_mask[addr_off..addr_off + 4].copy_from_slice(&addr_mask.to_be_bytes());
     base_match[addr_off..addr_off + 4].copy_from_slice(&(addr & addr_mask).to_be_bytes());
     let blocks = match ports {
         Some((first, last)) => port_mask_blocks(first, last),
         None => vec![(0, 0)],
     };
-    let port_off = if dst_form { 22 } else { 20 };
+    let port_off = if dst_form { 20 } else { 18 };
     Ok(blocks
         .into_iter()
         .map(|(value, mask)| {
@@ -2356,15 +2377,15 @@ mod tests {
     #[test]
     fn classify_table_body_matches_the_api_definition() {
         let mut mask = [0u8; 32];
-        mask[9] = 0xff;
-        mask[12..16].copy_from_slice(&[0xff, 0xff, 0xff, 0xff]);
+        mask[7] = 0xff;
+        mask[14..18].copy_from_slice(&[0xff, 0xff, 0xff, 0xff]);
         let body = classify_add_del_table_body(true, u32::MAX, 7, &mask);
         let mut expected = vec![
             1, 0, // is_add, del_chain
             0xff, 0xff, 0xff, 0xff, // table_index (~0: create)
             0, 0, 0, 2, // nbuckets
             0, 4, 0, 0, // memory_size 262144
-            0, 0, 0, 0, // skip_n_vectors
+            0, 0, 0, 1, // skip_n_vectors (F34)
             0, 0, 0, 2, // match_n_vectors
             0, 0, 0, 7, // next_table_index
             0xff, 0xff, 0xff, 0xff, // miss_next_index
@@ -2379,8 +2400,8 @@ mod tests {
     #[test]
     fn classify_session_body_matches_the_api_definition() {
         let mut match_bytes = [0u8; 32];
-        match_bytes[9] = 6;
-        match_bytes[12..16].copy_from_slice(&[8, 8, 8, 8]);
+        match_bytes[7] = 6;
+        match_bytes[14..18].copy_from_slice(&[8, 8, 8, 8]);
         let body = classify_add_del_session_body(true, 3, 5, &match_bytes);
         let mut expected = vec![
             1, // is_add
@@ -2390,8 +2411,9 @@ mod tests {
             0, 0, 0, 0, // advance
             0, // action NONE
             0, 0, 0, 0, // metadata
-            0, 0, 0, 32, // match_len
+            0, 0, 0, 48, // match_len: skipped vector + window (F34)
         ];
+        expected.extend_from_slice(&[0u8; 16]);
         expected.extend_from_slice(&match_bytes);
         assert_eq!(body, expected);
     }
@@ -2469,23 +2491,52 @@ mod tests {
         let sessions = appid_session_matches("8.8.8.8/32", Some(6), Some((53, 53)), true).unwrap();
         assert_eq!(sessions.len(), 1);
         let (mask, matched) = sessions[0];
-        assert_eq!(mask[9], 0xff);
-        assert_eq!(matched[9], 6);
-        assert_eq!(&mask[12..16], &[0xff, 0xff, 0xff, 0xff]);
-        assert_eq!(&matched[12..16], &[8, 8, 8, 8]);
-        assert_eq!(&mask[22..24], &[0xff, 0xff]);
-        assert_eq!(&matched[22..24], &[0, 53]);
-        // Source form: the address moves to offset 8
-        // and the ports to the source-port field; a
-        // /24 prefix masks the last byte away.
+        // F34: the window starts 16 bytes into the
+        // packet, so the protocol byte is at 7, the
+        // destination address at 14 and the destination
+        // port at 20 (the canonical `l3 ip4` offsets,
+        // probe-measured on the pinned 27.02).
+        assert_eq!(mask[7], 0xff);
+        assert_eq!(matched[7], 6);
+        assert_eq!(&mask[14..18], &[0xff, 0xff, 0xff, 0xff]);
+        assert_eq!(&matched[14..18], &[8, 8, 8, 8]);
+        assert_eq!(&mask[20..22], &[0xff, 0xff]);
+        assert_eq!(&matched[20..22], &[0, 53]);
+        // Source form: the address moves to offset 10
+        // and the ports to the source-port field at 18;
+        // a /24 prefix masks the last byte away.
         let sessions =
             appid_session_matches("10.0.0.0/24", Some(17), Some((8000, 8007)), false).unwrap();
         assert_eq!(sessions.len(), 1);
         let (mask, matched) = sessions[0];
-        assert_eq!(&mask[8..12], &[0xff, 0xff, 0xff, 0]);
-        assert_eq!(&matched[8..12], &[10, 0, 0, 0]);
-        assert_eq!(&mask[20..22], &[0xff, 0xf8]);
-        assert_eq!(&matched[20..22], &[0x1f, 0x40]);
+        assert_eq!(&mask[10..14], &[0xff, 0xff, 0xff, 0]);
+        assert_eq!(&matched[10..14], &[10, 0, 0, 0]);
+        assert_eq!(&mask[18..20], &[0xff, 0xf8]);
+        assert_eq!(&matched[18..20], &[0x1f, 0x40]);
+        // The tranche-9 rule shape (192.168.60.0/24,
+        // TCP, port 5201) in both forms, byte for byte
+        // as probe-verified against the pinned 27.02:
+        // these masks hit and mark EF, where the
+        // pre-F34 layout (skip 0, IPv4-header offsets)
+        // never matched (F34).
+        let (mask, matched) =
+            appid_session_matches("192.168.60.0/24", Some(6), Some((5201, 5201)), true).unwrap()[0];
+        assert_eq!(
+            mask,
+            [
+                0, 0, 0, 0, 0, 0, 0, 0xff, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0, 0, 0, 0xff, 0xff,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+            ]
+        );
+        assert_eq!(&matched[14..18], &[192, 168, 60, 0]);
+        assert_eq!(&matched[20..22], &[0x14, 0x51]);
+        let (mask, matched) =
+            appid_session_matches("192.168.60.0/24", Some(6), Some((5201, 5201)), false).unwrap()
+                [0];
+        assert_eq!(&mask[10..14], &[0xff, 0xff, 0xff, 0]);
+        assert_eq!(&matched[10..14], &[192, 168, 60, 0]);
+        assert_eq!(&mask[18..20], &[0xff, 0xff]);
+        assert_eq!(&matched[18..20], &[0x14, 0x51]);
         // No protocol / ports: only the address is
         // constrained.
         let sessions = appid_session_matches("0.0.0.0/0", None, None, true).unwrap();

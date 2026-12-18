@@ -588,6 +588,40 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **AF-XDP QoS classification now matches packets**
+  (agent, patch 132, Phase 6 tranche-9 finding
+  F34): apply succeeded and the policer/classify
+  state was created with the feature on both arcs,
+  but classify hits stayed 0, so no DSCP marking
+  and no inbound policing ever engaged (P6-07b).
+  The classify tables were built with
+  `skip_n_vectors = 0` and a mask layout anchored
+  at the IPv4 header start, but the classify window
+  is anchored at the packet start: probe-measured
+  on the pinned VPP 27.02 with packet-generator
+  injection, the agent's exact tables forwarded
+  both directions with hits 0 and DSCP 0, corrected
+  IPv4-header offsets also missed, and the
+  canonical `l3 ip4` form — skip one vector (the
+  Ethernet header plus the first two IPv4 bytes),
+  protocol at window offset 7, source address at
+  10, destination address at 14, ports at 18/20,
+  session match spanning the skipped vector (48
+  bytes; 32 is rejected -7) — hit 10/10 in both
+  directions and marked EF. The egress
+  `ip4-qos-mark` does not clobber the policer's
+  DSCP in this configuration (no `qos_record`, so
+  no recorded bits to rewrite from; probe-verified
+  with an egress map that would have rewritten to
+  CS1). A VLAN-tagged attach interface shifts the
+  window four bytes and still does not match; the
+  tables are shared per scope, so tagged
+  interfaces remain a known limitation. Verified by
+  the pinned-VPP probe and agent encoding/layout
+  tests including the tranche-9 rule shape byte for
+  byte; live re-validation is tranche 10 and
+  P6-07b stays FAIL until then, no sub-entry pass
+  is recorded.
 - **Kernel QoS DSCP marking no longer corrupts the
   IP header checksum** (agent, patch 131, Phase 6
   tranche-9 finding F35): the tc classification

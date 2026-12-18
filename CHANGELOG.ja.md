@@ -554,6 +554,37 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Fixed
 
+- **AF-XDP QoS 分類がパケットに一致するようになった**
+  （agent、パッチ132、Phase 6 第9弾発見 F34）：
+  apply は成功し policer/classify 状態も両 arc の
+  feature 付きで作られていましたが、classify hits
+  が 0 のままで、DSCP マーキングも inbound
+  policing も一切効いていませんでした（P6-07b）。
+  classify テーブルは `skip_n_vectors = 0` で
+  IPv4 ヘッダ先頭を起点とする mask レイアウトで
+  作られていましたが、classify ウィンドウの起点は
+  パケット先頭です。ピン留め VPP 27.02 へ
+  packet-generator で注入して実測したところ、
+  agent のテーブルそのままでは双方向とも転送は
+  されるが hits 0・DSCP 0 で、IPv4 ヘッダ起点に
+  直したオフセットでも一致せず、正規の `l3 ip4`
+  形式（1 vector skip＝Ethernet ヘッダと IPv4 の
+  先頭2バイト、ウィンドウ内オフセットは
+  プロトコル7・送信元アドレス10・宛先アドレス14・
+  ポート18/20、session match は skip した vector
+  を含む48バイトで、32バイトは -7 で拒否）では
+  双方向とも 10/10 hits し EF マーキングが出ました。
+  出口の `ip4-qos-mark` はこの構成では policer の
+  DSCP を上書きしません（`qos_record` が無く、
+  書き換え元の記録ビットが無いため。CS1 へ書き換える
+  egress map でも実測確認）。VLAN タグ付き attach
+  インタフェースではウィンドウが4バイトずれて
+  一致しません。テーブルは scope 毎に共有されるため、
+  タグ付きインタフェースは既知の制限として残ります。
+  検証はピン留め VPP プローブと、第9弾ルール形状を
+  バイト単位で含む agent の符号化／レイアウト
+  テストまでで、実機再検証は第10弾。P6-07b は
+  それまで FAIL のまま、子項目合格は記録しません。
 - **カーネル QoS の DSCP マーキングが IP ヘッダ
   チェックサムを壊さなくなりました**（agent、
   パッチ131、Phase 6 第9弾発見 F35）：tc 分類

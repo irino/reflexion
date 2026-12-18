@@ -737,6 +737,36 @@ sch_ingress, so no netns reproduction was possible
 here and live re-validation is tranche 10. P6-07c
 stays FAIL until then. No sub-entry pass is
 recorded; count stays 21 parents.
+Patch 132 (2026-12-18) fixed finding F34 (Phase 6
+tranche 9: P6-07b AF-XDP QoS apply returned 200
+with policer/classify created and the feature on
+both arcs, but classify hits stayed 0, with no
+DSCP marking and no inbound policing) in code.
+Probe-measured on the extracted pinned VPP 27.02
+with packet-generator injection: the agent's exact
+tables (skip 0, mask layout anchored at the IPv4
+header start) forwarded both directions with hits
+0 and DSCP 0, and corrected IPv4-header offsets
+also missed, because the classify window is
+anchored at the packet start and
+`current_data_flag`/`current_data_offset` do not
+move it for the policer-classify node. The
+canonical `l3 ip4` form — skip one vector,
+protocol at window offset 7, source address at
+10, destination address at 14, ports at 18/20,
+session match 48 bytes spanning the skipped
+vector (32 bytes is rejected -7) — hit 10/10 in
+both directions and marked EF, and the egress
+`ip4-qos-mark` did not clobber the policer DSCP
+(no `qos_record` in this configuration). A
+VLAN-tagged attach interface shifts the window
+four bytes and still misses; tables are shared
+per scope, so tagged interfaces remain a known
+limitation. Verified by the pinned probe and
+agent encoding/layout tests; live re-validation
+is tranche 10. P6-07b stays FAIL until then. No
+sub-entry pass is recorded; count stays 21
+parents.
 
 ---
 
