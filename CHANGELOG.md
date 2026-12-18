@@ -588,6 +588,47 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **FRR retraction no longer wedges apply** (agent,
+  patch 130, Phase 6 tranche-9 finding F33, retract
+  half only): retracting the LAN NAT advertisement
+  negated each FRR line in its own vtysh invocation,
+  so block children (`no match ip address
+  flexiwan-redist-lan-nat-acl` under the route-map,
+  `no redistribute static route-map
+  flexiwan-redist-lan-nat-rm` under `router ospf`)
+  validated without their enclosing block, failed as
+  unknown commands, and every subsequent apply
+  returned 502 until a manual vtysh session and an
+  agent restart; the access-list entry also ran while
+  the route-map still matched it. The `frr_config`
+  diff now keys entries by their enclosing headers,
+  so a changed child carries its block context on
+  both the apply and retract sides (including
+  address-family grandchildren under `router bgp`),
+  retraction runs each block as one validated vtysh
+  invocation in reverse render order — references
+  before referents for every sibling form
+  (redistribution before route-map match before
+  access-list, prefix-list after its route-map,
+  address-family deactivation before neighbor
+  definitions, router before interface) — a route-map
+  block the resulting plan drops is deleted whole
+  instead of leaving an empty permit entry, and an
+  absent-state answer on retraction (the observed
+  unknown-command validation shape, `% Network not
+  in table`, and sibling spellings) is a named skip,
+  never a wedge; the apply side stays loud. The
+  advertisement design itself is unchanged: the
+  Null0 route syncing through linux-cp as a FIB drop
+  and NAT44 out2in dropping inbound initiation
+  without an identity mapping (F33 (a)/(b)) remain
+  open for the design step. Verified by agent unit
+  tests against a context-faithful vtysh fake using
+  the exact tranche-9 lines (apply, retract,
+  apply-after-retract, second apply, delta
+  child-only retract, retract-when-absent); live
+  re-validation is tranche 10, no sub-entry pass is
+  recorded.
 - **Interface-map keys without the `pci:` prefix are
   no longer silently inert** (agent, patch 129, Phase 6
   tranche-9 finding F32): `REFLEXION_INTERFACE_MAP`

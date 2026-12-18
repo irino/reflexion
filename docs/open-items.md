@@ -679,6 +679,36 @@ management-interface refusal is unchanged. Verified
 by agent unit tests; live re-validation is tranche
 10. No sub-entry pass is recorded; count stays 21
 parents.
+Patch 130 (2026-12-18) fixed the retract-wedge half
+of finding F33 (Phase 6 tranche 9, 2026-12-18:
+retracting the patch-124 LAN NAT advertisement
+failed staged-config validation on the context-less
+`no match ip address flexiwan-redist-lan-nat-acl`
+and `no redistribute static route-map
+flexiwan-redist-lan-nat-rm`, and every subsequent
+apply wedged at 502 until manual vtysh removal plus
+an agent restart) in code: the `frr_config` diff keys
+entries by their enclosing headers so a changed
+block child carries its context on both sides
+(address-family grandchildren included), retraction
+negates whole blocks as single validated vtysh
+invocations in reverse render order (references
+before referents across the sibling forms:
+redistribution / route-map match / access-list,
+prefix-list, address-family / neighbor, router /
+interface), a dropped route-map block is deleted
+whole instead of leaving an empty permit entry, and
+an absent-state answer on retraction is a named skip
+(the F29 discipline), never a wedge. Verified by
+agent unit tests against a context-faithful vtysh
+fake with the exact tranche-9 lines; live
+re-validation is tranche 10. F33 (a) (the Null0
+static syncing through linux-cp as a FIB drop over
+the rx route) and (b) (NAT44 out2in dropping inbound
+initiation without an identity mapping) are NOT
+fixed here: the advertisement design remains open
+for its own design step, and P6-06b stays FAIL. No
+sub-entry pass is recorded; count stays 21 parents.
 
 ---
 

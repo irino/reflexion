@@ -63,8 +63,11 @@
 //! - `frr_config` through `vtysh`: staged to a file and
 //!   validated with `vtysh -C` before the daemon is
 //!   touched, applied as one `-c` sequence, persisted with
-//!   `write` only after success. Deltas negate the
-//!   retracted lines mechanically (see [`negate_frr`]);
+//!   `write` only after success. The section diffs
+//!   context-aware (a changed block child carries its
+//!   headers on both sides) and retraction negates whole
+//!   blocks as single vtysh invocations in reverse render
+//!   order (see [`negate_frr`], F33);
 //! - `system_config` + `routing_yaml` (zebra-rs) assembled
 //!   into ONE document, staged with fsync+rename, applied
 //!   with `vtyctl apply --filename`, and verified by a
@@ -172,6 +175,28 @@
 //! kernel-family planes, the live dump on VPP
 //! planes) so a VPP name never resolves as a netdev
 //! or the reverse.
+//!
+//! FRR retraction discipline (F33, Phase 6 tranche 9):
+//! retracting the LAN NAT advertisement negated each
+//! line in its own vtysh invocation, so block children
+//! (`no match ip address ...` under the route-map,
+//! `no redistribute static route-map ...` under
+//! `router ospf`) validated without their enclosing
+//! block, failed as unknown commands, and wedged every
+//! subsequent apply; the access-list entry also ran
+//! before the route-map match referencing it. The
+//! `frr_config` diff now keys entries by their
+//! enclosing headers, retraction runs each block as one
+//! validated invocation in reverse render order
+//! (references before referents, for every sibling
+//! form: prefix-list/route-map, address-family/neighbor,
+//! router/interface), a route-map block the resulting
+//! plan drops is deleted whole instead of leaving an
+//! empty permit entry, and an absent-state answer on
+//! retraction is a named skip, never a wedge. The
+//! advertisement design itself (the Null0 route syncing
+//! as a FIB drop, NAT44 out2in without an identity
+//! mapping) is unchanged and still open.
 //!
 //! Af-packet discipline (ED-18a step 2): on the
 //! `vpp-dpdk-afpacket-wan` hybrid plane, WAN names
@@ -3558,72 +3583,184 @@ fn lan_nat_loopback_name(vpp_cli: &[String]) -> Option<String> {
 // FRR negation (delta retraction).
 // ----------------------------------------------------------------
 
-/// Builds the vtysh command sequence that retracts
-/// `lines` (a retract plan's `frr_config`): block headers
-/// (`interface ...`, `router ...`, `route-map ...`) are
-/// entered, their children negated one by one, and
-/// top-level statements negated directly (`ip route ...`
+/// Builds the vtysh command groups that retract `lines`
+/// (a retract plan's `frr_config`, diffed context-aware
+/// so every child carries its headers — F33). Each group
+/// is one vtysh invocation: a block header
+/// (`interface ...`, `router ...`, `route-map ...`), its
+/// children negated, `exit`; an address-family
+/// sub-block stays inside its `router bgp` group with
+/// its grandchildren negated between the
+/// `address-family` header and `exit-address-family`.
+/// Top-level statements negate directly (`ip route ...`
 /// -> `no ip route ...`; a line already carrying `no `
-/// loses it). Structural lines (`!`, `exit`,
-/// `exit-address-family`) carry no statement and are
-/// dropped. A line with no mechanical negation is an
-/// error, so the engine escalates to a full sync instead
-/// of silently keeping stale configuration.
-pub fn negate_frr(lines: &[String]) -> Result<Vec<String>, String> {
+/// loses it) and form single-command groups. Structural
+/// lines (`!`, `exit`, `exit-address-family`) carry no
+/// statement and are dropped. A line with no mechanical
+/// negation is an error, so the engine escalates to a
+/// full sync instead of silently keeping stale
+/// configuration.
+///
+/// Groups run in reverse render order, and a block's
+/// child units reverse within the block: references
+/// leave before the things they reference. The LAN NAT
+/// advertisement (F27) renders access-list, then
+/// route-map, then the OSPF/BGP redistribution, then
+/// the Null0 route; tranche 9 retracted it in render
+/// order, one command per vtysh invocation, so the
+/// access-list removal ran while the route-map still
+/// matched it and the block children
+/// (`no match ip address ...`,
+/// `no redistribute static route-map ...`) ran with no
+/// enclosing block at all, failed staged-config
+/// validation as unknown commands, and wedged every
+/// subsequent apply (F33). Reversed and grouped, the
+/// redistribution leaves first, then the route-map
+/// match, then the access-list entry, each child inside
+/// its block. The same holds for the sibling forms:
+/// prefix-lists after the route-maps matching them,
+/// address-family deactivation before neighbor
+/// definitions, router children before interface
+/// children.
+pub fn negate_frr(lines: &[String]) -> Result<Vec<Vec<String>>, String> {
     fn is_header(trimmed: &str) -> bool {
         trimmed.starts_with("interface ")
             || trimmed.starts_with("router ")
             || trimmed.starts_with("route-map ")
     }
-    let mut out = Vec::new();
-    let mut in_block = false;
+    fn negate_child(trimmed: &str) -> String {
+        match trimmed.strip_prefix("no ") {
+            Some(stripped) => stripped.to_string(),
+            None => format!("no {trimmed}"),
+        }
+    }
+    // One open block: its header and its child units in
+    // render order (a unit is one negated child, or a
+    // whole address-family sub-block).
+    struct Block {
+        header: String,
+        units: Vec<Vec<String>>,
+        in_address_family: bool,
+    }
+    impl Block {
+        fn close_address_family(&mut self) {
+            if self.in_address_family {
+                if let Some(unit) = self.units.last_mut() {
+                    unit.push("exit-address-family".to_string());
+                }
+                self.in_address_family = false;
+            }
+        }
+        fn finish(mut self) -> Vec<String> {
+            self.close_address_family();
+            let mut group = vec![self.header];
+            for unit in self.units.into_iter().rev() {
+                group.extend(unit);
+            }
+            group.push("exit".to_string());
+            group
+        }
+    }
+    let mut groups: Vec<Vec<String>> = Vec::new();
+    let mut block: Option<Block> = None;
     for line in lines {
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed == "!" {
+        if trimmed.is_empty() || trimmed == "!" || trimmed == "exit" {
+            if let Some(open) = block.take() {
+                groups.push(open.finish());
+            }
             continue;
         }
-        let indented = line.starts_with([' ', '\t']);
-        if !indented {
-            if in_block {
-                out.push("exit".to_string());
-                in_block = false;
+        if trimmed == "exit-address-family" {
+            if let Some(open) = block.as_mut() {
+                open.close_address_family();
+            }
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        if indent == 0 {
+            if let Some(open) = block.take() {
+                groups.push(open.finish());
             }
             if is_header(trimmed) {
-                out.push(trimmed.to_string());
-                in_block = true;
+                block = Some(Block {
+                    header: trimmed.to_string(),
+                    units: Vec::new(),
+                    in_address_family: false,
+                });
             } else if let Some(stripped) = trimmed.strip_prefix("no ") {
-                out.push(stripped.to_string());
+                groups.push(vec![stripped.to_string()]);
             } else if trimmed.starts_with("ip route ")
                 || trimmed.starts_with("ip prefix-list ")
                 || trimmed.starts_with("access-list ")
             {
-                out.push(format!("no {trimmed}"));
+                groups.push(vec![format!("no {trimmed}")]);
             } else {
                 return Err(format!(
                     "frr: cannot mechanically negate top-level line `{trimmed}`; \
                      escalating to a full sync"
                 ));
             }
-        } else {
-            if trimmed == "exit" || trimmed == "exit-address-family" {
-                continue;
-            }
-            if !in_block {
+        } else if trimmed.starts_with("address-family ") {
+            let Some(open) = block.as_mut() else {
                 return Err(format!(
                     "frr: indented line `{trimmed}` outside any block; \
                      cannot negate it"
                 ));
-            }
-            match trimmed.strip_prefix("no ") {
-                Some(stripped) => out.push(stripped.to_string()),
-                None => out.push(format!("no {trimmed}")),
+            };
+            open.close_address_family();
+            open.units.push(vec![trimmed.to_string()]);
+            open.in_address_family = true;
+        } else {
+            let Some(open) = block.as_mut() else {
+                return Err(format!(
+                    "frr: indented line `{trimmed}` outside any block; \
+                     cannot negate it"
+                ));
+            };
+            if open.in_address_family && indent >= 2 {
+                // A grandchild of the address-family
+                // sub-block: negate it inside that unit.
+                let unit = open
+                    .units
+                    .last_mut()
+                    .expect("the address-family unit was just pushed");
+                unit.push(negate_child(trimmed));
+            } else {
+                open.close_address_family();
+                open.units.push(vec![negate_child(trimmed)]);
             }
         }
     }
-    if in_block {
-        out.push("exit".to_string());
+    if let Some(open) = block.take() {
+        groups.push(open.finish());
     }
-    Ok(out)
+    groups.reverse();
+    Ok(groups)
+}
+
+/// Whether a failed FRR retraction group is the absent
+/// state its intent asked for (F33): the daemon or the
+/// staged-config validation reports the statement, its
+/// block, or its route as not there. Matched
+/// case-insensitively on the observed shapes — tranche
+/// 9's `% Unknown command[4]: no match ip address ...`
+/// validation failure and `% Network not in table` —
+/// plus the sibling absent spellings the F5 retraction
+/// already classified. Retract intent only: the apply
+/// side never consults this.
+fn frr_retract_absent(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "unknown command",
+        "does not exist",
+        "not found",
+        "no such",
+        "cannot find",
+        "not in table",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
 }
 
 // ----------------------------------------------------------------
@@ -4994,48 +5131,106 @@ impl RealTarget {
         self.frr_apply(&commands)
     }
 
-    /// Retracts FRR lines (F5): each negation runs on
-    /// its own, an already-absent statement is success,
-    /// and failures aggregate — one stuck line must not
-    /// leave the remaining routes installed (the
-    /// tranche-1 residue resolved via the management
-    /// default route). Runs before any interface or
-    /// tunnel teardown, so a route never outlives the
-    /// device its nexthop resolves through.
-    fn exec_frr_retract(&mut self, retract: &[String]) -> Result<(), String> {
+    /// Retracts FRR lines (F5, F33): each negation
+    /// group from [`negate_frr`] — a whole block with
+    /// its header, or one top-level statement — is
+    /// validated and applied as ONE vtysh invocation,
+    /// so a block child never runs without its context
+    /// (tranche 9 validated `no match ip address ...`
+    /// and `no redistribute static route-map ...`
+    /// alone, both failed as unknown commands, and
+    /// every subsequent apply wedged at 502 until a
+    /// manual vtysh session and an agent restart).
+    /// Groups run in reverse render order (references
+    /// before referents, see [`negate_frr`]). A group
+    /// whose validation or apply answers with an
+    /// absent-state message — the observed
+    /// `% Unknown command[4]: ...` validation shape,
+    /// `does not exist` / `not found` / `no such` /
+    /// `cannot find`, `% Network not in table` for a
+    /// route already gone — is the retraction's intent
+    /// already satisfied: it succeeds as a named skip
+    /// in the journal (the F29 discipline), never a
+    /// wedge. The classification is retract-only; the
+    /// apply side stays loud. Other failures aggregate
+    /// — one stuck group must not leave the remaining
+    /// routes installed (the tranche-1 residue resolved
+    /// via the management default route) — and name the
+    /// group with both output streams (tranche 9's
+    /// access-list failure carried its message outside
+    /// stderr and surfaced as an empty detail). Runs
+    /// before any interface or tunnel teardown, so a
+    /// route never outlives the device its nexthop
+    /// resolves through.
+    ///
+    /// A route-map block the resulting plan no longer
+    /// carries is deleted whole (`no route-map ...`)
+    /// as its own group after its children are negated:
+    /// child negation alone leaves an empty permit
+    /// entry, which permits everything if anything
+    /// references it again. The deletion is a separate
+    /// group so its failure cannot take the child
+    /// retraction with it. Empty `interface` /
+    /// `router` blocks are left as residue — they
+    /// permit nothing and deleting them would remove
+    /// configuration the plan does not own.
+    fn exec_frr_retract(&mut self, retract: &[String], resulting: &[String]) -> Result<(), String> {
         if retract.is_empty() {
             return Ok(());
         }
-        let commands = negate_frr(retract)?;
+        let mut groups = negate_frr(retract)?;
+        // Whole route-map deletions for blocks absent
+        // from the resulting plan, each directly after
+        // its block group in execution order.
+        let surviving: Vec<&str> = resulting.iter().map(|line| line.trim()).collect();
+        let mut with_deletions: Vec<Vec<String>> = Vec::new();
+        for group in groups.drain(..) {
+            let header = group.first().cloned().unwrap_or_default();
+            with_deletions.push(group);
+            if header.starts_with("route-map ") && !surviving.contains(&header.as_str()) {
+                with_deletions.push(vec![format!("no {header}")]);
+            }
+        }
         let vtysh = self.cfg.vtysh.display().to_string();
         let mut errors: Vec<String> = Vec::new();
         let mut applied_any = false;
-        for command in &commands {
-            let result = (|| -> Result<(), String> {
-                self.frr_validate(std::slice::from_ref(command))?;
-                let output = self.run(&[&vtysh, "-c", "configure terminal", "-c", command])?;
-                if output.success {
-                    return Ok(());
-                }
-                let combined = format!("{}{}", output.stdout, output.stderr).to_ascii_lowercase();
-                for marker in [
-                    "does not exist",
-                    "not found",
-                    "no such",
-                    "unknown",
-                    "cannot find",
-                ] {
-                    if combined.contains(marker) {
-                        return Ok(());
+        for group in &with_deletions {
+            let label = group.first().cloned().unwrap_or_default();
+            let result = (|| -> Result<bool, String> {
+                if let Err(err) = self.frr_validate(group) {
+                    if frr_retract_absent(&err) {
+                        eprintln!(
+                            "reflexion-agent: skipping FRR retraction of \
+                             `{label}`: already absent ({}) (F33)",
+                            err.lines().next().unwrap_or_default()
+                        );
+                        return Ok(false);
                     }
+                    return Err(err);
                 }
-                Err(format!(
-                    "vtysh retract `{command}` failed: {}",
-                    output.stderr.trim()
-                ))
+                let mut argv: Vec<&str> = vec![&vtysh, "-c", "configure terminal"];
+                for command in group {
+                    argv.push("-c");
+                    argv.push(command);
+                }
+                let output = self.run(&argv)?;
+                if output.success {
+                    return Ok(true);
+                }
+                let detail = format!("{} {}", output.stdout.trim(), output.stderr.trim());
+                if frr_retract_absent(&detail) {
+                    eprintln!(
+                        "reflexion-agent: skipping FRR retraction of \
+                         `{label}`: already absent ({}) (F33)",
+                        detail.trim().lines().next().unwrap_or_default()
+                    );
+                    return Ok(false);
+                }
+                Err(format!("vtysh retract `{label}` failed: {}", detail.trim()))
             })();
             match result {
-                Ok(()) => applied_any = true,
+                Ok(true) => applied_any = true,
+                Ok(false) => {}
                 Err(err) => errors.push(err),
             }
         }
@@ -6461,7 +6656,7 @@ impl RealTarget {
         // delete in reverse construction order; host
         // devices delete last among the retractions.
         if plan.plane == ControlPlane::Frr {
-            self.exec_frr_retract(&retract.frr_config)?;
+            self.exec_frr_retract(&retract.frr_config, &plan.frr_config)?;
         } else if !retract.frr_config.is_empty() {
             // F29: a control-plane switch — the Edge
             // Ansible already stopped FRR (ED-09b), so
@@ -8415,6 +8610,10 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
 
     #[test]
     fn negate_frr_handles_the_translators_forms() {
+        // F33: negation groups whole blocks (header,
+        // negated children, exit) and reverses group
+        // order, so references retract before their
+        // referents and no child ever runs context-less.
         let lines: Vec<String> = [
             "ip prefix-list rm_x permit 8.8.8.8/24",
             "route-map rm permit 10",
@@ -8436,24 +8635,63 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
         .map(|line| line.to_string())
         .collect();
         let negated = negate_frr(&lines).unwrap();
+        let groups: Vec<Vec<&str>> = negated
+            .iter()
+            .map(|group| group.iter().map(String::as_str).collect())
+            .collect();
         assert_eq!(
-            negated,
+            groups,
             vec![
-                "no ip prefix-list rm_x permit 8.8.8.8/24",
-                "route-map rm permit 10",
-                "no match ip address prefix-list rm_x",
-                "exit",
-                "interface vpp1",
-                "no ip ospf cost 10",
-                "exit",
-                "router ospf",
-                "no redistribute static",
-                "exit",
-                "no ip route 10.0.0.0/8 192.0.2.1",
-                "ip route 10.9.0.0/16 192.0.2.1",
-                "no access-list flexiwan-redist-lan-nat-acl permit 100.64.0.0/24",
-                "no ip route 100.64.0.0/24 Null0",
+                vec!["no ip route 100.64.0.0/24 Null0"],
+                vec!["no access-list flexiwan-redist-lan-nat-acl permit 100.64.0.0/24"],
+                vec!["ip route 10.9.0.0/16 192.0.2.1"],
+                vec!["no ip route 10.0.0.0/8 192.0.2.1"],
+                vec!["router ospf", "no redistribute static", "exit"],
+                vec!["interface vpp1", "no ip ospf cost 10", "exit"],
+                vec![
+                    "route-map rm permit 10",
+                    "no match ip address prefix-list rm_x",
+                    "exit",
+                ],
+                vec!["no ip prefix-list rm_x permit 8.8.8.8/24"],
             ]
+        );
+    }
+
+    #[test]
+    fn negate_frr_bgp_address_family_stays_in_its_block() {
+        // The sibling nested form: address-family
+        // grandchildren negate inside the sub-block, and
+        // the sub-block unit reverses before the neighbor
+        // definitions it activates.
+        let lines: Vec<String> = [
+            "router bgp 65001",
+            " neighbor 203.0.113.1 remote-as 65002",
+            " address-family ipv4 unicast",
+            "  redistribute static route-map flexiwan-redist-lan-nat-rm",
+            "  neighbor 203.0.113.1 activate",
+            " exit-address-family",
+            "!",
+        ]
+        .iter()
+        .map(|line| line.to_string())
+        .collect();
+        let negated = negate_frr(&lines).unwrap();
+        let groups: Vec<Vec<&str>> = negated
+            .iter()
+            .map(|group| group.iter().map(String::as_str).collect())
+            .collect();
+        assert_eq!(
+            groups,
+            vec![vec![
+                "router bgp 65001",
+                "address-family ipv4 unicast",
+                "no redistribute static route-map flexiwan-redist-lan-nat-rm",
+                "no neighbor 203.0.113.1 activate",
+                "exit-address-family",
+                "no neighbor 203.0.113.1 remote-as 65002",
+                "exit",
+            ]]
         );
     }
 
@@ -8463,6 +8701,360 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
         assert!(err.contains("cannot mechanically negate"), "{err}");
         let err = negate_frr(&[" stray child".to_string()]).unwrap_err();
         assert!(err.contains("outside any block"), "{err}");
+    }
+
+    /// A vtysh fake faithful to the tranche-9 failure
+    /// (F33): staged-config validation and apply both
+    /// reject a block child that arrives without its
+    /// enclosing header in the same invocation, with
+    /// the observed `% Unknown command[4]: ...` shape,
+    /// and the running state is tracked so a test can
+    /// assert what a retraction actually removed.
+    #[derive(Clone, Default)]
+    struct VtyshFake {
+        inner: Arc<Mutex<VtyshFakeState>>,
+    }
+
+    #[derive(Default)]
+    struct VtyshFakeState {
+        calls: Vec<Vec<String>>,
+        present: Vec<String>,
+    }
+
+    impl VtyshFake {
+        fn calls(&self) -> Vec<Vec<String>> {
+            self.inner.lock().expect("vtysh fake lock").calls.clone()
+        }
+        fn present(&self) -> Vec<String> {
+            self.inner.lock().expect("vtysh fake lock").present.clone()
+        }
+        fn context_error(command: &str) -> CmdOutput {
+            CmdOutput {
+                stdout: format!("% Unknown command[4]: {command}"),
+                stderr: String::new(),
+                success: false,
+            }
+        }
+        fn run_commands(state: &mut VtyshFakeState, commands: &[String]) -> CmdOutput {
+            let mut context: Vec<String> = Vec::new();
+            for command in commands {
+                let trimmed = command.trim();
+                if trimmed == "configure terminal" || trimmed == "write" {
+                    continue;
+                }
+                if trimmed == "exit" {
+                    context.clear();
+                    continue;
+                }
+                if trimmed == "exit-address-family" {
+                    context.truncate(1);
+                    continue;
+                }
+                let is_header = trimmed.starts_with("interface ")
+                    || trimmed.starts_with("router ")
+                    || trimmed.starts_with("route-map ")
+                    || trimmed.starts_with("address-family ");
+                // Block children are only known commands
+                // inside their block.
+                let is_child = [
+                    "match ",
+                    "no match ",
+                    "redistribute ",
+                    "no redistribute ",
+                    "neighbor ",
+                    "no neighbor ",
+                    "ip ospf ",
+                    "no ip ospf ",
+                    "network ",
+                    "no network ",
+                    "set ",
+                    "no set ",
+                    "description ",
+                    "no description ",
+                ]
+                .iter()
+                .any(|prefix| trimmed.starts_with(prefix));
+                if is_child && context.is_empty() {
+                    return Self::context_error(trimmed);
+                }
+                if is_header {
+                    if trimmed.starts_with("address-family ") {
+                        context.truncate(1);
+                    } else {
+                        context.clear();
+                    }
+                    context.push(trimmed.to_string());
+                    if !state.present.iter().any(|seen| seen == trimmed) {
+                        state.present.push(trimmed.to_string());
+                    }
+                } else if let Some(stripped) = trimmed.strip_prefix("no ") {
+                    state.present.retain(|seen| seen != stripped);
+                } else if !state.present.iter().any(|seen| seen == trimmed) {
+                    state.present.push(trimmed.to_string());
+                }
+            }
+            CmdOutput::default_ok()
+        }
+    }
+
+    impl CommandRunner for VtyshFake {
+        fn run(&mut self, argv: &[&str], _stdin: Option<&str>) -> Result<CmdOutput, String> {
+            let owned: Vec<String> = argv.iter().map(|arg| arg.to_string()).collect();
+            let mut state = self.inner.lock().expect("vtysh fake lock");
+            state.calls.push(owned.clone());
+            if owned.iter().any(|arg| arg == "-C") {
+                // Validation reads the staged file and
+                // judges it without touching state: the
+                // same context rule, on a scratch copy.
+                let file = owned
+                    .iter()
+                    .position(|arg| arg == "-f")
+                    .map(|pos| owned[pos + 1].clone())
+                    .expect("validation stages a file");
+                let text = fs::read_to_string(&file).expect("staged file readable");
+                let commands: Vec<String> = text.lines().map(str::to_string).collect();
+                let mut scratch = VtyshFakeState {
+                    calls: Vec::new(),
+                    present: state.present.clone(),
+                };
+                return Ok(Self::run_commands(&mut scratch, &commands));
+            }
+            let commands: Vec<String> = owned
+                .windows(2)
+                .filter(|pair| pair[0] == "-c")
+                .map(|pair| pair[1].clone())
+                .collect();
+            Ok(Self::run_commands(&mut state, &commands))
+        }
+    }
+
+    /// The exact LAN NAT advertisement lines tranche 9
+    /// applied (mapped prefix 10.10.1.10/32), in render
+    /// order.
+    fn lan_nat_advertisement_plan() -> EdgePlan {
+        EdgePlan {
+            plane: ControlPlane::Frr,
+            dataplane: DataPlane::Kernel,
+            frr_config: [
+                "access-list flexiwan-redist-lan-nat-acl permit 10.10.1.10/32",
+                "!",
+                "route-map flexiwan-redist-lan-nat-rm permit 1",
+                " match ip address flexiwan-redist-lan-nat-acl",
+                "!",
+                "router ospf",
+                " redistribute static route-map flexiwan-redist-lan-nat-rm",
+                "!",
+                "ip route 10.10.1.10/32 Null0",
+                "!",
+            ]
+            .iter()
+            .map(|line| line.to_string())
+            .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn frr_lan_nat_advertisement_retracts_without_wedging() {
+        // F33 tranche 9: apply the advertisement, retract
+        // it by replacing with the empty plan, apply it
+        // again, apply it again. Every step succeeds
+        // against the context-faithful vtysh fake; the
+        // old per-command retraction failed validation
+        // on `no match ip address ...` and
+        // `no redistribute static route-map ...` and
+        // wedged all later applies.
+        let dir = tempfile::tempdir().unwrap();
+        let vtysh = VtyshFake::default();
+        let mut target = make_target(
+            dir.path(),
+            Box::new(vtysh.clone()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::Kernel,
+        );
+        let advertisement = lan_nat_advertisement_plan();
+        target.apply_full(&advertisement).unwrap();
+        target
+            .apply_full_replacing(&EdgePlan::default(), &advertisement)
+            .unwrap();
+        let present = vtysh.present();
+        for gone in [
+            "access-list flexiwan-redist-lan-nat-acl permit 10.10.1.10/32",
+            "match ip address flexiwan-redist-lan-nat-acl",
+            "route-map flexiwan-redist-lan-nat-rm permit 1",
+            "redistribute static route-map flexiwan-redist-lan-nat-rm",
+            "ip route 10.10.1.10/32 Null0",
+        ] {
+            assert!(
+                !present.iter().any(|seen| seen == gone),
+                "{gone} still present: {present:?}"
+            );
+        }
+        // Retraction order: redistribution before the
+        // route-map match before the access-list entry.
+        let joined: Vec<String> = vtysh.calls().iter().map(|call| call.join(" ")).collect();
+        let position = |needle: &str| {
+            joined
+                .iter()
+                .position(|call| call.contains(needle))
+                .unwrap_or_else(|| panic!("no call containing {needle}: {joined:?}"))
+        };
+        assert!(
+            position("no redistribute static route-map")
+                < position("no match ip address flexiwan-redist-lan-nat-acl"),
+            "{joined:?}"
+        );
+        assert!(
+            position("no match ip address flexiwan-redist-lan-nat-acl")
+                < position("no access-list flexiwan-redist-lan-nat-acl"),
+            "{joined:?}"
+        );
+        // Each block child travelled with its header in
+        // one invocation.
+        assert!(
+            joined.iter().any(|call| {
+                call.contains("route-map flexiwan-redist-lan-nat-rm permit 1")
+                    && call.contains("no match ip address flexiwan-redist-lan-nat-acl")
+            }),
+            "{joined:?}"
+        );
+        assert!(
+            joined.iter().any(|call| {
+                call.contains("router ospf") && call.contains("no redistribute static route-map")
+            }),
+            "{joined:?}"
+        );
+        // Apply after retract is not wedged, and a second
+        // apply of the same plan is idempotent.
+        target.apply_full(&advertisement).unwrap();
+        target.apply_full(&advertisement).unwrap();
+        let present = vtysh.present();
+        assert!(
+            present
+                .iter()
+                .any(|seen| seen == "match ip address flexiwan-redist-lan-nat-acl"),
+            "{present:?}"
+        );
+    }
+
+    #[test]
+    fn frr_delta_child_only_retract_carries_its_header() {
+        // The delta form of F33: the `router ospf` block
+        // survives (a network statement remains), only
+        // the redistribution child leaves. The diff must
+        // carry the header into the retract plan and the
+        // group must run inside the block; a second,
+        // identical delta is a no-op.
+        let dir = tempfile::tempdir().unwrap();
+        let vtysh = VtyshFake::default();
+        let mut target = make_target(
+            dir.path(),
+            Box::new(vtysh.clone()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::Kernel,
+        );
+        let plan = |lines: &[&str]| EdgePlan {
+            plane: ControlPlane::Frr,
+            dataplane: DataPlane::Kernel,
+            frr_config: lines.iter().map(|line| line.to_string()).collect(),
+            ..Default::default()
+        };
+        let old = plan(&[
+            "router ospf",
+            " redistribute static route-map flexiwan-redist-lan-nat-rm",
+            " network 192.168.50.0/24 area 0",
+            "!",
+        ]);
+        let new = plan(&["router ospf", " network 192.168.50.0/24 area 0", "!"]);
+        target.apply_full(&old).unwrap();
+        let (apply, retract) = diff_plans(&old, &new);
+        target.apply_delta(&apply, &retract, &new).unwrap();
+        let present = vtysh.present();
+        assert!(
+            !present
+                .iter()
+                .any(|seen| seen.starts_with("redistribute static")),
+            "{present:?}"
+        );
+        assert!(
+            present
+                .iter()
+                .any(|seen| seen == "network 192.168.50.0/24 area 0"),
+            "{present:?}"
+        );
+        // Second apply of the same desired state: the
+        // delta is empty and succeeds.
+        let (apply, retract) = diff_plans(&new, &new);
+        assert!(apply.frr_config.is_empty() && retract.frr_config.is_empty());
+        target.apply_delta(&apply, &retract, &new).unwrap();
+        // And re-adding the child through a delta carries
+        // the header on the apply side.
+        let (apply, retract) = diff_plans(&new, &old);
+        target.apply_delta(&apply, &retract, &old).unwrap();
+        assert!(
+            vtysh
+                .present()
+                .iter()
+                .any(|seen| seen.starts_with("redistribute static")),
+            "{:?}",
+            vtysh.present()
+        );
+    }
+
+    #[test]
+    fn frr_retract_when_absent_is_a_named_skip() {
+        // Retracting the advertisement from a daemon that
+        // never had it (manual cleanup, a restart, the
+        // tranche-9 recovery state): validation answers
+        // the observed unknown-command shape and the
+        // retraction succeeds as a named skip instead of
+        // wedging the apply.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = FakeRunner::new().respond(
+            "-C",
+            CmdOutput {
+                stdout: "line 1: % Unknown command[4]: no match ip address \
+                         flexiwan-redist-lan-nat-acl\nConfiguration \
+                         file[/etc/frr/frr.conf] processing failure: 2"
+                    .to_string(),
+                stderr: String::new(),
+                success: false,
+            },
+        );
+        let mut target = make_target(
+            dir.path(),
+            boxed(runner),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::Kernel,
+        );
+        target
+            .apply_full_replacing(&EdgePlan::default(), &lan_nat_advertisement_plan())
+            .unwrap();
+    }
+
+    #[test]
+    fn frr_retract_absent_route_is_a_named_skip() {
+        // The route half of the same discipline: the
+        // Null0 route already gone answers
+        // `% Network not in table` on apply.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = FakeRunner::new().respond(
+            "no ip route 10.10.1.10/32 Null0",
+            CmdOutput {
+                stdout: "% Network not in table".to_string(),
+                stderr: String::new(),
+                success: false,
+            },
+        );
+        let mut target = make_target(
+            dir.path(),
+            boxed(runner),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::Kernel,
+        );
+        target
+            .apply_full_replacing(&EdgePlan::default(), &lan_nat_advertisement_plan())
+            .unwrap();
     }
 
     // -- zebra-rs ------------------------------------------

@@ -554,6 +554,41 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Fixed
 
+- **FRR 撤回が apply を詰まらせなくなりました**
+  （agent、パッチ130、Phase 6 第9弾発見 F33 の撤回
+  部分のみ）：LAN NAT 広告の撤回は FRR 行を1行ずつ
+  個別の vtysh 起動で否定していたため、ブロックの
+  子行（route-map 下の `no match ip address
+  flexiwan-redist-lan-nat-acl`、`router ospf` 下の
+  `no redistribute static route-map
+  flexiwan-redist-lan-nat-rm`）が囲むブロック無しで
+  検証され unknown command で失敗し、以降の apply が
+  手動 vtysh＋agent 再起動まで全て 502 で詰まり
+  ました。access-list エントリも route-map がまだ
+  それに match している間に実行されていました。
+  `frr_config` の差分はエントリを囲むヘッダで鍵付け
+  するようになり、変更された子行は apply 側でも
+  撤回側でもブロック文脈を伴います（`router bgp`
+  下の address-family 孫行含む）。撤回はブロック毎に
+  検証付きの単一 vtysh 起動として描画の逆順で実行
+  され——参照が被参照より先に離れる形を同族全てで
+  （再配布→route-map match→access-list、prefix-list
+  はその route-map の後、address-family 無効化は
+  neighbor 定義より先、router は interface より先）
+  ——結果 plan が落とす route-map ブロックは空の
+  permit エントリを残さず全体削除され、撤回時の
+  不在応答（観測された unknown-command 検証形状、
+  `% Network not in table`、同族の綴り）は名指し
+  skip で決して詰まりません。apply 側は明示的失敗の
+  ままです。広告方式自体は不変で、Null0 経路が
+  linux-cp 経由で FIB drop として同期される件と
+  identity mapping 無しの NAT44 out2in が内向き開始を
+  落とす件（F33 (a)/(b)）は設計段階向けに開いたまま
+  です。検証は第9弾の正確な行を使った文脈忠実な
+  vtysh fake に対する agent unit テスト（apply・
+  撤回・撤回後 apply・2回目 apply・delta の子行のみ
+  撤回・不在時撤回）までで、実機再検証は第10弾、
+  子項目合格は記録しません。
 - **`pci:` 接頭辞なしの interface-map キーが無言で
   無効でなくなりました**（agent、パッチ129、Phase 6
   第9弾発見 F32）：`REFLEXION_INTERFACE_MAP` のキーは

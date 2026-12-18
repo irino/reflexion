@@ -872,11 +872,147 @@ pub fn diff_requests(old: &[Value], new: &[Value]) -> RequestDiff {
     diff
 }
 
+/// Context-aware difference of two `frr_config` sections
+/// (F33, Phase 6 tranche 9). FRR configuration is
+/// hierarchical: a block child (` match ip address ...`
+/// under `route-map ...`, ` redistribute static ...`
+/// under `router ospf`, an address-family grandchild
+/// under `router bgp ...`) is meaningless — and rejected
+/// by `vtysh` validation as an unknown command — without
+/// its enclosing headers. A plain line diff drops exactly
+/// that context whenever the header survives in the other
+/// plan (only the child changed) and leaves the executor
+/// to strip it again when it does not. Entries therefore
+/// key by `(enclosing headers, line)` with occurrence
+/// counting, so the same child under two interfaces is
+/// two entries, and a changed child renders with its
+/// headers on both the apply and the retract side.
+/// Structural lines (`!`, `exit`, `exit-address-family`)
+/// are not entries; rendering closes an open block with
+/// `exit` / `exit-address-family` when the context
+/// changes, so the rendered sequence is valid vtysh
+/// input as it stands.
+fn diff_frr_lines(old: &[String], new: &[String]) -> (Vec<String>, Vec<String>) {
+    #[derive(Clone, PartialEq, Eq, Hash)]
+    struct Entry {
+        context: Vec<String>,
+        line: String,
+        header: bool,
+    }
+    fn is_block_header(trimmed: &str) -> bool {
+        trimmed.starts_with("interface ")
+            || trimmed.starts_with("router ")
+            || trimmed.starts_with("route-map ")
+    }
+    fn entries(lines: &[String]) -> Vec<Entry> {
+        let mut out = Vec::new();
+        let mut stack: Vec<String> = Vec::new();
+        for line in lines {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed == "!" {
+                stack.clear();
+                continue;
+            }
+            if trimmed == "exit-address-family" {
+                stack.truncate(1);
+                continue;
+            }
+            if trimmed == "exit" {
+                stack.clear();
+                continue;
+            }
+            let indent = line.len() - line.trim_start().len();
+            if indent == 0 && is_block_header(trimmed) {
+                out.push(Entry {
+                    context: Vec::new(),
+                    line: line.clone(),
+                    header: true,
+                });
+                stack = vec![line.clone()];
+            } else if indent > 0 && trimmed.starts_with("address-family ") {
+                out.push(Entry {
+                    context: stack.clone(),
+                    line: line.clone(),
+                    header: true,
+                });
+                stack.truncate(1);
+                stack.push(line.clone());
+            } else if indent == 0 {
+                stack.clear();
+                out.push(Entry {
+                    context: Vec::new(),
+                    line: line.clone(),
+                    header: false,
+                });
+            } else {
+                out.push(Entry {
+                    context: stack.clone(),
+                    line: line.clone(),
+                    header: false,
+                });
+            }
+        }
+        out
+    }
+    fn render(selected: &[Entry]) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut open: Vec<String> = Vec::new();
+        for entry in selected {
+            if open != entry.context {
+                // Close whatever block the previous entry
+                // left open before entering this entry's
+                // context; a header entry then reopens
+                // its own block below.
+                if open.len() > 1 {
+                    out.push(" exit-address-family".to_string());
+                }
+                if !open.is_empty() {
+                    out.push("exit".to_string());
+                }
+                out.extend(entry.context.iter().cloned());
+                open = entry.context.clone();
+            }
+            out.push(entry.line.clone());
+            if entry.header {
+                open.push(entry.line.clone());
+            }
+        }
+        out
+    }
+    let old_entries = entries(old);
+    let new_entries = entries(new);
+    let mut old_counts: HashMap<&Entry, usize> = HashMap::new();
+    for entry in &old_entries {
+        *old_counts.entry(entry).or_default() += 1;
+    }
+    let mut apply = Vec::new();
+    for entry in &new_entries {
+        match old_counts.get_mut(entry) {
+            Some(count) if *count > 0 => *count -= 1,
+            _ => apply.push(entry.clone()),
+        }
+    }
+    let mut new_counts: HashMap<&Entry, usize> = HashMap::new();
+    for entry in &new_entries {
+        *new_counts.entry(entry).or_default() += 1;
+    }
+    let mut retract = Vec::new();
+    for entry in &old_entries {
+        match new_counts.get_mut(entry) {
+            Some(count) if *count > 0 => *count -= 1,
+            _ => retract.push(entry.clone()),
+        }
+    }
+    (render(&apply), render(&retract))
+}
+
 /// Line-level difference between two plans, per section, with
 /// occurrence counting (a line present twice in the old plan
-/// and once in the new is retracted once). Returns
-/// `(apply, retract)`; notes are not applied or retracted and
-/// are left empty in both.
+/// and once in the new is retracted once). The `frr_config`
+/// section diffs context-aware instead (see
+/// `diff_frr_lines`, F33). Returns `(apply, retract)`;
+/// notes are not applied or retracted and are left empty
+/// in both.
 pub fn diff_plans(old: &EdgePlan, new: &EdgePlan) -> (EdgePlan, EdgePlan) {
     fn diff_lines(old: &[String], new: &[String]) -> (Vec<String>, Vec<String>) {
         let mut old_counts: HashMap<&str, usize> = HashMap::new();
@@ -904,7 +1040,7 @@ pub fn diff_plans(old: &EdgePlan, new: &EdgePlan) -> (EdgePlan, EdgePlan) {
         (apply, retract)
     }
     let (vpp_cli, retract_cli) = diff_lines(&old.vpp_cli, &new.vpp_cli);
-    let (frr_config, retract_frr) = diff_lines(&old.frr_config, &new.frr_config);
+    let (frr_config, retract_frr) = diff_frr_lines(&old.frr_config, &new.frr_config);
     let (routing_yaml, retract_yaml) = diff_lines(&old.routing_yaml, &new.routing_yaml);
     let (system_config, retract_system) = diff_lines(&old.system_config, &new.system_config);
     let (vpp_api, retract_api) = diff_lines(&old.vpp_api, &new.vpp_api);
@@ -1157,6 +1293,102 @@ mod tests {
         let (apply, retract) = diff_plans(&old, &new);
         assert_eq!(apply.vpp_cli, vec!["c".to_string()]);
         assert_eq!(retract.vpp_cli, vec!["a".to_string(), "b".to_string()]);
+    }
+
+    #[test]
+    fn frr_diff_carries_block_context_for_changed_children() {
+        // F33: only the redistribution child leaves; the
+        // `router ospf` header survives in the new plan.
+        // The retract side must still carry the header,
+        // or vtysh validation rejects the context-less
+        // `no redistribute ...` as an unknown command.
+        let plan = |lines: &[&str]| EdgePlan {
+            frr_config: lines.iter().map(|line| line.to_string()).collect(),
+            ..Default::default()
+        };
+        let old = plan(&[
+            "router ospf",
+            " redistribute static route-map flexiwan-redist-lan-nat-rm",
+            " network 192.168.50.0/24 area 0",
+            "!",
+        ]);
+        let new = plan(&["router ospf", " network 192.168.50.0/24 area 0", "!"]);
+        let (apply, retract) = diff_plans(&old, &new);
+        assert!(apply.frr_config.is_empty(), "{:?}", apply.frr_config);
+        assert_eq!(
+            retract.frr_config,
+            vec![
+                "router ospf".to_string(),
+                " redistribute static route-map flexiwan-redist-lan-nat-rm".to_string(),
+            ]
+        );
+        // The reverse direction carries the header on the
+        // apply side too.
+        let (apply, retract) = diff_plans(&new, &old);
+        assert!(retract.frr_config.is_empty(), "{:?}", retract.frr_config);
+        assert_eq!(
+            apply.frr_config,
+            vec![
+                "router ospf".to_string(),
+                " redistribute static route-map flexiwan-redist-lan-nat-rm".to_string(),
+            ]
+        );
+        // An address-family grandchild carries both
+        // headers.
+        let old = plan(&[
+            "router bgp 65001",
+            " neighbor 203.0.113.1 remote-as 65002",
+            " address-family ipv4 unicast",
+            "  redistribute static route-map flexiwan-redist-lan-nat-rm",
+            " exit-address-family",
+            "!",
+        ]);
+        let new = plan(&[
+            "router bgp 65001",
+            " neighbor 203.0.113.1 remote-as 65002",
+            " address-family ipv4 unicast",
+            "  neighbor 203.0.113.1 activate",
+            " exit-address-family",
+            "!",
+        ]);
+        let (apply, retract) = diff_plans(&old, &new);
+        assert_eq!(
+            retract.frr_config,
+            vec![
+                "router bgp 65001".to_string(),
+                " address-family ipv4 unicast".to_string(),
+                "  redistribute static route-map flexiwan-redist-lan-nat-rm".to_string(),
+            ]
+        );
+        assert_eq!(
+            apply.frr_config,
+            vec![
+                "router bgp 65001".to_string(),
+                " address-family ipv4 unicast".to_string(),
+                "  neighbor 203.0.113.1 activate".to_string(),
+            ]
+        );
+        // The same child under two interfaces is two
+        // entries: removing one retracts it under its own
+        // header only.
+        let old = plan(&[
+            "interface vpp0",
+            " ip ospf cost 10",
+            "!",
+            "interface vpp1",
+            " ip ospf cost 10",
+            "!",
+        ]);
+        let new = plan(&["interface vpp0", " ip ospf cost 10", "!"]);
+        let (apply, retract) = diff_plans(&old, &new);
+        assert!(apply.frr_config.is_empty(), "{:?}", apply.frr_config);
+        assert_eq!(
+            retract.frr_config,
+            vec!["interface vpp1".to_string(), " ip ospf cost 10".to_string()]
+        );
+        // Unchanged plans diff to nothing.
+        let (apply, retract) = diff_plans(&old, &old);
+        assert!(apply.frr_config.is_empty() && retract.frr_config.is_empty());
     }
 
     #[test]
