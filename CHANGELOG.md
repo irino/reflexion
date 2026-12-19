@@ -55,6 +55,23 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Changed
 
+- **Phase 6 tranche 10 results reflected** (patch 136,
+  open item ED-02): documentation only. The register and
+  the compatibility matrix now record the tranche 10
+  F32-F35 live re-validation (2026-12-18, single-VM
+  netns variant) exactly as judged: F32 passed (bare
+  interface-map keys normalised with warnings, invalid
+  and duplicate keys fail by name), P6-06b AF-XDP
+  LAN-NAT 1:1 passed (F33 redesign confirmed live
+  incl. the FRR dummy-route/linux-cp parts and the F26
+  arc single-entry check), P6-07c kernel QoS tc HTB
+  passed (F35 fix confirmed; the reverse-policer
+  observation is F37, fixed in patch 135), and P6-07b
+  failed on F36 (fix landed in patch 135,
+  re-validation pending tranche 11). ED-02a.1 stays
+  partial (IKEv2 missing), ED-02a.2 stays partial
+  (P6-07b and IKEv2 missing), no parent closes, count
+  stays 21 parents.
 - **Phase 6 tranche 9 results reflected** (patch 134, open
   item ED-02): documentation only. The register and the
   compatibility matrix now record the tranche 9 LAN-NAT/QoS
