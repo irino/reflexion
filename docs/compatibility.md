@@ -9,17 +9,18 @@ this repository (a design document, a verification note, the
 open-items register); where verification is pending, the matrix says
 so instead of upgrading the claim.
 
-Status at this writing (2026-12-17): **pre-release**. No reflexion
+Status at this writing (2026-12-18): **pre-release**. No reflexion
 release has been cut or tagged; the tree carries version `0.1.0`.
 The management plane and the agent's control paths are exercised
 live, and edge forwarding under traffic has now been observed on
 the kernel and VPP+AF-XDP planes in the single-VM netns variant
-of Phase 6 (tranches 1-8, 2026-12-13 to 2026-12-16: forwarding,
+of Phase 6 (tranches 1-9, 2026-12-13 to 2026-12-18: forwarding,
 NAT, firewall, IPv6 and tunnels through the management workflow,
-plus kernel LAN-NAT 1:1 in tranche 8; see the verification
+plus kernel LAN-NAT 1:1 with the unified saved shape and the
+AF-XDP/kernel plane switch in tranche 9; see the verification
 boundary below for the exact scope). The DPDK traffic legs,
 cradle, multilink-under-traffic, AF-XDP LAN-NAT, QoS (both
-variants failed in tranche 8; fixes landed, live re-validation
+variants failed in tranche 9; fixes landed, live re-validation
 pending) and IKEv2 legs remain unverified (open item ED-02), so no
 data plane is production-verified. The full list of what is open
 is [open-items.md](open-items.md); this document is the
@@ -114,7 +115,7 @@ corrected against its measured behaviour
 
 | Component | Platform | Notes |
 |---|---|---|
-| Edge host | **Ubuntu 26.04** | A requirement, not a preference (PP-02): the Edge Ansible asserts it, and the VPP/FRR packaging below is the 26.04 packaging. The validated shape is the VirtualBox VM (first live run 2026-12-05; Phase 6 tranches 1-8 on the same VM, single-VM netns variant with veth lab interfaces — not physical NICs); baremetal is an explicit opt-in (`edge_target: baremetal`) with management-interface protection checks and an install guide, supported by design with validation pending the first real host (OP-08, narrowed). |
+| Edge host | **Ubuntu 26.04** | A requirement, not a preference (PP-02): the Edge Ansible asserts it, and the VPP/FRR packaging below is the 26.04 packaging. The validated shape is the VirtualBox VM (first live run 2026-12-05; Phase 6 tranches 1-9 on the same VM, single-VM netns variant with veth lab interfaces — not physical NICs); baremetal is an explicit opt-in (`edge_target: baremetal`) with management-interface protection checks and an install guide, supported by design with validation pending the first real host (OP-08, narrowed). |
 | Management backend | Linux; PostgreSQL or embedded SQLite | Runs from the management Ansible or as a single binary with the SQLite store. No PostgreSQL major-version floor is declared yet — the playbook installs the distribution's `postgresql` package, or takes an external database URL. SQLite standalone operation is load-measured with a stated ceiling (250 devices comfortable, 500 ingest-only on the measured host; see [sqlite-standalone.md](sqlite-standalone.md) for conditions and the PostgreSQL migration threshold). |
 | Management frontend | Browser (wasm); desktop build compile-verified in CI | The desktop binary has not been packaged or run. Mobile is deferred (FE-01). |
 | Reference environment | Ubuntu 24.04 / 26.04 (aikonlee Node stack) | The Ansible under `ansible/` for the aikonlee stack rebuilds the *reference* system for interop testing; it is not a reflexion support claim. Its 26.04 full run and teardown have not been recorded (OP-03). |
@@ -159,7 +160,7 @@ cradle requires zebra-rs by construction.
 
 |  | VPP+DPDK (default) | VPP+AF_XDP | VPP+DPDK/af-packet WAN (hybrid, ED-18a) | kernel | cradle |
 |---|---|---|---|---|---|
-| **FRR** (default) | The original-compatible base. Edge Ansible convergence verified live on the VM (P6-01a, second run idempotent) and DPDK vfio binding + reboot persistence proven on virtio NICs except the lab link criterion (P6-02a partial). **Forwarding under traffic not verified — the DPDK traffic legs need a multi-VM or hardware topology (ED-02a.3).** | Same plan as DPDK; only NIC attachment differs. Convergence verified live (P6-01c), and forwarding/NAT/firewall (P6-03b), IPv6 (P6-04b) and the ported VXLAN tunnel (P6-05b) verified under traffic in the single-VM netns variant (veth medium, tranches 5-7). LAN-NAT plugin translation proven under traffic in tranche 8 but the leg failed (F27: no mapped-prefix advertisement installed then; code-fixed in patch 124, re-validation pending), the QoS subset leg failed in tranche 8 (F28, code-fixed in patch 123, re-validation pending), and the VPP ikev2 leg is not yet run (ED-02a.2 partial). | Implemented (patches 101-105): LAN DPDK, WAN kernel-owned af-packet, HTB tree on the physical WAN netdev. Plane identity, Ansible rendering/refusals, name resolution, pre-flight, HTB rendering, retraction and watchdog are fixture-verified; **no live run recorded — shaping under traffic, retraction/persistence and performance are not verified (ED-18a.3-a.5, runbook P6-22).** Not an ED-02 variant leg (decision D7); its legs live under ED-18. | Convergence verified live (P6-01b, incl. plane exclusivity), and forwarding/NAT/firewall (P6-03c), IPv6 (P6-04c) and VXLAN + GRE+xfrm tunnels (P6-05c/d) verified under traffic through the management workflow in the single-VM netns variant (tranche 3). LAN-NAT 1:1 verified under traffic in tranche 8 in kernel form (P6-06c; the saved shape was unified across planes afterward in patch 126, so the pass is not carried forward and the leg re-validates in tranche 9), the tc HTB QoS leg failed in tranche 8 (F31, code-fixed in patch 122, re-validation pending), and the strongSwan IKEv2 legs are not yet run (ED-02a.1 partial). | Not supported — cradle requires zebra-rs. |
+| **FRR** (default) | The original-compatible base. Edge Ansible convergence verified live on the VM (P6-01a, second run idempotent) and DPDK vfio binding + reboot persistence proven on virtio NICs except the lab link criterion (P6-02a partial). **Forwarding under traffic not verified — the DPDK traffic legs need a multi-VM or hardware topology (ED-02a.3).** | Same plan as DPDK; only NIC attachment differs. Convergence verified live (P6-01c), and forwarding/NAT/firewall (P6-03b), IPv6 (P6-04b) and the ported VXLAN tunnel (P6-05b) verified under traffic in the single-VM netns variant (veth medium, tranches 5-7). LAN-NAT plugin translation proven under traffic in tranche 8 but the leg failed again in tranche 9 (F33: the patch-124 advertisement's Null0 static synced via linux-cp as a FIB drop and NAT44 out2in dropped inbound initiation; code-fixed in patches 130/133, re-validation pending, dummy-route/linux-cp parts unprobed), the QoS subset leg failed in tranche 9 (F34: classify hits 0; code-fixed in patch 132, VLAN-tagged interfaces a known limitation, re-validation pending), and the VPP ikev2 leg is not yet run (ED-02a.2 partial). | Implemented (patches 101-105): LAN DPDK, WAN kernel-owned af-packet, HTB tree on the physical WAN netdev. Plane identity, Ansible rendering/refusals, name resolution, pre-flight, HTB rendering, retraction and watchdog are fixture-verified; **no live run recorded — shaping under traffic, retraction/persistence and performance are not verified (ED-18a.3-a.5, runbook P6-22).** Not an ED-02 variant leg (decision D7); its legs live under ED-18. | Convergence verified live (P6-01b, incl. plane exclusivity), and forwarding/NAT/firewall (P6-03c), IPv6 (P6-04c) and VXLAN + GRE+xfrm tunnels (P6-05c/d) verified under traffic through the management workflow in the single-VM netns variant (tranche 3). LAN-NAT 1:1 verified under traffic in tranche 9 with the same saved rule as the AF-XDP leg (P6-06c, patch-126 unified shape, F30 fix confirmed), the tc HTB QoS leg failed in tranche 9 (F35: EF marking on the wire but IP header checksum broken; code-fixed in patch 131, re-validation pending), and the strongSwan IKEv2 legs are not yet run (ED-02a.1 partial). | Not supported — cradle requires zebra-rs. |
 | **zebra-rs** | Rendering verified; linux-cp carries zebra-rs's kernel routes into VPP as it does FRR's. Whether nexthop-object / seg6 routes survive linux-cp conversion is unverified (ED-09). | Rendering verified; same linux-cp caveat. | Selectable with zebra-rs by the same plane classification; the hybrid fixture evidence above is the claim, with the same linux-cp caveat and no live run recorded (ED-18a.3-a.5). | Rendering verified. Live zebra-rs verification to date covers a static route applied and read back; OSPF/BGP/policy YAML readback is outstanding (ED-04). | Verb wiring implemented (native bridge via the zebra-rs document; tunnels/firewall/NAT as the disclosed kernel hybrid). Multilink steering has no cradle form (ED-08). No live cradle run recorded. |
 
 Feature form by data plane, where it differs. The "VPP planes"
@@ -173,7 +174,7 @@ is recorded as such and does not upgrade the others:
 | Multilink | Full form: `reflexion-fwabf` plugin, per-packet selection, IPv4 + IPv6 (extension), per-policy quality overrides (extension). Control plane verified live; traffic not (ML-01). CLI transport cannot create ACLs or reset stats on the pinned VPP build — the binary API is the full path (ML-06, kept open by maintainer decision). | As the VPP planes (steering stays in the plugin; HTB queueing delay on a shaped WAN is what the quality monitor observes). Implemented; traffic not verified (ED-18a.3). | Route-level steering through agent-owned `ip rule`s/tables, same eligibility engine; load balancing is ECMP flow hashing (disclosed semantic difference); wan-rx attach not expressible, counted in plan notes. | Not applied — cradle's eBPF pipeline does not consult kernel policy rules (ED-08). |
 | QoS | Classification, DSCP marking, inbound policing applied; outbound hierarchical scheduling counted and disclosed, not applied (no upstream HQoS; re-port examined and declined). Egress scheduling via a kernel tc hop is the hybrid plane in the next column (ED-18a), not this form. | Classification/DSCP marking/inbound policing in VPP as the VPP planes, plus the tc HTB egress tree rendered on the physical WAN netdev keyed on VPP's DSCP marks — scheduling rows applied, not counted as dropped. Implemented and fixture-verified; live shaping (class counters, realtime limit, borrowing, tunnel outer-header marking) not verified (ED-18a.3). Offloads stay on by decision D4, so HTB accounting is distorted under GSO (user guide section 2.1.1). | tc HTB egress tree with DSCP classification — the designated HQoS equivalent. | tc HTB, as kernel. |
 | IKEv2 | VPP ikev2 plugin; replay window set to 512 (the original's 448 is not a power of two; upstream replay check is always on). IKE SA lifetime has no upstream concept (peer-driven) and PFS cannot be initiator-enforced — recorded residual limitations. Certificate files are provisioned by the applier. | As the VPP planes (VPP ikev2 plugin); tunnel outer-header DSCP marking for scheduling is ED-18a.3, unverified per tunnel form. | strongSwan via swanctl rendering. No DPD parameter exists in the model, so strongSwan's default governs; removed connection definitions stay in charon until it restarts (swanctl has no unload). | As kernel. |
-| LAN NAT 1:1 | reflexion's own `vpp-plugin-lannat`, semantics reproduced; translation proven under traffic on AF-XDP in tranche 8, but the leg failed because no mapped-prefix advertisement was installed then (F27, code-fixed in patch 124; live re-validation pending). | As the VPP planes; traffic unverified. | nftables; verified under traffic in the single-VM netns variant in tranche 8 in kernel form (P6-06c), with re-validation pending after the patch-126 saved-shape unification. | nftables (kernel hybrid, disclosed); traffic unverified. |
+| LAN NAT 1:1 | reflexion's own `vpp-plugin-lannat`, semantics reproduced; translation proven under traffic on AF-XDP in tranche 8, but the leg failed in tranche 9 because the advertisement's Null0 static synced via linux-cp as a FIB drop and inbound initiation died at NAT44 out2in (F33, code-fixed in patches 130/133; live re-validation pending). | As the VPP planes; traffic unverified. | nftables; verified under traffic in the single-VM netns variant in tranche 9 with the unified saved shape shared with the AF-XDP leg (P6-06c). | nftables (kernel hybrid, disclosed); traffic unverified. |
 | SRv6 | No verb renders SRv6 on any plane (the verb set carries no locator/SID fields); linux-cp conversion range unverified (ED-09). | As the VPP planes. | — | zebra-rs is SRv6-native, but no flexiWAN verb maps to it. |
 
 ## Verification boundary
@@ -199,9 +200,11 @@ Three levels, kept separate everywhere in this project:
   lab interfaces, FRR control plane, management workflow) —
   forwarding/NAT/firewall, IPv6 and tunnel traffic on the kernel
   plane (tranche 3) and the VPP+AF-XDP plane (tranches 5-7),
-  kernel LAN-NAT 1:1 traffic (tranche 8, kernel form; the
-  AF-XDP LAN-NAT and both QoS legs failed in tranche 8 and
-  their fixes await live re-validation),
+  kernel LAN-NAT 1:1 traffic (tranche 9, unified saved
+  shape) and the AF-XDP/kernel plane switch both ways
+  without state surgery (tranche 9; the AF-XDP LAN-NAT and
+  both QoS legs failed in tranche 9 and their fixes await
+  live re-validation),
   plus DPDK vfio binding and reboot persistence on virtio NICs
   (link criterion unmet in the lab). This is a VM/veth medium:
   it proves the management workflow and the forwarding paths,
@@ -210,10 +213,9 @@ Three levels, kept separate everywhere in this project:
   remainder)**: DPDK forwarding/NAT/tunnels under traffic;
   cradle forwarding and steering; multilink counters,
   enforcement direction, quality-driven re-selection and
-  carrier-down failover on every plane; AF-XDP LAN-NAT 1:1,
-  kernel LAN-NAT re-validation after the saved-shape
-  unification, QoS re-validation on kernel and AF-XDP, and
-  the IKEv2 legs; DPDK PMD binding on physical
+  carrier-down failover on every plane; AF-XDP LAN-NAT 1:1
+  (incl. the F26 arc re-attach check), QoS re-validation on
+  kernel and AF-XDP, and the IKEv2 legs; DPDK PMD binding on physical
   NICs; the FRR topical live readback set; zebra-rs
   OSPF/BGP/policy readback and the apt-repository install;
   plugin throughput (the single global mutex, ML-04, is
@@ -238,8 +240,8 @@ listed here but open there is process or proposal bookkeeping.
 - **No production-verified data plane** (ED-02/ML-01): kernel and
   AF-XDP forwarding/NAT/IPv6/tunnels and kernel LAN-NAT 1:1
   are verified only in the single-VM netns variant (the
-  LAN-NAT pass in kernel form, re-validation pending after
-  the saved-shape unification); DPDK traffic, cradle,
+  LAN-NAT pass with the unified saved shape, tranche 9);
+  DPDK traffic, cradle,
   multilink under traffic, AF-XDP LAN-NAT, QoS and IKEv2
   legs are unverified. See the
   verification boundary above. This is the limitation that

@@ -804,6 +804,27 @@ reached, are tranche-10 live re-validation.
 P6-06b stays FAIL until then; ED-02a.2's LAN-NAT
 leg is not passed. No sub-entry pass is recorded;
 count stays 21 parents.
+Patch 134 (2026-12-18) reflects the Phase 6 tranche 9
+results (2026-12-18, single-VM netns variant: LAN-NAT
+1:1 P6-06, QoS P6-07 and the plane switch on the
+kernel and VPP+AF-XDP variants) into ED-02 and the
+compatibility matrix, exactly as judged: P6-06c
+kernel LAN-NAT 1:1 PASS with the same saved rule as
+the AF-XDP leg (F30 fix confirmed live), plane switch
+AF-XDP to kernel and back PASS without state surgery
+(F29 fix confirmed live), P6-06b FAIL F33, P6-07b
+FAIL F34, P6-07c FAIL F35, F32 bare interface-map
+keys silently inert, and the F26 arc re-attach check
+not reached in tranche 9 (06b aborted first — not
+refuted). Fixes F32-F35 landed as patches 129-133,
+code-fixed with live re-validation pending tranche
+10; the F34 VLAN-tagged-interface limitation and the
+F33 dummy-route/linux-cp parts remain unprobed. This
+reflection records no new pass beyond the tranche-9
+verdicts themselves. ED-02a.1/a.2 remain partial (the
+IKEv2 legs are still missing even if P6-06/07 pass in
+tranche 10), no parent closes, count stays 21
+parents.
 
 ---
 
@@ -873,8 +894,8 @@ count stays 21 parents.
 ## Edge and dataplane
 
 ### ED-02 — Real-traffic / real-VM validation (Phase 6) — the umbrella open item ★ core item
-- Partially validated (patch 121 reflection of tranches 1-7 and patch 128 reflection of
-  tranche 8, 2026-12-13 to 2026-12-16,
+- Partially validated (patch 121 reflection of tranches 1-7, patch 128 reflection of
+  tranche 8 and patch 134 reflection of tranche 9, 2026-12-13 to 2026-12-18,
   single-VM netns variant: clients/peer as namespaces in the maintainer's VirtualBox VM,
   virtio/veth medium, management workflow throughout). The legs actually run and their final
   verdicts are recorded per sub-entry below and in the tranche summary at the end of this
@@ -888,8 +909,9 @@ count stays 21 parents.
   pass .1/.2 sub-entries (medium recorded) but never .3, ED-02a.5, ED-02c.2 or ML-04a.
   - ED-02a End-to-end traffic through the edge — forwarding/NAT/firewall, IPv6 and tunnel
     traffic now observed on the kernel and VPP+AF-XDP variants (below); the LAN-NAT and QoS
-    legs ran in tranche 8 (2026-12-16) with only P6-06c passing, in kernel form (below),
-    and the IKEv2 legs have not run on any variant, so no ED-02a sub-entry passes yet. Each variant requires the
+    legs ran in tranches 8-9 (2026-12-16 to 2026-12-18) with only P6-06c passing
+    (below), and the IKEv2 legs have not run on any variant, so no ED-02a sub-entry
+    passes yet. Each variant requires the
     full topical set in that variant's form: forwarding, NAT (masquerade), firewall deny/restore,
     IPv6 forwarding, tunnels, LAN-NAT 1:1, QoS form, IKEv2 form (see runbook P6-03–P6-07,
     P6-12, P6-13). Previously the coverage map closed ED-02a on P6-03/04/05/12 alone, silently
@@ -899,19 +921,29 @@ count stays 21 parents.
       strongSwan IKEv2 — PSK and certificate forms are separate runbook sub-entries P6-13a/b,
       both required). **Partial**: P6-03c (forwarding/NAT/firewall), P6-04c (IPv6) and
       P6-05c/d (VXLAN, GRE+xfrm tunnels) PASS, tranche 3 (2026-12-14), no workarounds.
-      P6-06c (LAN-NAT 1:1) PASS in tranche 8 in kernel form, with F30 recorded; patch 126
-      unified the saved shape afterward, so that pass is not carried forward and P6-06c
-      re-validates in tranche 9. P6-07c (tc HTB QoS) FAIL in tranche 8 (F31, code-fixed in
-      patch 122, re-validation pending). Remaining: LAN-NAT 1:1 re-validation (P6-06c),
-      tc HTB QoS (P6-07c/P6-12c), strongSwan IKEv2 PSK and certificate (P6-13a/b).
+      P6-06c (LAN-NAT 1:1) PASS in tranche 9 (2026-12-18) with the same saved rule as
+      the AF-XDP leg — the patch-126 unified shape, F30 fix confirmed live (bidirectional
+      ping/iperf3, repeated apply idempotent, clean retract); the tranche-8 kernel-form
+      pass was not carried forward. P6-07c (tc HTB QoS) FAIL in tranche 9 (F35: HTB up
+      and EF marking on the wire, IP header checksum broken, classified TCP blackholed;
+      F31 fix confirmed at apply level; code-fixed in patch 131, live re-validation
+      pending tranche 10). Remaining: tc HTB QoS (P6-07c/P6-12c), strongSwan IKEv2 PSK
+      and certificate (P6-13a/b).
     - ED-02a.2 VPP+AF-XDP (VPP NAT/firewall, LAN-NAT plugin, QoS applied subset, VPP ikev2).
       **Partial**: P6-03b (forwarding/NAT/firewall) and P6-04b (IPv6) PASS, tranche 5
       (2026-12-15); P6-05b (ported VXLAN tunnel, create/traffic/delete/re-apply, default-MSS
       both directions) PASS, tranche 7 (2026-12-16). P6-06b (LAN-NAT plugin) FAIL in
-      tranche 8 (F27: translation proven, mapped-prefix advertisement missing; code-fixed
-      in patch 124) and P6-07b (QoS applied subset) FAIL in tranche 8 (F28, code-fixed in
-      patch 123); both re-validate in tranche 9. Remaining: LAN-NAT plugin (P6-06b),
-      QoS applied subset (P6-07b), VPP ikev2 (P6-13e).
+      tranche 9 (F33: the patch-124 advertisement's FRR Null0 static synced through
+      linux-cp as a FIB drop over the receive route, NAT44 out2in dropped inbound
+      initiation without an identity mapping, and the context-less retract lines wedged
+      every subsequent apply; code-fixed in patches 130 and 133, live re-validation
+      pending tranche 10, incl. the unprobed dummy-route/linux-cp parts and the F26 arc
+      re-attach check tranche 9 never reached) and P6-07b (QoS applied subset) FAIL in
+      tranche 9 (F34: apply 200 and policer/classify created — F28 fix confirmed — but
+      classify hits 0, no DSCP marking or inbound policing; code-fixed in patch 132,
+      VLAN-tagged interfaces a known limitation, live re-validation pending tranche 10).
+      Remaining: LAN-NAT plugin (P6-06b), QoS applied subset (P6-07b), VPP ikev2
+      (P6-13e).
     - ED-02a.3 VPP+DPDK (same VPP forms on the DPDK attachment). **Not run**: convergence
       (P6-01a) and binding (P6-02a, partial) only; the traffic legs P6-03a/04a/05a and the
       LAN-NAT/QoS/IKEv2 legs P6-06a/07a/13d need a multi-VM or hardware topology — the
@@ -1654,23 +1686,32 @@ count stays 21 parents.
   code-fixed (probe/unit verified as recorded in their entries above) with live
   re-validation pending tranche 9; this reflection records no new pass. ED-02a.1/a.2
   remain partial, no parent closes, count stays 21 parents.
-- F32 (tranche 9, 2026-12-18: the first DIA applies
-  returned HTTP 502, `lcp create pci-0000-00-08-00
-  host-if vpp0` unknown input, because the lab-guard
-  interface-map keys lacked the `pci:` prefix;
-  `seed_explicit_map` stored them verbatim so no
-  `pci:0000:00:08.00` lookup matched. Earlier tranches
-  were masked by pre-existing `pci:` records; the F29
-  residue drop removed those and exposed the inert
-  seed) is code-fixed in patch 129: normalization to
-  lookup form with a warning log (existing hand-written
-  maps keep working), loud startup refusal for keys
-  with no lookup form, and the sibling silent-inert
-  spellings (unpadded/uppercase PCI, bare VLAN tail,
-  bare USB path, post-normalization duplicates) handled
-  consistently. Verified by agent unit tests; live
-  re-validation is tranche 10. No sub-entry pass is
-  recorded; count stays 21 parents.
+- Tranche 9 reflection (patch 134, 2026-12-18). Medium: the same single-VM netns
+  variant (maintainer's VirtualBox VM, Ubuntu 26.04, virtio/veth, FRR control plane,
+  management workflow; evidence in `phase6-results-tranche9-2026-12-17.md` with its
+  evidence directory; executed 2026-12-18). Verdicts exactly as judged: P6-06c kernel
+  LAN-NAT 1:1 PASS with the same saved rule as the AF-XDP leg (patch-126 unified
+  shape; bidirectional ping, iperf3 463/502 Mbit/s, repeated apply idempotent, clean
+  retract — F30 fix confirmed live). Plane switch AF-XDP to kernel and back PASS
+  without cleanup or state surgery (both applies 200, management route intact — F29
+  fix confirmed live both directions). P6-06b AF-XDP LAN-NAT 1:1 FAIL F33 (patch-124
+  advertisement broken in the real stack: FRR Null0 synced via linux-cp as a FIB drop
+  overriding the rx route, NAT44 out2in dropped inbound initiation, context-less
+  retract lines wedged subsequent applies; manual vtysh recovery is not a pass).
+  P6-07b AF-XDP QoS FAIL F34 (apply 200, F28 fix confirmed, but classify hits 0 — no
+  DSCP marking, no inbound policing). P6-07c kernel QoS tc HTB FAIL F35 (first apply
+  200, F31 fix confirmed, HTB up and EF marking on the wire, but IP header checksum
+  broken and classified TCP blackholed). F32: bare interface-map keys without the
+  `pci:` prefix were silently inert (exposed by the F29 residue drop; documented form
+  restored the leg). F26 arc re-attach check not reached (06b aborted first) — not
+  refuted. F27/F28/F31 fixes confirmed at apply level; the F27 advertisement design
+  itself is F33. Fixes F32-F35 landed as patches 129-133 after the tranche,
+  code-fixed (probe/unit verified as recorded in their entries above) with live
+  re-validation pending tranche 10; the F34 VLAN-tagged-interface limitation and the
+  F33 dummy-route/linux-cp parts remain unprobed. This reflection records no new
+  pass beyond the tranche-9 verdicts. ED-02a.1/a.2 remain partial — the IKEv2 legs
+  are still missing even if P6-06/07 pass in tranche 10 — no parent closes, count
+  stays 21 parents.
 - Confidence: high for a–g; ED-02h.1-h.3 passed as recorded above, ED-02h.4 not run.
 
 ### ED-04 — zebra-rs targets: only a static route ever verified live (the one-document apply + readback is implemented)

@@ -55,6 +55,22 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Changed
 
+- **Phase 6 tranche 9 results reflected** (patch 134, open
+  item ED-02): documentation only. The register and the
+  compatibility matrix now record the tranche 9 LAN-NAT/QoS
+  and plane-switch results (2026-12-18, single-VM netns
+  variant) exactly as judged: P6-06c kernel LAN-NAT 1:1
+  passed with the same saved rule as the AF-XDP leg (F30
+  fix confirmed) and the AF-XDP/kernel plane switch passed
+  both ways without state surgery (F29 fix confirmed);
+  P6-06b failed on F33, P6-07b on F34, P6-07c on F35, with
+  F32 (bare interface-map keys silently inert) and the F26
+  arc re-attach check not reached (not refuted). Fixes
+  F32-F35 landed as patches 129-133, code-fixed with live
+  re-validation pending tranche 10; the F34 VLAN-tagged
+  limitation and the F33 dummy-route/linux-cp parts remain
+  unprobed. No parent item closes (21 remain); ED-02a.1/a.2
+  stay partial, the IKEv2 legs still missing.
 - **Phase 6 tranche 8 results reflected** (patch 128, open
   item ED-02): documentation only. The register and the
   compatibility matrix now record the tranche 8 LAN-NAT/QoS
