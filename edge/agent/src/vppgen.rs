@@ -298,6 +298,36 @@ pub fn nat44_identity_mapping_body(
     body.0
 }
 
+/// The address-only form of
+/// `nat44_add_del_identity_mapping` (F33): flags 8
+/// (`ADDR_ONLY`, as the pinned CLI's
+/// `nat44 add identity mapping <addr>` encodes it —
+/// read back from `nat44_identity_mapping_dump` on
+/// the extracted pinned 27.02), the mapped address,
+/// protocol 0 and port 0 (all protocols and ports),
+/// `sw_if_index` `~0` (no interface) and VRF 0. The
+/// by-interface shape above with a mapped address
+/// filled in is accepted by the API (retval 0) but
+/// inert — inbound traffic still drops as `no
+/// translation` — so the two shapes are not
+/// interchangeable; this exact encoding is the one
+/// the combined probe (plugin, rx route, NAT44
+/// in/out and pool) passed both directions with.
+/// Re-add answers -81 `VALUE_EXIST` and re-delete -6
+/// `NO_SUCH_ENTRY`, as the by-interface form does.
+pub fn nat44_identity_mapping_address_body(is_add: bool, address: [u8; 4]) -> Vec<u8> {
+    let mut body = BeWriter::default();
+    body.u8(is_add as u8);
+    body.u8(8); // flags: ADDR_ONLY
+    body.bytes(&address);
+    body.u8(0); // protocol: all
+    body.u16(0); // port: all
+    body.u32(u32::MAX); // sw_if_index: none
+    body.u32(0); // vrf_id
+    body.fixed_string("", 64);
+    body.0
+}
+
 // ----------------------------------------------------------------
 // VRRP.
 // ----------------------------------------------------------------
@@ -1778,6 +1808,28 @@ mod tests {
         expected.extend([0u8; 64]);
         assert_eq!(body, expected);
         assert_eq!(nat44_identity_mapping_body(false, 17, 4789, 3)[0], 0);
+    }
+
+    #[test]
+    fn nat44_identity_mapping_address_body_matches_the_probe() {
+        // {is_add 1, flags 8 ADDR_ONLY, ip 10.10.1.10,
+        // proto 0, port 0, sw_if_index ~0, vrf 0, empty
+        // tag[64]} (F33; the encoding read back from
+        // the pinned dump and passed both directions
+        // in the combined probe).
+        let body = nat44_identity_mapping_address_body(true, [10, 10, 1, 10]);
+        let mut expected = vec![1, 8];
+        expected.extend([10, 10, 1, 10]);
+        expected.push(0);
+        expected.extend(0u16.to_be_bytes());
+        expected.extend(u32::MAX.to_be_bytes());
+        expected.extend(0u32.to_be_bytes());
+        expected.extend([0u8; 64]);
+        assert_eq!(body, expected);
+        assert_eq!(
+            nat44_identity_mapping_address_body(false, [10, 10, 1, 10])[0],
+            0
+        );
     }
 
     #[test]

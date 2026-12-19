@@ -194,9 +194,14 @@
 //! plan drops is deleted whole instead of leaving an
 //! empty permit entry, and an absent-state answer on
 //! retraction is a named skip, never a wedge. The
-//! advertisement design itself (the Null0 route syncing
-//! as a FIB drop, NAT44 out2in without an identity
-//! mapping) is unchanged and still open.
+//! advertisement design itself was fixed separately
+//! (F33): the static points at a host dummy device
+//! with no linux-cp pair instead of `Null0`, so no
+//! blackhole syncs into the VPP FIB as a drop over
+//! the receive route, and each mapped address
+//! carries an address-only NAT44 identity mapping
+//! past out2in; a displaced pre-F33 plan's `Null0`
+//! line still retracts through the same negation.
 //!
 //! Af-packet discipline (ED-18a step 2): on the
 //! `vpp-dpdk-afpacket-wan` hybrid plane, WAN names
@@ -446,16 +451,30 @@ pub struct Nat44Mapping {
     pub local: String,
 }
 
-/// A parsed `nat44 identity-mapping <if> <proto> <port>`
-/// line: the tunnel-endpoint NAT44 bypass (F24).
+/// A parsed `nat44 identity-mapping ...` line, in one
+/// of its two shapes.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Nat44Identity {
-    /// The VPP interface name (the NAT WAN).
-    pub interface: String,
-    /// IP protocol number (17 for the VXLAN UDP port).
-    pub proto: u8,
-    /// The local port (0 for port-less protocols).
-    pub port: u16,
+pub enum Nat44Identity {
+    /// `nat44 identity-mapping <if> <proto> <port>`:
+    /// the tunnel-endpoint NAT44 bypass (F24), keyed
+    /// by the WAN interface's own address.
+    Interface {
+        /// The VPP interface name (the NAT WAN).
+        interface: String,
+        /// IP protocol number (17 for the VXLAN UDP
+        /// port).
+        proto: u8,
+        /// The local port (0 for port-less protocols).
+        port: u16,
+    },
+    /// `nat44 identity-mapping address <addr>`: the
+    /// LAN NAT mapped-address bypass (F33), keyed by
+    /// the mapped address itself, all protocols and
+    /// ports, on no particular interface.
+    Address {
+        /// The mapped IPv4 address.
+        address: String,
+    },
 }
 
 /// A parsed `ikev2 ...` line.
@@ -1300,13 +1319,26 @@ impl ProdVppApiOps {
 
     fn nat44_identity(&mut self, identity: &Nat44Identity, is_add: bool) -> Result<(), String> {
         self.reassert_nat44_enabled()?;
-        let sw_if_index = match self.if_index(&identity.interface) {
-            Ok(index) => index,
-            Err(_) if !is_add => return Ok(()),
-            Err(err) => return Err(err),
+        let body = match identity {
+            Nat44Identity::Interface {
+                interface,
+                proto,
+                port,
+            } => {
+                let sw_if_index = match self.if_index(interface) {
+                    Ok(index) => index,
+                    Err(_) if !is_add => return Ok(()),
+                    Err(err) => return Err(err),
+                };
+                vppgen::nat44_identity_mapping_body(is_add, *proto, *port, sw_if_index)
+            }
+            Nat44Identity::Address { address } => {
+                let addr: std::net::Ipv4Addr = address
+                    .parse()
+                    .map_err(|_| format!("nat44 identity-mapping address {address}: not IPv4"))?;
+                vppgen::nat44_identity_mapping_address_body(is_add, addr.octets())
+            }
         };
-        let body =
-            vppgen::nat44_identity_mapping_body(is_add, identity.proto, identity.port, sw_if_index);
         self.call_checked(
             "nat44_add_del_identity_mapping",
             if is_add {
@@ -2113,17 +2145,29 @@ impl VppApiOps for FakeVppApiOps {
     }
 
     fn nat44_identity_mapping(&mut self, identity: &Nat44Identity) -> Result<(), String> {
-        self.record(format!(
-            "nat44_identity_mapping {} proto={} port={}",
-            identity.interface, identity.proto, identity.port
-        ))
+        self.record(match identity {
+            Nat44Identity::Interface {
+                interface,
+                proto,
+                port,
+            } => format!("nat44_identity_mapping {interface} proto={proto} port={port}"),
+            Nat44Identity::Address { address } => {
+                format!("nat44_identity_mapping address {address}")
+            }
+        })
     }
 
     fn nat44_identity_mapping_delete(&mut self, identity: &Nat44Identity) -> Result<(), String> {
-        self.record(format!(
-            "nat44_identity_mapping_delete {} proto={} port={}",
-            identity.interface, identity.proto, identity.port
-        ))
+        self.record(match identity {
+            Nat44Identity::Interface {
+                interface,
+                proto,
+                port,
+            } => format!("nat44_identity_mapping_delete {interface} proto={proto} port={port}"),
+            Nat44Identity::Address { address } => {
+                format!("nat44_identity_mapping_delete address {address}")
+            }
+        })
     }
 
     fn ikev2(&mut self, op: &Ikev2Op) -> Result<(), String> {
@@ -2791,6 +2835,15 @@ fn parse_api_line(line: &str) -> Result<ApiOp, String> {
         ["nat44", "interface", "address", interface] => {
             Ok(ApiOp::NatInterfaceAddress(interface.to_string()))
         }
+        ["nat44", "identity-mapping", "address", address] => {
+            // Validate here so a malformed mapped
+            // address fails the plan line, not the
+            // binary-API encoding.
+            address.parse::<std::net::Ipv4Addr>().map_err(|_| err())?;
+            Ok(ApiOp::NatIdentity(Nat44Identity::Address {
+                address: address.to_string(),
+            }))
+        }
         ["nat44", "identity-mapping", interface, proto, port] => {
             let proto = match *proto {
                 "udp" => 17,
@@ -2799,7 +2852,7 @@ fn parse_api_line(line: &str) -> Result<ApiOp, String> {
                 "esp" => 50,
                 _ => return Err(err()),
             };
-            Ok(ApiOp::NatIdentity(Nat44Identity {
+            Ok(ApiOp::NatIdentity(Nat44Identity::Interface {
                 interface: interface.to_string(),
                 proto,
                 port: port.parse().map_err(|_| err())?,
@@ -7521,6 +7574,49 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("-81"), "{err}");
         assert!(err.contains("VALUE_EXIST"), "{err}");
+    }
+
+    #[test]
+    fn nat44_identity_address_reapply_and_retract_are_idempotent() {
+        // F33: the address-only identity mapping's
+        // second apply answers -81 and its repeated
+        // retract -6 on the pinned VPP (combined
+        // probe); both are the desired state, not
+        // errors. The fake also checks the encoding
+        // shape: flags 8, mapped address, proto/port
+        // 0, sw_if_index ~0, VRF 0 — the by-interface
+        // shape with the address filled in is inert
+        // on the real dataplane.
+        use crate::vppapi::test_support::{FakeAction, FakeVpp};
+        let fake = FakeVpp::start(
+            &[
+                "nat44_ed_plugin_enable_disable",
+                "nat44_add_del_identity_mapping",
+            ],
+            move |name, body| match name {
+                "nat44_add_del_identity_mapping" => {
+                    let shape_ok = body.len() == 81
+                        && body[1] == 8
+                        && body[2..6] == [10, 10, 1, 10]
+                        && body[6] == 0
+                        && body[7..9] == [0, 0]
+                        && body[9..13] == u32::MAX.to_be_bytes()
+                        && body[13..17] == [0, 0, 0, 0];
+                    if !shape_ok {
+                        return FakeAction::Retval(-123);
+                    }
+                    FakeAction::Retval(if body[0] == 1 { -81 } else { -6 })
+                }
+                _ => FakeAction::Retval(0),
+            },
+        );
+        let identity = Nat44Identity::Address {
+            address: "10.10.1.10".into(),
+        };
+        let mut ops = ProdVppApiOps::new(fake.path.clone());
+        // Second apply and repeated retract.
+        ops.nat44_identity_mapping(&identity).unwrap();
+        ops.nat44_identity_mapping_delete(&identity).unwrap();
     }
     use serde_json::json;
     use std::sync::{Arc, Mutex};

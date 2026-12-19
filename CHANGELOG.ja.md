@@ -554,6 +554,48 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Fixed
 
+- **LAN NAT 広告が自身のマッピング prefix を
+  ブラックホールしなくなり、内向き開始が NAT44 を
+  通るようになった**（agent、パッチ133、Phase 6
+  第9弾発見 F33 の (a)(b)。撤回部分はパッチ130）：
+  マッピング prefix の FRR 静的経路は `Null0` を
+  指しており、linux-cp がそれを VPP FIB へ drop
+  経路として同期して LAN NAT loopback の受信経路を
+  上書きしていました（P6-06b：双方向100%ロス）。
+  ブラックホールを手動で外しても、内向き開始は
+  identity mapping が無いため NAT44 out2in で
+  `no translation` として落ちていました。原典
+  agent が `Null0` を使えたのは linux-cp が無かった
+  ためで、1:1 アクションも NAT44 自身のものだった
+  ので out2in はマッピングを知っていました。静的
+  経路は専用のホスト dummy デバイスを指すように
+  なりました（`ip route <prefix> fw-lannat0`。
+  ホストコマンドで FRR セクションより前に作成し、
+  その否定の後に撤回）。prefix は既存の
+  ACL/route-map 再配布のために FRR RIB に残り、
+  linux-cp ペアの無いデバイスは同期の通り道を
+  与えないため、受信経路が唯一の FIB 経路のままに
+  なります。WAN が out feature を持つ場合は、
+  マッピングアドレス毎に address-only の NAT44
+  identity mapping（flags 8、全プロトコル／ポート）
+  も張ります。/24 より広いマッピング prefix は、
+  内向き開始が壊れたままになる代わりに名指しで
+  拒否します。検証は抽出済みピン留め VPP 27.02 への
+  複合プローブ（lannat プラグイン、rx 経路、NAT44
+  in/out とプール、identity mapping、パケット注入）
+  まで：内向き UDP/ICMP 開始と外向きの両方が
+  マッピング送信元を保って通り、再追加は -81、
+  再削除は -6、撤回でルール前の挙動に戻ります。
+  アドレスを埋めた by-interface 形式は無効である
+  ことを実測したため、符号化は address-only 形式
+  です。FRR/linux-cp 側はローカルでプローブでき
+  ません（抽出ツリーの linux_cp プラグインは
+  libnl 欠落でロード不可）。FRR が dummy デバイス
+  静的経路をインストールし linux-cp が FIB に
+  入れないことは、P6-06b が到達しなかった F26 arc
+  再 attach 確認と併せて第10弾の実機再検証です。
+  P6-06b はそれまで FAIL のままで、子項目合格は
+  記録しません。
 - **AF-XDP QoS 分類がパケットに一致するようになった**
   （agent、パッチ132、Phase 6 第9弾発見 F34）：
   apply は成功し policer/classify 状態も両 arc の

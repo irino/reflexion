@@ -588,6 +588,51 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **LAN NAT advertisement no longer blackholes its
+  own mapped prefixes, and inbound initiation passes
+  NAT44** (agent, patch 133, Phase 6 tranche-9
+  finding F33 parts (a) and (b); the retract half
+  was patch 130): the mapped-prefix FRR static
+  pointed at `Null0`, which linux-cp synced into
+  the VPP FIB as a drop path overriding the LAN NAT
+  loopback receive route (P6-06b: both directions
+  100% loss), and with the blackhole removed by
+  hand inbound initiation still died in NAT44
+  out2in (`no translation`) for want of an identity
+  mapping. The original agent could use `Null0`
+  because it had no linux-cp; its 1:1 actions were
+  also NAT44's own, so out2in knew the mappings.
+  The static now points at a dedicated host dummy
+  device (`ip route <prefix> fw-lannat0`, created
+  by host commands before the FRR section and
+  retracted after its negation): the prefix stays
+  in the FRR RIB for the existing ACL/route-map
+  redistribution, while a device with no linux-cp
+  pair gives linux-cp nothing to sync through, so
+  the receive route stays the only FIB path. Each
+  mapped address also gets an address-only NAT44
+  identity mapping (flags 8, all protocols/ports)
+  whenever a WAN carries the out feature; a mapped
+  prefix wider than /24 is refused by name instead
+  of silently leaving inbound initiation broken.
+  Verified by a combined probe on the extracted
+  pinned VPP 27.02 (lannat plugin, rx route, NAT44
+  in/out and pool, identity mapping, packet
+  injection): inbound UDP/ICMP initiation and
+  outbound both pass with the mapped source intact,
+  re-add answers -81 and re-delete -6, and retract
+  restores the pre-rule behaviour; the by-interface
+  identity shape with the address filled in was
+  measured inert, which is why the encoding is the
+  address-only form. The FRR/linux-cp half cannot
+  be probed locally (the extracted linux_cp plugin
+  does not load here, libnl missing), so whether
+  FRR installs the dummy-device static and
+  linux-cp leaves it out of the FIB is tranche-10
+  live re-validation, together with the F26 arc
+  re-attach check P6-06b never reached; P6-06b
+  stays FAIL until then, no sub-entry pass is
+  recorded.
 - **AF-XDP QoS classification now matches packets**
   (agent, patch 132, Phase 6 tranche-9 finding
   F34): apply succeeded and the policer/classify

@@ -766,7 +766,44 @@ limitation. Verified by the pinned probe and
 agent encoding/layout tests; live re-validation
 is tranche 10. P6-07b stays FAIL until then. No
 sub-entry pass is recorded; count stays 21
-parents.
+parents. Patch 133 (2026-12-18) fixed F33 (a) and
+(b) in code, closing the F32–F35 queue: the LAN
+NAT mapped-prefix advertisement no longer points
+its FRR static at `Null0` — the original could,
+having no linux-cp, but here linux-cp synced the
+blackhole into the VPP FIB as a drop path
+overriding the loopback receive route (tranche 9
+P6-06b, both directions 100% loss) — it points at
+a dedicated host dummy device (`fw-lannat0`, no
+linux-cp pair, created by host commands before
+the FRR section, retracted after its negation),
+so the prefix stays in the FRR RIB for the
+existing ACL/route-map redistribution while the
+receive route stays the only FIB path; and each
+mapped address carries an address-only NAT44
+identity mapping (flags 8, all protocols/ports)
+whenever a WAN has the out feature, so inbound
+initiation passes out2in instead of dropping as
+`no translation` (the original's 1:1 actions were
+NAT44's own; reflexion's plugin is separate, so
+the identity mapping is the bridge, and a mapped
+prefix wider than /24 is refused by name).
+Verified by a combined probe on the extracted
+pinned VPP 27.02 (plugin, rx route, NAT44 in/out
+and pool, identity, packet injection both
+directions including inbound initiation, repeated
+apply, retract and repeated retract; the
+by-interface identity shape with the address
+filled in measured inert) and agent tests. The
+FRR/linux-cp half is not locally probeable (the
+extracted linux_cp plugin does not load here,
+libnl missing): FRR installing the dummy-device
+static and linux-cp leaving it out of the FIB,
+plus the F26 arc re-attach check P6-06b never
+reached, are tranche-10 live re-validation.
+P6-06b stays FAIL until then; ED-02a.2's LAN-NAT
+leg is not passed. No sub-entry pass is recorded;
+count stays 21 parents.
 
 ---
 

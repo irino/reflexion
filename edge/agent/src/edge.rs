@@ -833,6 +833,27 @@ struct Tunnel {
 /// a live edge in Phase 6.
 const FRR_NAME_PREFIX: &str = "flexiwan";
 
+/// The host dummy device the LAN NAT mapped-prefix
+/// FRR statics point at (F33): a kernel device with no
+/// linux-cp pair, so the static route exists in the
+/// FRR RIB for redistribution while linux-cp has no
+/// interface to sync it through into the VPP FIB,
+/// where the receive route on the LAN NAT loopback
+/// stays the only path. The name stays inside the
+/// kernel's 15-byte interface-name limit.
+const LAN_NAT_DUMMY: &str = "fw-lannat0";
+
+/// The most mapped addresses one LAN NAT prefix may
+/// expand to for NAT44 identity mappings (F33): the
+/// mapping is per address (the original's NAT44 1:1
+/// ACL actions were prefix-native; reflexion's own
+/// plugin is not NAT44, so identity mappings are the
+/// bridge), and a /24 is the widest prefix that stays
+/// a bounded plan section. Wider mapped prefixes are
+/// refused by name instead of silently leaving
+/// inbound initiation to die in out2in.
+const LAN_NAT_IDENTITY_MAX: u32 = 256;
+
 /// One zebra-rs OSPF area interface entry.
 struct ZebraOspfIface {
     if_name: String,
@@ -1004,6 +1025,9 @@ struct Translator {
     /// route per prefix, however many rules share it
     /// (F27).
     lan_nat_prefixes: Vec<String>,
+    /// The LAN NAT advertisement dummy device has been
+    /// created in the plan (F33).
+    lan_nat_dummy_done: bool,
     /// The NAT44 interface feature lines have been emitted.
     nat_feature_done: bool,
     /// The nftables table has been created in the plan.
@@ -1169,6 +1193,7 @@ impl Default for Translator {
             lan_nat_loopback_done: false,
             lan_nat_loopback_name: None,
             lan_nat_prefixes: Vec::new(),
+            lan_nat_dummy_done: false,
             nat_feature_done: false,
             nft_table_done: false,
             nft_nat_done: false,
@@ -4816,19 +4841,41 @@ impl Translator {
     /// VPP: the packet re-enters ip4-input on the
     /// loopback, the return match fires, and no static
     /// neighbor or glean adjacency is involved), plus,
-    /// on the FRR plane, the original's static
-    /// `ip route <prefix> Null0` with the prefix in the
-    /// `flexiwan-redist-lan-nat-acl` access-list, so the
-    /// routing protocols redistribute it (the route-map
-    /// and the OSPF/BGP redistribution lines are rendered
-    /// in `finish` / `add_routing_bgp`). Only the source
-    /// action prefixes are advertised, exactly as the
-    /// original collects its SNAT prefixes; the
-    /// destination half needs no route (its match is
-    /// translated before lookup). zebra-rs has no
-    /// Null/blackhole static form in this rendering, so
-    /// on that plane the VPP route stands alone and the
-    /// missing advertisement is noted, never silent.
+    /// on the FRR plane, a static route with the prefix
+    /// in the `flexiwan-redist-lan-nat-acl` access-list,
+    /// so the routing protocols redistribute it (the
+    /// route-map and the OSPF/BGP redistribution lines
+    /// are rendered in `finish` / `add_routing_bgp`).
+    /// The static points at a dedicated host dummy
+    /// device (`ip route <prefix> fw-lannat0`), not at
+    /// the original's `Null0` (F33): the original had
+    /// no linux-cp, so its kernel blackhole never
+    /// reached the VPP FIB, but here linux-cp syncs a
+    /// blackhole route in as a FIB drop path that
+    /// overrides the receive route (tranche 9 P6-06b:
+    /// both directions 100% loss). A route whose
+    /// device has no linux-cp pair gives linux-cp
+    /// nothing to sync through, so the FRR RIB carries
+    /// the prefix for redistribution while the VPP
+    /// receive route stays the only FIB path; the
+    /// dummy is created by host commands, which run
+    /// before the FRR section, and retracted after the
+    /// FRR negation. Only the source action prefixes
+    /// are advertised, exactly as the original collects
+    /// its SNAT prefixes; the destination half needs no
+    /// route (its match is translated before lookup).
+    /// zebra-rs has no equivalent static form in this
+    /// rendering, so on that plane the VPP route stands
+    /// alone and the missing advertisement is noted,
+    /// never silent.
+    ///
+    /// Inbound initiation to a mapped address also has
+    /// to survive the WAN's NAT44 out2in feature, which
+    /// drops it as untranslated before the FIB lookup
+    /// ever reaches the receive route (F33, the F24
+    /// shape): `finish` emits an address-only NAT44
+    /// identity mapping per mapped address whenever a
+    /// WAN carries the out feature.
     fn add_lan_nat_policy(
         &mut self,
         params: &Value,
@@ -4860,7 +4907,7 @@ impl Translator {
             self.lan_nat_loopback_name = Some(name);
             if self.plane == ControlPlane::ZebraRs {
                 self.notes.push(
-                    "add-lan-nat-policy: the mapped prefixes are routed into the VPP FIB via the LAN NAT loopback, but zebra-rs has no Null/blackhole static form in this rendering, so they are not advertised to routing peers on this plane"
+                    "add-lan-nat-policy: the mapped prefixes are routed into the VPP FIB via the LAN NAT loopback, but zebra-rs has no dummy-device static form in this rendering, so they are not advertised to routing peers on this plane"
                         .to_string(),
                 );
             }
@@ -4892,10 +4939,17 @@ impl Translator {
                     entry.src_action
                 ));
                 if self.plane == ControlPlane::Frr {
+                    if !self.lan_nat_dummy_done {
+                        self.lan_nat_dummy_done = true;
+                        self.host_commands
+                            .push(format!("ip link add {LAN_NAT_DUMMY} type dummy"));
+                        self.host_commands
+                            .push(format!("ip link set dev {LAN_NAT_DUMMY} up"));
+                    }
                     self.frr_routes.push(StaticRoute {
                         prefix: entry.src_action.clone(),
                         via: String::new(),
-                        host: Some("Null0".to_string()),
+                        host: Some(LAN_NAT_DUMMY.to_string()),
                         tunnel_ref: None,
                         remove: false,
                     });
@@ -7534,6 +7588,49 @@ impl Translator {
                     }
                 }
             }
+            // LAN NAT mapped-address identity mappings
+            // (F33): inbound initiation to a mapped
+            // address arrives on a NAT WAN, where the
+            // NAT44 out2in feature drops it as
+            // untranslated (`nat44-ed-out2in-slowpath
+            // no translation`) before the FIB lookup
+            // reaches the LAN NAT loopback receive route
+            // — tranche 9's P6-06b failure once the
+            // blackhole route was removed by hand, the
+            // F24 shape. The original needed none: its
+            // 1:1 actions were NAT44's own, so out2in
+            // knew the mappings; reflexion's plugin is
+            // separate, so an address-only identity
+            // mapping per mapped address is the bridge
+            // (probe-verified on the extracted pinned
+            // 27.02 with the combined set: plugin, rx
+            // route, NAT44 in/out and pool, identity —
+            // inbound UDP/ICMP initiation and outbound
+            // both pass with the mapped source intact,
+            // re-add -81, re-delete -6). The mapping is
+            // address-only, not per interface, so one
+            // line per address covers every NAT WAN;
+            // with no WAN carrying the out feature there
+            // is no out2in to bypass and none is
+            // emitted. A mapped prefix wider than
+            // LAN_NAT_IDENTITY_MAX addresses is refused
+            // by name rather than silently leaving
+            // inbound initiation broken.
+            let nat_out = self.ifaces.iter().any(|iface| {
+                iface.iface_type == "WAN"
+                    && !iface.kernel_owned
+                    && (iface.wan_nat_enabled || self.nat_feature_done)
+            });
+            if nat_out {
+                for prefix in &self.lan_nat_prefixes {
+                    for addr in lan_nat_identity_addresses(prefix)? {
+                        let line = format!("nat44 identity-mapping address {addr}");
+                        if !vpp_api.contains(&line) {
+                            vpp_api.push(line);
+                        }
+                    }
+                }
+            }
         }
         if self.dataplane == DataPlane::Cradle {
             if self.plane == ControlPlane::ZebraRs {
@@ -7644,8 +7741,8 @@ impl Translator {
             // ACL accumulates the mapped prefixes, the
             // route-map matches it, and the OSPF block
             // below (and the BGP address-family, rendered
-            // in add_routing_bgp) redistribute the Null0
-            // statics through it.
+            // in add_routing_bgp) redistribute the dummy-device
+            // statics through it (F33).
             for prefix in &self.lan_nat_prefixes {
                 frr_config.push(format!(
                     "access-list {FRR_NAME_PREFIX}-redist-lan-nat-acl permit {prefix}"
@@ -7673,7 +7770,7 @@ impl Translator {
             frr_config.push("router ospf".to_string());
             if self.redistribute_static {
                 // The plain form already redistributes
-                // every static, the LAN NAT Null0 routes
+                // every static, the LAN NAT dummy-device routes
                 // included; a second route-map form would
                 // replace it in FRR and narrow the
                 // add-route redistribution (F27).
@@ -8902,6 +8999,40 @@ fn lan_nat_prefix_eq(a: &str, b: &str) -> bool {
         (Some(left), Some(right)) => left == right,
         _ => a == b,
     }
+}
+
+/// Every address of a LAN NAT mapped prefix, for the
+/// per-address NAT44 identity mappings `finish` emits
+/// (F33). The network and broadcast addresses are
+/// included: the plugin translates by prefix offset,
+/// so they are mapped addresses like any other, and
+/// an identity mapping for one nobody sends to is
+/// inert. A prefix wider than
+/// [`LAN_NAT_IDENTITY_MAX`] addresses, or one that
+/// does not parse as IPv4, is an error naming it —
+/// the identity mapping is what lets inbound
+/// initiation past NAT44 out2in, so degrading
+/// silently would leave it dropped.
+fn lan_nat_identity_addresses(prefix: &str) -> Result<Vec<String>, EdgeError> {
+    let (addr, len) = match prefix.split_once('/') {
+        Some((addr, len)) => (addr, len.parse::<u8>().ok()),
+        None => (prefix, Some(32)),
+    };
+    let (Ok(addr), Some(len)) = (addr.parse::<std::net::Ipv4Addr>(), len) else {
+        return Err(EdgeError::Invalid(format!(
+            "add-lan-nat-policy: mapped prefix {prefix} is not an IPv4 prefix; its NAT44 identity mappings cannot be rendered"
+        )));
+    };
+    if !(24..=32).contains(&len) {
+        return Err(EdgeError::Invalid(format!(
+            "add-lan-nat-policy: mapped prefix {prefix} spans more than {LAN_NAT_IDENTITY_MAX} addresses; NAT44 identity mappings are per address, so split it into prefixes of /24 or narrower for inbound initiation to pass NAT44 out2in"
+        )));
+    }
+    let count = 1u32 << (32 - len);
+    let base = u32::from(addr) & (!0u32 << (32 - len));
+    Ok((0..count)
+        .map(|offset| std::net::Ipv4Addr::from(base + offset).to_string())
+        .collect())
 }
 
 /// A port field in either wire form: the fork backend
@@ -10226,9 +10357,16 @@ mod tests {
                 "ip route add 100.64.0.0/24 via rx-ip4 loop0",
             ]
         );
-        // F27: the FRR advertisement — Null0 static,
-        // redistribution ACL and route-map, OSPF
-        // redistribution through the route-map.
+        // F27/F33: the FRR advertisement — a static
+        // route via the dedicated dummy device (never
+        // Null0: linux-cp would sync the blackhole
+        // into the VPP FIB as a drop overriding the
+        // receive route), redistribution ACL and
+        // route-map, OSPF redistribution through the
+        // route-map. The dummy is a host device with
+        // no linux-cp pair, created before the FRR
+        // section runs. No NAT WAN in this set, so no
+        // identity mappings either.
         assert_eq!(
             plan.frr_config,
             vec![
@@ -10240,7 +10378,7 @@ mod tests {
                 "router ospf",
                 " redistribute static route-map flexiwan-redist-lan-nat-rm",
                 "!",
-                "ip route 100.64.0.0/24 Null0",
+                "ip route 100.64.0.0/24 fw-lannat0",
                 "!",
             ]
         );
@@ -10252,6 +10390,89 @@ mod tests {
             "{:?}",
             plan.notes
         );
+        assert_eq!(
+            plan.host_commands,
+            vec![
+                "ip link add fw-lannat0 type dummy",
+                "ip link set dev fw-lannat0 up",
+            ]
+        );
+        assert!(
+            !plan
+                .vpp_api
+                .iter()
+                .any(|line| line.starts_with("nat44 identity-mapping")),
+            "{:?}",
+            plan.vpp_api
+        );
+    }
+
+    #[test]
+    fn lan_nat_mapped_addresses_get_identity_mappings_on_nat_wans() {
+        // F33: with a NAT WAN (out2in feature present),
+        // every mapped address gets an address-only
+        // identity mapping so inbound initiation passes
+        // out2in to the receive route; without NAT on
+        // the WAN none is emitted; a mapped prefix
+        // wider than /24 is refused by name.
+        let policy = |action: &str| {
+            json!({"entity": "agent", "message": "add-lan-nat-policy", "params": {
+                "nat44-1to1": [{
+                    "source": {
+                        "interface": "pci:0000:00:09.0",
+                        "match": "192.168.50.10/32", "action": action
+                    }
+                }]
+            }})
+        };
+        let requests = vec![lan_interface(), wan_interface(), policy("10.10.1.10/32")];
+        let plan = translate(&requests, &names()).unwrap();
+        let identity: Vec<&String> = plan
+            .vpp_api
+            .iter()
+            .filter(|line| line.starts_with("nat44 identity-mapping"))
+            .collect();
+        assert_eq!(identity, vec!["nat44 identity-mapping address 10.10.1.10"]);
+        assert!(plan
+            .frr_config
+            .contains(&"ip route 10.10.1.10/32 fw-lannat0".to_string()));
+
+        // A /30 expands to its four addresses.
+        let requests = vec![lan_interface(), wan_interface(), policy("10.10.1.8/30")];
+        let plan = translate(&requests, &names()).unwrap();
+        let identity: Vec<&String> = plan
+            .vpp_api
+            .iter()
+            .filter(|line| line.starts_with("nat44 identity-mapping address"))
+            .collect();
+        assert_eq!(
+            identity,
+            vec![
+                "nat44 identity-mapping address 10.10.1.8",
+                "nat44 identity-mapping address 10.10.1.9",
+                "nat44 identity-mapping address 10.10.1.10",
+                "nat44 identity-mapping address 10.10.1.11",
+            ]
+        );
+
+        // No NAT on the WAN: no out2in, no identity.
+        let mut no_nat_wan = wan_interface();
+        no_nat_wan["params"]["wanNatEnabled"] = json!(false);
+        let requests = vec![lan_interface(), no_nat_wan, policy("10.10.1.10/32")];
+        let plan = translate(&requests, &names()).unwrap();
+        assert!(
+            !plan
+                .vpp_api
+                .iter()
+                .any(|line| line.starts_with("nat44 identity-mapping")),
+            "{:?}",
+            plan.vpp_api
+        );
+
+        // Wider than /24 with a NAT WAN: refused, named.
+        let requests = vec![lan_interface(), wan_interface(), policy("10.10.0.0/16")];
+        let err = translate(&requests, &names()).unwrap_err();
+        assert!(err.to_string().contains("10.10.0.0/16"), "{err}");
     }
 
     #[test]
@@ -10279,9 +10500,13 @@ mod tests {
             lines.iter().filter(|line| line.contains(needle)).count()
         };
         assert_eq!(count(&plan.vpp_cli, "ip route add 100.64.0.0/24"), 1);
-        assert_eq!(count(&plan.frr_config, "ip route 100.64.0.0/24 Null0"), 1);
+        assert_eq!(
+            count(&plan.frr_config, "ip route 100.64.0.0/24 fw-lannat0"),
+            1
+        );
         assert_eq!(count(&plan.frr_config, "access-list"), 1);
         assert_eq!(count(&plan.vpp_cli, "create loopback"), 1);
+        assert_eq!(count(&plan.host_commands, "ip link add fw-lannat0"), 1);
 
         // zebra-rs: the VPP receive route stands, the
         // missing peer advertisement is noted, and no
@@ -10289,6 +10514,7 @@ mod tests {
         let plan = translate_with_plane(&requests, &names(), ControlPlane::ZebraRs).unwrap();
         assert_eq!(count(&plan.vpp_cli, "ip route add 100.64.0.0/24"), 1);
         assert!(plan.frr_config.is_empty(), "{:?}", plan.frr_config);
+        assert_eq!(count(&plan.host_commands, "fw-lannat0"), 0);
         assert!(
             plan.notes
                 .iter()
@@ -12708,7 +12934,7 @@ mod tests {
             .contains(&"ip route add 10.10.1.10/32 via rx-ip4 loop0".to_string()));
         assert!(plan
             .frr_config
-            .contains(&"ip route 10.10.1.10/32 Null0".to_string()));
+            .contains(&"ip route 10.10.1.10/32 fw-lannat0".to_string()));
     }
 
     #[test]
