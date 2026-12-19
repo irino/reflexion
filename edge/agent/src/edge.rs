@@ -2953,10 +2953,7 @@ impl Translator {
                             (Some(start), None) => line.push_str(&format!(" addr {start}-{start}")),
                             _ => {}
                         }
-                        match (
-                            ts.get("start-port").and_then(Value::as_u64),
-                            ts.get("end-port").and_then(Value::as_u64),
-                        ) {
+                        match (port_field(ts, "start-port"), port_field(ts, "end-port")) {
                             (Some(first), Some(last)) => {
                                 line.push_str(&format!(" port {first}-{last}"))
                             }
@@ -2973,7 +2970,7 @@ impl Translator {
                             if let Some(value) = spec.get("crypto-alg").and_then(Value::as_str) {
                                 line.push_str(&format!(" crypto {value}"));
                             }
-                            if let Some(value) = spec.get("integr-alg").and_then(Value::as_str) {
+                            if let Some(value) = ikev2_integ_alg(spec) {
                                 line.push_str(&format!(" integ {value}"));
                             }
                             if kind == "ike-proposal" {
@@ -7917,6 +7914,24 @@ fn swanctl_encryption(
     }
 }
 
+/// The integrity algorithm named by one IKEv2 proposal
+/// spec. The canonical field is `integ-alg` — the
+/// original backend's and agent's spelling for the
+/// ike/esp specs (the static-IPsec SA objects are the
+/// ones spelled `integr-alg`/`integr-key`). The agent
+/// used to read only `integr-alg` here, so every
+/// backend-generated IKEv2 tunnel failed apply with a
+/// missing integrity algorithm (Phase 6 tranche 11,
+/// finding F40). The legacy spelling stays accepted so
+/// saved documents written against the old reader keep
+/// applying; syncgen emits the canonical form.
+fn ikev2_integ_alg(spec: &Value) -> Option<&str> {
+    spec.get("integ-alg")
+        .or_else(|| spec.get("integr-alg"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+}
+
 /// The strongSwan integrity token for one proposal
 /// spec: `None` for an AEAD cipher (the integrity is
 /// the cipher's own) and an error where the model
@@ -7929,17 +7944,14 @@ fn swanctl_integrity(
     tunnel_id: u64,
     kind: &str,
 ) -> Result<Option<String>, EdgeError> {
-    let name = spec
-        .get("integr-alg")
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty());
+    let name = ikev2_integ_alg(spec);
     match name {
         None | Some("none") if aead => Ok(None),
         None => Err(EdgeError::Invalid(format!(
-            "add-tunnel {tunnel_id}: ikev2 {kind} proposal without an integr-alg for a non-AEAD cipher"
+            "add-tunnel {tunnel_id}: ikev2 {kind} proposal without an integ-alg for a non-AEAD cipher"
         ))),
         Some("none") => Err(EdgeError::Invalid(format!(
-            "add-tunnel {tunnel_id}: ikev2 {kind} proposal with integr-alg `none` for a non-AEAD cipher has no strongSwan mapping"
+            "add-tunnel {tunnel_id}: ikev2 {kind} proposal with integ-alg `none` for a non-AEAD cipher has no strongSwan mapping"
         ))),
         Some("sha1-96") => Ok(Some("sha1".to_string())),
         Some("md5-96") => Ok(Some("md5".to_string())),
@@ -7949,7 +7961,7 @@ fn swanctl_integrity(
         Some("aes-xcbc-96") => Ok(Some("aesxcbc".to_string())),
         Some("cmac-96") => Ok(Some("aescmac".to_string())),
         Some(other) => Err(EdgeError::Invalid(format!(
-            "add-tunnel {tunnel_id}: ikev2 integr-alg {other} has no strongSwan mapping"
+            "add-tunnel {tunnel_id}: ikev2 integ-alg {other} has no strongSwan mapping"
         ))),
     }
 }
@@ -8058,8 +8070,13 @@ fn swanctl_traffic_selector(
         Some(Value::Number(number)) if number.as_u64() != Some(0) => Some(number.to_string()),
         _ => None,
     };
-    let first_port = ts.get("start-port").and_then(Value::as_u64).unwrap_or(0);
-    let last_port = ts.get("end-port").and_then(Value::as_u64).unwrap_or(65535);
+    // The stored peer model carries the TS ports as
+    // strings (the original's schema), and syncgen
+    // passes them through verbatim; reading only JSON
+    // numbers silently widened every selector to the
+    // full port range (F40 audit, same class).
+    let first_port = port_field(ts, "start-port").unwrap_or(0);
+    let last_port = port_field(ts, "end-port").unwrap_or(65535);
     let mut bracket_done = false;
     if first_port != 0 || last_port != 65535 {
         if first_port == last_port {
@@ -9496,8 +9513,8 @@ mod tests {
         tunnel["params"]["ikev2"] = json!({
             "psk": "shared-secret", "role": "initiator",
             "local-device-id": "edge-a", "remote-device-id": "edge-b",
-            "ike": {"crypto-alg": "aes-cbc-128", "integr-alg": "sha1-96", "dh-group": "modp2048"},
-            "esp": {"crypto-alg": "aes-cbc-128", "integr-alg": "sha1-96"},
+            "ike": {"crypto-alg": "aes-cbc-128", "integ-alg": "sha1-96", "dh-group": "modp2048"},
+            "esp": {"crypto-alg": "aes-cbc-128", "integ-alg": "sha1-96"},
             "pfs": true, "lifetime": 3600, "ike_lifetime": 86400
         });
         let requests = vec![
@@ -9563,8 +9580,8 @@ mod tests {
         let tunnel = ikev2_kernel_tunnel(json!({
             "psk": "shared-secret", "role": "initiator",
             "local-device-id": "edge-a", "remote-device-id": "edge-b",
-            "ike": {"crypto-alg": "aes-cbc-128", "integr-alg": "sha1-96", "dh-group": "modp2048"},
-            "esp": {"crypto-alg": "aes-cbc-128", "integr-alg": "sha1-96"},
+            "ike": {"crypto-alg": "aes-cbc-128", "integ-alg": "sha1-96", "dh-group": "modp2048"},
+            "esp": {"crypto-alg": "aes-cbc-128", "integ-alg": "sha1-96"},
             "pfs": true, "lifetime": 3600, "ike_lifetime": 86400
         }));
         let plan = translate_with_options(
@@ -9702,7 +9719,7 @@ mod tests {
         let tunnel = ikev2_kernel_tunnel(json!({
             "psk": "shared-secret", "role": "initiator",
             "remote-device-id": "edge-b",
-            "esp": {"crypto-alg": "aes-cbc", "integr-alg": "sha1-96", "key-size": 256},
+            "esp": {"crypto-alg": "aes-cbc", "integ-alg": "sha1-96", "key-size": 256},
             "pfs": true,
             "local-ts": {"start-addr": "10.0.0.0", "end-addr": "10.0.0.255",
                 "protocol": "tcp", "start-port": 8000, "end-port": 8010}
@@ -9743,12 +9760,92 @@ mod tests {
     }
 
     #[test]
+    fn kernel_ikev2_accepts_the_syncgen_peer_shape() {
+        // F40: the exact document backend syncgen emits
+        // for a peer IKEv2 tunnel (the original backend's
+        // shape): `integ-alg` in the ike/esp specs, TS
+        // ports as strings, id types alongside the ids.
+        // The agent used to read `integr-alg` and numeric
+        // ports only, so this failed apply outright (and
+        // would have widened the selectors silently).
+        let tunnel = ikev2_kernel_tunnel(json!({
+            "role": "initiator", "mode": "psk", "psk": "shared-secret",
+            "local-device-id-type": "fqdn", "local-device-id": "edge-a",
+            "remote-device-id-type": "fqdn", "remote-device-id": "edge-b",
+            "lifetime": 3600, "ike_lifetime": 28800, "pfs": true,
+            "ike": {"crypto-alg": "aes-cbc", "integ-alg": "hmac-sha2-256-128",
+                    "dh-group": "modp-2048", "key-size": 256},
+            "esp": {"crypto-alg": "aes-cbc", "integ-alg": "hmac-sha2-256-128",
+                    "dh-group": "", "key-size": 256},
+            "local-ts": {"protocol": "tcp", "start-port": "8443", "end-port": "8443",
+                         "start-addr": "10.0.0.0", "end-addr": "10.0.0.0"},
+            "remote-ts": {"protocol": "any", "start-port": "0", "end-port": "65535",
+                          "start-addr": "0.0.0.0", "end-addr": "255.255.255.255"}
+        }));
+        let plan = translate_with_options(
+            &[tunnel],
+            &names(),
+            ControlPlane::ZebraRs,
+            DataPlane::Kernel,
+        )
+        .unwrap();
+        let conf = &plan.host_files[0];
+        assert!(
+            conf.content.contains("proposals = aes256-sha256-modp2048"),
+            "{}",
+            conf.content
+        );
+        // PFS falls back to the ike DH group (the esp
+        // spec's is empty in the peer shape).
+        assert!(
+            conf.content
+                .contains("esp_proposals = aes256-sha256-modp2048"),
+            "{}",
+            conf.content
+        );
+        assert!(
+            conf.content.contains("local_ts = 10.0.0.0/32[tcp/8443]"),
+            "{}",
+            conf.content
+        );
+        assert!(
+            conf.content.contains("remote_ts = 0.0.0.0/0"),
+            "{}",
+            conf.content
+        );
+        // The legacy `integr-alg` spelling (saved
+        // documents written against the old reader)
+        // still applies.
+        let tunnel = ikev2_kernel_tunnel(json!({
+            "psk": "shared-secret", "role": "initiator",
+            "remote-device-id": "edge-b",
+            "ike": {"crypto-alg": "aes-cbc-128", "integr-alg": "sha1-96",
+                    "dh-group": "modp2048"},
+            "esp": {"crypto-alg": "aes-cbc-128", "integr-alg": "sha1-96"}
+        }));
+        let plan = translate_with_options(
+            &[tunnel],
+            &names(),
+            ControlPlane::ZebraRs,
+            DataPlane::Kernel,
+        )
+        .unwrap();
+        assert!(
+            plan.host_files[0]
+                .content
+                .contains("proposals = aes128-sha1-modp2048"),
+            "{}",
+            plan.host_files[0].content
+        );
+    }
+
+    #[test]
     fn kernel_ikev2_unmappable_parameters_fail_the_translation() {
         // An algorithm strongSwan cannot name is an
         // error, not a guessed mapping.
         let tunnel = ikev2_kernel_tunnel(json!({
             "psk": "shared-secret", "role": "initiator",
-            "ike": {"crypto-alg": "rc5", "integr-alg": "sha1-96", "dh-group": "modp2048"}
+            "ike": {"crypto-alg": "rc5", "integ-alg": "sha1-96", "dh-group": "modp2048"}
         }));
         let err = translate_with_options(
             &[tunnel],
@@ -9841,8 +9938,8 @@ mod tests {
         ikev2_tunnel["params"]["ikev2"] = json!({
             "psk": "shared-secret", "role": "initiator",
             "local-device-id": "edge-a", "remote-device-id": "edge-b",
-            "ike": {"crypto-alg": "aes-cbc-128", "integr-alg": "sha1-96", "dh-group": "modp2048"},
-            "esp": {"crypto-alg": "aes-cbc-128", "integr-alg": "sha1-96"},
+            "ike": {"crypto-alg": "aes-cbc-128", "integ-alg": "sha1-96", "dh-group": "modp2048"},
+            "esp": {"crypto-alg": "aes-cbc-128", "integ-alg": "sha1-96"},
             "pfs": true, "lifetime": 3600, "ike_lifetime": 86400
         });
         // PSK and IKEv2 emit the same two-bridge shape:

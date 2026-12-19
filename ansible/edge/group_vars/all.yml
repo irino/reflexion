@@ -310,12 +310,15 @@ edge_remotevpn_image: ""
 # and a kernel-family ikev2 tunnel applied without the
 # daemon fails with swanctl's absence in the error.
 # Packages are the Ubuntu archive's; the unit is
-# strongswan.service, from the charon-systemd package
-# (the package set has not had a live run on 26.04 yet).
+# strongswan.service, from the charon-systemd package.
+# strongswan-charon must NOT be in the set: on Ubuntu
+# 26.04 it Conflicts with charon-systemd and apt cannot
+# resolve the three together (Phase 6 tranche 11,
+# finding F38; the two-package set below is the one
+# that installed and ran live).
 edge_strongswan: false
 strongswan_packages:
   - strongswan-swanctl
-  - strongswan-charon
   - charon-systemd
 
 # NetworkManager channel for kernel-owned LTE/WiFi

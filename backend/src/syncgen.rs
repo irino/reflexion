@@ -2318,4 +2318,105 @@ mod tests {
         );
         assert!(!persisted.contains(&"tun-peer-psk"), "{persisted:?}");
     }
+    /// F40 cross-boundary: a peer IKEv2 tunnel's
+    /// generated document must be one the agent's
+    /// translator accepts. syncgen emits the original
+    /// backend's `integ-alg` spelling (the static-SA
+    /// objects are `integr-alg`); the agent read only
+    /// the latter for IKEv2, so tranche 11's P6-13a
+    /// apply failed by name. This feeds the generated
+    /// request through the real agent translation on
+    /// the kernel plane and checks the swanctl
+    /// rendering, TS string ports included.
+    #[tokio::test]
+    async fn peer_ikev2_tunnel_generates_a_document_the_agent_accepts() {
+        let (store, device) = seeded_store().await;
+        for (collection, id, payload) in [
+            (
+                "peers",
+                "peer-ikev2",
+                json!({
+                    "name": "ikev2-peer", "remoteIP": "192.168.1.2",
+                    "ips": [], "urls": [], "psk": "shared-secret",
+                    "idType": "fqdn", "localId": "edge-a",
+                    "remoteIdType": "fqdn", "remoteId": "edge-b",
+                    "sessionLifeTime": 3600, "ikeLifeTime": 28800,
+                    "pfs": true,
+                    "ikeCryptoAlg": "aes-cbc", "ikeIntegAlg": "hmac-sha2-256-128",
+                    "ikeDhGroup": "modp-2048", "ikeKeySize": 256,
+                    "espCryptoAlg": "aes-cbc", "espIntegAlg": "hmac-sha2-256-128",
+                    "espKeySize": 256,
+                    "localProtocol": "tcp",
+                    "localPortRangeStart": "8443", "localPortRangeEnd": "8443",
+                    "localIpRangeStart": "10.0.0.0", "localIpRangeEnd": "10.0.0.0",
+                    "remoteProtocol": "any",
+                    "remotePortRangeStart": "0", "remotePortRangeEnd": "65535",
+                    "remoteIpRangeStart": "0.0.0.0",
+                    "remoteIpRangeEnd": "255.255.255.255",
+                }),
+            ),
+            (
+                "tunnels",
+                "tun-peer-ikev2",
+                json!({
+                    "num": 4, "isActive": true, "isPending": false,
+                    "deviceA": "dev-a", "interfaceA": "if-wan-a",
+                    "peer": "peer-ikev2", "encryptionMethod": "ikev2",
+                    "advancedOptions": {"routing": "static"},
+                }),
+            ),
+        ] {
+            store
+                .insert_doc(&DocRecord {
+                    collection: collection.into(),
+                    id: id.into(),
+                    org_id: "org1".into(),
+                    account_id: String::new(),
+                    payload,
+                })
+                .await
+                .unwrap();
+        }
+        let generated = generate(&store, &device).await.unwrap();
+        let tunnel = generated
+            .requests
+            .iter()
+            .find(|r| r["message"].as_str() == Some("add-tunnel") && r["params"]["tunnel-id"] == 4)
+            .expect("peer ikev2 tunnel generated")
+            .clone();
+        let ikev2 = &tunnel["params"]["ikev2"];
+        assert_eq!(ikev2["ike"]["integ-alg"], "hmac-sha2-256-128");
+        assert_eq!(ikev2["esp"]["integ-alg"], "hmac-sha2-256-128");
+        assert!(ikev2["ike"].get("integr-alg").is_none());
+        assert_eq!(ikev2["local-ts"]["start-port"], "8443");
+        // The agent side of the boundary: kernel-plane
+        // translation renders the swanctl proposals and
+        // the modelled selector instead of failing.
+        let names = std::collections::HashMap::from([(
+            "pci:0000:00:08.00".to_string(),
+            "enp0s8".to_string(),
+        )]);
+        let plan = reflexion_agent::edge::translate_with_options(
+            &[tunnel],
+            &names,
+            reflexion_agent::edge::ControlPlane::ZebraRs,
+            reflexion_agent::edge::DataPlane::Kernel,
+        )
+        .unwrap();
+        let conf = plan
+            .host_files
+            .iter()
+            .find(|file| file.path == "/etc/swanctl/conf.d/reflexion.conf")
+            .expect("swanctl host file rendered");
+        assert!(
+            conf.content.contains("proposals = aes256-sha256-modp2048"),
+            "{}",
+            conf.content
+        );
+        assert!(
+            conf.content.contains("local_ts = 10.0.0.0/32[tcp/8443]"),
+            "{}",
+            conf.content
+        );
+    }
 }

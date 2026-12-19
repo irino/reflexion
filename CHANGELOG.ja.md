@@ -583,6 +583,37 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Fixed
 
+- **strongSwan opt-in が Ubuntu 26.04 で導入できる
+  ようになりました**（Edge Ansible、パッチ137、
+  Phase 6 第11弾発見 F38）：`edge_strongswan` の
+  既定パッケージ集合は `charon-systemd` と並んで
+  `strongswan-charon` を含んでいましたが、26.04
+  では両者が Conflicts するため、初回実走は apt
+  解決自体ができませんでした。既定は
+  `strongswan-swanctl`＋`charon-systemd` に
+  なりました——第11弾でラボ側上書きにより導入・
+  起動した集合です。既定そのものの実機再検証は
+  第12弾で、交渉合格は主張しません。
+- **backend 生成の IKEv2 トンネルが kernel
+  プレーンで apply できるようになりました**
+  （agent、パッチ137、Phase 6 第11弾発見 F40）：
+  syncgen は ike/esp proposal spec に原典 backend
+  の `integ-alg` を出します（静的 IPsec SA
+  オブジェクト側が `integr-alg` です）が、agent の
+  swanctl 描画——と VPP proposal 描画——は
+  `integr-alg` しか読まなかったため、P6-13a は
+  名指しで apply 失敗しました。両描画とも正規の
+  `integ-alg` を読み、保存文書向けに旧綴りも
+  受理し続けます。同じ監査でトラフィック
+  セレクタのポートも見つかりました：保存 peer
+  モデルでは文字列で syncgen がそのまま通します
+  が、agent は JSON 数値しか読まず、セレクタを
+  無言で全範囲に広げていました。両 TS 描画で
+  文字列形式を受理します。backend の境界跨ぎ
+  テストが生成済み peer IKEv2 文書を agent の
+  変換に通します。実機再検証は第12弾で、
+  ED-02a.1 は部分合格のまま、子項目合格は
+  記録しません。
 - **AF-XDP QoS 分類の attach が読み戻し検証付きで
   陳腐化に強くなりました**（agent、パッチ135、
   Phase 6 第10弾発見 F36）：P6-07b は全テーブルで

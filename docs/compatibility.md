@@ -133,7 +133,7 @@ not to drift them. A release entry restates this table.
 | cradle-rs | `1.1.10` | Same repository, pinned | Spawned and supervised by zebra-rs. |
 | PostgreSQL | distribution package, no declared floor | Ubuntu archive (management Ansible) or external | JSONB document store. See the platform table. |
 | SQLite | bundled libsqlite3 (`libsqlite3-sys` `bundled`) | Compiled into the backend binary | The single-binary form has no host libsqlite3 dependency. |
-| strongSwan | distribution packages (`strongswan-swanctl`, `strongswan-charon`, `charon-systemd`) | Ubuntu archive, opt-in (`edge_strongswan`, default off) | Kernel-family IKEv2. Package set follows Ubuntu's charon-systemd packaging; no live 26.04 negotiation run yet. |
+| strongSwan | distribution packages (`strongswan-swanctl`, `charon-systemd`) | Ubuntu archive, opt-in (`edge_strongswan`, default off) | Kernel-family IKEv2. `strongswan-charon` Conflicts with `charon-systemd` on Ubuntu 26.04 and is not in the set (F38, patch 137); the two-package set installed and ran live in tranche 11, but no live IKEv2 negotiation has passed yet (F40). |
 | Docker / ntopng | host-provided, opt-in (`edge_docker` / `edge_ntop`, default off) | Host | Applications subsystem: the agent manages container lifecycle and tap wiring; it does not install PF_RING/ntopng itself. Real Docker/ntopng startup is a real-host confirmation item. |
 
 ## Control plane × data plane

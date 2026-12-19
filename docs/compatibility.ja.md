@@ -135,7 +135,7 @@ api-client は Northbound 契約を共有）、コンポーネント毎の
 | cradle-rs | `1.1.10` | 同リポジトリ、ピン留め | zebra-rs が起動・監督します。 |
 | PostgreSQL | ディストリビューションのパッケージ、下限未宣言 | Ubuntu アーカイブ（管理 Ansible）または外部 | JSONB ドキュメントストア。プラットフォーム表を参照。 |
 | SQLite | 同梱 libsqlite3（`libsqlite3-sys` の `bundled`） | backend バイナリにコンパイル | 単一バイナリ形態はホストの libsqlite3 に依存しません。 |
-| strongSwan | ディストリビューションのパッケージ（`strongswan-swanctl`、`strongswan-charon`、`charon-systemd`） | Ubuntu アーカイブ、opt-in（`edge_strongswan`、既定オフ） | カーネル系 IKEv2。パッケージ構成は Ubuntu の charon-systemd 梱包に従います。26.04 での実交渉は未実施。 |
+| strongSwan | ディストリビューションのパッケージ（`strongswan-swanctl`、`charon-systemd`） | Ubuntu アーカイブ、opt-in（`edge_strongswan`、既定オフ） | カーネル系 IKEv2。`strongswan-charon` は Ubuntu 26.04 で `charon-systemd` と Conflicts するため集合に入れません（F38、パッチ137）。2パッケージ集合は第11弾で実機導入・起動しましたが、IKEv2 実交渉の合格はまだありません（F40）。 |
 | Docker / ntopng | ホスト提供、opt-in（`edge_docker` / `edge_ntop`、既定オフ） | ホスト | applications サブシステム：agent はコンテナのライフサイクルと tap 配線を管理し、PF_RING/ntopng 自体は導入しません。実 Docker/ntopng 起動は実機確認事項です。 |
 
 ## 制御プレーン × データプレーン

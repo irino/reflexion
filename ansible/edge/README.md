@@ -57,8 +57,10 @@ pieces, in boot order:
 6. **strongSwan** (ED-10), opt-in via `edge_strongswan`:
    the IKE daemon for IKEv2 tunnels on the kernel and
    cradle data planes. The playbook installs the Ubuntu
-   packages (`strongswan-swanctl`, `strongswan-charon`,
-   `charon-systemd`), prepares `/etc/swanctl/conf.d` and
+   packages (`strongswan-swanctl`, `charon-systemd` —
+   `strongswan-charon` Conflicts with `charon-systemd`
+   on Ubuntu 26.04 and must not be added, finding F38),
+   prepares `/etc/swanctl/conf.d` and
    `/etc/swanctl/x509`, and starts the `strongswan` unit;
    the agent renders the connections and certificates
    there as plan host files and loads them with
@@ -314,4 +316,11 @@ and the real-traffic checks (the rest of Phase 6). The application runtime secti
 (edge_docker / edge_ntop, patch 56) have not had a live run
 either; the ntop repository's 26.04 tree and signing key were
 confirmed reachable, nothing more. The strongSwan section
-(edge_strongswan, patch 63) likewise has no live run yet.
+(edge_strongswan, patch 63) had its first live run in
+Phase 6 tranche 11 (2026-12-19): the original
+three-package default was unresolvable on 26.04
+(F38, fixed in patch 137); with the corrected
+two-package set the playbook converged and charon
+ran, but the IKEv2 negotiation leg itself failed on
+F40 (also patch 137), so no live negotiation is
+claimed yet.

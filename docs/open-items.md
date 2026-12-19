@@ -876,6 +876,42 @@ in patch 135, re-validation pending tranche 11).
 ED-02a.1 remains partial (IKEv2 legs missing),
 ED-02a.2 remains partial (P6-07b and IKEv2
 missing), no parent closes, count stays 21 parents.
+Patch 137 (2026-12-19) fixes two tranche-11
+findings in code, live re-validation pending
+tranche 12, no pass recorded. F38: the Edge
+Ansible `edge_strongswan` default package set
+(`strongswan-swanctl` + `strongswan-charon` +
+`charon-systemd`) is unresolvable on Ubuntu 26.04
+— `strongswan-charon` Conflicts with
+`charon-systemd` — so the opt-in's first live run
+failed before installing anything; the default is
+now the two-package set the tranche-11 lab
+override proved live (`strongswan-swanctl` +
+`charon-systemd`). F40: backend syncgen emits the
+original's `integ-alg` in the IKEv2 ike/esp specs
+while the agent read `integr-alg` (the static-SA
+spelling), so P6-13a (strongSwan PSK, kernel)
+failed apply by name; the agent now reads the
+canonical spelling in both the swanctl and VPP
+proposal renderings and accepts the legacy one
+for saved documents. The syncgen-to-agent
+field-name audit (ikev2/tunnel/qos surface) found
+one more of the class: traffic-selector ports are
+strings in the stored peer model and pass through
+syncgen verbatim, but the agent read JSON numbers
+only, silently widening selectors to the full
+range; both TS renderings now accept strings. QoS
+keys and the remaining tunnel keys align;
+emitted-but-unread keys (`mode`,
+`local/remote-device-id-type`, peer `urls`/`ips`,
+`remoteBandwidthMbps`) are not spelling
+mismatches and are left as recorded here. P6-13b
+(certificate form) was not run: credential
+provisioning for it is unimplemented, and whether
+to implement it is a maintainer decision, recorded
+here rather than assumed. ED-02a.1 stays partial
+(13a re-validation and 13b outstanding), count
+stays 21 parents.
 
 ---
 

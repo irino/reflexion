@@ -621,6 +621,39 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **strongSwan opt-in installs on Ubuntu 26.04**
+  (Edge Ansible, patch 137, Phase 6 tranche-11
+  finding F38): the `edge_strongswan` default
+  package set carried `strongswan-charon` alongside
+  `charon-systemd`, which Conflicts with it on
+  26.04, so the first live run could not resolve
+  apt at all. The default is now
+  `strongswan-swanctl` + `charon-systemd` — the set
+  the tranche-11 run installed and ran with after a
+  lab-side override. Live re-validation of the
+  default itself is tranche 12; no negotiation pass
+  is claimed.
+- **Backend-generated IKEv2 tunnels apply on the
+  kernel plane** (agent, patch 137, Phase 6
+  tranche-11 finding F40): syncgen emits the
+  original backend's `integ-alg` field in the
+  ike/esp proposal specs (the static-IPsec SA
+  objects are the `integr-alg` ones), but the
+  agent's swanctl renderer — and the VPP proposal
+  rendering — read only `integr-alg`, so P6-13a
+  failed apply by name. Both renderings now read
+  the canonical `integ-alg` and keep accepting the
+  legacy spelling for saved documents. The same
+  audit found the traffic-selector ports: the
+  stored peer model carries them as strings and
+  syncgen passes them through, while the agent read
+  JSON numbers only and silently widened every
+  selector to the full range; both TS renderings
+  now accept the string form. A backend
+  cross-boundary test feeds a generated peer IKEv2
+  document through the agent translator. Live
+  re-validation is tranche 12; ED-02a.1 stays
+  partial, no sub-entry pass is recorded.
 - **AF-XDP QoS classification attach is readback-
   verified and stale-proof** (agent, patch 135,
   Phase 6 tranche-10 finding F36): P6-07b failed
