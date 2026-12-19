@@ -569,6 +569,52 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Fixed
 
+- **AF-XDP QoS 分類の attach が読み戻し検証付きで
+  陳腐化に強くなりました**（agent、パッチ135、
+  Phase 6 第10弾発見 F36）：P6-07b は全テーブルで
+  classify hits 0 のまま再び不合格でした。第10弾の
+  診断（送信元形式セッションのみ）は誤りで、
+  切り捨てられた証拠が宛先形式テーブルを隠して
+  いました。両形式とも存在し、望ましい状態そのまま
+  でピン留め VPP＋NAT44 では双方向 hits します。
+  プローブ実測の機構：既存 binding への
+  policer-classify テーブル attach は VPP に無言で
+  無視され（retval 0、旧 binding 保持、hits は
+  旧テーブルに残る）、detach は旧 head を引数に
+  した場合のみ効きます（他は -65）。VPP が残った
+  まま agent が再起動すると、apply が成功を返す
+  一方で分類は陳腐化テーブルを指したままに
+  なっていました。agent は binding を読み戻し
+  （`cli_inband` 経由の `show classify policer
+  type ip4`。`classify_table_by_interface` は
+  別名前空間を報告し、`policer_classify_dump` は
+  ピン留めビルドで壊れていることを両方実測）、
+  陳腐化 head を detach して attach し、読み戻しで
+  検証して、binding が付かなければ名指しで
+  apply を失敗させます。変化のない望ましい状態も
+  早期リターンの前に binding を検証します。
+  AF-XDP 経路が classify ノードの起点である
+  バッファ先頭からパケットをずらす可能性は
+  除外できておらず、第11弾で binding と
+  パケットトレースを捕捉します。P6-07b は
+  それまで FAIL のまま、子項目合格は記録しません。
+- **QoS の数値フィールドが無言で既定値に置き換わらなくなりました**
+  （agent、パッチ135、Phase 6 第10弾発見 F37）：
+  backend の `convert_qos` はパーセントと重みを
+  JSON float（`20.0`）で出しますが、agent は
+  `Value::as_u64` で読んでいたため、設定値が
+  すべて既定値に落ちていました。第10弾では
+  カーネルの colour ladder がポリシーの 20/50
+  ではなく既定の 65/80 で動き（逆向き低重要度
+  policer の区別が出ず）、HTB クラスは realtime
+  上限ではなくフルレートで描画され、VPP の
+  threshold policer も既定パーセントでした。
+  QoS の数値読み取りは VPP／カーネル両描画で
+  整数に加えて整数値 float を受け付け（小数部は
+  四捨五入）ます。検証は syncgen の float 形状を
+  描画する agent テストまでで、実機再検証は
+  第11弾、子項目合格は記録しません。
+
 - **LAN NAT 広告が自身のマッピング prefix を
   ブラックホールしなくなり、内向き開始が NAT44 を
   通るようになった**（agent、パッチ133、Phase 6

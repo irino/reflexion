@@ -1624,6 +1624,23 @@ pub fn classify_add_del_session_body(
     body.0
 }
 
+/// The body of `cli_inband`: `{string cmd}` — a
+/// `u32` length plus the command bytes. The reply is
+/// `{i32 retval, string reply}` after the standard
+/// header (probe-measured on the pinned 27.02, F36).
+/// Used to read the policer-classify interface
+/// binding back (`show classify policer type ip4`):
+/// `classify_table_by_interface` reports the ip/l2
+/// classify namespace, not policer-classify, and
+/// `policer_classify_dump` is broken on the pinned
+/// build (unbounded garbage details), so the CLI
+/// readback is the safe surface.
+pub fn cli_inband_body(cmd: &str) -> Vec<u8> {
+    let mut body = BeWriter::default();
+    body.string(cmd);
+    body.0
+}
+
 /// The body of `policer_classify_set_interface`:
 /// `{u32 sw_if_index, u32 ip4_table_index, u32
 /// ip6_table_index, u32 l2_table_index, bool is_add}`.

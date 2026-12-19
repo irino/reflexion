@@ -825,6 +825,39 @@ verdicts themselves. ED-02a.1/a.2 remain partial (the
 IKEv2 legs are still missing even if P6-06/07 pass in
 tranche 10), no parent closes, count stays 21
 parents.
+Patch 135 (2026-12-19) fixes finding F37 from
+tranche 10: the backend's `convert_qos` emits QoS
+percents and weights as JSON floats, which the agent
+read with `Value::as_u64`, so configured values
+silently fell back to defaults (kernel colour ladder
+at 65/80 instead of the policy's 20/50, HTB classes
+at full rate, VPP threshold policers at default
+percents). QoS numeric reads now accept integral
+floats on both renderings; live re-validation is
+tranche 11, no sub-entry pass is recorded, count
+stays 21 parents.
+The same patch fixes F36 (tranche 10 P6-07b FAIL,
+classify hits 0 on all tables): the recorded
+diagnosis (only source-form sessions) was wrong —
+truncated evidence hid the destination-form
+tables, and the exact desired state hits both
+directions on the pinned VPP with NAT44.
+Probe-measured: policer-classify attach over an
+existing binding is silently ignored (retval 0,
+old binding kept) and detach requires the old head
+(-65 otherwise), so an agent restart with VPP
+persisted left classification on a stale table
+while apply succeeded. Attach is now
+readback-verified via `cli_inband`
+(`classify_table_by_interface` is the wrong
+namespace and `policer_classify_dump` is broken on
+the pinned build, both probe-measured), stale heads
+are detached first, and an unchanged desired state
+verifies its bindings. The AF-XDP packet-offset
+possibility (classify anchors at the buffer start,
+ignoring `current_data`) is not excluded; tranche
+11 captures the binding and a trace. P6-07b stays
+FAIL, count stays 21 parents.
 
 ---
 

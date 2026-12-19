@@ -1039,6 +1039,35 @@ impl ProdVppApiOps {
         Ok(recorded.iter().all(|index| present.contains(index)))
     }
 
+    /// The policer-classify table currently bound to
+    /// `interface`, read back through `cli_inband`
+    /// (`show classify policer type ip4`), or `None`
+    /// when no table is bound (F36). The binary-API
+    /// readbacks do not cover this binding:
+    /// `classify_table_by_interface` reports the ip/l2
+    /// classify namespace and `policer_classify_dump`
+    /// is broken on the pinned build (unbounded
+    /// garbage details), both probe-measured.
+    fn classify_binding(&mut self, interface: &str) -> Result<Option<u32>, String> {
+        let body = vppgen::cli_inband_body("show classify policer type ip4");
+        let reply = self
+            .client
+            .call("cli_inband", &body)
+            .map_err(|err| err.to_string())?;
+        crate::vppapi::check_retval("cli_inband", &reply, 6).map_err(|err| err.to_string())?;
+        let len = reply
+            .get(10..14)
+            .map(|bytes| u32::from_be_bytes(bytes.try_into().unwrap()) as usize)
+            .ok_or("cli_inband: reply too short to carry the CLI text")?;
+        let text = reply
+            .get(14..14 + len)
+            .ok_or("cli_inband: reply text truncated")?;
+        Ok(parse_classify_binding(
+            &String::from_utf8_lossy(text),
+            interface,
+        ))
+    }
+
     /// Creates one application-identification policer
     /// and learns its index from the reply. A
     /// same-named policer left by an earlier agent
@@ -1666,7 +1695,30 @@ impl VppApiOps for ProdVppApiOps {
                 .expect("the desired state matched a record")
                 .table_indexes
                 .clone();
-            if recorded.is_empty() || self.classify_tables_present(&recorded)? {
+            // F36: the tables existing is not proof the
+            // interfaces still point at them — an attach
+            // against an already-bound interface is
+            // silently ignored by VPP (retval 0, binding
+            // unchanged, probe-measured), so a stale
+            // binding from a previous agent process
+            // survives a fresh attach while apply
+            // returns success. Verify each recorded
+            // binding by readback; a mismatch rebuilds.
+            let attached: Vec<(String, u32)> = self
+                .appid_applied
+                .as_ref()
+                .expect("the desired state matched a record")
+                .attached
+                .iter()
+                .map(|(interface, head)| (interface.clone(), *head))
+                .collect();
+            let mut bindings_ok = true;
+            for (interface, head) in &attached {
+                if self.classify_binding(interface)? != Some(*head) {
+                    bindings_ok = false;
+                }
+            }
+            if bindings_ok && (recorded.is_empty() || self.classify_tables_present(&recorded)?) {
                 return Ok(());
             }
             eprintln!(
@@ -1759,8 +1811,38 @@ impl VppApiOps for ProdVppApiOps {
                 .ok_or_else(|| format!("appid: scope {scope} has no tables"))?;
             let head = table_indexes[head_position];
             let sw_if_index = self.if_index(interface)?;
+            // F36: attaching over an existing binding is
+            // silently ignored (retval 0, old binding
+            // kept), and detach only works with the old
+            // head as its argument (-65 otherwise) —
+            // both probe-measured on the pinned VPP. A
+            // binding left by a previous agent process
+            // (agent restarted, VPP persisted) is
+            // invisible to the in-memory record, so read
+            // the current binding back, detach whatever
+            // is there, attach, and verify by readback:
+            // the silent-ignore becomes self-healing or
+            // a named apply failure, never a successful
+            // apply with classification pointing at a
+            // stale table.
+            if let Some(stale) = self.classify_binding(interface)? {
+                if stale != head {
+                    let body =
+                        vppgen::policer_classify_set_interface_body(sw_if_index, stale, false);
+                    self.call_checked("policer_classify_set_interface", CallIntent::Delete, &body)?;
+                }
+            }
             let body = vppgen::policer_classify_set_interface_body(sw_if_index, head, true);
             self.call_checked("policer_classify_set_interface", CallIntent::Add, &body)?;
+            match self.classify_binding(interface)? {
+                Some(bound) if bound == head => {}
+                other => {
+                    return Err(format!(
+                        "appid: policer-classify attach on {interface} did not take: \
+                         bound table is {other:?}, desired head is {head} (F36)"
+                    ));
+                }
+            }
             attached.insert(interface.clone(), head);
         }
         self.appid_applied = Some(AppIdApplied {
@@ -3486,6 +3568,21 @@ pub struct AppIdDesired {
     /// The interfaces to attach, with the scope whose
     /// chain head they take.
     pub attaches: Vec<(String, String)>,
+}
+
+/// Parses `show classify policer type ip4` output
+/// for one interface's bound table (F36): rows are
+/// `<intfc idx> <classify table> <interface name>`;
+/// the header and the `No tables configured.` form
+/// match nothing.
+fn parse_classify_binding(text: &str, interface: &str) -> Option<u32> {
+    text.lines().find_map(|line| {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        match cols.as_slice() {
+            [_, table, name] if *name == interface => table.parse().ok(),
+            _ => None,
+        }
+    })
 }
 
 /// Computes the desired classification state. An
@@ -7393,6 +7490,11 @@ mod tests {
         let mut tables: HashSet<u32> = HashSet::new();
         let mut next_table = 0u32;
         let mut next_policer = 0u32;
+        // F36: the policer-classify binding, with the
+        // pinned VPP's silent-ignore attach semantics:
+        // attach over a binding keeps the old head,
+        // detach only works with the old head.
+        let mut binding: Option<u32> = Some(99);
         let fake = FakeVpp::start(
             &[
                 "sw_interface_dump",
@@ -7402,6 +7504,7 @@ mod tests {
                 "classify_add_del_session",
                 "policer_classify_set_interface",
                 "classify_table_ids",
+                "cli_inband",
             ],
             move |name, body| {
                 if fake_restart.swap(false, Ordering::SeqCst) {
@@ -7458,6 +7561,35 @@ mod tests {
                         for id in ids {
                             reply.u32(id);
                         }
+                        FakeAction::Reply(reply.0)
+                    }
+                    // Body: {sw_if_index, ip4_table,
+                    // ip6_table, l2_table, is_add}.
+                    "policer_classify_set_interface" => {
+                        let table = u32::from_be_bytes(body[4..8].try_into().unwrap());
+                        if body[16] == 1 {
+                            if binding.is_none() {
+                                binding = Some(table);
+                            }
+                            FakeAction::Retval(0)
+                        } else if binding == Some(table) {
+                            binding = None;
+                            FakeAction::Retval(0)
+                        } else {
+                            FakeAction::Retval(-65)
+                        }
+                    }
+                    // Reply: {retval, string reply}.
+                    "cli_inband" => {
+                        let text = match binding {
+                            Some(table) => format!(
+                                " Intfc idx      Classify table\t\tInterface name\n         1                  {table}\t\tGigabitEthernet0/8/0\n"
+                            ),
+                            None => "No tables configured.\n".to_string(),
+                        };
+                        let mut reply = crate::vppapi::BeWriter::default();
+                        reply.u32(0);
+                        reply.string(&text);
                         FakeAction::Reply(reply.0)
                     }
                     _ => FakeAction::Retval(0),

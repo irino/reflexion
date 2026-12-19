@@ -5578,10 +5578,7 @@ impl Translator {
                 .get("inbound")
                 .and_then(|inbound| inbound.get("policerBandwidthLimitPercent"));
             let percent = |key: &str, default: u64| {
-                policer
-                    .and_then(|values| values.get(key))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(default)
+                qos_u64(policer.and_then(|values| values.get(key))).unwrap_or(default)
             };
             let scheduling = policy
                 .get("outbound")
@@ -5622,16 +5619,13 @@ impl Translator {
                     self.qos_queue_dscp
                         .insert(queue.to_string(), dscp_tag.to_string());
                     let (limit, weight) = if *queue == "realtimeQueue" {
-                        let limit = settings
-                            .get("bandwidthLimitPercent")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0);
+                        let limit = qos_u64(settings.get("bandwidthLimitPercent")).unwrap_or(0);
                         queue_lines.push(format!(
                             "qos policy {name} interface {vpp_name} outbound-queue {queue} limit-percent {limit} dscp-rewrite {dscp_tag}"
                         ));
                         (Some(limit), None)
                     } else {
-                        let weight = settings.get("weight").and_then(Value::as_u64).unwrap_or(0);
+                        let weight = qos_u64(settings.get("weight")).unwrap_or(0);
                         queue_lines.push(format!(
                             "qos policy {name} interface {vpp_name} outbound-queue {queue} weight {weight} dscp-rewrite {dscp_tag}"
                         ));
@@ -5846,19 +5840,11 @@ impl Translator {
                         .insert(queue.to_string(), dscp_tag.to_string());
                     let (limit, weight) = if *queue == "realtimeQueue" {
                         (
-                            Some(
-                                settings
-                                    .get("bandwidthLimitPercent")
-                                    .and_then(Value::as_u64)
-                                    .unwrap_or(0),
-                            ),
+                            Some(qos_u64(settings.get("bandwidthLimitPercent")).unwrap_or(0)),
                             None,
                         )
                     } else {
-                        (
-                            None,
-                            Some(settings.get("weight").and_then(Value::as_u64).unwrap_or(0)),
-                        )
+                        (None, Some(qos_u64(settings.get("weight")).unwrap_or(0)))
                     };
                     configured.push(QueueCfg {
                         queue,
@@ -5901,10 +5887,7 @@ impl Translator {
                     .get("inbound")
                     .and_then(|inbound| inbound.get("policerBandwidthLimitPercent"));
                 let percent = |key: &str, default: u64| {
-                    policer
-                        .and_then(|values| values.get(key))
-                        .and_then(Value::as_u64)
-                        .unwrap_or(default)
+                    qos_u64(policer.and_then(|values| values.get(key))).unwrap_or(default)
                 };
                 self.qos_kernel_policies.push((
                     ifname.clone(),
@@ -8973,6 +8956,25 @@ fn internal_loopback_mac(addr: &str) -> Result<String, EdgeError> {
     ))
 }
 
+/// A QoS numeric field as `u64` (F37): the backend's
+/// `convert_qos` emits percents and weights as JSON
+/// floats (`20.0`), which `Value::as_u64` rejects, so
+/// every configured value silently fell back to the
+/// defaults (tranche 10: the kernel colour ladder ran
+/// at the 65/80 defaults instead of the policy's
+/// 20/50, and HTB classes rendered at full rate).
+/// Accept integral floats (and round fractional ones)
+/// alongside integers.
+fn qos_u64(value: Option<&Value>) -> Option<u64> {
+    let value = value?;
+    value.as_u64().or_else(|| {
+        value
+            .as_f64()
+            .filter(|number| number.is_finite() && *number >= 0.0)
+            .map(|number| number.round() as u64)
+    })
+}
+
 fn str_field<'a>(params: &'a Value, key: &str) -> Result<&'a str, EdgeError> {
     params
         .get(key)
@@ -10537,7 +10539,7 @@ mod tests {
                     "name": "gold", "interfaces": ["pci:0000:00:08.0"],
                     "inbound": {"policerBandwidthLimitPercent": {"high": 90, "medium": 70, "low": 50}},
                     "outbound": {"scheduling": {
-                        "realtimeQueue": {"bandwidthLimitPercent": 30, "dscpRewrite": "CS0"},
+                        "realtimeQueue": {"bandwidthLimitPercent": 30.0, "dscpRewrite": "CS0"},
                         "bestEffortQueue": {"weight": 10, "dscpRewrite": "CS0"}
                     }}
                 }]
@@ -13907,9 +13909,9 @@ mod tests {
             json!({"entity": "agent", "message": "add-qos-policy", "params": {
                 "policies": [{
                     "name": "gold", "interfaces": ["pci:0000:00:08.0"],
-                    "inbound": {"policerBandwidthLimitPercent": {"high": 90, "medium": 70, "low": 50}},
+                    "inbound": {"policerBandwidthLimitPercent": {"high": 90.0, "medium": 70.0, "low": 50.0}},
                     "outbound": {"scheduling": {
-                        "bestEffortQueue": {"weight": 10, "dscpRewrite": "CS1"}
+                        "bestEffortQueue": {"weight": 10.0, "dscpRewrite": "CS1"}
                     }}
                 }]
             }}),

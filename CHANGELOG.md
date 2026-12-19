@@ -604,6 +604,56 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **AF-XDP QoS classification attach is readback-
+  verified and stale-proof** (agent, patch 135,
+  Phase 6 tranche-10 finding F36): P6-07b failed
+  again with classify hits 0 on every table. The
+  tranche-10 diagnosis (only source-form sessions)
+  was wrong — truncated evidence hid the
+  destination-form tables; both forms exist and the
+  exact desired state hits both directions on the
+  pinned VPP with NAT44. Probe-measured mechanism:
+  attaching a policer-classify table over an
+  existing binding is silently ignored by VPP
+  (retval 0, old binding kept, hits stay on the old
+  table), and detach only works with the old head
+  as its argument (-65 otherwise). An agent restart
+  with VPP persisted therefore left classification
+  pointing at a stale table while apply returned
+  success. The agent now reads the binding back
+  (`show classify policer type ip4` via
+  `cli_inband` — `classify_table_by_interface`
+  reports the wrong namespace and
+  `policer_classify_dump` is broken on the pinned
+  build, both probe-measured), detaches any stale
+  head, attaches, and verifies by readback, failing
+  the apply by name if the binding did not take;
+  an unchanged desired state also verifies its
+  bindings before early-returning. Whether the
+  AF-XDP path additionally shifts the packet from
+  the buffer start the classify node anchors on is
+  not excluded; tranche 11 captures the binding and
+  a packet trace. P6-07b stays FAIL until then, no
+  sub-entry pass is recorded.
+- **QoS numeric fields are no longer silently
+  replaced by defaults** (agent, patch 135, Phase 6
+  tranche-10 finding F37): the backend's
+  `convert_qos` emits percents and weights as JSON
+  floats (`20.0`), which the agent read with
+  `Value::as_u64`, so every configured value fell
+  back to the defaults — tranche 10's kernel colour
+  ladder ran at the 65/80 defaults instead of the
+  policy's 20/50 (the reverse low-importance policer
+  showed no distinction), HTB classes rendered at
+  full rate instead of the realtime limit, and the
+  VPP threshold policers took the default percents.
+  QoS numeric reads now accept integral floats (and
+  round fractional ones) alongside integers, on both
+  the VPP and kernel renderings. Verified by agent
+  tests rendering the syncgen float shape; live
+  re-validation is tranche 11, no sub-entry pass is
+  recorded.
+
 - **LAN NAT advertisement no longer blackholes its
   own mapped prefixes, and inbound initiation passes
   NAT44** (agent, patch 133, Phase 6 tranche-9

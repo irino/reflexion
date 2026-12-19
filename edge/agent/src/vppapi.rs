@@ -1184,6 +1184,12 @@ mod tests {
             ),
             ("acl_del", Delete, &[-6], "re-delete answers -6"),
             (
+                "cli_inband",
+                Action,
+                &[],
+                "read-only CLI readback (F36 binding verify); an error is real",
+            ),
+            (
                 "classify_table_ids",
                 Action,
                 &[],
