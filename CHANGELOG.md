@@ -55,6 +55,23 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Changed
 
+- **Phase 6 tranche 15 results reflected** (patch 149,
+  open item ED-02): documentation only. The register and
+  the compatibility matrix now record the tranche 15
+  P6-13e live re-validation (2026-12-20, single-VM netns
+  variant, run alone from clean state) exactly as judged.
+  P6-13e VPP ikev2 (AF-XDP) PASSed (F45 confirmed fixed
+  live: SA up, tunnel ping/iperf both directions, ESP
+  encrypt 7,181 / decrypt 81,585, crypto error 0, no
+  ip4-local unknown-protocol increase, gre0 rx rising,
+  10.100.0.5 resolved, full-size ping drew the correct
+  PTB mtu=1400, second apply idempotent, retract clean
+  with DIA recovery; no new defect). ED-02a.2 now has no
+  remaining legs in the single-VM netns scope; ED-02a.1
+  stays partial with only P6-13b (certificate,
+  maintainer decision) outstanding; ED-02 itself stays
+  open (DPDK/cradle/multilink and other variants), no
+  parent closes, count stays 21 parents.
 - **Phase 6 tranche 14 results reflected** (patch 148,
   open item ED-02): documentation only. The register and
   the compatibility matrix now record the tranche 14

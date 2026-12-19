@@ -1402,6 +1402,50 @@ decision) outstanding; ED-02a.2 remains partial
 with only P6-13e outstanding; no parent closes,
 count stays 21 parents.
 
+Patch 149 (2026-12-20) reflects the Phase 6
+tranche 15 results (2026-12-20, single-VM netns
+variant: P6-13e live re-validation of the patch-147
+F45 fix, run alone from clean state) into ED-02 and
+the compatibility matrix, exactly as judged.
+P6-13e (VPP ikev2, AF-XDP) PASSed: tunnel apply
+200x2 from clean state, profile `tunnel_1` rendered
+correctly (aes-cbc 256, protected tunnel gre0,
+responder loop1), the SA came up (peer strongSwan
+ESTABLISHED / CHILD INSTALLED,
+ESP:AES_CBC-256/HMAC_SHA2_256_128), and tunnel
+traffic flowed in both directions -- the F45 fix is
+confirmed live. Ping crossed the tunnel both ways
+(the main leg lost only the first ARP-resolution
+packet, 2/3 forward and 1/2 reverse with an initial
+unreachable; the supplementary rebuilt leg was 3/3
+both ways at 0% loss after warmup), iperf3 completed
+in both directions (main leg reverse 168 Mbit/s,
+forward unmeasured on a control reset; supplementary
+leg forward 102/97.2 and reverse 163/161 Mbit/s),
+ESP rose both ways (encrypt 7,181 / decrypt 81,585,
+matching the peer's in 7,176 / out 81,582) with
+crypto engine error 0, `ip4-local` unknown ip
+protocol did not increase (the line is absent from
+the full errors output; in tranche 14 it rose in
+exact step with decrypt), gre0 rx rose (81,582 main
+leg, 94,042 supplementary), and 10.100.0.5 resolved
+in the neighbor table and the FIB (`ipv4 via
+10.100.0.5 loop0`). A full-size ping (-s 1400 -M do)
+drew the correct PTB response (Frag needed,
+mtu=1400, the tunnel MTU). The second apply was
+idempotent (200, SA re-negotiated, ping 3/3, profile
+same shape), and retract was clean: no profile/SA
+residue, no GRE tunnel, DIA recovery ping 3/3 on
+both legs. No new defect was found. ED-02a.2 now
+has no remaining legs (P6-03b/04b/05b/06b/07b/13e
+all PASS in the single-VM netns scope); ED-02a.1
+remains partial with only P6-13b (certificate form,
+not run -- credential provisioning unimplemented, a
+maintainer decision) outstanding. ED-02 itself
+stays open (the DPDK traffic legs, cradle,
+multilink and the other variants remain); no parent
+closes, count stays 21 parents.
+
 ---
 
 ## Backend
@@ -1491,9 +1535,12 @@ count stays 21 parents.
     P6-07c passing
     (below); the IKEv2 legs ran in tranches 11-13 (P6-13a FAIL F40 in tranche 11,
     PASS in tranche 12; P6-13e FAIL F39, then F42, then F44/F45 in tranche 13;
-    P6-13b not run) and P6-07b
-    still fails (F43 in tranche 13, QoS enablement stops traffic), so no ED-02a
-    sub-entry passes yet. Each variant requires the
+    P6-13b not run); P6-07b then PASSed in tranche 14 (F43 fix
+    confirmed live, patch 148 reflection) and P6-13e PASSed in tranche 15
+    (F45 fix confirmed live, patch 149 reflection), so ED-02a.2 has no
+    remaining legs in the single-VM netns scope, while ED-02a.1 remains
+    partial on P6-13b alone and ED-02a as a whole stays open on the
+    .3/.4/.5 variants. Each variant requires the
     full topical set in that variant's form: forwarding, NAT (masquerade), firewall deny/restore,
     IPv6 forwarding, tunnels, LAN-NAT 1:1, QoS form, IKEv2 form (see runbook P6-03–P6-07,
     P6-12, P6-13). Previously the coverage map closed ED-02a on P6-03/04/05/12 alone, silently
@@ -1522,7 +1569,8 @@ count stays 21 parents.
       certificate, not run — credential provisioning is unimplemented
       and whether to implement it is a maintainer decision.
     - ED-02a.2 VPP+AF-XDP (VPP NAT/firewall, LAN-NAT plugin, QoS applied subset, VPP ikev2).
-      **Partial**: P6-03b (forwarding/NAT/firewall) and P6-04b (IPv6) PASS, tranche 5
+      **Complete in the single-VM netns scope** (all legs PASS; see the
+      tranche-14/15 reflections above): P6-03b (forwarding/NAT/firewall) and P6-04b (IPv6) PASS, tranche 5
       (2026-12-15); P6-05b (ported VXLAN tunnel, create/traffic/delete/re-apply, default-MSS
       both directions) PASS, tranche 7 (2026-12-16). P6-06b (LAN-NAT plugin) PASS in
       tranche 10 (2026-12-18; F33 redesign confirmed live incl. the previously
@@ -1562,7 +1610,15 @@ count stays 21 parents.
       unproven, tranche-14 capture list recorded), and attempts 1-2 hit
       F44 (FRR watchdog restart racing the apply; linux-cp route not
       returning to the VPP FIB), fixed in code in patch 145 pending
-      tranche 14. Remaining: QoS (P6-07b), VPP ikev2 (P6-13e).
+      tranche 14. P6-07b then PASSed in tranche 14 (2026-12-19; F43
+      fix confirmed live: DSCP EF/AF11 on the wire, ECN preserved, bad
+      checksum 0, skip-17 classify hits, policing distinction, arc
+      order read back, retract/re-apply clean) and P6-13e PASSed in
+      tranche 15 (2026-12-20; F45 fix confirmed live: SA up, tunnel
+      ping/iperf both directions, ESP encrypt 7,181 / decrypt 81,585,
+      crypto error 0, no `ip4-local` unknown-protocol increase, gre0
+      rx rising, 10.100.0.5 resolved, second apply idempotent,
+      retract clean with DIA recovery). Remaining: none.
     - ED-02a.3 VPP+DPDK (same VPP forms on the DPDK attachment). **Not run**: convergence
       (P6-01a) and binding (P6-02a, partial) only; the traffic legs P6-03a/04a/05a and the
       LAN-NAT/QoS/IKEv2 legs P6-06a/07a/13d need a multi-VM or hardware topology — the

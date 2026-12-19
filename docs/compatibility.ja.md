@@ -10,24 +10,24 @@ reflexion が何と互換で、何の上で動き、どのコンポーネント�
 その旨を書きます。英語版 `docs/compatibility.md` が正本で、
 本書はその日本語版です。
 
-現時点（2026-12-19）の状態：**プレリリース**。reflexion の
+現時点（2026-12-20）の状態：**プレリリース**。reflexion の
 リリースはまだ切られておらず、タグもありません。ツリー内の
 版数は `0.1.0` です。管理プレーンと agent の制御経路は
 実地に動かしており、エッジの実トラフィック転送は Phase 6
-単一 VM netns 版（第1〜第14弾、2026-12-13〜19）で kernel と
+単一 VM netns 版（第1〜第15弾、2026-12-13〜20）で kernel と
 VPP+AF-XDP プレーンについて観測済みです（管理ワークフロー
 経由の転送・NAT・firewall・IPv6・トンネル、統一保存形式での
 kernel LAN-NAT 1:1、AF-XDP⇔kernel プレーン切替、AF-XDP
 LAN-NAT 1:1、kernel tc HTB QoS（逆向き policer 含む）、
 strongSwan IKEv2 PSK 脚、AF-XDP QoS マーキング／policing
-（第14弾、P6-07b PASS）。正確な範囲は下記検証境界を参照）。
-DPDK トラフィック脚、cradle、multilink 実トラフィック、
-VPP ikev2 脚（第14弾で F45 として不合格：SA 成立・
-ESP カウンタ増加・crypto error 0・撤回クリーンは確認し、
-F44 の FRR watchdog／apply 競合も実機解消確認したが、
-トンネルトラフィックは双方向不達——復号内側 GRE が
-ip4-local 未知プロトコルで drop。機構は証明され
-パッチ147でコード修正済み、実機再検証は第15弾待ち）は未検証
+（第14弾、P6-07b PASS）、VPP ikev2 脚（第15弾、P6-13e
+PASS、F45 実機解消確認：トンネル ping/iperf 双方向、ESP
+encrypt 7,181／decrypt 81,585、crypto error 0、ip4-local
+未知プロトコル増加なし、撤回クリーン・DIA 復旧、2回目
+apply 冪等——ED-02a.2 はこの範囲で残り脚なし、ED-02a.1
+は P6-13b 証明書形式のみ残り部分合格）。正確な範囲は
+下記検証境界を参照）。
+DPDK トラフィック脚、cradle、multilink 実トラフィックは未検証
 （未決事項 ED-02）で、本番検証済みのデータプレーンは
 ありません。未決の全リストは
 [open-items.ja.md](open-items.ja.md) で、本書はその
@@ -166,7 +166,7 @@ VPP+AF-XDP の合格（単一 VM 版の veth 上を含む）は VPP+DPDK を
 
 |  | VPP+DPDK（既定） | VPP+AF_XDP | VPP+DPDK/af-packet WAN（ハイブリッド、ED-18a） | kernel | cradle |
 |---|---|---|---|---|---|
-| **FRR**（既定） | 原典互換の基本形。VM で Edge Ansible 収束を実地確認済み（P6-01a、2回目冪等）、DPDK vfio バインドと再起動永続化は virtio NIC で実証済み（ラボのリンク基準のみ未達、P6-02a PARTIAL）。**実トラフィック転送は未検証——DPDK トラフィック脚は多 VM／実機構成が必要です（ED-02a.3）。** | プランは DPDK と同一で NIC 接続方式だけが異なります。収束を実地確認済み（P6-01c）で、転送・NAT・firewall（P6-03b）、IPv6（P6-04b）、ポート付き VXLAN トンネル（P6-05b）を単一 VM netns 版（veth 媒体、第5〜第7弾）で実トラフィック検証済み。LAN-NAT 1:1 は第10弾で実トラフィック検証済み（P6-06b：F33 再設計を実機確認——FRR dummy 経路／linux-cp 部分、identity mapping、F26 arc 再 attach 単一含む）、QoS 適用部分集合の脚は第14弾で実トラフィック検証済み（F36 機構2・F41・F43 を経て P6-07b PASS：DSCP EF/AF11 がワイヤに出て ECN 保持、bad チェックサム0、skip17 classify hits、policing 区別、arc 順序 sv-reassembly → policer-classify → dscp-mark → nat-pre の読み戻し、撤回・再適用クリーン。逆向き NAT44 inbound 開始 ICMP loss は合格条件外として記録。VLAN タグ付きインタフェースは既知の制限）、VPP ikev2 脚は第11〜第14弾で不合格（P6-13e、F39 に続く F42、続く F44／F45。第14弾では F44 の FRR 再起動競合は実機解消確認、SA・ESP・crypto error 0・撤回クリーンも保持したが、トンネルトラフィックは双方向不達のまま——F45、復号内側 GRE が ip4-local 未知プロトコルで drop し復号数と drop 数が一致。機構はローカルで証明されパッチ147でコード修正済み、実機再検証は第15弾待ち）（ED-02a.2 は部分合格、残りは P6-13e のみ）。 | 実装済み（パッチ101–105）: LAN は DPDK、WAN はカーネル所有 af-packet、HTB ツリーは物理 WAN netdev 上。プレーン同一性、Ansible 描画／拒否、名前解決、事前検査、HTB 描画、撤回、ウォッチドッグは fixture 検証済み。**ライブ実行記録なし——実トラフィック下のシェーピング、撤回／永続化、性能は未検証（ED-18a.3–a.5、ランブック P6-22）。** ED-02 変種脚ではありません（判断 D7）。脚は ED-18 配下にあります。 | 収束を実地確認済み（P6-01b、プレーン排他収束含む）で、転送・NAT・firewall（P6-03c）、IPv6（P6-04c）、VXLAN＋GRE+xfrm トンネル（P6-05c/d）を管理ワークフロー経由・単一 VM netns 版（第3弾）で実トラフィック検証済み。LAN-NAT 1:1 は第9弾で AF-XDP 脚と同一保存ルール（パッチ126統一形式、F30 修正確認）の実トラフィック検証済み（P6-06c）、tc HTB QoS 脚は第10弾で実トラフィック検証済み（P6-07c：EF/AF11 マーキング、ECN 保持、チェックサム正常）で、逆向き policer 区別も第11弾で検証済み（F37：low 約21.8 対 high 約54.3 Mbit/s、EF 0xb8、AF11 0x28、bad cksum 0、P6-07c 退行なし）、strongSwan IKEv2 PSK 脚は第12弾で実トラフィック検証済み（P6-13a PASS：SA/CHILD 成立、トンネル経由双方向 ping、ESP カウンタ増加、撤回クリーン。F38/F40 実機確認。証明書形式 P6-13b は資格情報プロビジョニング未実装で未実施、本人の判断待ち——ED-02a.1 の残りはこれのみ）（ED-02a.1 は部分合格）。 | 非対応——cradle は zebra-rs が必須です。 |
+| **FRR**（既定） | 原典互換の基本形。VM で Edge Ansible 収束を実地確認済み（P6-01a、2回目冪等）、DPDK vfio バインドと再起動永続化は virtio NIC で実証済み（ラボのリンク基準のみ未達、P6-02a PARTIAL）。**実トラフィック転送は未検証——DPDK トラフィック脚は多 VM／実機構成が必要です（ED-02a.3）。** | プランは DPDK と同一で NIC 接続方式だけが異なります。収束を実地確認済み（P6-01c）で、転送・NAT・firewall（P6-03b）、IPv6（P6-04b）、ポート付き VXLAN トンネル（P6-05b）を単一 VM netns 版（veth 媒体、第5〜第7弾）で実トラフィック検証済み。LAN-NAT 1:1 は第10弾で実トラフィック検証済み（P6-06b：F33 再設計を実機確認——FRR dummy 経路／linux-cp 部分、identity mapping、F26 arc 再 attach 単一含む）、QoS 適用部分集合の脚は第14弾で実トラフィック検証済み（F36 機構2・F41・F43 を経て P6-07b PASS：DSCP EF/AF11 がワイヤに出て ECN 保持、bad チェックサム0、skip17 classify hits、policing 区別、arc 順序 sv-reassembly → policer-classify → dscp-mark → nat-pre の読み戻し、撤回・再適用クリーン。逆向き NAT44 inbound 開始 ICMP loss は合格条件外として記録。VLAN タグ付きインタフェースは既知の制限）、VPP ikev2 脚は第15弾で実トラフィック検証済み（F39・F42・F44・F45 を経て P6-13e PASS：SA 成立、トンネル ping/iperf 双方向、ESP encrypt 7,181／decrypt 81,585、crypto error 0、ip4-local 未知プロトコル増加なし、gre0 rx 増加、10.100.0.5 解決、2回目 apply 冪等、撤回クリーン・DIA 復旧。単一 VM netns 範囲）（ED-02a.2 はこの範囲で完了、残り脚なし）。 | 実装済み（パッチ101–105）: LAN は DPDK、WAN はカーネル所有 af-packet、HTB ツリーは物理 WAN netdev 上。プレーン同一性、Ansible 描画／拒否、名前解決、事前検査、HTB 描画、撤回、ウォッチドッグは fixture 検証済み。**ライブ実行記録なし——実トラフィック下のシェーピング、撤回／永続化、性能は未検証（ED-18a.3–a.5、ランブック P6-22）。** ED-02 変種脚ではありません（判断 D7）。脚は ED-18 配下にあります。 | 収束を実地確認済み（P6-01b、プレーン排他収束含む）で、転送・NAT・firewall（P6-03c）、IPv6（P6-04c）、VXLAN＋GRE+xfrm トンネル（P6-05c/d）を管理ワークフロー経由・単一 VM netns 版（第3弾）で実トラフィック検証済み。LAN-NAT 1:1 は第9弾で AF-XDP 脚と同一保存ルール（パッチ126統一形式、F30 修正確認）の実トラフィック検証済み（P6-06c）、tc HTB QoS 脚は第10弾で実トラフィック検証済み（P6-07c：EF/AF11 マーキング、ECN 保持、チェックサム正常）で、逆向き policer 区別も第11弾で検証済み（F37：low 約21.8 対 high 約54.3 Mbit/s、EF 0xb8、AF11 0x28、bad cksum 0、P6-07c 退行なし）、strongSwan IKEv2 PSK 脚は第12弾で実トラフィック検証済み（P6-13a PASS：SA/CHILD 成立、トンネル経由双方向 ping、ESP カウンタ増加、撤回クリーン。F38/F40 実機確認。証明書形式 P6-13b は資格情報プロビジョニング未実装で未実施、本人の判断待ち——ED-02a.1 の残りはこれのみ）（ED-02a.1 は部分合格）。 | 非対応——cradle は zebra-rs が必須です。 |
 | **zebra-rs** | 描画検証済み。linux-cp が FRR の場合と同様に zebra-rs のカーネル経路を VPP へ運びます。nexthop オブジェクト／seg6 経路が linux-cp 変換を生き残るかは未検証（ED-09）。 | 描画検証済み。linux-cp の留保は同上。 | 同じプレーン分類で zebra-rs とも選択可能。主張は上記ハイブリッド fixture 証拠であり、linux-cp の留保は同上で、ライブ実行記録はありません（ED-18a.3–a.5）。 | 描画検証済み。zebra-rs のライブ検証は静的経路の適用＋読み戻しまでで、OSPF/BGP/ポリシー YAML の読み戻しは未了（ED-04）。 | verb 配線実装済み（zebra-rs ドキュメント経由のネイティブブリッジ。トンネル/firewall/NAT は開示付きカーネルハイブリッド）。multilink 操舵の cradle 形態はありません（ED-08）。cradle のライブ実行記録なし。 |
 
 データプレーンで形態が変わる機能。「VPP 系」列は共通の VPP 形態を
@@ -178,7 +178,7 @@ VPP+AF-XDP の合格（単一 VM 版の veth 上を含む）は VPP+DPDK を
 |---|---|---|---|---|
 | multilink | 完全形：`reflexion-fwabf` プラグイン、パケット単位選択、IPv4＋IPv6（拡張）、ポリシー毎品質オーバーライド（拡張）。制御プレーンはライブ確認済み、トラフィックは未（ML-01）。CLI トランスポートはピン版数 VPP ビルドで ACL 作成と統計リセットができず、バイナリ API が完全経路です（ML-06、本人の決定で開いたまま）。 | VPP 系と同じ（操舵はプラグインに残り、シェーピング済み WAN の HTB キューイング遅延を品質モニタが観測します）。実装済み、トラフィック未検証（ED-18a.3）。 | agent 専有の `ip rule`／テーブルによる経路レベル操舵、適格性エンジンは共通。load balancing は ECMP フローハッシュ（意味差を開示）。wan-rx attach は表現不可でプラン注記に計数。 | 適用しません——cradle の eBPF パイプラインはカーネルのポリシー経路を見ません（ED-08）。 |
 | QoS | 分類・DSCP マーキング・inbound ポリシングを適用。outbound 階層スケジューリングは計数して開示し、適用しません（上流 VPP に HQoS 相当が無く、再移植は検討の上で見送り）。カーネル tc ホップ経由の送出スケジューリングは次列のハイブリッドプレーン（ED-18a）であり、本形態ではありません。 | 分類／DSCP マーキング／inbound ポリシングは VPP 系と同様に VPP 内、加えて VPP の DSCP マークでキーイングした tc HTB 送出ツリーを物理 WAN netdev に描画——スケジューリング行は適用され、数えて落としません。実装済み・fixture 検証済み。ライブシェーピング（クラスカウンタ、realtime 上限、借用、トンネル外側ヘッダマーキング）は未検証（ED-18a.3）。オフロードは判断 D4 で有効のままのため、GSO 下で HTB 会計は歪みます（ユーザーガイド2.1.1節）。 | tc HTB 送出ツリー＋DSCP 分類——HQoS の指定等価物。 | kernel と同じ tc HTB。 |
-| IKEv2 | VPP ikev2 プラグイン。proposal はキーサイズ明示のピン留め CLI 構文で描画（F39 構文・鍵長と IKE/CHILD 交渉は第12弾 P6-13e で実機確認。第14弾では F44 の FRR watchdog／apply 競合は実機解消確認、SA 成立・ESP カウンタ増加・crypto error 0・profile／SA 残留なしの撤回クリーンも確認したが、トンネルトラフィックは双方向不達——F45、復号内側 GRE が ip4-local 未知プロトコルで drop。機構は証明されパッチ147でコード修正済み、再検証は第15弾待ち。ESP トラフィックは未合格）。replay 窓は 512（原典の 448 は2の冪でなく、上流の replay チェックは常時有効）。IKE SA 寿命は上流に概念が無く相手主導、PFS は主導・強制不可——残存制限として記録。証明書ファイルは applier が配置。 | VPP 系と同じ（VPP ikev2 プラグイン）。スケジューリング用トンネル外側ヘッダ DSCP マーキングは ED-18a.3 で、トンネル形式毎に未検証です。 | swanctl 描画による strongSwan。モデルに DPD パラメータ自体が無いため strongSwan 既定が支配。削除した接続定義は charon 再起動まで残ります（swanctl に unload が無い）。 | kernel と同じ。 |
+| IKEv2 | VPP ikev2 プラグイン。proposal はキーサイズ明示のピン留め CLI 構文で描画（F39 構文・鍵長と IKE/CHILD 交渉は第12弾 P6-13e で実機確認。ESP トンネルトラフィックは第15弾で実トラフィック検証済み、単一 VM netns 範囲で P6-13e PASS：トンネル ping/iperf 双方向、ESP encrypt 7,181／decrypt 81,585、crypto error 0、ip4-local 未知プロトコル増加なし、撤回クリーン、2回目 apply 冪等——F45 の保護 GRE 修正を実機確認。DPDK 接続形式 P6-13d は未実施）。replay 窓は 512（原典の 448 は2の冪でなく、上流の replay チェックは常時有効）。IKE SA 寿命は上流に概念が無く相手主導、PFS は主導・強制不可——残存制限として記録。証明書ファイルは applier が配置。 | VPP 系と同じ（VPP ikev2 プラグイン）。スケジューリング用トンネル外側ヘッダ DSCP マーキングは ED-18a.3 で、トンネル形式毎に未検証です。 | swanctl 描画による strongSwan。モデルに DPD パラメータ自体が無いため strongSwan 既定が支配。削除した接続定義は charon 再起動まで残ります（swanctl に unload が無い）。 | kernel と同じ。 |
 | LAN NAT 1:1 | 自前プラグイン `vpp-plugin-lannat` で意味論を再現。第10弾で AF-XDP 実トラフィック検証済み（P6-06b、F33 再設計確認、F26 arc 単一含む）。 | VPP 系と同じ。トラフィック未検証。 | nftables。第9弾で単一 VM netns 版・AF-XDP 脚と共有する統一保存形式の実トラフィック検証済み（P6-06c）。 | nftables（開示付きカーネルハイブリッド）。トラフィック未検証。 |
 | SRv6 | どのプレーンでも verb が SRv6 を描画しません（verb 集合に locator/SID フィールドが無い）。linux-cp 変換範囲は未検証（ED-09）。 | VPP 系と同じ。 | — | zebra-rs は SRv6 ネイティブですが、写像元の flexiWAN verb がありません。 |
 
@@ -214,12 +214,12 @@ VPP+AF-XDP の合格（単一 VM 版の veth 上を含む）は VPP+DPDK を
   マーキング／policing の実トラフィック（第14弾、
   P6-07b PASS、F43 実機解消確認：DSCP EF/AF11 ワイヤ、
   ECN 保持、policing 区別、arc 順序読み戻し、撤回・
-  再適用クリーン）、および VPP ikev2 脚の第14弾再検証
-  （再び不合格：P6-13e は F44 実機解消確認、SA・ESP
-  カウンタ・crypto error 0・撤回クリーンは確認したが
-  トンネルトラフィック双方向不達（F45）——復号内側 GRE
-  が ip4-local 未知プロトコルで drop。パッチ147で
-  コード修正済み、第15弾の実機再検証待ち）、
+  再適用クリーン）、および VPP ikev2 トンネル脚（第15弾、
+  P6-13e PASS、F45 実機解消確認：トンネル ping/iperf
+  双方向、ESP encrypt 7,181／decrypt 81,585、crypto
+  error 0、ip4-local 未知プロトコル増加なし、gre0 rx
+  増加、対向解決、2回目 apply 冪等、撤回クリーン・DIA
+  復旧）、
   トラフィック、virtio NIC での DPDK vfio バインドと
   再起動永続化（リンク基準はラボで未達）。これは VM／veth
   媒体であり、管理ワークフローと転送経路の証明であって、
@@ -227,9 +227,9 @@ VPP+AF-XDP の合格（単一 VM 版の veth 上を含む）は VPP+DPDK を
 - **多 VM 構成／実機待ち（Phase 6 残り）**：DPDK の
   転送・NAT・トンネル実トラフィック、cradle 転送と操舵、
   全プレーンの multilink カウンタ・強制方向・品質駆動の
-  再選択・キャリア断フェイルオーバー、VPP ikev2
-  トンネルトラフィック再検証（F45 と P6-13b 証明書の
-  判断）、
+  再選択・キャリア断フェイルオーバー、P6-13b 証明書の
+  判断（資格情報プロビジョニング未実装、本人の判断事項）
+  と DPDK 形式の VPP ikev2 脚 P6-13d、
   実 NIC での DPDK PMD
   バインド、FRR 話題一式のライブ読み戻し、zebra-rs の
   OSPF/BGP/ポリシー読み戻しと apt リポジトリ導入、
@@ -256,10 +256,10 @@ VPP+AF-XDP の合格（単一 VM 版の veth 上を含む）は VPP+DPDK を
 - **本番検証済みのデータプレーンが無い**（ED-02/ML-01）：
   kernel と AF-XDP の転送・NAT・IPv6・トンネル、両変種の
   LAN-NAT 1:1、kernel tc HTB QoS（逆向き policer 含む）、
-  strongSwan IKEv2 PSK 脚は単一 VM netns 版でのみ
-  検証済みで（第9〜第12弾）、DPDK トラフィック、cradle、
-  multilink 実トラフィック、AF-XDP QoS の DSCP
-  マーキング、VPP ikev2 ESP 脚は未検証です。上記の検証境界を参照。これが最も重い
+  strongSwan IKEv2 PSK 脚、AF-XDP QoS マーキング／
+  policing、VPP ikev2 ESP 脚は単一 VM netns 版でのみ
+  検証済みで（第9〜第15弾）、DPDK トラフィック、cradle、
+  multilink 実トラフィックは未検証です。上記の検証境界を参照。これが最も重い
   制限です。
 - **配布は tarball のみ**：タグ付きリリースは管理
   （backend＋frontend バンドル）とエッジ（agent）の tarball
