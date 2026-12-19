@@ -1269,6 +1269,49 @@ gre0/loop0/loop1, peer fwg1 capture with MACs, and
 a memif/WAN-ingress trace of one reverse packet.
 ED-02a.2 stays partial (P6-07b re-validation and
 13e/F45 outstanding), count stays 21 parents.
+Patch 146 (2026-12-19) reflects the Phase 6
+tranche 13 results (2026-12-19, single-VM netns
+variant: P6-07b and P6-13e live re-validation of
+the patch-141/142 fixes) into ED-02 and the
+compatibility matrix, exactly as judged; no leg
+passed. P6-07b (AF-XDP QoS) FAILed as new F43:
+the qos-on apply returned 200, the dscp-mark
+rules (EF/AF11, dst/src forms, both interfaces)
+installed and the marked counters rose, but QoS
+enablement stopped traffic -- iperf stuck on SYN
+retransmits, ping 100% loss, zero packets on the
+WAN capture, NAT44 non-SYN / unsupported-ICMP
+counters rising -- so DSCP never reached the wire
+and policing distinction, ECN and checksum were
+unmeasured; qos-off recovered, qos-on reproduced,
+and the qos-off retract was clean. The F43
+mechanism (policer-classify's opaque write
+clobbering the sv-reassembly cache NAT44 reads,
+after the mark node's registration reordered the
+feature arc) and its fix landed in code in patch
+144; live re-validation is pending tranche 14
+and no pass is recorded. P6-13e (VPP ikev2,
+AF-XDP) FAILed: `vpp-crypto-engines` installed,
+the openssl/native/ipsecmb engines registered,
+the SA came up, ESP encrypt/decrypt counters
+rose with crypto engine error 0, and retract was
+clean with no profile/SA residue -- the F42
+crypto and F39 residue sub-results are confirmed
+live, which is not a leg pass -- but tunnel
+traffic was unreachable in both directions, the
+separate finding F45 (mechanism unproven; the
+tranche-14 diagnostic capture list is recorded
+with patch 145 above). Attempts 1-2 also exposed
+F44 (FRR watchdog restart racing the apply, and
+the linux-cp route not returning to the VPP FIB);
+its fix landed in code in patch 145, live
+re-validation pending tranche 14. ED-02a.1
+remains partial with only P6-13b (certificate
+form, not run -- credential provisioning
+unimplemented, a maintainer decision)
+outstanding; ED-02a.2 remains partial (P6-07b
+and P6-13e outstanding); no parent closes, count
+stays 21 parents.
 
 ---
 
@@ -1340,8 +1383,8 @@ ED-02a.2 stays partial (P6-07b re-validation and
 ### ED-02 — Real-traffic / real-VM validation (Phase 6) — the umbrella open item ★ core item
 - Partially validated (patch 121 reflection of tranches 1-7, patch 128 reflection of
   tranche 8, patch 134 reflection of tranche 9, patch 136 reflection of
-  tranche 10, patch 140 reflection of tranche 11 and patch 143 reflection of
-  tranche 12, 2026-12-13 to 2026-12-19,
+  tranche 10, patch 140 reflection of tranche 11, patch 143 reflection of
+  tranche 12 and patch 146 reflection of tranche 13, 2026-12-13 to 2026-12-19,
   single-VM netns variant: clients/peer as namespaces in the maintainer's VirtualBox VM,
   virtio/veth medium, management workflow throughout). The legs actually run and their final
   verdicts are recorded per sub-entry below and in the tranche summary at the end of this
@@ -1355,11 +1398,13 @@ ED-02a.2 stays partial (P6-07b re-validation and
   pass .1/.2 sub-entries (medium recorded) but never .3, ED-02a.5, ED-02c.2 or ML-04a.
   - ED-02a End-to-end traffic through the edge — forwarding/NAT/firewall, IPv6 and tunnel
     traffic now observed on the kernel and VPP+AF-XDP variants (below); the LAN-NAT and QoS
-    legs ran in tranches 8-12 (2026-12-16 to 2026-12-19) with P6-06b, P6-06c and
+    legs ran in tranches 8-13 (2026-12-16 to 2026-12-19) with P6-06b, P6-06c and
     P6-07c passing
-    (below); the IKEv2 legs ran in tranches 11-12 (P6-13a FAIL F40 in tranche 11,
-    PASS in tranche 12; P6-13e FAIL F39 then F42; P6-13b not run) and P6-07b
-    still fails (F41, DSCP marking), so no ED-02a sub-entry passes yet. Each variant requires the
+    (below); the IKEv2 legs ran in tranches 11-13 (P6-13a FAIL F40 in tranche 11,
+    PASS in tranche 12; P6-13e FAIL F39, then F42, then F44/F45 in tranche 13;
+    P6-13b not run) and P6-07b
+    still fails (F43 in tranche 13, QoS enablement stops traffic), so no ED-02a
+    sub-entry passes yet. Each variant requires the
     full topical set in that variant's form: forwarding, NAT (masquerade), firewall deny/restore,
     IPv6 forwarding, tunnels, LAN-NAT 1:1, QoS form, IKEv2 form (see runbook P6-03–P6-07,
     P6-12, P6-13). Previously the coverage map closed ED-02a on P6-03/04/05/12 alone, silently
@@ -1406,17 +1451,29 @@ ED-02a.2 stays partial (P6-07b re-validation and
       256-byte offset live, and the inbound policing distinction worked
       (low ~10.5 vs high ~65.6 Mbit/s), but DSCP marking never reached
       the wire (tos 0x0 both flows) despite rising conform counters —
-      the policer mark write is suspected `b->data`-anchored; fix landed
-      in code in patches 141-142, live re-validation pending tranche 13.
+      the policer mark write is suspected `b->data`-anchored. In tranche 13
+      (2026-12-19) P6-07b FAILed again as F43: qos-on apply 200, dscp-mark
+      rules installed and marked counters rising, but QoS enablement
+      stopped traffic (SYN retransmits only, ping 100% loss, WAN capture
+      empty, NAT44 non-SYN/unsupported-ICMP counters rising), DSCP not on
+      the wire, policing/ECN/checksum unmeasured, qos-off retract clean;
+      the mechanism (policer-classify opaque write clobbering the
+      sv-reassembly cache after the mark node reordered the arc) is fixed
+      in code in patch 144, live re-validation pending tranche 14.
       P6-13e (VPP ikev2) FAIL in tranche 11 (F39: proposal rendering
-      unparseable by the pinned VPP, profile survived retraction) and
-      again in tranche 12 as F42: profile syntax/key size confirmed
-      live (F39), IKE_SA ESTABLISHED and CHILD INSTALLED, but every ESP
-      packet dropped with a crypto engine error (no working IPSec
-      crypto engine in the current Ansible VPP configuration) and the
-      profile retract residue persists; fix landed in code in patches
-      141-142, live re-validation pending tranche 13. Remaining: QoS
-      DSCP marking (P6-07b), VPP ikev2 (P6-13e).
+      unparseable by the pinned VPP, profile survived retraction), again
+      in tranche 12 as F42 (profile syntax/key size confirmed live, IKE_SA
+      ESTABLISHED and CHILD INSTALLED, but every ESP packet dropped with a
+      crypto engine error and the profile retract residue persisted), and
+      again in tranche 13: `vpp-crypto-engines` installed and engines
+      registered, SA up, ESP counters rising, crypto error 0 and retract
+      clean with no profile/SA residue (the F42 crypto and F39 residue
+      sub-results confirmed live, not a leg pass), but tunnel traffic
+      unreachable in both directions (separate finding F45, mechanism
+      unproven, tranche-14 capture list recorded), and attempts 1-2 hit
+      F44 (FRR watchdog restart racing the apply; linux-cp route not
+      returning to the VPP FIB), fixed in code in patch 145 pending
+      tranche 14. Remaining: QoS (P6-07b), VPP ikev2 (P6-13e).
     - ED-02a.3 VPP+DPDK (same VPP forms on the DPDK attachment). **Not run**: convergence
       (P6-01a) and binding (P6-02a, partial) only; the traffic legs P6-03a/04a/05a and the
       LAN-NAT/QoS/IKEv2 legs P6-06a/07a/13d need a multi-VM or hardware topology — the

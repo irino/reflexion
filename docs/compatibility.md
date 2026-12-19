@@ -14,20 +14,22 @@ release has been cut or tagged; the tree carries version `0.1.0`.
 The management plane and the agent's control paths are exercised
 live, and edge forwarding under traffic has now been observed on
 the kernel and VPP+AF-XDP planes in the single-VM netns variant
-of Phase 6 (tranches 1-12, 2026-12-13 to 2026-12-19: forwarding,
+of Phase 6 (tranches 1-13, 2026-12-13 to 2026-12-19: forwarding,
 NAT, firewall, IPv6 and tunnels through the management workflow,
 kernel LAN-NAT 1:1 with the unified saved shape, the
 AF-XDP/kernel plane switch, AF-XDP LAN-NAT 1:1, kernel tc HTB
 QoS incl. the reverse policer, and the strongSwan IKEv2 PSK leg;
 see the verification boundary below for the exact scope).
 The DPDK traffic legs, cradle, multilink-under-traffic, AF-XDP
-QoS DSCP marking (failed in tranche 12 as F41: classification and
-policing verified live, marking not on the wire; fix landed in
-code in patches 141-142, live re-validation pending tranche 13)
-and the VPP ikev2 leg (failed in tranche 12 as F42: negotiation
-and CHILD SA verified, ESP dropped by a crypto engine error;
-fix landed in code in patches 141-142, re-validation pending
-tranche 13) remain unverified
+QoS (failed in tranche 13 as F43: qos-on apply and dscp-mark
+rules verified, but QoS enablement stops traffic and DSCP is
+not on the wire; fix landed in code in patch 144, live
+re-validation pending tranche 14)
+and the VPP ikev2 leg (failed in tranche 13: crypto engines,
+SA, ESP counters and clean retract verified, but tunnel
+traffic unreachable both directions, F45, with the F44 FRR
+watchdog/apply race fixed in code in patch 145;
+re-validation pending tranche 14) remain unverified
 (open item ED-02), so no
 data plane is production-verified. The full list of what is open
 is [open-items.md](open-items.md); this document is the
@@ -167,7 +169,7 @@ cradle requires zebra-rs by construction.
 
 |  | VPP+DPDK (default) | VPP+AF_XDP | VPP+DPDK/af-packet WAN (hybrid, ED-18a) | kernel | cradle |
 |---|---|---|---|---|---|
-| **FRR** (default) | The original-compatible base. Edge Ansible convergence verified live on the VM (P6-01a, second run idempotent) and DPDK vfio binding + reboot persistence proven on virtio NICs except the lab link criterion (P6-02a partial). **Forwarding under traffic not verified — the DPDK traffic legs need a multi-VM or hardware topology (ED-02a.3).** | Same plan as DPDK; only NIC attachment differs. Convergence verified live (P6-01c), and forwarding/NAT/firewall (P6-03b), IPv6 (P6-04b) and the ported VXLAN tunnel (P6-05b) verified under traffic in the single-VM netns variant (veth medium, tranches 5-7). LAN-NAT 1:1 verified under traffic in tranche 10 (P6-06b: F33 redesign confirmed live incl. FRR dummy-route/linux-cp parts, identity mapping, F26 arc single-entry on re-attach), the QoS subset leg failed in tranches 10-12 (F36 mechanism 2, then F41 in tranche 12: skip-17 classify hits confirming the 256-byte AF-XDP offset and the inbound policing distinction verified live, but DSCP marking not on the wire; VLAN-tagged interfaces a known limitation; fix landed in code in patches 141-142, re-validation pending tranche 13), and the VPP ikev2 leg failed in tranches 11-12 (P6-13e, F39 then F42: proposal syntax/key size and IKE/CHILD negotiation verified live in tranche 12, ESP dropped by a crypto engine error and profile retract residue persists; fix landed in code in patches 141-142, re-validation pending tranche 13) (ED-02a.2 partial). | Implemented (patches 101-105): LAN DPDK, WAN kernel-owned af-packet, HTB tree on the physical WAN netdev. Plane identity, Ansible rendering/refusals, name resolution, pre-flight, HTB rendering, retraction and watchdog are fixture-verified; **no live run recorded — shaping under traffic, retraction/persistence and performance are not verified (ED-18a.3-a.5, runbook P6-22).** Not an ED-02 variant leg (decision D7); its legs live under ED-18. | Convergence verified live (P6-01b, incl. plane exclusivity), and forwarding/NAT/firewall (P6-03c), IPv6 (P6-04c) and VXLAN + GRE+xfrm tunnels (P6-05c/d) verified under traffic through the management workflow in the single-VM netns variant (tranche 3). LAN-NAT 1:1 verified under traffic in tranche 9 with the same saved rule as the AF-XDP leg (P6-06c, patch-126 unified shape, F30 fix confirmed), the tc HTB QoS leg verified under traffic in tranche 10 (P6-07c: EF/AF11 marking, ECN preserved, checksums clean) with the reverse-policer distinction verified in tranche 11 (F37: low ~21.8 vs high ~54.3 Mbit/s, EF 0xb8, AF11 0x28, bad cksum 0, no P6-07c regression), and the strongSwan IKEv2 PSK leg verified under traffic in tranche 12 (P6-13a PASS: SA/CHILD established, bidirectional tunnel ping, ESP counters rising, clean retract; F38/F40 confirmed live; the certificate form P6-13b is not run, credential provisioning unimplemented pending a maintainer decision — the only ED-02a.1 remainder) (ED-02a.1 partial). | Not supported — cradle requires zebra-rs. |
+| **FRR** (default) | The original-compatible base. Edge Ansible convergence verified live on the VM (P6-01a, second run idempotent) and DPDK vfio binding + reboot persistence proven on virtio NICs except the lab link criterion (P6-02a partial). **Forwarding under traffic not verified — the DPDK traffic legs need a multi-VM or hardware topology (ED-02a.3).** | Same plan as DPDK; only NIC attachment differs. Convergence verified live (P6-01c), and forwarding/NAT/firewall (P6-03b), IPv6 (P6-04b) and the ported VXLAN tunnel (P6-05b) verified under traffic in the single-VM netns variant (veth medium, tranches 5-7). LAN-NAT 1:1 verified under traffic in tranche 10 (P6-06b: F33 redesign confirmed live incl. FRR dummy-route/linux-cp parts, identity mapping, F26 arc single-entry on re-attach), the QoS subset leg failed in tranches 10-13 (F36 mechanism 2, F41 in tranche 12, then F43 in tranche 13: qos-on apply 200 and dscp-mark rules installed with marked counters rising, but QoS enablement stops traffic -- SYN stuck, ping 100% loss, WAN capture empty -- DSCP not on the wire and policing/ECN/checksum unmeasured, qos-off retract clean; VLAN-tagged interfaces a known limitation; fix landed in code in patch 144, re-validation pending tranche 14), and the VPP ikev2 leg failed in tranches 11-13 (P6-13e, F39 then F42, then in tranche 13 crypto engines registered, SA up, ESP counters rising, crypto error 0 and retract clean with no profile/SA residue, but tunnel traffic unreachable both directions -- F45, mechanism unproven -- and the F44 FRR watchdog/apply race with linux-cp FIB non-return; fixes landed in code in patch 145, re-validation pending tranche 14) (ED-02a.2 partial). | Implemented (patches 101-105): LAN DPDK, WAN kernel-owned af-packet, HTB tree on the physical WAN netdev. Plane identity, Ansible rendering/refusals, name resolution, pre-flight, HTB rendering, retraction and watchdog are fixture-verified; **no live run recorded — shaping under traffic, retraction/persistence and performance are not verified (ED-18a.3-a.5, runbook P6-22).** Not an ED-02 variant leg (decision D7); its legs live under ED-18. | Convergence verified live (P6-01b, incl. plane exclusivity), and forwarding/NAT/firewall (P6-03c), IPv6 (P6-04c) and VXLAN + GRE+xfrm tunnels (P6-05c/d) verified under traffic through the management workflow in the single-VM netns variant (tranche 3). LAN-NAT 1:1 verified under traffic in tranche 9 with the same saved rule as the AF-XDP leg (P6-06c, patch-126 unified shape, F30 fix confirmed), the tc HTB QoS leg verified under traffic in tranche 10 (P6-07c: EF/AF11 marking, ECN preserved, checksums clean) with the reverse-policer distinction verified in tranche 11 (F37: low ~21.8 vs high ~54.3 Mbit/s, EF 0xb8, AF11 0x28, bad cksum 0, no P6-07c regression), and the strongSwan IKEv2 PSK leg verified under traffic in tranche 12 (P6-13a PASS: SA/CHILD established, bidirectional tunnel ping, ESP counters rising, clean retract; F38/F40 confirmed live; the certificate form P6-13b is not run, credential provisioning unimplemented pending a maintainer decision — the only ED-02a.1 remainder) (ED-02a.1 partial). | Not supported — cradle requires zebra-rs. |
 | **zebra-rs** | Rendering verified; linux-cp carries zebra-rs's kernel routes into VPP as it does FRR's. Whether nexthop-object / seg6 routes survive linux-cp conversion is unverified (ED-09). | Rendering verified; same linux-cp caveat. | Selectable with zebra-rs by the same plane classification; the hybrid fixture evidence above is the claim, with the same linux-cp caveat and no live run recorded (ED-18a.3-a.5). | Rendering verified. Live zebra-rs verification to date covers a static route applied and read back; OSPF/BGP/policy YAML readback is outstanding (ED-04). | Verb wiring implemented (native bridge via the zebra-rs document; tunnels/firewall/NAT as the disclosed kernel hybrid). Multilink steering has no cradle form (ED-08). No live cradle run recorded. |
 
 Feature form by data plane, where it differs. The "VPP planes"
@@ -180,7 +182,7 @@ is recorded as such and does not upgrade the others:
 |---|---|---|---|---|
 | Multilink | Full form: `reflexion-fwabf` plugin, per-packet selection, IPv4 + IPv6 (extension), per-policy quality overrides (extension). Control plane verified live; traffic not (ML-01). CLI transport cannot create ACLs or reset stats on the pinned VPP build — the binary API is the full path (ML-06, kept open by maintainer decision). | As the VPP planes (steering stays in the plugin; HTB queueing delay on a shaped WAN is what the quality monitor observes). Implemented; traffic not verified (ED-18a.3). | Route-level steering through agent-owned `ip rule`s/tables, same eligibility engine; load balancing is ECMP flow hashing (disclosed semantic difference); wan-rx attach not expressible, counted in plan notes. | Not applied — cradle's eBPF pipeline does not consult kernel policy rules (ED-08). |
 | QoS | Classification, DSCP marking, inbound policing applied; outbound hierarchical scheduling counted and disclosed, not applied (no upstream HQoS; re-port examined and declined). Egress scheduling via a kernel tc hop is the hybrid plane in the next column (ED-18a), not this form. | Classification/DSCP marking/inbound policing in VPP as the VPP planes, plus the tc HTB egress tree rendered on the physical WAN netdev keyed on VPP's DSCP marks — scheduling rows applied, not counted as dropped. Implemented and fixture-verified; live shaping (class counters, realtime limit, borrowing, tunnel outer-header marking) not verified (ED-18a.3). Offloads stay on by decision D4, so HTB accounting is distorted under GSO (user guide section 2.1.1). | tc HTB egress tree with DSCP classification — the designated HQoS equivalent. | tc HTB, as kernel. |
-| IKEv2 | VPP ikev2 plugin; proposals render in the pinned CLI syntax with explicit key size (F39 syntax/key size and IKE/CHILD negotiation verified live in tranche 12, P6-13e; ESP traffic not yet passed — F42 crypto engine error, fix in patches 141-142 pending tranche 13); replay window set to 512 (the original's 448 is not a power of two; upstream replay check is always on). IKE SA lifetime has no upstream concept (peer-driven) and PFS cannot be initiator-enforced — recorded residual limitations. Certificate files are provisioned by the applier. | As the VPP planes (VPP ikev2 plugin); tunnel outer-header DSCP marking for scheduling is ED-18a.3, unverified per tunnel form. | strongSwan via swanctl rendering. No DPD parameter exists in the model, so strongSwan's default governs; removed connection definitions stay in charon until it restarts (swanctl has no unload). | As kernel. |
+| IKEv2 | VPP ikev2 plugin; proposals render in the pinned CLI syntax with explicit key size (F39 syntax/key size and IKE/CHILD negotiation verified live in tranche 12, P6-13e; in tranche 13 the crypto engines registered, the SA came up, ESP counters rose with crypto error 0 and retract left no profile/SA residue, but tunnel traffic was unreachable both directions — F45, with the F44 FRR watchdog/apply race fixed in code in patch 145, re-validation pending tranche 14; ESP traffic not yet passed); replay window set to 512 (the original's 448 is not a power of two; upstream replay check is always on). IKE SA lifetime has no upstream concept (peer-driven) and PFS cannot be initiator-enforced — recorded residual limitations. Certificate files are provisioned by the applier. | As the VPP planes (VPP ikev2 plugin); tunnel outer-header DSCP marking for scheduling is ED-18a.3, unverified per tunnel form. | strongSwan via swanctl rendering. No DPD parameter exists in the model, so strongSwan's default governs; removed connection definitions stay in charon until it restarts (swanctl has no unload). | As kernel. |
 | LAN NAT 1:1 | reflexion's own `vpp-plugin-lannat`, semantics reproduced; translation proven under traffic on AF-XDP in tranche 8, but the leg failed in tranche 9 because the advertisement's Null0 static synced via linux-cp as a FIB drop and inbound initiation died at NAT44 out2in (F33, code-fixed in patches 130/133; live re-validation pending). | As the VPP planes; traffic unverified. | nftables; verified under traffic in the single-VM netns variant in tranche 9 with the unified saved shape shared with the AF-XDP leg (P6-06c). | nftables (kernel hybrid, disclosed); traffic unverified. |
 | SRv6 | No verb renders SRv6 on any plane (the verb set carries no locator/SID fields); linux-cp conversion range unverified (ED-09). | As the VPP planes. | — | zebra-rs is SRv6-native, but no flexiWAN verb maps to it. |
 
@@ -212,12 +214,17 @@ Three levels, kept separate everywhere in this project:
   without state surgery (tranche 9), AF-XDP LAN-NAT 1:1
   and kernel tc HTB QoS traffic (tranche 10) and its reverse
   policer (tranche 11, F37), and the strongSwan IKEv2 PSK leg
-  (tranche 12, P6-13a PASS, F38/F40 confirmed live; the AF-XDP
-  QoS leg failed there as F41 — classification/policing verified,
-  DSCP marking not on the wire — and the VPP ikev2 leg as F42,
-  negotiation verified but ESP dropped by a crypto engine
-  error, fixes landed in code in patches 141-142 awaiting
-  tranche 13 live re-validation),
+  (tranche 12, P6-13a PASS, F38/F40 confirmed live), and the
+  tranche-13 re-validation of the AF-XDP QoS and VPP ikev2
+  legs, both of which failed again (P6-07b as F43: qos-on
+  apply and dscp-mark rules in, marked counters rising, but
+  QoS enablement stops traffic and DSCP is not on the wire,
+  policing/ECN/checksum unmeasured, retract clean, fix in
+  code in patch 144; P6-13e: crypto engines, SA, ESP
+  counters, crypto error 0 and clean retract verified, but
+  tunnel traffic unreachable both directions, F45, plus the
+  F44 FRR watchdog/apply race fixed in code in patch 145;
+  both await tranche 14 live re-validation),
   plus DPDK vfio binding and reboot persistence on virtio NICs
   (link criterion unmet in the lab). This is a VM/veth medium:
   it proves the management workflow and the forwarding paths,
@@ -226,9 +233,10 @@ Three levels, kept separate everywhere in this project:
   remainder)**: DPDK forwarding/NAT/tunnels under traffic;
   cradle forwarding and steering; multilink counters,
   enforcement direction, quality-driven re-selection and
-  carrier-down failover on every plane; AF-XDP QoS DSCP-marking
-  re-validation (F41) and VPP ikev2 ESP re-validation
-  (F42, plus the P6-13b certificate decision); DPDK
+  carrier-down failover on every plane; AF-XDP QoS
+  re-validation (F43) and VPP ikev2 tunnel-traffic
+  re-validation (F44/F45, plus the P6-13b certificate
+  decision); DPDK
   PMD binding on physical NICs; the FRR topical live readback set; zebra-rs
   OSPF/BGP/policy readback and the apt-repository install;
   plugin throughput (the single global mutex, ML-04, is

@@ -55,6 +55,31 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Changed
 
+- **Phase 6 tranche 13 results reflected** (patch 146,
+  open item ED-02): documentation only. The register and
+  the compatibility matrix now record the tranche 13
+  P6-07b/P6-13e live re-validation (2026-12-19,
+  single-VM netns variant) exactly as judged; no leg
+  passed. P6-07b AF-XDP QoS failed as F43 (qos-on apply
+  200, dscp-mark rules installed, marked counters
+  rising, but QoS enablement stops traffic -- SYN stuck,
+  ping 100% loss, WAN capture empty, NAT44
+  non-SYN/unsupported-ICMP rising -- DSCP not on the
+  wire, policing/ECN/checksum unmeasured, qos-off
+  retract clean; mechanism and fix in patch 144).
+  P6-13e VPP ikev2 failed (crypto engines registered,
+  SA up, ESP counters rising, crypto error 0, retract
+  clean with no profile/SA residue -- F42 crypto and
+  F39 residue sub-results confirmed, not a leg pass --
+  but tunnel traffic unreachable both directions, F45;
+  F44 FRR watchdog/apply race and linux-cp FIB
+  non-return fixed in code in patch 145). Fixes in
+  patches 144-145 await tranche 14 live re-validation,
+  no pass recorded for either leg. ED-02a.1 stays
+  partial with only P6-13b (certificate, maintainer
+  decision) outstanding, ED-02a.2 stays partial
+  (P6-07b, P6-13e), no parent closes, count stays 21
+  parents.
 - **Phase 6 tranche 12 results reflected** (patch 143,
   open item ED-02): documentation only. The register and
   the compatibility matrix now record the tranche 12
