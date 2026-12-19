@@ -599,6 +599,58 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Fixed
 
+- **AF-XDP QoS の DSCP マーキングがバッファ先頭でなく
+  パケットへ書くようになりました**（agent＋
+  reflexion-lannat プラグイン、パッチ141、Phase 6
+  第12弾発見 F41）：第12弾でパッチ139の256バイト
+  オフセット導出が実機確認されました（hits は
+  skip-17 表のみ、inbound policing 区別あり、mark
+  policer の conform カウンタ増加）。しかし DSCP は
+  ワイヤに出ませんでした（両フローとも tos 0x0、
+  中盤パケット含む）。policer-classify の
+  mark-and-transmit 書き込みは `current_data` を
+  無視して `b->data + 15` 起点です——ピン留め27.02
+  逆アセンブル（ethertype 照合は `b->data + 12`、
+  TOS 書き込みは `b->data + 15`、ECN 保持、
+  チェックサムもそこで再計算）とプローブ
+  （`b->data + 256` に模擬配置したパケットでは
+  headroom の TOS バイトが EF になり、分類された
+  パケットの TOS は 0 のまま）で確認——ため、
+  AF-XDP ではマークが UMEM headroom に落ちます。
+  分類と policing は policer-classify に残し、
+  アクションは transmit/drop のみにしました
+  （mark アクションの利用者はアプリケーション識別
+  の marker/threshold policer のみで、QoS 族の
+  policer は元々マークしません）。既存の
+  reflexion-lannat プラグインに新しい
+  `reflexion-dscp-mark` ノードを追加し、
+  ip4-unicast arc で `ip4-policer-classify` の後、
+  `reflexion-lannat` の前に置いて、同じ
+  アプリケーションルールをパケットの current data
+  で再照合し、そこへ DSCP を書きます（ECN 保持、
+  チェックサム再計算）。threshold policer が落とした
+  パケットはマークされず、生き残ったパケットは
+  入力ドライバの配置によらずマークされます。
+  agent はプラグイン dump からインタフェース毎の
+  ルールリストを収束し、読み戻しで検証し、陳腐化
+  インタフェースを消去します。プラグイン事前検査は
+  アプリケーション識別 plan に mark ノードを要求し、
+  旧プラグインは適用前に名指しで失敗します。
+  ピン留め27.02で、current_data を進めるプローブ
+  ノードにより AF-XDP 配置を模擬して検証：
+  オフセット／通常両配置・双方向とも EF で出て
+  （tos 0xb8、ECN 設定時は 0xbb、チェックサム
+  正常）、threshold policing は超過分を落とし
+  （プローブレートで100件中16件 conform）、
+  ルール撤回で tos 0x0/0x3 に戻ります。プラグインは
+  両ピン留めツリー（26.06と27.02）でビルドできます。
+  実機再検証は第13弾で、P6-07b はそれまで FAIL の
+  まま、子項目合格は記録しません。VLAN タグ付き
+  形式は両 classify ウィンドウとも外れるままです
+  （F34 の制限、不変——mark ノード自体は配置・
+  タグに依存しませんが、分類と policing は
+  依存します）。
+
 - **AF-XDP QoS 分類ウィンドウがドライバの
   パケットオフセットをカバーするようになりました**
   （agent、パッチ139、Phase 6 第11弾発見 F36

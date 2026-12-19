@@ -337,6 +337,222 @@ VNET_FEATURE_INIT (reflexion_lannat, static) = {
   .runs_after = VNET_FEATURES ("acl-plugin-in-ip4-fa"),
 };
 
+
+/*
+ * reflexion-dscp-mark (F41): DSCP marking for
+ * application identification. The upstream
+ * policer-classify mark-and-transmit action writes
+ * the DSCP at b->data + 15, ignoring current_data,
+ * so on AF-XDP -- where the packet sits 256 bytes
+ * past b->data -- the mark lands in the UMEM
+ * headroom and never reaches the wire (tranche 12:
+ * skip-17 classify hits and policing correct, tos
+ * 0x0 on the wire; probe and disassembly in the
+ * .api file's comment). Classification and policing
+ * therefore stay with policer-classify, its actions
+ * reduced to transmit/drop, and this node --
+ * ordered after ip4-policer-classify, so a packet
+ * the threshold policer dropped never reaches it,
+ * and before reflexion-lannat, so it matches the
+ * same pre-translation addresses the classifier
+ * saw -- re-matches the application rules against
+ * the packet at its current data and writes the
+ * DSCP there, ECN bits preserved, header checksum
+ * recomputed. The write is placement-independent:
+ * normal (b->data) and AF-XDP (+256) packets mark
+ * identically, and no second classify window is
+ * needed for the marking half.
+ */
+
+typedef struct
+{
+  u32 sw_if_index;
+  u8 dscp;
+  u8 matched;
+} reflexion_dscp_mark_trace_t;
+
+static u8 *
+format_reflexion_dscp_mark_trace (u8 *s, va_list *args)
+{
+  CLIB_UNUSED (vlib_main_t * vm) = va_arg (*args, vlib_main_t *);
+  CLIB_UNUSED (vlib_node_t * node) = va_arg (*args, vlib_node_t *);
+  reflexion_dscp_mark_trace_t *t =
+    va_arg (*args, reflexion_dscp_mark_trace_t *);
+
+  if (t->matched)
+    s = format (s, "reflexion-dscp-mark: sw_if_index %d dscp %d",
+		t->sw_if_index, t->dscp);
+  else
+    s = format (s, "reflexion-dscp-mark: sw_if_index %d no match",
+		t->sw_if_index);
+  return s;
+}
+
+/* First match wins, over one interface's rule list.
+   A port rule needs the L4 header in the first
+   segment: non-first fragments carry none and do
+   not match (the classify sessions they mirror
+   hash the fragment payload as if it were ports;
+   not marking a non-first fragment is the safer
+   divergence, and the first fragment marks). */
+static_always_inline const dscp_mark_rule_t *
+dscp_mark_lookup (const dscp_mark_rule_t *rules, vlib_buffer_t *b,
+		  const ip4_header_t *ip)
+{
+  uword i;
+  vec_foreach_index (i, rules)
+    {
+      const dscp_mark_rule_t *r = &rules[i];
+      const ip4_address_t *addr =
+	r->dst_form ? &ip->dst_address : &ip->src_address;
+      if (!lannat_prefix_covers (&r->prefix, addr))
+	continue;
+      if (r->proto != 0 && r->proto != ip->protocol)
+	continue;
+      if (r->has_ports)
+	{
+	  u32 l4_offset;
+	  u16 port;
+	  if (ip->protocol != IP_PROTOCOL_TCP
+	      && ip->protocol != IP_PROTOCOL_UDP)
+	    continue;
+	  if (ip4_get_fragment_offset (ip) != 0)
+	    continue;
+	  l4_offset = ip4_header_bytes (ip);
+	  if (l4_offset + 4 > b->current_length)
+	    continue;
+	  port = clib_net_to_host_u16 (
+	    *(u16 *) ((u8 *) ip + l4_offset + (r->dst_form ? 2 : 0)));
+	  if (port < r->port_first || port > r->port_last)
+	    continue;
+	}
+      return r;
+    }
+  return 0;
+}
+
+#define foreach_reflexion_dscp_mark_error \
+  _ (MARKED, "packets marked")            \
+  _ (NO_MATCH, "packets not matched (passed)")
+
+typedef enum
+{
+#define _(sym, str) REFLEXION_DSCP_MARK_ERROR_##sym,
+  foreach_reflexion_dscp_mark_error
+#undef _
+    REFLEXION_DSCP_MARK_N_ERROR,
+} reflexion_dscp_mark_error_t;
+
+static char *reflexion_dscp_mark_error_strings[] = {
+#define _(sym, string) string,
+  foreach_reflexion_dscp_mark_error
+#undef _
+};
+
+typedef enum
+{
+  REFLEXION_DSCP_MARK_NEXT_LOOKUP,
+  REFLEXION_DSCP_MARK_N_NEXT,
+} reflexion_dscp_mark_next_t;
+
+VLIB_NODE_FN (reflexion_dscp_mark_node)
+(vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
+{
+  lannat_main_t *lm = &lannat_main;
+  u32 n_left_from, *from, *to_next;
+  reflexion_dscp_mark_next_t next_index;
+
+  from = vlib_frame_vector_args (frame);
+  n_left_from = frame->n_vectors;
+  next_index = node->cached_next_index;
+
+  while (n_left_from > 0)
+    {
+      u32 n_left_to_next;
+
+      vlib_get_next_frame (vm, node, next_index, to_next, n_left_to_next);
+
+      while (n_left_from > 0 && n_left_to_next > 0)
+	{
+	  u32 bi0;
+	  vlib_buffer_t *b0;
+	  u32 next0 = REFLEXION_DSCP_MARK_NEXT_LOOKUP;
+	  u32 sw_if_index0;
+	  ip4_header_t *ip0;
+	  const dscp_mark_rule_t *rule0 = 0;
+
+	  bi0 = from[0];
+	  from += 1;
+	  n_left_from -= 1;
+	  to_next[0] = bi0;
+	  to_next += 1;
+	  n_left_to_next -= 1;
+
+	  b0 = vlib_get_buffer (vm, bi0);
+	  sw_if_index0 = vnet_buffer (b0)->sw_if_index[VLIB_RX];
+	  ip0 = vlib_buffer_get_current (b0);
+
+	  if (sw_if_index0 < vec_len (lm->ifaces))
+	    rule0 = dscp_mark_lookup (lm->ifaces[sw_if_index0].mark_rules,
+				      b0, ip0);
+
+	  if (rule0 != 0)
+	    {
+	      ip0->tos = (u8) ((rule0->dscp << 2) | (ip0->tos & 0x3));
+	      ip0->checksum = 0;
+	      ip0->checksum = ip4_header_checksum (ip0);
+	      vlib_node_increment_counter (
+		vm, reflexion_dscp_mark_node.index,
+		REFLEXION_DSCP_MARK_ERROR_MARKED, 1);
+	    }
+	  else
+	    {
+	      vlib_node_increment_counter (
+		vm, reflexion_dscp_mark_node.index,
+		REFLEXION_DSCP_MARK_ERROR_NO_MATCH, 1);
+	    }
+
+	  if (PREDICT_FALSE ((node->flags & VLIB_NODE_FLAG_TRACE)
+			     && (b0->flags & VLIB_BUFFER_IS_TRACED)))
+	    {
+	      reflexion_dscp_mark_trace_t *t =
+		vlib_add_trace (vm, node, b0, sizeof (*t));
+	      t->sw_if_index = sw_if_index0;
+	      t->dscp = rule0 != 0 ? rule0->dscp : 0;
+	      t->matched = rule0 != 0;
+	    }
+
+	  vnet_feature_next (&next0, b0);
+	  vlib_validate_buffer_enqueue_x1 (vm, node, next_index, to_next,
+					   n_left_to_next, bi0, next0);
+	}
+
+      vlib_put_next_frame (vm, node, next_index, n_left_to_next);
+    }
+
+  return frame->n_vectors;
+}
+
+VLIB_REGISTER_NODE (reflexion_dscp_mark_node) = {
+  .name = "reflexion-dscp-mark",
+  .vector_size = sizeof (u32),
+  .format_trace = format_reflexion_dscp_mark_trace,
+  .type = VLIB_NODE_TYPE_INTERNAL,
+  .n_errors = ARRAY_LEN (reflexion_dscp_mark_error_strings),
+  .error_strings = reflexion_dscp_mark_error_strings,
+  .n_next_nodes = REFLEXION_DSCP_MARK_N_NEXT,
+  .next_nodes = {
+    [REFLEXION_DSCP_MARK_NEXT_LOOKUP] = "ip4-lookup",
+  },
+};
+
+VNET_FEATURE_INIT (reflexion_dscp_mark, static) = {
+  .arc_name = "ip4-unicast",
+  .node_name = "reflexion-dscp-mark",
+  .runs_before = VNET_FEATURES ("ip4-lookup", "reflexion-lannat"),
+  .runs_after = VNET_FEATURES ("ip4-policer-classify"),
+};
+
 static clib_error_t *
 show_reflexion_lannat_fn (vlib_main_t *vm, unformat_input_t *input,
 			  vlib_cli_command_t *cmd)
@@ -359,7 +575,8 @@ show_reflexion_lannat_fn (vlib_main_t *vm, unformat_input_t *input,
       const char *kind;
       int k;
       if (vec_len (iface->input_matches) == 0
-	  && vec_len (iface->output_matches) == 0)
+	  && vec_len (iface->output_matches) == 0
+	  && vec_len (iface->mark_rules) == 0)
 	continue;
       vlib_cli_output (vm, "interface %U:", format_vnet_sw_if_index_name,
 		       lm->vnet_main, (u32) i);
@@ -376,6 +593,15 @@ show_reflexion_lannat_fn (vlib_main_t *vm, unformat_input_t *input,
 			       format_lannat_prefix, &m->dst,
 			       m->action_index);
 	    }
+	}
+      vec_foreach_index (j, iface->mark_rules)
+	{
+	  dscp_mark_rule_t *r = &iface->mark_rules[j];
+	  vlib_cli_output (
+	    vm, "  dscp-mark %s %U proto %u ports %u-%u dscp %u",
+	    r->dst_form ? "dst" : "src", format_lannat_prefix, &r->prefix,
+	    r->proto, r->has_ports ? r->port_first : 0,
+	    r->has_ports ? r->port_last : 0, r->dscp);
 	}
     }
   return 0;
@@ -400,5 +626,5 @@ VLIB_INIT_FUNCTION (reflexion_lannat_init);
 
 VLIB_PLUGIN_REGISTER () = {
   .version = VPP_BUILD_VER,
-  .description = "reflexion LAN NAT 1:1 (prefix translation, own plugin)",
+  .description = "reflexion LAN NAT 1:1 and DSCP marking (own plugin)",
 };

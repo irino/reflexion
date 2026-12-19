@@ -144,6 +144,24 @@
 //! | `reflexion_lannat_action_details` | `0xa6a2fce1` |
 //! | `reflexion_lannat_attach_dump` | `0x51077d14` |
 //! | `reflexion_lannat_attach_details` | `0xe3ff6668` |
+//!
+//! The same plugin also carries the DSCP-mark node
+//! (`reflexion-dscp-mark`, F41): the upstream
+//! policer-classify mark-and-transmit action writes
+//! the DSCP at `b->data + 15`, ignoring
+//! `current_data`, so on AF-XDP (packet 256 bytes
+//! past `b->data`) the mark lands in the UMEM
+//! headroom and never reaches the wire (tranche 12:
+//! skip-17 hits and policing correct, tos 0x0 on the
+//! wire; disassembly and offset-packet probe on the
+//! pinned 27.02). Classification and policing stay
+//! with policer-classify, its actions reduced to
+//! transmit/drop; the plugin node, ordered after
+//! `ip4-policer-classify`, re-matches the application
+//! rules at the packet's current data and writes the
+//! DSCP there. Its messages are
+//! `reflexion_dscp_mark_set` / `_dump` / `_details`
+//! in the same `.api.json`.
 
 use crate::vppapi::{BeReader, BeWriter};
 use std::net::IpAddr;
@@ -1347,6 +1365,92 @@ pub fn lannat_attach_details_parse(reply: &[u8]) -> Result<(u32, bool, LanNatMat
     Ok((sw_if_index, is_input, entry))
 }
 
+/// One DSCP-mark rule of the reflexion-dscp-mark
+/// plugin node (F41, `reflexion_lannat.api`): a
+/// prefix matched as destination (`dst_form`, ports
+/// are destination ports) or source (ports are
+/// source ports), an optional protocol (`None` =
+/// any; a rule with ports only matches TCP/UDP
+/// packets carrying the L4 header in the first
+/// segment), an optional inclusive port range, and
+/// the DSCP the node writes at the packet's current
+/// data. Rules are tried in list order, first match
+/// wins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DscpMarkRule {
+    /// True for the destination form.
+    pub dst_form: bool,
+    /// The matched IPv4 prefix.
+    pub prefix: LanNatPrefix,
+    /// The IP protocol number (`None` = any).
+    pub proto: Option<u8>,
+    /// The inclusive port range (`None` = any).
+    pub ports: Option<(u16, u16)>,
+    /// The DSCP to write (0..=63).
+    pub dscp: u8,
+}
+
+impl DscpMarkRule {
+    fn write(&self, body: &mut BeWriter) {
+        body.u8(self.dst_form as u8);
+        self.prefix.write(body);
+        body.u8(self.proto.unwrap_or(0));
+        body.u8(self.ports.is_some() as u8);
+        let (first, last) = self.ports.unwrap_or((0, 0));
+        body.u16(first);
+        body.u16(last);
+        body.u8(self.dscp);
+    }
+
+    fn read(reader: &mut BeReader) -> Result<Self, String> {
+        let dst_form = reader.u8().map_err(|err| err.to_string())? != 0;
+        let prefix = LanNatPrefix::read(reader)?;
+        let proto = reader.u8().map_err(|err| err.to_string())?;
+        let has_ports = reader.u8().map_err(|err| err.to_string())? != 0;
+        let first = reader.u16().map_err(|err| err.to_string())?;
+        let last = reader.u16().map_err(|err| err.to_string())?;
+        let dscp = reader.u8().map_err(|err| err.to_string())?;
+        Ok(DscpMarkRule {
+            dst_form,
+            prefix,
+            proto: (proto != 0).then_some(proto),
+            ports: has_ports.then_some((first, last)),
+            dscp,
+        })
+    }
+}
+
+/// The body of `reflexion_dscp_mark_set`: `{bool
+/// is_add, u32 sw_if_index, u32 count,
+/// rules[count]}`. An add carries the interface's
+/// whole rule list and replaces it; a delete (or an
+/// add with no rules) clears the list and disables
+/// the feature.
+pub fn dscp_mark_set_body(is_add: bool, sw_if_index: u32, rules: &[DscpMarkRule]) -> Vec<u8> {
+    let mut body = BeWriter::default();
+    body.u8(is_add as u8);
+    body.u32(sw_if_index);
+    body.u32(if is_add { rules.len() as u32 } else { 0 });
+    if is_add {
+        for rule in rules {
+            rule.write(&mut body);
+        }
+    }
+    body.0
+}
+
+/// Parses one `reflexion_dscp_mark_details` payload
+/// (the whole reply, starting with the message ID)
+/// into `(sw_if_index, rule)`.
+pub fn dscp_mark_details_parse(reply: &[u8]) -> Result<(u32, DscpMarkRule), String> {
+    let mut reader = BeReader::new(reply);
+    let _id = reader.u16().map_err(|err| err.to_string())?;
+    let _context = reader.u32().map_err(|err| err.to_string())?;
+    let sw_if_index = reader.u32().map_err(|err| err.to_string())?;
+    let rule = DscpMarkRule::read(&mut reader)?;
+    Ok((sw_if_index, rule))
+}
+
 // ----------------------------------------------------------------
 // af-packet host interfaces (af_packet.api): the ED-18a
 // hybrid plane's name resolution (design section 3.1,
@@ -1405,12 +1509,16 @@ pub const POLICER_TYPE_1R2C: u8 = 0;
 /// original's classification-policer type.
 pub const POLICER_TYPE_2R3C_RFC2698: u8 = 2;
 /// `SSE2_QOS_ACTION_API_DROP`.
-/// `SSE2_QOS_ACTION_API_MARK_AND_TRANSMIT` — the
-/// policer writes the action's DSCP into the packet
-/// and transmits it (the application-identification
-/// family's marking mechanism, ED-11).
-pub const POLICER_ACTION_MARK_AND_TRANSMIT: u8 = 2;
 pub const POLICER_ACTION_DROP: u8 = 0;
+// `SSE2_QOS_ACTION_API_MARK_AND_TRANSMIT` (2) is
+// deliberately not used anywhere: the pinned VPP's
+// policer-classify node writes the action's DSCP at
+// `b->data + 15`, ignoring `current_data`, so the
+// mark misses AF-XDP packets sitting 256 bytes past
+// `b->data` (F41, tranche 12). DSCP marking is the
+// reflexion-dscp-mark plugin node's job (see the
+// module documentation); policers only transmit or
+// drop.
 /// `SSE2_QOS_ACTION_API_TRANSMIT`.
 pub const POLICER_ACTION_TRANSMIT: u8 = 1;
 
@@ -1568,8 +1676,8 @@ pub struct PolicerConfig {
     /// Violate action.
     pub violate: u8,
     /// The DSCP the conform action marks with
-    /// (mark-and-transmit only; 0 for the QoS family,
-    /// whose actions never mark).
+    /// (always 0: no policer marks since F41 — the
+    /// reflexion-dscp-mark node does).
     pub conform_dscp: u8,
     /// The DSCP the exceed action marks with.
     pub exceed_dscp: u8,
@@ -1742,7 +1850,10 @@ pub fn qos_mark_enable_disable_body(
 // CLI's `policer-hit-next <policer_name>` form; the
 // pinned tree's `vnet_classify.h` registers
 // `unformat_policer_next_index` for exactly this), and
-// the policer performs the marking / dropping. The
+// the policer performs the dropping; the marking
+// is the reflexion-dscp-mark plugin node's (F41:
+// the policer's own mark write is anchored at
+// `b->data` and misses AF-XDP packets). The
 // fork's classifier-ACL chain (a classification ACL
 // list whose entries carry service-class / importance
 // user attributes, attached through fork-only
@@ -1757,22 +1868,27 @@ pub fn qos_mark_enable_disable_body(
 pub const CLASSIFY_TABLE_MEMORY_SIZE: u32 = 262_144;
 
 /// The marker policers' rate (kbps): immaterial to
-/// behaviour — all three actions mark-and-transmit
-/// the same DSCP, so the token bucket never changes
-/// the outcome — and set to 10 Gbps, the widest
+/// behaviour — all three actions transmit, so the
+/// token bucket never changes the outcome — and set
+/// to 10 Gbps, the widest
 /// interface bandwidth the original's model carries,
 /// so conform is the ordinary path.
 pub const APPID_MARKER_CIR_KBPS: u32 = 10_000_000;
 
 /// A marker policer for one (service class,
 /// importance) pair (ED-11): a 1R2C policer whose
-/// every action marks the pair's derived DSCP and
-/// transmits. It never drops: on interfaces without a
-/// QoS policy it is the whole of the classification
-/// outcome (the packet leaves with the application's
-/// DSCP), and the importance-aware drop lives in the
-/// threshold policers below.
-pub fn appid_marker_policer_config(dscp: u8) -> PolicerConfig {
+/// every action transmits. It never drops and no
+/// longer marks (F41: the policer mark write is
+/// anchored at `b->data` and misses AF-XDP
+/// packets); on interfaces without a QoS policy the
+/// classification outcome is the
+/// reflexion-dscp-mark node's DSCP write alone, and
+/// the importance-aware drop lives in the threshold
+/// policers below. The policer remains so the
+/// classify sessions keep their hit-next target and
+/// the conform counters keep counting classified
+/// traffic.
+pub fn appid_marker_policer_config() -> PolicerConfig {
     PolicerConfig {
         cir_kbps: APPID_MARKER_CIR_KBPS,
         cb: policer_burst_size(kbps_to_bps(APPID_MARKER_CIR_KBPS as u64)),
@@ -1781,12 +1897,9 @@ pub fn appid_marker_policer_config(dscp: u8) -> PolicerConfig {
         // with -7 (F28, probed on the pinned 27.02 —
         // the rate and burst themselves are accepted).
         policer_type: POLICER_TYPE_1R2C,
-        conform: POLICER_ACTION_MARK_AND_TRANSMIT,
-        exceed: POLICER_ACTION_MARK_AND_TRANSMIT,
-        violate: POLICER_ACTION_MARK_AND_TRANSMIT,
-        conform_dscp: dscp,
-        exceed_dscp: dscp,
-        violate_dscp: dscp,
+        conform: POLICER_ACTION_TRANSMIT,
+        exceed: POLICER_ACTION_TRANSMIT,
+        violate: POLICER_ACTION_TRANSMIT,
         ..Default::default()
     }
 }
@@ -1798,23 +1911,23 @@ pub fn appid_marker_policer_config(dscp: u8) -> PolicerConfig {
 /// RX bandwidth × the policy's threshold percent for
 /// the pair's importance (`low` for low-importance
 /// applications, `medium` for medium); conforming
-/// traffic is marked with the pair's DSCP and
-/// transmitted, traffic over the rate drops — except
-/// for high importance, which the original never
-/// drops, so its over-rate actions mark-and-transmit
-/// instead. The accounting difference from the
+/// traffic transmits (and is marked by the
+/// reflexion-dscp-mark node downstream, F41),
+/// traffic over the rate drops — except for high
+/// importance, which the original never drops, so
+/// its over-rate actions transmit instead. The
+/// accounting difference from the
 /// original (one shared 2R3C policer coloured by the
 /// aggregate classified rate, versus one 1R2C policer
 /// per pair) is recorded in design 12.6.
 pub fn appid_threshold_policer_config(
     rx_kbps: u64,
     percent: u64,
-    dscp: u8,
     never_drop: bool,
 ) -> PolicerConfig {
     let cir_kbps = (rx_kbps * percent / 100).max(1);
     let over = if never_drop {
-        POLICER_ACTION_MARK_AND_TRANSMIT
+        POLICER_ACTION_TRANSMIT
     } else {
         POLICER_ACTION_DROP
     };
@@ -1824,12 +1937,9 @@ pub fn appid_threshold_policer_config(
         // eir/eb stay zero, as on the marker: a nonzero
         // eb on a 1R2C policer is rejected -7 (F28).
         policer_type: POLICER_TYPE_1R2C,
-        conform: POLICER_ACTION_MARK_AND_TRANSMIT,
+        conform: POLICER_ACTION_TRANSMIT,
         exceed: over,
         violate: over,
-        conform_dscp: dscp,
-        exceed_dscp: dscp,
-        violate_dscp: dscp,
         ..Default::default()
     }
 }
@@ -2962,8 +3072,8 @@ mod tests {
     }
 
     #[test]
-    fn appid_policer_configs_mark_and_drop_by_importance() {
-        let marker = appid_marker_policer_config(46);
+    fn appid_policer_configs_transmit_and_drop_by_importance() {
+        let marker = appid_marker_policer_config();
         assert_eq!(marker.policer_type, POLICER_TYPE_1R2C);
         // F28: a 1R2C policer must carry eir = eb = 0;
         // the pinned VPP rejects any nonzero value -7.
@@ -2971,24 +3081,64 @@ mod tests {
         assert_eq!(marker.eb, 0);
         assert_eq!(marker.cir_kbps, APPID_MARKER_CIR_KBPS);
         assert_eq!(marker.cb, 125_000_000);
-        assert_eq!(marker.conform, POLICER_ACTION_MARK_AND_TRANSMIT);
-        assert_eq!(marker.exceed, POLICER_ACTION_MARK_AND_TRANSMIT);
-        assert_eq!(marker.violate, POLICER_ACTION_MARK_AND_TRANSMIT);
-        assert_eq!(marker.conform_dscp, 46);
-        // The marker body carries the DSCP in every
-        // action slot.
+        // F41: no policer action marks — the
+        // reflexion-dscp-mark node writes the DSCP at
+        // the packet's current data, where the
+        // policer's b->data-anchored write cannot
+        // reach AF-XDP packets.
+        assert_eq!(marker.conform, POLICER_ACTION_TRANSMIT);
+        assert_eq!(marker.exceed, POLICER_ACTION_TRANSMIT);
+        assert_eq!(marker.violate, POLICER_ACTION_TRANSMIT);
+        assert_eq!(marker.conform_dscp, 0);
         let body = policer_add_del_body(true, "reflexion-appid-mark-0-2", &marker);
         let tail = &body[body.len() - 6..];
-        assert_eq!(tail, &[2, 46, 2, 46, 2, 46]);
+        assert_eq!(tail, &[1, 0, 1, 0, 1, 0]);
         // Low importance at 65% of 200 Mbps: over-rate
         // drops; high importance never drops.
-        let low = appid_threshold_policer_config(200_000, 65, 10, false);
+        let low = appid_threshold_policer_config(200_000, 65, false);
         assert_eq!(low.cir_kbps, 130_000);
         assert_eq!(low.eir_kbps, 0);
         assert_eq!(low.eb, 0);
         assert_eq!(low.exceed, POLICER_ACTION_DROP);
-        let high = appid_threshold_policer_config(200_000, 100, 10, true);
-        assert_eq!(high.exceed, POLICER_ACTION_MARK_AND_TRANSMIT);
+        let high = appid_threshold_policer_config(200_000, 100, true);
+        assert_eq!(high.conform, POLICER_ACTION_TRANSMIT);
+        assert_eq!(high.exceed, POLICER_ACTION_TRANSMIT);
+    }
+
+    #[test]
+    fn dscp_mark_bodies_match_the_api_definition() {
+        // F41: the mark rules the agent programs into
+        // the reflexion-dscp-mark node.
+        let rules = [
+            DscpMarkRule {
+                dst_form: true,
+                prefix: LanNatPrefix::parse("192.168.60.0/24").unwrap(),
+                proto: Some(6),
+                ports: Some((5201, 5201)),
+                dscp: 46,
+            },
+            DscpMarkRule {
+                dst_form: false,
+                prefix: LanNatPrefix::parse("10.0.0.0/8").unwrap(),
+                proto: None,
+                ports: None,
+                dscp: 10,
+            },
+        ];
+        let body = dscp_mark_set_body(true, 7, &rules);
+        let mut expected = vec![1, 0, 0, 0, 7, 0, 0, 0, 2];
+        expected.extend([1, 192, 168, 60, 0, 24, 6, 1, 0x14, 0x51, 0x14, 0x51, 46]);
+        expected.extend([0, 10, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 10]);
+        assert_eq!(body, expected);
+        // The clear form carries no rules.
+        assert_eq!(
+            dscp_mark_set_body(false, 7, &rules),
+            vec![0, 0, 0, 0, 7, 0, 0, 0, 0]
+        );
+        // A details row round-trips.
+        let mut row = vec![0, 0x42, 0, 0, 0, 1, 0, 0, 0, 7];
+        row.extend_from_slice(&body[9..22]);
+        assert_eq!(dscp_mark_details_parse(&row).unwrap(), (7, rules[0]));
     }
 
     #[test]

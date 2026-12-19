@@ -645,6 +645,17 @@ pub trait VppApiOps: Send {
     fn lan_nat_plugin_present(&mut self) -> Result<bool, String> {
         Ok(true)
     }
+    /// Whether the reflexion-dscp-mark node (in the
+    /// same `reflexion_lannat_plugin.so`, F41) is
+    /// loaded in the dataplane. The default assumes
+    /// presence (test ops); the production ops decide
+    /// from the server's message table. An older
+    /// plugin build without the mark messages answers
+    /// false, so the preflight can name the update
+    /// instead of failing mid-apply.
+    fn dscp_mark_plugin_present(&mut self) -> Result<bool, String> {
+        Ok(true)
+    }
     /// Converges the dataplane's QoS state to the
     /// plan's (traffic map, per-interface policies) in
     /// the degraded form of design 11.8: DSCP marking
@@ -1115,6 +1126,100 @@ impl ProdVppApiOps {
             &String::from_utf8_lossy(text),
             interface,
         ))
+    }
+
+    /// The reflexion-dscp-mark node's current rules,
+    /// `sw_if_index -> rules` in list order, from the
+    /// plugin's own dump (F41) — the ground truth, so
+    /// an agent restart loses nothing. A failure
+    /// names the plugin update that fixes it: an
+    /// older `reflexion_lannat_plugin.so` has no mark
+    /// messages.
+    fn dscp_mark_dump(&mut self) -> Result<BTreeMap<u32, Vec<vppgen::DscpMarkRule>>, String> {
+        let rows = self
+            .client
+            .dump(
+                "reflexion_dscp_mark_dump",
+                "reflexion_dscp_mark_details",
+                &[],
+            )
+            .map_err(|err| {
+                format!(
+                    "reflexion_dscp_mark_dump failed ({err}); is the updated \
+                     reflexion-lannat VPP plugin (reflexion_lannat_plugin.so, \
+                     with the reflexion-dscp-mark node, F41) deployed?"
+                )
+            })?;
+        let mut map: BTreeMap<u32, Vec<vppgen::DscpMarkRule>> = BTreeMap::new();
+        for row in &rows {
+            let (index, rule) = vppgen::dscp_mark_details_parse(row)?;
+            map.entry(index).or_default().push(rule);
+        }
+        Ok(map)
+    }
+
+    /// The desired mark rules keyed by `sw_if_index`
+    /// (interface names resolved), empty lists
+    /// dropped — the shape the dump readback compares
+    /// against.
+    fn dscp_mark_desired_by_index(
+        &mut self,
+        desired: &[(String, Vec<vppgen::DscpMarkRule>)],
+    ) -> Result<BTreeMap<u32, Vec<vppgen::DscpMarkRule>>, String> {
+        let mut map: BTreeMap<u32, Vec<vppgen::DscpMarkRule>> = BTreeMap::new();
+        for (interface, rules) in desired {
+            if !rules.is_empty() {
+                map.insert(self.if_index(interface)?, rules.clone());
+            }
+        }
+        Ok(map)
+    }
+
+    /// Whether the mark node's programmed rules are
+    /// exactly the desired ones (F41): the unchanged-
+    /// desired early return in `appid_converge` must
+    /// not trust the in-memory record alone, for the
+    /// same restart reason as the classify tables.
+    fn dscp_mark_matches(
+        &mut self,
+        desired: &[(String, Vec<vppgen::DscpMarkRule>)],
+    ) -> Result<bool, String> {
+        Ok(self.dscp_mark_dump()? == self.dscp_mark_desired_by_index(desired)?)
+    }
+
+    /// Converges the mark node's rules to the desired
+    /// set (F41): interfaces the desired set no
+    /// longer names are cleared (a previous agent
+    /// process's rules included — the dump is the
+    /// ground truth), each desired interface's list
+    /// is set wholesale, and the result is read back
+    /// and compared, so a set that did not take is a
+    /// named apply failure, never a successful apply
+    /// with marking missing or stale.
+    fn dscp_mark_converge(
+        &mut self,
+        desired: &[(String, Vec<vppgen::DscpMarkRule>)],
+    ) -> Result<(), String> {
+        let want = self.dscp_mark_desired_by_index(desired)?;
+        let current = self.dscp_mark_dump()?;
+        for index in current.keys() {
+            if !want.contains_key(index) {
+                let body = vppgen::dscp_mark_set_body(false, *index, &[]);
+                self.call_checked("reflexion_dscp_mark_set", CallIntent::Delete, &body)?;
+            }
+        }
+        for (index, rules) in &want {
+            let body = vppgen::dscp_mark_set_body(true, *index, rules);
+            self.call_checked("reflexion_dscp_mark_set", CallIntent::Set, &body)?;
+        }
+        let readback = self.dscp_mark_dump()?;
+        if readback != want {
+            return Err(format!(
+                "appid: reflexion-dscp-mark rules did not take: read back \
+                 {readback:?}, desired {want:?} (F41)"
+            ));
+        }
+        Ok(())
     }
 
     /// Creates one application-identification policer
@@ -1687,6 +1792,15 @@ impl VppApiOps for ProdVppApiOps {
             .map_err(|err| err.to_string())
     }
 
+    fn dscp_mark_plugin_present(&mut self) -> Result<bool, String> {
+        // As above, from the handshake table; an older
+        // plugin build registers the LAN NAT messages
+        // but not the mark family's (F41).
+        self.client
+            .has_message("reflexion_dscp_mark_dump")
+            .map_err(|err| err.to_string())
+    }
+
     fn qos_converge(
         &mut self,
         traffic_map: &[(String, String, String)],
@@ -1767,7 +1881,16 @@ impl VppApiOps for ProdVppApiOps {
                     bindings_ok = false;
                 }
             }
-            if bindings_ok && (recorded.is_empty() || self.classify_tables_present(&recorded)?) {
+            // F41: the mark node's rules are verified
+            // the same way — a VPP restart drops them
+            // with the tables, and a stale rule list
+            // from a previous agent process would keep
+            // marking by the old policy.
+            let mark_ok = self.dscp_mark_matches(&desired.mark_rules)?;
+            if bindings_ok
+                && mark_ok
+                && (recorded.is_empty() || self.classify_tables_present(&recorded)?)
+            {
                 return Ok(());
             }
             eprintln!(
@@ -1790,6 +1913,7 @@ impl VppApiOps for ProdVppApiOps {
         // failure stay behind unattached and empty —
         // memory only, no session points at them and
         // no interface does).
+        let had_record = self.appid_applied.is_some();
         if let Some(applied) = self.appid_applied.take() {
             for (interface, head) in &applied.attached {
                 if let Ok(sw_if_index) = self.if_index(interface) {
@@ -1819,6 +1943,21 @@ impl VppApiOps for ProdVppApiOps {
             }
         }
         if desired.policers.is_empty() && desired.tables.is_empty() {
+            // F41: converge the mark node to empty too.
+            // With a record, a failure is an apply
+            // failure; without one (nothing desired,
+            // nothing recorded) the clear is
+            // best-effort stale cleanup — a plugin-less
+            // or unreachable VPP stays the no-op it was
+            // before the mark node existed, and the
+            // preflight has already named the plugin
+            // when a retracted plan used application
+            // identification.
+            match self.dscp_mark_converge(&[]) {
+                Ok(()) => {}
+                Err(err) if had_record => return Err(err),
+                Err(_) => {}
+            }
             return Ok(());
         }
         let mut policer_indexes: HashMap<String, u32> = HashMap::new();
@@ -1916,6 +2055,11 @@ impl VppApiOps for ProdVppApiOps {
             }
             attached.insert(interface.clone(), head);
         }
+        // F41: program the mark node last, once
+        // classification and policing are in place;
+        // its converge clears stale interfaces and
+        // verifies by readback.
+        self.dscp_mark_converge(&desired.mark_rules)?;
         self.appid_applied = Some(AppIdApplied {
             desired,
             table_indexes,
@@ -2181,6 +2325,10 @@ pub struct FakeVppApiOps {
     /// (F6 preflight); not recorded in `calls`, like the
     /// production probe sends no plugin message.
     pub lan_nat_present: bool,
+    /// Whether the reflexion-dscp-mark node reports
+    /// as loaded (F41 preflight); not recorded in
+    /// `calls`, like the production probe.
+    pub dscp_mark_present: bool,
     /// The canned `af_packet_dump` result (ED-18a
     /// step 2).
     pub af_packet_result: Result<Vec<vppgen::AfPacketInterface>, String>,
@@ -2195,6 +2343,7 @@ impl Default for FakeVppApiOps {
             calls: Vec::new(),
             dump_result: Ok(Vec::new()),
             lan_nat_present: true,
+            dscp_mark_present: true,
             af_packet_result: Ok(Vec::new()),
             fail_on: None,
             fail_message: None,
@@ -2224,6 +2373,13 @@ impl FakeVppApiOps {
     /// (builder form, F6).
     pub fn without_lan_nat_plugin(mut self) -> Self {
         self.lan_nat_present = false;
+        self
+    }
+
+    /// Ops reporting the reflexion-dscp-mark node as
+    /// not loaded (builder form, F41).
+    pub fn without_dscp_mark_plugin(mut self) -> Self {
+        self.dscp_mark_present = false;
         self
     }
 
@@ -2355,6 +2511,10 @@ impl VppApiOps for FakeVppApiOps {
 
     fn lan_nat_plugin_present(&mut self) -> Result<bool, String> {
         Ok(self.lan_nat_present)
+    }
+
+    fn dscp_mark_plugin_present(&mut self) -> Result<bool, String> {
+        Ok(self.dscp_mark_present)
     }
 
     fn qos_converge(
@@ -3662,6 +3822,22 @@ pub struct AppIdDesired {
     /// The interfaces to attach, with the scope whose
     /// chain head they take.
     pub attaches: Vec<(String, String)>,
+    /// The DSCP-mark rules per attached interface
+    /// (F41), in attach order: the same application
+    /// rules the classify sessions encode, for the
+    /// reflexion-dscp-mark node downstream of
+    /// policer-classify. Destination-form rules come
+    /// before source-form ones, mirroring the
+    /// classify chain's table order; within a form,
+    /// application and rule order is the plan's.
+    /// Overlapping rules of different mask shapes can
+    /// therefore resolve differently from the
+    /// classify chain (which orders by mask within a
+    /// form) — the policing decision and the marking
+    /// decision could name different applications
+    /// for such a packet; disjoint application rules,
+    /// the deployed form, are unaffected.
+    pub mark_rules: Vec<(String, Vec<vppgen::DscpMarkRule>)>,
 }
 
 /// Parses `show classify policer type ip4` output
@@ -3710,10 +3886,10 @@ pub fn appid_desired(
         }
     }
     let mut policers: Vec<(String, vppgen::PolicerConfig)> = Vec::new();
-    for (class_id, importance_id, dscp) in &pairs {
+    for (class_id, importance_id, _dscp) in &pairs {
         policers.push((
             appid_marker_policer_name(*class_id, *importance_id),
-            vppgen::appid_marker_policer_config(*dscp),
+            vppgen::appid_marker_policer_config(),
         ));
     }
     // The scopes: one mark scope when any attached
@@ -3727,7 +3903,7 @@ pub fn appid_desired(
             .and_then(|policy| policy.inbound.as_ref());
         let scope = match policy {
             Some(inbound) => {
-                for (class_id, importance_id, dscp) in &pairs {
+                for (class_id, importance_id, _dscp) in &pairs {
                     let (percent, never_drop) = match *importance_id {
                         0 => (inbound.low, false),
                         1 => (inbound.medium, false),
@@ -3738,7 +3914,6 @@ pub fn appid_desired(
                         vppgen::appid_threshold_policer_config(
                             inbound.rx_kbps,
                             percent,
-                            *dscp,
                             never_drop,
                         ),
                     ));
@@ -3811,6 +3986,52 @@ pub fn appid_desired(
                     });
                 }
             }
+        }
+    }
+    // The DSCP-mark rules (F41): the same application
+    // rules, per attached interface, for the
+    // reflexion-dscp-mark node. The policers no
+    // longer mark (their mark write is anchored at
+    // `b->data` and misses AF-XDP packets), so every
+    // attached interface carries the full rule list
+    // whatever its scope: on a police-scope interface
+    // the threshold policer drops over-rate traffic
+    // before the mark node, and the survivors are
+    // marked; on a mark-scope interface the marking
+    // is the whole outcome, as before.
+    let mut mark_rules: Vec<vppgen::DscpMarkRule> = Vec::new();
+    for dst_form in [true, false] {
+        for app in apps {
+            if app.dscp > 63 {
+                return Err(format!(
+                    "appid app {}: dscp {} is over 63",
+                    app.id, app.dscp
+                ));
+            }
+            for rule in &app.rules {
+                if rule.dst_form != dst_form {
+                    continue;
+                }
+                mark_rules.push(vppgen::DscpMarkRule {
+                    dst_form,
+                    prefix: vppgen::LanNatPrefix::parse(&rule.prefix)
+                        .map_err(|err| format!("appid app {}: {err}", app.id))?,
+                    proto: rule.proto,
+                    ports: rule.ports,
+                    dscp: app.dscp,
+                });
+            }
+        }
+    }
+    for interface in attaches {
+        if !desired
+            .mark_rules
+            .iter()
+            .any(|(named, _)| named == interface)
+        {
+            desired
+                .mark_rules
+                .push((interface.clone(), mark_rules.clone()));
         }
     }
     Ok(desired)
@@ -6412,6 +6633,25 @@ impl RealTarget {
                     .to_string(),
             );
         }
+        // F41: application identification now needs
+        // the reflexion-dscp-mark node (the policer
+        // mark write misses AF-XDP packets), which
+        // rides in the same plugin file; an older
+        // build without the mark messages fails here,
+        // named, instead of mid-apply.
+        let appid_needed = plan.vpp_api.iter().any(|line| is_appid_line(line))
+            || retract.vpp_api.iter().any(|line| is_appid_line(line));
+        if appid_needed && !self.vpp.dscp_mark_plugin_present()? {
+            return Err(
+                "the configuration uses application identification, but the \
+                 reflexion-dscp-mark node is not loaded in VPP (the updated \
+                 reflexion_lannat_plugin.so carries it, F41); deploy it from \
+                 the edge tarball's vpp-plugins/ directory (the Edge Ansible \
+                 installs and verifies it), or remove the application \
+                 policies — nothing was applied"
+                    .to_string(),
+            );
+        }
         if let Some(multilink) = &mut self.multilink {
             if multilink.needs_plugin(plan) && !multilink.plugin_present()? {
                 return Err("the configuration uses multilink, but the reflexion-fwabf \
@@ -7735,6 +7975,10 @@ mod tests {
         // attach over a binding keeps the old head,
         // detach only works with the old head.
         let mut binding: Option<u32> = Some(99);
+        // F41: the reflexion-dscp-mark node's rules,
+        // sw_if_index -> rule bodies (13 bytes each).
+        let mut mark_rules: std::collections::BTreeMap<u32, Vec<Vec<u8>>> =
+            std::collections::BTreeMap::new();
         let fake = FakeVpp::start(
             &[
                 "sw_interface_dump",
@@ -7745,10 +7989,14 @@ mod tests {
                 "policer_classify_set_interface",
                 "classify_table_ids",
                 "cli_inband",
+                "reflexion_dscp_mark_set",
+                "reflexion_dscp_mark_dump",
+                "reflexion_dscp_mark_details",
             ],
             move |name, body| {
                 if fake_restart.swap(false, Ordering::SeqCst) {
                     tables.clear();
+                    mark_rules.clear();
                 }
                 match name {
                     "sw_interface_dump" => {
@@ -7832,6 +8080,39 @@ mod tests {
                         reply.string(&text);
                         FakeAction::Reply(reply.0)
                     }
+                    // Body: {is_add, sw_if_index,
+                    // count, rules[count]} (F41).
+                    "reflexion_dscp_mark_set" => {
+                        let sw = u32::from_be_bytes(body[1..5].try_into().unwrap());
+                        let count = u32::from_be_bytes(body[5..9].try_into().unwrap()) as usize;
+                        if body[0] == 1 && count > 0 {
+                            mark_rules.insert(
+                                sw,
+                                body[9..]
+                                    .as_chunks::<13>()
+                                    .0
+                                    .iter()
+                                    .map(|chunk| chunk.to_vec())
+                                    .collect(),
+                            );
+                        } else {
+                            mark_rules.remove(&sw);
+                        }
+                        FakeAction::Retval(0)
+                    }
+                    // Details: {sw_if_index, rule}.
+                    "reflexion_dscp_mark_dump" => {
+                        let mut rows = Vec::new();
+                        for (sw, rules) in &mark_rules {
+                            for rule in rules {
+                                let mut row = crate::vppapi::BeWriter::default();
+                                row.u32(*sw);
+                                row.bytes(rule);
+                                rows.push(row.0);
+                            }
+                        }
+                        FakeAction::Details(rows)
+                    }
                     _ => FakeAction::Retval(0),
                 }
             },
@@ -7883,6 +8164,15 @@ mod tests {
                 "{match_lens:?}"
             );
         }
+        // F41: the mark rules were programmed too.
+        assert!(
+            fake.received
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(name, body)| name == "reflexion_dscp_mark_set" && body[0] == 1),
+            "mark set missing"
+        );
         // Unchanged desired state, tables present:
         // verification only, no rebuild.
         ops.appid_converge(&apps, &attaches, &[]).unwrap();
@@ -10815,9 +11105,39 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
         );
         assert_eq!(
             config("reflexion-appid-GigabitEthernet0-8-0-5-2").exceed,
-            vppgen::POLICER_ACTION_MARK_AND_TRANSMIT
+            vppgen::POLICER_ACTION_TRANSMIT
         );
-        assert_eq!(config("reflexion-appid-mark-5-2").conform_dscp, 34);
+        // F41: no policer marks; the DSCP lives in the
+        // mark rules below.
+        assert_eq!(config("reflexion-appid-mark-5-2").conform_dscp, 0);
+        assert_eq!(
+            config("reflexion-appid-mark-5-2").conform,
+            vppgen::POLICER_ACTION_TRANSMIT
+        );
+        // Mark rules: the same application rules on
+        // every attached interface, destination form
+        // before source form (the classify chain's
+        // order), each with its application's DSCP.
+        let mark_rule = |dst_form, prefix: &str, proto, ports, dscp| vppgen::DscpMarkRule {
+            dst_form,
+            prefix: vppgen::LanNatPrefix::parse(prefix).unwrap(),
+            proto,
+            ports,
+            dscp,
+        };
+        let expected_rules = vec![
+            mark_rule(true, "8.8.8.8/32", Some(6), Some((53, 53)), 34),
+            mark_rule(true, "10.0.0.0/24", None, None, 46),
+            mark_rule(false, "8.8.8.8/32", Some(6), Some((53, 53)), 34),
+            mark_rule(false, "10.0.0.0/24", None, None, 46),
+        ];
+        assert_eq!(
+            desired.mark_rules,
+            vec![
+                ("GigabitEthernet0/8/0".to_string(), expected_rules.clone()),
+                ("GigabitEthernet0/9/0".to_string(), expected_rules),
+            ]
+        );
         // Attaches: the WAN takes the police scope, the
         // LAN the mark scope.
         assert_eq!(
@@ -11148,6 +11468,9 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
             fn lan_nat_plugin_present(&mut self) -> Result<bool, String> {
                 self.0.lock().unwrap().lan_nat_plugin_present()
             }
+            fn dscp_mark_plugin_present(&mut self) -> Result<bool, String> {
+                self.0.lock().unwrap().dscp_mark_plugin_present()
+            }
             fn qos_converge(
                 &mut self,
                 traffic_map: &[(String, String, String)],
@@ -11246,6 +11569,28 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
         assert!(!dir.path().join("lan-nat-applied").exists());
         ops.lock().unwrap().lan_nat_present = false;
         target.apply_full(&EdgePlan::default()).unwrap();
+
+        // F41: an application-identification plan on a
+        // VPP without the reflexion-dscp-mark node (an
+        // older plugin build) fails preflight naming
+        // the update, with nothing applied; with the
+        // node present it converges.
+        let appid_plan = EdgePlan {
+            vpp_api: vec![
+                "appid app dns class low-latency importance high dscp 34".to_string(),
+                "appid rule dns dst 8.8.8.8/32 proto 6 ports 53-53".to_string(),
+                "appid attach GigabitEthernet0/8/0".to_string(),
+            ],
+            ..Default::default()
+        };
+        ops.lock().unwrap().dscp_mark_present = false;
+        ops.lock().unwrap().calls.clear();
+        let err = target.apply_full(&appid_plan).unwrap_err();
+        assert!(err.contains("reflexion-dscp-mark"), "{err}");
+        assert!(err.contains("nothing was applied"), "{err}");
+        assert!(ops.lock().unwrap().calls.is_empty());
+        ops.lock().unwrap().dscp_mark_present = true;
+        target.apply_full(&appid_plan).unwrap();
     }
 
     #[test]

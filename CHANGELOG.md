@@ -638,6 +638,58 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **AF-XDP QoS DSCP marking writes at the packet, not
+  the buffer start** (agent + reflexion-lannat plugin,
+  patch 141, Phase 6 tranche-12 finding F41): tranche
+  12 confirmed patch 139's 256-byte offset derivation
+  live (hits only on the skip-17 tables, inbound
+  policing distinction working, mark policer conform
+  counters increasing), yet DSCP never reached the
+  wire (tos 0x0 both flows, mid-flow included). The
+  policer-classify mark-and-transmit write is
+  anchored at `b->data + 15`, ignoring
+  `current_data` — pinned-27.02 disassembly (ethertype
+  check at `b->data + 12`, TOS write at `b->data +
+  15`, ECN preserved, checksum recomputed there) and
+  probe (a packet simulated at `b->data + 256` had
+  its headroom TOS byte marked EF while the
+  classified packet's TOS stayed 0) — so on AF-XDP
+  the mark lands in the UMEM headroom. Classification
+  and policing stay with policer-classify, its
+  actions reduced to transmit/drop (the only
+  mark-action users were the application-
+  identification marker/threshold policers; the QoS
+  family's policers never marked), and a new
+  `reflexion-dscp-mark` node in the existing
+  reflexion-lannat plugin, ordered after
+  `ip4-policer-classify` and before
+  `reflexion-lannat` on the ip4-unicast arc,
+  re-matches the same application rules at the
+  packet's current data and writes the DSCP there
+  (ECN preserved, checksum recomputed), so a packet
+  the threshold policer dropped is never marked and
+  survivors are, whatever placement the input driver
+  used. The agent converges the node's per-interface
+  rule lists from the plugin dump with readback
+  verification, clears stale interfaces, and the
+  plugin preflight now requires the mark node for
+  application-identification plans (an older plugin
+  build fails by name before anything is applied).
+  Probe-verified on the pinned 27.02 with a
+  current-data-advancing probe node simulating the
+  AF-XDP placement: offset and normal packets both
+  directions leave with EF (tos 0xb8, 0xbb with ECN
+  set, checksum valid), threshold policing still
+  drops over-rate traffic (16 of 100 conform at the
+  probe rate), and retracting the rules restores
+  tos 0x0/0x3; the plugin builds against both pinned
+  trees (26.06 and 27.02). Live re-validation is
+  tranche 13; P6-07b stays FAIL until then, no
+  sub-entry pass is recorded. The VLAN-tagged form
+  still misses both classify windows (F34
+  limitation, unchanged — the mark node itself is
+  placement- and tag-independent, but classification
+  and policing are not).
 - **AF-XDP QoS classification windows cover the
   driver's packet offset** (agent, patch 139, Phase 6
   tranche-11 finding F36 mechanism 2): P6-07b failed

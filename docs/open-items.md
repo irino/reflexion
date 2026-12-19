@@ -1007,6 +1007,51 @@ and the P6-13b decision outstanding), ED-02a.2
 remains partial (P6-07b and P6-13e
 outstanding), no parent closes, count stays 21
 parents.
+Patch 141 (2026-12-19) fixes F41 in code, live
+re-validation pending tranche 13, no pass
+recorded. Tranche 12 confirmed the 256-byte
+offset derivation live (P6-07b hits only on the
+skip-17 tables, inbound policing distinction
+working, mark policer conform counters
+increasing) but DSCP never reached the wire
+(tos 0x0 both flows): the policer-classify
+mark-and-transmit write is anchored at
+`b->data + 15`, ignoring `current_data`
+(pinned-27.02 disassembly and offset-packet
+probe: the headroom TOS byte is marked, the
+classified packet's is not), so on AF-XDP the
+mark lands in the UMEM headroom. Classification
+and policing stay with policer-classify, its
+actions reduced to transmit/drop (the
+application-identification marker/threshold
+policers were the only mark-action users); a
+new `reflexion-dscp-mark` node in the existing
+reflexion-lannat plugin, ordered after
+`ip4-policer-classify` and before
+`reflexion-lannat`, re-matches the same
+application rules at the packet's current data
+and writes the DSCP there (ECN preserved,
+checksum recomputed). The agent converges the
+node's per-interface rules from the plugin dump
+with readback verification and stale-interface
+clearing, and the preflight requires the mark
+node for application-identification plans.
+Probe on the pinned 27.02 with a
+current-data-advancing probe node simulating
+the AF-XDP placement: offset and normal packets
+both directions marked EF with ECN preserved
+and valid checksum, threshold policing still
+drops over-rate traffic, retract restores the
+original TOS; plugin builds against both
+pinned trees (26.06, 27.02). Overlapping
+application rules of different mask shapes can
+resolve differently in the mark node (plan
+order within a form) than in the classify chain
+(mask order); disjoint rules are unaffected.
+The VLAN-tagged form still misses both classify
+windows (F34). ED-02a.2 stays partial (P6-07b
+re-validation and P6-13e outstanding), count
+stays 21 parents.
 
 ---
 

@@ -15,6 +15,8 @@ Verifies, over the binary-API socket:
     output attach on the loopback,
   * both dumps read the programmed state back byte-for-
     byte (action/attach readback),
+  * the DSCP-mark rules (F41) program, read back and
+    clear the same way,
   * detach + clear-all converge the plugin back to empty.
 
 It does NOT verify per-packet translation; traffic
@@ -147,6 +149,25 @@ def parse_action(raw: bytes, off: int):
     return (has_src, nat_src, has_dst, nat_dst)
 
 
+def mark_rule(dst_form, pfx, proto, ports, dscp) -> bytes:
+    out = struct.pack("B", 1 if dst_form else 0) + prefix(pfx)
+    out += struct.pack("B", proto or 0)
+    out += struct.pack("B", 1 if ports else 0)
+    out += struct.pack(">HH", ports[0] if ports else 0,
+                       ports[1] if ports else 0)
+    out += struct.pack("B", dscp)
+    return out
+
+
+def parse_mark_rule(raw: bytes, off: int):
+    dst_form = raw[off]
+    pfx = (socket.inet_ntoa(raw[off + 1:off + 5]), raw[off + 5])
+    proto = raw[off + 6]
+    has_ports = raw[off + 7]
+    first, last = struct.unpack(">HH", raw[off + 8:off + 12])
+    return (dst_form, pfx, proto, has_ports, first, last, raw[off + 12])
+
+
 def parse_match(raw: bytes, off: int):
     src = (socket.inet_ntoa(raw[off:off + 4]), raw[off + 4])
     dst = (socket.inet_ntoa(raw[off + 5:off + 9]), raw[off + 9])
@@ -193,6 +214,8 @@ def main() -> int:
         "reflexion_lannat_attach_detach_match_acls",
         "reflexion_lannat_action_dump",
         "reflexion_lannat_attach_dump",
+        "reflexion_dscp_mark_set",
+        "reflexion_dscp_mark_dump",
     ):
         check(f"message {name} registered", name in c.ids)
 
@@ -257,6 +280,38 @@ def main() -> int:
     shown = cli(vppctl, cli_sock, "show reflexion-lannat")
     check("show CLI lists the actions", "100.64.0.0/24" in shown
           and "10.0.1.0/24" in shown)
+
+    # DSCP-mark rules (F41) on the LAN interface: set,
+    # read back, show, clear. Re-setting the same list
+    # must not stack a second feature entry (the
+    # plugin tracks the enable transition).
+    rules = (
+        mark_rule(True, "192.168.60.0/24", 6, (5201, 5201), 46)
+        + mark_rule(False, "10.0.0.0/8", 0, None, 10)
+    )
+    body = struct.pack("B", 1) + struct.pack(">I", lan) \
+        + struct.pack(">I", 2) + rules
+    c.call("reflexion_dscp_mark_set", body)
+    c.call("reflexion_dscp_mark_set", body)
+    check("dscp-mark rules programmed (twice)", True)
+    details = c.dump("reflexion_dscp_mark_dump",
+                     "reflexion_dscp_mark_details")
+    got = []
+    for d in details:
+        (sw_if_index,) = struct.unpack(">I", d[6:10])
+        got.append((sw_if_index, parse_mark_rule(d, 10)))
+    want = [
+        (lan, (1, ("192.168.60.0", 24), 6, 1, 5201, 5201, 46)),
+        (lan, (0, ("10.0.0.0", 8), 0, 0, 0, 0, 10)),
+    ]
+    check(f"dscp-mark dump reads back {want}", got == want)
+    shown = cli(vppctl, cli_sock, "show reflexion-lannat")
+    check("show CLI lists the dscp-mark rules",
+          "dscp-mark dst 192.168.60.0/24" in shown)
+    body = struct.pack("B", 0) + struct.pack(">I", lan) + struct.pack(">I", 0)
+    c.call("reflexion_dscp_mark_set", body)
+    got = c.dump("reflexion_dscp_mark_dump", "reflexion_dscp_mark_details")
+    check("dscp-mark rules cleared", got == [])
 
     # Converge back to empty: detach both interfaces,
     # then the clear-all delete.

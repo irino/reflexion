@@ -44,6 +44,32 @@ the convergence logic, the fork's return-action prefix
 length rule) is in `edge/agent/src/vppgen.rs` and
 `edge/agent/src/realtarget.rs`.
 
+The same plugin file also carries a second node,
+`reflexion-dscp-mark` (F41): DSCP marking for
+application identification. The upstream
+policer-classify mark-and-transmit action writes the
+DSCP at `b->data + 15`, ignoring `current_data`, so on
+AF-XDP — where the packet sits 256 bytes past `b->data`
+— the mark lands in the UMEM headroom and never reaches
+the wire (Phase 6 tranche 12: skip-17 classify hits and
+policing correct, tos 0x0 on the wire; disassembly and
+offset-packet probe on the pinned 27.02).
+Classification and policing stay with policer-classify,
+its actions reduced to transmit/drop; this node,
+ordered after `ip4-policer-classify` and before
+`reflexion-lannat` on the ip4-unicast arc, re-matches
+the same application rules (per-interface lists
+programmed through `reflexion_dscp_mark_set`, read back
+through the dump) against the packet at its current
+data and writes the DSCP there, ECN preserved, header
+checksum recomputed. A packet the threshold policer
+dropped never reaches it. It lives in this plugin file
+rather than a third `.so` so the deployment plumbing
+(tarball manifest, Ansible install/verify, startup
+enable) is unchanged; the agent's preflight requires
+the mark messages for application-identification plans,
+so an older build fails by name.
+
 ## Building
 
 Like vpp-plugin-multilink, the build runs against an
@@ -89,7 +115,9 @@ and then `tests/smoke.py <api.sock> <vppctl> <cli.sock>`.
 It programs the translator's example policy
 (`edge.rs` `translates_lan_nat`) over the binary API,
 reads both dumps back byte-for-byte, checks the
-`show reflexion-lannat` CLI, and converges back to empty.
+`show reflexion-lannat` CLI, programs and clears
+DSCP-mark rules (F41) the same way, and converges back
+to empty.
 
 Verified 2026-12-07 in the Muse sandbox on both pinned
 trees: the plugin loads (`show plugin` lists

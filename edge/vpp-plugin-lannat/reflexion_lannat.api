@@ -140,3 +140,86 @@ autoendian define reflexion_lannat_attach_details
   bool is_input;
   vl_api_reflexion_lannat_match_t match;
 };
+
+/*
+ * DSCP marking for application identification (F41).
+ * The upstream policer-classify node's
+ * mark-and-transmit action writes the DSCP at
+ * b->data + 14 + 1 -- anchored at the buffer start,
+ * ignoring current_data (disassembly of the pinned
+ * 27.02 ip4_policer_classify_node_fn, and probe:
+ * a packet simulated at b->data + 256, the AF-XDP
+ * UMEM headroom placement, had its outer/simulated
+ * headroom TOS byte marked EF while the classified
+ * packet's TOS stayed 0; tranche 12 confirmed hits
+ * and policing on the skip-17 tables with tos 0x0
+ * on the wire). Classification and policing stay
+ * with policer-classify (its actions become
+ * transmit/drop); this plugin's reflexion-dscp-mark
+ * node, ordered after ip4-policer-classify on the
+ * ip4-unicast arc, re-matches the same application
+ * rules against the packet at its current data and
+ * writes the DSCP there, so the mark lands on the
+ * packet whatever placement the input driver used.
+ * A packet the threshold policer dropped never
+ * reaches the mark node; survivors are marked.
+ */
+
+/* One DSCP-mark rule: a prefix matched as destination
+   (dst_form, ports = destination port) or source
+   (ports = source port), an optional protocol
+   (0 = any; a rule with ports only matches TCP/UDP
+   packets carrying the L4 header in the first
+   segment), an optional inclusive port range
+   (has_ports), and the DSCP to write. Rules are
+   tried in list order, first match wins; the agent
+   orders destination-form rules before source-form
+   ones, mirroring the classify chain. */
+typedef reflexion_dscp_mark_rule
+{
+  bool dst_form;
+  vl_api_reflexion_lannat_prefix_t prefix;
+  u8 proto;
+  bool has_ports;
+  u16 port_first;
+  u16 port_last;
+  u8 dscp;
+};
+
+/** @brief Replace or clear one interface's DSCP-mark
+    rule list.
+    An add carries the interface's whole list (it
+    replaces any previous list) and enables the
+    reflexion-dscp-mark feature on the interface; an
+    add with an empty list, or a delete, clears the
+    list and disables the feature.
+    @param is_add - 1 to set the list, 0 to clear it
+    @param sw_if_index - the interface
+    @param count - number of rules that follow
+           (add only)
+    @param rules - the rule list
+*/
+autoendian autoreply define reflexion_dscp_mark_set
+{
+  u32 client_index;
+  u32 context;
+  bool is_add;
+  u32 sw_if_index;
+  u32 count;
+  vl_api_reflexion_dscp_mark_rule_t rules[count];
+};
+
+/** @brief Dump every interface's DSCP-mark rules, one
+    details message per rule. */
+autoendian define reflexion_dscp_mark_dump
+{
+  u32 client_index;
+  u32 context;
+};
+
+autoendian define reflexion_dscp_mark_details
+{
+  u32 context;
+  u32 sw_if_index;
+  vl_api_reflexion_dscp_mark_rule_t rule;
+};

@@ -299,6 +299,136 @@ vl_api_reflexion_lannat_attach_dump_t_handler (
     }
 }
 
+
+static void
+mark_rule_to_api (vl_api_reflexion_dscp_mark_rule_t *out,
+		  const dscp_mark_rule_t *in)
+{
+  out->dst_form = in->dst_form;
+  prefix_to_api (&out->prefix, &in->prefix);
+  out->proto = in->proto;
+  out->has_ports = in->has_ports;
+  out->port_first = in->port_first;
+  out->port_last = in->port_last;
+  out->dscp = in->dscp;
+}
+
+static int
+mark_rule_is_valid (const vl_api_reflexion_dscp_mark_rule_t *r)
+{
+  return prefix_is_valid (&r->prefix) && r->dscp <= 63
+	 && (!r->has_ports || r->port_first <= r->port_last);
+}
+
+static void
+vl_api_reflexion_dscp_mark_set_t_handler (
+  vl_api_reflexion_dscp_mark_set_t *mp)
+{
+  lannat_main_t *lm = &lannat_main;
+  vl_api_reflexion_dscp_mark_set_reply_t *rmp;
+  int rv = 0;
+  lannat_iface_t *iface;
+  u32 i;
+
+  if (!sw_if_index_is_valid (lm, mp->sw_if_index))
+    {
+      rv = VNET_API_ERROR_INVALID_ARGUMENT;
+      goto out;
+    }
+  iface = lannat_iface_get (lm, mp->sw_if_index);
+
+  if (mp->is_add)
+    {
+      if (mp->count > LANNAT_MAX_ENTRIES)
+	{
+	  rv = VNET_API_ERROR_INVALID_ARGUMENT;
+	  goto out;
+	}
+      for (i = 0; i < mp->count; i++)
+	if (!mark_rule_is_valid (&mp->rules[i]))
+	  {
+	    rv = VNET_API_ERROR_INVALID_ARGUMENT;
+	    goto out;
+	  }
+      /* The set carries the interface's whole list
+	 and replaces it. */
+      vec_reset_length (iface->mark_rules);
+      for (i = 0; i < mp->count; i++)
+	{
+	  vl_api_reflexion_dscp_mark_rule_t *r = &mp->rules[i];
+	  dscp_mark_rule_t *dst;
+	  vec_add2 (iface->mark_rules, dst, 1);
+	  dst->dst_form = r->dst_form;
+	  prefix_from_api (&dst->prefix, &r->prefix);
+	  dst->proto = r->proto;
+	  dst->has_ports = r->has_ports;
+	  dst->port_first = r->port_first;
+	  dst->port_last = r->port_last;
+	  dst->dscp = r->dscp;
+	}
+    }
+  else
+    {
+      vec_reset_length (iface->mark_rules);
+    }
+
+  /* Enable only on the transition, for the same
+     no-dedupe reason as the LAN NAT attach (F26):
+     an empty list leaves the feature disabled, and
+     a repeated set never stacks a second entry. */
+  if (vec_len (iface->mark_rules) > 0 && !iface->mark_feature_enabled)
+    {
+      rv = vnet_feature_enable_disable ("ip4-unicast",
+					"reflexion-dscp-mark",
+					mp->sw_if_index, 1, 0, 0);
+      if (rv != 0)
+	rv = VNET_API_ERROR_INVALID_ARGUMENT;
+      else
+	iface->mark_feature_enabled = 1;
+    }
+  else if (vec_len (iface->mark_rules) == 0 && iface->mark_feature_enabled)
+    {
+      rv = vnet_feature_enable_disable ("ip4-unicast",
+					"reflexion-dscp-mark",
+					mp->sw_if_index, 0, 0, 0);
+      if (rv != 0)
+	rv = VNET_API_ERROR_INVALID_ARGUMENT;
+      else
+	iface->mark_feature_enabled = 0;
+    }
+
+out:
+  REPLY_MACRO_END (VL_API_REFLEXION_DSCP_MARK_SET_REPLY);
+}
+
+static void
+vl_api_reflexion_dscp_mark_dump_t_handler (
+  vl_api_reflexion_dscp_mark_dump_t *mp)
+{
+  lannat_main_t *lm = &lannat_main;
+  vl_api_reflexion_dscp_mark_details_t *rmp;
+  vl_api_registration_t *rp;
+  u32 context = mp->context;
+  uword i, j;
+
+  rp = vl_api_client_index_to_registration (mp->client_index);
+  if (rp == 0)
+    return;
+
+  vec_foreach_index (i, lm->ifaces)
+    {
+      lannat_iface_t *iface = &lm->ifaces[i];
+      vec_foreach_index (j, iface->mark_rules)
+	{
+	  REPLY_MACRO_DETAILS4_END (
+	    VL_API_REFLEXION_DSCP_MARK_DETAILS, rp, context, ({
+	      rmp->sw_if_index = (u32) i;
+	      mark_rule_to_api (&rmp->rule, &iface->mark_rules[j]);
+	    }));
+	}
+    }
+}
+
 /* The generated registration (setup_message_id_table),
    and the descriptor table on the versions whose
    vppapigen emits one separately (27.02; 26.06 folds

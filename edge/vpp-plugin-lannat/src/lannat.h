@@ -44,11 +44,28 @@ typedef struct
   u32 action_index;
 } lannat_match_t;
 
+/* One DSCP-mark rule (see the .api file, F41). */
+typedef struct
+{
+  u8 dst_form;
+  lannat_prefix_t prefix;
+  u8 proto; /* 0 = any */
+  u8 has_ports;
+  u16 port_first;
+  u16 port_last;
+  u8 dscp;
+} dscp_mark_rule_t;
+
 /* Per-interface state, indexed by sw_if_index. */
 typedef struct
 {
   lannat_match_t *input_matches;  /* vec */
   lannat_match_t *output_matches; /* vec */
+  dscp_mark_rule_t *mark_rules;  /* vec */
+  /* The reflexion-dscp-mark feature enable, tracked
+     for the same no-dedupe reason as feature_enabled
+     below. */
+  u8 mark_feature_enabled;
   /* The ip4-unicast feature is enabled on this
      interface. VPP does not dedupe feature enables:
      enabling twice puts the node on the arc twice
@@ -72,6 +89,7 @@ typedef struct
 
 extern lannat_main_t lannat_main;
 extern vlib_node_registration_t reflexion_lannat_node;
+extern vlib_node_registration_t reflexion_dscp_mark_node;
 
 /* The interface record for sw_if_index, grown on demand. */
 static_always_inline lannat_iface_t *
