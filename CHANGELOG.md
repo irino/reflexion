@@ -621,6 +621,42 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **VPP IKEv2 proposals render in the pinned syntax
+  with explicit key size; partial profiles no longer
+  outlive their tunnel; the PSK stays out of errors
+  and captures** (agent, patch 138, Phase 6
+  tranche-11 finding F39): P6-13e failed apply on
+  `ike-proposal crypto aes-cbc dh modp-2048` after
+  the profile had been created, and the profile
+  survived the tunnel's retraction. The whole VPP
+  IKEv2 surface was audited against the pinned VPP
+  27.02 (CLI help plus binary-API probes:
+  create/set/repeat/delete/re-delete per setting).
+  Proposals now render as the pinned CLI form
+  (`ike-crypto-alg aes-cbc 256 ike-integ-alg
+  hmac-sha2-256-128 ike-dh modp-2048`, ESP likewise)
+  with the key size derived from the spec field, the
+  cipher name (`aes256`, `aes-cbc-256`), or the
+  table default — the old rendering dropped it, so a
+  modelled AES-256 proposed AES-128 — and the
+  modelled identification types are carried instead
+  of inferred from the value. The IKE transforms'
+  PRF is now the pinned CLI's constant
+  `hmac-sha2-256` (dump-readback measured); it
+  previously copied the integrity ID, which for
+  `hmac-sha2-256-128` is not a PRF transform.
+  Proposal validation mirrors the CLI's
+  cipher/integrity discipline at render and
+  preflight time (the binary API accepts any
+  transform IDs), a section failure deletes profiles
+  that run created, and retraction deletes a profile
+  named by any retracted IKEv2 line even when its
+  add line is absent. Secret values are masked in
+  plan-line/command errors, op debug output, and
+  diagnostic probe captures (`show ikev2 profile`
+  prints the PSK in plaintext on the pinned build).
+  Live re-validation is tranche 12; ED-02a.2 stays
+  partial, no sub-entry pass is recorded.
 - **strongSwan opt-in installs on Ubuntu 26.04**
   (Edge Ansible, patch 137, Phase 6 tranche-11
   finding F38): the `edge_strongswan` default

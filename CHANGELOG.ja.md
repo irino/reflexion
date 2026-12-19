@@ -583,6 +583,41 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Fixed
 
+- **VPP IKEv2 proposal がキーサイズ明示のピン留め
+  構文で描画され、部分作成 profile がトンネルより
+  長生きせず、PSK がエラーやキャプチャに出なく
+  なりました**（agent、パッチ138、Phase 6
+  第11弾発見 F39）：P6-13e は profile 作成後に
+  `ike-proposal crypto aes-cbc dh modp-2048` で
+  apply 失敗し、profile はトンネル撤回の後も
+  残留しました。VPP IKEv2 面全体をピン留め VPP
+  27.02 に対して監査しました（CLI help と
+  バイナリ API プローブ：設定ごとの
+  作成／設定／再設定／削除／再削除）。proposal は
+  ピン留め CLI 形式（`ike-crypto-alg aes-cbc 256
+  ike-integ-alg hmac-sha2-256-128 ike-dh
+  modp-2048`、ESP も同様）で描画され、キーサイズは
+  spec フィールド、暗号名（`aes256`、
+  `aes-cbc-256`）、表の既定値の順に導出します——
+  旧描画は落としていたため、モデル上の AES-256 が
+  AES-128 を提案していました。モデル上の識別
+  タイプも値からの推論ではなく運ぶようになり
+  ました。IKE transforms の PRF はピン留め CLI の
+  定数 `hmac-sha2-256` になりました（dump 読み戻し
+  実測）。従来は integrity ID を複写しており、
+  `hmac-sha2-256-128` では PRF transform ですら
+  ありませんでした。proposal 検証は CLI の
+  暗号／integrity 規律を描画時と事前検査で
+  鏡写しし（バイナリ API は任意の transform ID を
+  受理します）、セクション失敗時はその実行で
+  作った profile を削除し、撤回は add 行が無くても
+  撤回対象 IKEv2 行が名指しする profile を削除
+  します。秘密値は plan 行／コマンドのエラー、
+  op の debug 出力、診断プローブキャプチャで
+  伏せ字化します（ピン留めビルドの
+  `show ikev2 profile` は PSK を平文表示します）。
+  実機再検証は第12弾で、ED-02a.2 は部分合格の
+  まま、子項目合格は記録しません。
 - **strongSwan opt-in が Ubuntu 26.04 で導入できる
   ようになりました**（Edge Ansible、パッチ137、
   Phase 6 第11弾発見 F38）：`edge_strongswan` の

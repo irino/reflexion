@@ -478,7 +478,7 @@ pub enum Nat44Identity {
 }
 
 /// A parsed `ikev2 ...` line.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Ikev2Op {
     /// `ikev2 profile add <name>`.
     AddProfile(String),
@@ -488,6 +488,36 @@ pub enum Ikev2Op {
     SetProfile(String, Vec<String>),
     /// `ikev2 initiate <name>`.
     Initiate(String),
+}
+
+impl Ikev2Op {
+    /// The profile the operation names.
+    pub fn profile(&self) -> &str {
+        match self {
+            Ikev2Op::AddProfile(name)
+            | Ikev2Op::DelProfile(name)
+            | Ikev2Op::SetProfile(name, _)
+            | Ikev2Op::Initiate(name) => name,
+        }
+    }
+}
+
+/// Debug redacts the setting tokens: a set line can
+/// carry the PSK (`auth shared-key ...`), and a Debug
+/// rendering must never be the leak (F39).
+impl std::fmt::Debug for Ikev2Op {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Ikev2Op::AddProfile(name) => write!(f, "AddProfile({name:?})"),
+            Ikev2Op::DelProfile(name) => write!(f, "DelProfile({name:?})"),
+            Ikev2Op::SetProfile(name, rest) => write!(
+                f,
+                "SetProfile({name:?}, {:?})",
+                vppgen::redact_secrets(&rest.join(" "))
+            ),
+            Ikev2Op::Initiate(name) => write!(f, "Initiate({name:?})"),
+        }
+    }
 }
 
 /// A parsed `vrrp vr add ...` line (fixed-position grammar).
@@ -927,8 +957,12 @@ impl ProdVppApiOps {
                 );
                 Ok(())
             }
-            Ikev2Setting::Id { local, value } => {
-                let (id_type, data) = vppgen::ikev2_id_data(value);
+            Ikev2Setting::Id {
+                local,
+                id_type,
+                value,
+            } => {
+                let (id_type, data) = vppgen::ikev2_id_data_typed(id_type.as_deref(), value)?;
                 let body = vppgen::ikev2_profile_set_id_body(name, *local, id_type, &data);
                 self.call_checked("ikev2_profile_set_id", CallIntent::Set, &body)
             }
@@ -945,19 +979,34 @@ impl ProdVppApiOps {
                     vppgen::ikev2_profile_set_ts_body(name, *local, *proto, addr_refs, *ports)?;
                 self.call_checked("ikev2_profile_set_ts", CallIntent::Set, &body)
             }
-            Ikev2Setting::IkeProposal { crypto, integ, dh } => {
-                let (alg, bits) = vppgen::ikev2_crypto_alg(crypto)?;
-                let integ = vppgen::ikev2_integ_alg(integ)?;
-                let dh = match dh {
-                    Some(group) => vppgen::ikev2_dh_group(group)?,
-                    None => 0,
-                };
+            Ikev2Setting::IkeProposal {
+                crypto,
+                key_size,
+                integ,
+                dh,
+            } => {
+                let (alg, bits, integ, dh) = vppgen::ikev2_validate_proposal(
+                    true,
+                    crypto,
+                    *key_size,
+                    integ.as_deref(),
+                    dh.as_deref(),
+                )?;
                 let body = vppgen::ikev2_set_ike_transforms_body(name, alg, bits, integ, dh);
                 self.call_checked("ikev2_set_ike_transforms", CallIntent::Set, &body)
             }
-            Ikev2Setting::EspProposal { crypto, integ } => {
-                let (alg, bits) = vppgen::ikev2_crypto_alg(crypto)?;
-                let integ = vppgen::ikev2_integ_alg(integ)?;
+            Ikev2Setting::EspProposal {
+                crypto,
+                key_size,
+                integ,
+            } => {
+                let (alg, bits, integ, _) = vppgen::ikev2_validate_proposal(
+                    false,
+                    crypto,
+                    *key_size,
+                    integ.as_deref(),
+                    None,
+                )?;
                 let body = vppgen::ikev2_set_esp_transforms_body(name, alg, bits, integ);
                 self.call_checked("ikev2_set_esp_transforms", CallIntent::Set, &body)
             }
@@ -2902,7 +2951,12 @@ fn is_multilink_owned(line: &str) -> bool {
 /// must parse; anything else is an error, never a skip.
 fn parse_api_line(line: &str) -> Result<ApiOp, String> {
     let toks: Vec<&str> = line.split_whitespace().collect();
-    let err = || format!("vpp api: unparseable plan line `{line}`");
+    let err = || {
+        format!(
+            "vpp api: unparseable plan line `{}`",
+            vppgen::redact_secrets(line)
+        )
+    };
     match toks.as_slice() {
         ["acl-apply", interface, "input", tag] => Ok(ApiOp::AclApply {
             interface: interface.to_string(),
@@ -3016,7 +3070,10 @@ fn parse_lan_nat_line(line: &str) -> Result<Option<LanNatLine>, String> {
                 action_prefix: action.to_string(),
             }))
         }
-        ["lan-nat", ..] => Err(format!("vpp api: unparseable plan line `{line}`")),
+        ["lan-nat", ..] => Err(format!(
+            "vpp api: unparseable plan line `{}`",
+            vppgen::redact_secrets(line)
+        )),
         _ => Ok(None),
     }
 }
@@ -3066,7 +3123,12 @@ enum QosLine {
 /// error, never a skip.
 fn parse_qos_line(line: &str) -> Result<Option<QosLine>, String> {
     let toks: Vec<&str> = line.split_whitespace().collect();
-    let err = || format!("vpp api: unparseable plan line `{line}`");
+    let err = || {
+        format!(
+            "vpp api: unparseable plan line `{}`",
+            vppgen::redact_secrets(line)
+        )
+    };
     let number = |tok: &str| tok.parse::<u64>().map_err(|_| err());
     match toks.as_slice() {
         ["qos", "traffic-map", class, importance, queue] => Ok(Some(QosLine::TrafficMap {
@@ -3464,7 +3526,12 @@ fn parse_appid_line(
     attaches: &mut Vec<String>,
 ) -> Result<bool, String> {
     let toks: Vec<&str> = line.split_whitespace().collect();
-    let err = || format!("vpp api: unparseable plan line `{line}`");
+    let err = || {
+        format!(
+            "vpp api: unparseable plan line `{}`",
+            vppgen::redact_secrets(line)
+        )
+    };
     match toks.as_slice() {
         ["appid", "app", id, "class", class, "importance", importance, "dscp", dscp] => {
             if apps.iter().any(|app| app.id == *id) {
@@ -4581,7 +4648,14 @@ impl RealTarget {
         } else {
             output.stderr.trim()
         };
-        Err(format!("{what} failed: {detail}"))
+        // Command echoes and daemon output can carry
+        // key material (a rejected `ipsec sa add` line,
+        // a profile show); errors never do (F39).
+        Err(format!(
+            "{} failed: {}",
+            vppgen::redact_secrets(what),
+            vppgen::redact_secrets(detail)
+        ))
     }
 
     // -- section executors --------------------------------
@@ -4767,8 +4841,9 @@ impl RealTarget {
                             return Ok(());
                         }
                         return Err(format!(
-                            "vpp cli line `{line}` rejected ({marker}): {}",
-                            text.trim()
+                            "vpp cli line `{}` rejected ({marker}): {}",
+                            vppgen::redact_secrets(line),
+                            vppgen::redact_secrets(text.trim())
                         ));
                     }
                     None => {}
@@ -4984,7 +5059,10 @@ impl RealTarget {
                     }
                 }
                 Some(None) => {}
-                None => errors.push(format!("vpp cli line `{line}` has no known retraction")),
+                None => errors.push(format!(
+                    "vpp cli line `{}` has no known retraction",
+                    vppgen::redact_secrets(line)
+                )),
             }
         }
         if let Err(err) = self.exec_vpp_cli_intent(&commands, true) {
@@ -5000,7 +5078,98 @@ impl RealTarget {
         }
     }
 
+    /// Executes the `vpp_api` section with two F39
+    /// guards. Preflight: every dispatched line parses
+    /// and every IKEv2 setting validates before anything
+    /// is programmed, so a malformed proposal fails the
+    /// apply with no partial state (tranche 11 created
+    /// the profile, then failed on its proposal line).
+    /// Cleanup: if the section still fails part-way
+    /// (a runtime API error), IKEv2 profiles this run
+    /// added are deleted again — the plan record does
+    /// not advance on failure, so a profile left behind
+    /// is named by no later retract set and would
+    /// outlive its tunnel (the tranche-11 residue).
+    /// Deleting a profile a re-apply found already
+    /// present is convergent the same way: the next
+    /// apply of a plan carrying the tunnel re-adds and
+    /// re-sets it, and a plan without the tunnel finds
+    /// it already gone. The delete is the probed
+    /// idempotent form (`ikev2_profile_add_del` delete
+    /// answers -1 when absent, classified success).
     fn exec_vpp_api(&mut self, plan: &EdgePlan, lan_nat_needed: bool) -> Result<(), String> {
+        for line in &plan.vpp_api {
+            if is_multilink_owned(line)
+                || is_lan_nat_line(line)
+                || is_qos_line(line)
+                || is_appid_line(line)
+                || AclRule::parse_plan_line(line).is_some()
+            {
+                continue;
+            }
+            if let ApiOp::Ikev2(Ikev2Op::SetProfile(_, rest)) = parse_api_line(line)? {
+                match vppgen::parse_ikev2_setting(&rest)? {
+                    Ikev2Setting::IkeProposal {
+                        crypto,
+                        key_size,
+                        integ,
+                        dh,
+                    } => {
+                        vppgen::ikev2_validate_proposal(
+                            true,
+                            &crypto,
+                            key_size,
+                            integ.as_deref(),
+                            dh.as_deref(),
+                        )?;
+                    }
+                    Ikev2Setting::EspProposal {
+                        crypto,
+                        key_size,
+                        integ,
+                    } => {
+                        vppgen::ikev2_validate_proposal(
+                            false,
+                            &crypto,
+                            key_size,
+                            integ.as_deref(),
+                            None,
+                        )?;
+                    }
+                    Ikev2Setting::Id { id_type, value, .. } => {
+                        vppgen::ikev2_id_data_typed(id_type.as_deref(), &value)?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut added_profiles: Vec<String> = Vec::new();
+        match self.exec_vpp_api_inner(plan, lan_nat_needed, &mut added_profiles) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                let mut cleanup_errors = Vec::new();
+                for profile in added_profiles.iter().rev() {
+                    if let Err(cleanup) = self.vpp.ikev2(&Ikev2Op::DelProfile(profile.clone())) {
+                        cleanup_errors.push(format!(
+                            "ikev2 profile {profile} cleanup delete failed: {cleanup}"
+                        ));
+                    }
+                }
+                if cleanup_errors.is_empty() {
+                    Err(err)
+                } else {
+                    Err(format!("{err}; {}", cleanup_errors.join("; ")))
+                }
+            }
+        }
+    }
+
+    fn exec_vpp_api_inner(
+        &mut self,
+        plan: &EdgePlan,
+        lan_nat_needed: bool,
+        added_profiles: &mut Vec<String>,
+    ) -> Result<(), String> {
         let lines = &plan.vpp_api;
         // LAN NAT lines are paired into rules first and
         // converged once, at section level (the pairing
@@ -5028,7 +5197,10 @@ impl RealTarget {
                         .last_mut()
                         .filter(|rule| rule.dst_match.is_none())
                         .ok_or_else(|| {
-                            format!("lan-nat: dst line `{line}` has no unpaired src line")
+                            format!(
+                                "lan-nat: dst line `{}` has no unpaired src line",
+                                vppgen::redact_secrets(line)
+                            )
                         })?;
                     rule.dst_match = Some(match_prefix);
                     rule.dst_action = Some(action_prefix);
@@ -5105,7 +5277,18 @@ impl RealTarget {
                 ApiOp::NatInterfaceAddress(interface) => {
                     self.vpp.nat44_interface_address(&interface)?
                 }
-                ApiOp::Ikev2(op) => self.vpp.ikev2(&op)?,
+                ApiOp::Ikev2(op) => {
+                    let added = match &op {
+                        Ikev2Op::AddProfile(name) => Some(name.clone()),
+                        _ => None,
+                    };
+                    self.vpp.ikev2(&op)?;
+                    if let Some(name) = added {
+                        if !added_profiles.contains(&name) {
+                            added_profiles.push(name);
+                        }
+                    }
+                }
                 ApiOp::Vrrp(vr) => self.vpp.vrrp_vr(&vr)?,
             }
         }
@@ -5158,8 +5341,19 @@ impl RealTarget {
             .iter()
             .filter_map(|line| AclRule::parse_plan_line(line).map(|(tag, _)| tag))
             .collect();
+        // Profiles the resulting plan still names (any
+        // ikev2 line): a retracted setting for one of
+        // these is superseded, never a delete.
+        let resulting_profiles: Vec<String> = resulting
+            .iter()
+            .filter_map(|line| match parse_api_line(line) {
+                Ok(ApiOp::Ikev2(op)) => Some(op.profile().to_string()),
+                _ => None,
+            })
+            .collect();
         let mut errors: Vec<String> = Vec::new();
         let mut deleted_tags: Vec<String> = Vec::new();
+        let mut deleted_profiles: Vec<String> = Vec::new();
         for line in retract {
             if is_multilink_owned(line)
                 || is_lan_nat_line(line)
@@ -5187,14 +5381,27 @@ impl RealTarget {
                 Ok(ApiOp::NatInterfaceAddress(interface)) => {
                     self.vpp.nat44_interface_address_delete(&interface)
                 }
-                Ok(ApiOp::Ikev2(Ikev2Op::AddProfile(name))) => {
-                    self.vpp.ikev2(&Ikev2Op::DelProfile(name))
+                // Any retracted ikev2 line naming a
+                // profile the resulting plan no longer
+                // names deletes the profile — not only
+                // the add line. A partially created
+                // profile (apply failed after the add,
+                // F39) can reach retraction through its
+                // setting lines alone, with the tunnel
+                // already absent; the delete is the
+                // probed idempotent form (absent answers
+                // -1, classified success), so deleting
+                // once per profile is safe.
+                Ok(ApiOp::Ikev2(op)) => {
+                    let profile = op.profile().to_string();
+                    if resulting_profiles.contains(&profile) || deleted_profiles.contains(&profile)
+                    {
+                        Ok(())
+                    } else {
+                        deleted_profiles.push(profile.clone());
+                        self.vpp.ikev2(&Ikev2Op::DelProfile(profile))
+                    }
                 }
-                // A retracted setting/initiate/delete is
-                // superseded by the resulting plan's own
-                // profile lines (or the profile delete
-                // above when the profile itself left).
-                Ok(ApiOp::Ikev2(_)) => Ok(()),
                 Ok(ApiOp::Vrrp(vr)) => self.vpp.vrrp_vr_delete(&vr),
                 Err(err) => Err(err),
             };
@@ -9942,6 +10149,199 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
         // was dispatched.
         assert!(!calls.iter().any(|c| c.contains("ml-r1")), "{calls:?}");
         assert!(!calls.iter().any(|c| c.contains("multilink")), "{calls:?}");
+    }
+
+    /// A shared-cell fake for the F39 tests below.
+    struct F39Ops(Arc<Mutex<FakeVppApiOps>>);
+    impl VppApiOps for F39Ops {
+        fn acl_replace(&mut self, tag: &str, rules: &[AclRule]) -> Result<u32, String> {
+            self.0.lock().unwrap().acl_replace(tag, rules)
+        }
+        fn acl_apply(&mut self, interface: &str, tag: &str) -> Result<(), String> {
+            self.0.lock().unwrap().acl_apply(interface, tag)
+        }
+        fn nat44_interface_feature(&mut self, f: &Nat44Feature) -> Result<(), String> {
+            self.0.lock().unwrap().nat44_interface_feature(f)
+        }
+        fn nat44_static_mapping(&mut self, m: &Nat44Mapping) -> Result<(), String> {
+            self.0.lock().unwrap().nat44_static_mapping(m)
+        }
+        fn ikev2(&mut self, op: &Ikev2Op) -> Result<(), String> {
+            self.0.lock().unwrap().ikev2(op)
+        }
+        fn vrrp_vr(&mut self, vr: &VrrpVr) -> Result<(), String> {
+            self.0.lock().unwrap().vrrp_vr(vr)
+        }
+        fn lan_nat_converge(
+            &mut self,
+            rules: &[LanNatRule],
+            loopback: Option<&str>,
+        ) -> Result<(), String> {
+            self.0.lock().unwrap().lan_nat_converge(rules, loopback)
+        }
+        fn qos_converge(
+            &mut self,
+            traffic_map: &[(String, String, String)],
+            policies: &[QosPolicyIface],
+        ) -> Result<(), String> {
+            self.0.lock().unwrap().qos_converge(traffic_map, policies)
+        }
+        fn appid_converge(
+            &mut self,
+            apps: &[AppIdApp],
+            attaches: &[String],
+            policies: &[QosPolicyIface],
+        ) -> Result<(), String> {
+            self.0
+                .lock()
+                .unwrap()
+                .appid_converge(apps, attaches, policies)
+        }
+        fn sw_interface_dump(&mut self) -> Result<Vec<(u32, String)>, String> {
+            self.0.lock().unwrap().sw_interface_dump()
+        }
+    }
+
+    #[test]
+    fn ikev2_partial_create_is_cleaned_up_on_apply_failure() {
+        // F39: the profile add succeeds, a later
+        // setting fails at runtime; the apply must
+        // delete the profile it created, or it outlives
+        // its tunnel (no later retract set names it).
+        let dir = tempfile::tempdir().unwrap();
+        let ops = Arc::new(Mutex::new(
+            FakeVppApiOps::default().failing("ike-crypto-alg"),
+        ));
+        let mut target = make_target(
+            dir.path(),
+            boxed(FakeRunner::new()),
+            Box::new(F39Ops(ops.clone())),
+            DataPlane::VppDpdk,
+        );
+        let plan = EdgePlan {
+            vpp_api: vec![
+                "ikev2 profile add tunnel_1".to_string(),
+                "ikev2 profile set tunnel_1 auth shared-key topsecret-psk".to_string(),
+                "ikev2 profile set tunnel_1 ike-crypto-alg aes-cbc 256 ike-integ-alg hmac-sha2-256-128 ike-dh modp-2048".to_string(),
+            ],
+            ..Default::default()
+        };
+        let err = target.apply_full(&plan).unwrap_err();
+        let calls = ops.lock().unwrap().calls.clone();
+        assert!(calls.iter().any(|c| c.contains("AddProfile")), "{calls:?}");
+        assert!(
+            calls
+                .last()
+                .is_some_and(|c| c.contains("DelProfile") && c.contains("tunnel_1")),
+            "{calls:?}"
+        );
+        // Neither the error nor the recorded calls
+        // carry the PSK.
+        assert!(!err.contains("topsecret-psk"), "{err}");
+        assert!(
+            calls.iter().all(|c| !c.contains("topsecret-psk")),
+            "{calls:?}"
+        );
+    }
+
+    #[test]
+    fn ikev2_bad_proposal_fails_before_the_profile_exists() {
+        // F39 preflight: the tranche-11 line shape
+        // (non-AEAD, no integrity) is rejected before
+        // the add is dispatched.
+        let dir = tempfile::tempdir().unwrap();
+        let ops = Arc::new(Mutex::new(FakeVppApiOps::default()));
+        let mut target = make_target(
+            dir.path(),
+            boxed(FakeRunner::new()),
+            Box::new(F39Ops(ops.clone())),
+            DataPlane::VppDpdk,
+        );
+        let plan = EdgePlan {
+            vpp_api: vec![
+                "ikev2 profile add tunnel_1".to_string(),
+                "ikev2 profile set tunnel_1 auth shared-key topsecret-psk".to_string(),
+                "ikev2 profile set tunnel_1 ike-proposal crypto aes-cbc dh modp-2048".to_string(),
+            ],
+            ..Default::default()
+        };
+        let err = target.apply_full(&plan).unwrap_err();
+        assert!(err.contains("without an integ-alg"), "{err}");
+        assert!(!err.contains("topsecret-psk"), "{err}");
+        let calls = ops.lock().unwrap().calls.clone();
+        assert!(!calls.iter().any(|c| c.contains("AddProfile")), "{calls:?}");
+    }
+
+    #[test]
+    fn ikev2_retract_deletes_a_profile_named_only_by_settings() {
+        // F39 residue: retraction reaching the profile
+        // through setting/initiate lines alone (the
+        // tunnel and its add line already absent) still
+        // deletes it, once; a profile the resulting
+        // plan still names is never deleted.
+        let dir = tempfile::tempdir().unwrap();
+        let ops = Arc::new(Mutex::new(FakeVppApiOps::default()));
+        let mut target = make_target(
+            dir.path(),
+            boxed(FakeRunner::new()),
+            Box::new(F39Ops(ops.clone())),
+            DataPlane::VppDpdk,
+        );
+        let retract = vec![
+            "ikev2 profile set tunnel_1 auth shared-key topsecret-psk".to_string(),
+            "ikev2 initiate tunnel_1".to_string(),
+        ];
+        target.exec_vpp_api_retract(&retract, &[]).unwrap();
+        let calls = ops.lock().unwrap().calls.clone();
+        assert_eq!(
+            calls.iter().filter(|c| c.contains("DelProfile")).count(),
+            1,
+            "{calls:?}"
+        );
+        assert!(
+            calls.iter().all(|c| !c.contains("topsecret-psk")),
+            "{calls:?}"
+        );
+        // Resulting plan still names the profile: no
+        // delete.
+        ops.lock().unwrap().calls.clear();
+        target
+            .exec_vpp_api_retract(
+                &retract,
+                &["ikev2 profile set tunnel_1 replay-check on".to_string()],
+            )
+            .unwrap();
+        let calls = ops.lock().unwrap().calls.clone();
+        assert!(!calls.iter().any(|c| c.contains("DelProfile")), "{calls:?}");
+    }
+
+    #[test]
+    fn ikev2_errors_never_carry_the_psk() {
+        // A malformed line echoing the auth setting,
+        // and the op's Debug rendering.
+        let dir = tempfile::tempdir().unwrap();
+        let mut target = make_target(
+            dir.path(),
+            boxed(FakeRunner::new()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::VppDpdk,
+        );
+        let plan = EdgePlan {
+            vpp_api: vec!["frobnicate auth shared-key topsecret-psk".to_string()],
+            ..Default::default()
+        };
+        let err = target.apply_full(&plan).unwrap_err();
+        assert!(!err.contains("topsecret-psk"), "{err}");
+        assert!(err.contains("<redacted>"), "{err}");
+        let op = Ikev2Op::SetProfile(
+            "tunnel_1".to_string(),
+            vec![
+                "auth".to_string(),
+                "shared-key".to_string(),
+                "topsecret-psk".to_string(),
+            ],
+        );
+        assert!(!format!("{op:?}").contains("topsecret-psk"));
     }
 
     #[test]

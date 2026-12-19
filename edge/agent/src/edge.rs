@@ -2908,29 +2908,52 @@ impl Translator {
                 self.notes.push(format!(
                     "add-tunnel {tunnel_id}: ikev2 anti-replay window set to 512 via the VPP CLI after the profile is created (the original's 448 is not a power of two; upstream windows must be)"
                 ));
-                if let Some(local_id) = ikev2
-                    .get("local-device-id")
-                    .and_then(Value::as_str)
-                    .filter(|value| !value.is_empty())
-                {
-                    self.vpp_api
-                        .push(format!("ikev2 profile set {profile} id local {local_id}"));
-                }
-                if let Some(remote_id) = ikev2
-                    .get("remote-device-id")
-                    .and_then(Value::as_str)
-                    .filter(|value| !value.is_empty())
-                {
-                    // In certificate mode the original
-                    // qualifies the remote id with the
-                    // tunnel number.
-                    let remote_id = if certificate_mode {
-                        format!("{remote_id}-{tunnel_id}")
-                    } else {
-                        remote_id.to_string()
-                    };
-                    self.vpp_api
-                        .push(format!("ikev2 profile set {profile} id remote {remote_id}"));
+                // The modelled identification types
+                // (`local/remote-device-id-type`, the
+                // peer model's idType/remoteIdType) ride
+                // the line in the pinned CLI's position;
+                // the pre-F39 rendering dropped them and
+                // the executor inferred the type from the
+                // value. Certificate mode's qualified
+                // remote id carries no type (inference,
+                // as before).
+                for (side, id_key, type_key) in [
+                    ("local", "local-device-id", "local-device-id-type"),
+                    ("remote", "remote-device-id", "remote-device-id-type"),
+                ] {
+                    if let Some(id) = ikev2
+                        .get(id_key)
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty())
+                    {
+                        let qualified = certificate_mode && side == "remote";
+                        let id = if qualified {
+                            format!("{id}-{tunnel_id}")
+                        } else {
+                            id.to_string()
+                        };
+                        let id_type = if qualified {
+                            None
+                        } else {
+                            ikev2
+                                .get(type_key)
+                                .and_then(Value::as_str)
+                                .filter(|value| !value.is_empty())
+                        };
+                        if let Some(id_type) = id_type {
+                            // Validate now, by name, rather
+                            // than after the profile exists.
+                            crate::vppgen::ikev2_id_data_typed(Some(id_type), &id).map_err(
+                                |err| EdgeError::Invalid(format!("add-tunnel {tunnel_id}: {err}")),
+                            )?;
+                            self.vpp_api.push(format!(
+                                "ikev2 profile set {profile} id {side} {id_type} {id}"
+                            ));
+                        } else {
+                            self.vpp_api
+                                .push(format!("ikev2 profile set {profile} id {side} {id}"));
+                        }
+                    }
                 }
                 for (side, key) in [("local", "local-ts"), ("remote", "remote-ts")] {
                     if let Some(ts) = ikev2.get(key).filter(|value| value.is_object()) {
@@ -2964,25 +2987,11 @@ impl Translator {
                     }
                 }
                 if ikev2.get("role").and_then(Value::as_str) == Some("initiator") {
-                    for (kind, key) in [("ike-proposal", "ike"), ("esp-proposal", "esp")] {
-                        if let Some(spec) = ikev2.get(key).filter(|value| value.is_object()) {
-                            let mut line = format!("ikev2 profile set {profile} {kind}");
-                            if let Some(value) = spec.get("crypto-alg").and_then(Value::as_str) {
-                                line.push_str(&format!(" crypto {value}"));
-                            }
-                            if let Some(value) = ikev2_integ_alg(spec) {
-                                line.push_str(&format!(" integ {value}"));
-                            }
-                            if kind == "ike-proposal" {
-                                if let Some(value) = spec
-                                    .get("dh-group")
-                                    .or_else(|| spec.get("dh"))
-                                    .and_then(Value::as_str)
-                                {
-                                    line.push_str(&format!(" dh {value}"));
-                                }
-                            }
-                            self.vpp_api.push(line);
+                    for kind in ["ike", "esp"] {
+                        if let Some(spec) = ikev2.get(kind).filter(|value| value.is_object()) {
+                            let proposal = vpp_ikev2_proposal(spec, kind, tunnel_id)?;
+                            self.vpp_api
+                                .push(format!("ikev2 profile set {profile} {proposal}"));
                         }
                     }
                     let mut lifetime = format!("ikev2 profile set {profile} lifetime");
@@ -7932,6 +7941,90 @@ fn ikev2_integ_alg(spec: &Value) -> Option<&str> {
         .filter(|value| !value.is_empty())
 }
 
+/// Renders one VPP IKEv2 proposal setting in the
+/// pinned VPP's CLI syntax (F39 probe):
+/// `ike-crypto-alg <alg> <key-size> [ike-integ-alg
+/// <alg>] ike-dh <group>` / `esp-crypto-alg <alg>
+/// <key-size> [esp-integ-alg <alg>]`. The key size is
+/// explicit and derived, in order, from the spec's
+/// `key-size` field (number or numeric string — the
+/// stored peer model carries strings), the size in the
+/// cipher name (`aes-cbc-256`, `aes256`,
+/// `aes-gcm-16-256`), or the transform table's default;
+/// the pre-F39 rendering dropped it, so a modelled
+/// AES-256 proposed AES-128 on the VPP plane while the
+/// kernel plane proposed AES-256. The cipher name is
+/// normalised to the pinned CLI's spelling (the
+/// size-suffixed and compact forms are not CLI cipher
+/// names). Validation is at render time — an
+/// unusable proposal fails translation by name,
+/// before any profile exists to leave behind (the
+/// tranche-11 residue, F39).
+fn vpp_ikev2_proposal(spec: &Value, kind: &str, tunnel_id: u64) -> Result<String, EdgeError> {
+    let ike = kind == "ike";
+    let name = spec
+        .get("crypto-alg")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            EdgeError::Invalid(format!(
+                "add-tunnel {tunnel_id}: ikev2 {kind} proposal without a crypto-alg"
+            ))
+        })?;
+    // Normalise `aes256` / `aes-cbc-256` /
+    // `aes-gcm-16-256` to the CLI cipher name plus the
+    // size the name carried.
+    let (crypto, name_bits) = if let Some(bits) = name
+        .strip_prefix("aes")
+        .and_then(|rest| rest.parse::<u32>().ok())
+        .filter(|bits| matches!(bits, 128 | 192 | 256))
+    {
+        ("aes-cbc".to_string(), Some(bits))
+    } else if let Some((base, bits)) =
+        ["aes-cbc", "aes-ctr", "aes-gcm-16"]
+            .iter()
+            .find_map(|base| {
+                name.strip_prefix(base)
+                    .and_then(|rest| rest.strip_prefix('-'))
+                    .and_then(|bits| bits.parse::<u32>().ok())
+                    .map(|bits| (*base, bits))
+            })
+    {
+        (base.to_string(), Some(bits))
+    } else {
+        (name.to_string(), None)
+    };
+    let field_bits = spec.get("key-size").and_then(|value| {
+        value
+            .as_u64()
+            .or_else(|| value.as_str().and_then(|text| text.parse::<u64>().ok()))
+    });
+    let key_size = field_bits
+        .filter(|bits| *bits != 0)
+        .map(|bits| bits as u32)
+        .or(name_bits);
+    let integ = ikev2_integ_alg(spec);
+    let dh = if ike {
+        spec.get("dh-group")
+            .or_else(|| spec.get("dh"))
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+    } else {
+        None
+    };
+    let (_, bits, _, _) = crate::vppgen::ikev2_validate_proposal(ike, &crypto, key_size, integ, dh)
+        .map_err(|err| EdgeError::Invalid(format!("add-tunnel {tunnel_id}: {err}")))?;
+    let mut line = format!("{kind}-crypto-alg {crypto} {bits}");
+    if let Some(value) = integ.filter(|value| *value != "none") {
+        line.push_str(&format!(" {kind}-integ-alg {value}"));
+    }
+    if ike {
+        // Validated present above.
+        line.push_str(&format!(" ike-dh {}", dh.unwrap_or_default()));
+    }
+    Ok(line)
+}
+
 /// The strongSwan integrity token for one proposal
 /// spec: `None` for an AEAD cipher (the integrity is
 /// the cipher's own) and an error where the model
@@ -9541,8 +9634,8 @@ mod tests {
                 "ikev2 profile set tunnel_3 replay-check on",
                 "ikev2 profile set tunnel_3 id local edge-a",
                 "ikev2 profile set tunnel_3 id remote edge-b",
-                "ikev2 profile set tunnel_3 ike-proposal crypto aes-cbc-128 integ sha1-96 dh modp2048",
-                "ikev2 profile set tunnel_3 esp-proposal crypto aes-cbc-128 integ sha1-96",
+                "ikev2 profile set tunnel_3 ike-crypto-alg aes-cbc 128 ike-integ-alg sha1-96 ike-dh modp2048",
+                "ikev2 profile set tunnel_3 esp-crypto-alg aes-cbc 128 esp-integ-alg sha1-96",
                 "ikev2 profile set tunnel_3 lifetime ike 86400 child 3600 pfs true",
                 "ikev2 initiate tunnel_3",
                 // General WAN NAT (F4) rides every set with
@@ -9565,6 +9658,76 @@ mod tests {
             .notes
             .iter()
             .any(|note| note.contains("anti-replay window set to 512")));
+    }
+
+    #[test]
+    fn vpp_ikev2_proposals_carry_key_size_and_id_types() {
+        // The tranche-11 peer shape (F39): bare cipher
+        // name, key size in its own field, modelled
+        // id types. The rendering is the pinned CLI
+        // syntax with the size explicit — the pre-F39
+        // line dropped the size (AES-128 proposed for
+        // a modelled AES-256) and the id types.
+        let mut tunnel = psk_tunnel();
+        tunnel["params"]["encryption-mode"] = json!("ikev2");
+        tunnel["params"].as_object_mut().unwrap().remove("ipsec");
+        tunnel["params"]["ikev2"] = json!({
+            "psk": "shared-secret", "role": "initiator",
+            "local-device-id-type": "ip4-addr", "local-device-id": "10.10.1.1",
+            "remote-device-id-type": "ip4-addr", "remote-device-id": "10.10.1.2",
+            "ike": {"crypto-alg": "aes-cbc", "integ-alg": "hmac-sha2-256-128",
+                    "dh-group": "modp-2048", "key-size": 256},
+            "esp": {"crypto-alg": "aes256", "integ-alg": "hmac-sha2-256-128",
+                    "key-size": "256"}
+        });
+        let plan = translate(&[tunnel], &names()).unwrap();
+        for line in [
+            "ikev2 profile set tunnel_3 id local ip4-addr 10.10.1.1",
+            "ikev2 profile set tunnel_3 id remote ip4-addr 10.10.1.2",
+            "ikev2 profile set tunnel_3 ike-crypto-alg aes-cbc 256 ike-integ-alg hmac-sha2-256-128 ike-dh modp-2048",
+            "ikev2 profile set tunnel_3 esp-crypto-alg aes-cbc 256 esp-integ-alg hmac-sha2-256-128",
+        ] {
+            assert!(plan.vpp_api.contains(&line.to_string()), "{line}: {:?}", plan.vpp_api);
+        }
+        // Apply notes never carry the PSK.
+        assert!(
+            plan.notes
+                .iter()
+                .all(|note| !note.contains("shared-secret")),
+            "{:?}",
+            plan.notes
+        );
+
+        // AEAD renders without an integrity token; a
+        // non-AEAD IKE proposal without one fails
+        // translation by name, before any profile
+        // exists (the tranche-11 residue shape).
+        let mut tunnel = psk_tunnel();
+        tunnel["params"]["encryption-mode"] = json!("ikev2");
+        tunnel["params"].as_object_mut().unwrap().remove("ipsec");
+        tunnel["params"]["ikev2"] = json!({
+            "psk": "shared-secret", "role": "initiator",
+            "ike": {"crypto-alg": "aes-gcm-16-256", "dh-group": "ecp-256"},
+            "esp": {"crypto-alg": "aes-gcm-16", "key-size": 128}
+        });
+        let plan = translate(&[tunnel], &names()).unwrap();
+        assert!(plan.vpp_api.contains(
+            &"ikev2 profile set tunnel_3 ike-crypto-alg aes-gcm-16 256 ike-dh ecp-256".to_string()
+        ));
+        assert!(plan
+            .vpp_api
+            .contains(&"ikev2 profile set tunnel_3 esp-crypto-alg aes-gcm-16 128".to_string()));
+
+        let mut tunnel = psk_tunnel();
+        tunnel["params"]["encryption-mode"] = json!("ikev2");
+        tunnel["params"].as_object_mut().unwrap().remove("ipsec");
+        tunnel["params"]["ikev2"] = json!({
+            "psk": "shared-secret", "role": "initiator",
+            "ike": {"crypto-alg": "aes-cbc", "dh-group": "modp-2048", "key-size": 256}
+        });
+        let err = translate(&[tunnel], &names()).unwrap_err();
+        assert!(format!("{err}").contains("without an integ-alg"), "{err}");
+        assert!(!format!("{err}").contains("shared-secret"), "{err}");
     }
 
     fn ikev2_kernel_tunnel(ikev2: Value) -> Value {

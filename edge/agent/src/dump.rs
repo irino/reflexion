@@ -602,12 +602,19 @@ fn run_probe(
             }
             match runner.run(argv, None) {
                 Ok(out) => {
-                    let mut text = out.stdout.clone();
+                    // Probe output is a diagnostic
+                    // capture that leaves the device:
+                    // the pinned VPP prints the IKEv2
+                    // PSK in `show ikev2 profile`
+                    // (`auth data <psk>`, F39 probe), so
+                    // secret values are masked before
+                    // the text becomes an archive member.
+                    let mut text = crate::vppgen::redact_secrets(&out.stdout);
                     if out.success {
                         ("ok".to_string(), single(text))
                     } else {
                         if !out.stderr.is_empty() {
-                            text.push_str(&out.stderr);
+                            text.push_str(&crate::vppgen::redact_secrets(&out.stderr));
                         }
                         (
                             format!("failed: `{}` exited unsuccessfully", argv.join(" ")),
@@ -1171,6 +1178,32 @@ mod tests {
         assert!(!index.contains("vpp_coredumps"), "{index}");
         // The fwagent_conf whitelist copy ran.
         assert!(names.contains(&"fwagent/_contents.txt"));
+    }
+
+    #[test]
+    fn ike_profile_probe_redacts_the_psk() {
+        // F39: `show ikev2 profile` prints the PSK in
+        // plaintext (`auth data <psk>`, pinned-VPP
+        // probe); the dump member must not.
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        let mut runner = crate::realtarget::FakeRunner::new()
+            .respond("pidof", crate::realtarget::CmdOutput::ok("4242\n"))
+            .respond(
+                "show ikev2 profile",
+                crate::realtarget::CmdOutput::ok(
+                    "profile tunnel_1\n  auth-method shared-key-mic auth data topsecret-psk\n  ike-crypto-alg aes-cbc 256 ike-integ-alg hmac-sha2-256-128 ike-dh modp-2048\n",
+                ),
+            );
+        let entries = run_probes(&config, false, &mut runner);
+        let member = entries
+            .iter()
+            .find(|(name, _)| name == "vpp_ike_profile.log")
+            .expect("vpp_ike_profile member present");
+        let text = String::from_utf8_lossy(&member.1);
+        assert!(!text.contains("topsecret-psk"), "{text}");
+        assert!(text.contains("auth data <redacted>"), "{text}");
+        assert!(text.contains("ike-crypto-alg aes-cbc 256"), "{text}");
     }
 
     #[test]

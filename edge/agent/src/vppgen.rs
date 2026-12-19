@@ -75,6 +75,32 @@
 //! (`aes-cbc-128`, `modp2048`). Anything else is an
 //! explicit error, never a guess.
 //!
+//! The proposal settings in the plan grammar carry the
+//! pinned VPP's own CLI syntax (`ikev2 profile set
+//! <profile> ike-crypto-alg <alg> <key-size>
+//! [ike-integ-alg <alg>] ike-dh <group>` and the `esp-`
+//! form, F39 probe of 27.02): the key size is explicit
+//! (the pre-F39 internal form dropped it, so a modelled
+//! AES-256 silently proposed AES-128), and the integrity
+//! token is optional exactly where the pinned CLI makes
+//! it optional (AEAD ciphers; a non-AEAD IKE proposal
+//! without one is the CLI's `invalid cipher + integrity
+//! algorithm`, and the parser/executor reject it by name
+//! before any profile is created). The remaining profile
+//! settings (`tunnel-interface`, `gateway`, `auth
+//! shared-key`, `traffic-selector`, `lifetime`,
+//! `replay-check`) are internal plan grammar executed
+//! over the binary API, not CLI lines; every one was
+//! probed against the pinned build in the F39 audit
+//! (valid/repeat/absent-profile retvals recorded), and
+//! the one true CLI line (anti-replay-window) already
+//! carries the pinned syntax. The IKE transforms' PRF
+//! is the pinned CLI's constant `hmac-sha2-256` (5) for
+//! every integrity algorithm (profile-dump readback,
+//! F39 probe); the pre-F39 body copied the integrity ID
+//! into the PRF field, which for `hmac-sha2-256-128`
+//! (12) is not a PRF transform at all.
+//!
 //! Three plan settings have **no upstream binary-API
 //! counterpart** and are handled in
 //! [`crate::realtarget::ProdVppApiOps`], not here: the
@@ -407,12 +433,23 @@ pub fn ikev2_crypto_alg(name: &str) -> Result<(u8, u32), String> {
         "aes-cbc" => Some((12, 128)),
         "aes-ctr" => Some((13, 128)),
         "aes-gcm-16" => Some((20, 128)),
+        "chacha20-poly1305" => Some((28, 256)),
         _ => None,
     };
     if let Some(found) = exact {
         return Ok(found);
     }
-    for base in ["aes-cbc", "aes-ctr"] {
+    // The strongSwan-style compact spellings the stored
+    // peer model can carry (`aes256`): CBC with the size
+    // in the name.
+    if let Some(bits) = name
+        .strip_prefix("aes")
+        .and_then(|rest| rest.parse::<u32>().ok())
+        .filter(|bits| matches!(bits, 128 | 192 | 256))
+    {
+        return Ok((12, bits));
+    }
+    for base in ["aes-cbc", "aes-ctr", "aes-gcm-16"] {
         if let Some(size) = name
             .strip_prefix(base)
             .and_then(|rest| rest.strip_prefix('-'))
@@ -474,6 +511,13 @@ pub fn ikev2_dh_group(name: &str) -> Result<u8, String> {
         "modp-2048-224" => Ok(23),
         "modp-2048-256" => Ok(24),
         "ecp-192" => Ok(25),
+        "ecp-224" => Ok(26),
+        "brainpool-224" => Ok(27),
+        "brainpool-256" => Ok(28),
+        "brainpool-384" => Ok(29),
+        "brainpool-512" => Ok(30),
+        "curve25519" => Ok(31),
+        "curve448" => Ok(32),
         _ => Err(format!("ikev2 dh-group `{name}` is not supported")),
     }
 }
@@ -489,19 +533,175 @@ fn normalise_dh_name(name: &str) -> String {
     name.to_string()
 }
 
+/// Whether a crypto algorithm name is an AEAD cipher
+/// (its proposal carries no separate integrity
+/// transform; the pinned CLI rejects an integrity
+/// algorithm alongside one, F39 probe).
+pub fn ikev2_crypto_is_aead(name: &str) -> bool {
+    name.starts_with("aes-gcm-16") || name == "chacha20-poly1305"
+}
+
+/// Validates one IKE/ESP proposal against the pinned
+/// VPP's rules (F39 probe): the binary API accepts any
+/// transform IDs and key sizes with retval 0 (a key
+/// size of 999 and crypto ID 99 both stored), so the
+/// CLI's `invalid cipher + integrity algorithm`
+/// discipline has to live here — a non-AEAD IKE
+/// proposal needs an integrity algorithm, an AEAD
+/// proposal must not carry one, AES key sizes are
+/// 128/192/256, and every named transform must be in
+/// the tables. Returns the resolved
+/// `(crypto_id, key_bits, integ_id, dh_id)`.
+pub fn ikev2_validate_proposal(
+    ike: bool,
+    crypto: &str,
+    key_size: Option<u32>,
+    integ: Option<&str>,
+    dh: Option<&str>,
+) -> Result<(u8, u32, u8, u8), String> {
+    let (alg, default_bits) = ikev2_crypto_alg(crypto)?;
+    let bits = key_size.filter(|bits| *bits != 0).unwrap_or(default_bits);
+    if matches!(alg, 12 | 13 | 20) && !matches!(bits, 128 | 192 | 256) {
+        return Err(format!(
+            "ikev2 crypto-alg `{crypto}` key size {bits} is not 128, 192 or 256"
+        ));
+    }
+    let aead = ikev2_crypto_is_aead(crypto);
+    let integ_id = match integ {
+        None | Some("none") if aead => 0,
+        None | Some("none") if ike => {
+            return Err(format!(
+                "ikev2 ike proposal crypto `{crypto}` without an integ-alg for a non-AEAD cipher"
+            ))
+        }
+        // The pinned CLI accepts an ESP proposal with
+        // no integrity algorithm (stored as `none`);
+        // keep that shape rather than inventing one.
+        None | Some("none") => 0,
+        Some(_) if aead => {
+            return Err(format!(
+                "ikev2 proposal crypto `{crypto}` is AEAD and takes no integ-alg"
+            ))
+        }
+        Some(name) => ikev2_integ_alg(name)?,
+    };
+    let dh_id = match dh {
+        Some(group) => ikev2_dh_group(group)?,
+        None if ike => {
+            return Err("ikev2 ike proposal without a dh-group".to_string());
+        }
+        None => 0,
+    };
+    Ok((alg, bits, integ_id, dh_id))
+}
+
+/// Masks secret values in a plan line or command text
+/// before it reaches an error, a log line or a
+/// diagnostic capture (F39): the token after
+/// `shared-key` / `crypto-key` / `integ-key`, and the
+/// rest of a `show ikev2 profile` auth-data line (the
+/// pinned VPP prints the PSK there in plaintext).
+pub fn redact_secrets(text: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut lines = Vec::new();
+    for line in text.lines() {
+        if let Some(at) = line.find("auth-method shared-key-mic auth data ") {
+            lines.push(format!(
+                "{}auth-method shared-key-mic auth data <redacted>",
+                &line[..at]
+            ));
+            continue;
+        }
+        let mut redact_next = false;
+        let mut redact_rest = false;
+        for tok in line.split_whitespace() {
+            if redact_rest {
+                continue;
+            }
+            if redact_next {
+                out.push("<redacted>".to_string());
+                redact_next = false;
+                continue;
+            }
+            // Everything after `shared-key` is the PSK
+            // (the plan grammar joins the rest of the
+            // line into it, spaces included).
+            if tok == "shared-key" {
+                out.push(tok.to_string());
+                out.push("<redacted>".to_string());
+                redact_rest = true;
+                continue;
+            }
+            redact_next = matches!(tok, "crypto-key" | "integ-key");
+            out.push(tok.to_string());
+        }
+        lines.push(out.join(" "));
+        out.clear();
+    }
+    let mut joined = lines.join("\n");
+    if text.ends_with('\n') {
+        joined.push('\n');
+    }
+    joined
+}
+
 /// IKEv2 identification type + wire data for a plan
 /// `id` value, inferred the way the original's callers
 /// had it from the request: an IP address is sent packed
 /// (`ID_IPV4_ADDR` 1 / `ID_IPV6_ADDR` 5), an `@` value
-/// is an RFC822 name (3), anything else a FQDN (2). (The
-/// plan grammar carries no explicit type; the original
-/// translator had it from the request parameters.)
+/// is an RFC822 name (3), anything else a FQDN (2).
 pub fn ikev2_id_data(value: &str) -> (u8, Vec<u8>) {
     match value.parse::<IpAddr>() {
         Ok(IpAddr::V4(v4)) => (1, v4.octets().to_vec()),
         Ok(IpAddr::V6(v6)) => (5, v6.octets().to_vec()),
         Err(_) if value.contains('@') => (3, value.as_bytes().to_vec()),
         Err(_) => (2, value.as_bytes().to_vec()),
+    }
+}
+
+/// The identification type names the pinned VPP CLI
+/// accepts (`id {local|remote} {ip4-addr|fqdn|rfc822|
+/// ip6-addr|der-asn1-dn|der-asn1-gn|key-id} <value>`,
+/// F39 probe), with their `ikev2.h` IDs.
+pub fn ikev2_id_type_id(name: &str) -> Option<u8> {
+    match name {
+        "ip4-addr" => Some(1),
+        "fqdn" => Some(2),
+        "rfc822" => Some(3),
+        "ip6-addr" => Some(5),
+        "der-asn1-dn" => Some(9),
+        "der-asn1-gn" => Some(10),
+        "key-id" => Some(11),
+        _ => None,
+    }
+}
+
+/// IKEv2 identification type + wire data honouring an
+/// explicit modelled type (the peer model's
+/// `idType`/`remoteIdType`, carried through syncgen as
+/// `local/remote-device-id-type` and dropped by the
+/// pre-F39 rendering, which inferred from the value —
+/// an `fqdn` identity that happens to look like an IP
+/// address went out as `ID_IPV4_ADDR`). Address types
+/// pack the address and reject a value that is not
+/// one; text types send the bytes. No explicit type
+/// keeps the inference above.
+pub fn ikev2_id_data_typed(id_type: Option<&str>, value: &str) -> Result<(u8, Vec<u8>), String> {
+    let Some(name) = id_type else {
+        return Ok(ikev2_id_data(value));
+    };
+    let id =
+        ikev2_id_type_id(name).ok_or_else(|| format!("ikev2 id-type `{name}` is not supported"))?;
+    match id {
+        1 => value
+            .parse::<std::net::Ipv4Addr>()
+            .map(|addr| (1, addr.octets().to_vec()))
+            .map_err(|_| format!("ikev2 id-type ip4-addr value `{value}` is not an IPv4 address")),
+        5 => value
+            .parse::<std::net::Ipv6Addr>()
+            .map(|addr| (5, addr.octets().to_vec()))
+            .map_err(|_| format!("ikev2 id-type ip6-addr value `{value}` is not an IPv6 address")),
+        _ => Ok((id, value.as_bytes().to_vec())),
     }
 }
 
@@ -529,10 +729,15 @@ pub enum Ikev2Setting {
     /// `replay-check on|off` (fork-only on the wire; the
     /// executor reports it, see the module doc).
     ReplayCheck(bool),
-    /// `id local|remote <value>`.
+    /// `id local|remote [<id-type>] <value>` (the type
+    /// token is the pinned CLI's; absent keeps the
+    /// value inference).
     Id {
         /// Whether this is the local identity.
         local: bool,
+        /// The explicit identification type name, when
+        /// the plan carries one.
+        id_type: Option<String>,
         /// The identity value.
         value: String,
     },
@@ -548,21 +753,30 @@ pub enum Ikev2Setting {
         /// The port range, when given.
         ports: Option<(u16, u16)>,
     },
-    /// `ike-proposal crypto <alg> integ <alg> [dh <g>]`.
+    /// `ike-crypto-alg <alg> <key-size>
+    /// [ike-integ-alg <alg>] ike-dh <group>` (the
+    /// pinned CLI syntax, F39).
     IkeProposal {
         /// The encryption algorithm name.
         crypto: String,
-        /// The integrity algorithm name.
-        integ: String,
+        /// The explicit key size in bits, when given.
+        key_size: Option<u32>,
+        /// The integrity algorithm name, when given
+        /// (absent only for AEAD ciphers).
+        integ: Option<String>,
         /// The DH group name, when given.
         dh: Option<String>,
     },
-    /// `esp-proposal crypto <alg> integ <alg>`.
+    /// `esp-crypto-alg <alg> <key-size>
+    /// [esp-integ-alg <alg>]` (the pinned CLI syntax,
+    /// F39).
     EspProposal {
         /// The encryption algorithm name.
         crypto: String,
-        /// The integrity algorithm name.
-        integ: String,
+        /// The explicit key size in bits, when given.
+        key_size: Option<u32>,
+        /// The integrity algorithm name, when given.
+        integ: Option<String>,
     },
     /// `lifetime [ike N] [child N] [pfs true|false]`.
     Lifetime {
@@ -594,7 +808,7 @@ pub fn parse_ikev2_setting(rest: &[String]) -> Result<Ikev2Setting, String> {
     let err = || {
         format!(
             "ikev2 profile set: unparseable setting `{}`",
-            rest.join(" ")
+            redact_secrets(&rest.join(" "))
         )
     };
     match toks.as_slice() {
@@ -607,8 +821,18 @@ pub fn parse_ikev2_setting(rest: &[String]) -> Result<Ikev2Setting, String> {
         ["auth", "certificate", id] => Ok(Ikev2Setting::AuthCertificate(id.to_string())),
         ["replay-check", "on"] => Ok(Ikev2Setting::ReplayCheck(true)),
         ["replay-check", "off"] => Ok(Ikev2Setting::ReplayCheck(false)),
+        ["id", side, maybe_type, _, ..]
+            if matches!(*side, "local" | "remote") && ikev2_id_type_id(maybe_type).is_some() =>
+        {
+            Ok(Ikev2Setting::Id {
+                local: *side == "local",
+                id_type: Some(maybe_type.to_string()),
+                value: toks[3..].join(" "),
+            })
+        }
         ["id", side, _, ..] if matches!(*side, "local" | "remote") => Ok(Ikev2Setting::Id {
             local: *side == "local",
+            id_type: None,
             value: toks[2..].join(" "),
         }),
         ["traffic-selector", side, ..] if matches!(*side, "local" | "remote") => {
@@ -645,6 +869,52 @@ pub fn parse_ikev2_setting(rest: &[String]) -> Result<Ikev2Setting, String> {
             }
             Ok(setting)
         }
+        // The pinned CLI proposal syntax (F39):
+        // `ike-crypto-alg <alg> <key-size>
+        // [ike-integ-alg <alg>] ike-dh <group>` and
+        // `esp-crypto-alg <alg> <key-size>
+        // [esp-integ-alg <alg>]`.
+        ["ike-crypto-alg", crypto, key_size, rest @ ..] => {
+            let key_size = key_size.parse::<u32>().map_err(|_| err())?;
+            let mut integ = None;
+            let mut dh = None;
+            for (key, value) in key_value_pairs(rest).ok_or_else(err)? {
+                match (key, value) {
+                    ("ike-integ-alg", value) => integ = Some(value.to_string()),
+                    ("ike-dh", value) => dh = Some(value.to_string()),
+                    _ => return Err(err()),
+                }
+            }
+            Ok(Ikev2Setting::IkeProposal {
+                crypto: crypto.to_string(),
+                key_size: Some(key_size),
+                integ,
+                dh,
+            })
+        }
+        ["esp-crypto-alg", crypto, key_size, rest @ ..] => {
+            let key_size = key_size.parse::<u32>().map_err(|_| err())?;
+            let mut integ = None;
+            for (key, value) in key_value_pairs(rest).ok_or_else(err)? {
+                match (key, value) {
+                    ("esp-integ-alg", value) => integ = Some(value.to_string()),
+                    _ => return Err(err()),
+                }
+            }
+            Ok(Ikev2Setting::EspProposal {
+                crypto: crypto.to_string(),
+                key_size: Some(key_size),
+                integ,
+            })
+        }
+        // The pre-F39 internal proposal form, kept
+        // parseable for a displaced saved plan. Its
+        // integrity token is optional here: requiring
+        // it is what made the tranche-11 line
+        // (`ike-proposal crypto aes-cbc dh modp-2048`,
+        // rendered while the integ-alg field was still
+        // misread, F40) fail apply after the profile
+        // had already been created.
         ["ike-proposal", ..] | ["esp-proposal", ..] => {
             let ike = toks[0] == "ike-proposal";
             let mut crypto = None;
@@ -659,11 +929,19 @@ pub fn parse_ikev2_setting(rest: &[String]) -> Result<Ikev2Setting, String> {
                 }
             }
             let crypto = crypto.ok_or_else(err)?;
-            let integ = integ.ok_or_else(err)?;
             if ike {
-                Ok(Ikev2Setting::IkeProposal { crypto, integ, dh })
+                Ok(Ikev2Setting::IkeProposal {
+                    crypto,
+                    key_size: None,
+                    integ,
+                    dh,
+                })
             } else {
-                Ok(Ikev2Setting::EspProposal { crypto, integ })
+                Ok(Ikev2Setting::EspProposal {
+                    crypto,
+                    key_size: None,
+                    integ,
+                })
             }
         }
         ["lifetime", ..] => {
@@ -805,12 +1083,19 @@ pub fn ikev2_set_responder_body(name: &str, sw_if_index: u32, addr: &[u8; 17]) -
     body.0
 }
 
+/// The PRF transform the pinned VPP CLI sets for every
+/// IKE proposal: `hmac-sha2-256` (5), measured by
+/// profile-dump readback across integrity algorithms
+/// (F39 probe). It is not the integrity ID — those are
+/// a different transform table, and copying one into
+/// the PRF field (the pre-F39 body) put 12 there for
+/// `hmac-sha2-256-128`, which is no PRF at all.
+pub const IKEV2_PRF_HMAC_SHA2_256: u8 = 5;
+
 /// The body of `ikev2_set_ike_transforms`: `{string[64]
 /// name, vl_api_ikev2_ike_transforms_t tr}` where the
 /// transforms are `{u8 crypto_alg, u32 crypto_key_size,
-/// u8 integ_alg, u8 prf_alg, u8 dh_group}`. The PRF
-/// follows the integrity algorithm, as the VPP CLI sets
-/// it.
+/// u8 integ_alg, u8 prf_alg, u8 dh_group}`.
 pub fn ikev2_set_ike_transforms_body(
     name: &str,
     crypto_alg: u8,
@@ -823,7 +1108,7 @@ pub fn ikev2_set_ike_transforms_body(
     body.u8(crypto_alg);
     body.u32(crypto_key_size);
     body.u8(integ_alg);
-    body.u8(integ_alg);
+    body.u8(IKEV2_PRF_HMAC_SHA2_256);
     body.u8(dh_group);
     body.0
 }
@@ -1929,6 +2214,9 @@ mod tests {
         assert_eq!(ikev2_crypto_alg("aes-cbc-128").unwrap(), (12, 128));
         assert_eq!(ikev2_crypto_alg("aes-cbc-256").unwrap(), (12, 256));
         assert_eq!(ikev2_crypto_alg("aes-gcm-16").unwrap(), (20, 128));
+        assert_eq!(ikev2_crypto_alg("aes-gcm-16-256").unwrap(), (20, 256));
+        assert_eq!(ikev2_crypto_alg("aes256").unwrap(), (12, 256));
+        assert_eq!(ikev2_crypto_alg("chacha20-poly1305").unwrap(), (28, 256));
         assert!(ikev2_crypto_alg("chacha20").is_err());
         assert_eq!(ikev2_integ_alg("sha1-96").unwrap(), 2);
         assert_eq!(ikev2_integ_alg("hmac-sha2-256-128").unwrap(), 12);
@@ -1936,7 +2224,7 @@ mod tests {
         assert_eq!(ikev2_dh_group("modp2048").unwrap(), 14);
         assert_eq!(ikev2_dh_group("modp-2048").unwrap(), 14);
         assert_eq!(ikev2_dh_group("ecp-384").unwrap(), 20);
-        assert!(ikev2_dh_group("curve25519").is_err());
+        assert_eq!(ikev2_dh_group("curve25519").unwrap(), 31);
     }
 
     #[test]
@@ -1984,6 +2272,7 @@ mod tests {
             setting(&["id", "remote", "edge-b"]).unwrap(),
             Ikev2Setting::Id {
                 local: false,
+                id_type: None,
                 value: "edge-b".to_string()
             }
         );
@@ -2019,7 +2308,8 @@ mod tests {
             .unwrap(),
             Ikev2Setting::IkeProposal {
                 crypto: "aes-cbc-128".to_string(),
-                integ: "sha1-96".to_string(),
+                key_size: None,
+                integ: Some("sha1-96".to_string()),
                 dh: Some("modp2048".to_string())
             }
         );
@@ -2033,6 +2323,114 @@ mod tests {
         );
         assert!(setting(&["frobnicate", "x"]).is_err());
         assert!(setting(&["traffic-selector", "local", "proto"]).is_err());
+    }
+
+    #[test]
+    fn ikev2_proposals_carry_the_pinned_cli_syntax() {
+        // F39: the exact tranche-11 shape now renders
+        // and parses with the key size explicit.
+        assert_eq!(
+            setting(&[
+                "ike-crypto-alg",
+                "aes-cbc",
+                "256",
+                "ike-integ-alg",
+                "hmac-sha2-256-128",
+                "ike-dh",
+                "modp-2048"
+            ])
+            .unwrap(),
+            Ikev2Setting::IkeProposal {
+                crypto: "aes-cbc".to_string(),
+                key_size: Some(256),
+                integ: Some("hmac-sha2-256-128".to_string()),
+                dh: Some("modp-2048".to_string())
+            }
+        );
+        // AEAD: no integrity token, as the pinned CLI.
+        assert_eq!(
+            setting(&["esp-crypto-alg", "aes-gcm-16", "128"]).unwrap(),
+            Ikev2Setting::EspProposal {
+                crypto: "aes-gcm-16".to_string(),
+                key_size: Some(128),
+                integ: None
+            }
+        );
+        // The pre-F39 line that failed tranche 11
+        // parses (legacy form, integrity optional);
+        // validation then rejects it by name before
+        // any profile is created.
+        let legacy = setting(&["ike-proposal", "crypto", "aes-cbc", "dh", "modp-2048"]).unwrap();
+        assert_eq!(
+            legacy,
+            Ikev2Setting::IkeProposal {
+                crypto: "aes-cbc".to_string(),
+                key_size: None,
+                integ: None,
+                dh: Some("modp-2048".to_string())
+            }
+        );
+        let err =
+            ikev2_validate_proposal(true, "aes-cbc", None, None, Some("modp-2048")).unwrap_err();
+        assert!(err.contains("without an integ-alg"), "{err}");
+        // Validation mirrors the pinned CLI's
+        // `invalid cipher + integrity algorithm` and
+        // the key-size discipline the binary API does
+        // not enforce (999 stored with retval 0).
+        assert!(ikev2_validate_proposal(
+            true,
+            "aes-gcm-16",
+            Some(256),
+            Some("sha1-96"),
+            Some("modp-2048")
+        )
+        .is_err());
+        assert_eq!(
+            ikev2_validate_proposal(true, "aes-gcm-16", Some(256), None, Some("modp-2048"))
+                .unwrap(),
+            (20, 256, 0, 14)
+        );
+        assert!(ikev2_validate_proposal(
+            true,
+            "aes-cbc",
+            Some(999),
+            Some("sha1-96"),
+            Some("modp-2048")
+        )
+        .is_err());
+        // ESP without integrity is the CLI-accepted
+        // shape (stored `none`).
+        assert_eq!(
+            ikev2_validate_proposal(false, "aes-cbc", Some(256), None, None).unwrap(),
+            (12, 256, 0, 0)
+        );
+        // Typed identity: the modelled type wins over
+        // inference; an address type rejects a
+        // non-address by name.
+        assert_eq!(
+            setting(&["id", "local", "ip4-addr", "10.10.1.1"]).unwrap(),
+            Ikev2Setting::Id {
+                local: true,
+                id_type: Some("ip4-addr".to_string()),
+                value: "10.10.1.1".to_string()
+            }
+        );
+        assert_eq!(
+            ikev2_id_data_typed(Some("fqdn"), "10.10.1.1").unwrap(),
+            (2, b"10.10.1.1".to_vec())
+        );
+        assert!(ikev2_id_data_typed(Some("ip4-addr"), "edge-a").is_err());
+        // Errors and captures never carry the PSK.
+        let err = setting(&["auth", "shared-key"]).unwrap_err();
+        assert!(!err.contains("shared-secret"), "{err}");
+        let redacted = redact_secrets(
+            "ikev2 profile set tunnel_1 auth shared-key my secret phrase\n  auth-method shared-key-mic auth data mysecret\nipsec sa add 100 spi 1 esp crypto-alg aes-cbc-128 crypto-key deadbeef integ-alg sha1-96 integ-key cafebabe",
+        );
+        assert!(!redacted.contains("my secret"), "{redacted}");
+        assert!(!redacted.contains("mysecret"), "{redacted}");
+        assert!(!redacted.contains("deadbeef"), "{redacted}");
+        assert!(!redacted.contains("cafebabe"), "{redacted}");
+        assert!(redacted.contains("<redacted>"), "{redacted}");
     }
 
     // -- ikev2 bodies ------------------------------------------
@@ -2074,7 +2472,8 @@ mod tests {
         assert_eq!(body, expected);
 
         // set_ike_transforms: name + alg + key size +
-        // integ + prf (= integ) + dh.
+        // integ + prf (the pinned CLI's constant
+        // hmac-sha2-256 = 5, F39) + dh.
         let (alg, bits) = ikev2_crypto_alg("aes-cbc-128").unwrap();
         let body = ikev2_set_ike_transforms_body(
             "tunnel_3",
@@ -2088,7 +2487,7 @@ mod tests {
         expected.extend([0u8; 56]); // string[64], NUL-padded
         expected.push(12);
         expected.extend(128u32.to_be_bytes());
-        expected.extend([2, 2, 14]);
+        expected.extend([2, 5, 14]);
         assert_eq!(body, expected);
 
         // set_sa_lifetime: name + lifetime + the

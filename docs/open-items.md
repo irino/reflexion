@@ -912,6 +912,37 @@ to implement it is a maintainer decision, recorded
 here rather than assumed. ED-02a.1 stays partial
 (13a re-validation and 13b outstanding), count
 stays 21 parents.
+Patch 138 (2026-12-19) fixes tranche-11 finding
+F39 in code, live re-validation pending tranche 12,
+no pass recorded. P6-13e (VPP ikev2, AF-XDP) failed
+apply on the proposal line after the profile
+`tunnel_1` had been created, and the profile
+survived the tunnel's retraction; the retract
+capture also carried the PSK in plaintext (evidence
+redacted, PSK rotated). The whole VPP IKEv2 surface
+was probed against the pinned VPP 27.02 (CLI help;
+binary-API create/set/repeat/delete/re-delete per
+setting, absent-profile and invalid-value retvals):
+proposals now render in the pinned CLI syntax with
+explicit key size derived from the spec field or
+cipher name (the old rendering dropped it, proposing
+AES-128 for a modelled AES-256), modelled
+identification types are carried instead of
+inferred, and the IKE PRF is the CLI's constant
+`hmac-sha2-256` by dump readback (it previously
+copied the integrity ID, not a PRF transform for
+`hmac-sha2-256-128`). Validation mirrors the CLI's
+cipher/integrity discipline at render and preflight
+(the binary API stores any transform IDs, retval
+0); a section failure deletes profiles that run
+created, and retraction deletes a profile named by
+any retracted IKEv2 line even without its add line
+(delete-absent is the probed -1, classified
+success). Secret values are masked in errors, op
+debug output and diagnostic captures — the pinned
+`show ikev2 profile` prints the PSK. ED-02a.2 stays
+partial (P6-07b and 13e outstanding), count stays
+21 parents.
 
 ---
 
