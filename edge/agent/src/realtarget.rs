@@ -1798,9 +1798,20 @@ impl VppApiOps for ProdVppApiOps {
                     self.call_checked("policer_classify_set_interface", CallIntent::Delete, &body)?;
                 }
             }
-            for table_index in applied.table_indexes.iter().rev() {
-                let body =
-                    vppgen::classify_add_del_table_body(false, *table_index, u32::MAX, &[0u8; 32]);
+            for (table, table_index) in applied
+                .desired
+                .tables
+                .iter()
+                .zip(applied.table_indexes.iter())
+                .rev()
+            {
+                let body = vppgen::classify_add_del_table_body(
+                    false,
+                    *table_index,
+                    u32::MAX,
+                    table.skip_n_vectors,
+                    &[0u8; 32],
+                );
                 self.call_checked("classify_add_del_table", CallIntent::Delete, &body)?;
             }
             for (name, _) in &applied.desired.policers {
@@ -1834,7 +1845,13 @@ impl VppApiOps for ProdVppApiOps {
                 .filter(|(_, table)| table.scope == scope)
                 .rev()
             {
-                let body = vppgen::classify_add_del_table_body(true, u32::MAX, next, &table.mask);
+                let body = vppgen::classify_add_del_table_body(
+                    true,
+                    u32::MAX,
+                    next,
+                    table.skip_n_vectors,
+                    &table.mask,
+                );
                 let (retval, index) = self.call_for_index("classify_add_del_table", &body)?;
                 if retval != 0 {
                     return Err(format!(
@@ -1845,8 +1862,13 @@ impl VppApiOps for ProdVppApiOps {
                 next = index;
                 for (matched, policer_name) in &table.sessions {
                     let policer_index = policer_indexes[policer_name];
-                    let body =
-                        vppgen::classify_add_del_session_body(true, index, policer_index, matched);
+                    let body = vppgen::classify_add_del_session_body(
+                        true,
+                        index,
+                        policer_index,
+                        table.skip_n_vectors,
+                        matched,
+                    );
                     self.call_checked("classify_add_del_session", CallIntent::Add, &body)?;
                 }
             }
@@ -3605,13 +3627,18 @@ fn appid_threshold_policer_name(interface: &str, class_id: u8, importance_id: u8
 /// One classify table of the desired state: all its
 /// sessions share the table's mask (a classify table
 /// has exactly one), and the tables of one scope
-/// chain in vector order (destination-form tables
-/// first, then source-form).
+/// chain in vector order (the `b->data` window's
+/// destination- then source-form tables, then the
+/// AF-XDP-offset window's — F36 mechanism 2, see
+/// [`crate::vppgen::CLASSIFY_SKIP_VECTORS`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppIdTable {
     /// The scope: `mark` (interfaces without a QoS
     /// policy) or `police:<interface>`.
     pub scope: String,
+    /// The table's `skip_n_vectors`: which packet
+    /// placement its window anchors on.
+    pub skip_n_vectors: u32,
     /// True for destination-form sessions.
     pub dst_form: bool,
     /// The table's shared match mask (32 bytes).
@@ -3728,55 +3755,61 @@ pub fn appid_desired(
     policers.sort_by(|a, b| a.0.cmp(&b.0));
     policers.dedup_by(|a, b| a.0 == b.0);
     desired.policers = policers;
-    // Sessions, grouped into tables by (scope, form,
-    // mask).
+    // Sessions, grouped into tables by (scope, skip,
+    // form, mask): every table exists once per
+    // classify window (F36 mechanism 2), with
+    // identical sessions and policers, chained
+    // window by window.
     for scope in &scopes {
-        for dst_form in [true, false] {
-            // Sessions grouped by their shared table
-            // mask (a classify table has exactly one),
-            // in mask order.
-            let mut by_mask: BTreeMap<[u8; 32], Vec<([u8; 32], String)>> = BTreeMap::new();
-            for app in apps {
-                let class_id = vppgen::qos_service_class_id(&app.class)
-                    .map_err(|err| format!("appid app {}: {err}", app.id))?;
-                let importance_id = vppgen::qos_importance_id(&app.importance)
-                    .map_err(|err| format!("appid app {}: {err}", app.id))?;
-                let policer = if scope == "mark" {
-                    appid_marker_policer_name(class_id, importance_id)
-                } else {
-                    let interface = scope
-                        .strip_prefix("police:")
-                        .expect("police scope names carry the interface");
-                    appid_threshold_policer_name(interface, class_id, importance_id)
-                };
-                for rule in &app.rules {
-                    if rule.dst_form != dst_form {
-                        continue;
-                    }
-                    for (mask, matched) in vppgen::appid_session_matches(
-                        &rule.prefix,
-                        rule.proto,
-                        rule.ports,
-                        dst_form,
-                    )
-                    .map_err(|err| format!("appid app {}: {err}", app.id))?
-                    {
-                        by_mask
-                            .entry(mask)
-                            .or_default()
-                            .push((matched, policer.clone()));
+        for skip_n_vectors in vppgen::CLASSIFY_SKIP_VECTORS {
+            for dst_form in [true, false] {
+                // Sessions grouped by their shared table
+                // mask (a classify table has exactly one),
+                // in mask order.
+                let mut by_mask: BTreeMap<[u8; 32], Vec<([u8; 32], String)>> = BTreeMap::new();
+                for app in apps {
+                    let class_id = vppgen::qos_service_class_id(&app.class)
+                        .map_err(|err| format!("appid app {}: {err}", app.id))?;
+                    let importance_id = vppgen::qos_importance_id(&app.importance)
+                        .map_err(|err| format!("appid app {}: {err}", app.id))?;
+                    let policer = if scope == "mark" {
+                        appid_marker_policer_name(class_id, importance_id)
+                    } else {
+                        let interface = scope
+                            .strip_prefix("police:")
+                            .expect("police scope names carry the interface");
+                        appid_threshold_policer_name(interface, class_id, importance_id)
+                    };
+                    for rule in &app.rules {
+                        if rule.dst_form != dst_form {
+                            continue;
+                        }
+                        for (mask, matched) in vppgen::appid_session_matches(
+                            &rule.prefix,
+                            rule.proto,
+                            rule.ports,
+                            dst_form,
+                        )
+                        .map_err(|err| format!("appid app {}: {err}", app.id))?
+                        {
+                            by_mask
+                                .entry(mask)
+                                .or_default()
+                                .push((matched, policer.clone()));
+                        }
                     }
                 }
-            }
-            for (mask, mut sessions) in by_mask {
-                sessions.sort();
-                sessions.dedup();
-                desired.tables.push(AppIdTable {
-                    scope: scope.clone(),
-                    dst_form,
-                    mask,
-                    sessions,
-                });
+                for (mask, mut sessions) in by_mask {
+                    sessions.sort();
+                    sessions.dedup();
+                    desired.tables.push(AppIdTable {
+                        scope: scope.clone(),
+                        skip_n_vectors,
+                        dst_form,
+                        mask,
+                        sessions,
+                    });
+                }
             }
         }
     }
@@ -7828,6 +7861,28 @@ mod tests {
         };
         let created = creates(&fake);
         assert!(created > 0);
+        // Both classify windows are programmed (F36
+        // mechanism 2): table bodies carry skip 1 and
+        // skip 17, and the skip-17 sessions carry the
+        // 304-byte match.
+        {
+            let received = fake.received.lock().unwrap();
+            let skips: Vec<u32> = received
+                .iter()
+                .filter(|(name, body)| name == "classify_add_del_table" && body[0] == 1)
+                .map(|(_, body)| u32::from_be_bytes(body[14..18].try_into().unwrap()))
+                .collect();
+            assert!(skips.contains(&1) && skips.contains(&17), "{skips:?}");
+            let match_lens: Vec<u32> = received
+                .iter()
+                .filter(|(name, _)| name == "classify_add_del_session")
+                .map(|(_, body)| u32::from_be_bytes(body[22..26].try_into().unwrap()))
+                .collect();
+            assert!(
+                match_lens.contains(&48) && match_lens.contains(&304),
+                "{match_lens:?}"
+            );
+        }
         // Unchanged desired state, tables present:
         // verification only, no rebuild.
         ops.appid_converge(&apps, &attaches, &[]).unwrap();
@@ -10775,10 +10830,14 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
                 ("GigabitEthernet0/9/0".to_string(), "mark".to_string()),
             ]
         );
-        // Tables: per scope and form, grouped by mask.
-        // The DNS rule's mask (proto + /32 + port)
-        // differs from the voice rule's (address only),
-        // so each scope/form has two tables.
+        // Tables: per scope, window and form, grouped
+        // by mask. The DNS rule's mask (proto + /32 +
+        // port) differs from the voice rule's (address
+        // only), so each scope/form has two tables per
+        // classify window — and both windows exist
+        // (F36 mechanism 2: skip 1 for packets at
+        // `b->data`, skip 17 for AF-XDP's 256-byte
+        // offset), with identical masks and sessions.
         for scope in ["mark", "police:GigabitEthernet0/8/0"] {
             for dst_form in [true, false] {
                 let tables: Vec<&AppIdTable> = desired
@@ -10786,9 +10845,38 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
                     .iter()
                     .filter(|table| table.scope == scope && table.dst_form == dst_form)
                     .collect();
-                assert_eq!(tables.len(), 2, "{scope} dst={dst_form}");
+                assert_eq!(tables.len(), 4, "{scope} dst={dst_form}");
+                for skip in vppgen::CLASSIFY_SKIP_VECTORS {
+                    assert_eq!(
+                        tables
+                            .iter()
+                            .filter(|table| table.skip_n_vectors == skip)
+                            .count(),
+                        2,
+                        "{scope} dst={dst_form} skip={skip}"
+                    );
+                }
+                let window = |skip: u32| {
+                    let mut rows: Vec<_> = tables
+                        .iter()
+                        .filter(|table| table.skip_n_vectors == skip)
+                        .map(|table| (table.mask, table.sessions.clone()))
+                        .collect();
+                    rows.sort();
+                    rows
+                };
+                assert_eq!(window(1), window(17), "{scope} dst={dst_form}");
             }
         }
+        // Chain order within a scope: the whole skip-1
+        // window (dst then src) before the skip-17 one.
+        let mark_skips: Vec<u32> = desired
+            .tables
+            .iter()
+            .filter(|table| table.scope == "mark")
+            .map(|table| table.skip_n_vectors)
+            .collect();
+        assert_eq!(mark_skips, vec![1, 1, 1, 1, 17, 17, 17, 17]);
         // The mark scope's DNS session points at the
         // marker policer; the police scope's at the
         // threshold policer; the match bytes are the

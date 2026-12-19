@@ -943,6 +943,39 @@ debug output and diagnostic captures — the pinned
 `show ikev2 profile` prints the PSK. ED-02a.2 stays
 partial (P6-07b and 13e outstanding), count stays
 21 parents.
+Patch 139 (2026-12-19) fixes F36 mechanism 2 in
+code, live re-validation pending tranche 12, no
+pass recorded. Tranche 11 refuted mechanism 1
+(binding readback correct, `ip4-policer-classify`
+processed 43,752 packets, hits still 0): the node
+hashes from `b->data` ignoring the packet's
+current-data offset (pinned-27.02 disassembly),
+and AF-XDP leaves the Ethernet header 256 bytes
+past `b->data` — the plugin's UMEM
+`frame_headroom` is 256 (`sizeof(vlib_buffer_t)`,
+disassembly-measured) and the kernel adds
+`XDP_PACKET_HEADROOM` (256), landing the packet
+at buffer+512 against `b->data` at buffer+256
+(`current_data` 256, honoured by every other
+consumer). Every classify table now exists in
+both windows (`skip_n_vectors` 1 and 17), chained
+with identical sessions to the same policers, so
+no plane/interface keying is needed and DPDK /
+ED-18a hybrid keep their existing first window
+(af-packet input places packets at `b->data`,
+disassembly-measured; the DPDK plugin is not in
+the pinned tree, but its window is unchanged and
+first either way). The VLAN-tagged form (+4
+bytes, F34) misses both windows, the recorded
+limitation. Probe on the pinned VPP with
+simulated offset packets: skip-1-only misses both
+directions, skip-17 hits with EF marking, the
+dual chain hits both placements both directions.
+The 256-byte offset is derived from the pinned
+constants, not yet measured on the live AF-XDP
+path; tranche 12 must confirm it (hits on the
+skip-17 tables). ED-02a.2 stays partial (P6-07b
+and 13e outstanding), count stays 21 parents.
 
 ---
 

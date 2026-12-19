@@ -621,6 +621,43 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **AF-XDP QoS classification windows cover the
+  driver's packet offset** (agent, patch 139, Phase 6
+  tranche-11 finding F36 mechanism 2): P6-07b failed
+  again with the binding readback correct and
+  `ip4-policer-classify` processing packets, yet
+  hits 0 — refuting the stale-binding mechanism
+  patch 135 fixed. The node hashes from `b->data`,
+  ignoring the packet's current-data offset
+  (disassembly of the pinned 27.02 policer-classify
+  node and `vnet_classify_hash_packet`), and AF-XDP
+  leaves the Ethernet header 256 bytes past
+  `b->data`: the plugin registers its UMEM with
+  `frame_headroom` 256 (`sizeof(vlib_buffer_t)`,
+  disassembly-measured) and the kernel adds
+  `XDP_PACKET_HEADROOM` (256) on top, so the packet
+  lands at buffer+512 against `b->data` at
+  buffer+256 (the input node records
+  `current_data` 256, which only the
+  `b->data`-anchored classify window misses). Every
+  classify table now exists in both windows —
+  `skip_n_vectors` 1 (packet at `b->data`:
+  packet-generator, af-packet) and 17 (AF-XDP
+  offset) — chained with identical sessions
+  pointing at the same policers, so no plane or
+  interface-type keying decides which window a
+  packet needs and the DPDK and ED-18a hybrid
+  planes keep their existing first window. The
+  VLAN-tagged form (+4 bytes, F34) still misses
+  both windows, the recorded limitation.
+  Probe-verified on the pinned VPP with simulated
+  offset packets (skip-1-only misses, skip-17 hits,
+  the dual chain hits both placements, both
+  directions, EF marking); the 256-byte value is
+  derived from the pinned constants, so live
+  re-validation is tranche 12, which must confirm
+  the offset on the real AF-XDP path. P6-07b stays
+  FAIL until then, no sub-entry pass is recorded.
 - **VPP IKEv2 proposals render in the pinned syntax
   with explicit key size; partial profiles no longer
   outlive their tunnel; the PSK stays out of errors

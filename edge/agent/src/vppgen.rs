@@ -1834,21 +1834,61 @@ pub fn appid_threshold_policer_config(
     }
 }
 
+/// The classify tables' skip values, in chain order
+/// (F36 mechanism 2): the policer-classify node
+/// hashes from `b->data`, ignoring the packet's
+/// current-data offset and the table's
+/// `current_data_flag`/`current_data_offset`
+/// (disassembly of the pinned 27.02
+/// `ip4_policer_classify_node_fn` and
+/// `vnet_classify_hash_packet`, probe-confirmed), so
+/// the window's anchor is wherever the input driver
+/// left the packet relative to `b->data`. Drivers
+/// that place the Ethernet header at `b->data`
+/// (packet-generator, af-packet — its input iovecs
+/// start at `b->data`, disassembly-measured) need
+/// skip 1; AF-XDP leaves it 256 bytes past `b->data`
+/// and needs skip 17. The AF-XDP plugin registers
+/// its UMEM with `frame_headroom` 256
+/// (`sizeof(vlib_buffer_t)`, disassembly-measured)
+/// and the kernel adds `XDP_PACKET_HEADROOM` (256)
+/// on top, so the packet lands at buffer+512 while
+/// `b->data` is buffer+256; the input node records
+/// exactly that as `current_data` 256
+/// (`extract_offset(addr) - 256`), which every
+/// current-data consumer honours and only the
+/// `b->data`-anchored classify window misses
+/// (tranche 11: binding correct, node processing,
+/// hits 0). Both windows are chained with identical
+/// sessions pointing at the same policers, so no
+/// plane or interface-type keying decides which
+/// window a packet needs: the first window it
+/// matches classifies it, and a driver placement
+/// neither window covers still misses — the
+/// VLAN-tagged form (+4 bytes, F34) misses both,
+/// the recorded limitation. The 256-byte value is
+/// derived from the pinned constants and
+/// probe-verified with simulated offset packets;
+/// the live AF-XDP tranche must confirm it.
+pub const CLASSIFY_SKIP_VECTORS: [u32; 2] = [1, 17];
+
 /// The body of `classify_add_del_table`: `{bool
 /// is_add, bool del_chain, u32 table_index, u32
 /// nbuckets, u32 memory_size, u32 skip_n_vectors, u32
 /// match_n_vectors, u32 next_table_index, u32
 /// miss_next_index, u8 current_data_flag, i16
 /// current_data_offset, u32 mask_len, u8 mask[]}`.
-/// The application-identification tables skip one
-/// vector and match on the next two: the classify
-/// window is anchored at the packet start, not the
-/// IPv4 header, so the canonical `l3 ip4` form
-/// (probe-measured on the pinned 27.02, F34) skips
-/// the 16 bytes covering the Ethernet header and the
-/// first two IPv4 bytes, and the 32-byte mask window
-/// then holds the protocol byte, both addresses and
-/// the L4 ports at the offsets
+/// The application-identification tables skip
+/// `skip_n_vectors` vectors ([`CLASSIFY_SKIP_VECTORS`])
+/// and match on the next two: the classify window
+/// is anchored at `b->data`, not the IPv4 header,
+/// so the canonical `l3 ip4` form (probe-measured
+/// on the pinned 27.02, F34) skips the 16 bytes
+/// covering the Ethernet header and the first two
+/// IPv4 bytes — plus, on the AF-XDP window, the
+/// 256-byte headroom before it — and the 32-byte
+/// mask window then holds the protocol byte, both
+/// addresses and the L4 ports at the offsets
 /// [`appid_session_matches`] lays out. The tables
 /// chain to `next_table_index` on a miss (`~0` ends
 /// the chain). The reply carries the created table's
@@ -1858,6 +1898,7 @@ pub fn classify_add_del_table_body(
     is_add: bool,
     table_index: u32,
     next_table_index: u32,
+    skip_n_vectors: u32,
     mask: &[u8; 32],
 ) -> Vec<u8> {
     let mut body = BeWriter::default();
@@ -1866,7 +1907,7 @@ pub fn classify_add_del_table_body(
     body.u32(table_index);
     body.u32(2); // nbuckets (the API default)
     body.u32(CLASSIFY_TABLE_MEMORY_SIZE);
-    body.u32(1); // skip_n_vectors: past the Ethernet header (F34)
+    body.u32(skip_n_vectors);
     body.u32(2); // match_n_vectors
     body.u32(next_table_index);
     body.u32(u32::MAX); // miss_next_index: drop the lookup (no match)
@@ -1884,15 +1925,18 @@ pub fn classify_add_del_table_body(
 /// policer-classify feature the hit-next index is the
 /// policer index (see the section header); the action
 /// is NONE and opaque/metadata are unused. The match
-/// array spans the skipped vector too, so it is 48
-/// bytes: 16 zero bytes for the skipped vector, then
-/// the 32-byte window (a 32-byte match against a
-/// skip-1 table is rejected -7, probe-measured on
-/// the pinned 27.02, F34).
+/// array spans the skipped vectors too, so it is
+/// `(skip_n_vectors + 2) * 16` bytes: zero bytes for
+/// the skipped vectors, then the 32-byte window (a
+/// 32-byte match against a skip-1 table is rejected
+/// -7, probe-measured on the pinned 27.02, F34; the
+/// skip-17 form's 304-byte match is accepted,
+/// probe-measured for F36 mechanism 2).
 pub fn classify_add_del_session_body(
     is_add: bool,
     table_index: u32,
     hit_next_index: u32,
+    skip_n_vectors: u32,
     match_bytes: &[u8; 32],
 ) -> Vec<u8> {
     let mut body = BeWriter::default();
@@ -1903,8 +1947,8 @@ pub fn classify_add_del_session_body(
     body.u32(0); // advance (i32, zero)
     body.u8(0); // action: NONE
     body.u32(0); // metadata
-    body.u32(48); // match_len: skipped vector + window
-    body.bytes(&[0u8; 16]);
+    body.u32((skip_n_vectors + 2) * 16); // match_len
+    body.bytes(&vec![0u8; (skip_n_vectors * 16) as usize]);
     body.bytes(match_bytes);
     body.0
 }
@@ -2847,7 +2891,7 @@ mod tests {
         let mut mask = [0u8; 32];
         mask[7] = 0xff;
         mask[14..18].copy_from_slice(&[0xff, 0xff, 0xff, 0xff]);
-        let body = classify_add_del_table_body(true, u32::MAX, 7, &mask);
+        let body = classify_add_del_table_body(true, u32::MAX, 7, 1, &mask);
         let mut expected = vec![
             1, 0, // is_add, del_chain
             0xff, 0xff, 0xff, 0xff, // table_index (~0: create)
@@ -2863,6 +2907,14 @@ mod tests {
         ];
         expected.extend_from_slice(&mask);
         assert_eq!(body, expected);
+        // The AF-XDP window (F36 mechanism 2) differs
+        // only in skip_n_vectors: 17 vectors reach the
+        // packet 256 bytes past `b->data`.
+        let body = classify_add_del_table_body(true, u32::MAX, 7, 17, &mask);
+        let mut expected17 = expected.clone();
+        expected17[14..18].copy_from_slice(&17u32.to_be_bytes());
+        assert_eq!(body, expected17);
+        assert_eq!(CLASSIFY_SKIP_VECTORS, [1, 17]);
     }
 
     #[test]
@@ -2870,7 +2922,7 @@ mod tests {
         let mut match_bytes = [0u8; 32];
         match_bytes[7] = 6;
         match_bytes[14..18].copy_from_slice(&[8, 8, 8, 8]);
-        let body = classify_add_del_session_body(true, 3, 5, &match_bytes);
+        let body = classify_add_del_session_body(true, 3, 5, 1, &match_bytes);
         let mut expected = vec![
             1, // is_add
             0, 0, 0, 3, // table_index
@@ -2884,6 +2936,15 @@ mod tests {
         expected.extend_from_slice(&[0u8; 16]);
         expected.extend_from_slice(&match_bytes);
         assert_eq!(body, expected);
+        // The AF-XDP window's session spans the 17
+        // skipped vectors: match_len 304, 272 zero
+        // bytes, then the same 32-byte window
+        // (probe-accepted on the pinned 27.02).
+        let body = classify_add_del_session_body(true, 3, 5, 17, &match_bytes);
+        assert_eq!(body.len(), 26 + 304);
+        assert_eq!(&body[22..26], &304u32.to_be_bytes());
+        assert!(body[26..26 + 272].iter().all(|byte| *byte == 0));
+        assert_eq!(&body[26 + 272..], &match_bytes);
     }
 
     #[test]
