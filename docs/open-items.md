@@ -1144,6 +1144,68 @@ apply by name if it does not take. Operator
 profiles are never touched. ED-02a.2 stays partial
 (P6-07b marking and 13e outstanding), count stays
 21 parents.
+Patch 144 (2026-12-19) fixes tranche-13 finding
+F43 in code, live re-validation pending tranche
+14, no pass recorded. Tranche 13 (patch 143 +
+122a tree) ran P6-07b with the F41 mark node:
+qos-on applied, the mark rules installed on both
+interfaces and the marked counter rose, yet QoS
+enablement stopped all traffic (iperf SYN
+retransmits only, ping 100% loss, zero packets on
+the WAN capture, NAT44 `non-SYN packet try to
+create session` and `unsupported ICMP type`
+rising; qos-off recovered, qos-on reproduced).
+Mechanism, probe-proven on the pinned 27.02 with
+the combined classify chain + policer + mark +
+NAT44 path at AF-XDP placement:
+`ip4-sv-reassembly-feature` caches the L4 ports,
+protocol, TCP flags / ICMP type and sequence
+number in the buffer opaque (`ip.reass`) for
+NAT44 and is constrained to run before
+`ip4-policer-classify`; the policer-classify node
+then writes the classify entry's `opaque_index`
+(~0 as programmed) and hash over the tail of
+that cache (`l2_classify.opaque_index` / hash
+overlap `save_rewrite_length` / `ip_proto` /
+`icmp_type_or_tcp_flags` / the fragment bits /
+`tcp_seq_number` — dump-node probe: protocol and
+flags/type read back 0xff, ports intact,
+`current_data` correct), so the NAT44 slowpath
+rejects every new session while established
+sessions and the marking counters look healthy.
+Before the mark node existed the arc happened to
+order policer-classify after `nat-pre-in2out`, so
+NAT44 read the cache first and tranche 12 passed;
+registering the node flipped that unconstrained
+order (A/B probe: without the reflexion plugin
+the arc is sv-reassembly, nat-pre, policer and
+traffic passes; with it, sv-reassembly, policer,
+mark, nat-pre and new sessions fail). Ordering
+the mark node before the reassembly feature is
+cyclic against the upstream constraint and VPP
+refuses the arc at startup (probe-verified), so
+the mark node is pinned after policer-classify
+and before `nat-pre-in2out` / `nat-pre-out2in`
+and recomputes the clobbered cache fields from
+the packet at its current data, in the form the
+reassembly feature wrote them (first-fragment
+form included; the cached ports and TCP ack are
+not overlapped and are left alone). The cache
+bit layout differs between the pinned trees
+(27.02 carries an `is_fragment` bit 26.06 does
+not); the plugin Makefile probes the tree header.
+Probe results: offset and normal placement, SYN
+and ICMP echo pass NAT44, EF/AF11 on the wire
+both directions with ECN preserved and valid
+checksum, retract/re-apply clean, no-NAT form
+unaffected; plugin builds, loads and
+smoke-passes on both pinned trees. Classify
+attached without the mark node still exposes the
+upstream opaque conflict (the agent always pairs
+attach with mark rules, since sessions exist only
+where rules do). ED-02a.2 stays partial (P6-07b
+re-validation and P6-13e outstanding), count
+stays 21 parents.
 
 ---
 

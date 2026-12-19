@@ -621,6 +621,47 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Fixed
 
+- **AF-XDP QoS 有効化で NAT44 のセッション生成が
+  黒穴化しなくなりました**（reflexion-lannat
+  プラグイン、パッチ144、Phase 6 第13弾発見
+  F43）：第13弾では DSCP マークルール投入と
+  marked カウンタ増加は確認できたものの、QoS
+  有効化で全トラフィックが止まりました（SYN
+  再送のみ、ping 100% loss、NAT44 の
+  `non-SYN packet try to create session`／
+  `unsupported ICMP type` 増加）。機構はピン留め
+  27.02 プローブで確定：`ip4-sv-reassembly-feature`
+  が NAT44 向けに L4 ポート・プロトコル・TCP
+  フラグ／ICMP type をバッファ opaque
+  （`ip.reass`）へキャッシュし、上流制約で
+  `ip4-policer-classify` の前に走ります。その
+  policer-classify が classify エントリの
+  `opaque_index`（プログラム値 ~0）と hash を
+  キャッシュ末尾へ上書きするため、キャッシュ
+  されたプロトコルとフラグ／type が 0xff として
+  読まれ、NAT44 slowpath が新規セッションを
+  全て拒否していました。mark ノード追加前は
+  arc が偶然 policer-classify を `nat-pre-in2out`
+  の後に並べていたものが、ノード登録でその
+  無制約な順序が反転しました。mark ノードを
+  `nat-pre-in2out`／`nat-pre-out2in` の前に
+  固定し、NAT44 が読む前に上書きされた
+  キャッシュ欄を current data のパケットから
+  再計算します。AF-XDP 配置（パケットが
+  `b->data` の256バイト先、classify chain＋
+  policer＋mark＋NAT44 複合）プローブ：SYN と
+  ICMP echo が双方向とも NAT44 を通過し、
+  EF/AF11 マーキングが ECN 保持・チェックサム
+  正常でワイヤに出て、通常配置も同様、撤回／
+  再適用もクリーン。プラグインは両ピン留め
+  ツリー（26.06、27.02。キャッシュのビット配置
+  が異なるため Makefile がツリーのヘッダを
+  探ります）でビルド・ロード・スモーク合格。
+  mark ノード無しで classify のみ attach した
+  場合は上流の opaque 競合が残ります——agent は
+  常に両者を対で投入します。実機再検証は
+  第14弾で、P6-07b は FAIL のまま、合格は
+  記録しません。
 - **AF-XDP QoS の DSCP マーキングがバッファ先頭でなく
   パケットへ書くようになりました**（agent＋
   reflexion-lannat プラグイン、パッチ141、Phase 6

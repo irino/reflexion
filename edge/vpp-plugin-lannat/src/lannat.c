@@ -362,6 +362,45 @@ VNET_FEATURE_INIT (reflexion_lannat, static) = {
  * normal (b->data) and AF-XDP (+256) packets mark
  * identically, and no second classify window is
  * needed for the marking half.
+ *
+ * The node also repairs the shallow virtual
+ * reassembly cache (F43, tranche 13).
+ * ip4-sv-reassembly-feature caches the L4 ports,
+ * protocol, TCP flags / ICMP type and sequence
+ * number in the buffer opaque (ip.reass) for
+ * NAT44, and it is constrained to run before
+ * ip4-policer-classify. The policer-classify node
+ * then writes the classify entry's opaque_index
+ * and hash over the tail of that cache
+ * (l2_classify.opaque_index / hash overlap
+ * save_rewrite_length / ip_proto /
+ * icmp_type_or_tcp_flags / the fragment bits /
+ * tcp_seq_number). With the opaque_index this
+ * product programs (~0) the cached protocol and
+ * flags/type become 0xff, so a NAT44 slowpath
+ * running after policer-classify rejects every new
+ * session ("non-SYN packet try to create session",
+ * "unsupported ICMP type") while the marking
+ * counters still increase -- tranche 13 exactly.
+ * Before this node existed the arc happened to
+ * order policer-classify after nat-pre-in2out, so
+ * NAT44 read the cache first and tranche 12
+ * passed; registering this node flipped the
+ * unconstrained policer-vs-NAT order. Running this
+ * node before the reassembly feature instead is
+ * not available: that ordering is cyclic against
+ * the upstream reassembly-before-policer
+ * constraint and VPP refuses the arc at startup
+ * (probe-verified). So this node, pinned after
+ * policer-classify and before nat-pre-in2out /
+ * nat-pre-out2in, recomputes the clobbered cache
+ * fields from the packet at its current data --
+ * the same values the reassembly feature wrote
+ * (probe-verified byte-for-byte on the pinned
+ * 27.02, including first-fragment form) -- before
+ * NAT44 reads them. The cached ports and TCP ack
+ * number are not overlapped and are left alone.
+ * Live re-validation is tranche 14.
  */
 
 typedef struct
@@ -431,6 +470,74 @@ dscp_mark_lookup (const dscp_mark_rule_t *rules, vlib_buffer_t *b,
   return 0;
 }
 
+/*
+ * Recompute the ip.reass cache fields the
+ * policer-classify node clobbered with the classify
+ * entry's opaque_index and hash (see the node
+ * comment above, F43): save_rewrite_length,
+ * ip_proto, icmp_type_or_tcp_flags, the fragment
+ * bits and tcp_seq_number, in the form
+ * ip4-sv-reassembly-feature wrote them. A non-first
+ * fragment carries no L4 header in this segment, so
+ * its flags/type and sequence are zeroed; the
+ * reassembly feature normally holds such fragments
+ * before this node in any case. When the
+ * reassembly feature did not run (no NAT44 on the
+ * interface) the same values are what it would
+ * have written, and the fields it overlays are not
+ * read again on the lookup path.
+ */
+static_always_inline void
+dscp_mark_repair_reass_cache (vlib_buffer_t *b, const ip4_header_t *ip)
+{
+  vnet_buffer_opaque_t *o = vnet_buffer (b);
+  u32 l4_offset = ip4_header_bytes (ip);
+  u8 flags_type = 0;
+  u32 seq_number = 0;
+  int l4_truncated = 0;
+
+  if (ip4_get_fragment_offset (ip) == 0)
+    {
+      const u8 *l4 = (const u8 *) ip + l4_offset;
+      if (ip->protocol == IP_PROTOCOL_TCP)
+	{
+	  if (l4_offset + 14 <= b->current_length)
+	    {
+	      flags_type = l4[13];
+	      clib_memcpy (&seq_number, l4 + 4, 4);
+	    }
+	  else
+	    l4_truncated = 1;
+	}
+      else if (ip->protocol == IP_PROTOCOL_ICMP)
+	{
+	  if (l4_offset + 1 <= b->current_length)
+	    flags_type = l4[0];
+	  else
+	    l4_truncated = 1;
+	}
+    }
+
+  o->ip.save_rewrite_length = 0;
+  o->ip.reass.ip_proto = ip->protocol;
+  o->ip.reass.icmp_type_or_tcp_flags = flags_type;
+  /* The fragment-bits byte as a whole: the classify
+     opaque write set every bit, and the bit layout
+     differs between the pinned trees (the Makefile
+     probes the tree's buffer.h, F43). */
+  {
+    u8 *frag_bits = (u8 *) &o->ip.reass.icmp_type_or_tcp_flags + 1;
+    int is_non_first = ip4_get_fragment_offset (ip) != 0;
+#ifdef REFLEXION_REASS_NO_IS_FRAGMENT
+    *frag_bits = (u8) (is_non_first | (l4_truncated << 1));
+#else
+    *frag_bits = (u8) ((ip4_is_fragment (ip) != 0) |
+		       (is_non_first << 1) | (l4_truncated << 2));
+#endif
+  }
+  o->ip.reass.tcp_seq_number = seq_number;
+}
+
 #define foreach_reflexion_dscp_mark_error \
   _ (MARKED, "packets marked")            \
   _ (NO_MATCH, "packets not matched (passed)")
@@ -492,6 +599,8 @@ VLIB_NODE_FN (reflexion_dscp_mark_node)
 	  sw_if_index0 = vnet_buffer (b0)->sw_if_index[VLIB_RX];
 	  ip0 = vlib_buffer_get_current (b0);
 
+	  dscp_mark_repair_reass_cache (b0, ip0);
+
 	  if (sw_if_index0 < vec_len (lm->ifaces))
 	    rule0 = dscp_mark_lookup (lm->ifaces[sw_if_index0].mark_rules,
 				      b0, ip0);
@@ -549,7 +658,8 @@ VLIB_REGISTER_NODE (reflexion_dscp_mark_node) = {
 VNET_FEATURE_INIT (reflexion_dscp_mark, static) = {
   .arc_name = "ip4-unicast",
   .node_name = "reflexion-dscp-mark",
-  .runs_before = VNET_FEATURES ("ip4-lookup", "reflexion-lannat"),
+  .runs_before = VNET_FEATURES ("ip4-lookup", "reflexion-lannat",
+				"nat-pre-in2out", "nat-pre-out2in"),
   .runs_after = VNET_FEATURES ("ip4-policer-classify"),
 };
 

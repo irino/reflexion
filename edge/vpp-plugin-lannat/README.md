@@ -63,7 +63,17 @@ programmed through `reflexion_dscp_mark_set`, read back
 through the dump) against the packet at its current
 data and writes the DSCP there, ECN preserved, header
 checksum recomputed. A packet the threshold policer
-dropped never reaches it. It lives in this plugin file
+dropped never reaches it. The node also repairs the
+shallow virtual reassembly cache (`ip.reass`) that
+`ip4-policer-classify` clobbers with the classify
+entry's `opaque_index` and hash (F43, tranche 13:
+the cached protocol and TCP flags / ICMP type read
+back as 0xff, so NAT44 rejected every new session
+once registering this node flipped the arc order to
+sv-reassembly, policer-classify, mark, nat-pre); it
+is pinned before `nat-pre-in2out` / `nat-pre-out2in`
+and recomputes the clobbered fields from the packet
+at its current data. It lives in this plugin file
 rather than a third `.so` so the deployment plumbing
 (tarball manifest, Ansible install/verify, startup
 enable) is unchanged; the agent's preflight requires

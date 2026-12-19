@@ -43,6 +43,15 @@ CFLAGS += -fPIC -Wall -Wno-unused-parameter \
 	-Wno-address-of-packed-member \
 	-I$(GEN) -I$(VPP_PREFIX)/usr/include
 
+# The ip.reass cache bit layout differs between the
+# pinned trees (27.02 carries an is_fragment bit the
+# 26.06 header does not; F43). Probe the tree's own
+# header rather than keying on the version string.
+ifeq ($(shell grep -c 'u8 is_fragment' \
+	$(VPP_PREFIX)/usr/include/vnet/buffer.h),0)
+CFLAGS += -DREFLEXION_REASS_NO_IS_FRAGMENT=1
+endif
+
 PLUGIN := $(BUILD_DIR)/reflexion_lannat_plugin.so
 # The generated reflexion_lannat.api.c (and the
 # .api_desc.c on the versions that emit one) is included

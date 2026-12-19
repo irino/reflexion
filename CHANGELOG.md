@@ -661,6 +661,45 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **AF-XDP QoS no longer blackholes NAT44 session
+  creation** (reflexion-lannat plugin, patch 144,
+  Phase 6 tranche-13 finding F43): tranche 13
+  confirmed the DSCP-mark rules install and the
+  marked counter rises, yet enabling QoS stopped
+  all traffic (SYN retransmits only, ping 100%
+  loss, NAT44 `non-SYN packet try to create
+  session` / `unsupported ICMP type` rising).
+  Mechanism, probe-proven on the pinned 27.02:
+  `ip4-sv-reassembly-feature` caches L4 ports,
+  protocol and TCP flags / ICMP type in the buffer
+  opaque (`ip.reass`) for NAT44 and is constrained
+  to run before `ip4-policer-classify`, which then
+  writes the classify entry's `opaque_index`
+  (~0 as programmed) and hash over the tail of
+  that cache, so the cached protocol and
+  flags/type read back as 0xff and the NAT44
+  slowpath rejects every new session. Before the
+  mark node existed the arc happened to order
+  policer-classify after `nat-pre-in2out`;
+  registering the node flipped that unconstrained
+  order. The mark node is now pinned before
+  `nat-pre-in2out` / `nat-pre-out2in` and
+  recomputes the clobbered cache fields from the
+  packet at its current data before NAT44 reads
+  them. Probe at AF-XDP placement (packet 256
+  bytes past `b->data`, combined classify chain +
+  policer + mark + NAT44): SYN and ICMP echo pass
+  NAT44 both directions, EF/AF11 marking on the
+  wire with ECN preserved and valid checksum,
+  normal placement likewise, retract/re-apply
+  clean; plugin builds, loads and smoke-passes
+  against both pinned trees (26.06, 27.02; the
+  cache bit layout differs between them and the
+  Makefile probes the tree header). Classify
+  attached without the mark node still exposes
+  the upstream opaque conflict — the agent always
+  pairs the two. Live re-validation is tranche
+  14; P6-07b stays FAIL, no pass recorded.
 - **AF-XDP QoS DSCP marking writes at the packet, not
   the buffer start** (agent + reflexion-lannat plugin,
   patch 141, Phase 6 tranche-12 finding F41): tranche
