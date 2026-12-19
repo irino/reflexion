@@ -55,6 +55,29 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Changed
 
+- **Phase 6 tranche 12 results reflected** (patch 143,
+  open item ED-02): documentation only. The register and
+  the compatibility matrix now record the tranche 12
+  F38/F40/F39 and F36-mechanism-2 live re-validation
+  (2026-12-19, single-VM netns variant) exactly as
+  judged: F38 passed (strongSwan default package set
+  installed and active with no override) and P6-13a
+  strongSwan IKEv2 PSK passed (F40 confirmed live:
+  SA/CHILD established, bidirectional tunnel traffic,
+  ESP counters rising, clean retract); P6-07b AF-XDP
+  QoS failed as F41 (skip-17 classify hits confirm
+  the 256-byte offset and the policing distinction
+  works, but DSCP marking is not on the wire) and
+  P6-13e VPP ikev2 failed as F42 (F39 syntax/key size
+  and IKE/CHILD negotiation confirmed, ESP dropped
+  by a crypto engine error, profile retract residue
+  persists). Fixes for F41/F42 landed in code in
+  patches 141-142, live re-validation pending
+  tranche 13, no pass recorded for either leg.
+  ED-02a.1 stays partial with only P6-13b
+  (certificate, maintainer decision) outstanding,
+  ED-02a.2 stays partial (P6-07b marking, P6-13e),
+  no parent closes, count stays 21 parents.
 - **Phase 6 tranche 11 results reflected** (patch 140,
   open item ED-02): documentation only. The register and
   the compatibility matrix now record the tranche 11

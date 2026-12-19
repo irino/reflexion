@@ -1007,6 +1007,54 @@ and the P6-13b decision outstanding), ED-02a.2
 remains partial (P6-07b and P6-13e
 outstanding), no parent closes, count stays 21
 parents.
+Patch 143 (2026-12-19) reflects the Phase 6
+tranche 12 results (2026-12-19, single-VM netns
+variant: F38/F40/F39 and F36-mechanism-2 live
+re-validation) into ED-02 and the compatibility
+matrix, exactly as judged. F38 PASSed: the Edge
+Ansible `edge_strongswan` default package set
+(`strongswan-swanctl` + `charon-systemd`
+6.0.4-1ubuntu3.2) installed and came up active
+with no override. P6-13a (strongSwan IKEv2 PSK,
+kernel) PASSed, confirming the F40 fix live:
+IKE SA ESTABLISHED and CHILD INSTALLED
+(AES_CBC-256/HMAC_SHA2_256_128), bidirectional
+ping through the tunnel, ESP counters rising
+both ways, clean retract. P6-07b (AF-XDP QoS)
+FAILed as new F41: hits appeared only on the
+skip-17 classify tables (42,174 / 80,968 /
+198,078 / 230,159; skip-1 tables all 0),
+confirming the 256-byte AF-XDP offset derived
+in patch 139 live, and the inbound policing
+distinction worked (low ~10.5 vs high ~65.6
+Mbit/s), but DSCP marking never reached the
+wire (tos 0x0 on both flows) although the
+mark-and-transmit policers' conform counters
+rose — the policer DSCP mark write is
+suspected to be `b->data`-anchored and miss
+the +256 packet placement. P6-13e (VPP ikev2,
+AF-XDP) FAILed as new F42: the profile rendered
+in the pinned syntax with explicit key size
+(`aes-cbc 256`, F39 syntax/key-size fix
+confirmed live), IKE_SA ESTABLISHED and CHILD
+INSTALLED, but every ESP packet dropped with a
+crypto engine error in both `esp4-encrypt` and
+`esp4-decrypt` (the pinned package ships only
+the async `crypto_sw_scheduler` and the current
+Ansible VPP configuration does not enable a
+working IPSec crypto engine), so no traffic
+passed either way; the profile `tunnel_1` also
+survived retraction again, so the F39 retract
+residue continues. Fixes for F41 and F42 landed
+in code in patches 141-142; live re-validation
+is pending tranche 13 and no pass is recorded
+for either leg. ED-02a.1 remains partial with
+only P6-13b (certificate form, not run —
+credential provisioning unimplemented, a
+maintainer decision) outstanding; ED-02a.2
+remains partial (P6-07b DSCP marking and
+P6-13e outstanding); no parent closes, count
+stays 21 parents.
 Patch 141 (2026-12-19) fixes F41 in code, live
 re-validation pending tranche 13, no pass
 recorded. Tranche 12 confirmed the 256-byte
@@ -1167,7 +1215,8 @@ profiles are never touched. ED-02a.2 stays partial
 ### ED-02 — Real-traffic / real-VM validation (Phase 6) — the umbrella open item ★ core item
 - Partially validated (patch 121 reflection of tranches 1-7, patch 128 reflection of
   tranche 8, patch 134 reflection of tranche 9, patch 136 reflection of
-  tranche 10 and patch 140 reflection of tranche 11, 2026-12-13 to 2026-12-19,
+  tranche 10, patch 140 reflection of tranche 11 and patch 143 reflection of
+  tranche 12, 2026-12-13 to 2026-12-19,
   single-VM netns variant: clients/peer as namespaces in the maintainer's VirtualBox VM,
   virtio/veth medium, management workflow throughout). The legs actually run and their final
   verdicts are recorded per sub-entry below and in the tranche summary at the end of this
@@ -1181,10 +1230,11 @@ profiles are never touched. ED-02a.2 stays partial
   pass .1/.2 sub-entries (medium recorded) but never .3, ED-02a.5, ED-02c.2 or ML-04a.
   - ED-02a End-to-end traffic through the edge — forwarding/NAT/firewall, IPv6 and tunnel
     traffic now observed on the kernel and VPP+AF-XDP variants (below); the LAN-NAT and QoS
-    legs ran in tranches 8-11 (2026-12-16 to 2026-12-19) with P6-06b, P6-06c and
+    legs ran in tranches 8-12 (2026-12-16 to 2026-12-19) with P6-06b, P6-06c and
     P6-07c passing
-    (below); the IKEv2 legs ran in tranche 11 and failed (P6-13a F40, P6-13e F39;
-    P6-13b not run), so no ED-02a sub-entry passes yet. Each variant requires the
+    (below); the IKEv2 legs ran in tranches 11-12 (P6-13a FAIL F40 in tranche 11,
+    PASS in tranche 12; P6-13e FAIL F39 then F42; P6-13b not run) and P6-07b
+    still fails (F41, DSCP marking), so no ED-02a sub-entry passes yet. Each variant requires the
     full topical set in that variant's form: forwarding, NAT (masquerade), firewall deny/restore,
     IPv6 forwarding, tunnels, LAN-NAT 1:1, QoS form, IKEv2 form (see runbook P6-03–P6-07,
     P6-12, P6-13). Previously the coverage map closed ED-02a on P6-03/04/05/12 alone, silently
@@ -1205,10 +1255,13 @@ profiles are never touched. ED-02a.2 stays partial
       preserved, bad cksum 0, TCP completes; P6-07c no regression).
       P6-13a (strongSwan IKEv2 PSK) FAIL in tranche 11 (F40: syncgen
       `integ-alg` vs agent `integr-alg` spelling mismatch, apply failed by
-      name; fix landed in patch 137, live re-validation pending tranche 12).
-      Remaining: P6-13a re-validation and P6-13b certificate, not run —
-      credential provisioning is unimplemented and whether to implement it
-      is a maintainer decision.
+      name) and PASS in tranche 12 (2026-12-19; F40 fix confirmed live:
+      SA ESTABLISHED / CHILD INSTALLED AES_CBC-256/HMAC_SHA2_256_128,
+      bidirectional tunnel ping, ESP counters rising both ways, clean
+      retract; the Ansible strongSwan default set also PASSed there with
+      no override, F38 confirmed live). Remaining: only P6-13b
+      certificate, not run — credential provisioning is unimplemented
+      and whether to implement it is a maintainer decision.
     - ED-02a.2 VPP+AF-XDP (VPP NAT/firewall, LAN-NAT plugin, QoS applied subset, VPP ikev2).
       **Partial**: P6-03b (forwarding/NAT/firewall) and P6-04b (IPv6) PASS, tranche 5
       (2026-12-15); P6-05b (ported VXLAN tunnel, create/traffic/delete/re-apply, default-MSS
@@ -1222,12 +1275,23 @@ profiles are never touched. ED-02a.2 stays partial
       `ip4-policer-classify` processed 43,752 packets, yet hits 0 on every
       table and DSCP 0 — the AF-XDP packet placement misses the
       `b->data`-anchored classify window; the dual-window fix landed in
-      patch 139, live re-validation pending tranche 12, and VLAN-tagged
-      interfaces remain a known limitation from F34. P6-13e (VPP ikev2)
-      FAIL in tranche 11 (F39: proposal rendering unparseable by the pinned
-      VPP, profile survived retraction; fix landed in patch 138, live
-      re-validation pending tranche 12). Remaining: QoS applied subset
-      (P6-07b), VPP ikev2 (P6-13e).
+      patch 139, and VLAN-tagged interfaces remain a known limitation
+      from F34. In tranche 12 (2026-12-19) P6-07b FAILed again as F41:
+      hits only on the skip-17 tables (skip-1 all 0), confirming the
+      256-byte offset live, and the inbound policing distinction worked
+      (low ~10.5 vs high ~65.6 Mbit/s), but DSCP marking never reached
+      the wire (tos 0x0 both flows) despite rising conform counters —
+      the policer mark write is suspected `b->data`-anchored; fix landed
+      in code in patches 141-142, live re-validation pending tranche 13.
+      P6-13e (VPP ikev2) FAIL in tranche 11 (F39: proposal rendering
+      unparseable by the pinned VPP, profile survived retraction) and
+      again in tranche 12 as F42: profile syntax/key size confirmed
+      live (F39), IKE_SA ESTABLISHED and CHILD INSTALLED, but every ESP
+      packet dropped with a crypto engine error (no working IPSec
+      crypto engine in the current Ansible VPP configuration) and the
+      profile retract residue persists; fix landed in code in patches
+      141-142, live re-validation pending tranche 13. Remaining: QoS
+      DSCP marking (P6-07b), VPP ikev2 (P6-13e).
     - ED-02a.3 VPP+DPDK (same VPP forms on the DPDK attachment). **Not run**: convergence
       (P6-01a) and binding (P6-02a, partial) only; the traffic legs P6-03a/04a/05a and the
       LAN-NAT/QoS/IKEv2 legs P6-06a/07a/13d need a multi-VM or hardware topology — the
