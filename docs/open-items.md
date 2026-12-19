@@ -976,6 +976,37 @@ constants, not yet measured on the live AF-XDP
 path; tranche 12 must confirm it (hits on the
 skip-17 tables). ED-02a.2 stays partial (P6-07b
 and 13e outstanding), count stays 21 parents.
+Patch 140 (2026-12-19) reflects the Phase 6
+tranche 11 results (2026-12-19, single-VM netns
+variant: F36/F37 re-validation plus the IKEv2
+P6-13 legs) into ED-02 and the compatibility
+matrix, exactly as judged. The kernel reverse
+policer (F37) PASSed with P6-07c showing no
+regression (low ~21.8 vs high ~54.3 Mbit/s, EF
+tos 0xb8 and AF11 tos 0x28 with ECN preserved,
+bad cksum 0, TCP completes) — the only pass
+recorded from this tranche. P6-07b AF-XDP QoS
+FAILed again as F36 mechanism 2 (binding
+readback correct, `ip4-policer-classify`
+processed 43,752 packets, classify hits 0 on
+every table, DSCP 0; mechanism 1 refuted).
+P6-13e (VPP ikev2, AF-XDP) FAILed as F39 and
+P6-13a (strongSwan PSK, kernel) FAILed as F40,
+both failing apply by name; the Ansible
+strongSwan opt-in's first live run exposed F38
+(the default package set was unresolvable).
+P6-13b (certificate form) was not run:
+credential provisioning is unimplemented and
+whether to implement it is a maintainer
+decision. The F38-F40 and F36-mechanism-2 fixes
+landed in patches 137-139 (recorded above);
+live re-validation is pending tranche 12 and
+no pass beyond F37/P6-07c is recorded.
+ED-02a.1 remains partial (P6-13a re-validation
+and the P6-13b decision outstanding), ED-02a.2
+remains partial (P6-07b and P6-13e
+outstanding), no parent closes, count stays 21
+parents.
 
 ---
 
@@ -1046,8 +1077,8 @@ and 13e outstanding), count stays 21 parents.
 
 ### ED-02 — Real-traffic / real-VM validation (Phase 6) — the umbrella open item ★ core item
 - Partially validated (patch 121 reflection of tranches 1-7, patch 128 reflection of
-  tranche 8, patch 134 reflection of tranche 9 and patch 136 reflection of
-  tranche 10, 2026-12-13 to 2026-12-18,
+  tranche 8, patch 134 reflection of tranche 9, patch 136 reflection of
+  tranche 10 and patch 140 reflection of tranche 11, 2026-12-13 to 2026-12-19,
   single-VM netns variant: clients/peer as namespaces in the maintainer's VirtualBox VM,
   virtio/veth medium, management workflow throughout). The legs actually run and their final
   verdicts are recorded per sub-entry below and in the tranche summary at the end of this
@@ -1061,10 +1092,10 @@ and 13e outstanding), count stays 21 parents.
   pass .1/.2 sub-entries (medium recorded) but never .3, ED-02a.5, ED-02c.2 or ML-04a.
   - ED-02a End-to-end traffic through the edge — forwarding/NAT/firewall, IPv6 and tunnel
     traffic now observed on the kernel and VPP+AF-XDP variants (below); the LAN-NAT and QoS
-    legs ran in tranches 8-10 (2026-12-16 to 2026-12-18) with P6-06b, P6-06c and
+    legs ran in tranches 8-11 (2026-12-16 to 2026-12-19) with P6-06b, P6-06c and
     P6-07c passing
-    (below), and the IKEv2 legs have not run on any variant, so no ED-02a sub-entry
-    passes yet. Each variant requires the
+    (below); the IKEv2 legs ran in tranche 11 and failed (P6-13a F40, P6-13e F39;
+    P6-13b not run), so no ED-02a sub-entry passes yet. Each variant requires the
     full topical set in that variant's form: forwarding, NAT (masquerade), firewall deny/restore,
     IPv6 forwarding, tunnels, LAN-NAT 1:1, QoS form, IKEv2 form (see runbook P6-03–P6-07,
     P6-12, P6-13). Previously the coverage map closed ED-02a on P6-03/04/05/12 alone, silently
@@ -1079,10 +1110,16 @@ and 13e outstanding), count stays 21 parents.
       ping/iperf3, repeated apply idempotent, clean retract); the tranche-8 kernel-form
       pass was not carried forward. P6-07c (tc HTB QoS) PASS in tranche 10
       (2026-12-18; F35 fix confirmed live: EF/AF11 marking with ECN preserved,
-      checksums clean, TCP completes, clean retract; the reverse low-importance
-      policer showed no distinction, recorded as F37 and fixed in patch 135,
-      re-validation pending tranche 11). Remaining: strongSwan IKEv2 PSK
-      and certificate (P6-13a/b).
+      checksums clean, TCP completes, clean retract), and the reverse-policer
+      distinction (F37, fixed in patch 135) PASSed in tranche 11 (2026-12-19:
+      low ~21.8 vs high ~54.3 Mbit/s, EF tos 0xb8, AF11 tos 0x28, ECN
+      preserved, bad cksum 0, TCP completes; P6-07c no regression).
+      P6-13a (strongSwan IKEv2 PSK) FAIL in tranche 11 (F40: syncgen
+      `integ-alg` vs agent `integr-alg` spelling mismatch, apply failed by
+      name; fix landed in patch 137, live re-validation pending tranche 12).
+      Remaining: P6-13a re-validation and P6-13b certificate, not run —
+      credential provisioning is unimplemented and whether to implement it
+      is a maintainer decision.
     - ED-02a.2 VPP+AF-XDP (VPP NAT/firewall, LAN-NAT plugin, QoS applied subset, VPP ikev2).
       **Partial**: P6-03b (forwarding/NAT/firewall) and P6-04b (IPv6) PASS, tranche 5
       (2026-12-15); P6-05b (ported VXLAN tunnel, create/traffic/delete/re-apply, default-MSS
@@ -1091,10 +1128,17 @@ and 13e outstanding), count stays 21 parents.
       unprobed FRR dummy-route and linux-cp parts, identity mapping, bidirectional
       traffic, clean retract, and the F26 arc single-entry check on re-attach) and
       P6-07b (QoS applied subset) FAIL in tranche 10 (F36: apply 200, both classify
-      forms present, hits 0 on every table; fix landed in patch 135, live
-      re-validation pending tranche 11; VLAN-tagged interfaces remain a known
-      limitation from F34). Remaining: QoS applied subset (P6-07b), VPP ikev2
-      (P6-13e).
+      forms present, hits 0 on every table) and again in tranche 11
+      (2026-12-19) as F36 mechanism 2: binding readback correct and
+      `ip4-policer-classify` processed 43,752 packets, yet hits 0 on every
+      table and DSCP 0 — the AF-XDP packet placement misses the
+      `b->data`-anchored classify window; the dual-window fix landed in
+      patch 139, live re-validation pending tranche 12, and VLAN-tagged
+      interfaces remain a known limitation from F34. P6-13e (VPP ikev2)
+      FAIL in tranche 11 (F39: proposal rendering unparseable by the pinned
+      VPP, profile survived retraction; fix landed in patch 138, live
+      re-validation pending tranche 12). Remaining: QoS applied subset
+      (P6-07b), VPP ikev2 (P6-13e).
     - ED-02a.3 VPP+DPDK (same VPP forms on the DPDK attachment). **Not run**: convergence
       (P6-01a) and binding (P6-02a, partial) only; the traffic legs P6-03a/04a/05a and the
       LAN-NAT/QoS/IKEv2 legs P6-06a/07a/13d need a multi-VM or hardware topology — the

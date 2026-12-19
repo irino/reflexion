@@ -55,6 +55,23 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Changed
 
+- **Phase 6 tranche 11 results reflected** (patch 140,
+  open item ED-02): documentation only. The register and
+  the compatibility matrix now record the tranche 11
+  F36/F37 re-validation and IKEv2 P6-13 legs
+  (2026-12-19, single-VM netns variant) exactly as
+  judged: the kernel reverse policer (F37) passed with
+  no P6-07c regression (low ~21.8 vs high ~54.3
+  Mbit/s, EF 0xb8, AF11 0x28, bad cksum 0) — the only
+  pass from this tranche; P6-07b AF-XDP QoS failed as
+  F36 mechanism 2 (binding readback correct,
+  policer-classify processed 43,752 packets, classify
+  hits 0), P6-13e failed as F39, P6-13a as F40, and
+  the Ansible strongSwan opt-in exposed F38. Fixes
+  landed in patches 137-139, live re-validation
+  pending tranche 12; P6-13b certificate provisioning
+  is a maintainer decision. ED-02a.1/a.2 stay partial,
+  no parent closes, count stays 21 parents.
 - **Phase 6 tranche 10 results reflected** (patch 136,
   open item ED-02): documentation only. The register and
   the compatibility matrix now record the tranche 10
