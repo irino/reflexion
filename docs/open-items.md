@@ -1052,6 +1052,50 @@ The VLAN-tagged form still misses both classify
 windows (F34). ED-02a.2 stays partial (P6-07b
 re-validation and P6-13e outstanding), count
 stays 21 parents.
+Patch 142 (2026-12-19) fixes tranche-12 finding
+F42 in code, live re-validation pending tranche 13,
+no pass recorded. P6-13e (VPP ikev2, AF-XDP)
+negotiated and installed its CHILD SA (the F39
+proposal rendering confirmed live), then dropped
+every ESP packet with "crypto engine error": the
+pinned package set omitted `vpp-crypto-engines`, so
+the only registered engine was the async
+`sw_scheduler` (from vpp-plugin-core) and IPSec
+async mode was off; manual async-on without worker
+threads dropped the same way. The pinned tree was
+probed locally with the exact pinned
+`vpp-crypto-engines` .deb (md5 matched the
+repository index): it ships openssl/native/ipsecmb
+engines, they register by default when the package
+is present (no startup.conf stanza needed), and
+packet-generator ESP through GRE tunnel-protect
+encrypts cleanly main-core-only with async mode off
+(4/4 crypto-engine-error drops without the package),
+so no worker-thread requirement exists and
+`vpp_workers` stays a performance sizing choice.
+The Edge Ansible now installs the package pinned
+and held on every VPP plane, restarts VPP on a
+changed install, and verifies a synchronous engine
+registered (`show crypto engines`) before declaring
+convergence; the agent refuses an ESP-carrying plan
+(IKEv2 or static SA) by name when none is
+registered. The same leg's profile residue
+(`tunnel_1` plus its IKE/CHILD SAs survived the
+tunnel deletion applies, manual `ikev2 profile del`
+removed it) is converged on every apply: the pinned
+VPP deletes a profile with SAs up (two-instance
+memif probe: binary-API delete retval 0, profile
+and SAs gone, re-delete the classified -1; half-open
+and both-sides-initiating shapes likewise), so the
+agent now deletes agent-owned `tunnel_<id>` profiles
+the resulting plan no longer names from the
+`ikev2_profile_dump` readback (names only; the auth
+data in the rows is never read, F39) and verifies
+the delete by re-reading the list, failing the
+apply by name if it does not take. Operator
+profiles are never touched. ED-02a.2 stays partial
+(P6-07b marking and 13e outstanding), count stays
+21 parents.
 
 ---
 

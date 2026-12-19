@@ -31,6 +31,16 @@ socksvr {
   default
 }
 
+## Crypto engines (F42): no stanza here on purpose.
+## The synchronous engines (openssl/native/ipsecmb,
+## from the vpp-crypto-engines package in
+## vpp_packages) register by default at VPP start and
+## ESP encrypts/decrypts on the main core with IPSec
+## async mode off (pinned-27.02 probe). Worker
+## threads below are a performance sizing choice,
+## never an ESP correctness requirement; the async
+## sw_scheduler engine alone (the pre-F42 package set)
+## drops every ESP packet with "crypto engine error".
 cpu {
   main-core {{ vpp_main_core }}
 {% if vpp_workers %}

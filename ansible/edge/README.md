@@ -96,6 +96,21 @@ to `2702` and drop the pin.
 DPDK is the copy bundled with VPP (`vpp-plugin-dpdk`), not the
 Ubuntu archive's DPDK, to avoid version-combination surprises.
 
+The synchronous crypto engines ESP needs
+(openssl/native/ipsecmb) ship in their own package,
+`vpp-crypto-engines`, part of the pinned set
+(`vpp_packages`). Without it only the async
+`sw_scheduler` engine registers and every ESP packet
+drops with "crypto engine error" while IKEv2
+negotiation succeeds (F42, Phase 6 tranche 12). The
+engines register by default at VPP start — no
+startup.conf stanza, and no worker threads are
+required for ESP correctness (`vpp_workers` is a
+performance sizing choice). The playbook verifies a
+synchronous engine registered after VPP starts, and
+the agent refuses an ESP-carrying configuration by
+name when none is.
+
 ## The reflexion VPP plugins
 
 LAN NAT 1:1 and multilink are reflexion's own VPP plugins

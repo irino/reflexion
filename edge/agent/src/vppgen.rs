@@ -45,6 +45,8 @@
 //! | `ikev2_set_esp_transforms` | `plugins/ikev2.api.json` | `0xa63dc205` |
 //! | `ikev2_set_sa_lifetime` | `plugins/ikev2.api.json` | `0x7039feaa` |
 //! | `ikev2_initiate_sa_init` | `plugins/ikev2.api.json` | `0xebf79a66` |
+//! | `ikev2_profile_dump` | `plugins/ikev2.api.json` | `0x51077d14` |
+//! | `ikev2_profile_details` | `plugins/ikev2.api.json` | `0x3e3e895b` |
 //! | `policer_add_del` | `plugins/policer.api.json` | `0x2b31dd38` |
 //! | `policer_input` | `plugins/policer.api.json` | `0x233f0ef5` |
 //! | `qos_egress_map_update` | `core/qos.api.json` | `0x6d1c065f` |
@@ -1014,6 +1016,22 @@ pub fn ikev2_profile_add_del_body(name: &str, is_add: bool) -> Vec<u8> {
     body.fixed_string(name, 64);
     body.u8(is_add as u8);
     body.0
+}
+
+/// The profile name from one `ikev2_profile_details`
+/// dump row: `{u16 id, u32 context, profile}` where
+/// the profile struct's first field is
+/// `string[64] name` (pinned `plugins/ikev2.api.json`;
+/// probe-verified against the pinned VPP, F42). Only
+/// the name is read: the row also carries the auth
+/// data (the PSK for shared-key profiles), which must
+/// never reach an error, a log line or a record (F39),
+/// so nothing past the name is parsed or echoed.
+pub fn ikev2_profile_details_name_parse(reply: &[u8]) -> Result<String, String> {
+    let mut reader = BeReader::new(reply);
+    let _id = reader.u16().map_err(|err| err.to_string())?;
+    let _context = reader.u32().map_err(|err| err.to_string())?;
+    reader.fixed_string(64).map_err(|err| err.to_string())
 }
 
 /// The body of `ikev2_profile_set_auth`: `{string[64] name,
@@ -2826,6 +2844,27 @@ mod tests {
         );
         assert!(af_packet_details_parse(&reply[..20]).is_err());
         assert!(af_packet_details_parse(&[]).is_err());
+    }
+
+    #[test]
+    fn ikev2_profile_details_name_parse_reads_only_the_name() {
+        // ikev2_profile_details (F42): id, context, then
+        // the profile struct whose first field is
+        // string[64] name; the auth data (PSK) later in
+        // the row is never read.
+        let mut reply = Vec::new();
+        reply.extend(276u16.to_be_bytes());
+        reply.extend(77u32.to_be_bytes());
+        let mut name = b"tunnel_1".to_vec();
+        name.resize(64, 0);
+        reply.extend(name);
+        reply.extend(b"trailing-auth-bytes-never-read");
+        assert_eq!(
+            ikev2_profile_details_name_parse(&reply).unwrap(),
+            "tunnel_1"
+        );
+        assert!(ikev2_profile_details_name_parse(&reply[..20]).is_err());
+        assert!(ikev2_profile_details_name_parse(&[]).is_err());
     }
 
     // -- qos --------------------------------------------------

@@ -31,6 +31,21 @@ vpp_packages:
   - vpp
   - vpp-plugin-core
   - vpp-plugin-dpdk
+  # F42 (Phase 6 tranche 12): the synchronous crypto
+  # engines (openssl/native/ipsecmb) ship in their own
+  # package. Without it the only registered engine is
+  # the async sw_scheduler from vpp-plugin-core, IPSec
+  # async mode is off, and every ESP packet drops with
+  # "crypto engine error" while IKEv2 negotiation
+  # succeeds -- P6-13e established and installed its
+  # CHILD SA, then passed no traffic. The engines
+  # register by default when the package is present
+  # (pinned-27.02 probe: no startup.conf stanza, no
+  # worker threads and async mode off still encrypt);
+  # the playbook verifies a synchronous engine loaded
+  # after VPP starts, and the agent refuses an
+  # ESP-carrying plan when none is registered.
+  - vpp-crypto-engines
   - libvppinfra
 
 # DPDK device handling, two variants (both are installed by the same

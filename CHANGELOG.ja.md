@@ -651,6 +651,42 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
   タグに依存しませんが、分類と policing は
   依存します）。
 
+- **VPP ESP に同期 crypto engine が入り、IKEv2
+  profile 残留が収束で消えるようになりました**
+  （Edge Ansible＋agent、パッチ142、Phase 6
+  第12弾発見 F42）：P6-13e は交渉して CHILD SA を
+  インストールした後、全 ESP パケットを
+  "crypto engine error" で落としていました。
+  ピン留めパッケージ集合に `vpp-crypto-engines`
+  が無く、async な `sw_scheduler` engine だけが
+  登録され、IPSec async mode は off でした。同
+  パッケージ（openssl/native/ipsecmb engine、
+  他と同じくピン留め・hold）を全 VPP プレーンに
+  導入し、変更時は VPP を再起動し、収束宣言の
+  前に同期 engine の登録を検証します。ピン留め
+  VPP プローブ：パッケージがあれば engine は
+  既定で登録され、startup.conf の stanza も
+  worker スレッドも無く async mode off でも
+  暗号化できます（GRE tunnel-protect 経由の
+  packet-generator ESP：パッケージ無しでは
+  crypto-engine-error で 4/4 drop、有りでは
+  main core のみで綺麗に暗号化）。worker の
+  サイジングは性能上の選択のままです。agent は
+  さらに、同期 engine が登録されていない場合に
+  ESP を運ぶ plan（IKEv2／静的 SA）を何も
+  プログラムする前に名指しで拒否します。第12弾
+  の profile 残留（トンネル削除 apply の後も
+  `tunnel_1` とその SA が残った件）は毎 apply で
+  収束します：結果 plan が名指ししなくなった
+  agent 所有の `tunnel_<id>` profile を
+  `ikev2_profile_dump` 読み戻し（名前のみ、行内の
+  auth データは決して読まない）から削除し、
+  一覧の再読みで削除を検証します。ピン留め VPP
+  は SA が上がった状態でも profile を削除できる
+  （retval 0、プローブ実測）ため、効かない削除は
+  apply を名指しで失敗させます。コード修正済み、
+  実機再検証は第13弾待ちで、P6-13e はそれまで
+  FAIL のまま、子項目合格は記録しません。
 - **AF-XDP QoS 分類ウィンドウがドライバの
   パケットオフセットをカバーするようになりました**
   （agent、パッチ139、Phase 6 第11弾発見 F36

@@ -299,16 +299,22 @@
         dest: /etc/apt/preferences.d/fdio-vpp-pin
         mode: "0644"
         content: |
-          Package: vpp vpp-plugin-core vpp-plugin-dpdk vpp-dev libvppinfra*
+          Package: vpp vpp-plugin-core vpp-plugin-dpdk vpp-crypto-engines vpp-dev libvppinfra*
           Pin: version {{ vpp_version }}
           Pin-Priority: 1001
       when: edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp', 'vpp-dpdk-afpacket-wan']
 
+    # F42: a package change (notably vpp-crypto-engines
+    # arriving on a host whose VPP is already running)
+    # only takes effect at VPP start -- engines and
+    # plugins load then -- so a changed install restarts
+    # VPP before the verification below reads it.
     - name: Install VPP at the pinned version
       ansible.builtin.apt:
         name: "{{ vpp_packages | map('regex_replace', '^(.*)$', '\\1=' + vpp_version) | list }}"
         state: present
         update_cache: true
+      notify: Restart vpp
       when: edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp', 'vpp-dpdk-afpacket-wan']
 
     - name: Hold the VPP packages at the pinned version
@@ -669,11 +675,7 @@
     # the check reads the process that will serve.
     - name: Apply pending restarts before verifying the plugins
       ansible.builtin.meta: flush_handlers
-      when:
-        - edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp', 'vpp-dpdk-afpacket-wan']
-        - >-
-          reflexion_vpp_plugins_required | bool
-          or edge_dataplane == 'vpp-dpdk-afpacket-wan'
+      when: edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp', 'vpp-dpdk-afpacket-wan']
 
     # `show plugins` prints a blank line, then numbered
     # entries (" 64. reflexion_fwabf_plugin.so  0.1.0
@@ -732,6 +734,58 @@
           reflexion_vpp_plugins | difference(
             reflexion_vpp_plugins_loaded.stdout_lines
             | default([])) | length > 0
+
+    # F42 (Phase 6 tranche 12): ESP needs a synchronous
+    # crypto engine. The pinned package set originally
+    # omitted vpp-crypto-engines, so the only registered
+    # engine was the async sw_scheduler, IPSec async
+    # mode was off, and P6-13e's IKEv2 CHILD SA
+    # installed while every ESP packet dropped with
+    # "crypto engine error". `show crypto engines`
+    # prints a header then one line per engine, name in
+    # the first field (pinned-27.02 probe). Require at
+    # least one synchronous engine (openssl, native or
+    # ipsecmb -- the three the pinned package ships);
+    # sw_scheduler alone is the F42 shape and fails the
+    # playbook by name instead of deploying an edge
+    # whose tunnels negotiate but pass no traffic.
+    - name: Verify a synchronous VPP crypto engine loaded (F42)
+      ansible.builtin.shell: |
+        vppctl -s /run/vpp/cli.sock show crypto engines 2>/dev/null \
+          | awk 'NR > 1 && NF { print $1 }'
+      args:
+        executable: /bin/bash
+      register: reflexion_vpp_crypto_engines
+      changed_when: false
+      failed_when: false
+      retries: 15
+      delay: 2
+      until: >-
+        reflexion_vpp_crypto_engines.stdout_lines
+        | default([]) | intersect(['openssl', 'native', 'ipsecmb'])
+        | length > 0
+      when: edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp', 'vpp-dpdk-afpacket-wan']
+
+    - name: Fail when no synchronous VPP crypto engine loaded (F42)
+      ansible.builtin.fail:
+        msg: >-
+          VPP is running but `show crypto engines` lists
+          only {{ reflexion_vpp_crypto_engines.stdout_lines
+          | default([]) | join(', ') | default('(nothing)', true) }}:
+          no synchronous crypto engine (openssl, native or
+          ipsecmb) is registered, so ESP traffic would drop
+          with "crypto engine error" while IKEv2 negotiation
+          succeeds (F42). The engines ship in the
+          vpp-crypto-engines package at the pinned version
+          {{ vpp_version }} and register by default at VPP
+          start; check the package is installed and
+          /var/log/vpp/vpp.log for the engine load error.
+      when:
+        - edge_dataplane in ['vpp-dpdk', 'vpp-af-xdp', 'vpp-dpdk-afpacket-wan']
+        - >-
+          reflexion_vpp_crypto_engines.stdout_lines
+          | default([]) | intersect(['openssl', 'native', 'ipsecmb'])
+          | length == 0
 
     # ED-18a post-start verification, mirroring the plugin
     # check above: every af-packet WAN interface must

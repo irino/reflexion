@@ -690,6 +690,42 @@ this state and `docs/open-items.md` for everything still open.
   limitation, unchanged — the mark node itself is
   placement- and tag-independent, but classification
   and policing are not).
+- **VPP ESP has a synchronous crypto engine; IKEv2
+  profile residue converges away** (Edge Ansible +
+  agent, patch 142, Phase 6 tranche-12 finding F42):
+  P6-13e negotiated and installed its CHILD SA, then
+  dropped every ESP packet with "crypto engine
+  error" — the pinned package set omitted
+  `vpp-crypto-engines`, so only the async
+  `sw_scheduler` engine registered and IPSec async
+  mode was off. The package (openssl/native/ipsecmb
+  engines, pinned and held like the rest of the set)
+  is now installed on every VPP plane, a changed
+  install restarts VPP, and the playbook verifies a
+  synchronous engine registered before declaring
+  convergence. Pinned-VPP probe: the engines
+  register by default when the package is present —
+  no startup.conf stanza, no worker threads and
+  async mode off still encrypt (packet-generator ESP
+  through GRE tunnel-protect: 4/4 crypto-engine-error
+  drops without the package, clean encrypt with it,
+  main core only), so worker sizing stays a
+  performance choice. The agent additionally refuses
+  an ESP-carrying plan (IKEv2 or static SA) by name
+  when no synchronous engine is registered, before
+  programming anything. The tranche-12 profile
+  residue (`tunnel_1` and its SAs survived the
+  tunnel deletion applies) is converged on every
+  apply: agent-owned `tunnel_<id>` profiles the
+  resulting plan no longer names are deleted from
+  the `ikev2_profile_dump` readback (names only, the
+  auth data in the rows is never read) and the
+  delete is verified by re-reading the list; the
+  pinned VPP deletes a profile with SAs up (retval
+  0, probe-measured), so a delete that does not take
+  now fails the apply by name. Code-fixed, live
+  re-validation pending tranche 13; P6-13e stays
+  FAIL until then, no sub-entry pass is recorded.
 - **AF-XDP QoS classification windows cover the
   driver's packet offset** (agent, patch 139, Phase 6
   tranche-11 finding F36 mechanism 2): P6-07b failed

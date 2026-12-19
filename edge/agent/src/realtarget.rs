@@ -413,6 +413,22 @@ impl CommandRunner for FakeRunner {
         {
             return Ok(output.clone());
         }
+        if joined.contains("show crypto engines") {
+            // The deployed shape (F42): the synchronous
+            // engines from vpp-crypto-engines register
+            // alongside the async sw_scheduler. A test
+            // for the missing-package shape overrides
+            // this with `respond`.
+            return Ok(CmdOutput {
+                stdout: "Name                Prio    Description\n\
+                         sw_scheduler        100     SW Scheduler Async Engine\n\
+                         openssl             50      OpenSSL\n\
+                         native              100     Native ISA Optimized Crypto\n"
+                    .to_string(),
+                stderr: String::new(),
+                success: true,
+            });
+        }
         Ok(CmdOutput::default_ok())
     }
 }
@@ -619,6 +635,21 @@ pub trait VppApiOps: Send {
     }
     /// Applies one IKEv2 profile operation.
     fn ikev2(&mut self, op: &Ikev2Op) -> Result<(), String>;
+    /// The names of the IKEv2 profiles currently in
+    /// the dataplane (`ikev2_profile_dump`, names only
+    /// -- the dump rows also carry auth data, which is
+    /// never read, F39/F42). The convergence in
+    /// `exec_vpp_api` deletes agent-owned profiles the
+    /// resulting plan no longer names, so a profile
+    /// whose retraction was missed (tranche 12: the
+    /// profile and its SAs survived the tunnel's
+    /// deletion apply) heals on the next apply instead
+    /// of outliving its tunnel. The default reports
+    /// none (test ops that do not model profiles); the
+    /// production ops dump the dataplane.
+    fn ikev2_profile_names(&mut self) -> Result<Vec<String>, String> {
+        Ok(Vec::new())
+    }
     /// Programs one VRRP virtual router.
     fn vrrp_vr(&mut self, vr: &VrrpVr) -> Result<(), String>;
     /// Stops and deletes one VRRP virtual router (already
@@ -1732,6 +1763,32 @@ impl VppApiOps for ProdVppApiOps {
         }
     }
 
+    fn ikev2_profile_names(&mut self) -> Result<Vec<String>, String> {
+        // ikev2_profile_dump has no body fields after
+        // the standard header (pinned
+        // plugins/ikev2.api.json); each details row
+        // carries the profile struct, name first. A
+        // missing message means the ikev2 plugin is not
+        // loaded, so no profile can exist -- report
+        // none rather than failing every apply on a
+        // VPP built without the plugin. Any other dump
+        // failure propagates: convergence must not
+        // silently skip (F42).
+        let rows = match self
+            .client
+            .dump("ikev2_profile_dump", "ikev2_profile_details", &[])
+        {
+            Ok(rows) => rows,
+            Err(err) if err.to_string().contains("not in the server's table") => {
+                return Ok(Vec::new());
+            }
+            Err(err) => return Err(err.to_string()),
+        };
+        rows.iter()
+            .map(|row| vppgen::ikev2_profile_details_name_parse(row))
+            .collect()
+    }
+
     fn lan_nat_converge(
         &mut self,
         rules: &[LanNatRule],
@@ -2332,6 +2389,11 @@ pub struct FakeVppApiOps {
     /// The canned `af_packet_dump` result (ED-18a
     /// step 2).
     pub af_packet_result: Result<Vec<vppgen::AfPacketInterface>, String>,
+    /// The IKEv2 profiles the fake dataplane holds
+    /// (F42 convergence): `ikev2` add/delete maintain
+    /// it, `ikev2_profile_names` reports it. Seed with
+    /// `with_ikev2_profiles` for residue fixtures.
+    pub ikev2_profiles: Vec<String>,
     fail_on: Option<String>,
     fail_message: Option<String>,
     next_acl: u32,
@@ -2345,6 +2407,7 @@ impl Default for FakeVppApiOps {
             lan_nat_present: true,
             dscp_mark_present: true,
             af_packet_result: Ok(Vec::new()),
+            ikev2_profiles: Vec::new(),
             fail_on: None,
             fail_message: None,
             next_acl: 0,
@@ -2366,6 +2429,13 @@ impl FakeVppApiOps {
     pub fn failing_with(mut self, needle: &str, message: &str) -> Self {
         self.fail_on = Some(needle.to_string());
         self.fail_message = Some(message.to_string());
+        self
+    }
+
+    /// Ops whose dataplane already holds these IKEv2
+    /// profiles (builder form, F42 residue fixtures).
+    pub fn with_ikev2_profiles(mut self, profiles: &[&str]) -> Self {
+        self.ikev2_profiles = profiles.iter().map(|name| name.to_string()).collect();
         self
     }
 
@@ -2480,7 +2550,26 @@ impl VppApiOps for FakeVppApiOps {
     }
 
     fn ikev2(&mut self, op: &Ikev2Op) -> Result<(), String> {
-        self.record(format!("ikev2 {op:?}"))
+        self.record(format!("ikev2 {op:?}"))?;
+        match op {
+            Ikev2Op::AddProfile(name) => {
+                if !self.ikev2_profiles.contains(name) {
+                    self.ikev2_profiles.push(name.clone());
+                }
+            }
+            Ikev2Op::DelProfile(name) => {
+                self.ikev2_profiles.retain(|held| held != name);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn ikev2_profile_names(&mut self) -> Result<Vec<String>, String> {
+        // Not recorded in `calls`, like the production
+        // dump is a read: call-sequence assertions stay
+        // about programming operations.
+        Ok(self.ikev2_profiles.clone())
     }
 
     fn vrrp_vr(&mut self, vr: &VrrpVr) -> Result<(), String> {
@@ -3114,6 +3203,21 @@ enum ApiOp {
 
 /// Whether a plan line belongs to the multilink section
 /// (owned by the composed [`MultilinkTarget`]).
+/// Whether an IKEv2 profile name is one this agent
+/// creates: `tunnel_<id>` (current) or `tunnel-<id>`
+/// (pre-patch-118), with a numeric tunnel id. The F42
+/// profile convergence deletes only these; any other
+/// profile in the dataplane is the operator's.
+fn agent_owned_ikev2_profile(name: &str) -> bool {
+    let Some(id) = name
+        .strip_prefix("tunnel_")
+        .or_else(|| name.strip_prefix("tunnel-"))
+    else {
+        return false;
+    };
+    !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 fn is_multilink_owned(line: &str) -> bool {
     if line.starts_with("multilink ") {
         return true;
@@ -5399,7 +5503,7 @@ impl RealTarget {
         }
         let mut added_profiles: Vec<String> = Vec::new();
         match self.exec_vpp_api_inner(plan, lan_nat_needed, &mut added_profiles) {
-            Ok(()) => Ok(()),
+            Ok(()) => self.ikev2_profile_converge(plan),
             Err(err) => {
                 let mut cleanup_errors = Vec::new();
                 for profile in added_profiles.iter().rev() {
@@ -5415,6 +5519,66 @@ impl RealTarget {
                     Err(format!("{err}; {}", cleanup_errors.join("; ")))
                 }
             }
+        }
+    }
+
+    /// Converges the dataplane's agent-owned IKEv2
+    /// profiles to the resulting plan (F42, the F18/F21
+    /// re-assert pattern): a `tunnel_<id>` profile (or
+    /// the pre-patch-118 `tunnel-<id>` spelling) the
+    /// plan no longer names is deleted, and the delete
+    /// is verified by reading the profile list back --
+    /// acceptance is not effect. Tranche 12 left
+    /// `tunnel_1` and its IKE/CHILD SAs in place after
+    /// the tunnel deletion applies returned success,
+    /// although the pinned VPP deletes a profile with
+    /// SAs up (binary-API probe: retval 0, profile and
+    /// SAs gone; re-delete answers the classified -1),
+    /// so the residue is healed here on every apply
+    /// whatever step missed it, and a delete that does
+    /// not take fails the apply by name instead of
+    /// silently persisting. Profiles outside the
+    /// agent's naming are the operator's and are never
+    /// touched. Only names are read from the dump; the
+    /// auth data in the rows is never parsed (F39).
+    fn ikev2_profile_converge(&mut self, plan: &EdgePlan) -> Result<(), String> {
+        let resulting: Vec<String> = plan
+            .vpp_api
+            .iter()
+            .filter_map(|line| match parse_api_line(line) {
+                Ok(ApiOp::Ikev2(op)) => Some(op.profile().to_string()),
+                _ => None,
+            })
+            .collect();
+        let held = self.vpp.ikev2_profile_names()?;
+        let residue: Vec<String> = held
+            .into_iter()
+            .filter(|name| agent_owned_ikev2_profile(name) && !resulting.contains(name))
+            .collect();
+        if residue.is_empty() {
+            return Ok(());
+        }
+        for profile in &residue {
+            eprintln!(
+                "reflexion-agent: deleting IKEv2 profile {profile}: \
+                 the resulting plan no longer names it (F42 convergence)"
+            );
+            self.vpp.ikev2(&Ikev2Op::DelProfile(profile.clone()))?;
+        }
+        let remaining: Vec<String> = self
+            .vpp
+            .ikev2_profile_names()?
+            .into_iter()
+            .filter(|name| residue.contains(name))
+            .collect();
+        if remaining.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "ikev2 profile convergence incomplete: {} still present \
+                 after delete; the tunnel deletion did not take (F42)",
+                remaining.join(", ")
+            ))
         }
     }
 
@@ -6651,6 +6815,60 @@ impl RealTarget {
                  policies — nothing was applied"
                     .to_string(),
             );
+        }
+        // F42: an ESP-carrying plan (IKEv2 profile lines,
+        // or static `ipsec sa add` CLI lines) needs a
+        // synchronous crypto engine. Without the
+        // vpp-crypto-engines package only the async
+        // sw_scheduler registers, IPSec async mode is
+        // off, and every ESP packet drops with "crypto
+        // engine error" while negotiation succeeds
+        // (tranche 12, P6-13e) -- refuse by name before
+        // anything is programmed, like the plugin checks
+        // above. Only the resulting plan is checked: a
+        // retraction-only apply must not need crypto.
+        // `show crypto engines` prints a header then one
+        // line per engine, name first (pinned probe);
+        // there is no binary-API engine dump.
+        let esp_needed = plan
+            .vpp_api
+            .iter()
+            .any(|line| matches!(parse_api_line(line), Ok(ApiOp::Ikev2(_))))
+            || plan
+                .vpp_cli
+                .iter()
+                .any(|line| line.starts_with("ipsec sa add "));
+        if esp_needed {
+            let socket = self.cfg.vpp_cli_socket.display().to_string();
+            let vppctl = self.cfg.vppctl.display().to_string();
+            let output = self.run(&[&vppctl, "-s", &socket, "show crypto engines"])?;
+            Self::check(&output, "vppctl `show crypto engines`")?;
+            let engines: Vec<&str> = output
+                .stdout
+                .lines()
+                .skip(1)
+                .filter_map(|line| line.split_whitespace().next())
+                .collect();
+            if !engines
+                .iter()
+                .any(|engine| matches!(*engine, "openssl" | "native" | "ipsecmb"))
+            {
+                return Err(format!(
+                    "the configuration carries ESP (IKEv2/IPsec), but VPP \
+                     registers no synchronous crypto engine (only: {}); \
+                     ESP would drop every packet with \"crypto engine \
+                     error\" while IKEv2 negotiation succeeds. Install \
+                     the vpp-crypto-engines package at the pinned VPP \
+                     version and restart VPP (the Edge Ansible installs \
+                     and verifies it, F42), or remove the tunnel -- \
+                     nothing was applied",
+                    if engines.is_empty() {
+                        "none".to_string()
+                    } else {
+                        engines.join(", ")
+                    }
+                ));
+            }
         }
         if let Some(multilink) = &mut self.multilink {
             if multilink.needs_plugin(plan) && !multilink.plugin_present()? {
@@ -8540,6 +8758,13 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
                 .lock()
                 .expect("log lock")
                 .push(format!("cmd {}", argv.join(" ")));
+            // The deployed shape: a synchronous crypto
+            // engine is registered (F42 preflight).
+            if argv.join(" ").contains("show crypto engines") {
+                return Ok(CmdOutput::ok(
+                    "Name Prio Description\nopenssl 50 OpenSSL Engine\n",
+                ));
+            }
             Ok(CmdOutput::ok(""))
         }
     }
@@ -10514,6 +10739,9 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
         fn ikev2(&mut self, op: &Ikev2Op) -> Result<(), String> {
             self.0.lock().unwrap().ikev2(op)
         }
+        fn ikev2_profile_names(&mut self) -> Result<Vec<String>, String> {
+            self.0.lock().unwrap().ikev2_profile_names()
+        }
         fn vrrp_vr(&mut self, vr: &VrrpVr) -> Result<(), String> {
             self.0.lock().unwrap().vrrp_vr(vr)
         }
@@ -10658,6 +10886,174 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
             .unwrap();
         let calls = ops.lock().unwrap().calls.clone();
         assert!(!calls.iter().any(|c| c.contains("DelProfile")), "{calls:?}");
+    }
+
+    #[test]
+    fn ikev2_profile_convergence_deletes_residue_and_spares_operators() {
+        // F42: tranche 12's tunnel deletion applies
+        // returned success with profile tunnel_1 and
+        // its SAs still in VPP. Whatever step missed the
+        // retraction, the next apply converges agent-
+        // owned profiles the resulting plan no longer
+        // names -- and never an operator's profile, and
+        // never a profile the plan still names.
+        let dir = tempfile::tempdir().unwrap();
+        let ops = Arc::new(Mutex::new(FakeVppApiOps::default().with_ikev2_profiles(&[
+            "tunnel_1",
+            "tunnel-2",
+            "operator_profile",
+            "tunnel_3",
+        ])));
+        let mut target = make_target(
+            dir.path(),
+            boxed(FakeRunner::new()),
+            Box::new(F39Ops(ops.clone())),
+            DataPlane::VppDpdk,
+        );
+        let plan = EdgePlan {
+            vpp_api: vec![
+                "ikev2 profile add tunnel_3".to_string(),
+                "ikev2 profile set tunnel_3 replay-check on".to_string(),
+            ],
+            ..Default::default()
+        };
+        target.apply_full(&plan).unwrap();
+        let held = ops.lock().unwrap().ikev2_profiles.clone();
+        assert_eq!(held, vec!["operator_profile", "tunnel_3"], "{held:?}");
+        // A second apply of the same plan is a no-op
+        // success (convergence is idempotent), and an
+        // empty plan then removes tunnel_3 too.
+        target.apply_full(&plan).unwrap();
+        target.apply_full(&EdgePlan::default()).unwrap();
+        let held = ops.lock().unwrap().ikev2_profiles.clone();
+        assert_eq!(held, vec!["operator_profile"], "{held:?}");
+    }
+
+    #[test]
+    fn ikev2_profile_convergence_fails_when_the_delete_does_not_take() {
+        // F42 readback: a delete VPP accepts but does
+        // not effect (the fake keeps the profile) fails
+        // the apply by name instead of silently
+        // persisting as residue.
+        struct StickyOps(Arc<Mutex<FakeVppApiOps>>);
+        impl VppApiOps for StickyOps {
+            fn acl_replace(&mut self, tag: &str, rules: &[AclRule]) -> Result<u32, String> {
+                self.0.lock().unwrap().acl_replace(tag, rules)
+            }
+            fn acl_apply(&mut self, interface: &str, tag: &str) -> Result<(), String> {
+                self.0.lock().unwrap().acl_apply(interface, tag)
+            }
+            fn nat44_interface_feature(&mut self, f: &Nat44Feature) -> Result<(), String> {
+                self.0.lock().unwrap().nat44_interface_feature(f)
+            }
+            fn nat44_static_mapping(&mut self, m: &Nat44Mapping) -> Result<(), String> {
+                self.0.lock().unwrap().nat44_static_mapping(m)
+            }
+            fn ikev2(&mut self, op: &Ikev2Op) -> Result<(), String> {
+                // Record but never delete: the accepted-
+                // but-not-effected shape.
+                if matches!(op, Ikev2Op::DelProfile(_)) {
+                    return self.0.lock().unwrap().record(format!("ikev2 {op:?}"));
+                }
+                self.0.lock().unwrap().ikev2(op)
+            }
+            fn ikev2_profile_names(&mut self) -> Result<Vec<String>, String> {
+                self.0.lock().unwrap().ikev2_profile_names()
+            }
+            fn vrrp_vr(&mut self, vr: &VrrpVr) -> Result<(), String> {
+                self.0.lock().unwrap().vrrp_vr(vr)
+            }
+            fn lan_nat_converge(
+                &mut self,
+                rules: &[LanNatRule],
+                loopback: Option<&str>,
+            ) -> Result<(), String> {
+                self.0.lock().unwrap().lan_nat_converge(rules, loopback)
+            }
+            fn qos_converge(
+                &mut self,
+                traffic_map: &[(String, String, String)],
+                policies: &[QosPolicyIface],
+            ) -> Result<(), String> {
+                self.0.lock().unwrap().qos_converge(traffic_map, policies)
+            }
+            fn appid_converge(
+                &mut self,
+                apps: &[AppIdApp],
+                attaches: &[String],
+                policies: &[QosPolicyIface],
+            ) -> Result<(), String> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .appid_converge(apps, attaches, policies)
+            }
+            fn sw_interface_dump(&mut self) -> Result<Vec<(u32, String)>, String> {
+                self.0.lock().unwrap().sw_interface_dump()
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let ops = Arc::new(Mutex::new(
+            FakeVppApiOps::default().with_ikev2_profiles(&["tunnel_1"]),
+        ));
+        let mut target = make_target(
+            dir.path(),
+            boxed(FakeRunner::new()),
+            Box::new(StickyOps(ops)),
+            DataPlane::VppDpdk,
+        );
+        let err = target.apply_full(&EdgePlan::default()).unwrap_err();
+        assert!(err.contains("tunnel_1"), "{err}");
+        assert!(err.contains("still present"), "{err}");
+    }
+
+    #[test]
+    fn esp_plan_without_a_synchronous_crypto_engine_is_refused() {
+        // F42: only the async sw_scheduler registered
+        // (the vpp-crypto-engines package missing) --
+        // the apply refuses by name before programming
+        // anything, for both ESP shapes (IKEv2 profile
+        // and static SA). With a synchronous engine the
+        // same plan applies; a plan without ESP never
+        // asks.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = FakeRunner::new().respond(
+            "show crypto engines",
+            CmdOutput {
+                stdout: "Name                Prio    Description\n\
+                         sw_scheduler        100     SW Scheduler Async Engine\n"
+                    .to_string(),
+                stderr: String::new(),
+                success: true,
+            },
+        );
+        let ops = Arc::new(Mutex::new(FakeVppApiOps::default()));
+        let mut target = make_target(
+            dir.path(),
+            boxed(runner),
+            Box::new(F39Ops(ops.clone())),
+            DataPlane::VppDpdk,
+        );
+        let plan = EdgePlan {
+            vpp_api: vec!["ikev2 profile add tunnel_1".to_string()],
+            ..Default::default()
+        };
+        let err = target.apply_full(&plan).unwrap_err();
+        assert!(err.contains("vpp-crypto-engines"), "{err}");
+        assert!(err.contains("sw_scheduler"), "{err}");
+        assert!(
+            ops.lock().unwrap().calls.is_empty(),
+            "nothing was programmed: {:?}",
+            ops.lock().unwrap().calls
+        );
+        let plan = EdgePlan {
+            vpp_cli: vec!["ipsec sa add 10 spi 1000 esp crypto-alg aes-cbc-256".to_string()],
+            ..Default::default()
+        };
+        let err = target.apply_full(&plan).unwrap_err();
+        assert!(err.contains("vpp-crypto-engines"), "{err}");
+        // No ESP in the plan: no refusal.
+        target.apply_full(&EdgePlan::default()).unwrap();
     }
 
     #[test]
