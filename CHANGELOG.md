@@ -661,6 +661,38 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **Apply rides out an FRR watchdog restart instead
+  of half-installing** (agent, patch 145, Phase 6
+  tranche-13 finding F44): tranche 13's IKEv2 tunnel
+  apply landed while systemd restarted a
+  watchdog-killed FRR (the distro unit's 1-minute
+  watchdog; this deployment sets no watchdog value),
+  vtysh answered `failed to connect to any daemons`,
+  and the apply 502'd with the VPP tunnel already
+  installed and the DIA route still in place; after
+  the restart the linux-cp routes also stayed out of
+  the VPP FIB through one successful apply and
+  returned only by the second. The agent now proves
+  FRR answers before mutating anything (a zebra read
+  through the same vtysh connect path), retries that
+  exact unavailable outcome — and only that outcome —
+  on the pre-flight, retract, apply and write
+  invocations within a bounded budget covering the
+  watchdog period plus a restart, and fails by name
+  with nothing applied if the budget exhausts. After
+  the FRR apply it reads the VPP FIB back: every
+  static route in the plan must appear as a resolved
+  entry within a bounded wait, or the apply fails by
+  name and the next sync re-asserts the full FRR
+  configuration. The 13e tunnel-traffic failure is
+  recorded as a separate finding F45 (SA up, ESP
+  counters rising, decrypted packets dropping at
+  gre0); the agent's tunnel shape, NAT44/VXLAN form
+  and AF-XDP offset placement all pass a local
+  pinned-VPP mirror probe, so no speculative fix is
+  included — tranche 14 carries the diagnostic
+  capture list. Live re-validation is tranche 14;
+  P6-13e stays FAIL, no pass recorded.
 - **AF-XDP QoS no longer blackholes NAT44 session
   creation** (reflexion-lannat plugin, patch 144,
   Phase 6 tranche-13 finding F43): tranche 13

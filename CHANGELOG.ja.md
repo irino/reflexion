@@ -621,6 +621,38 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Fixed
 
+- **apply が FRR の watchdog 再起動を乗り越え、
+  半端な投入で終わらなくなりました**（agent、
+  パッチ145、Phase 6 第13弾発見 F44）：第13弾の
+  IKEv2 トンネル apply が、watchdog で殺された
+  FRR を systemd が再起動している窓に当たり
+  （ディストロ unit の1分 watchdog。本配備は
+  watchdog 値を設定していません）、vtysh が
+  `failed to connect to any daemons` を返して
+  apply が502になりました。VPP トンネルは投入済み、
+  DIA 経路は残ったままという半端な状態でした。
+  再起動後は linux-cp 経路も、成功した apply を
+  1回挟んでも VPP FIB に戻らず、2回目でようやく
+  戻りました。agent は何も変更する前に FRR が
+  応答することを確認し（apply と同じ vtysh 接続
+  経路での zebra 読み取り）、その「到達不能」
+  結果だけを、事前確認・撤回・apply・write の
+  各呼び出しで、watchdog 期間＋再起動を覆う
+  有限予算内で再試行します。予算を使い切れば
+  何も投入せず名指しで失敗します。FRR apply の
+  後は VPP FIB を読み戻し、plan の静的経路が
+  すべて解決済みエントリとして有限待ち内に
+  現れなければ名指しで失敗し、次の sync が
+  FRR 設定全体を再投入します。13e のトンネル
+  トラフィック不達は別発見 F45 として記録します
+  （SA 成立、ESP カウンタ増加、復号パケットが
+  gre0 で drop）。agent のトンネル形状・NAT44／
+  VXLAN 形式・AF-XDP offset 配置はいずれも
+  ローカルのピン留め VPP 鏡像プローブを通過した
+  ため、推測による修正は含めず、第14弾に診断
+  キャプチャ一覧を持ち越します。実機再検証は
+  第14弾で、P6-13e は FAIL のまま、合格記録は
+  ありません。
 - **AF-XDP QoS 有効化で NAT44 のセッション生成が
   黒穴化しなくなりました**（reflexion-lannat
   プラグイン、パッチ144、Phase 6 第13弾発見

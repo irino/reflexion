@@ -841,7 +841,7 @@ const FRR_NAME_PREFIX: &str = "flexiwan";
 /// where the receive route on the LAN NAT loopback
 /// stays the only path. The name stays inside the
 /// kernel's 15-byte interface-name limit.
-const LAN_NAT_DUMMY: &str = "fw-lannat0";
+pub(crate) const LAN_NAT_DUMMY: &str = "fw-lannat0";
 
 /// The most mapped addresses one LAN NAT prefix may
 /// expand to for NAT44 identity mappings (F33): the

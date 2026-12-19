@@ -358,6 +358,11 @@ pub struct FakeRunner {
     pub calls: Vec<(Vec<String>, Option<String>)>,
     fail_on: Vec<String>,
     responses: Vec<(String, CmdOutput)>,
+    /// Calls whose joined argv contains the needle fail
+    /// with the detail for the first `count` attempts,
+    /// then succeed (finding F44: a daemon that comes
+    /// back inside the retry budget).
+    fail_first: Vec<(String, usize, String)>,
 }
 
 impl FakeRunner {
@@ -377,6 +382,15 @@ impl FakeRunner {
     /// Adds a failure needle (see [`FakeRunner::failing`]).
     pub fn add_failure(&mut self, needle: &str) {
         self.fail_on.push(needle.to_string());
+    }
+
+    /// Fails calls whose joined argv contains `needle`
+    /// with `detail` for the first `count` attempts,
+    /// then lets them succeed (builder form).
+    pub fn failing_first(mut self, needle: &str, count: usize, detail: &str) -> Self {
+        self.fail_first
+            .push((needle.to_string(), count, detail.to_string()));
+        self
     }
 
     /// Answers calls whose joined argv contains `needle`
@@ -401,6 +415,12 @@ impl CommandRunner for FakeRunner {
         let owned: Vec<String> = argv.iter().map(|arg| arg.to_string()).collect();
         let joined = owned.join(" ");
         self.calls.push((owned, _stdin.map(str::to_string)));
+        for (needle, remaining, detail) in &mut self.fail_first {
+            if *remaining > 0 && joined.contains(needle.as_str()) {
+                *remaining -= 1;
+                return Ok(CmdOutput::failed(detail.clone()));
+            }
+        }
         if let Some(needle) = self.fail_on.iter().find(|n| joined.contains(n.as_str())) {
             return Ok(CmdOutput::failed(format!(
                 "fake failure injected for `{needle}`"
@@ -412,6 +432,26 @@ impl CommandRunner for FakeRunner {
             .find(|(needle, _)| joined.contains(needle.as_str()))
         {
             return Ok(output.clone());
+        }
+        if joined.contains("show ip fib ") || joined.contains("show ip6 fib ") {
+            // The deployed shape (F44 readback): the
+            // queried prefix's entry with a resolved
+            // attached nexthop, as the pinned VPP
+            // renders a linux-cp-synced route. A test
+            // for the missing-route shape overrides
+            // this with `respond`.
+            let prefix = joined.rsplit(' ').next().unwrap_or_default();
+            return Ok(CmdOutput {
+                stdout: format!(
+                    "{prefix} fib:0 index:11 locks:2\n  \
+                     lcp-rt-dynamic refs:1 src-flags:added,contributing,active,\n    \
+                     path-list:[17] locks:2 flags:shared, uPRF-list:11 len:1 itfs:[1, ]\n      \
+                     path:[19] pl-index:17 ip4 weight=1 pref=0 attached-nexthop:  \
+                     oper-flags:resolved,\n"
+                ),
+                stderr: String::new(),
+                success: true,
+            });
         }
         if joined.contains("show crypto engines") {
             // The deployed shape (F42): the synchronous
@@ -2729,6 +2769,30 @@ pub struct TargetConfig {
     /// The sysfs net class root kernel counter reads
     /// (F7) and inventory probes use.
     pub sys_class_net: PathBuf,
+    /// How long a vtysh invocation that answers
+    /// `failed to connect to any daemons` is retried
+    /// before the apply fails by name (finding F44):
+    /// the distro FRR unit's watchdog (1min, not set by
+    /// this deployment) SIGABRTs a hung zebra and
+    /// systemd restarts it, and an apply landing in
+    /// that window must ride out the restart instead
+    /// of leaving the tunnel half-installed behind a
+    /// 502. The budget covers the watchdog period
+    /// plus a restart; it is not a general vtysh
+    /// timeout — other failures stay immediate.
+    pub frr_unavailable_budget: std::time::Duration,
+    /// Delay between F44 vtysh retries.
+    pub frr_retry_interval: std::time::Duration,
+    /// How long the post-apply FIB readback waits for
+    /// the plan's static routes to appear in the VPP
+    /// FIB through linux-cp before failing by name
+    /// (finding F44): after an FRR restart the routes
+    /// returned only by the second apply, so a single
+    /// apply returning success proved nothing about
+    /// the FIB.
+    pub fib_converge_budget: std::time::Duration,
+    /// Delay between FIB readback polls.
+    pub fib_poll_interval: std::time::Duration,
     /// The `nmcli` binary (AG-11): invoked only when a
     /// plan designates NetworkManager bring-up for a
     /// kernel-owned LTE/WiFi interface (or a recorded
@@ -2757,6 +2821,10 @@ impl Default for TargetConfig {
             af_xdp_interfaces: Vec::new(),
             sys_class_net: PathBuf::from("/sys/class/net"),
             nmcli: PathBuf::from("nmcli"),
+            frr_unavailable_budget: std::time::Duration::from_secs(90),
+            frr_retry_interval: std::time::Duration::from_secs(2),
+            fib_converge_budget: std::time::Duration::from_secs(30),
+            fib_poll_interval: std::time::Duration::from_secs(1),
         }
     }
 }
@@ -4312,6 +4380,33 @@ pub fn negate_frr(lines: &[String]) -> Result<Vec<Vec<String>>, String> {
     }
     groups.reverse();
     Ok(groups)
+}
+
+/// Whether a vtysh outcome is the FRR daemons being
+/// unreachable — the exact message tranche 13 observed
+/// while systemd restarted a watchdog-killed FRR
+/// (`Exiting: failed to connect to any daemons.`, on
+/// both the apply and the retract invocation). This is
+/// the only vtysh failure the F44 retry rides out;
+/// every other failure is a configuration or daemon
+/// error and stays immediate and loud.
+fn frr_unavailable(text: &str) -> bool {
+    text.to_ascii_lowercase()
+        .contains("failed to connect to any daemons")
+}
+
+/// Whether a `show ip fib <prefix>` rendering carries
+/// the prefix as a resolved forwarding entry, in the
+/// pinned VPP's shape (probed locally, and tranche
+/// 13's diag evidence): the entry line
+/// `<prefix> fib:0 index:N` plus an attached nexthop.
+/// The absent shape renders the covering default entry
+/// instead — including for `0.0.0.0/0` itself, whose
+/// drop entry has no attached nexthop — so the prefix
+/// line alone never proves the route synced.
+fn fib_entry_present(output: &str, prefix: &str) -> bool {
+    let entry = format!("{prefix} fib:");
+    output.lines().any(|line| line.starts_with(&entry)) && output.contains("attached-nexthop")
 }
 
 /// Whether a failed FRR retraction group is the absent
@@ -5889,10 +5984,151 @@ impl RealTarget {
             argv.push("-c");
             argv.push(command);
         }
-        let output = self.run(&argv)?;
+        let output = self.frr_daemon_run(&argv)?;
         Self::check(&output, "vtysh apply")?;
-        let output = self.run(&[&vtysh, "-c", "write"])?;
+        let output = self.frr_daemon_run(&[&vtysh, "-c", "write"])?;
         Self::check(&output, "vtysh write")
+    }
+
+    /// Runs one daemon-facing vtysh invocation, riding
+    /// out the FRR-unavailable window (finding F44):
+    /// tranche 13's tunnel apply landed while systemd
+    /// restarted a watchdog-killed FRR, vtysh answered
+    /// `failed to connect to any daemons`, and the
+    /// apply 502'd with the VPP tunnel already
+    /// installed and the DIA route still in place —
+    /// half-installed until a later apply happened to
+    /// land after FRR stabilised. That exact outcome
+    /// is retried within
+    /// [`TargetConfig::frr_unavailable_budget`]; the
+    /// invocation is idempotent configuration, so a
+    /// retry after a partial daemon-side application
+    /// converges instead of duplicating. Every other
+    /// outcome returns immediately — a configuration
+    /// error must not be retried into a timeout.
+    fn frr_daemon_run(&mut self, argv: &[&str]) -> Result<CmdOutput, String> {
+        let deadline = std::time::Instant::now() + self.cfg.frr_unavailable_budget;
+        loop {
+            let output = self.run(argv)?;
+            if output.success || !frr_unavailable(&format!("{} {}", output.stdout, output.stderr)) {
+                return Ok(output);
+            }
+            if std::time::Instant::now() >= deadline {
+                return Ok(output);
+            }
+            eprintln!(
+                "reflexion-agent: FRR is unavailable ({}); retrying vtysh \
+                 within the F44 budget",
+                output.stderr.trim()
+            );
+            std::thread::sleep(self.cfg.frr_retry_interval);
+        }
+    }
+
+    /// The F44 pre-flight: when this apply will retract
+    /// or apply FRR lines, prove the daemons answer
+    /// before anything is mutated, riding out a
+    /// watchdog restart inside the same budget. The
+    /// probe is a zebra read (`show ip route summary`)
+    /// through the same vtysh connect path the apply
+    /// itself uses. Exhausting the budget fails by
+    /// name with nothing applied — the tranche-13
+    /// shape was the opposite order (VPP tunnel
+    /// installed, then the vtysh failure), which left
+    /// the tunnel half-installed behind the 502. A
+    /// daemon that dies after the pre-flight is still
+    /// covered: the retract/apply/write invocations
+    /// retry through [`Self::frr_daemon_run`], and the
+    /// file record only advances on full success, so
+    /// the next sync re-converges the whole plan.
+    fn frr_preflight(&mut self, retract: &EdgePlan, apply_frr: &[String]) -> Result<(), String> {
+        if self.plane != ControlPlane::Frr
+            || (retract.frr_config.is_empty() && apply_frr.is_empty())
+        {
+            return Ok(());
+        }
+        let vtysh = self.cfg.vtysh.display().to_string();
+        let output = self.frr_daemon_run(&[&vtysh, "-c", "show ip route summary"])?;
+        if output.success {
+            return Ok(());
+        }
+        Err(format!(
+            "FRR is unavailable (vtysh probe failed: {} {}); nothing applied \
+             (finding F44: the routing daemon is restarting or hung; \
+             re-apply once it answers)",
+            output.stdout.trim(),
+            output.stderr.trim()
+        ))
+    }
+
+    /// The F44 linux-cp readback: after the FRR apply,
+    /// every static route the plan carries must be
+    /// present in the VPP FIB as a resolved entry,
+    /// waited for within
+    /// [`TargetConfig::fib_converge_budget`]. Tranche
+    /// 13: after the FRR watchdog restart the DIA
+    /// route was absent from the FIB, an apply returned
+    /// 200 with ping still failing, and only the second
+    /// apply (or elapsed time) brought the route back —
+    /// a successful apply proved nothing about the
+    /// linux-cp sync hop. The route pre-flight already
+    /// proved each nexthop resolves through a dataplane
+    /// interface, so a route still absent after the
+    /// budget is a sync failure, not a legitimately
+    /// inactive route: it fails by name, the file
+    /// record does not advance, and the next sync
+    /// (escalated to a full replacement) re-asserts the
+    /// whole FRR configuration. The LAN NAT
+    /// advertisement routes are excluded: their FRR
+    /// form is a dummy-device route whose VPP form is
+    /// the CLI `via rx-ip4` route (F27/F33), not a
+    /// linux-cp sync of the FRR line. Kernel/cradle
+    /// plans have no VPP FIB to read back.
+    fn fib_readback(&mut self, plan: &EdgePlan) -> Result<(), String> {
+        if self.plane != ControlPlane::Frr || !plan.dataplane.uses_vpp() {
+            return Ok(());
+        }
+        let prefixes: Vec<String> = plan_static_routes(plan)
+            .into_iter()
+            .filter(|(prefix, _, interface)| {
+                !prefix.is_empty()
+                    && interface.as_deref() != Some("Null0")
+                    && interface.as_deref() != Some(crate::edge::LAN_NAT_DUMMY)
+            })
+            .map(|(prefix, _, _)| prefix)
+            .collect();
+        if prefixes.is_empty() {
+            return Ok(());
+        }
+        let socket = self.cfg.vpp_cli_socket.display().to_string();
+        let vppctl = self.cfg.vppctl.display().to_string();
+        let deadline = std::time::Instant::now() + self.cfg.fib_converge_budget;
+        loop {
+            let mut missing: Vec<String> = Vec::new();
+            for prefix in &prefixes {
+                let show = if prefix.contains(':') {
+                    format!("show ip6 fib {prefix}")
+                } else {
+                    format!("show ip fib {prefix}")
+                };
+                let output = self.run(&[&vppctl, "-s", &socket, &show])?;
+                if !output.success || !fib_entry_present(&output.stdout, prefix) {
+                    missing.push(prefix.clone());
+                }
+            }
+            if missing.is_empty() {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(format!(
+                    "linux-cp route sync did not converge: static route(s) {} \
+                     absent from the VPP FIB after the FRR apply (finding F44; \
+                     the next sync re-asserts the full FRR configuration)",
+                    missing.join(", ")
+                ));
+            }
+            std::thread::sleep(self.cfg.fib_poll_interval);
+        }
     }
 
     /// Applies the resulting FRR lines (full or delta
@@ -5988,7 +6224,7 @@ impl RealTarget {
                     argv.push("-c");
                     argv.push(command);
                 }
-                let output = self.run(&argv)?;
+                let output = self.frr_daemon_run(&argv)?;
                 if output.success {
                     return Ok(true);
                 }
@@ -6010,7 +6246,7 @@ impl RealTarget {
             }
         }
         if applied_any {
-            let output = self.run(&[&vtysh, "-c", "write"])?;
+            let output = self.frr_daemon_run(&[&vtysh, "-c", "write"])?;
             if let Err(err) = Self::check(&output, "vtysh write") {
                 errors.push(err);
             }
@@ -7494,6 +7730,12 @@ impl RealTarget {
         // VPP FIB. Ansible renders
         // `linux-cp { lcp-sync }` into startup.conf;
         // this heals a VPP started without it.
+        // F44 pre-flight: prove FRR answers (riding out
+        // a watchdog restart) before anything mutates,
+        // so an unavailable routing daemon fails by name
+        // with nothing applied instead of leaving the
+        // VPP side half-installed behind a 502.
+        self.frr_preflight(&retract, &apply_frr)?;
         self.lcp_sync_on(plan)?;
         // Retraction first, routing before devices (F5):
         // a route whose nexthop device is about to be
@@ -7704,6 +7946,11 @@ impl RealTarget {
             }
             self.exec_frr_apply(&apply_frr)?;
         }
+        // F44 readback: the plan's static routes must
+        // actually reach the VPP FIB through linux-cp;
+        // a 200 without them was tranche 13's silent
+        // blackhole after the FRR restart.
+        self.fib_readback(plan)?;
         self.exec_host_config(&plan.host_config)?;
         self.refresh_names_from_dump();
         // The file record moves LAST: it is the engine's
@@ -8550,6 +8797,13 @@ mod tests {
         TargetConfig {
             state_dir: dir.to_path_buf(),
             host_config_path: dir.join("dhcpd.conf"),
+            // F44 budgets at test scale: the retry and
+            // readback loops must never wait out the
+            // production budgets in a unit test.
+            frr_unavailable_budget: std::time::Duration::from_millis(60),
+            frr_retry_interval: std::time::Duration::from_millis(10),
+            fib_converge_budget: std::time::Duration::from_millis(60),
+            fib_poll_interval: std::time::Duration::from_millis(10),
             ..TargetConfig::default()
         }
     }
@@ -9573,18 +9827,21 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
             .into_iter()
             .filter(|(argv, _)| argv[0] == "vtysh")
             .collect();
-        assert_eq!(calls.len(), 3, "{calls:?}");
-        let validate = calls[0].0.join(" ");
+        assert_eq!(calls.len(), 4, "{calls:?}");
+        // The F44 pre-flight probe precedes everything:
+        // FRR must answer before anything mutates.
+        assert_eq!(calls[0].0.join(" "), "vtysh -c show ip route summary");
+        let validate = calls[1].0.join(" ");
         assert!(
             validate.contains("-C") && validate.contains("frr-staging.conf"),
             "{validate}"
         );
-        let apply = calls[1].0.join(" ");
+        let apply = calls[2].0.join(" ");
         assert!(apply.contains("configure terminal"), "{apply}");
         assert!(apply.contains("ospf router-id 1.1.1.1"), "{apply}");
         assert!(apply.contains("ip route 10.0.0.0/8 192.0.2.1"), "{apply}");
         assert!(!apply.contains(" ! "), "{apply}");
-        assert_eq!(calls[2].0.join(" "), "vtysh -c write");
+        assert_eq!(calls[3].0.join(" "), "vtysh -c write");
     }
 
     #[test]
@@ -9602,15 +9859,147 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
             ..Default::default()
         };
         assert!(target.apply_full(&plan).is_err());
-        assert_eq!(
-            runner
-                .calls()
+        let vtysh: Vec<_> = runner
+            .calls()
+            .into_iter()
+            .filter(|(argv, _)| argv[0] == "vtysh")
+            .collect();
+        // The F44 read-only probe and the offline
+        // validation ran; no configuration invocation
+        // ever touched the daemon.
+        assert_eq!(vtysh.len(), 2, "{vtysh:?}");
+        assert!(
+            vtysh
                 .iter()
-                .filter(|(argv, _)| argv[0] == "vtysh")
-                .count(),
-            1,
-            "only the validation ran; the daemon was never touched"
+                .all(|(argv, _)| !argv.join(" ").contains("configure terminal")),
+            "{vtysh:?}"
         );
+    }
+
+    #[test]
+    fn frr_unavailable_and_fib_entry_classifiers_match_observed_shapes() {
+        // F44: the exact tranche-13 vtysh message, and
+        // only that message, is the retryable outcome.
+        assert!(frr_unavailable(
+            "Exiting: failed to connect to any daemons."
+        ));
+        assert!(!frr_unavailable("% Unknown command[4]: ip route"));
+        assert!(!frr_unavailable(""));
+        // The pinned VPP FIB shapes (probed): a synced
+        // route carries an attached nexthop; the absent
+        // shape renders the covering drop default.
+        let present = "192.168.60.0/24 fib:0 index:25 locks:2\n  \
+            lcp-rt-dynamic refs:1 src-flags:added,contributing,active,\n      \
+            path:[54] pl-index:38 ip4 weight=1 pref=20 attached-nexthop:  \
+            oper-flags:resolved,\n        10.10.1.2 p6-wan-a/1\n";
+        assert!(fib_entry_present(present, "192.168.60.0/24"));
+        let absent = "0.0.0.0/0 fib:0 index:0 locks:2\n  \
+            default-route refs:1 entry-flags:drop,\n      \
+            path:[0] pl-index:0 ip4 weight=1 pref=0 special:  cfg-flags:drop,\n        \
+            [@0]: dpo-drop ip4\n";
+        assert!(!fib_entry_present(absent, "192.168.60.0/24"));
+        assert!(!fib_entry_present(absent, "0.0.0.0/0"));
+    }
+
+    #[test]
+    fn frr_restart_window_is_ridden_out_and_apply_converges() {
+        // F44 tranche-13 shape: vtysh answers
+        // `failed to connect to any daemons` while FRR
+        // restarts, then answers. The pre-flight rides
+        // the window out and the apply converges in one
+        // sync instead of 502ing half-installed.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner(Arc::new(Mutex::new(FakeRunner::new().failing_first(
+            "show ip route summary",
+            3,
+            "Exiting: failed to connect to any daemons.",
+        ))));
+        let mut cfg = cfg_for(dir.path());
+        cfg.frr_unavailable_budget = std::time::Duration::from_secs(5);
+        let mut target = make_target_with_cfg(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::VppDpdk,
+            cfg,
+        );
+        let plan = EdgePlan {
+            frr_config: vec!["ip route 192.168.60.0/24 10.10.1.2 vpp0".to_string()],
+            ..Default::default()
+        };
+        target.apply_full(&plan).unwrap();
+        assert_eq!(runner.calls_matching("show ip route summary"), 4);
+        // Second apply (daemon stable) is a no-op
+        // success: idempotence after the restart.
+        target.apply_full(&plan).unwrap();
+    }
+
+    #[test]
+    fn frr_unavailable_past_budget_fails_named_with_nothing_applied() {
+        // F44: FRR never comes back inside the budget.
+        // The apply fails by name at the pre-flight and
+        // no VPP CLI line runs — nothing half-installs.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner(Arc::new(Mutex::new(FakeRunner::new().failing_first(
+            "show ip route summary",
+            usize::MAX,
+            "Exiting: failed to connect to any daemons.",
+        ))));
+        let mut target = make_target(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::VppDpdk,
+        );
+        let plan = EdgePlan {
+            vpp_cli: vec!["create loopback interface instance 7".to_string()],
+            frr_config: vec!["ip route 192.168.60.0/24 10.10.1.2 vpp0".to_string()],
+            ..Default::default()
+        };
+        let err = target.apply_full(&plan).unwrap_err();
+        assert!(err.contains("FRR is unavailable"), "{err}");
+        assert!(err.contains("nothing applied"), "{err}");
+        assert!(err.contains("F44"), "{err}");
+        assert_eq!(
+            runner.calls_matching("create loopback"),
+            0,
+            "no VPP state was programmed"
+        );
+        assert_eq!(runner.calls_matching("configure terminal"), 0);
+    }
+
+    #[test]
+    fn fib_readback_fails_named_when_linux_cp_route_never_syncs() {
+        // F44 tranche-13 diag shape: the FRR apply
+        // succeeds but the static route never reaches
+        // the VPP FIB. The apply must not return
+        // success over the blackhole.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = FakeRunner::new().respond(
+            "show ip fib 192.168.60.0/24",
+            CmdOutput {
+                stdout: "0.0.0.0/0 fib:0 index:0 locks:2\n  \
+                    default-route refs:1 entry-flags:drop,\n        \
+                    [@0]: dpo-drop ip4\n"
+                    .to_string(),
+                stderr: String::new(),
+                success: true,
+            },
+        );
+        let mut target = make_target(
+            dir.path(),
+            boxed(runner),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::VppDpdk,
+        );
+        let plan = EdgePlan {
+            frr_config: vec!["ip route 192.168.60.0/24 10.10.1.2 vpp0".to_string()],
+            ..Default::default()
+        };
+        let err = target.apply_full(&plan).unwrap_err();
+        assert!(err.contains("linux-cp route sync"), "{err}");
+        assert!(err.contains("192.168.60.0/24"), "{err}");
+        assert!(err.contains("F44"), "{err}");
     }
 
     #[test]

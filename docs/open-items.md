@@ -1207,6 +1207,69 @@ where rules do). ED-02a.2 stays partial (P6-07b
 re-validation and P6-13e outstanding), count
 stays 21 parents.
 
+Patch 145 (2026-12-19) fixes tranche-13 finding
+F44 in code, live re-validation pending tranche
+14, no pass recorded, and records the 13e
+tunnel-traffic failure as separate finding F45.
+F44: attempts 1-2 of the tunnel apply 502'd with
+`vtysh apply failed: failed to connect to any
+daemons` (attempt 2 on the DIA-route retraction)
+while systemd restarted a watchdog-killed FRR
+(1-minute watchdog; the Edge Ansible sets no
+watchdog value — the distro unit's — and no
+drop-in is added, since raising it would only mask
+a genuine hang; the agent resilience below is the
+fix). The VPP tunnel was already installed, so the
+state was half-applied; the forward ping/iperf
+that appeared to pass in attempts 1-2 in fact rode
+the un-retracted DIA route, not the tunnel. After
+the restart the linux-cp DIA route stayed out of
+the VPP FIB through one 200 apply and returned by
+the second. Fix: an FRR pre-flight (zebra read
+through the vtysh connect path) before any
+mutation, bounded retry of exactly the observed
+unavailable outcome on pre-flight/retract/apply/
+write (90s budget, covering watchdog plus
+restart; other vtysh failures stay immediate),
+named failure with nothing applied on exhaustion,
+and a post-apply FIB readback — every plan static
+route must appear in the VPP FIB as a resolved
+entry within 30s or the apply fails by name and
+the next sync re-asserts the full FRR
+configuration (LAN NAT dummy-device advertisement
+routes excluded; their VPP form is the CLI route).
+FIB shapes probed on the pinned 27.02 (absent
+renders the covering drop default, including for
+0.0.0.0/0). F45: attempt 3 (FRR stable, apply
+200x2, profile correct, SA up, ESP encrypt/decrypt
+rising, crypto error 0, retract clean) still had
+tunnel traffic unreachable both directions, with
+decrypted packets dropping at gre0 (drops and ip4
+counts equal to the decrypt count) — not explained
+by F44, since the DIA route was retracted and the
+tunnel route installed by then. Local pinned-VPP
+mirror probes pass: the agent tunnel shape
+(loop0 BVI + GRE TEB in the routing bridge,
+transport loop1 BVI + VXLAN, IKEv2 profile with
+transport-address traffic selectors) VPP-to-VPP,
+with NAT44 in/out plus the VXLAN identity mapping,
+and with AF-XDP offset placement simulated on LAN
+and WAN ingress; client traffic both directions,
+source untranslated, no NAT session. A wrong
+inner destination MAC reproduces a gre0 drop
+(`l2-flood` BVI L3 mac mismatch), which makes the
+linux-cp tap MAC versus loop0 BVI MAC ARP form a
+named suspect, unproven. No speculative fix;
+tranche 14 captures, before any traffic: tap and
+loop0/loop1 MACs, peer ARP entry for 10.100.0.4,
+`show l2fib verbose`, `show ip fib` for the tunnel
+prefix and 10.100.0.5/32, full `show errors`
+(BVI mismatch / gre / esp lines), `show interface`
+gre0/loop0/loop1, peer fwg1 capture with MACs, and
+a memif/WAN-ingress trace of one reverse packet.
+ED-02a.2 stays partial (P6-07b re-validation and
+13e/F45 outstanding), count stays 21 parents.
+
 ---
 
 ## Backend
