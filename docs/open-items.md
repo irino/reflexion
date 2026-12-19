@@ -1357,6 +1357,51 @@ ED-02a.2 remains partial with only P6-13e
 outstanding after the tranche-14 reflection,
 count stays 21 parents.
 
+Patch 148 (2026-12-19) reflects the Phase 6
+tranche 14 results (2026-12-19, single-VM netns
+variant: P6-07b and P6-13e live re-validation of
+the patch-144/145 fixes) into ED-02 and the
+compatibility matrix, exactly as judged. P6-07b
+(AF-XDP QoS) PASSed: with QoS enabled, new ping
+crossed NAT44 3/3 and iperf flowed, DSCP reached
+the wire (EF tos 0xb8, AF11 0x28, unclassified
+0x0), ECN was preserved (0x02 -> 0xba), no bad
+checksums, skip-17 classify hits and marked
+counters rose, the policing distinction held
+(reverse low 10.4 vs high 70.1 Mbit/s, recovering
+to 479 Mbit/s after retract), the arc order
+sv-reassembly -> policer-classify -> dscp-mark ->
+nat-pre was read back, and repeated qos-on was
+idempotent with qos-off retract and re-apply
+clean -- the F43 fix is confirmed live. Reverse
+NAT44 inbound-initiated ICMP loss is recorded
+outside the pass criteria. P6-13e (VPP ikev2,
+AF-XDP) FAILed as F45: the F44 leg confirmed the
+fix live (tunnel apply immediately after an FRR
+restart converged 200x2 with no 502, DIA and
+tunnel routes in the FIB -- a sub-result, not a
+leg pass), the SA came up, ESP encrypt/decrypt
+rose (35/33) with crypto engine error 0, and
+retract was clean with DIA recovery, but tunnel
+traffic stayed unreachable in both directions.
+The F45 drop point is proven: the decrypted inner
+GRE (protocol 47, destination 10.101.0.4) all
+dropped at `ip4-local` unknown protocol, decrypt
+count exactly equal to drop count, trace
+af_xdp-input -> vxlan4-input -> esp4-decrypt-tun
+ending before gre0, the ARP reply on the same
+path so 10.100.0.5 never resolved. The mechanism
+(tunnel-mode decrypt delivers the inner packet on
+the IP4-disabled protected GRE) and its fix
+landed in code in patch 147; live re-validation
+is tranche 15 and no 13e pass is recorded.
+ED-02a.1 remains partial with only P6-13b
+(certificate form, not run -- credential
+provisioning unimplemented, a maintainer
+decision) outstanding; ED-02a.2 remains partial
+with only P6-13e outstanding; no parent closes,
+count stays 21 parents.
+
 ---
 
 ## Backend

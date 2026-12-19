@@ -55,6 +55,29 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Changed
 
+- **Phase 6 tranche 14 results reflected** (patch 148,
+  open item ED-02): documentation only. The register and
+  the compatibility matrix now record the tranche 14
+  P6-07b/P6-13e live re-validation (2026-12-19,
+  single-VM netns variant) exactly as judged. P6-07b
+  AF-XDP QoS PASSed (F43 confirmed fixed live: DSCP
+  EF/AF11 on the wire, ECN preserved, bad checksum 0,
+  skip-17 classify hits, policing distinction, arc order
+  sv-reassembly -> policer-classify -> dscp-mark ->
+  nat-pre read back, retract/re-apply clean; reverse
+  NAT44 inbound-initiated ICMP loss recorded outside
+  the pass criteria). P6-13e VPP ikev2 FAILed as F45
+  (the F44 FRR-restart race confirmed fixed live as a
+  sub-result, SA up, ESP counters rising, crypto error
+  0, retract clean, but tunnel traffic unreachable both
+  directions -- decrypted inner GRE dropped at ip4-local
+  unknown protocol, decrypt count equal to drop count;
+  mechanism proven and fixed in code in patch 147, live
+  re-validation pending tranche 15, no 13e pass
+  recorded). ED-02a.1 stays partial with only P6-13b
+  (certificate, maintainer decision) outstanding,
+  ED-02a.2 stays partial with only P6-13e outstanding,
+  no parent closes, count stays 21 parents.
 - **Phase 6 tranche 13 results reflected** (patch 146,
   open item ED-02): documentation only. The register and
   the compatibility matrix now record the tranche 13
