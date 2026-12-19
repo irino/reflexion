@@ -2738,6 +2738,23 @@ impl Translator {
                     "create gre tunnel src {} dst {} teb",
                     gre_delete.0, gre_delete.1
                 ));
+                // F45: a tunnel-mode peer (strongSwan, the
+                // kernel plane's xfrm) sends ESP whose inner
+                // packet is the GRE packet itself; VPP
+                // decrypt delivers it as received on the
+                // protected interface, and with IP4 disabled
+                // on the bridge-member GRE it drops at
+                // ip4-not-enabled (counted as ip4-local
+                // unknown protocol). Borrowing the transport
+                // loopback's address (unnumbered) enables
+                // IP4 on the GRE so the inner packet reaches
+                // the GRE handler; probed on both VPP pins,
+                // idempotent on re-apply, and the GRE delete
+                // subsumes it on retract. A VPP peer's
+                // transport-mode delivery is unaffected.
+                self.vpp_cli.push(format!(
+                    "set interface unnumbered {gre_name} use {transport_loop}"
+                ));
                 // The verb precedes the interface in the
                 // pinned syntax (`ipsec tunnel protect add
                 // <if> sa-in .. sa-out ..`); the verb-less
@@ -2808,6 +2825,14 @@ impl Translator {
                 self.vpp_cli.push(format!(
                     "create gre tunnel src {} dst {} teb",
                     gre_delete.0, gre_delete.1
+                ));
+                // F45: same unnumbered IP4 enable as PSK
+                // mode above — a tunnel-mode peer's inner
+                // GRE packet is delivered on the protected
+                // GRE after ESP decrypt and drops at
+                // ip4-not-enabled without it.
+                self.vpp_cli.push(format!(
+                    "set interface unnumbered {gre_name} use {transport_loop}"
                 ));
                 self.vpp_cli
                     .push(format!("set interface state {gre_name} up"));
@@ -9479,6 +9504,11 @@ mod tests {
                 "ipsec sa add 100 spi 1020 esp crypto-alg aes-cbc-128 crypto-key 1020aa794f574265564551694d653768 integ-alg sha1-96 integ-key 1020ff4b55523947594d6d3547666b45764e6a58",
                 "ipsec sa add 101 spi 2010 esp crypto-alg aes-cbc-128 crypto-key 2010aa794f574265564551694d653768 integ-alg sha1-96 integ-key 2010ff4b55523947594d6d3547666b45764e6a58",
                 "create gre tunnel src 10.101.0.7 dst 10.101.0.6 teb",
+                // F45: IP4 enabled on the protected GRE
+                // (unnumbered, borrowing loop1) or a
+                // tunnel-mode peer's decrypted inner GRE
+                // drops at ip4-not-enabled.
+                "set interface unnumbered gre0 use loop1",
                 "ipsec tunnel protect add gre0 sa-in 100 sa-out 101",
                 "set interface state gre0 up",
                 "set interface l2 bridge loop0 1 bvi",
@@ -9623,6 +9653,12 @@ mod tests {
         assert!(plan
             .vpp_cli
             .contains(&"create gre tunnel src 10.101.0.7 dst 10.101.0.6 teb".to_string()));
+        // F45: the protected GRE borrows the transport
+        // loopback's address so IP4 is enabled on it for a
+        // tunnel-mode peer's decrypted inner GRE packet.
+        assert!(plan
+            .vpp_cli
+            .contains(&"set interface unnumbered gre0 use loop1".to_string()));
         assert!(!plan.vpp_cli.iter().any(|line| line.starts_with("ipsec")));
         assert_eq!(
             plan.vpp_api,

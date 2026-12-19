@@ -686,6 +686,33 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **Tunnel-mode ESP inner GRE no longer drops at
+  the protected GRE** (agent, patch 147, Phase 6
+  finding F45): with a tunnel-mode peer (strongSwan,
+  or the kernel plane's xfrm), the ESP inner packet
+  is the GRE packet itself, and VPP decrypt delivers
+  it as received on the protected `gre<N>`; that
+  interface is a bridge member with IP4 disabled, so
+  the packet dropped at `ip4-not-enabled` (counted
+  as `ip4-local` unknown protocol, decrypt count
+  equal to drop count in tranche 14) before the GRE
+  handler. A VPP peer negotiates transport-mode
+  delivery, which is why the VPP-to-VPP mirror probe
+  passed. The agent now renders
+  `set interface unnumbered gre<N> use loop<M>`
+  (borrowing the transport loopback's address) in
+  both the PSK static-SA and IKEv2 tunnel
+  constructions, enabling IP4 on the protected GRE;
+  retraction needs no line of its own (the GRE
+  delete subsumes it, probe-verified). Local
+  pinned-VPP probe (27.02): VXLAN-wrapped
+  tunnel-mode ESP inner GRE delivered to the LAN,
+  outbound encryption, transport-loopback ARP/IKE
+  unaffected, VPP-to-VPP mirror still passing; the
+  CLI form, idempotent re-apply and delete
+  subsumption were probed on both pins
+  (26.06/27.02). Live re-validation is tranche 15;
+  P6-13e stays FAIL until then, no pass recorded.
 - **Apply rides out an FRR watchdog restart instead
   of half-installing** (agent, patch 145, Phase 6
   tranche-13 finding F44): tranche 13's IKEv2 tunnel

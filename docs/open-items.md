@@ -1313,6 +1313,50 @@ outstanding; ED-02a.2 remains partial (P6-07b
 and P6-13e outstanding); no parent closes, count
 stays 21 parents.
 
+Patch 147 (2026-12-19) fixes F45 in code. The
+tranche-14 captures (reflected in patch 148)
+proved the drop point: the decrypted inner GRE
+(protocol 47, destination the transport address)
+dropped at `ip4-local` unknown protocol, decrypt
+count exactly equal to drop count, the ARP reply
+on the same path, so the tunnel peer address
+never resolved. A local pinned-VPP probe
+reproduced the exact counter signature with a
+static tunnel-mode SA: ESP decrypt delivers the
+inner packet as received on the protected
+`gre<N>`, which is a bridge member with IP4
+disabled, so it drops at `ip4-not-enabled`
+(counted as `ip4-local` unknown protocol) before
+the GRE handler -- plain GRE and VXLAN-wrapped
+GRE deliver, and a VPP peer negotiates
+transport-mode delivery, which is why the
+VPP-to-VPP mirror probes passed while the
+strongSwan peer (and, by the same shape, the
+kernel plane's xfrm tunnel-mode peer) failed.
+The fix renders `set interface unnumbered
+gre<N> use loop<M>` (borrowing the transport
+loopback's address) in both the PSK static-SA
+and IKEv2 tunnel constructions -- the audit of
+the same surface found exactly those two
+protected-GRE forms; the kernel plane is
+unaffected. Probe-proved on the pinned 27.02:
+VXLAN-wrapped tunnel-mode ESP inner GRE
+delivered to the LAN, outbound encryption
+captured, transport-loopback ARP reply and IKE
+UDP delivery unaffected, VPP-to-VPP mirror still
+passing with the line present; the CLI form,
+idempotent re-apply and GRE-delete subsumption
+(no retraction line of its own; the retraction
+matcher gained the arm) were probed on both
+pins, 26.06 and 27.02. Assigning the transport
+address itself to the GRE was probed and does
+not work. Live re-validation is tranche 15
+(P6-13e from clean state, tunnel traffic both
+directions); no leg pass is recorded here,
+ED-02a.2 remains partial with only P6-13e
+outstanding after the tranche-14 reflection,
+count stays 21 parents.
+
 ---
 
 ## Backend

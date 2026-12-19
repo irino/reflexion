@@ -645,6 +645,32 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Fixed
 
+- **tunnel-mode ESP の内側 GRE が保護 GRE で
+  落ちなくなりました**（agent、パッチ147、Phase 6
+  発見 F45）：tunnel-mode 対向（strongSwan、カーネル
+  プレーンの xfrm）では ESP の内側パケットは GRE
+  パケットそのもので、VPP の復号はそれを保護
+  `gre<N>` で受信したものとして配送します。その
+  インタフェースは IP4 無効のブリッジメンバーの
+  ため、パケットは GRE ハンドラに届く前に
+  `ip4-not-enabled` で落ちていました（第14弾では
+  `ip4-local` 未知プロトコルとして計数され、復号数
+  と drop 数が一致）。VPP 対向は transport-mode
+  配送を交渉するため、VPP 対 VPP 鏡像プローブは
+  通過していました。agent は PSK 静的 SA と IKEv2
+  の両トンネル構築で
+  `set interface unnumbered gre<N> use loop<M>`
+  （transport loopback のアドレス借用）を描画し、
+  保護 GRE で IP4 を有効化します。撤回行は不要です
+  （GRE 削除が包含することをプローブ確認済み）。
+  ローカルのピン留め VPP プローブ（27.02）：
+  VXLAN 内 tunnel-mode ESP の内側 GRE が LAN へ
+  配送され、送信暗号化も動作し、transport
+  loopback の ARP／IKE に影響なく、VPP 対 VPP
+  鏡像も引き続き通過。CLI 形式・再適用の冪等性・
+  削除包含は両ピン（26.06／27.02）で確認済み。
+  実機再検証は第15弾で、それまで P6-13e は不合格
+  のまま、合格は記録しません。
 - **apply が FRR の watchdog 再起動を乗り越え、
   半端な投入で終わらなくなりました**（agent、
   パッチ145、Phase 6 第13弾発見 F44）：第13弾の

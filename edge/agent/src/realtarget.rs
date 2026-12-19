@@ -5496,6 +5496,11 @@ impl RealTarget {
                 | ["set", "interface", "mtu", ..]
                 | ["set", "interface", "tcp-mss-clamp", ..]
                 | ["set", "interface", "l2", ..]
+                // F45: the protected GRE's unnumbered
+                // IP4 enable leaves with the GRE delete
+                // (probe-verified on both VPP pins; there
+                // is no `unnumbered .. del` form).
+                | ["set", "interface", "unnumbered", ..]
                 | ["set", "interface", "span", _, "disable"]
                 | ["ikev2", "profile", "set", _, "anti-replay-window", _]
                 | ["set", "ikev2", "profile", ..]
@@ -9271,6 +9276,9 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
             "create loopback interface instance 1",
             "ipsec sa add 100 spi 1020 esp crypto-alg aes-cbc-128 crypto-key aa integr-alg sha1-96 integr-key bb",
             "create gre tunnel src 10.101.0.7 dst 10.101.0.6 teb",
+            // F45: the unnumbered IP4 enable leaves with
+            // the GRE delete; no retraction of its own.
+            "set interface unnumbered gre0 use loop1",
             "ipsec tunnel protect gre0 sa-in 100 sa-out 101",
             "set interface state gre0 up",
             "set interface l2 bridge gre0 1",
