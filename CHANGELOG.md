@@ -852,6 +852,36 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **Multilink convergence no longer reports success
+  against an empty fwabf plugin after a VPP restart**
+  (agent, patch 159, open items ML-01/ED-02b; F19
+  audit item (a), high severity, maintainer decision
+  2026-12-21 option (i)): before diffing, convergence
+  reconciles the recorded links/policies against the
+  plugin's policy/label dumps (both families); on
+  missing or mismatched objects it logs by name,
+  tears down what the dump shows present, invalidates
+  the recorded state (label IDs kept stable, policy-ID
+  counter never rewound, recorded ACLs deliberately
+  not deleted) and re-injects the desired state in
+  full. A matching dump keeps applies idempotent
+  no-ops, and a device without multilink still never
+  touches the plugin. The same-shape audit also fixed
+  the quality monitor's hysteresis-only feed — values
+  are re-fed unconditionally every 60 probe ticks, so
+  a plugin-side quality reset cannot leave a link
+  reading perfect quality indefinitely — and recorded
+  the cradle steering loop and application
+  install-skip instances with severity in the design
+  note (`docs/edge/phase5/phase5-multilink-dump-reconcile.md`).
+  Verified by fake-transport tests with plugin dump
+  semantics (simulated empty plugin, partial loss,
+  unrecorded objects, idempotent matching dump,
+  retraction after restart); live re-validation is
+  pending tranche 19 with the P6-08b/c multilink
+  traffic legs, no pass claimed, count stays 21
+  parents.
+
 - **TTL-1 control traffic to the WAN address is
   delivered locally on VPP planes** (plugin + agent,
   patch 154, Phase 6 tranche 17 finding F48): tranche

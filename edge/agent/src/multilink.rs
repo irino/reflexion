@@ -26,6 +26,26 @@
 //! - a link whose label set changed is re-programmed
 //!   after releasing the old set's references.
 //!
+//! Before diffing, convergence reconciles the recorded
+//! state against the plugin's own dumps (maintainer
+//! decision 2026-12-21, option (i); design
+//! `docs/edge/phase5/phase5-multilink-dump-reconcile.md`):
+//! the recorded policy IDs must be exactly the dumped
+//! policy IDs (both families), and every recorded link's
+//! labels must appear in the matching family's label
+//! dump on the recorded interface, with no unknown or
+//! extra label/interface pairs. A mismatch — the shape a
+//! VPP restart under a running agent leaves, plugin
+//! empty while the record claims links and policies —
+//! invalidates the recorded links/policies/attachments
+//! and ACL/policy indexes and re-injects the desired
+//! state in full, under fresh policy IDs (the monotonic
+//! counter is kept, never rewound) and the same label
+//! IDs (the registry's allocations are kept; only its
+//! reference counts are rebuilt). Without this check the
+//! diff against the record reports success against an
+//! empty plugin.
+//!
 //! On any transport error the in-memory state is rolled
 //! back to the snapshot taken at the start of the apply,
 //! so the persisted state never claims objects the
@@ -145,6 +165,46 @@ impl LabelRegistry {
         let mut names: Vec<String> = self.ids.keys().cloned().collect();
         names.sort();
         names
+    }
+
+    /// Zeroes every reference count while keeping the
+    /// name → ID allocations and the vacant pool: the
+    /// dump-reconcile invalidation step. The recorded
+    /// links/policies that held the references are being
+    /// discarded and the desired state re-injected, which
+    /// re-acquires each label it still uses under its
+    /// existing ID (label IDs stay stable across the
+    /// re-inject, so a surviving plugin object's label
+    /// references still name the same labels); labels the
+    /// re-injected state does not use are freed by
+    /// [`LabelRegistry::prune_unreferenced`] once the
+    /// converge succeeds.
+    pub fn reset_refcounts_preserving_ids(&mut self) {
+        for count in self.refcounts.values_mut() {
+            *count = 0;
+        }
+    }
+
+    /// Frees every allocation whose reference count is
+    /// zero (the residue of
+    /// [`LabelRegistry::reset_refcounts_preserving_ids`]
+    /// for labels the re-injected state dropped). Freed
+    /// IDs return to the front of the vacant pool in
+    /// sorted-name order, so the most recently freed —
+    /// the last name in sorted order — is reused first,
+    /// matching [`LabelRegistry::release`]'s discipline.
+    pub fn prune_unreferenced(&mut self) {
+        let dead: Vec<String> = self
+            .names()
+            .into_iter()
+            .filter(|name| self.refcount(name) == 0)
+            .collect();
+        for name in dead {
+            self.refcounts.remove(&name);
+            if let Some(id) = self.ids.remove(&name) {
+                self.vacant.insert(0, id);
+            }
+        }
     }
 }
 
@@ -838,6 +898,13 @@ impl MultilinkTarget {
             return Ok(());
         }
         let indexes = self.index_map()?;
+        // Dump-reconcile pre-check (design
+        // phase5-multilink-dump-reconcile): never diff
+        // against a record the plugin's own dumps
+        // contradict. On mismatch the record is
+        // invalidated here and the steps below re-inject
+        // the desired state in full.
+        let invalidated = self.reconcile_recorded(&indexes)?;
         let resolve = |name: &str| -> Result<u32, String> {
             indexes
                 .get(name)
@@ -995,7 +1062,273 @@ impl MultilinkTarget {
                 }
             }
         }
+        if invalidated {
+            // Labels the re-injected state did not
+            // re-acquire are freed only now, on success:
+            // a failed converge rolls the whole record
+            // back to the pre-apply snapshot, allocations
+            // included.
+            self.state.registry.prune_unreferenced();
+        }
         Ok(())
+    }
+
+    /// The dump-reconcile pre-check: compares the
+    /// recorded links/policies against the plugin's
+    /// policy and label dumps (both families) and, on
+    /// any mismatch, tears down what the dump shows
+    /// still present, invalidates the recorded state,
+    /// and returns `true` so the caller re-injects the
+    /// desired state in full. Returns `false` — having
+    /// issued no mutating call — when the dump matches
+    /// the record, and when nothing is recorded (a fresh
+    /// device has no record that could lie; the F6
+    /// no-plugin-touch rule for the empty/empty case is
+    /// handled by the caller before this runs).
+    ///
+    /// What the dump can and cannot prove (design
+    /// phase5-multilink-dump-reconcile): the policy dump
+    /// enumerates exactly the programmed policy IDs, and
+    /// the label dump enumerates, per family, every
+    /// label with counters or links plus the interfaces
+    /// its links sit on. Attachments, ACL indexes, group
+    /// contents and quality overrides are not in either
+    /// dump, so policy presence is their proxy: a VPP
+    /// restart drops all of them together with the
+    /// policy itself, which the dump does show. A label
+    /// referenced only by policy groups (no link) may be
+    /// absent from the label dump until it has counters,
+    /// so only recorded *links* create label
+    /// expectations. The binary-API label dump caps the
+    /// interface list at 16 entries; at the cap the
+    /// check degrades to label presence rather than
+    /// risking a false mismatch (and a full re-inject)
+    /// on every apply.
+    fn reconcile_recorded(&mut self, indexes: &HashMap<String, u32>) -> Result<bool, String> {
+        if self.state.links.is_empty() && self.state.policies.is_empty() {
+            return Ok(false);
+        }
+        let dumped_policies: HashSet<u32> = self
+            .transport
+            .dump_policies()?
+            .into_iter()
+            .chain(self.transport.dump_policies6()?)
+            .map(|(policy_id, _)| policy_id)
+            .collect();
+        // (is_ipv6, label_id) -> dumped interface indexes.
+        let mut dumped_labels: HashMap<(bool, u8), Vec<u32>> = HashMap::new();
+        for (v6, rows) in [
+            (false, self.transport.dump_labels()?),
+            (true, self.transport.dump_labels6()?),
+        ] {
+            for row in rows {
+                dumped_labels
+                    .entry((v6, row.label_id))
+                    .or_default()
+                    .extend(row.sw_if_indexes);
+            }
+        }
+        let mut reasons: Vec<String> = Vec::new();
+        let recorded_policies: HashSet<u32> = self
+            .state
+            .policies
+            .values()
+            .map(|policy| policy.policy_id)
+            .collect();
+        let mut missing: Vec<u32> = recorded_policies
+            .difference(&dumped_policies)
+            .copied()
+            .collect();
+        missing.sort_unstable();
+        if !missing.is_empty() {
+            reasons.push(format!(
+                "recorded policies {missing:?} are absent from the plugin dump"
+            ));
+        }
+        let mut extra: Vec<u32> = dumped_policies
+            .difference(&recorded_policies)
+            .copied()
+            .collect();
+        extra.sort_unstable();
+        if !extra.is_empty() {
+            reasons.push(format!("plugin dump holds unrecorded policies {extra:?}"));
+        }
+        // Expected label -> interfaces, per family, from
+        // the recorded links. A recorded link whose
+        // interface is not in the dataplane cannot be
+        // verified and counts as a mismatch: after a VPP
+        // restart interfaces are recreated (possibly
+        // under new indexes) before the next apply, and
+        // a link the desired state drops is retracted
+        // against the invalidated record just the same,
+        // at the cost of one full re-inject.
+        let mut expected: HashMap<(bool, u8), HashSet<u32>> = HashMap::new();
+        let mut link_keys: Vec<&String> = self.state.links.keys().collect();
+        link_keys.sort();
+        for key in link_keys {
+            let link = &self.state.links[key];
+            let Some(index) = indexes.get(&link.if_name) else {
+                reasons.push(format!(
+                    "recorded link {key} interface {} is not in the dataplane",
+                    link.if_name
+                ));
+                continue;
+            };
+            let v6 = parse_ip(&link.next_hop).is_ipv6();
+            for name in &link.labels {
+                match self.state.registry.id_of(name) {
+                    Some(label_id) => {
+                        expected.entry((v6, label_id)).or_default().insert(*index);
+                    }
+                    None => reasons.push(format!(
+                        "recorded link {key} label {name} has no registry allocation"
+                    )),
+                }
+            }
+        }
+        // The binary-API dump truncates each label's
+        // interface list at 16 (the plugin's fixed
+        // array); at the cap, subset/extra checks would
+        // false-positive, so only presence is checked.
+        const DUMP_IF_CAP: usize = 16;
+        let mut expected_keys: Vec<&(bool, u8)> = expected.keys().collect();
+        expected_keys.sort();
+        for key in expected_keys {
+            let want = &expected[key];
+            match dumped_labels.get(key) {
+                None => reasons.push(format!(
+                    "recorded {} label {} is absent from the plugin dump",
+                    if key.0 { "ipv6" } else { "ipv4" },
+                    key.1
+                )),
+                Some(got) if got.len() < DUMP_IF_CAP && !want.iter().all(|i| got.contains(i)) => {
+                    reasons.push(format!(
+                        "recorded {} label {} is not on interfaces {want:?} in the plugin dump (dumped {got:?})",
+                        if key.0 { "ipv6" } else { "ipv4" },
+                        key.1
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+        let mut dumped_keys: Vec<&(bool, u8)> = dumped_labels.keys().collect();
+        dumped_keys.sort();
+        for key in dumped_keys {
+            let got = &dumped_labels[key];
+            if got.is_empty() {
+                // Counters-only residue: the plugin keeps
+                // a label's counters after its last link
+                // is deleted, so an interface-less row
+                // proves nothing either way.
+                continue;
+            }
+            if self.state.registry.name_of(key.1).is_none() {
+                reasons.push(format!(
+                    "plugin dump holds unrecorded {} label {} on interfaces {got:?}",
+                    if key.0 { "ipv6" } else { "ipv4" },
+                    key.1
+                ));
+                continue;
+            }
+            let want = expected.get(key);
+            if got.len() < DUMP_IF_CAP
+                && got
+                    .iter()
+                    .any(|i| want.is_none_or(|want| !want.contains(i)))
+            {
+                reasons.push(format!(
+                    "plugin dump holds {} label {} on unrecorded interfaces {got:?}",
+                    if key.0 { "ipv6" } else { "ipv4" },
+                    key.1
+                ));
+            }
+        }
+        if reasons.is_empty() {
+            return Ok(false);
+        }
+        eprintln!(
+            "reflexion-agent: multilink recorded state does not match the fwabf plugin dump ({}); invalidating the recorded state and re-injecting in full (VPP restart under a running agent?)",
+            reasons.join("; ")
+        );
+        // Tear down what the dump shows still present,
+        // so the re-inject does not leave a stale policy
+        // attached beside its replacement. Deleting a
+        // policy drops its attachments in the plugin, so
+        // no detach pass is needed (and the recorded
+        // attach sets may be exactly what is wrong).
+        let mut present: Vec<u32> = dumped_policies.into_iter().collect();
+        present.sort_unstable();
+        for policy_id in present {
+            self.transport.policy_del(policy_id)?;
+        }
+        // Recorded links the dump still shows (every
+        // label on the recorded interface) are deleted
+        // explicitly: a link the desired state no longer
+        // carries would otherwise survive the re-inject
+        // and keep steering. A link the dump does not
+        // show is already gone — deleting it would error
+        // ("no such link") — and a link with no labels
+        // cannot be shown either way, so its delete is
+        // attempted and a failure is logged by name
+        // rather than failing the recovery.
+        let recorded_links: Vec<AppliedLink> = self.state.links.values().cloned().collect();
+        for link in &recorded_links {
+            let Some(index) = indexes.get(&link.if_name) else {
+                continue;
+            };
+            let v6 = parse_ip(&link.next_hop).is_ipv6();
+            let shown = !link.labels.is_empty()
+                && link.labels.iter().all(|name| {
+                    self.state.registry.id_of(name).is_some_and(|label_id| {
+                        dumped_labels
+                            .get(&(v6, label_id))
+                            .is_some_and(|got| got.contains(index))
+                    })
+                });
+            if shown {
+                self.transport.link_del(&LinkSpec {
+                    sw_if_index: *index,
+                    next_hop: parse_ip(&link.next_hop),
+                    label_ids: link
+                        .labels
+                        .iter()
+                        .filter_map(|name| self.state.registry.id_of(name))
+                        .collect(),
+                })?;
+            } else if link.labels.is_empty() {
+                if let Err(err) = self.transport.link_del(&LinkSpec {
+                    sw_if_index: *index,
+                    next_hop: parse_ip(&link.next_hop),
+                    label_ids: Vec::new(),
+                }) {
+                    eprintln!(
+                        "reflexion-agent: multilink dump-reconcile: deleting unlabelled recorded link on {} failed ({err}); continuing with the re-inject",
+                        link.if_name
+                    );
+                }
+            }
+        }
+        // Invalidate the record. Deliberately kept: the
+        // label allocations (IDs stay stable; counts are
+        // rebuilt by the re-inject and pruned after),
+        // `next_policy_id` (monotonic, never rewound, so
+        // a re-injected policy can never collide with a
+        // survivor the dump somehow did not show), and
+        // the interface inventory / registered names
+        // (agent records, not plugin state). Deliberately
+        // NOT deleted: the recorded ACLs — after a VPP
+        // restart a recorded ACL index may have been
+        // reallocated to an unrelated ACL earlier in this
+        // same apply, and deleting it would break that
+        // feature; a surviving multilink ACL is orphaned
+        // (memory only, unattached once its policy is
+        // deleted) and the re-inject creates fresh ACLs.
+        self.state.links.clear();
+        self.state.policies.clear();
+        self.state.rule_by_acl.clear();
+        self.state.rule_by_policy.clear();
+        self.state.registry.reset_refcounts_preserving_ids();
+        Ok(true)
     }
 
     /// Deletes one recorded policy: detach everywhere,
@@ -1431,7 +1764,21 @@ mod tests {
     }
 
     /// A scripted transport: records every call and
-    /// serves canned dumps.
+    /// maintains the plugin's dump-visible state with
+    /// the real plugin's semantics (dump-reconcile
+    /// tests): `policy_add`/`policy_del` maintain the
+    /// policy dump rows of both families (the plugin
+    /// enumerates its programmed policy ID set for
+    /// each), and `link_add`/`link_del` maintain the
+    /// label dump rows of the link's family (a label
+    /// row exists while a link carries it or it has
+    /// counters; deleting the last link leaves the
+    /// counters-only row, interfaces empty, as the
+    /// plugin does). Tests may still stage dump rows
+    /// directly (stats tests), and
+    /// [`FakeTransport::simulate_vpp_restart`] empties
+    /// the dump-visible state the way a VPP restart
+    /// under a running agent does.
     struct FakeTransport {
         calls: Vec<String>,
         interfaces: Vec<(u32, String)>,
@@ -1466,6 +1813,26 @@ mod tests {
     }
 
     impl FakeTransport {
+        /// Empties every dump-visible object, as a VPP
+        /// restart does to the fwabf plugin while the
+        /// agent (and its recorded state) keeps running.
+        /// Interfaces survive (recreated by the rest of
+        /// the apply before multilink converges).
+        fn simulate_vpp_restart(&mut self) {
+            self.policies.clear();
+            self.policies6.clear();
+            self.labels.clear();
+            self.labels6.clear();
+        }
+
+        fn label_rows(&mut self, v6: bool) -> &mut Vec<LabelCounters> {
+            if v6 {
+                &mut self.labels6
+            } else {
+                &mut self.labels
+            }
+        }
+
         fn check(&self, what: &str) -> Result<(), crate::fwabf::FwabfError> {
             if self.fail_on.as_deref() == Some(what) {
                 return Err(crate::fwabf::FwabfError::Cli(format!("boom on {what}")));
@@ -1477,19 +1844,69 @@ mod tests {
     impl FwabfTransport for FakeTransport {
         fn link_add(&mut self, link: &LinkSpec) -> Result<(), crate::fwabf::FwabfError> {
             self.calls.push(format!("link_add {:?}", link.label_ids));
-            self.check("link_add")
+            self.check("link_add")?;
+            let rows = self.label_rows(link.next_hop.is_ipv6());
+            for label_id in &link.label_ids {
+                match rows.iter_mut().find(|row| row.label_id == *label_id) {
+                    Some(row) => {
+                        if !row.sw_if_indexes.contains(&link.sw_if_index) {
+                            row.sw_if_indexes.push(link.sw_if_index);
+                        }
+                    }
+                    None => rows.push(LabelCounters {
+                        label_id: *label_id,
+                        sw_if_indexes: vec![link.sw_if_index],
+                        ..Default::default()
+                    }),
+                }
+            }
+            Ok(())
         }
         fn link_del(&mut self, link: &LinkSpec) -> Result<(), crate::fwabf::FwabfError> {
             self.calls.push(format!("link_del {:?}", link.label_ids));
-            self.check("link_del")
+            self.check("link_del")?;
+            // The plugin keeps the label's counters after
+            // its last link goes: the row stays, its
+            // interface list empties.
+            let rows = self.label_rows(link.next_hop.is_ipv6());
+            for row in rows.iter_mut() {
+                if link.label_ids.contains(&row.label_id) {
+                    row.sw_if_indexes.retain(|index| *index != link.sw_if_index);
+                }
+            }
+            Ok(())
         }
         fn policy_add(&mut self, policy: &PolicySpec) -> Result<(), crate::fwabf::FwabfError> {
             self.calls.push(format!("policy_add {}", policy.policy_id));
-            self.check("policy_add")
+            self.check("policy_add")?;
+            for rows in [&mut self.policies, &mut self.policies6] {
+                if !rows.iter().any(|(id, _)| *id == policy.policy_id) {
+                    rows.push((policy.policy_id, PolicyCounters::default()));
+                }
+            }
+            // The plugin creates label counter rows for a
+            // policy's group labels in both families.
+            for group in &policy.groups {
+                for label_id in &group.label_ids {
+                    for v6 in [false, true] {
+                        let rows = self.label_rows(v6);
+                        if !rows.iter().any(|row| row.label_id == *label_id) {
+                            rows.push(LabelCounters {
+                                label_id: *label_id,
+                                ..Default::default()
+                            });
+                        }
+                    }
+                }
+            }
+            Ok(())
         }
         fn policy_del(&mut self, policy_id: u32) -> Result<(), crate::fwabf::FwabfError> {
             self.calls.push(format!("policy_del {policy_id}"));
-            self.check("policy_del")
+            self.check("policy_del")?;
+            self.policies.retain(|(id, _)| *id != policy_id);
+            self.policies6.retain(|(id, _)| *id != policy_id);
+            Ok(())
         }
         fn attach_add(
             &mut self,
@@ -2093,5 +2510,200 @@ mod tests {
         let calls = shared.calls();
         let reset_at = calls.iter().position(|c| c == "reset_policy 1").unwrap();
         assert!(calls[..reset_at].iter().all(|c| !c.starts_with("reset_")));
+    }
+    fn ml_plan() -> EdgePlan {
+        plan_with(
+            vec![LINK_LINE, ACL_LINE, POLICY_LINE],
+            vec!["lcp create loop1 host-if lan"],
+        )
+    }
+
+    fn ml_target() -> (SharedTransport, tempfile::TempDir, MultilinkTarget) {
+        let transport = SharedTransport::default();
+        transport.0.lock().unwrap().interfaces = vec![(1, "loop0".into()), (2, "loop1".into())];
+        let shared = transport.clone();
+        let (dir, target) = target(transport);
+        (shared, dir, target)
+    }
+
+    #[test]
+    fn dump_reconcile_reinjects_after_a_vpp_restart() {
+        // The high-severity shape: VPP restarts under a
+        // running agent, the fwabf plugin comes back
+        // empty, and the recorded state still claims the
+        // link and policy. The next apply of the SAME
+        // plan must re-inject in full instead of diffing
+        // against the record and reporting success.
+        let (shared, _dir, mut target) = ml_target();
+        let plan = ml_plan();
+        target.apply_full(&plan).unwrap();
+        let gold_id = target.state().registry.id_of("gold").unwrap();
+        assert_eq!(target.state().policies["r1"].policy_id, 1);
+
+        shared.0.lock().unwrap().simulate_vpp_restart();
+        let before = shared.calls().len();
+        target.apply_full(&plan).unwrap();
+        let calls = &shared.calls()[before..];
+        // Full re-inject: link, fresh ACL, policy under a
+        // FRESH policy ID (the monotonic counter is never
+        // rewound), attachment.
+        assert!(calls.iter().any(|c| c.starts_with("link_add")), "{calls:?}");
+        assert!(
+            calls.iter().any(|c| c.starts_with("create_acl")),
+            "{calls:?}"
+        );
+        assert!(calls.contains(&"policy_add 2".to_string()), "{calls:?}");
+        assert!(calls.contains(&"attach_add 2 2".to_string()), "{calls:?}");
+        // No delete of the vanished objects is attempted.
+        assert!(!calls.iter().any(|c| c.contains("_del")), "{calls:?}");
+        let state = target.state();
+        assert_eq!(state.policies["r1"].policy_id, 2);
+        assert_eq!(state.policies["r1"].attached, vec!["loop1".to_string()]);
+        // Label IDs are stable across the re-inject and
+        // the reference counts are rebuilt, not doubled.
+        assert_eq!(state.registry.id_of("gold"), Some(gold_id));
+        assert_eq!(state.registry.refcount("gold"), 2);
+        assert_eq!(state.registry.refcount("hq"), 1);
+        assert_eq!(state.rule_by_policy.get(&2), Some(&"r1".to_string()));
+        assert!(!state.rule_by_policy.contains_key(&1));
+        // And the apply after that is a no-op again: the
+        // dump now matches the record.
+        let before = shared.calls().len();
+        target.apply_full(&plan).unwrap();
+        assert_eq!(shared.calls().len(), before, "{:?}", shared.calls());
+    }
+
+    #[test]
+    fn dump_reconcile_is_idempotent_when_the_dump_matches() {
+        let (shared, _dir, mut target) = ml_target();
+        let plan = ml_plan();
+        target.apply_full(&plan).unwrap();
+        let before = shared.calls().len();
+        let dumps_before = shared.0.lock().unwrap().dump_calls;
+        target.apply_full(&plan).unwrap();
+        // The pre-check dumps, but issues no mutating
+        // call and keeps the recorded IDs.
+        assert!(shared.0.lock().unwrap().dump_calls > dumps_before);
+        assert_eq!(shared.calls().len(), before, "{:?}", shared.calls());
+        assert_eq!(target.state().policies["r1"].policy_id, 1);
+    }
+
+    #[test]
+    fn dump_reconcile_handles_partial_loss() {
+        // Policy present, link gone (partial plugin
+        // state): mismatch, the surviving policy is torn
+        // down, and the desired state is re-injected.
+        let (shared, _dir, mut target) = ml_target();
+        let plan = ml_plan();
+        target.apply_full(&plan).unwrap();
+        shared.0.lock().unwrap().labels.clear();
+        shared.0.lock().unwrap().labels6.clear();
+        let before = shared.calls().len();
+        target.apply_full(&plan).unwrap();
+        let calls = &shared.calls()[before..];
+        assert!(calls.contains(&"policy_del 1".to_string()), "{calls:?}");
+        assert!(calls.contains(&"policy_add 2".to_string()), "{calls:?}");
+        assert!(calls.iter().any(|c| c.starts_with("link_add")), "{calls:?}");
+        assert_eq!(target.state().policies["r1"].policy_id, 2);
+
+        // Link present, policy gone: the surviving link
+        // is deleted explicitly before the re-inject, so
+        // no stale link is left steering.
+        let (shared, _dir, mut target) = ml_target();
+        target.apply_full(&plan).unwrap();
+        shared.0.lock().unwrap().policies.clear();
+        shared.0.lock().unwrap().policies6.clear();
+        let before = shared.calls().len();
+        target.apply_full(&plan).unwrap();
+        let calls = &shared.calls()[before..];
+        assert!(calls.iter().any(|c| c.starts_with("link_del")), "{calls:?}");
+        assert!(calls.contains(&"policy_add 2".to_string()), "{calls:?}");
+        assert_eq!(target.state().registry.refcount("gold"), 2);
+    }
+
+    #[test]
+    fn dump_reconcile_removes_unrecorded_plugin_objects() {
+        // An unrecorded policy in the dump (agent state
+        // lost, plugin kept its objects, or a stale
+        // survivor): mismatch, it is deleted, and the
+        // desired state is re-injected under a fresh ID
+        // that cannot collide with it.
+        let (shared, _dir, mut target) = ml_target();
+        let plan = ml_plan();
+        target.apply_full(&plan).unwrap();
+        shared
+            .0
+            .lock()
+            .unwrap()
+            .policies
+            .push((99, PolicyCounters::default()));
+        let before = shared.calls().len();
+        target.apply_full(&plan).unwrap();
+        let calls = &shared.calls()[before..];
+        assert!(calls.contains(&"policy_del 99".to_string()), "{calls:?}");
+        assert!(calls.contains(&"policy_del 1".to_string()), "{calls:?}");
+        assert!(calls.contains(&"policy_add 2".to_string()), "{calls:?}");
+        assert!(
+            !shared
+                .0
+                .lock()
+                .unwrap()
+                .policies
+                .iter()
+                .any(|(id, _)| *id == 99),
+            "unrecorded policy survived"
+        );
+    }
+
+    #[test]
+    fn dump_reconcile_retracts_cleanly_after_a_vpp_restart() {
+        // Desired state empty, record non-empty, plugin
+        // empty: convergence succeeds by invalidation,
+        // without deleting objects that do not exist,
+        // and every label allocation is pruned.
+        let (shared, _dir, mut target) = ml_target();
+        target.apply_full(&ml_plan()).unwrap();
+        shared.0.lock().unwrap().simulate_vpp_restart();
+        let before = shared.calls().len();
+        target.apply_full(&EdgePlan::default()).unwrap();
+        let calls = &shared.calls()[before..];
+        assert!(calls.is_empty(), "{calls:?}");
+        let state = target.state();
+        assert!(state.links.is_empty() && state.policies.is_empty());
+        assert!(
+            state.registry.names().is_empty(),
+            "{:?}",
+            state.registry.names()
+        );
+        assert!(state.rule_by_acl.is_empty() && state.rule_by_policy.is_empty());
+        // The policy-ID counter is not rewound even by a
+        // full retraction.
+        assert_eq!(state.next_policy_id, 2);
+    }
+
+    #[test]
+    fn dump_reconcile_prunes_labels_the_reinject_drops() {
+        // After a restart the plan also changed: the
+        // re-injected state no longer uses `hq`, whose
+        // allocation is pruned (not leaked at refcount
+        // zero), while `gold` keeps its ID.
+        let (shared, _dir, mut target) = ml_target();
+        target.apply_full(&ml_plan()).unwrap();
+        let gold_id = target.state().registry.id_of("gold").unwrap();
+        let hq_id = target.state().registry.id_of("hq").unwrap();
+        shared.0.lock().unwrap().simulate_vpp_restart();
+        let policy = "multilink policy rule r1 priority 10 acl ml-r1 fallback by-destination order priority attach lan-rx override-default-route false class default groups priority:gold";
+        target
+            .apply_full(&plan_with(
+                vec![LINK_LINE, ACL_LINE, policy],
+                vec!["lcp create loop1 host-if lan"],
+            ))
+            .unwrap();
+        let state = target.state();
+        assert_eq!(state.registry.id_of("gold"), Some(gold_id));
+        assert_eq!(state.registry.id_of("hq"), None);
+        // The freed ID is the next one reused.
+        let mut registry = state.registry.clone();
+        assert_eq!(registry.acquire("bronze").unwrap(), hq_id);
     }
 }

@@ -27,7 +27,15 @@
 //!   link's first cycle** — an un-probed interface reads as
 //!   perfect quality (all zeros) to ml-core, so a link that
 //!   was never fed would silently win every quality
-//!   selection.
+//!   selection — **and re-fed unconditionally every
+//!   [`REFEED_TICKS`] ticks**: the hysteresis record is
+//!   agent-side, so a VPP restart under a running agent
+//!   resets the plugin's quality values to perfect while
+//!   the tracker believes its last feed still stands, and
+//!   without the periodic re-feed nothing would correct
+//!   that until the measured values happened to cross a
+//!   hysteresis threshold (the dump-reconcile audit,
+//!   design `phase5-multilink-dump-reconcile`).
 //!
 //! Probe targets come from the persisted
 //! [`MultilinkState::links`]: a tunnel link (`tunnel-<id>`
@@ -136,6 +144,16 @@ pub const HYSTERESIS_LOSS_PTS: f64 = 1.0;
 /// Feed trigger: RTT moved at least this many
 /// milliseconds (the original's `HYSTERESIS_DELAY`).
 pub const HYSTERESIS_DELAY_MS: f64 = 30.0;
+
+/// Unconditional re-feed interval, in probe ticks (one
+/// tick per second): bounds how long a dataplane-side
+/// quality reset (a VPP restart under a running agent)
+/// can leave the plugin reading perfect quality for a
+/// link whose measured values sit inside the hysteresis
+/// band. One `set_quality` per link per minute is
+/// negligible against the one-probe-per-second cost the
+/// monitor already pays.
+pub const REFEED_TICKS: u32 = 60;
 
 // ----------------------------------------------------------------
 // The probe seam.
@@ -504,6 +522,10 @@ struct LinkTracker {
     /// What was last fed; `None` until the first feed
     /// (which always happens — see the module doc).
     last_fed: Option<FedValues>,
+    /// Probe ticks recorded since the last successful
+    /// feed; drives the unconditional [`REFEED_TICKS`]
+    /// re-feed.
+    ticks_since_fed: u32,
 }
 
 impl LinkTracker {
@@ -515,6 +537,7 @@ impl LinkTracker {
             jitter_ms: 0.0,
             prev_rtt_ms: None,
             last_fed: None,
+            ticks_since_fed: 0,
         }
     }
 
@@ -523,6 +546,7 @@ impl LinkTracker {
     /// the EWMA or the jitter estimator (deviation 2 in
     /// the module doc).
     fn record(&mut self, outcome: Option<Duration>) {
+        self.ticks_since_fed = self.ticks_since_fed.saturating_add(1);
         self.window.push_back(outcome.is_some());
         while self.window.len() > self.window_size {
             self.window.pop_front();
@@ -567,7 +591,10 @@ impl LinkTracker {
     /// always on the first cycle, then on Δloss ≥
     /// [`HYSTERESIS_LOSS_PTS`] points or ΔRTT ≥
     /// [`HYSTERESIS_DELAY_MS`] ms against the last fed
-    /// (rounded) values. Returned rounded, as the
+    /// (rounded) values, and unconditionally once
+    /// [`REFEED_TICKS`] ticks have passed since the last
+    /// feed (the dataplane may have forgotten it — see
+    /// the module doc). Returned rounded, as the
     /// original fed them.
     fn feed_values(&self) -> Option<(f64, f64, f64)> {
         let (loss, delay, jitter) = self.quality();
@@ -581,6 +608,7 @@ impl LinkTracker {
             Some(last) => {
                 (current.loss - last.loss).abs() as f64 >= HYSTERESIS_LOSS_PTS
                     || (current.delay - last.delay).abs() as f64 >= HYSTERESIS_DELAY_MS
+                    || self.ticks_since_fed >= REFEED_TICKS
             }
         };
         feed.then_some((
@@ -593,6 +621,7 @@ impl LinkTracker {
     /// Marks `values` (as returned by
     /// [`LinkTracker::feed_values`]) as fed.
     fn mark_fed(&mut self, values: (f64, f64, f64)) {
+        self.ticks_since_fed = 0;
         self.last_fed = Some(FedValues {
             loss: values.0 as i64,
             delay: values.1 as i64,
@@ -1085,6 +1114,31 @@ mod tests {
         assert_eq!(values.0, 33.0);
         tracker.mark_fed(values);
         // Nothing changed since: no feed.
+        assert_eq!(tracker.feed_values(), None);
+    }
+
+    #[test]
+    fn feed_rule_refeeds_unconditionally_after_the_interval() {
+        // Dump-reconcile audit: the hysteresis record is
+        // agent-side, so a VPP restart resets the
+        // plugin's quality to perfect while the tracker
+        // believes its feed stands. Steady values inside
+        // the hysteresis band must still re-feed once
+        // REFEED_TICKS ticks pass, bounding the stale
+        // window; the re-feed restarts the interval.
+        let mut tracker = LinkTracker::new(TUNNEL_WINDOW);
+        tracker.record(Some(Duration::from_millis(100)));
+        let values = tracker.feed_values().expect("first feed");
+        tracker.mark_fed(values);
+        for _ in 1..REFEED_TICKS {
+            tracker.record(Some(Duration::from_millis(100)));
+            assert_eq!(tracker.feed_values(), None);
+        }
+        tracker.record(Some(Duration::from_millis(100)));
+        let values = tracker.feed_values().expect("periodic re-feed");
+        assert_eq!(values, (0.0, 100.0, 0.0));
+        tracker.mark_fed(values);
+        tracker.record(Some(Duration::from_millis(100)));
         assert_eq!(tracker.feed_values(), None);
     }
 

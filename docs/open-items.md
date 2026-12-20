@@ -1651,6 +1651,12 @@ closes, count stays 21 parents.
       quality re-selection, carrier-down failover, IPv6 steering, ECMP form, and the
       tunnel-link egress question (kernel tunnel device is not an eBPF port). Required
       since ED-08a/b are implemented; previously N/A while no steering form existed.
+    - Dump-reconcile note (patch 159): multilink convergence after a VPP restart
+      under a running agent is implemented (dump-verified invalidation and full
+      re-inject; design `docs/edge/phase5/phase5-multilink-dump-reconcile.md`).
+      Live re-validation is pending tranche 19 with the P6-08b/c traffic legs
+      (restart leg: apply without agent restart, counters move, re-apply
+      idempotent). No ED-02b sub-entry passes on this; ED-02b stays open.
   - ED-02c DPDK PMD binding: `dpdk_mode=vm-nic` (vfio-pci whitelist). The previous wording
     ("on a real/VM NIC") let either medium close it.
     - ED-02c.1 binding on VM (virtio) NICs, surviving reboot. **Partial** (P6-02a, tranche 2,
@@ -2241,7 +2247,24 @@ closes, count stays 21 parents.
   sysctl.d baselines, vfio bind oneshot) which
   holds at every VPP/host start. Same class, NOT
   fixed here, listed with severity for a dedicated
-  patch: (a) high — multilink convergence diffs
+  patch: (a) high — **code-fixed in patch 159**
+  (maintainer decision 2026-12-21, option (i)
+  dump-reconcile; design
+  `docs/edge/phase5/phase5-multilink-dump-reconcile.md`):
+  convergence now reconciles the recorded state
+  against the plugin policy/label dumps before
+  diffing and, on mismatch, invalidates the record
+  (label IDs kept, policy-ID counter never rewound,
+  recorded ACLs deliberately not deleted) and
+  re-injects in full under a named log line; the
+  same-shape audit also fixed the quality monitor's
+  hysteresis-only feed (unconditional re-feed every
+  60 ticks) and recorded cradle-steering-loop /
+  application install-skip instances with severity.
+  Live re-validation pending tranche 19 (VPP restart
+  under a running agent with the P6-08b/c multilink
+  legs); no pass claimed, count stays 21 parents.
+  Original finding: multilink convergence diffs
   against persisted recorded state (links,
   policies, attachments, label registry, policy
   ids, ACL indexes), so a VPP restart leaves the
@@ -2856,6 +2879,17 @@ closes, count stays 21 parents.
   vpp-af-xdp over veth alone; under the closure rule that
   passes ML-01a (minus ML-01c) and ML-01 stays open until
   ML-01b and ML-01c pass.
+- Dump-reconcile note (patch 159, maintainer decision
+  2026-12-21): the F19-audit high-severity item —
+  convergence reporting success against an empty fwabf
+  plugin after a VPP restart — is implemented as
+  dump-reconcile re-inject (option (i); design
+  `docs/edge/phase5/phase5-multilink-dump-reconcile.md`),
+  including the quality-monitor periodic re-feed from
+  the same-shape audit. Live re-validation pending
+  tranche 19 (P6-08b/c traffic legs plus the restart
+  leg); ML-01/ML-01a do not pass on this and the count
+  stays 21 parents.
 - Confidence: high.
 
 ### ML-04 — Plugin data path uses a single global mutex (recorded simplification)
