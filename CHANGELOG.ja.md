@@ -54,6 +54,34 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Changed
 
+- **Phase 6 第17弾結果の反映**（パッチ155、未決事項
+  ED-02／ED-14／AG-09）：文書のみ。登録簿と互換
+  マトリクスに第17弾の FRR 話題一式と trace 脚
+  （2026-12-20、単一 VM netns 版）を判定どおり記録
+  しました。P6-11a FRR kernel は PASS（IF-OSPF
+  のみで G1 実機確認、OSPF Full/DR・BGP
+  Established・プレフィックス交換、
+  `sendCommunity` 両形式読み戻しで G2 実機確認、
+  再配布対向可視性は補完脚で証明し gateway が対向
+  自身の形状は不インストール・機構推定の留保付き、
+  `get-bgp-status` 実データ・FRR 再起動なし収束・
+  2回目 apply 冪等・撤回クリーン）で、ED-02d.1／
+  ED-14a は単一 VM netns 範囲で合格です。P6-11b
+  FRR AF-XDP は FAIL F47/F48（F46 部品は実機確認し
+  BGP OpenSent・OSPF Exchange まで進展。tap MTU
+  9000 が保存1500と乖離して対向に DBD 拒否され、
+  対向 OPEN は bgpd に届かず——訂正として tap にも
+  到達しておらず記録の交錯 tcpdump 帰属は誤りで、
+  NAT44 TTL 1 time-exceeded がプローブ証明済み）。
+  P6-11d は PARTIAL（route-map 骨格と生成名を両
+  プレーンで保持し G3 実機確認、ACL 本体不在で
+  NO_MATCH）。P6-16a trace は PARTIAL（静穏窓で
+  無交通応答分離も `[]` ではなく、実 trace 返却・
+  武装解除確認）。F47＋11d ACL 本体＋16a 空リスト
+  形状はパッチ153、F48 はパッチ154でコード修正
+  済み、実機再検証は第18弾待ちで判定は格上げ
+  しません。ED-02・ED-14・AG-09 は開いたまま、
+  閉じた親はなく、件数は親21件で不変です。
 - **Phase 6 第16弾結果の反映**（パッチ152、未決事項
   ED-02／ED-14／AG-09）：文書のみ。登録簿と互換
   マトリクスに第16弾の FRR 話題一式と trace 脚

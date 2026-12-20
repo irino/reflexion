@@ -55,6 +55,37 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Changed
 
+- **Phase 6 tranche 17 results reflected** (patch 155,
+  open items ED-02/ED-14/AG-09): documentation only. The
+  register and the compatibility matrix now record the
+  tranche 17 FRR topical set and trace leg (2026-12-20,
+  single-VM netns variant) exactly as judged. P6-11a FRR
+  kernel PASS (interface-OSPF only, G1 confirmed; OSPF
+  Full/DR, BGP Established, prefix exchange,
+  `sendCommunity` both forms read back, G2 confirmed;
+  redistribution peer visibility proven by the
+  complementary leg, with the gateway-is-the-peer shape
+  not installing and its mechanism inferred; live
+  `get-bgp-status`, convergence without an FRR restart,
+  idempotent second apply, clean retract) -- ED-02d.1 /
+  ED-14a pass in the single-VM netns scope. P6-11b FRR
+  AF-XDP FAIL as F47/F48 (the F46 parts confirmed live,
+  progress to BGP OpenSent / OSPF Exchange; tap MTU 9000
+  against the saved 1500 rejected by the peer, and the
+  peer OPEN never reaching bgpd -- correction: it never
+  reached the tap, the record's interleaved-tcpdump
+  attribution was wrong, NAT44 TTL-1 time-exceeded
+  probe-proven). P6-11d name-prefix PARTIAL (route-map
+  skeleton and generated names retained on both planes,
+  G3 confirmed; ACL bodies absent, NO_MATCH journal).
+  P6-16a trace PARTIAL (quiet-window no-traffic response
+  separated but not `[]`; real trace rows, disarm
+  confirmed). F47 with the 11d ACL bodies and 16a
+  empty-list shape is code-fixed in patch 153 and F48 in
+  patch 154; live re-validation is pending tranche 18
+  and does not upgrade these judged results. ED-02,
+  ED-14 and AG-09 stay open; no parent closes, count
+  stays 21 parents.
 - **Phase 6 tranche 16 results reflected** (patch 152,
   open items ED-02/ED-14/AG-09): documentation only. The
   register and the compatibility matrix now record the
