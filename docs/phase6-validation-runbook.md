@@ -1661,12 +1661,20 @@ the current veths (tranche 4). An Ansible re-run with
 So: after any lab teardown/recreate, restart VPP before
 the traffic legs, and confirm `bpftool net list` shows a
 driver XDP program on `p6-lan1` / `p6-wan-a` / `p6-wan-b`
-before applying. Whether the agent should detect this
-itself (apply-time XDP-attachment check) instead of relying
-on lab sequencing is an open decision recorded in the
-register (ED-02); until it is decided, this ordering rule
-is the guard, and a run that skipped it proves nothing
-about the data plane.
+before applying. Since patch 160 (finding F23,
+maintainer decision 2026-12-21: detection only) the
+agent also detects this itself: every AF_XDP-plane
+apply checks each listed netdev for an XDP program
+(`ip -details link show dev <name>`) before
+programming anything and fails by name, applying
+nothing, when one is missing. It does not heal --
+restart VPP as above. The tranche-19 confirmation
+leg recreates a lab veth under a running VPP, expects
+that named failure, captures the attached
+`ip -details link` shape and program name/tag, then
+restarts VPP and expects success. A run that skipped
+the ordering rule still proves nothing about the
+data plane.
 
 **Interface-name resolution preflight.** Management
 configuration references the registered PCI `dev_id`s; the

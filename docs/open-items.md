@@ -2363,8 +2363,38 @@ closes, count stays 21 parents.
   is a large semantic step); (c) lab sequencing only
   (restart VPP after lab recreate — now the runbook
   12.3 ordering rule in patch 117, with a
-  `bpftool net list` pre-leg check). Until decided,
-  (c) is the guard; no pass is recorded and the open
+  `bpftool net list` pre-leg check). Maintainer
+  decision 2026-12-21: (a) detection only, no
+  self-recovery. Patch 160 implements it: at the head
+  of every AF_XDP-plane apply (after the F18 link-up
+  re-assert, before anything is programmed) each
+  listed netdev must carry an XDP program on its
+  current instance, read from `ip -details link show
+  dev <name>` (header mode token / `prog/xdp id ...`
+  detail line; the no-program shape was measured
+  locally on a veth in a network namespace with
+  iproute2 6.1.0, the attached shape is the documented
+  iproute2 rendering tranche 4 observed through
+  `bpftool net list` -- `bpftool` itself is not
+  installed by the Edge Ansible, `ip` is the tool the
+  agent already runs). A missing program, a failed
+  query, or output not describing the netdev fails
+  the apply by name, aggregated, nothing applied; the
+  agent does not recreate interfaces or restart VPP.
+  The expected program name/tag is not pinned (never
+  captured live), so presence is what is proven.
+  Same-shape audit: DPDK owns its NICs outright (no
+  kernel netdev to interrogate; a vanished PCI device
+  under a running VPP is a different shape, recorded
+  here, not fixed) and the af-packet hybrid already
+  proves its netdevs in the ED-18a pre-flight, but
+  its stale PACKET-socket analogue has no XDP program
+  to read (recorded, not fixed). Live confirmation is
+  pending tranche 19: recreate a lab veth under a
+  running VPP and see the apply fail by name, capture
+  the real `ip -details link` attached shape and
+  program name/tag, then restart VPP and see the
+  apply succeed. No pass is recorded and the open
   count stays 21.
 - Finding F20 follow-up (argument-shape audit,
   2026-12-15, patch 118): the F20 audit (patch 114)

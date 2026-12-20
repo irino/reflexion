@@ -852,6 +852,26 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **AF_XDP apply no longer reports success over a dead
+  data plane** (agent, patch 160, open item ED-02;
+  finding F23, maintainer decision 2026-12-21:
+  detection only, no self-recovery): at the head of
+  every AF_XDP-plane apply, each listed host netdev
+  must carry an XDP program on its current instance
+  (`ip -details link show dev <name>`); a netdev
+  recreated under a running VPP -- whose AF_XDP
+  socket stayed bound to the deleted instance, the
+  tranche-4 shape -- now fails the apply by name,
+  aggregated over every stale netdev, with nothing
+  applied. The agent does not recreate interfaces or
+  restart VPP; recovery stays with the operator /
+  Ansible. The no-program output shape was measured
+  locally (veth in a network namespace, iproute2
+  6.1.0); live confirmation and capture of the real
+  attached shape / program name are tranche-19 work,
+  so presence -- not a pinned program identity -- is
+  what is proven. DPDK and af-packet same-shape
+  instances are recorded in the register, not fixed.
 - **Multilink convergence no longer reports success
   against an empty fwabf plugin after a VPP restart**
   (agent, patch 159, open items ML-01/ED-02b; F19

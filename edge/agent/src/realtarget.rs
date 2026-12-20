@@ -524,6 +524,25 @@ impl CommandRunner for FakeRunner {
                 success: true,
             });
         }
+        if let ["ip", "-details", "link", "show", "dev", name] = toks.as_slice() {
+            // The healthy AF_XDP host (finding F23): the
+            // netdev VPP attached to carries its driver
+            // XDP program, as `bpftool net list` showed
+            // on the lab veths before the tranche-4
+            // recreate. A test for the stale shape (no
+            // program on the current netdev instance)
+            // overrides this with `respond`.
+            return Ok(CmdOutput {
+                stdout: format!(
+                    "3: {name}: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 xdp \
+                     qdisc noqueue state UP mode DEFAULT group default qlen 1000\n    \
+                     link/ether 4a:18:96:eb:83:b2 brd ff:ff:ff:ff:ff:ff\n    \
+                     prog/xdp id 42 tag 06f82af79d0adbd4 jited\n"
+                ),
+                stderr: String::new(),
+                success: true,
+            });
+        }
         if joined.contains("show crypto engines") {
             // The deployed shape (F42): the synchronous
             // engines from vpp-crypto-engines register
@@ -3213,6 +3232,94 @@ fn host_netdev_up_targets(
         }
     }
     Ok(targets)
+}
+
+/// One XDP program attachment as `ip -details link
+/// show dev <name>` reports it (finding F23): the mode
+/// token on the header line (`xdp` driver, `xdpgeneric`,
+/// `xdpoffload`, `xdpmulti`) and the `prog/xdp id <n>
+/// [name <name>] tag <tag> [jited]` detail line. The
+/// no-program shape was measured locally on a veth in a
+/// network namespace (iproute2 6.1.0: neither token nor
+/// detail line); the attached shapes are the documented
+/// iproute2 rendering, also observed live in tranche 4
+/// through `bpftool net list` (driver program present
+/// before the lab recreate, absent after). The exact
+/// program name/tag VPP's AF_XDP plugin installs is not
+/// pinned here -- it was not captured live -- so
+/// presence is what is proven; naming the expected
+/// program is a tranche-19 capture item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct XdpAttachment {
+    mode: Option<String>,
+    prog_id: Option<u64>,
+    prog_name: Option<String>,
+}
+
+/// Parses the XDP attachment out of `ip -details link
+/// show dev <name>` output for `name`. `Ok(None)` is
+/// the measured no-program shape; `Err` is output that
+/// does not describe `name` at all, which proves
+/// nothing either way and must not read as attached.
+fn xdp_attachment(text: &str, name: &str) -> Result<Option<XdpAttachment>, String> {
+    let mut lines = text.lines();
+    let header = lines.next().unwrap_or_default();
+    // Header: `3: p6-lan1: <FLAGS> mtu 1500 xdp qdisc
+    // ...` (a veth peer renders `p6-lan1@if2:`).
+    let described = header
+        .split_whitespace()
+        .nth(1)
+        .map(|field| field.trim_end_matches(':'))
+        .map(|field| field.split('@').next().unwrap_or(field));
+    if described != Some(name) {
+        return Err(format!(
+            "`ip -details link show dev {name}` output does not describe {name}: {header:?}"
+        ));
+    }
+    let mode = header
+        .split_whitespace()
+        .find(|token| matches!(*token, "xdp" | "xdpgeneric" | "xdpoffload" | "xdpmulti"))
+        .map(str::to_string);
+    let mut attachment = XdpAttachment {
+        mode,
+        prog_id: None,
+        prog_name: None,
+    };
+    let mut prog_line = false;
+    for line in lines {
+        let mut tokens = line.split_whitespace().peekable();
+        let Some(first) = tokens.next() else { continue };
+        if !first.starts_with("prog/xdp") {
+            continue;
+        }
+        prog_line = true;
+        if attachment.mode.is_none() {
+            // Multi-mode detail lines carry the mode in
+            // the suffix (`prog/xdpdrv`, `prog/xdpgeneric`).
+            attachment.mode = match first {
+                "prog/xdpdrv" => Some("xdp".to_string()),
+                "prog/xdpgeneric" => Some("xdpgeneric".to_string()),
+                "prog/xdpoffload" => Some("xdpoffload".to_string()),
+                _ => None,
+            };
+        }
+        while let Some(token) = tokens.next() {
+            match token {
+                "id" => {
+                    attachment.prog_id = tokens.next().and_then(|value| value.parse().ok());
+                }
+                "name" => {
+                    attachment.prog_name = tokens.next().map(str::to_string);
+                }
+                _ => {}
+            }
+        }
+    }
+    if prog_line || attachment.mode.is_some() {
+        Ok(Some(attachment))
+    } else {
+        Ok(None)
+    }
 }
 
 /// Normalizes one explicit interface-map key to the
@@ -7703,6 +7810,88 @@ impl RealTarget {
         }
     }
 
+    /// AF_XDP attachment detection (finding F23,
+    /// maintainer decision 2026-12-21: detection only,
+    /// no self-recovery), run at the head of every
+    /// apply on the AF_XDP plane, after the F18 link-up
+    /// re-assert and before anything is programmed.
+    /// Tranche 4: the lab veths were deleted and
+    /// recreated under a running VPP, whose AF_XDP
+    /// sockets stayed bound to the deleted instances;
+    /// applies kept returning success while no frame
+    /// moved, and an Ansible re-run at `changed=0` did
+    /// not restart VPP or heal it. The production
+    /// analogue -- a netdev recreated under a running
+    /// VPP -- is the same shape. Each listed netdev
+    /// must carry an XDP program on its *current*
+    /// instance (`ip -details link show dev <name>`,
+    /// see [`xdp_attachment`]); a missing program, a
+    /// failed query, or output that does not describe
+    /// the netdev fails the apply by name with nothing
+    /// applied, aggregated over every listed netdev.
+    /// The agent does not recreate interfaces or
+    /// restart VPP: recovery stays with the operator /
+    /// Ansible, and the failure says so. Other planes
+    /// are untouched: DPDK owns its NICs outright (no
+    /// kernel netdev to interrogate; a vanished PCI
+    /// device is a different shape, recorded in the
+    /// register), and the af-packet hybrid already
+    /// proves its netdevs through the ED-18a
+    /// pre-flight (its stale-socket analogue has no
+    /// XDP program to read and is recorded, not fixed
+    /// here).
+    fn af_xdp_attachment_check(
+        &mut self,
+        plan: &EdgePlan,
+        retract: &EdgePlan,
+    ) -> Result<(), String> {
+        if plan.dataplane != DataPlane::VppAfXdp {
+            return Ok(());
+        }
+        let management = self.management_interface(plan, retract);
+        let targets =
+            host_netdev_up_targets(&self.cfg.af_xdp_interfaces, management.as_deref(), "AF_XDP")?;
+        let mut failures: Vec<String> = Vec::new();
+        for name in &targets {
+            match self.run(&["ip", "-details", "link", "show", "dev", name]) {
+                Ok(output) if output.success => match xdp_attachment(&output.stdout, name) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => failures.push(format!(
+                        "AF_XDP host netdev {name} carries no XDP program; \
+                         VPP's AF_XDP socket is bound to a previous instance \
+                         of this netdev (recreated under a running VPP) or \
+                         never attached, so no frame can flow (finding F23) \
+                         -- restart VPP (or re-run the Edge Ansible plane \
+                         selection) so it re-attaches to the current {name}; \
+                         the agent detects this and does not heal it"
+                    )),
+                    Err(err) => failures.push(format!(
+                        "AF_XDP host netdev {name}: cannot prove an XDP \
+                         program is attached ({err}) (finding F23)"
+                    )),
+                },
+                Ok(output) => failures.push(format!(
+                    "AF_XDP host netdev {name}: `ip -details link show dev \
+                     {name}` failed ({}); cannot prove an XDP program is \
+                     attached (finding F23)",
+                    output.stderr.trim()
+                )),
+                Err(err) => failures.push(format!(
+                    "AF_XDP host netdev {name}: cannot run `ip` ({err}); \
+                     cannot prove an XDP program is attached (finding F23)"
+                )),
+            }
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "AF_XDP attachment check failed (nothing applied):\n- {}",
+                failures.join("\n- ")
+            ))
+        }
+    }
+
     /// linux-cp address-sync re-assert (finding F21),
     /// run at the head of every apply on every VPP
     /// plane (DPDK, AF_XDP, the ED-18a hybrid — the
@@ -8187,6 +8376,14 @@ impl RealTarget {
         // action — cannot silently persist behind an
         // otherwise successful sync.
         self.host_netdevs_up(plan, &retract)?;
+        // AF_XDP attachment detection (finding F23,
+        // detection only) before anything moves: a
+        // listed netdev recreated under a running VPP
+        // carries no XDP program on its current
+        // instance, and the apply must fail by name
+        // instead of reporting success over a dead
+        // data plane.
+        self.af_xdp_attachment_check(plan, &retract)?;
         // Af-packet pre-flight before anything moves
         // (ED-18a step 2): on the hybrid plane the WAN
         // list, the netdevs, their VPP interfaces and
@@ -9269,6 +9466,18 @@ mod tests {
         }
         fn fail_on(&self, needle: &str) {
             self.0.lock().expect("runner lock").add_failure(needle);
+        }
+        fn respond(&self, needle: &str, stdout: &str) {
+            let mut runner = self.0.lock().expect("runner lock");
+            let taken = std::mem::take(&mut *runner);
+            *runner = taken.respond(
+                needle,
+                CmdOutput {
+                    stdout: stdout.to_string(),
+                    stderr: String::new(),
+                    success: true,
+                },
+            );
         }
     }
 
@@ -14138,6 +14347,143 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
         );
         target.apply_full(&EdgePlan::default()).unwrap();
         assert_eq!(runner.calls_matching("ip link set"), 0);
+    }
+
+    // -- F23: AF_XDP attachment detection --
+
+    #[test]
+    fn xdp_attachment_parses_the_ip_details_shapes() {
+        // Driver mode (the lab shape tranche 4 showed
+        // through `bpftool net list` before the
+        // recreate): header token plus prog detail.
+        let attached = xdp_attachment(
+            "3: p6-lan1@if2: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 xdp \
+             qdisc noqueue state UP mode DEFAULT group default qlen 1000\n    \
+             link/ether 4a:18:96:eb:83:b2 brd ff:ff:ff:ff:ff:ff\n    \
+             prog/xdp id 42 name xsk_def_prog tag 06f82af79d0adbd4 jited\n",
+            "p6-lan1",
+        )
+        .unwrap()
+        .expect("driver program attached");
+        assert_eq!(attached.mode.as_deref(), Some("xdp"));
+        assert_eq!(attached.prog_id, Some(42));
+        assert_eq!(attached.prog_name.as_deref(), Some("xsk_def_prog"));
+        // Generic mode: `xdpgeneric` header token, same
+        // prog detail line.
+        let generic = xdp_attachment(
+            "4: eth2: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 xdpgeneric \
+             qdisc fq_codel state UP mode DEFAULT group default qlen 1000\n    \
+             link/ether 52:54:00:02:ce:2d brd ff:ff:ff:ff:ff:ff\n    \
+             prog/xdp id 52 name xdp_pass tag 3b185187f1855c4c jited\n",
+            "eth2",
+        )
+        .unwrap()
+        .expect("generic program attached");
+        assert_eq!(generic.mode.as_deref(), Some("xdpgeneric"));
+        assert_eq!(generic.prog_id, Some(52));
+        // No program: the shape measured locally on a
+        // veth in a network namespace (iproute2 6.1.0)
+        // -- no header token, no prog line. This is
+        // the recreated-under-VPP netdev.
+        assert_eq!(
+            xdp_attachment(
+                "3: v0@v1: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 \
+                 qdisc noqueue state UP mode DEFAULT group default qlen 1000\n    \
+                 link/ether 4a:18:96:eb:83:b2 brd ff:ff:ff:ff:ff:ff \
+                 promiscuity 0 allmulti 0 minmtu 68 maxmtu 65535\n    \
+                 veth addrgenmode eui64 numtxqueues 4 numrxqueues 4\n",
+                "v0",
+            )
+            .unwrap(),
+            None
+        );
+        // Output describing another netdev, or nothing,
+        // proves nothing and is an error, never
+        // "attached".
+        assert!(xdp_attachment(
+            "3: other: <UP> mtu 1500 xdp qdisc noqueue state UP\n    \
+             prog/xdp id 1 tag aa jited\n",
+            "p6-lan1",
+        )
+        .is_err());
+        assert!(xdp_attachment("", "p6-lan1").is_err());
+    }
+
+    #[test]
+    fn af_xdp_apply_fails_by_name_when_the_program_is_gone() {
+        // Tranche 4 (F23): the listed netdevs were
+        // recreated under a running VPP; the current
+        // instances carry no XDP program and every
+        // apply reported success over a dead data
+        // plane. Detection only: the apply now fails
+        // naming every stale netdev, applies nothing,
+        // and does not restart or recreate anything.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner::default();
+        for name in ["p6-lan1", "p6-wan-a"] {
+            runner.respond(
+                &format!("ip -details link show dev {name}"),
+                &format!(
+                    "3: {name}: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 \
+                     qdisc noqueue state UP mode DEFAULT group default \
+                     qlen 1000\n    link/ether 4a:18:96:eb:83:b2 brd \
+                     ff:ff:ff:ff:ff:ff\n"
+                ),
+            );
+        }
+        let mut target = make_target_with_cfg(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::VppAfXdp,
+            af_xdp_cfg(dir.path(), &["p6-lan1", "p6-wan-a"]),
+        );
+        let err = target.apply_full(&af_xdp_plan()).unwrap_err();
+        assert!(err.contains("p6-lan1 carries no XDP program"), "{err}");
+        assert!(err.contains("p6-wan-a carries no XDP program"), "{err}");
+        assert!(err.contains("finding F23"), "{err}");
+        assert!(err.contains("nothing applied"), "{err}");
+        // Nothing beyond the F18 link-up re-assert and
+        // the read-only check ran: no VPP command, no
+        // restart, no recreation.
+        assert_eq!(runner.calls_matching("lcp lcp-sync on"), 0);
+        assert_eq!(runner.calls_matching("systemctl"), 0);
+        assert_eq!(runner.calls_matching("ip link add"), 0);
+        assert_eq!(runner.calls_matching("ip -details link show"), 2);
+    }
+
+    #[test]
+    fn af_xdp_apply_checks_attachment_on_every_apply() {
+        // Healthy host (the fake's default readback):
+        // the check runs per listed netdev on every
+        // apply, so a recreate between applies is
+        // caught by the next one, and a second apply
+        // is not a cached success.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner::default();
+        let mut target = make_target_with_cfg(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::VppAfXdp,
+            af_xdp_cfg(dir.path(), &["p6-lan1", "p6-wan-a"]),
+        );
+        target.apply_full(&af_xdp_plan()).unwrap();
+        target.apply_full(&af_xdp_plan()).unwrap();
+        assert_eq!(
+            runner.calls_matching("ip -details link show dev p6-lan1"),
+            2
+        );
+        assert_eq!(
+            runner.calls_matching("ip -details link show dev p6-wan-a"),
+            2
+        );
+        // A failed query cannot prove attachment and
+        // fails by name, like a missing program.
+        runner.fail_on("ip -details link show dev p6-wan-a");
+        let err = target.apply_full(&af_xdp_plan()).unwrap_err();
+        assert!(err.contains("p6-wan-a"), "{err}");
+        assert!(err.contains("cannot prove an XDP program"), "{err}");
     }
 
     // -- F21: linux-cp lcp-sync re-assert --
