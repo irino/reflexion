@@ -85,6 +85,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // check_applications periodic task): one poll now,
     // then hourly.
     reflexion_backend::applications::spawn_poller(state.clone());
+    // IKEv2 certificate rotation (ED-02a.1, P6-13b):
+    // hourly sweep, generation requested/queued when
+    // a certificate is missing or inside the 30-day
+    // rotation window.
+    reflexion_backend::ikev2cert::spawn_rotation_poller(state.clone());
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
     match tls {

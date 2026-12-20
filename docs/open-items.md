@@ -1575,8 +1575,23 @@ closes, count stays 21 parents.
       bidirectional tunnel ping, ESP counters rising both ways, clean
       retract; the Ansible strongSwan default set also PASSed there with
       no override, F38 confirmed live). Remaining: only P6-13b
-      certificate, not run — credential provisioning is unimplemented
-      and whether to implement it is a maintainer decision.
+      certificate, not run. Credential provisioning is now
+      implemented (maintainer decision 2026-12-21, option A
+      original-faithful; patches 161-163): the agent generates the
+      RSA-4096 self-signed pair on-device via the openssl CLI
+      (CN=machineId, 360 days, private key 0600 and never off-device,
+      in a plan, or in a log), renders local.certs (strongSwan) and
+      the VPP ikev2_set_local_key load, and the backend triggers
+      generation at apply and on an hourly rotation sweep (30-day
+      window), stores IKEv2.certificate/expireTime/jobQueued, and
+      redistributes by two-stage modify-tunnel (responder peers,
+      initiator peers, then the device itself). Live leg pending:
+      P6-13b proves own-certificate generation/storage/expiry
+      report plus negotiation against a hand-placed peer
+      certificate in the single-VM netns scope; full redistribution
+      proof awaits both-ends management (ED-02a.5, multi-VM) and is
+      recorded as that reservation, so ED-02a.1 stays partial until
+      the leg passes.
     - ED-02a.2 VPP+AF-XDP (VPP NAT/firewall, LAN-NAT plugin, QoS applied subset, VPP ikev2).
       **Complete in the single-VM netns scope** (all legs PASS; see the
       tranche-14/15 reflections above): P6-03b (forwarding/NAT/firewall) and P6-04b (IPv6) PASS, tranche 5

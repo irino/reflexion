@@ -863,15 +863,70 @@ pub(crate) async fn dispatch_queued_jobs(state: &AppState, device: &DeviceRecord
         }
         match state
             .channels
-            .send_job(&machine_id, task, Duration::from_secs(30))
+            .send_job(&machine_id, task.clone(), Duration::from_secs(30))
             .await
         {
             Ok(response) => {
-                let ok = match response.get("ok") {
+                let mut ok = match response.get("ok") {
                     Some(Value::Bool(value)) => *value,
                     Some(Value::Number(number)) => number.as_i64() == Some(1),
                     _ => false,
                 };
+                // A queued get-device-certificate job
+                // (ED-02a.1, P6-13b): the reply carries
+                // the public certificate + expiry, which
+                // is stored and redistributed here --
+                // marking the job completed without
+                // saving would lose the credential the
+                // device just generated. A reply that
+                // fails validation marks the job failed
+                // and clears jobQueued so rotation
+                // re-queues.
+                if ok
+                    && task.get("message").and_then(Value::as_str) == Some("get-device-certificate")
+                {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    match crate::ikev2cert::parse_agent_reply(&response, now) {
+                        Ok((certificate, expire)) => {
+                            match crate::ikev2cert::save_certificate(
+                                state,
+                                &device.id,
+                                &certificate,
+                                expire,
+                            )
+                            .await
+                            {
+                                Ok(()) => {
+                                    if let Ok(Some(fresh)) =
+                                        state.store.get_device(&device.id).await
+                                    {
+                                        crate::ikev2cert::redistribute(state, &fresh).await;
+                                    }
+                                }
+                                Err(err) => {
+                                    eprintln!(
+                                        "[ikev2-cert] queued generation save for {}: {err}",
+                                        device.id
+                                    );
+                                    ok = false;
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "[ikev2-cert] queued generation reply for {}: {err}",
+                                device.id
+                            );
+                            ok = false;
+                        }
+                    }
+                    if !ok {
+                        crate::ikev2cert::set_job_queued(state, &device.id, false).await;
+                    }
+                }
                 if let Some(obj) = job.payload.as_object_mut() {
                     obj.insert(
                         "status".to_string(),

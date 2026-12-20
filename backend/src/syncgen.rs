@@ -1492,9 +1492,19 @@ impl Ctx {
         let certificate = get(&other.payload, "IKEv2")
             .and_then(|v| s(v, "certificate"))
             .unwrap_or_default();
+        // The device's own machine id names its local
+        // pair (local_certificate_<id>.pem /
+        // local_key_<id>.pem, generated on-device by
+        // get-device-certificate, ED-02a.1/P6-13b);
+        // the agent renders local.certs / the VPP
+        // local-key load from it and fails by name
+        // when it is absent.
+        let local_machine =
+            s(&self.device.payload, "machineId").unwrap_or_else(|| self.device.id.clone());
         if side_a {
             Ok(json!({
                 "role": "initiator",
+                "local-device-id": local_machine,
                 "remote-device-id": remote_machine,
                 "lifetime": 3600,
                 "ike_lifetime": 28800,
@@ -1516,6 +1526,7 @@ impl Ctx {
         } else {
             Ok(json!({
                 "role": "responder",
+                "local-device-id": local_machine,
                 "remote-device-id": remote_machine,
                 "certificate": certificate,
             }))
@@ -2642,6 +2653,103 @@ mod tests {
             "{}",
             conf.content
         );
+    }
+
+    /// P6-13b cross-boundary: a device-to-device
+    /// IKEv2 tunnel's generated document carries the
+    /// peer's stored public certificate and both
+    /// machine ids, and the agent renders the local
+    /// credential on both planes (swanctl local.certs
+    /// on kernel, the VPP local-key load on AF-XDP).
+    #[tokio::test]
+    async fn device_ikev2_certificate_tunnel_crosses_the_boundary() {
+        let (store, device) = seeded_store().await;
+        // The peer's stored certificate, as
+        // get-device-certificate provisioning saved it.
+        store
+            .mutate_device("dev-b", |fresh| {
+                fresh.payload["IKEv2"] = json!({
+                    "certificate": "-----BEGIN CERTIFICATE-----\nQUJD\n-----END CERTIFICATE-----\n",
+                    "expireTime": 1_900_000_000u64,
+                    "jobQueued": false,
+                });
+                true
+            })
+            .await
+            .unwrap();
+        store
+            .insert_doc(&DocRecord {
+                collection: "tunnels".into(),
+                id: "tun-ikev2-cert".into(),
+                org_id: "org1".into(),
+                account_id: String::new(),
+                payload: json!({
+                    "num": 7, "isActive": true, "isPending": false,
+                    "deviceA": "dev-a", "deviceB": "dev-b",
+                    "interfaceA": "if-wan-a", "interfaceB": "if-wan-b",
+                    "encryptionMethod": "ikev2",
+                    "advancedOptions": {"routing": "static"},
+                }),
+            })
+            .await
+            .unwrap();
+        let generated = generate(&store, &device).await.unwrap();
+        let tunnel = generated
+            .requests
+            .iter()
+            .find(|r| r["message"].as_str() == Some("add-tunnel") && r["params"]["tunnel-id"] == 7)
+            .expect("ikev2 certificate tunnel generated")
+            .clone();
+        let ikev2 = &tunnel["params"]["ikev2"];
+        assert_eq!(ikev2["local-device-id"], "machine-a");
+        assert_eq!(ikev2["remote-device-id"], "machine-b");
+        assert!(ikev2["certificate"]
+            .as_str()
+            .unwrap()
+            .contains("BEGIN CERTIFICATE"));
+        let names = std::collections::HashMap::from([(
+            "pci:0000:00:08.00".to_string(),
+            "enp0s8".to_string(),
+        )]);
+        // Kernel plane: local.certs + pinned remote.
+        let plan = reflexion_agent::edge::translate_with_options(
+            std::slice::from_ref(&tunnel),
+            &names,
+            reflexion_agent::edge::ControlPlane::Frr,
+            reflexion_agent::edge::DataPlane::Kernel,
+        )
+        .unwrap();
+        let conf = plan
+            .host_files
+            .iter()
+            .find(|file| file.path == "/etc/swanctl/conf.d/reflexion.conf")
+            .expect("swanctl host file rendered");
+        assert!(
+            conf.content
+                .contains("certs = local_certificate_machine-a.pem"),
+            "{}",
+            conf.content
+        );
+        assert!(
+            conf.content
+                .contains("certs = remote_certificate_machine-b.pem"),
+            "{}",
+            conf.content
+        );
+        // VPP plane: local-key load + auth certificate.
+        let plan = reflexion_agent::edge::translate_with_options(
+            &[tunnel],
+            &names,
+            reflexion_agent::edge::ControlPlane::Frr,
+            reflexion_agent::edge::DataPlane::VppAfXdp,
+        )
+        .unwrap();
+        assert!(plan
+            .vpp_api
+            .contains(&"ikev2 set local-key machine-a".to_string()));
+        assert!(plan
+            .vpp_api
+            .contains(&"ikev2 profile set tunnel_7 auth certificate machine-b".to_string()));
     }
 
     /// G1/G2 cross-boundary (tranche 16): the stored

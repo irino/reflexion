@@ -5689,6 +5689,35 @@ impl RealTarget {
         let new_connections: Vec<String> = new_swan
             .map(|file| parse_swanctl_connection_names(&file.content))
             .unwrap_or_default();
+        // The local pair mirror (ED-02a.1, P6-13b)
+        // heals on every apply that names a local
+        // certificate, not only when the swanctl file
+        // changed: after a rotation the configuration
+        // is identical but the pair under it is new,
+        // and charon must reload. A rewritten mirror
+        // counts as a swanctl change for the load
+        // below; a missing source pair fails by name.
+        let mut mirror_rewritten = false;
+        if let Some(file) = new_swan {
+            for id in parse_swanctl_local_certificate_ids(&file.content) {
+                let swan_root = self
+                    .cfg
+                    .swanctl_config_path
+                    .parent()
+                    .and_then(|conf_d| conf_d.parent())
+                    .map(|root| root.to_path_buf())
+                    .unwrap_or_else(|| PathBuf::from("/etc/swanctl"));
+                if crate::ikev2cert::mirror_to_swanctl(
+                    &self.cfg.state_dir.join("ikev2"),
+                    &swan_root.join("x509"),
+                    &swan_root.join("private"),
+                    &id,
+                )? {
+                    mirror_rewritten = true;
+                }
+            }
+        }
+        let swan_changed = swan_changed || mirror_rewritten;
         if swan_changed {
             let swanctl = self.cfg.swanctl.display().to_string();
             for name in &record.swanctl_connections {
@@ -5708,34 +5737,7 @@ impl RealTarget {
                     ),
                 }
             }
-            if let Some(file) = new_swan {
-                // The local pair mirror (ED-02a.1,
-                // P6-13b): a certificate connection
-                // names local_certificate_<id>.pem,
-                // generated on-device into the state
-                // IKEv2 directory. Generation mirrors
-                // it into strongSwan's directories on
-                // kernel-family planes; after a plane
-                // switch (generation ran on VPP) the
-                // mirror may be missing or stale, so
-                // heal it here, before charon loads.
-                // A missing source pair fails the
-                // apply by name.
-                for id in parse_swanctl_local_certificate_ids(&file.content) {
-                    let swan_root = self
-                        .cfg
-                        .swanctl_config_path
-                        .parent()
-                        .and_then(|conf_d| conf_d.parent())
-                        .map(|root| root.to_path_buf())
-                        .unwrap_or_else(|| PathBuf::from("/etc/swanctl"));
-                    crate::ikev2cert::mirror_to_swanctl(
-                        &self.cfg.state_dir.join("ikev2"),
-                        &swan_root.join("x509"),
-                        &swan_root.join("private"),
-                        &id,
-                    )?;
-                }
+            if new_swan.is_some() {
                 let output = self.run(&[&swanctl, "--load-all"])?;
                 Self::check(&output, "swanctl --load-all")?;
             } else if !record.swanctl_connections.is_empty() {

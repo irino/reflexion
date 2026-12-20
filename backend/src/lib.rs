@@ -9,6 +9,7 @@ pub mod captcha;
 pub mod config;
 pub mod device_api;
 pub mod generic;
+pub mod ikev2cert;
 pub mod mail;
 pub mod openapi;
 pub mod resources;

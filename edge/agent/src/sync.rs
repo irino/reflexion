@@ -641,7 +641,25 @@ impl SyncEngine {
             .map_err(|err| err.to_string())?
             .ok_or("no applied configuration yet; waiting for sync-device")?;
         let desired = merge_incremental(&state.requests, job);
-        self.sync(&desired, false)
+        // A certificate redistribution modify-tunnel
+        // (ED-02a.1, P6-13b) must re-converge in
+        // full even when the parameters are unchanged:
+        // on the device that just rotated, the plan is
+        // identical but the local key/certificate files
+        // changed under it, and only a full apply
+        // re-runs the VPP local-key load and the
+        // strongSwan mirror/load. The backend marks
+        // these jobs with ikev2.remote-cert-applied
+        // (the original's field).
+        let cert_redistribution = job.get("message").and_then(Value::as_str)
+            == Some("modify-tunnel")
+            && job
+                .get("params")
+                .and_then(|params| params.get("ikev2"))
+                .and_then(|ikev2| ikev2.get("remote-cert-applied"))
+                .and_then(Value::as_bool)
+                .is_some();
+        self.sync(&desired, cert_redistribution)
     }
 
     fn save(

@@ -54,6 +54,30 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Changed
 
+- **IKEv2 証明書プロビジョニング、backend**
+  （パッチ163、未決事項 ED-02a.1／P6-13b）：選択肢A
+  の backend 半分。apply 時と毎時ローテーション
+  掃引が、IKEv2 トンネルを持ち証明書が無いか30日
+  ローテーション窓内のデバイスへ
+  `get-device-certificate`（360日）をトリガーします
+  ——接続中は即時要求、オフラインは queue
+  （`IKEv2.jobQueued`）し再接続時の配送で保存・
+  再配布。公開証明書と期限は `IKEv2.certificate`／
+  `IKEv2.expireTime` に保存し、秘密鍵素材を含む
+  応答は拒否して決して反響しません。再配布は再生成
+  パラメータ（`ikev2.certificate`＋
+  `ikev2.remote-cert-applied`）による二段階
+  `modify-tunnel`：responder対向、initiator対向、
+  最後に自デバイス（agent は印付き job でフル
+  再収束し、ローテーションした自鍵・証明書を
+  再読込）。syncgen は対向証明書の隣に
+  `local-device-id`（自 machine id）を出すように
+  なりました。実装済み・実機脚待ち：P6-13b
+  （自生成・保存・期限＋手置き対向証明書との交渉、
+  単一VM netns範囲）。再配布の完全証明は両端管理
+  （ED-02a.5）待ち。ED-02a.1 は部分合格のまま、
+  親21件不変。
+
 - **IKEv2 証明書プロビジョニング、自資格情報描画**
   （パッチ162、未決事項 ED-02a.1／P6-13b）：証明書
   トンネルが両プレーンで自デバイスの資格情報を描画

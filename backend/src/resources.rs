@@ -1310,7 +1310,7 @@ pub(crate) async fn apply_device_core(
     // even when the registration record still carries
     // placeholders. A refresh failure fails the apply loudly
     // rather than configuring placeholder devIds.
-    let mut device = if !machine_id.is_empty() && state.channels.is_connected(&machine_id) {
+    let device = if !machine_id.is_empty() && state.channels.is_connected(&machine_id) {
         match crate::device_api::refresh_device_interfaces(state, &device).await {
             Ok(device) => device,
             Err(message) => {
@@ -1328,6 +1328,22 @@ pub(crate) async fn apply_device_core(
         }
     } else {
         device
+    };
+    // IKEv2 certificates (ED-02a.1, P6-13b): when the
+    // device holds IKEv2 tunnels, its own and each
+    // peer's certificate is provisioned (or rotation
+    // queued) before generation, so the generated
+    // tunnel parameters name a real peer certificate
+    // and the agent can render its local pair. A
+    // missing certificate on an offline device fails
+    // the apply by name.
+    let mut device = match crate::ikev2cert::ensure_certificates(state, &device).await {
+        Ok(device) => device,
+        Err(message) => {
+            crate::generic::record_job(state, user, &device.org_id, &device.id, "sync", "failed")
+                .await;
+            return Err(api_error(StatusCode::BAD_GATEWAY, &message));
+        }
     };
     // F1: a management apply generates the full sync-device
     // request set from the stored configuration (the fork's

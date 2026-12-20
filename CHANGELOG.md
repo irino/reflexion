@@ -55,6 +55,33 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Changed
 
+- **IKEv2 certificate provisioning, backend**
+  (patch 163, open item ED-02a.1 / P6-13b): the
+  backend half of option A. Apply and an hourly
+  rotation sweep trigger `get-device-certificate`
+  (360 days) for devices with IKEv2 tunnels whose
+  certificate is missing or inside the 30-day
+  rotation window — requested from connected
+  devices, queued (`IKEv2.jobQueued`) for offline
+  ones and saved/redistributed when the queued job
+  is delivered on reconnect. The public certificate
+  and expiry store as `IKEv2.certificate` /
+  `IKEv2.expireTime`; a reply carrying private-key
+  material is refused and never echoed. Redistribution
+  is two-stage `modify-tunnel` with regenerated
+  parameters (`ikev2.certificate` +
+  `ikev2.remote-cert-applied`): responder peers,
+  initiator peers, then the device itself, whose
+  agent full-reconverges on the marked job so the
+  rotated local key/certificate reloads. syncgen
+  now emits `local-device-id` (own machine id)
+  beside the peer certificate. Implemented, live
+  leg pending: P6-13b (own generation/storage/expiry
+  + negotiation with a hand-placed peer certificate,
+  single-VM netns scope); full redistribution proof
+  awaits both-ends management (ED-02a.5). ED-02a.1
+  stays partial, 21 parents unchanged.
+
 - **IKEv2 certificate provisioning, local rendering**
   (patch 162, open item ED-02a.1 / P6-13b): certificate
   tunnels now render the device's own credential on
