@@ -429,6 +429,77 @@ vl_api_reflexion_dscp_mark_dump_t_handler (
     }
 }
 
+
+static void
+vl_api_reflexion_local_control_set_t_handler (
+  vl_api_reflexion_local_control_set_t *mp)
+{
+  lannat_main_t *lm = &lannat_main;
+  vl_api_reflexion_local_control_set_reply_t *rmp;
+  int rv = 0;
+  lannat_iface_t *iface;
+
+  if (!sw_if_index_is_valid (lm, mp->sw_if_index))
+    {
+      rv = VNET_API_ERROR_INVALID_ARGUMENT;
+      goto out;
+    }
+  iface = lannat_iface_get (lm, mp->sw_if_index);
+
+  /* Enable only on the transition, for the same
+     no-dedupe reason as the LAN NAT attach (F26): a
+     repeated set never stacks a second arc entry, and
+     one delete removes the feature whole. */
+  if (mp->is_add && !iface->local_control_feature_enabled)
+    {
+      rv = vnet_feature_enable_disable ("ip4-unicast",
+					"reflexion-local-control",
+					mp->sw_if_index, 1, 0, 0);
+      if (rv != 0)
+	rv = VNET_API_ERROR_INVALID_ARGUMENT;
+      else
+	iface->local_control_feature_enabled = 1;
+    }
+  else if (!mp->is_add && iface->local_control_feature_enabled)
+    {
+      rv = vnet_feature_enable_disable ("ip4-unicast",
+					"reflexion-local-control",
+					mp->sw_if_index, 0, 0, 0);
+      if (rv != 0)
+	rv = VNET_API_ERROR_INVALID_ARGUMENT;
+      else
+	iface->local_control_feature_enabled = 0;
+    }
+
+out:
+  REPLY_MACRO_END (VL_API_REFLEXION_LOCAL_CONTROL_SET_REPLY);
+}
+
+static void
+vl_api_reflexion_local_control_dump_t_handler (
+  vl_api_reflexion_local_control_dump_t *mp)
+{
+  lannat_main_t *lm = &lannat_main;
+  vl_api_reflexion_local_control_details_t *rmp;
+  vl_api_registration_t *rp;
+  u32 context = mp->context;
+  uword i;
+
+  rp = vl_api_client_index_to_registration (mp->client_index);
+  if (rp == 0)
+    return;
+
+  vec_foreach_index (i, lm->ifaces)
+    {
+      if (!lm->ifaces[i].local_control_feature_enabled)
+	continue;
+      REPLY_MACRO_DETAILS4_END (
+	VL_API_REFLEXION_LOCAL_CONTROL_DETAILS, rp, context, ({
+	  rmp->sw_if_index = (u32) i;
+	}));
+    }
+}
+
 /* The generated registration (setup_message_id_table),
    and the descriptor table on the versions whose
    vppapigen emits one separately (27.02; 26.06 folds

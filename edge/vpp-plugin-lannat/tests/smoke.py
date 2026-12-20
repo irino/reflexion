@@ -216,6 +216,8 @@ def main() -> int:
         "reflexion_lannat_attach_dump",
         "reflexion_dscp_mark_set",
         "reflexion_dscp_mark_dump",
+        "reflexion_local_control_set",
+        "reflexion_local_control_dump",
     ):
         check(f"message {name} registered", name in c.ids)
 
@@ -312,6 +314,29 @@ def main() -> int:
     c.call("reflexion_dscp_mark_set", body)
     got = c.dump("reflexion_dscp_mark_dump", "reflexion_dscp_mark_details")
     check("dscp-mark rules cleared", got == [])
+
+    # Local-control delivery (F46) on the LAN
+    # interface: enable, read back, show, disable.
+    # Re-enabling must not stack a second feature
+    # entry (the plugin tracks the enable transition),
+    # and a repeated disable is a no-op.
+    body = struct.pack("B", 1) + struct.pack(">I", lan)
+    c.call("reflexion_local_control_set", body)
+    c.call("reflexion_local_control_set", body)
+    check("local-control enabled (twice)", True)
+    details = c.dump("reflexion_local_control_dump",
+                     "reflexion_local_control_details")
+    got = [struct.unpack(">I", d[6:10])[0] for d in details]
+    check(f"local-control dump reads back [{lan}]", got == [lan])
+    shown = cli(vppctl, cli_sock, "show reflexion-lannat")
+    check("show CLI lists local-control",
+          "local-control enabled" in shown)
+    body = struct.pack("B", 0) + struct.pack(">I", lan)
+    c.call("reflexion_local_control_set", body)
+    c.call("reflexion_local_control_set", body)
+    got = c.dump("reflexion_local_control_dump",
+                 "reflexion_local_control_details")
+    check("local-control cleared", got == [])
 
     # Converge back to empty: detach both interfaces,
     # then the clear-all delete.

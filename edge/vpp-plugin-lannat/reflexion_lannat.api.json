@@ -395,6 +395,92 @@
                 "crc": "0x1a291386",
                 "options": {}
             }
+        ],
+        [
+            "reflexion_local_control_set",
+            [
+                "u16",
+                "_vl_msg_id"
+            ],
+            [
+                "u32",
+                "client_index"
+            ],
+            [
+                "u32",
+                "context"
+            ],
+            [
+                "bool",
+                "is_add"
+            ],
+            [
+                "u32",
+                "sw_if_index"
+            ],
+            {
+                "crc": "0xe449fc86",
+                "options": {},
+                "comment": "/** @brief Enable or disable local-control delivery on\n    one interface.\n    An add enables the reflexion-local-control feature\n    on the interface (a repeated add is a no-op: the\n    plugin tracks the enable, VPP does not dedupe\n    feature enables); a delete disables it.\n    @param is_add - 1 to enable, 0 to disable\n    @param sw_if_index - the interface\n*/"
+            }
+        ],
+        [
+            "reflexion_local_control_set_reply",
+            [
+                "u16",
+                "_vl_msg_id"
+            ],
+            [
+                "u32",
+                "context"
+            ],
+            [
+                "i32",
+                "retval"
+            ],
+            {
+                "crc": "0xe8d4e804",
+                "options": {}
+            }
+        ],
+        [
+            "reflexion_local_control_dump",
+            [
+                "u16",
+                "_vl_msg_id"
+            ],
+            [
+                "u32",
+                "client_index"
+            ],
+            [
+                "u32",
+                "context"
+            ],
+            {
+                "crc": "0x51077d14",
+                "options": {},
+                "comment": "/** @brief Dump every interface with local-control\n    delivery enabled, one details message each. */"
+            }
+        ],
+        [
+            "reflexion_local_control_details",
+            [
+                "u16",
+                "_vl_msg_id"
+            ],
+            [
+                "u32",
+                "context"
+            ],
+            [
+                "u32",
+                "sw_if_index"
+            ],
+            {
+                "crc": "0xf6458e5f",
+                "options": {}
+            }
         ]
     ],
     "unions": [],
@@ -421,13 +507,20 @@
         "reflexion_dscp_mark_dump": {
             "reply": "reflexion_dscp_mark_details",
             "stream": true
+        },
+        "reflexion_local_control_set": {
+            "reply": "reflexion_local_control_set_reply"
+        },
+        "reflexion_local_control_dump": {
+            "reply": "reflexion_local_control_details",
+            "stream": true
         }
     },
     "options": {
         "version": "0.1.0"
     },
     "aliases": {},
-    "vl_api_version": "0xe642ae2a",
+    "vl_api_version": "0xa696afec",
     "imports": [],
     "counters": [],
     "paths": []

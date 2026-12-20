@@ -1469,6 +1469,35 @@ pub fn dscp_mark_details_parse(reply: &[u8]) -> Result<(u32, DscpMarkRule), Stri
     Ok((sw_if_index, rule))
 }
 
+/// The body of `reflexion_local_control_set`:
+/// `{bool is_add, u32 sw_if_index}`. An add enables
+/// the reflexion-local-control feature on the
+/// interface (F46: local-destined packets in protocols
+/// NAT44 cannot translate -- OSPF proto 89 is the live
+/// case -- divert to ip4-lookup before nat-pre-out2in
+/// instead of dying as transit in the NAT44 out2in
+/// fast path); a delete disables it. A repeated add
+/// or delete is a no-op in the plugin, which tracks
+/// the enable itself (VPP does not dedupe feature
+/// enables, F26).
+pub fn local_control_set_body(is_add: bool, sw_if_index: u32) -> Vec<u8> {
+    let mut body = BeWriter::default();
+    body.u8(is_add as u8);
+    body.u32(sw_if_index);
+    body.0
+}
+
+/// Parses one `reflexion_local_control_details`
+/// payload (the whole reply, starting with the
+/// message ID) into the enabled interface's
+/// `sw_if_index`.
+pub fn local_control_details_parse(reply: &[u8]) -> Result<u32, String> {
+    let mut reader = BeReader::new(reply);
+    let _id = reader.u16().map_err(|err| err.to_string())?;
+    let _context = reader.u32().map_err(|err| err.to_string())?;
+    reader.u32().map_err(|err| err.to_string())
+}
+
 // ----------------------------------------------------------------
 // af-packet host interfaces (af_packet.api): the ED-18a
 // hybrid plane's name resolution (design section 3.1,
@@ -3178,6 +3207,16 @@ mod tests {
         let mut row = vec![0, 0x42, 0, 0, 0, 1, 0, 0, 0, 7];
         row.extend_from_slice(&body[9..22]);
         assert_eq!(dscp_mark_details_parse(&row).unwrap(), (7, rules[0]));
+    }
+
+    #[test]
+    fn local_control_bodies_match_the_api_definition() {
+        // F46: `{bool is_add, u32 sw_if_index}`.
+        assert_eq!(local_control_set_body(true, 7), vec![1, 0, 0, 0, 7]);
+        assert_eq!(local_control_set_body(false, 7), vec![0, 0, 0, 0, 7]);
+        // A details row: id, context, sw_if_index.
+        let row = vec![0, 0x42, 0, 0, 0, 1, 0, 0, 0, 7];
+        assert_eq!(local_control_details_parse(&row).unwrap(), 7);
     }
 
     #[test]

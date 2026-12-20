@@ -80,6 +80,25 @@ enable) is unchanged; the agent's preflight requires
 the mark messages for application-identification plans,
 so an older build fails by name.
 
+A third node, `reflexion-local-control` (F46), carries
+local control-plane delivery past NAT44: the out2in
+feature runs before `ip4-lookup`, so WAN-address-destined
+unicast was treated as a translation candidate (BGP
+SYN-ACK dropped `no translation`; OSPF DBD, proto 89
+TTL 1, forwarded as transit and answered with ICMP
+time-exceeded — tranche 16, P6-11b). The agent covers
+TCP/UDP/ICMP with an address-only NAT44 identity
+mapping for the WAN address; this node, ordered after
+`reflexion-dscp-mark` and before `nat-pre-out2in`,
+diverts a packet in a protocol NAT44 cannot translate
+(not TCP/UDP/ICMP, so no session or static mapping can
+exist for it) whose destination is a local /32 in the
+packet's FIB straight to `ip4-lookup`. Per-interface
+enable/disable and readback ride
+`reflexion_local_control_set` / `_dump`; the agent's
+preflight requires the messages for any plan with a
+NAT WAN, so an older build fails by name.
+
 ## Building
 
 Like vpp-plugin-multilink, the build runs against an

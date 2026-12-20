@@ -726,6 +726,47 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **Control-plane unicast to the WAN address is
+  delivered locally on VPP planes** (agent + plugin,
+  patch 151, Phase 6 tranche 16 finding F46): NAT44's
+  out2in feature runs before `ip4-lookup`, so packets
+  addressed to the WAN interface's own address (the
+  NAT pool address) were treated as translation
+  candidates, not local delivery -- BGP SYN-ACK and
+  IKE/BFD UDP dropped as `nat44-ed-out2in-slowpath
+  no translation`, and OSPF database-description
+  packets (proto 89, TTL 1) were forwarded as transit
+  and answered with ICMP time-exceeded, so on the
+  AF-XDP plane BGP stuck in Connect and OSPF in
+  ExStart while multicast hello and NAT-session ICMP
+  passed. Every NAT WAN now carries an address-only
+  NAT44 identity mapping for its own address (NAT44
+  arbitrates session first, static mapping next,
+  identity last, so LAN session replies and
+  port-forwards still translate and inbound-initiated
+  LAN traffic still drops) plus the plugin's new
+  `reflexion-local-control` node, ordered before
+  `nat-pre-out2in`, which diverts local-destined
+  packets in protocols NAT44 cannot translate (OSPF,
+  GRE, ESP) straight to `ip4-lookup` by FIB receive
+  entry -- DHCP-learned WAN addresses included; a
+  DHCP WAN gets a named note for the identity half,
+  which needs the static address at render time.
+  IKE was unaffected before because tunnels ride the
+  VXLAN underlay, whose port already carries an
+  identity mapping (F24). A plan with a NAT WAN now
+  requires the updated plugin and fails preflight by
+  name without it. Pinned-VPP probe (27.02, composite
+  with the rebuilt plugin; smoke on both pins):
+  control set delivered to local demux/punt, session
+  and static-mapping precedence intact, LAN-inbound
+  still dropped, retract restores the baseline drops,
+  re-apply clean. The linux-cp tap hop to FRR is not
+  probed locally (the plugin does not load in the
+  sandbox); live re-validation is tranche 17
+  (P6-11b), and no ED-02d/ED-14 leg passes on this
+  patch.
+
 - **Physical-interface OSPF designation and BGP
   send-community now render** (backend + agent,
   patch 150, Phase 6 tranche 16 findings G1/G2/G3):

@@ -66,6 +66,9 @@ typedef struct
      for the same no-dedupe reason as feature_enabled
      below. */
   u8 mark_feature_enabled;
+  /* The reflexion-local-control feature enable (F46),
+     tracked for the same no-dedupe reason. */
+  u8 local_control_feature_enabled;
   /* The ip4-unicast feature is enabled on this
      interface. VPP does not dedupe feature enables:
      enabling twice puts the node on the arc twice
@@ -90,6 +93,7 @@ typedef struct
 extern lannat_main_t lannat_main;
 extern vlib_node_registration_t reflexion_lannat_node;
 extern vlib_node_registration_t reflexion_dscp_mark_node;
+extern vlib_node_registration_t reflexion_local_control_node;
 
 /* The interface record for sw_if_index, grown on demand. */
 static_always_inline lannat_iface_t *

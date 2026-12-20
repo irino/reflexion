@@ -223,3 +223,82 @@ autoendian define reflexion_dscp_mark_details
   u32 sw_if_index;
   vl_api_reflexion_dscp_mark_rule_t rule;
 };
+
+/*
+ * Local-control delivery past NAT44 (F46). NAT44 ED's
+ * out2in feature runs on the ip4-unicast arc before
+ * ip4-lookup, so a packet arriving on a NAT WAN
+ * interface addressed to the WAN interface's own
+ * address is treated as a translation candidate, not
+ * as local delivery: TCP/UDP with no session or
+ * mapping drops as "no translation" (BGP SYN-ACK,
+ * IKE/BFD UDP), and a protocol NAT44 cannot translate
+ * at all (OSPF, proto 89) is forwarded as transit --
+ * its TTL is decremented in the out2in fast path, so
+ * the TTL-1 OSPF database-description packet dies
+ * with an ICMP time-exceeded before the FIB receive
+ * route is ever consulted. Tranche 16 measured both
+ * on the live AF-XDP plane (BGP stuck in Connect,
+ * OSPF in ExStart); the pinned-VPP probe reproduced
+ * the node paths exactly.
+ *
+ * The agent covers the translatable protocols with an
+ * address-only NAT44 identity mapping for the WAN
+ * address (the F24/F33 shape): NAT44 itself then
+ * arbitrates session first, static mapping next,
+ * identity last, so LAN session replies and
+ * port-forwards still translate and only unmatched
+ * local-destined TCP/UDP/ICMP reaches the local
+ * stack. Identity mappings do not cover the other
+ * protocols (probe: proto 89 still drops, TTL 64 as
+ * no-translation, TTL 1 as time-exceeded), and
+ * nat44 forwarding would fix neither while opening
+ * inbound-initiated LAN delivery (probe-verified, and
+ * the original explicitly disables it).
+ *
+ * This plugin's reflexion-local-control node therefore
+ * sits on the ip4-unicast arc before nat-pre-out2in
+ * and diverts a packet straight to ip4-lookup when
+ * its protocol is one NAT44 cannot translate (not
+ * TCP/UDP/ICMP, so no NAT44 session or static mapping
+ * can exist for it) and its destination is a local
+ * /32 in the packet's FIB (the receive entry: the WAN
+ * address itself, a loopback, a DHCP-learned address
+ * alike -- no agent-programmed address list to go
+ * stale). Everything else continues down the arc
+ * untouched, NAT44 included. The FIB then delivers
+ * the packet to ip4-local / the linux-cp punt exactly
+ * as it does for multicast hello, which already
+ * worked.
+ */
+
+/** @brief Enable or disable local-control delivery on
+    one interface.
+    An add enables the reflexion-local-control feature
+    on the interface (a repeated add is a no-op: the
+    plugin tracks the enable, VPP does not dedupe
+    feature enables); a delete disables it.
+    @param is_add - 1 to enable, 0 to disable
+    @param sw_if_index - the interface
+*/
+autoendian autoreply define reflexion_local_control_set
+{
+  u32 client_index;
+  u32 context;
+  bool is_add;
+  u32 sw_if_index;
+};
+
+/** @brief Dump every interface with local-control
+    delivery enabled, one details message each. */
+autoendian define reflexion_local_control_dump
+{
+  u32 client_index;
+  u32 context;
+};
+
+autoendian define reflexion_local_control_details
+{
+  u32 context;
+  u32 sw_if_index;
+};

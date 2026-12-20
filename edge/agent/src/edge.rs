@@ -7704,6 +7704,80 @@ impl Translator {
                     }
                 }
             }
+            // Local-control delivery to the WAN address
+            // itself (F46): the NAT44 out2in feature runs
+            // before ip4-lookup, so control-plane unicast
+            // addressed to the WAN interface's own address
+            // (the NAT pool address) is treated as a
+            // translation candidate, not local delivery.
+            // Tranche 16: BGP SYN-ACK and OSPF DBD from
+            // the peer dropped in VPP (`nat44-ed-out2in-
+            // slowpath no translation`, DBD additionally
+            // answered with ICMP time-exceeded because
+            // out2in forwards a protocol it cannot
+            // translate as transit and decrements its
+            // TTL), so BGP stuck in Connect and OSPF in
+            // ExStart while multicast hello and NAT-
+            // session ICMP passed. Two halves, both
+            // probe-verified on the extracted pinned VPP:
+            //
+            // - TCP/UDP/ICMP: an address-only identity
+            //   mapping for the WAN address (the F33
+            //   shape). NAT44 arbitrates session first,
+            //   static mapping next, identity last, so
+            //   LAN session replies and port-forwards
+            //   still translate and only unmatched
+            //   local-destined traffic reaches the local
+            //   stack (FRR on the linux-cp tap, IKE/BFD
+            //   listeners). Inbound-initiated traffic to
+            //   a LAN address still drops: the identity
+            //   covers the WAN address only.
+            // - Protocols NAT44 cannot translate (OSPF
+            //   proto 89, GRE, ESP): identity mappings do
+            //   not cover them (probe: DBD still drops,
+            //   TTL 64 no-translation, TTL 1 time-
+            //   exceeded), so the plugin's
+            //   reflexion-local-control node, ordered
+            //   before nat-pre-out2in, diverts a packet
+            //   addressed to a local /32 straight to
+            //   ip4-lookup. It keys off the FIB receive
+            //   entry, so it also covers a DHCP-learned
+            //   WAN address; the identity half needs the
+            //   static address at render time, and a
+            //   DHCP WAN gets a note instead of silence.
+            //
+            // IKE worked in tranche 15 without either
+            // half because every tunnel mode rides the
+            // VXLAN underlay, whose port already carries
+            // the F24 identity mapping; no IKE packet is
+            // addressed to the WAN address on the wire.
+            // Kernel planes need nothing: masquerade is
+            // postrouting-only and local delivery is
+            // never intercepted.
+            for iface in &self.ifaces {
+                if iface.iface_type != "WAN"
+                    || iface.kernel_owned
+                    || !(iface.wan_nat_enabled || self.nat_feature_done)
+                {
+                    continue;
+                }
+                let line = format!("local-control {}", iface.resolved_name);
+                if !vpp_api.contains(&line) {
+                    vpp_api.push(line);
+                }
+                match &iface.addr {
+                    Some(addr) => {
+                        let line = format!("nat44 identity-mapping address {addr}");
+                        if !vpp_api.contains(&line) {
+                            vpp_api.push(line);
+                        }
+                    }
+                    None => notes.push(format!(
+                        "add-interface {}: WAN NAT is enabled but the interface has no static IPv4 address in this set (DHCP); the WAN-address NAT44 identity mapping for local control-plane delivery (BGP/IKE/BFD, F46) is not generated, only the local-control bypass for protocols NAT44 cannot translate (OSPF)",
+                        iface.dev_id
+                    )),
+                }
+            }
         }
         if self.dataplane == DataPlane::Cradle {
             if self.plane == ControlPlane::ZebraRs {
@@ -10129,6 +10203,8 @@ mod tests {
                 // NAT44 out2in drops inbound tunnel
                 // traffic before decap.
                 "nat44 identity-mapping GigabitEthernet0/8/0 udp 4789",
+                "local-control GigabitEthernet0/8/0",
+                "nat44 identity-mapping address 203.0.113.2",
             ]
         );
         // The anti-replay window rides as a vpp_cli line
@@ -11268,6 +11344,8 @@ mod tests {
                 "nat44 interface feature GigabitEthernet0/9/0 in",
                 "nat44 interface feature GigabitEthernet0/8/0 out",
                 "nat44 interface address GigabitEthernet0/8/0",
+                "local-control GigabitEthernet0/8/0",
+                "nat44 identity-mapping address 203.0.113.2",
             ]
         );
     }
@@ -11303,6 +11381,8 @@ mod tests {
                 "acl fw-pf1 deny src any sport any dst any proto any dport any",
                 "acl-apply GigabitEthernet0/8/0 input fw-pf1",
                 "nat44 interface address GigabitEthernet0/8/0",
+                "local-control GigabitEthernet0/8/0",
+                "nat44 identity-mapping address 203.0.113.2",
             ]
         );
     }
@@ -11419,7 +11499,14 @@ mod tests {
             .iter()
             .filter(|line| line.starts_with("nat44 identity-mapping"))
             .collect();
-        assert_eq!(identity, vec!["nat44 identity-mapping address 10.10.1.10"]);
+        assert_eq!(
+            identity,
+            vec![
+                "nat44 identity-mapping address 10.10.1.10",
+                // F46: the WAN address itself.
+                "nat44 identity-mapping address 203.0.113.2",
+            ]
+        );
         assert!(plan
             .frr_config
             .contains(&"ip route 10.10.1.10/32 fw-lannat0".to_string()));
@@ -11439,6 +11526,7 @@ mod tests {
                 "nat44 identity-mapping address 10.10.1.9",
                 "nat44 identity-mapping address 10.10.1.10",
                 "nat44 identity-mapping address 10.10.1.11",
+                "nat44 identity-mapping address 203.0.113.2",
             ]
         );
 
@@ -11545,6 +11633,8 @@ mod tests {
                 "qos policy gold interface GigabitEthernet0/8/0 outbound-queue bestEffortQueue weight 10 dscp-rewrite CS0",
                 "nat44 interface feature GigabitEthernet0/8/0 out",
                 "nat44 interface address GigabitEthernet0/8/0",
+                "local-control GigabitEthernet0/8/0",
+                "nat44 identity-mapping address 203.0.113.2",
             ]
         );
         // The degradation is disclosed, with counts:
@@ -13159,6 +13249,8 @@ mod tests {
                 "nat44 interface feature GigabitEthernet0/9/0 in",
                 "nat44 interface feature GigabitEthernet0/8/0 out",
                 "nat44 interface address GigabitEthernet0/8/0",
+                "local-control GigabitEthernet0/8/0",
+                "nat44 identity-mapping address 203.0.113.2",
             ]
         );
     }
@@ -13715,6 +13807,8 @@ mod tests {
             vec![
                 "nat44 identity-mapping GigabitEthernet0/8/0 udp 4790",
                 "nat44 identity-mapping GigabitEthernet0/8/0 udp 4791",
+                // F46: the WAN address itself.
+                "nat44 identity-mapping address 203.0.113.2",
             ]
         );
         // No NAT on the WAN: no out2in feature, no
@@ -13728,6 +13822,88 @@ mod tests {
                 .vpp_api
                 .iter()
                 .any(|line| line.starts_with("nat44 identity-mapping")),
+            "{:?}",
+            plan.vpp_api
+        );
+    }
+
+    #[test]
+    fn nat_wan_gets_local_control_delivery_lines() {
+        // F46: a NAT WAN carries both halves of local
+        // control-plane delivery -- the local-control
+        // bypass for protocols NAT44 cannot translate
+        // (OSPF) and the WAN-address identity mapping
+        // for TCP/UDP/ICMP (BGP/IKE/BFD). Without NAT
+        // neither is emitted; a DHCP WAN (no static
+        // address at render time) gets the bypass and
+        // a named note instead of the identity; the
+        // kernel plane needs neither.
+        let plan = translate(&[lan_interface(), wan_interface()], &names()).unwrap();
+        assert!(
+            plan.vpp_api
+                .contains(&"local-control GigabitEthernet0/8/0".to_string()),
+            "{:?}",
+            plan.vpp_api
+        );
+        assert!(
+            plan.vpp_api
+                .contains(&"nat44 identity-mapping address 203.0.113.2".to_string()),
+            "{:?}",
+            plan.vpp_api
+        );
+
+        let mut no_nat_wan = wan_interface();
+        no_nat_wan["params"]["wanNatEnabled"] = json!(false);
+        let plan = translate(&[lan_interface(), no_nat_wan], &names()).unwrap();
+        assert!(
+            !plan
+                .vpp_api
+                .iter()
+                .any(|line| line.starts_with("local-control")
+                    || line.starts_with("nat44 identity-mapping")),
+            "{:?}",
+            plan.vpp_api
+        );
+
+        let dhcp_wan = json!({"entity": "agent", "message": "add-interface", "params": {
+            "dev_id": "pci:0000:00:08.0", "deviceType": "dpdk", "type": "WAN",
+            "dhcp": "yes", "addr": "", "addr6": ""
+        }});
+        let plan = translate(&[lan_interface(), dhcp_wan], &names()).unwrap();
+        assert!(
+            plan.vpp_api
+                .contains(&"local-control GigabitEthernet0/8/0".to_string()),
+            "{:?}",
+            plan.vpp_api
+        );
+        assert!(
+            !plan
+                .vpp_api
+                .iter()
+                .any(|line| line.starts_with("nat44 identity-mapping address")),
+            "{:?}",
+            plan.vpp_api
+        );
+        assert!(
+            plan.notes
+                .iter()
+                .any(|note| note.contains("F46") && note.contains("DHCP")),
+            "{:?}",
+            plan.notes
+        );
+
+        let plan = translate_with_options(
+            &[lan_interface(), wan_interface()],
+            &names(),
+            ControlPlane::Frr,
+            DataPlane::Kernel,
+        )
+        .unwrap();
+        assert!(
+            !plan
+                .vpp_api
+                .iter()
+                .any(|line| line.starts_with("local-control")),
             "{:?}",
             plan.vpp_api
         );

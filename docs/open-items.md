@@ -1677,6 +1677,22 @@ closes, count stays 21 parents.
       OSPF adjacency without the `ospf.custom` workaround, send-community
       readback, P6-11b/11d as judged there); no ED-02d sub-entry passes
       on the code fix alone.
+    - F46 note (patch 151): tranche 16 P6-11b failed because NAT44
+      out2in, running before `ip4-lookup`, dropped WAN-address-destined
+      control unicast (BGP SYN-ACK/IKE/BFD UDP as `no translation`;
+      OSPF DBD proto 89 TTL 1 forwarded as transit and answered with
+      ICMP time-exceeded), so BGP stuck in Connect and OSPF in ExStart
+      on AF-XDP. Code-fixed in patch 151: an address-only NAT44
+      identity mapping for the WAN address (session/static precedence
+      probe-verified, LAN-inbound still dropped) plus the plugin's
+      `reflexion-local-control` node diverting local-destined
+      non-NAT-translatable protocols to `ip4-lookup` before
+      `nat-pre-out2in`. Pinned-VPP composite probe and both-pin plugin
+      smoke pass; the linux-cp tap hop to FRR is unprobed locally.
+      Live re-validation is pending tranche 17 (P6-11b OSPF Full / BGP
+      Established / routes in kernel + VPP FIB, DIA/LAN-NAT/QoS
+      regression, second apply, retract); ED-02d.2 does not pass on
+      the code fix alone.
   - ED-02e `FRR_NAME_PREFIX` on hardware: the constant `"flexiwan"` (from the original's
     `frr.config_prefix`) is assumed, not confirmed on a real device. No variant split: the
     prefix is an FRR construct; zebra-rs is N/A for this sub-item.
@@ -2554,6 +2570,11 @@ closes, count stays 21 parents.
   BGP send-community and LAN NAT route-map skeleton fixes are
   code-complete and test-verified; ED-14a/b live re-validation is
   pending tranche 17 and no sub-entry passes on this patch.
+- F46 note (patch 151): see ED-02d. The WAN-address local-control
+  delivery fix (identity mapping plus the reflexion-local-control
+  plugin node) is code-complete and probe-verified on the pinned
+  VPP; ED-14b live re-validation is pending tranche 17 (P6-11b) and
+  no sub-entry passes on this patch.
 - Confidence: needs coordinator check.
 
 ---

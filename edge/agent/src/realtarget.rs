@@ -727,6 +727,29 @@ pub trait VppApiOps: Send {
     fn dscp_mark_plugin_present(&mut self) -> Result<bool, String> {
         Ok(true)
     }
+    /// Whether the reflexion-local-control node (in
+    /// the same `reflexion_lannat_plugin.so`, F46) is
+    /// loaded in the dataplane. The default assumes
+    /// presence (test ops); the production ops decide
+    /// from the server's message table. An older
+    /// plugin build without the local-control messages
+    /// answers false, so the preflight can name the
+    /// update instead of failing mid-apply.
+    fn local_control_plugin_present(&mut self) -> Result<bool, String> {
+        Ok(true)
+    }
+    /// Converges the reflexion-local-control feature
+    /// to exactly the named interfaces (F46): a NAT
+    /// WAN in the list diverts local-destined packets
+    /// in protocols NAT44 cannot translate (OSPF) to
+    /// ip4-lookup before nat-pre-out2in; an interface
+    /// the plan no longer names is disabled. The
+    /// default is a no-op (test ops that do not model
+    /// the plugin); the production ops converge from
+    /// the plugin's own dump and read the result back.
+    fn local_control_converge(&mut self, _interfaces: &[String]) -> Result<(), String> {
+        Ok(())
+    }
     /// Converges the dataplane's QoS state to the
     /// plan's (traffic map, per-interface policies) in
     /// the degraded form of design 11.8: DSCP marking
@@ -1206,6 +1229,35 @@ impl ProdVppApiOps {
     /// names the plugin update that fixes it: an
     /// older `reflexion_lannat_plugin.so` has no mark
     /// messages.
+    /// The interfaces with reflexion-local-control
+    /// enabled, from the plugin's own dump (F46),
+    /// sorted. A failure names the plugin update that
+    /// fixes it: an older `reflexion_lannat_plugin.so`
+    /// has no local-control messages.
+    fn local_control_dump(&mut self) -> Result<Vec<u32>, String> {
+        let rows = self
+            .client
+            .dump(
+                "reflexion_local_control_dump",
+                "reflexion_local_control_details",
+                &[],
+            )
+            .map_err(|err| {
+                format!(
+                    "reflexion_local_control_dump failed ({err}); is the updated \
+                     reflexion-lannat VPP plugin (reflexion_lannat_plugin.so, \
+                     with the reflexion-local-control node, F46) deployed?"
+                )
+            })?;
+        let mut indexes: Vec<u32> = Vec::new();
+        for row in &rows {
+            indexes.push(vppgen::local_control_details_parse(row)?);
+        }
+        indexes.sort_unstable();
+        indexes.dedup();
+        Ok(indexes)
+    }
+
     fn dscp_mark_dump(&mut self) -> Result<BTreeMap<u32, Vec<vppgen::DscpMarkRule>>, String> {
         let rows = self
             .client
@@ -1898,6 +1950,55 @@ impl VppApiOps for ProdVppApiOps {
             .map_err(|err| err.to_string())
     }
 
+    fn local_control_plugin_present(&mut self) -> Result<bool, String> {
+        // As above, from the handshake table; an older
+        // plugin build registers the LAN NAT and mark
+        // messages but not the local-control family's
+        // (F46).
+        self.client
+            .has_message("reflexion_local_control_dump")
+            .map_err(|err| err.to_string())
+    }
+
+    fn local_control_converge(&mut self, interfaces: &[String]) -> Result<(), String> {
+        // Converge from the plugin's own dump (the
+        // ground truth, so an agent restart loses
+        // nothing): interfaces the desired set no
+        // longer names are disabled, each desired
+        // interface is enabled, and the result is read
+        // back and compared, so a set that did not
+        // take is a named apply failure, never a
+        // successful apply with OSPF still dying in
+        // NAT44 out2in (F46).
+        let mut want: Vec<u32> = Vec::new();
+        for interface in interfaces {
+            let index = self.if_index(interface)?;
+            if !want.contains(&index) {
+                want.push(index);
+            }
+        }
+        want.sort_unstable();
+        let current = self.local_control_dump()?;
+        for index in &current {
+            if !want.contains(index) {
+                let body = vppgen::local_control_set_body(false, *index);
+                self.call_checked("reflexion_local_control_set", CallIntent::Delete, &body)?;
+            }
+        }
+        for index in &want {
+            let body = vppgen::local_control_set_body(true, *index);
+            self.call_checked("reflexion_local_control_set", CallIntent::Set, &body)?;
+        }
+        let readback = self.local_control_dump()?;
+        if readback != want {
+            return Err(format!(
+                "local-control: reflexion-local-control interfaces did not take: \
+                 read back {readback:?}, desired {want:?} (F46)"
+            ));
+        }
+        Ok(())
+    }
+
     fn qos_converge(
         &mut self,
         traffic_map: &[(String, String, String)],
@@ -2426,6 +2527,11 @@ pub struct FakeVppApiOps {
     /// as loaded (F41 preflight); not recorded in
     /// `calls`, like the production probe.
     pub dscp_mark_present: bool,
+    /// Whether the reflexion-local-control node
+    /// reports as loaded (F46 preflight); not
+    /// recorded in `calls`, like the production
+    /// probe.
+    pub local_control_present: bool,
     /// The canned `af_packet_dump` result (ED-18a
     /// step 2).
     pub af_packet_result: Result<Vec<vppgen::AfPacketInterface>, String>,
@@ -2446,6 +2552,7 @@ impl Default for FakeVppApiOps {
             dump_result: Ok(Vec::new()),
             lan_nat_present: true,
             dscp_mark_present: true,
+            local_control_present: true,
             af_packet_result: Ok(Vec::new()),
             ikev2_profiles: Vec::new(),
             fail_on: None,
@@ -2490,6 +2597,13 @@ impl FakeVppApiOps {
     /// not loaded (builder form, F41).
     pub fn without_dscp_mark_plugin(mut self) -> Self {
         self.dscp_mark_present = false;
+        self
+    }
+
+    /// Ops reporting the reflexion-local-control
+    /// node as not loaded (builder form, F46).
+    pub fn without_local_control_plugin(mut self) -> Self {
+        self.local_control_present = false;
         self
     }
 
@@ -2644,6 +2758,17 @@ impl VppApiOps for FakeVppApiOps {
 
     fn dscp_mark_plugin_present(&mut self) -> Result<bool, String> {
         Ok(self.dscp_mark_present)
+    }
+
+    fn local_control_plugin_present(&mut self) -> Result<bool, String> {
+        Ok(self.local_control_present)
+    }
+
+    fn local_control_converge(&mut self, interfaces: &[String]) -> Result<(), String> {
+        self.record(format!(
+            "local_control_converge ifaces={}",
+            interfaces.join(",")
+        ))
     }
 
     fn qos_converge(
@@ -3436,6 +3561,30 @@ fn parse_lan_nat_line(line: &str) -> Result<Option<LanNatLine>, String> {
 /// (dispatched at section level, not per line).
 fn is_lan_nat_line(line: &str) -> bool {
     line.split_whitespace().next() == Some("lan-nat")
+}
+
+/// Whether a plan line belongs to the local-control
+/// family (F46, dispatched at section level, not per
+/// line): `local-control <interface>` enables the
+/// reflexion-local-control feature on a NAT WAN.
+fn is_local_control_line(line: &str) -> bool {
+    line.split_whitespace().next() == Some("local-control")
+}
+
+/// Parses one `local-control` line into the interface
+/// it names; `Ok(None)` for lines of other families.
+/// A malformed `local-control` line is an error,
+/// never a skip.
+fn parse_local_control_line(line: &str) -> Result<Option<String>, String> {
+    let toks: Vec<&str> = line.split_whitespace().collect();
+    match toks.as_slice() {
+        ["local-control", interface] => Ok(Some(interface.to_string())),
+        ["local-control", ..] => Err(format!(
+            "vpp api: unparseable plan line `{}`",
+            vppgen::redact_secrets(line)
+        )),
+        _ => Ok(None),
+    }
 }
 
 /// One parsed `qos` plan line. The lines are
@@ -5555,12 +5704,18 @@ impl RealTarget {
     /// it already gone. The delete is the probed
     /// idempotent form (`ikev2_profile_add_del` delete
     /// answers -1 when absent, classified success).
-    fn exec_vpp_api(&mut self, plan: &EdgePlan, lan_nat_needed: bool) -> Result<(), String> {
+    fn exec_vpp_api(
+        &mut self,
+        plan: &EdgePlan,
+        lan_nat_needed: bool,
+        local_control_needed: bool,
+    ) -> Result<(), String> {
         for line in &plan.vpp_api {
             if is_multilink_owned(line)
                 || is_lan_nat_line(line)
                 || is_qos_line(line)
                 || is_appid_line(line)
+                || is_local_control_line(line)
                 || AclRule::parse_plan_line(line).is_some()
             {
                 continue;
@@ -5602,7 +5757,12 @@ impl RealTarget {
             }
         }
         let mut added_profiles: Vec<String> = Vec::new();
-        match self.exec_vpp_api_inner(plan, lan_nat_needed, &mut added_profiles) {
+        match self.exec_vpp_api_inner(
+            plan,
+            lan_nat_needed,
+            local_control_needed,
+            &mut added_profiles,
+        ) {
             Ok(()) => self.ikev2_profile_converge(plan),
             Err(err) => {
                 let mut cleanup_errors = Vec::new();
@@ -5686,6 +5846,7 @@ impl RealTarget {
         &mut self,
         plan: &EdgePlan,
         lan_nat_needed: bool,
+        local_control_needed: bool,
         added_profiles: &mut Vec<String>,
     ) -> Result<(), String> {
         let lines = &plan.vpp_api;
@@ -5704,6 +5865,10 @@ impl RealTarget {
         // grouped the same way again (see AppIdApp).
         let mut appid_apps: Vec<AppIdApp> = Vec::new();
         let mut appid_attaches: Vec<String> = Vec::new();
+        // Local-control lines (F46) group the same way:
+        // the desired interface set for the plugin
+        // convergence below.
+        let mut local_control_ifaces: Vec<String> = Vec::new();
         for line in lines {
             match parse_lan_nat_line(line)? {
                 Some(LanNatLine::Src(rule)) => lan_rules.push(rule),
@@ -5735,6 +5900,11 @@ impl RealTarget {
                 None => {}
             }
             parse_appid_line(line, &mut appid_apps, &mut appid_attaches)?;
+            if let Some(interface) = parse_local_control_line(line)? {
+                if !local_control_ifaces.contains(&interface) {
+                    local_control_ifaces.push(interface);
+                }
+            }
         }
         // A policy interface the appid section attaches
         // classification on has its shared
@@ -5756,6 +5926,7 @@ impl RealTarget {
                 || is_lan_nat_line(line)
                 || is_qos_line(line)
                 || is_appid_line(line)
+                || is_local_control_line(line)
             {
                 continue;
             }
@@ -5772,6 +5943,7 @@ impl RealTarget {
                 || is_lan_nat_line(line)
                 || is_qos_line(line)
                 || is_appid_line(line)
+                || is_local_control_line(line)
             {
                 continue;
             }
@@ -5827,6 +5999,16 @@ impl RealTarget {
                 self.vpp.lan_nat_converge(&lan_rules, loopback.as_deref())?;
                 self.record_lan_nat_applied(!lan_rules.is_empty());
             }
+            // The local-control convergence (F46)
+            // follows the same discipline: it runs when
+            // the resulting or the retracted plan names
+            // a NAT WAN, converging the plugin feature
+            // to exactly the resulting set (empty when
+            // the last NAT WAN leaves, which is what
+            // disables it there).
+            if local_control_needed {
+                self.vpp.local_control_converge(&local_control_ifaces)?;
+            }
             // The QoS convergence follows the same
             // discipline: a plan with no qos lines
             // converges the recorded QoS state away.
@@ -5877,6 +6059,7 @@ impl RealTarget {
                 || is_lan_nat_line(line)
                 || is_qos_line(line)
                 || is_appid_line(line)
+                || is_local_control_line(line)
             {
                 continue;
             }
@@ -7020,10 +7203,15 @@ impl RealTarget {
     /// tranche-1 AF-XDP failure). A plan that uses
     /// neither plugin never touches their messages, so
     /// a plugin-less VPP is a valid dataplane for it.
-    /// Returns whether LAN NAT convergence must run.
-    fn plugin_preflight(&mut self, plan: &EdgePlan, retract: &EdgePlan) -> Result<bool, String> {
+    /// Returns whether LAN NAT convergence and
+    /// local-control convergence must run.
+    fn plugin_preflight(
+        &mut self,
+        plan: &EdgePlan,
+        retract: &EdgePlan,
+    ) -> Result<(bool, bool), String> {
         if !self.dataplane.uses_vpp() {
-            return Ok(false);
+            return Ok((false, false));
         }
         let lan_nat_needed = plan.vpp_api.iter().any(|line| is_lan_nat_line(line))
             || retract.vpp_api.iter().any(|line| is_lan_nat_line(line))
@@ -7056,6 +7244,28 @@ impl RealTarget {
                  policies — nothing was applied"
                     .to_string(),
             );
+        }
+        // F46: a plan with a NAT WAN needs the
+        // reflexion-local-control node, or OSPF (and
+        // every other protocol NAT44 cannot translate)
+        // addressed to the WAN address dies in NAT44
+        // out2in as transit. An older plugin build
+        // without the local-control messages fails
+        // here, named, instead of mid-apply -- and
+        // instead of the silent adjacency failure
+        // tranche 16 measured.
+        let local_control_needed = plan.vpp_api.iter().any(|line| is_local_control_line(line))
+            || retract
+                .vpp_api
+                .iter()
+                .any(|line| is_local_control_line(line));
+        if local_control_needed && !self.vpp.local_control_plugin_present()? {
+            return Err("the configuration has a NAT WAN interface, but the \
+                 reflexion-local-control node is not loaded in VPP (the updated \
+                 reflexion_lannat_plugin.so carries it, F46); deploy it from \
+                 the edge tarball's vpp-plugins/ directory (the Edge Ansible \
+                 installs and verifies it), or disable WAN NAT — nothing was applied"
+                .to_string());
         }
         // F42: an ESP-carrying plan (IKEv2 profile lines,
         // or static `ipsec sa add` CLI lines) needs a
@@ -7121,7 +7331,7 @@ impl RealTarget {
                     .to_string());
             }
         }
-        Ok(lan_nat_needed)
+        Ok((lan_nat_needed, local_control_needed))
     }
 
     /// The `dev_id` -> kernel netdev evidence: the host
@@ -7720,7 +7930,7 @@ impl RealTarget {
         // Plugin preflight before anything moves (F6):
         // a plan needing a reflexion plugin the VPP does
         // not load fails here, with no partial state.
-        let lan_nat_needed = self.plugin_preflight(plan, &retract)?;
+        let (lan_nat_needed, local_control_needed) = self.plugin_preflight(plan, &retract)?;
         // SRv6 conversion guard (ED-09a): warn loudly
         // about kernel seg6-encap routes linux-cp cannot
         // convert into VPP; never a silent drop.
@@ -7882,7 +8092,7 @@ impl RealTarget {
         }
         if plan.dataplane.uses_vpp() {
             self.exec_vpp_cli(&immediate_cli)?;
-            self.exec_vpp_api(plan, lan_nat_needed)?;
+            self.exec_vpp_api(plan, lan_nat_needed, local_control_needed)?;
             if !deferred_cli.is_empty() {
                 self.exec_vpp_cli(&deferred_cli)?;
             }
@@ -12264,6 +12474,12 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
             fn dscp_mark_plugin_present(&mut self) -> Result<bool, String> {
                 self.0.lock().unwrap().dscp_mark_plugin_present()
             }
+            fn local_control_plugin_present(&mut self) -> Result<bool, String> {
+                self.0.lock().unwrap().local_control_plugin_present()
+            }
+            fn local_control_converge(&mut self, interfaces: &[String]) -> Result<(), String> {
+                self.0.lock().unwrap().local_control_converge(interfaces)
+            }
             fn qos_converge(
                 &mut self,
                 traffic_map: &[(String, String, String)],
@@ -12384,6 +12600,55 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
         assert!(ops.lock().unwrap().calls.is_empty());
         ops.lock().unwrap().dscp_mark_present = true;
         target.apply_full(&appid_plan).unwrap();
+
+        // F46: a NAT-WAN plan (local-control line) on a
+        // VPP without the reflexion-local-control node
+        // (an older plugin build) fails preflight
+        // naming the update, with nothing applied; with
+        // the node present it converges, a second apply
+        // converges the same set again, and the
+        // following empty plan converges it away.
+        let nat_wan_plan = EdgePlan {
+            vpp_api: vec![
+                "nat44 interface feature GigabitEthernet0/8/0 out".to_string(),
+                "nat44 interface address GigabitEthernet0/8/0".to_string(),
+                "local-control GigabitEthernet0/8/0".to_string(),
+                "nat44 identity-mapping address 203.0.113.2".to_string(),
+            ],
+            ..Default::default()
+        };
+        ops.lock().unwrap().local_control_present = false;
+        ops.lock().unwrap().calls.clear();
+        let err = target.apply_full(&nat_wan_plan).unwrap_err();
+        assert!(err.contains("reflexion-local-control"), "{err}");
+        assert!(err.contains("nothing was applied"), "{err}");
+        assert!(ops.lock().unwrap().calls.is_empty());
+        ops.lock().unwrap().local_control_present = true;
+        target.apply_full(&nat_wan_plan).unwrap();
+        target.apply_full(&nat_wan_plan).unwrap();
+        assert_eq!(
+            ops.lock()
+                .unwrap()
+                .calls
+                .iter()
+                .filter(|call| call.as_str()
+                    == "local_control_converge ifaces=GigabitEthernet0/8/0")
+                .count(),
+            2,
+            "{:?}",
+            ops.lock().unwrap().calls
+        );
+        target
+            .apply_full_replacing(&EdgePlan::default(), &nat_wan_plan)
+            .unwrap();
+        assert!(
+            ops.lock()
+                .unwrap()
+                .calls
+                .contains(&"local_control_converge ifaces=".to_string()),
+            "{:?}",
+            ops.lock().unwrap().calls
+        );
     }
 
     #[test]

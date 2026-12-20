@@ -27,6 +27,8 @@
 #include <vlib/unix/plugin.h>
 #include <vnet/feature/feature.h>
 #include <vnet/interface_funcs.h>
+#include <vnet/fib/fib_entry.h>
+#include <vnet/fib/ip4_fib.h>
 #include <vpp/app/version.h>
 
 lannat_main_t lannat_main;
@@ -663,6 +665,189 @@ VNET_FEATURE_INIT (reflexion_dscp_mark, static) = {
   .runs_after = VNET_FEATURES ("ip4-policer-classify"),
 };
 
+
+/*
+ * Local-control delivery past NAT44 (F46): see the
+ * reflexion_local_control_set comment in
+ * reflexion_lannat.api. A packet whose protocol NAT44
+ * cannot translate (not TCP/UDP/ICMP -- OSPF proto 89
+ * is the live case) and whose destination is a local
+ * /32 in the packet's FIB skips the rest of the
+ * ip4-unicast arc, nat-pre-out2in included, and goes
+ * straight to ip4-lookup, where the receive entry
+ * delivers it to ip4-local / the linux-cp punt. The
+ * packet is read at its current data (the AF-XDP
+ * placement is b->data + 256, F36/F41) and no buffer
+ * opaque field is touched, so a packet that is not
+ * diverted reaches NAT44 with the sv-reassembly cache
+ * exactly as the dscp-mark repair left it (F43).
+ */
+#define foreach_reflexion_local_control_error         \
+  _ (DIVERTED, "local-destined packets diverted to lookup") \
+  _ (PASSED, "packets passed down the arc")
+
+typedef enum
+{
+#define _(sym, str) REFLEXION_LOCAL_CONTROL_ERROR_##sym,
+  foreach_reflexion_local_control_error
+#undef _
+    REFLEXION_LOCAL_CONTROL_N_ERROR,
+} reflexion_local_control_error_t;
+
+static char *reflexion_local_control_error_strings[] = {
+#define _(sym, string) string,
+  foreach_reflexion_local_control_error
+#undef _
+};
+
+typedef enum
+{
+  REFLEXION_LOCAL_CONTROL_NEXT_LOOKUP,
+  REFLEXION_LOCAL_CONTROL_N_NEXT,
+} reflexion_local_control_next_t;
+
+typedef struct
+{
+  u32 sw_if_index;
+  u8 protocol;
+  u8 diverted;
+} reflexion_local_control_trace_t;
+
+static u8 *
+format_reflexion_local_control_trace (u8 *s, va_list *args)
+{
+  CLIB_UNUSED (vlib_main_t * vm) = va_arg (*args, vlib_main_t *);
+  CLIB_UNUSED (vlib_node_t * node) = va_arg (*args, vlib_node_t *);
+  reflexion_local_control_trace_t *t =
+    va_arg (*args, reflexion_local_control_trace_t *);
+
+  s = format (s, "reflexion-local-control: sw_if_index %d proto %u %s",
+	      t->sw_if_index, t->protocol,
+	      t->diverted ? "diverted to ip4-lookup" : "passed");
+  return s;
+}
+
+/* Whether dst is a local /32 (a receive entry) in the
+   given FIB: the WAN interface address, a loopback or
+   a DHCP-learned address alike. A connected prefix, an
+   adjacency or a drop entry is not local delivery. */
+static_always_inline int
+local_control_dst_is_local (u32 fib_index, const ip4_address_t *dst)
+{
+  fib_node_index_t entry = ip4_fib_table_lookup (ip4_fib_get (fib_index), dst, 32);
+  const fib_prefix_t *prefix;
+
+  if (entry == FIB_NODE_INDEX_INVALID)
+    return 0;
+  prefix = fib_entry_get_prefix (entry);
+  if (prefix->fp_len != 32)
+    return 0;
+  return (fib_entry_get_flags (entry) & FIB_ENTRY_FLAG_LOCAL) != 0;
+}
+
+VLIB_NODE_FN (reflexion_local_control_node)
+(vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
+{
+  u32 n_left_from, *from, *to_next;
+  reflexion_local_control_next_t next_index;
+
+  from = vlib_frame_vector_args (frame);
+  n_left_from = frame->n_vectors;
+  next_index = node->cached_next_index;
+
+  while (n_left_from > 0)
+    {
+      u32 n_left_to_next;
+
+      vlib_get_next_frame (vm, node, next_index, to_next, n_left_to_next);
+
+      while (n_left_from > 0 && n_left_to_next > 0)
+	{
+	  u32 bi0;
+	  vlib_buffer_t *b0;
+	  u32 next0 = REFLEXION_LOCAL_CONTROL_NEXT_LOOKUP;
+	  u32 sw_if_index0;
+	  ip4_header_t *ip0;
+	  int diverted = 0;
+
+	  bi0 = from[0];
+	  from += 1;
+	  n_left_from -= 1;
+	  to_next[0] = bi0;
+	  to_next += 1;
+	  n_left_to_next -= 1;
+
+	  b0 = vlib_get_buffer (vm, bi0);
+	  sw_if_index0 = vnet_buffer (b0)->sw_if_index[VLIB_RX];
+	  ip0 = vlib_buffer_get_current (b0);
+
+	  /* TCP/UDP/ICMP stay on the arc: NAT44 owns
+	     their arbitration (session, static mapping,
+	     then the agent's WAN-address identity
+	     mapping, F46). Only a protocol NAT44 cannot
+	     translate -- so no session or mapping can
+	     exist for it -- may bypass out2in, and only
+	     when it is addressed to this box. */
+	  if (ip0->protocol != IP_PROTOCOL_TCP
+	      && ip0->protocol != IP_PROTOCOL_UDP
+	      && ip0->protocol != IP_PROTOCOL_ICMP
+	      && local_control_dst_is_local (
+		   vnet_buffer (b0)->ip.fib_index,
+		   &ip0->dst_address))
+	    diverted = 1;
+
+	  if (diverted)
+	    vlib_node_increment_counter (
+	      vm, reflexion_local_control_node.index,
+	      REFLEXION_LOCAL_CONTROL_ERROR_DIVERTED, 1);
+	  else
+	    {
+	      vlib_node_increment_counter (
+		vm, reflexion_local_control_node.index,
+		REFLEXION_LOCAL_CONTROL_ERROR_PASSED, 1);
+	      vnet_feature_next (&next0, b0);
+	    }
+
+	  if (PREDICT_FALSE ((node->flags & VLIB_NODE_FLAG_TRACE)
+			     && (b0->flags & VLIB_BUFFER_IS_TRACED)))
+	    {
+	      reflexion_local_control_trace_t *t =
+		vlib_add_trace (vm, node, b0, sizeof (*t));
+	      t->sw_if_index = sw_if_index0;
+	      t->protocol = ip0->protocol;
+	      t->diverted = diverted;
+	    }
+
+	  vlib_validate_buffer_enqueue_x1 (vm, node, next_index, to_next,
+					   n_left_to_next, bi0, next0);
+	}
+
+      vlib_put_next_frame (vm, node, next_index, n_left_to_next);
+    }
+
+  return frame->n_vectors;
+}
+
+VLIB_REGISTER_NODE (reflexion_local_control_node) = {
+  .name = "reflexion-local-control",
+  .vector_size = sizeof (u32),
+  .format_trace = format_reflexion_local_control_trace,
+  .type = VLIB_NODE_TYPE_INTERNAL,
+  .n_errors = ARRAY_LEN (reflexion_local_control_error_strings),
+  .error_strings = reflexion_local_control_error_strings,
+  .n_next_nodes = REFLEXION_LOCAL_CONTROL_N_NEXT,
+  .next_nodes = {
+    [REFLEXION_LOCAL_CONTROL_NEXT_LOOKUP] = "ip4-lookup",
+  },
+};
+
+VNET_FEATURE_INIT (reflexion_local_control, static) = {
+  .arc_name = "ip4-unicast",
+  .node_name = "reflexion-local-control",
+  .runs_before = VNET_FEATURES ("ip4-lookup", "nat-pre-out2in"),
+  .runs_after = VNET_FEATURES ("reflexion-dscp-mark"),
+};
+
 static clib_error_t *
 show_reflexion_lannat_fn (vlib_main_t *vm, unformat_input_t *input,
 			  vlib_cli_command_t *cmd)
@@ -686,10 +871,13 @@ show_reflexion_lannat_fn (vlib_main_t *vm, unformat_input_t *input,
       int k;
       if (vec_len (iface->input_matches) == 0
 	  && vec_len (iface->output_matches) == 0
-	  && vec_len (iface->mark_rules) == 0)
+	  && vec_len (iface->mark_rules) == 0
+	  && !iface->local_control_feature_enabled)
 	continue;
       vlib_cli_output (vm, "interface %U:", format_vnet_sw_if_index_name,
 		       lm->vnet_main, (u32) i);
+      if (iface->local_control_feature_enabled)
+	vlib_cli_output (vm, "  local-control enabled");
       for (k = 0; k < 2; k++)
 	{
 	  lannat_match_t *matches =
@@ -736,5 +924,5 @@ VLIB_INIT_FUNCTION (reflexion_lannat_init);
 
 VLIB_PLUGIN_REGISTER () = {
   .version = VPP_BUILD_VER,
-  .description = "reflexion LAN NAT 1:1 and DSCP marking (own plugin)",
+  .description = "reflexion LAN NAT 1:1, DSCP marking and local-control delivery (own plugin)",
 };

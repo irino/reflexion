@@ -680,6 +680,49 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Fixed
 
+- **WAN アドレス宛の制御プレーンユニキャストが VPP
+  プレーンでローカル配送されるようになりました**
+  （agent + plugin、パッチ151、Phase 6 第16弾発見
+  F46）：NAT44 の out2in feature は `ip4-lookup`
+  より前に走るため、WAN インタフェース自身の
+  アドレス（NAT プールアドレス）宛のパケットが
+  ローカル配送ではなく変換候補として扱われて
+  いました。BGP SYN-ACK と IKE/BFD の UDP は
+  `nat44-ed-out2in-slowpath no translation` で落ち、
+  OSPF の Database Description（proto 89、TTL 1）は
+  トランジットとして転送され ICMP time-exceeded が
+  返るため、AF-XDP プレーンでは BGP が Connect、
+  OSPF が ExStart で止まり、マルチキャスト hello と
+  NAT セッションの ICMP だけが通っていました。
+  NAT WAN には自アドレスの address-only NAT44
+  identity mapping（NAT44 がセッション、静的
+  マッピング、identity の順に裁定するため、LAN
+  セッションの戻りとポートフォワードは変換され、
+  LAN 宛の内向き開始は落ち続けます）と、
+  `nat-pre-out2in` より前に置かれたプラグインの
+  新ノード `reflexion-local-control`（NAT44 が
+  変換できないプロトコル＝OSPF/GRE/ESP の
+  ローカル宛パケットを FIB receive 項目で
+  `ip4-lookup` へ直接振り分け。DHCP で学習した
+  WAN アドレスも対象で、描画時に静的アドレスが
+  要る identity 側は DHCP WAN では名指し注記に
+  なります）が付くようになりました。IKE が
+  影響を受けなかったのは、トンネルが VXLAN
+  underlay 上にあり、そのポートに既に identity
+  mapping があったためです（F24）。NAT WAN を
+  含むプランは更新済みプラグインを要し、無ければ
+  preflight で名指し失敗します。ピン留め VPP
+  プローブ（27.02、再構築プラグインとの複合。
+  smoke は両ピン）：制御セットのローカル
+  demux/punt 配送、セッション・静的マッピングの
+  優先順位維持、LAN 内向き開始の遮断継続、撤回で
+  基準の drop 復帰、再適用クリーン。linux-cp tap
+  から FRR への跳躍はローカル未プローブ
+  （プラグインがサンドボックスでロードできない
+  ため）で、実機再検証は第17弾（P6-11b）待ち、
+  このパッチで ED-02d/ED-14 の脚が合格することは
+  ありません。
+
 - **物理インタフェースの OSPF 指定と BGP
   send-community が描画されるようになりました**
   （backend + agent、パッチ150、Phase 6 第16弾発見
