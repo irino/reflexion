@@ -647,7 +647,14 @@ Recording rules:
      the live summary, not `{}`.
 - **Pass:** generated config live-applies and reads back,
   adjacency/session states healthy, changes converge, BGP read
-  verb returns real data.
+  verb returns real data. For P6-11b the criteria are forward
+  traffic plus advertisement/convergence: reverse-initiated
+  traffic toward an advertised LAN under `wanNatEnabled=true`
+  is dropped by NAT44 as original semantics (maintainer
+  decision 2026-12-21, register ED-02d.2) and is N/A for the
+  leg, not a failure. Optional confirmation leg (not a pass
+  condition): repeat with `wanNatEnabled=false` (routed WAN)
+  and confirm reverse-initiated ping passes.
 - **Evidence:** vtysh captures before/after change, FIB
   captures, frontend BGP view capture.
 

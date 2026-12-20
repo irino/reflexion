@@ -55,6 +55,26 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Changed
 
+- **Reverse-initiated ping accepted as NAT semantics**
+  (patch 157, open items ED-02/ED-14): documentation only,
+  maintainer decision 2026-12-21. The tranche-18 P6-11b
+  reverse-initiated ping drop (NAT44 out2in
+  `no translation` under explicit `wanNatEnabled=True`
+  alongside a BGP-advertised LAN) is original flexiWAN
+  semantics -- WAN NAT and routing advertisement are
+  independent, unsolicited inbound is dropped by default,
+  inbound reachability opens only via explicit rules
+  (edgeAccess / portForward / nat1to1) -- so it is N/A for
+  the leg and the P6-11b criteria are narrowed to forward
+  traffic plus advertisement/convergence. Auto-adding
+  identity mappings for advertised prefixes was rejected
+  as a security regression and original deviation.
+  ED-02d.2/ED-14b pass in the single-VM netns scope on the
+  tranche-18 evidence; ED-02 and ED-14 stay open on their
+  remaining legs (DPDK d.3/14c not run), count stays 21
+  parents. An optional `wanNatEnabled=false` routed-WAN
+  confirmation leg may ride the next tranche; it is not a
+  pass condition. No code change.
 - **Phase 6 tranche 18 results reflected** (patch 156,
   open items ED-02/ED-14/AG-09): documentation only. The
   register and the compatibility matrix now record the

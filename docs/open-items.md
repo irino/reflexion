@@ -1683,8 +1683,9 @@ closes, count stays 21 parents.
       clean apart from empty router shells, DIA recovered. This passes ED-02d.1/ED-14a
       in the single-VM netns scope only; ED-02d as a whole stays open on d.2/d.3
       (tranche 16 had judged this leg PARTIAL on G1/G2 and unproven redistribution).
-    - ED-02d.2 FRR + VPP+AF-XDP (routes visible in VPP via linux-cp). **PARTIAL
-      (P6-11b, tranche 18, 2026-12-20 night, single-VM netns scope), not passed**:
+    - ED-02d.2 FRR + VPP+AF-XDP (routes visible in VPP via linux-cp). **PASS
+      (P6-11b, tranche 18 evidence, single-VM netns scope; maintainer
+      decision 2026-12-21, patch 157)**:
       nearly every pass criterion was confirmed with no manual correction, and
       the F47/F48 fixes are confirmed live. MTU readback matched the saved
       1500 on the VPP interfaces and the linux-cp taps (vpp0 `mtu 1500`), no
@@ -1707,8 +1708,33 @@ closes, count stays 21 parents.
       maintainer judgment item; no defect number is assigned and it is
       recorded as a judgment item, not a defect. As long as the pass
       criterion "client ping both ways" is read as initiation in both
-      directions it is unproven, hence PARTIAL and ED-02d.2/ED-14b do not
-      pass. (Tranche 17 had judged this leg FAIL as F47/F48 -- tap MTU 9000
+      directions it is unproven, hence the tranche-18 judgment was PARTIAL.
+      Maintainer decision (2026-12-21): the reverse-initiated ping is
+      accepted as NAT semantics and is **N/A** for this leg, with reason --
+      in the original flexiWAN agent WAN NAT (`wanNatEnabled`, default on)
+      and OSPF/BGP advertisement are independent, unsolicited inbound is
+      dropped by default (`nat44_forwarding` disabled at router start),
+      and inbound reachability opens only through explicit rules
+      (edgeAccess / portForward / nat1to1); there is no original rule that
+      an advertised prefix becomes reachable. The tranche-18 lab had
+      `wanNatEnabled=True` set explicitly alongside the BGP LAN
+      advertisement, so the observation is original-compatible semantics,
+      not a product defect. Auto-adding identity mappings for advertised
+      prefixes was considered and rejected: it would make the whole
+      advertised LAN unsolicited-reachable from the WAN side, a security
+      regression and an original deviation. The P6-11b pass criteria are
+      therefore narrowed to forward traffic plus advertisement/convergence
+      (adjacency/session, prefix exchange, kernel + VPP FIB installation,
+      forward ping/iperf, change convergence, idempotence, clean retract,
+      DIA recovery), all confirmed in tranche 18, so ED-02d.2/ED-14b
+      **pass in the single-VM netns scope** on that evidence. A routed-WAN
+      configuration that needs bidirectional initiation is expressed with
+      `wanNatEnabled=false` (or explicit inbound rules); an optional
+      confirmation leg with `wanNatEnabled=false` showing reverse-initiated
+      ping passing may ride the next tranche -- it confirms the semantics
+      reading and is not a pass condition for this sub-entry. ED-02d as a
+      whole stays open on d.3 (DPDK, not run), and ED-02/ED-14 stay open on
+      their other legs. (Tranche 17 had judged this leg FAIL as F47/F48 -- tap MTU 9000
       against the saved 1500, peer OPEN never reaching the tap -- with the
       F46 parts confirmed live; tranche 16 FAIL as F46.) Earlier tranches
       5-7 linux-cp evidence stands as partial evidence only.
@@ -2746,15 +2772,20 @@ closes, count stays 21 parents.
   retract, DIA recovery), but the reverse-initiated ping was 100% loss at
   NAT44 out2in `no translation` (mechanism determined; normal NAT semantics
   versus inconsistency with the BGP-advertised LAN is a maintainer judgment
-  item, no defect number assigned), so ED-14b does not pass. P6-11d
+  item, no defect number assigned). Maintainer decision 2026-12-21
+  (patch 157, see ED-02d.2): reverse-initiated ping under explicit
+  `wanNatEnabled=True` is accepted original NAT semantics, N/A for this
+  leg; criteria narrowed to forward traffic + advertisement/convergence,
+  so ED-14b **passes in the single-VM netns scope** on the tranche-18
+  evidence. P6-11d
   (ED-02e) **PASS**ed -- ACL `deny any` bodies retained in the
   running-config, no new NO_MATCH journal. P6-16a (AG-09a.1) is PARTIAL --
   no-traffic `traces:[]` confirmed and ping traffic returned real trace
   rows with disarm, but iperf high-rate traffic returned `[]` from the verb
   and manual vppctl also captured no data packets (new defect candidate
   F49, VPP capture behaviour, mechanism unproven). ED-14 stays open
-  (ED-14b PARTIAL on the judgment item, ED-14c not run); no parent closes,
-  count stays 21 parents.
+  (ED-14c not run; ED-14b passes per the 2026-12-21 decision above);
+  no parent closes, count stays 21 parents.
 - G1/G2/G3 note (patch 150): see ED-02d. The interface-OSPF rendering,
   BGP send-community and LAN NAT route-map skeleton fixes are
   code-complete and test-verified; tranche 17 confirmed G1/G2 live

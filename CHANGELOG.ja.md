@@ -54,6 +54,22 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Changed
 
+- **逆向き開始 ping を NAT 意味論として受容**（パッチ157、
+  未決事項 ED-02／ED-14）：文書のみ、本人決定2026-12-21。
+  第18弾 P6-11b の逆向き開始 ping 遮断（BGP 広告 LAN と
+  併存する明示 `wanNatEnabled=True` 下で NAT44 out2in
+  `no translation`）は原典 flexiWAN 意味論です。WAN NAT と
+  ルーティング広告は独立で、未承諾 inbound は既定で遮断され、
+  inbound 到達は明示規則（edgeAccess／portForward／
+  nat1to1）でのみ開きます。よって本脚では N/A とし、
+  P6-11b 条件を順方向交通＋広告・収束に狭めます。広告
+  プレフィックスへの identity mapping 自動追加は
+  セキュリティ後退＋原典逸脱として不採用。ED-02d.2／
+  ED-14b は第18弾証拠で単一 VM netns 範囲で合格し、
+  ED-02・ED-14 は残り脚（DPDK d.3／14c 未実施）で開いた
+  まま、親21件不変。`wanNatEnabled=false` の routed-WAN
+  確認脚は任意で次弾に同乗可、合格条件ではありません。
+  コード変更なし。
 - **Phase 6 第18弾結果の反映**（パッチ156、未決事項
   ED-02／ED-14／AG-09）：文書のみ。登録簿と互換
   マトリクスに第18弾の FRR AF-XDP・name-prefix・
