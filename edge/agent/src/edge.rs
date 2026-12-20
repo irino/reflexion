@@ -1243,11 +1243,10 @@ impl Translator {
     /// string forms the fork shapes carry); absent means
     /// enabled, the original agent's default.
     fn wan_nat_enabled_of(params: &Value) -> bool {
-        match params.get("wanNatEnabled") {
-            Some(Value::Bool(value)) => *value,
-            Some(Value::String(text)) => !matches!(text.as_str(), "no" | "false" | "0" | ""),
-            _ => true,
-        }
+        params
+            .get("wanNatEnabled")
+            .and_then(bool_value)
+            .unwrap_or(true)
     }
 
     /// The request's `wanNatAddresses` pool, as strings.
@@ -1347,7 +1346,7 @@ impl Translator {
             // sees the interface under its real name.
             vpp_name.clone()
         };
-        let dhcp = params.get("dhcp").and_then(Value::as_str) == Some("yes");
+        let dhcp = params.get("dhcp").and_then(bool_value) == Some(true);
         // An interface whose address equals a switch
         // bridge's address is an L2 member of that bridge:
         // the address lives on the BVI, not on the port.
@@ -1428,6 +1427,8 @@ impl Translator {
             .map(|value| strip_prefix(value).to_string());
         let addr_programmed =
             !dhcp && member_of.is_none() && (addr.is_some() || addr6_cidr.is_some());
+        let ospf_host = host_name.clone();
+        let ospf_addr = if dhcp { None } else { addr_cidr.clone() };
         self.ifaces.push(Iface {
             dev_id: dev_id.to_string(),
             host_name,
@@ -1450,6 +1451,21 @@ impl Translator {
         // defines.
         if iface_type == "WAN" {
             self.note_monitor_attachment(params, dev_id, vpp_name);
+        }
+        // G1: a physical interface's OSPF designation
+        // renders here (it was parsed by nobody before
+        // patch 150, so no network line ever reached
+        // FRR). A bridge member carries no address of
+        // its own — the BVI does — so its designation is
+        // counted, not rendered on the member.
+        if member_of.is_some() {
+            if interface_ospf(params, dev_id)?.0.is_some() {
+                self.notes.push(format!(
+                    "add-interface {dev_id}: OSPF designated on a bridge member; the address lives on the BVI, so the designation is not rendered on the member"
+                ));
+            }
+        } else {
+            self.note_interface_ospf(params, dev_id, &ospf_host, ospf_addr.as_deref())?;
         }
         if let Some(switch_idx) = member_of {
             let bridge = self.switches[switch_idx].bridge;
@@ -1568,27 +1584,7 @@ impl Translator {
             wan_nat_enabled: false,
             wan_nat_addresses: Vec::new(),
         });
-        if routing_includes_ospf(params) {
-            let area = params
-                .get("ospf")
-                .and_then(|ospf| ospf.get("area"))
-                .and_then(Value::as_str)
-                .filter(|value| !value.is_empty())
-                .unwrap_or("0.0.0.0");
-            if self.plane == ControlPlane::ZebraRs {
-                self.zebra_ospf_add_iface(
-                    area,
-                    ZebraOspfIface {
-                        if_name: host_name,
-                        network_type: None,
-                        cost: None,
-                    },
-                );
-            } else {
-                self.frr_ospf
-                    .push(format!(" network {addr_cidr} area {area}"));
-            }
-        }
+        self.note_interface_ospf(params, dev_id, &host_name, Some(&addr_cidr))?;
         Ok(())
     }
 
@@ -1634,7 +1630,7 @@ impl Translator {
                 ml_labels.join(",")
             ));
         }
-        let dhcp = params.get("dhcp").and_then(Value::as_str) == Some("yes");
+        let dhcp = params.get("dhcp").and_then(bool_value) == Some(true);
         let iface_type = params
             .get("type")
             .and_then(Value::as_str)
@@ -1715,6 +1711,7 @@ impl Translator {
             self.host_commands
                 .push(format!("ip link set dev {name} up"));
         }
+        let ospf_addr = if dhcp { None } else { addr_cidr.clone() };
         self.ifaces.push(Iface {
             dev_id: dev_id.to_string(),
             host_name: name.clone(),
@@ -1737,6 +1734,9 @@ impl Translator {
         if iface_type == "WAN" {
             self.note_monitor_attachment(params, dev_id, &name);
         }
+        // G1: the OSPF designation renders on the
+        // kernel name, as on a physical interface.
+        self.note_interface_ospf(params, dev_id, &name, ospf_addr.as_deref())?;
         Ok(())
     }
 
@@ -1805,7 +1805,7 @@ impl Translator {
         let mut enabled: Vec<(&str, &Value)> = Vec::new();
         for band in ["2.4GHz", "5GHz"] {
             if let Some(cfg) = configuration.get(band) {
-                if cfg.get("enable").and_then(Value::as_bool) == Some(true) {
+                if cfg.get("enable").and_then(bool_value) == Some(true) {
                     enabled.push((band, cfg));
                 }
             }
@@ -1833,10 +1833,9 @@ impl Translator {
                 if *band == "5GHz" { "a" } else { "bg" },
             ),
         ];
-        if let Some(channel) = text("channel") {
-            let channel: u64 = channel
-                .parse()
-                .map_err(|_| invalid(format!("channel {channel} is not a number")))?;
+        if let Some(channel) = cfg.get("channel").filter(|value| !value.is_null()) {
+            let channel: u64 = u64_value(channel)
+                .ok_or_else(|| invalid(format!("channel {channel} is not a number")))?;
             if channel > 0 {
                 properties.push(NmProperty::new(
                     "802-11-wireless.channel",
@@ -1844,7 +1843,7 @@ impl Translator {
                 ));
             }
         }
-        if cfg.get("hideSsid").and_then(Value::as_bool) == Some(true) {
+        if cfg.get("hideSsid").and_then(bool_value) == Some(true) {
             properties.push(NmProperty::new("802-11-wireless.hidden", "yes"));
         }
         match security {
@@ -1926,7 +1925,7 @@ impl Translator {
         let invalid = |why: String| {
             EdgeError::Invalid(format!("add-interface {dev_id}: lte configuration {why}"))
         };
-        if configuration.get("enable").and_then(Value::as_bool) == Some(false) {
+        if configuration.get("enable").and_then(bool_value) == Some(false) {
             return Ok(false);
         }
         let text = |key: &str| {
@@ -1969,11 +1968,7 @@ impl Translator {
         }
         properties.push(NmProperty::new("ipv4.method", "auto"));
         properties.push(NmProperty::new("ipv6.method", "auto"));
-        let metric = metric.and_then(|value| match value {
-            Value::Number(number) => number.as_u64(),
-            Value::String(text) => text.parse().ok(),
-            _ => None,
-        });
+        let metric = metric.and_then(u64_value);
         if let Some(metric) = metric.filter(|metric| *metric > 0) {
             properties.push(NmProperty::new("ipv4.route-metric", metric.to_string()));
         }
@@ -2084,17 +2079,19 @@ impl Translator {
     fn add_ospf_interface_zebra(&mut self, params: &Value) -> Result<(), EdgeError> {
         let dev_id = str_field(params, "dev_id")?;
         let host_name = self.host_name_for(dev_id)?;
-        let area = params
-            .get("area")
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty());
-        let cost = params.get("cost").and_then(Value::as_u64);
+        let context = format!("add-ospf-interface {dev_id}");
+        let area = match params.get("area") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) if text.is_empty() => None,
+            Some(value) => Some(area_value(value, &context)?),
+        };
+        let cost = u64_field(params, "cost", &context)?;
         let network_type = params
             .get("networkType")
             .and_then(Value::as_str)
             .filter(|value| !value.is_empty())
             .map(kebab_network_type);
-        let priority = params.get("priority").and_then(Value::as_u64);
+        let priority = u64_field(params, "priority", &context)?;
         if area.is_none() && cost.is_none() && network_type.is_none() && priority.is_none() {
             return Err(EdgeError::Invalid(format!(
                 "add-ospf-interface for {dev_id} carries no OSPF settings"
@@ -2111,7 +2108,7 @@ impl Translator {
             ));
         }
         self.zebra_ospf_add_iface(
-            area.unwrap_or("0.0.0.0"),
+            area.as_deref().unwrap_or("0.0.0.0"),
             ZebraOspfIface {
                 if_name: host_name,
                 network_type,
@@ -2121,22 +2118,130 @@ impl Translator {
         Ok(())
     }
 
+    /// Renders one interface's OSPF designation (G1):
+    /// the original agent's generic add-interface rule
+    /// (`ospf_network_add`) on every interface kind, not
+    /// only loopbacks. On the FRR plane the interface
+    /// address joins the `router ospf` block as a
+    /// `network <addr> area <area>` line and the
+    /// per-interface knobs (cost, priority, network
+    /// type, timers) render in the host interface's
+    /// block — the linux-cp pair name on VPP planes,
+    /// the real name on kernel planes. An interface
+    /// without a static address (DHCP) has no network
+    /// line to emit, so the area itself renders as
+    /// `ip ospf area` in the interface block, which
+    /// enables OSPF on whatever address the interface
+    /// acquires. On the zebra-rs plane the designation
+    /// is the area's per-interface entry, as the local
+    /// interfaces' announcements render.
+    fn render_interface_ospf(
+        &mut self,
+        dev_id: &str,
+        host_name: &str,
+        addr_cidr: Option<&str>,
+        ospf: IfaceOspf,
+    ) {
+        if ospf.auth_key_present {
+            self.notes.push(format!(
+                "add-interface {dev_id}: OSPF authentication key designated; no authentication rendering exists yet, so the adjacency will not authenticate"
+            ));
+        }
+        if !ospf.unrendered_keys.is_empty() {
+            self.notes.push(format!(
+                "add-interface {dev_id}: ospf keys {} have no rendering; skipped",
+                ospf.unrendered_keys.join(", ")
+            ));
+        }
+        if self.plane == ControlPlane::ZebraRs {
+            if ospf.priority.is_some()
+                || ospf.hello_interval.is_some()
+                || ospf.dead_interval.is_some()
+            {
+                self.notes.push(format!(
+                    "add-interface {dev_id}: OSPF priority/hello/dead timers have no confirmed zebra-rs leaf; skipped"
+                ));
+            }
+            self.zebra_ospf_add_iface(
+                &ospf.area,
+                ZebraOspfIface {
+                    if_name: host_name.to_string(),
+                    network_type: ospf.network_type,
+                    cost: ospf.cost,
+                },
+            );
+            return;
+        }
+        let mut lines = Vec::new();
+        match addr_cidr {
+            Some(addr) => self
+                .frr_ospf
+                .push(format!(" network {addr} area {}", ospf.area)),
+            None => lines.push(format!(" ip ospf area {}", ospf.area)),
+        }
+        if let Some(cost) = ospf.cost {
+            lines.push(format!(" ip ospf cost {cost}"));
+        }
+        if let Some(priority) = ospf.priority {
+            lines.push(format!(" ip ospf priority {priority}"));
+        }
+        if let Some(network) = &ospf.network_type {
+            lines.push(format!(" ip ospf network {network}"));
+        }
+        if let Some(hello) = ospf.hello_interval {
+            lines.push(format!(" ip ospf hello-interval {hello}"));
+        }
+        if let Some(dead) = ospf.dead_interval {
+            lines.push(format!(" ip ospf dead-interval {dead}"));
+        }
+        if !lines.is_empty() {
+            match self
+                .frr_interfaces
+                .iter_mut()
+                .find(|(name, _)| name == host_name)
+            {
+                Some((_, existing)) => existing.extend(lines),
+                None => self.frr_interfaces.push((host_name.to_string(), lines)),
+            }
+        }
+    }
+
+    /// Parses and renders an `add-interface` request's
+    /// OSPF designation, when it carries one (G1).
+    fn note_interface_ospf(
+        &mut self,
+        params: &Value,
+        dev_id: &str,
+        host_name: &str,
+        addr_cidr: Option<&str>,
+    ) -> Result<(), EdgeError> {
+        let (ospf, disabled_note) = interface_ospf(params, dev_id)?;
+        if let Some(note) = disabled_note {
+            self.notes.push(note);
+        }
+        if let Some(ospf) = ospf {
+            self.render_interface_ospf(dev_id, host_name, addr_cidr, ospf);
+        }
+        Ok(())
+    }
+
     fn add_ospf_interface(&mut self, params: &Value) -> Result<(), EdgeError> {
         if self.plane == ControlPlane::ZebraRs {
             return self.add_ospf_interface_zebra(params);
         }
         let dev_id = str_field(params, "dev_id")?;
         let host_name = self.host_name_for(dev_id)?;
+        let context = format!("add-ospf-interface {dev_id}");
         let mut lines = Vec::new();
-        if let Some(area) = params.get("area").and_then(Value::as_str) {
-            if !area.is_empty() {
-                lines.push(format!(" ip ospf area {area}"));
-            }
+        match params.get("area") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(text)) if text.is_empty() => {}
+            Some(value) => lines.push(format!(" ip ospf area {}", area_value(value, &context)?)),
         }
-        if let Some(cost) = params.get("cost").and_then(Value::as_u64) {
+        if let Some(cost) = u64_field(params, "cost", &context)? {
             lines.push(format!(" ip ospf cost {cost}"));
         }
-        if let Some(priority) = params.get("priority").and_then(Value::as_u64) {
+        if let Some(priority) = u64_field(params, "priority", &context)? {
             lines.push(format!(" ip ospf priority {priority}"));
         }
         if let Some(network) = params.get("networkType").and_then(Value::as_str) {
@@ -2214,7 +2319,7 @@ impl Translator {
         }
         if params
             .get("redistributeViaOSPF")
-            .and_then(Value::as_bool)
+            .and_then(bool_value)
             .unwrap_or(false)
         {
             self.zebra_redistribute_ospf("static");
@@ -2251,7 +2356,7 @@ impl Translator {
         if !remove
             && params
                 .get("redistributeViaOSPF")
-                .and_then(Value::as_bool)
+                .and_then(bool_value)
                 .unwrap_or(false)
         {
             self.redistribute_static = true;
@@ -2369,13 +2474,10 @@ impl Translator {
         }
         let addr_raw = str_field(params, "addr")?;
         let addr = (addr_raw != "NONE").then_some(addr_raw);
-        let tap_id = params
-            .get("tap_id")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| {
-                EdgeError::Invalid(format!("add-local-interface {dev_id} without a tap_id"))
-            })?;
-        let tap_flavour = params.get("tap").and_then(Value::as_bool).unwrap_or(false);
+        let tap_id = params.get("tap_id").and_then(u64_value).ok_or_else(|| {
+            EdgeError::Invalid(format!("add-local-interface {dev_id} without a tap_id"))
+        })?;
+        let tap_flavour = params.get("tap").and_then(bool_value).unwrap_or(false);
         let iface_type = params
             .get("type")
             .and_then(Value::as_str)
@@ -2403,20 +2505,12 @@ impl Translator {
                 .push(format!("ip tuntap add name {host_if_name} mode {mode}"));
             (host_if_name.to_string(), host_if_name.to_string())
         };
-        if params
-            .get("no_vppsb")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
+        if params.get("no_vppsb").and_then(bool_value).unwrap_or(false) {
             self.notes.push(format!(
                 "add-local-interface {dev_id}: no_vppsb has no upstream equivalent — a tapv2 device always has a host side (the fork's VPPSB tap was its own device type)"
             ));
         }
-        if params
-            .get("features")
-            .and_then(Value::as_bool)
-            .unwrap_or(true)
-        {
+        if params.get("features").and_then(bool_value).unwrap_or(true) {
             self.notes.push(format!(
                 "add-local-interface {dev_id}: feature attachment is declarative in this agent — firewall, NAT and QoS policies naming this dev_id attach through their own requests; there is no imperative attach step"
             ));
@@ -2447,8 +2541,8 @@ impl Translator {
             Some(slot) => slot.1 = local,
             None => self.local_ifaces.push((dev_id.to_string(), local)),
         }
-        let ospf = params.get("ospf").and_then(Value::as_bool).unwrap_or(true);
-        let bgp = params.get("bgp").and_then(Value::as_bool).unwrap_or(true);
+        let ospf = params.get("ospf").and_then(bool_value).unwrap_or(true);
+        let bgp = params.get("bgp").and_then(bool_value).unwrap_or(true);
         match addr {
             Some(addr) if ospf || bgp => self.local_announce.push(LocalAnnounce {
                 addr_cidr: addr.to_string(),
@@ -2486,7 +2580,7 @@ impl Translator {
             .map(|pos| self.local_ifaces.remove(pos).1);
         let local = match recorded {
             Some(local) => Some(local),
-            None => params.get("tap_id").and_then(Value::as_u64).map(|tap_id| {
+            None => params.get("tap_id").and_then(u64_value).map(|tap_id| {
                 let addr = params.get("addr").and_then(Value::as_str);
                 LocalIface {
                     tap_id,
@@ -2495,7 +2589,7 @@ impl Translator {
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_string(),
-                    tap: params.get("tap").and_then(Value::as_bool).unwrap_or(false),
+                    tap: params.get("tap").and_then(bool_value).unwrap_or(false),
                     addr: addr.filter(|addr| *addr != "NONE").map(str::to_string),
                 }
             }),
@@ -2592,7 +2686,7 @@ impl Translator {
     fn add_tunnel(&mut self, params: &Value) -> Result<(), EdgeError> {
         let tunnel_id = params
             .get("tunnel-id")
-            .and_then(Value::as_u64)
+            .and_then(u64_value)
             .ok_or_else(|| EdgeError::Invalid("add-tunnel without a tunnel-id".into()))?;
         if self.tunnels.iter().any(|tunnel| tunnel.id == tunnel_id) {
             self.notes.push(format!(
@@ -2616,7 +2710,7 @@ impl Translator {
         let addr = str_field(lb, "addr")?;
         let routing = lb.get("routing").and_then(Value::as_str).unwrap_or("ospf");
         let bgp_remote_asn = if routing == "bgp" {
-            lb.get("bgp-remote-asn").and_then(Value::as_u64)
+            lb.get("bgp-remote-asn").and_then(u64_value)
         } else {
             None
         };
@@ -2625,7 +2719,7 @@ impl Translator {
             .and_then(|value| value.get("mac"))
             .and_then(Value::as_str)
             .unwrap_or("");
-        let mtu = lb.get("mtu").and_then(Value::as_u64).unwrap_or(1500);
+        let mtu = lb.get("mtu").and_then(u64_value).unwrap_or(1500);
         if !self.dataplane.uses_vpp() {
             return self.add_tunnel_kernel(
                 params,
@@ -3021,15 +3115,15 @@ impl Translator {
                     }
                     let mut lifetime = format!("ikev2 profile set {profile} lifetime");
                     let mut has_lifetime = false;
-                    if let Some(value) = ikev2.get("ike_lifetime").and_then(Value::as_u64) {
+                    if let Some(value) = ikev2.get("ike_lifetime").and_then(u64_value) {
                         lifetime.push_str(&format!(" ike {value}"));
                         has_lifetime = true;
                     }
-                    if let Some(value) = ikev2.get("lifetime").and_then(Value::as_u64) {
+                    if let Some(value) = ikev2.get("lifetime").and_then(u64_value) {
                         lifetime.push_str(&format!(" child {value}"));
                         has_lifetime = true;
                     }
-                    if let Some(value) = ikev2.get("pfs").and_then(Value::as_bool) {
+                    if let Some(value) = ikev2.get("pfs").and_then(bool_value) {
                         lifetime.push_str(&format!(" pfs {value}"));
                         has_lifetime = true;
                     }
@@ -3065,8 +3159,8 @@ impl Translator {
 
         // Routing over the tunnel runs on the routing
         // loopback's Linux pair, as on the original edge.
-        self.tunnel_routing_hook(tunnel_id, lb, addr, routing, &host);
-        if let Some(mss) = lb.get("tcp-mss-clamp").and_then(Value::as_u64) {
+        self.tunnel_routing_hook(tunnel_id, lb, addr, routing, &host)?;
+        if let Some(mss) = lb.get("tcp-mss-clamp").and_then(u64_value) {
             // The original agent's form (fwtranslate_add_tunnel):
             // clamp on the routing loopback, both families, TX.
             // Without it a LAN host's default-MSS segments exceed
@@ -3094,17 +3188,18 @@ impl Translator {
         addr: &str,
         routing: &str,
         host: &str,
-    ) {
+    ) -> Result<(), EdgeError> {
         match routing {
             "ospf" => {
-                let area = lb
-                    .get("ospf-area")
-                    .and_then(Value::as_str)
-                    .unwrap_or("0.0.0.0");
-                let cost = lb.get("ospf-cost").and_then(Value::as_u64);
+                let context = format!("add-tunnel {tunnel_id}");
+                let area = match lb.get("ospf-area") {
+                    None | Some(Value::Null) => "0.0.0.0".to_string(),
+                    Some(value) => area_value(value, &context)?,
+                };
+                let cost = u64_field(lb, "ospf-cost", &context)?;
                 if self.plane == ControlPlane::ZebraRs {
                     self.zebra_ospf_add_iface(
-                        area,
+                        &area,
                         ZebraOspfIface {
                             if_name: host.to_string(),
                             network_type: Some("point-to-point".to_string()),
@@ -3131,6 +3226,7 @@ impl Translator {
                 ));
             }
         }
+        Ok(())
     }
 
     /// `add-tunnel` on a kernel-family data plane: the
@@ -3218,7 +3314,7 @@ impl Translator {
                         ml_labels.join(",")
                     ));
                 }
-                self.tunnel_routing_hook(tunnel_id, lb, addr, routing, &dev);
+                self.tunnel_routing_hook(tunnel_id, lb, addr, routing, &dev)?;
             }
             "psk" => {
                 let ipsec = params
@@ -3268,8 +3364,8 @@ impl Translator {
                 self.host_commands
                     .push(format!("ip link set dev {dev} mtu {mtu}"));
                 self.host_commands.push(format!("ip link set dev {dev} up"));
-                let local_spi = local_sa.get("spi").and_then(Value::as_u64).unwrap_or(0);
-                let remote_spi = remote_sa.get("spi").and_then(Value::as_u64).unwrap_or(0);
+                let local_spi = local_sa.get("spi").and_then(u64_value).unwrap_or(0);
+                let remote_spi = remote_sa.get("spi").and_then(u64_value).unwrap_or(0);
                 self.notes.push(format!(
                     "add-tunnel {tunnel_id}: kernel data plane: GRE protected by static xfrm SAs; the VPP transport loopback/VXLAN segment collapses into the GRE link"
                 ));
@@ -3304,7 +3400,7 @@ impl Translator {
                         ml_labels.join(",")
                     ));
                 }
-                self.tunnel_routing_hook(tunnel_id, lb, addr, routing, &dev);
+                self.tunnel_routing_hook(tunnel_id, lb, addr, routing, &dev)?;
             }
             "ikev2" => {
                 // The GRE device is the psk form's, minus
@@ -3366,7 +3462,7 @@ impl Translator {
                         ml_labels.join(",")
                     ));
                 }
-                self.tunnel_routing_hook(tunnel_id, lb, addr, routing, &dev);
+                self.tunnel_routing_hook(tunnel_id, lb, addr, routing, &dev)?;
             }
             other => {
                 return Err(EdgeError::Invalid(format!(
@@ -3374,7 +3470,7 @@ impl Translator {
                 )));
             }
         }
-        if let Some(mss) = lb.get("tcp-mss-clamp").and_then(Value::as_u64) {
+        if let Some(mss) = lb.get("tcp-mss-clamp").and_then(u64_value) {
             // Kernel-family planes need no clamp rule: the
             // tunnel device carries the tunnel MTU itself, so
             // the kernel's PMTU signalling bounds forwarded
@@ -3478,7 +3574,7 @@ impl Translator {
         // absent and the daemon default governs.
         if let Some(value) = ikev2
             .get("ike_lifetime")
-            .and_then(Value::as_u64)
+            .and_then(u64_value)
             .filter(|value| *value > 0)
         {
             block.push_str(&format!("        rekey_time = {value}s\n"));
@@ -3529,7 +3625,7 @@ impl Translator {
         );
         block.push_str(&format!("                local_ts = {local_ts}\n"));
         block.push_str(&format!("                remote_ts = {remote_ts}\n"));
-        let pfs = ikev2.get("pfs").and_then(Value::as_bool);
+        let pfs = ikev2.get("pfs").and_then(bool_value);
         if let Some(spec) = esp_spec {
             let mut pfs_dh: Option<String> = None;
             if pfs == Some(true) {
@@ -3577,7 +3673,7 @@ impl Translator {
         }
         if let Some(value) = ikev2
             .get("lifetime")
-            .and_then(Value::as_u64)
+            .and_then(u64_value)
             .filter(|value| *value > 0)
         {
             block.push_str(&format!("                rekey_time = {value}s\n"));
@@ -3615,7 +3711,7 @@ impl Translator {
     fn remove_tunnel(&mut self, params: &Value) -> Result<(), EdgeError> {
         let tunnel_id = params
             .get("tunnel-id")
-            .and_then(Value::as_u64)
+            .and_then(u64_value)
             .ok_or_else(|| EdgeError::Invalid("remove-tunnel without a tunnel-id".into()))?;
         let Some(pos) = self
             .tunnels
@@ -3713,7 +3809,18 @@ impl Translator {
     /// `add-ospf`: the global OSPF settings (router-id,
     /// BGP redistribution, custom lines) for the
     /// `router ospf` block.
-    fn add_ospf(&mut self, params: &Value) {
+    fn add_ospf(&mut self, params: &Value) -> Result<(), EdgeError> {
+        // The stored global hello/dead timers have no
+        // router-level FRR/zebra form (they are
+        // per-interface knobs); count them instead of
+        // dropping them silently (patch 150 audit).
+        for key in ["helloInterval", "deadInterval"] {
+            if let Some(value) = u64_field(params, key, "add-ospf")? {
+                self.notes.push(format!(
+                    "add-ospf: global {key} {value} has no router-level rendering; set it per interface (ospf.{key})"
+                ));
+            }
+        }
         if self.plane == ControlPlane::ZebraRs {
             if let Some(router_id) = params
                 .get("routerId")
@@ -3722,11 +3829,7 @@ impl Translator {
             {
                 self.zebra_ospf_router_id = Some(router_id.to_string());
             }
-            if params
-                .get("redistributeBgp")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
+            if bool_field(params, "redistributeBgp", "add-ospf")?.unwrap_or(false) {
                 self.zebra_redistribute_ospf("bgp");
             }
             for line in custom_lines(params) {
@@ -3734,7 +3837,7 @@ impl Translator {
                     "add-ospf: custom FRR line has no zebra-rs equivalent; skipped: {line}"
                 ));
             }
-            return;
+            return Ok(());
         }
         if let Some(router_id) = params
             .get("routerId")
@@ -3743,16 +3846,13 @@ impl Translator {
         {
             self.frr_ospf.push(format!(" ospf router-id {router_id}"));
         }
-        if params
-            .get("redistributeBgp")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
+        if bool_field(params, "redistributeBgp", "add-ospf")?.unwrap_or(false) {
             self.frr_ospf.push(" redistribute bgp".to_string());
         }
         for line in custom_lines(params) {
             self.frr_ospf.push(format!(" {line}"));
         }
+        Ok(())
     }
 
     /// `add-routing-general`: verbatim global FRR lines
@@ -3903,31 +4003,39 @@ impl Translator {
         let mut neighbors: Vec<BgpNeighbor> = Vec::new();
         if let Some(list) = params.get("neighbors").and_then(Value::as_array) {
             for neighbor in list {
+                let ip = str_field(neighbor, "ip")?.to_string();
+                let context = format!("add-routing-bgp neighbor {ip}");
+                // A zero timer/multi-hop is the producer's
+                // unset form (syncgen emits 0 for absent),
+                // not a value to render.
+                let timer = |key: &str| -> Result<Option<u64>, EdgeError> {
+                    let own = u64_field(neighbor, key, &context)?;
+                    let value = match own {
+                        Some(value) if value > 0 => Some(value),
+                        _ => u64_field(params, key, "add-routing-bgp")?.filter(|value| *value > 0),
+                    };
+                    Ok(value)
+                };
                 neighbors.push(BgpNeighbor {
-                    ip: str_field(neighbor, "ip")?.to_string(),
-                    remote_asn: neighbor
-                        .get("remoteAsn")
-                        .and_then(Value::as_u64)
+                    remote_asn: u64_field(neighbor, "remoteAsn", &context)?
+                        .or(u64_field(neighbor, "remoteASN", &context)?)
+                        .filter(|asn| *asn > 0)
                         .ok_or_else(|| {
-                            EdgeError::Invalid("bgp neighbor without a remoteAsn".into())
+                            EdgeError::Invalid(format!(
+                                "{context}: field remoteAsn is missing or zero"
+                            ))
                         })?,
                     secret: neighbor
                         .get("password")
                         .and_then(Value::as_str)
                         .filter(|value| !value.is_empty())
                         .map(str::to_string),
-                    keepalive: neighbor
-                        .get("keepaliveInterval")
-                        .and_then(Value::as_u64)
-                        .or_else(|| params.get("keepaliveInterval").and_then(Value::as_u64)),
-                    hold: neighbor
-                        .get("holdInterval")
-                        .and_then(Value::as_u64)
-                        .or_else(|| params.get("holdInterval").and_then(Value::as_u64)),
-                    multi_hop: neighbor
-                        .get("multiHop")
-                        .and_then(Value::as_u64)
+                    keepalive: timer("keepaliveInterval")?,
+                    hold: timer("holdInterval")?,
+                    multi_hop: u64_field(neighbor, "multiHop", &context)?
+                        .filter(|value| *value > 0)
                         .unwrap_or(1),
+                    ip,
                     inbound_filter: neighbor
                         .get("inboundFilter")
                         .and_then(Value::as_str)
@@ -3938,11 +4046,7 @@ impl Translator {
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_string(),
-                    send_community: neighbor
-                        .get("sendCommunity")
-                        .and_then(Value::as_str)
-                        .filter(|value| !value.is_empty())
-                        .map(str::to_string),
+                    send_community: send_community_value(neighbor, &context)?,
                     custom: custom_lines(neighbor),
                 });
             }
@@ -3981,10 +4085,12 @@ impl Translator {
         if self.plane == ControlPlane::ZebraRs {
             return self.add_routing_bgp_zebra(params);
         }
-        let asn = params
-            .get("localAsn")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| EdgeError::Invalid("add-routing-bgp without a localAsn".into()))?;
+        let asn = u64_field(params, "localAsn", "add-routing-bgp")?
+            .or(u64_field(params, "localASN", "add-routing-bgp")?)
+            .filter(|asn| *asn > 0)
+            .ok_or_else(|| {
+                EdgeError::Invalid("add-routing-bgp: field localAsn is missing or zero".into())
+            })?;
         if let Some(existing) = self.frr_bgp_asn {
             if existing != asn {
                 return Err(EdgeError::Invalid(format!(
@@ -4018,11 +4124,7 @@ impl Translator {
         {
             self.frr_bgp.push(format!(" bgp router-id {router_id}"));
         }
-        if params
-            .get("bestPathMultipathRelax")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
+        if bool_field(params, "bestPathMultipathRelax", "add-routing-bgp")?.unwrap_or(false) {
             self.frr_bgp
                 .push(" bgp bestpath as-path multipath-relax".to_string());
         }
@@ -4064,11 +4166,7 @@ impl Translator {
         self.frr_bgp.push(format!(
             "  redistribute static route-map {FRR_NAME_PREFIX}-redist-lan-nat-rm"
         ));
-        if params
-            .get("redistributeOspf")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
+        if bool_field(params, "redistributeOspf", "add-routing-bgp")?.unwrap_or(false) {
             self.frr_bgp.push("  redistribute ospf".to_string());
         }
         for neighbor in &neighbors {
@@ -4103,11 +4201,8 @@ impl Translator {
                 }
             }
         }
-        if let Some(networks) = params.get("networks").and_then(Value::as_array) {
-            for network in networks {
-                let ipv4 = str_field(network, "ipv4")?;
-                self.frr_bgp.push(format!("  network {ipv4}"));
-            }
+        for ipv4 in bgp_networks(params)? {
+            self.frr_bgp.push(format!("  network {ipv4}"));
         }
         self.frr_bgp.push(" exit-address-family".to_string());
         for line in custom_lines(params) {
@@ -4124,10 +4219,12 @@ impl Translator {
     /// and multipath-relax have no confirmed zebra-rs leaf
     /// yet (the hold timer maps to `timers.hold-time`).
     fn add_routing_bgp_zebra(&mut self, params: &Value) -> Result<(), EdgeError> {
-        let asn = params
-            .get("localAsn")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| EdgeError::Invalid("add-routing-bgp without a localAsn".into()))?;
+        let asn = u64_field(params, "localAsn", "add-routing-bgp")?
+            .or(u64_field(params, "localASN", "add-routing-bgp")?)
+            .filter(|asn| *asn > 0)
+            .ok_or_else(|| {
+                EdgeError::Invalid("add-routing-bgp: field localAsn is missing or zero".into())
+            })?;
         if let Some(existing) = &self.zebra_bgp {
             if existing.asn != asn {
                 return Err(EdgeError::Invalid(format!(
@@ -4141,11 +4238,7 @@ impl Translator {
             .and_then(Value::as_str)
             .filter(|value| !value.is_empty())
             .map(str::to_string);
-        if params
-            .get("bestPathMultipathRelax")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
+        if bool_field(params, "bestPathMultipathRelax", "add-routing-bgp")?.unwrap_or(false) {
             self.notes.push(
                 "add-routing-bgp: bgp bestpath as-path multipath-relax has no confirmed zebra-rs leaf; skipped"
                     .to_string(),
@@ -4177,16 +4270,9 @@ impl Translator {
                 ));
             }
         }
-        let mut networks = Vec::new();
-        if let Some(list) = params.get("networks").and_then(Value::as_array) {
-            for network in list {
-                networks.push(str_field(network, "ipv4")?.to_string());
-            }
-        }
-        let redistribute_ospf = params
-            .get("redistributeOspf")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let networks = bgp_networks(params)?;
+        let redistribute_ospf =
+            bool_field(params, "redistributeOspf", "add-routing-bgp")?.unwrap_or(false);
         self.notes.push(
             "add-routing-bgp: zebra-rs redistributes kernel and static routes directly; the FRR route-map indirection is not reproduced"
                 .to_string(),
@@ -4306,7 +4392,7 @@ impl Translator {
                 let permit = rule
                     .get("action")
                     .and_then(|action| action.get("permit"))
-                    .and_then(Value::as_bool)
+                    .and_then(bool_value)
                     .unwrap_or(false);
                 let tag = format!("fw-{id}");
                 let src = classification.get("source").cloned().unwrap_or(Value::Null);
@@ -4435,7 +4521,7 @@ impl Translator {
                 let permit = rule
                     .get("action")
                     .and_then(|action| action.get("permit"))
-                    .and_then(Value::as_bool)
+                    .and_then(bool_value)
                     .unwrap_or(false);
                 let src = classification.get("source").cloned().unwrap_or(Value::Null);
                 let dst = classification
@@ -4562,7 +4648,7 @@ impl Translator {
                 let internal_ip = str_field(&action, "internalIP")?;
                 let internal_start = action
                     .get("internalPortStart")
-                    .and_then(Value::as_u64)
+                    .and_then(u64_value)
                     .ok_or_else(|| {
                         EdgeError::Invalid(format!(
                             "add-firewall-policy rule {id}: portForward without internalPortStart"
@@ -4632,10 +4718,7 @@ impl Translator {
                 ));
             }
             _ => {
-                let permit = action
-                    .get("permit")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                let permit = action.get("permit").and_then(bool_value).unwrap_or(false);
                 for proto in acl_protocols(&dst) {
                     let matches = nft_matches(&src, &dst, proto);
                     for name in &resolved {
@@ -4700,7 +4783,7 @@ impl Translator {
                 let internal_ip = str_field(&action, "internalIP")?;
                 let internal_start = action
                     .get("internalPortStart")
-                    .and_then(Value::as_u64)
+                    .and_then(u64_value)
                     .ok_or_else(|| {
                         EdgeError::Invalid(format!(
                             "add-firewall-policy rule {id}: portForward without internalPortStart"
@@ -4759,10 +4842,7 @@ impl Translator {
                 self.nat_feature(names)?;
             }
             _ => {
-                let permit = action
-                    .get("permit")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                let permit = action.get("permit").and_then(bool_value).unwrap_or(false);
                 for proto in acl_protocols(&dst) {
                     self.vpp_api
                         .push(acl_entry(&tag, permit, &src, &dst, proto));
@@ -6134,7 +6214,7 @@ impl Translator {
                 let plane = self.dataplane.as_str();
                 if rule
                     .get("apply-on-wan-rx")
-                    .and_then(Value::as_bool)
+                    .and_then(bool_value)
                     .unwrap_or(false)
                 {
                     self.notes.push(format!(
@@ -6183,10 +6263,10 @@ impl Translator {
                 .and_then(Value::as_str)
                 .unwrap_or("by-destination");
             let order = ml_order_token(action.get("order").and_then(Value::as_str));
-            let priority = rule.get("priority").and_then(Value::as_u64).unwrap_or(0);
+            let priority = rule.get("priority").and_then(u64_value).unwrap_or(0);
             let attach = if rule
                 .get("apply-on-wan-rx")
-                .and_then(Value::as_bool)
+                .and_then(bool_value)
                 .unwrap_or(false)
             {
                 "wan-rx"
@@ -6195,7 +6275,7 @@ impl Translator {
             };
             let override_route = rule
                 .get("override-default-route")
-                .and_then(Value::as_bool)
+                .and_then(bool_value)
                 .unwrap_or(false);
             let requirements = requirement_override
                 .map(|over| over.to_token())
@@ -6378,24 +6458,18 @@ impl Translator {
         let vpp_name = self.vpp_name_for(names, dev_id, "add-vrrp-group")?;
         let vr_id = params
             .get("virtualRouterId")
-            .and_then(Value::as_u64)
+            .and_then(u64_value)
             .ok_or_else(|| EdgeError::Invalid("add-vrrp-group without a virtualRouterId".into()))?;
         let virtual_ip = str_field(params, "virtualIp")?;
-        let priority = params
-            .get("priority")
-            .and_then(Value::as_u64)
-            .unwrap_or(100);
-        let interval = params
-            .get("interval")
-            .and_then(Value::as_u64)
-            .unwrap_or(100);
+        let priority = params.get("priority").and_then(u64_value).unwrap_or(100);
+        let interval = params.get("interval").and_then(u64_value).unwrap_or(100);
         let preempt = params
             .get("preemption")
-            .and_then(Value::as_bool)
+            .and_then(bool_value)
             .unwrap_or(true);
         let accept = params
             .get("acceptMode")
-            .and_then(Value::as_bool)
+            .and_then(bool_value)
             .unwrap_or(false);
         self.vpp_api.push(format!(
             "vrrp vr add interface {vpp_name} vr-id {vr_id} priority {priority} interval {interval} virtual-ip {virtual_ip} preempt {preempt} accept {accept}"
@@ -6471,11 +6545,11 @@ impl Translator {
                 }
             }
         }
-        if let Some(lease) = params.get("defaultLeaseTime").and_then(Value::as_u64) {
+        if let Some(lease) = params.get("defaultLeaseTime").and_then(u64_value) {
             self.host_config
                 .push(format!(" default-lease-time {lease};"));
         }
-        if let Some(lease) = params.get("maxLeaseTime").and_then(Value::as_u64) {
+        if let Some(lease) = params.get("maxLeaseTime").and_then(u64_value) {
             self.host_config.push(format!(" max-lease-time {lease};"));
         }
         self.host_config.push("}".to_string());
@@ -6556,19 +6630,11 @@ impl Translator {
         let number = |key: &str, default: u64| -> Result<u64, EdgeError> {
             match branch.get(key) {
                 None => Ok(default),
-                Some(value) => value
-                    .as_u64()
-                    .or_else(|| {
-                        value
-                            .as_f64()
-                            .filter(|f| f.fract() == 0.0 && *f >= 0.0)
-                            .map(|f| f as u64)
-                    })
-                    .ok_or_else(|| {
-                        EdgeError::Invalid(format!(
-                            "add-link-monitor {id}: {key} is not a non-negative integer"
-                        ))
-                    }),
+                Some(value) => u64_value(value).ok_or_else(|| {
+                    EdgeError::Invalid(format!(
+                        "add-link-monitor {id}: {key} is not a non-negative integer"
+                    ))
+                }),
             }
         };
         let timeout_ms = number("timeout", LINK_MONITOR_DEFAULT_TIMEOUT_MS)?;
@@ -6703,14 +6769,7 @@ impl Translator {
         let count = |key: &str, default: u64| -> Result<u64, EdgeError> {
             match params.get(key) {
                 None | Some(Value::Null) => Ok(default),
-                Some(value) => value
-                    .as_u64()
-                    .or_else(|| {
-                        value
-                            .as_f64()
-                            .filter(|f| f.fract() == 0.0 && *f >= 0.0)
-                            .map(|f| f as u64)
-                    })
+                Some(value) => u64_value(value)
                     .filter(|n| *n >= 1)
                     .ok_or_else(|| invalid(format!("{key} is not a positive integer"))),
             }
@@ -7770,6 +7829,23 @@ impl Translator {
                 " match ip address {FRR_NAME_PREFIX}-redist-lan-nat-acl"
             ));
             frr_config.push("!".to_string());
+        } else if self.frr_bgp_asn.is_some() {
+            // G3 (tranche 16): the BGP address-family
+            // always redistributes statics through this
+            // route-map, but its body only rendered with
+            // LAN NAT rules, leaving a dangling reference
+            // the live FRR happened to accept. Render the
+            // empty skeleton — the same match against an
+            // ACL with no entries, so nothing redistributes
+            // until LAN NAT prefixes exist — whenever BGP
+            // is configured.
+            frr_config.push(format!(
+                "route-map {FRR_NAME_PREFIX}-redist-lan-nat-rm permit 1"
+            ));
+            frr_config.push(format!(
+                " match ip address {FRR_NAME_PREFIX}-redist-lan-nat-acl"
+            ));
+            frr_config.push("!".to_string());
         }
         for (name, lines) in &self.frr_interfaces {
             frr_config.push(format!("interface {name}"));
@@ -7924,7 +8000,7 @@ fn swanctl_encryption(
             }
         })
         .unwrap_or((name, None));
-    let bits = spec.get("key-size").and_then(Value::as_u64).or(suffix_bits);
+    let bits = spec.get("key-size").and_then(u64_value).or(suffix_bits);
     let checked_bits = |bits: Option<u64>| -> Result<u64, EdgeError> {
         let bits = bits.unwrap_or(128);
         if matches!(bits, 128 | 192 | 256) {
@@ -8226,7 +8302,7 @@ fn swanctl_traffic_selector(
 fn ipsec_sa_command(sa: &Value, id: u64) -> Result<String, EdgeError> {
     let spi = sa
         .get("spi")
-        .and_then(Value::as_u64)
+        .and_then(u64_value)
         .ok_or_else(|| EdgeError::Invalid("ipsec SA without a spi".into()))?;
     let crypto_alg = str_field(sa, "crypto-alg")?;
     let crypto_key = str_field(sa, "crypto-key")?;
@@ -8250,7 +8326,7 @@ fn ipsec_sa_command(sa: &Value, id: u64) -> Result<String, EdgeError> {
 fn xfrm_state_command(sa: &Value, src: &str, dst: &str) -> Result<String, EdgeError> {
     let spi = sa
         .get("spi")
-        .and_then(Value::as_u64)
+        .and_then(u64_value)
         .ok_or_else(|| EdgeError::Invalid("ipsec SA without a spi".into()))?;
     let crypto_alg = str_field(sa, "crypto-alg")?;
     let crypto_key = str_field(sa, "crypto-key")?;
@@ -8927,7 +9003,7 @@ fn parse_filter_groups(params: &Value) -> Result<FilterGroups, EdgeError> {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string(),
-            priority: rule.get("priority").and_then(Value::as_u64).unwrap_or(0),
+            priority: rule.get("priority").and_then(u64_value).unwrap_or(0),
             custom: custom_lines(rule),
         });
     }
@@ -8995,18 +9071,45 @@ fn policy_action(action: &str) -> String {
     }
 }
 
+/// The `custom` lines of a routing request in every
+/// producer form: syncgen's array of strings, the
+/// stored newline-joined string, and the stored array
+/// of `{command}` objects.
 fn custom_lines(params: &Value) -> Vec<String> {
-    params
-        .get("custom")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
+    match params.get("custom") {
+        Some(Value::String(text)) => text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)
+            .collect(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(|item| match item {
+                Value::String(line) => Some(line.clone()),
+                _ => item
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The networks of an `add-routing-bgp` request:
+/// syncgen's `{ipv4}` objects or bare CIDR strings.
+fn bgp_networks(params: &Value) -> Result<Vec<String>, EdgeError> {
+    let mut networks = Vec::new();
+    if let Some(list) = params.get("networks").and_then(Value::as_array) {
+        for network in list {
+            match network {
+                Value::String(cidr) if !cidr.is_empty() => networks.push(cidr.clone()),
+                _ => networks.push(str_field(network, "ipv4")?.to_string()),
+            }
+        }
+    }
+    Ok(networks)
 }
 
 /// Drops the `/prefix` from a CIDR string, for the commands
@@ -9048,20 +9151,368 @@ fn loopback_addr(params: &Value, key: &str, dev_id: &str) -> Result<Option<Strin
     }
 }
 
-/// Whether an `add-interface` request's `routing`
-/// names OSPF (ED-16): the device document carries the
-/// string form (`routing: "OSPF"`), the original
-/// agent's job parameters the list form
-/// (`routing: ["OSPF", ...]`); both are accepted,
-/// case-insensitively.
-fn routing_includes_ospf(params: &Value) -> bool {
+/// A boolean in any producer form crossing the
+/// syncgen/agent boundary (patch 150 audit): a JSON
+/// bool, the string spellings stored documents carry
+/// (`true`/`yes`/`on`/`1`, `false`/`no`/`off`/`0`), or
+/// the numbers 1/0. Anything else is unparseable, not
+/// a silent default (the F37/G2 class).
+fn bool_value(value: &Value) -> Option<bool> {
+    match value {
+        Value::Bool(flag) => Some(*flag),
+        Value::String(text) => match text.trim().to_ascii_lowercase().as_str() {
+            "true" | "yes" | "on" | "1" => Some(true),
+            "false" | "no" | "off" | "0" | "" => Some(false),
+            _ => None,
+        },
+        Value::Number(number) => match number.as_i64() {
+            Some(1) => Some(true),
+            Some(0) => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// One optional boolean field: absent/null stays
+/// absent, a present value must parse in a producer
+/// form or fail naming the field and its context.
+fn bool_field(params: &Value, key: &str, context: &str) -> Result<Option<bool>, EdgeError> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => bool_value(value).map(Some).ok_or_else(|| {
+            EdgeError::Invalid(format!(
+                "{context}: field {key} value {value} is not a boolean"
+            ))
+        }),
+    }
+}
+
+/// An unsigned integer in any producer form: a JSON
+/// integer, an integral float (`10.0`, the F37 form),
+/// or a numeric string (`"10"`, the TS-port form).
+fn u64_value(value: &Value) -> Option<u64> {
+    if let Some(number) = value.as_u64() {
+        return Some(number);
+    }
+    if let Some(number) = value.as_f64() {
+        if number.is_finite() && number >= 0.0 && number.fract() == 0.0 {
+            return Some(number as u64);
+        }
+        return None;
+    }
+    value.as_str().and_then(|text| {
+        let text = text.trim();
+        text.parse::<u64>().ok().or_else(|| {
+            text.parse::<f64>()
+                .ok()
+                .filter(|n| n.is_finite() && *n >= 0.0 && n.fract() == 0.0)
+                .map(|n| n as u64)
+        })
+    })
+}
+
+/// One optional unsigned-integer field, with the same
+/// absent/present discipline as [`bool_field`].
+fn u64_field(params: &Value, key: &str, context: &str) -> Result<Option<u64>, EdgeError> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => u64_value(value).map(Some).ok_or_else(|| {
+            EdgeError::Invalid(format!(
+                "{context}: field {key} value {value} is not a non-negative integer"
+            ))
+        }),
+    }
+}
+
+/// An OSPF area in any producer form (the stored
+/// schema allows a numeric string, an integer, or an
+/// IPv4 string): normalised to the text the routing
+/// daemons take, or an error naming the field.
+fn area_value(value: &Value, context: &str) -> Result<String, EdgeError> {
+    let invalid = || {
+        EdgeError::Invalid(format!(
+            "{context}: field area value {value} is not an OSPF area (integer or IPv4 form)"
+        ))
+    };
+    match value {
+        Value::String(text) => {
+            let text = text.trim();
+            if text.parse::<std::net::Ipv4Addr>().is_ok() || text.parse::<u32>().is_ok() {
+                Ok(text.to_string())
+            } else {
+                Err(invalid())
+            }
+        }
+        _ => u64_value(value)
+            .and_then(|n| u32::try_from(n).ok())
+            .map(|n| n.to_string())
+            .ok_or_else(invalid),
+    }
+}
+
+/// One interface's OSPF designation, merged from the
+/// `routing` entry and the `ospf` object an
+/// `add-interface` request carries (G1).
+struct IfaceOspf {
+    area: String,
+    cost: Option<u64>,
+    priority: Option<u64>,
+    network_type: Option<String>,
+    hello_interval: Option<u64>,
+    dead_interval: Option<u64>,
+    /// An authentication key was designated; no
+    /// rendering exists yet, so the caller notes it
+    /// instead of dropping it silently. The key value
+    /// itself is never copied into a note.
+    auth_key_present: bool,
+    /// Designated keys with no rendering, named for a
+    /// counted note.
+    unrendered_keys: Vec<String>,
+}
+
+/// Parses an `add-interface` request's routing
+/// designation (G1, patch 150). Every producer form
+/// is accepted: the device document's string
+/// (`routing: "OSPF,BGP"`), the list of names
+/// (`["OSPF"]`), syncgen's list of objects
+/// (`[{"protocol":"ospf","area":..,"cost":..}]`), and
+/// the `ospf: {enabled, area, cost}` object syncgen
+/// passes through — including when `routing` names
+/// other protocols beside it, which the old syncgen
+/// fold dropped. An unknown protocol, or a present
+/// field that does not parse, fails naming it; an
+/// explicit `ospf.enabled: false` wins over a routing
+/// entry and is reported through `disabled_note`.
+fn interface_ospf(
+    params: &Value,
+    dev_id: &str,
+) -> Result<(Option<IfaceOspf>, Option<String>), EdgeError> {
+    let context = format!("add-interface {dev_id}");
+    let mut entry: Option<Value> = None;
+    let mut named = false;
+    let mut protocols: Vec<(String, Option<Value>)> = Vec::new();
+    let push_names = |text: &str, protocols: &mut Vec<(String, Option<Value>)>| {
+        for name in text.split(',') {
+            let name = name.trim().to_ascii_lowercase();
+            if !name.is_empty() {
+                protocols.push((name, None));
+            }
+        }
+    };
     match params.get("routing") {
-        Some(Value::String(text)) => text.eq_ignore_ascii_case("ospf"),
-        Some(Value::Array(items)) => items
-            .iter()
-            .filter_map(Value::as_str)
-            .any(|item| item.eq_ignore_ascii_case("ospf")),
-        _ => false,
+        None | Some(Value::Null) => {}
+        Some(Value::String(text)) => push_names(text, &mut protocols),
+        Some(Value::Array(items)) => {
+            for item in items {
+                match item {
+                    Value::String(text) => push_names(text, &mut protocols),
+                    Value::Object(_) => {
+                        let protocol =
+                            item.get("protocol")
+                                .and_then(Value::as_str)
+                                .ok_or_else(|| {
+                                    EdgeError::Invalid(format!(
+                                        "{context}: routing entry {item} carries no protocol name"
+                                    ))
+                                })?;
+                        protocols.push((protocol.trim().to_ascii_lowercase(), Some(item.clone())));
+                    }
+                    other => {
+                        return Err(EdgeError::Invalid(format!(
+                            "{context}: routing entry {other} is neither a protocol name nor an object"
+                        )));
+                    }
+                }
+            }
+        }
+        Some(other) => {
+            return Err(EdgeError::Invalid(format!(
+                "{context}: field routing value {other} is neither a string nor an array"
+            )));
+        }
+    }
+    for (protocol, object) in protocols {
+        match protocol.as_str() {
+            "ospf" => {
+                named = true;
+                if entry.is_none() {
+                    entry = object;
+                }
+            }
+            // BGP networks ride `add-routing-bgp`
+            // (syncgen generates them from this same
+            // designation); static/none designate no
+            // dynamic protocol on the interface.
+            "bgp" | "static" | "none" => {}
+            other => {
+                return Err(EdgeError::Invalid(format!(
+                    "{context}: routing protocol {other} has no interface rendering (ospf, bgp, static, none)"
+                )));
+            }
+        }
+    }
+    let ospf_obj = match params.get("ospf") {
+        None | Some(Value::Null) => None,
+        Some(object @ Value::Object(_)) => Some(object.clone()),
+        Some(other) => {
+            // The local-interface boolean form does not
+            // belong on a physical interface; a bool
+            // here is a designation without settings.
+            match bool_value(other) {
+                Some(true) => {
+                    named = true;
+                    None
+                }
+                Some(false) => {
+                    return Ok((
+                        None,
+                        named.then(|| {
+                            format!(
+                                "{context}: ospf is disabled while routing names it; not rendered"
+                            )
+                        }),
+                    ));
+                }
+                None => {
+                    return Err(EdgeError::Invalid(format!(
+                        "{context}: field ospf value {other} is neither an object nor a boolean"
+                    )));
+                }
+            }
+        }
+    };
+    if let Some(object) = &ospf_obj {
+        if bool_field(object, "enabled", &context)? == Some(false) {
+            return Ok((
+                None,
+                named.then(|| {
+                    format!(
+                        "{context}: ospf.enabled is false while routing names ospf; not rendered"
+                    )
+                }),
+            ));
+        }
+        if bool_field(object, "enabled", &context)? == Some(true) {
+            named = true;
+        }
+    }
+    if !named {
+        return Ok((None, None));
+    }
+    // Merge: the routing entry first, the ospf object
+    // overriding field by field (syncgen derives both
+    // from the same stored object, so they agree; a
+    // hand-written set gets the object's values).
+    let mut merged = entry.unwrap_or_else(|| Value::Object(Default::default()));
+    let mut unrendered_keys = Vec::new();
+    let mut auth_key_present = false;
+    if let Some(object) = &ospf_obj {
+        if let (Some(dst), Some(src)) = (merged.as_object_mut(), object.as_object()) {
+            for (key, value) in src {
+                if key != "enabled" && !value.is_null() {
+                    dst.insert(key.clone(), value.clone());
+                }
+            }
+        }
+    }
+    const KNOWN: &[&str] = &[
+        "protocol",
+        "area",
+        "cost",
+        "priority",
+        "networkType",
+        "helloInterval",
+        "deadInterval",
+        "key",
+        "keyId",
+    ];
+    if let Some(object) = merged.as_object() {
+        for (key, value) in object {
+            if value.is_null() || (value.as_str() == Some("")) {
+                continue;
+            }
+            if key == "key" || key == "keyId" {
+                auth_key_present = true;
+            } else if !KNOWN.contains(&key.as_str()) {
+                unrendered_keys.push(key.clone());
+            }
+        }
+    }
+    let area = match merged.get("area") {
+        None | Some(Value::Null) => "0.0.0.0".to_string(),
+        Some(value) => area_value(value, &context)?,
+    };
+    let bounded = |key: &str, max: u64| -> Result<Option<u64>, EdgeError> {
+        match u64_field(&merged, key, &context)? {
+            Some(value) if value == 0 || value > max => Err(EdgeError::Invalid(format!(
+                "{context}: field {key} value {value} is outside 1..={max}"
+            ))),
+            other => Ok(other),
+        }
+    };
+    let priority = match u64_field(&merged, "priority", &context)? {
+        Some(value) if value > 255 => {
+            return Err(EdgeError::Invalid(format!(
+                "{context}: field priority value {value} is outside 0..=255"
+            )));
+        }
+        other => other,
+    };
+    let network_type = match merged.get("networkType") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) if !text.is_empty() => Some(kebab_network_type(text)),
+        Some(other) => {
+            return Err(EdgeError::Invalid(format!(
+                "{context}: field networkType value {other} is not a string"
+            )));
+        }
+    };
+    Ok((
+        Some(IfaceOspf {
+            area,
+            cost: bounded("cost", 65535)?,
+            priority,
+            network_type,
+            hello_interval: bounded("helloInterval", 65535)?,
+            dead_interval: bounded("deadInterval", 65535)?,
+            auth_key_present,
+            unrendered_keys,
+        }),
+        None,
+    ))
+}
+
+/// A BGP neighbor's `sendCommunity` designation (G2):
+/// the stored/original form is a kind string (`all`,
+/// `both`, `extended`, `large`, `standard`, or empty),
+/// while syncgen emitted a JSON bool until patch 150
+/// and a stored `true` still arrives in that form.
+/// Both are accepted — `true` means `all`, the only
+/// kind a bool can name — and anything else fails
+/// naming the field instead of silently rendering
+/// `no neighbor ... send-community all`.
+fn send_community_value(neighbor: &Value, context: &str) -> Result<Option<String>, EdgeError> {
+    match neighbor.get("sendCommunity") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(kind)) => {
+            let kind = kind.trim().to_ascii_lowercase();
+            match kind.as_str() {
+                "" | "false" | "no" | "0" => Ok(None),
+                "true" | "yes" | "1" => Ok(Some("all".to_string())),
+                "all" | "both" | "extended" | "large" | "standard" => Ok(Some(kind)),
+                _ => Err(EdgeError::Invalid(format!(
+                    "{context}: field sendCommunity value {kind:?} is not a community kind (all, both, extended, large, standard)"
+                ))),
+            }
+        }
+        Some(value) => match bool_value(value) {
+            Some(true) => Ok(Some("all".to_string())),
+            Some(false) => Ok(None),
+            None => Err(EdgeError::Invalid(format!(
+                "{context}: field sendCommunity value {value} is neither a community kind nor a boolean"
+            ))),
+        },
     }
 }
 
@@ -9177,11 +9628,7 @@ fn lan_nat_identity_addresses(prefix: &str) -> Result<Vec<String>, EdgeError> {
 /// `srcPort`/`dstPort`), while hand-written request sets
 /// carry numbers. Both must translate (F1).
 fn port_field(params: &Value, key: &str) -> Option<u64> {
-    params.get(key).and_then(|value| {
-        value
-            .as_u64()
-            .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
-    })
+    params.get(key).and_then(u64_value)
 }
 
 /// Translates one sync request set into an [`EdgePlan`].
@@ -9258,13 +9705,13 @@ pub fn translate_with_physical_names(
             let bandwidth = params.get("bandwidthMbps");
             if let Some(rx) = bandwidth
                 .and_then(|bandwidth| bandwidth.get("rx"))
-                .and_then(Value::as_u64)
+                .and_then(u64_value)
             {
                 translator.iface_rx_mbps.insert(dev_id.to_string(), rx);
             }
             if let Some(tx) = bandwidth
                 .and_then(|bandwidth| bandwidth.get("tx"))
-                .and_then(Value::as_u64)
+                .and_then(u64_value)
             {
                 translator.iface_tx_mbps.insert(dev_id.to_string(), tx);
             }
@@ -9288,7 +9735,7 @@ pub fn translate_with_physical_names(
             "remove-route" => translator.add_route(&params, true)?,
             "add-tunnel" | "modify-tunnel" => translator.add_tunnel(&params)?,
             "remove-tunnel" => translator.remove_tunnel(&params)?,
-            "add-ospf" => translator.add_ospf(&params),
+            "add-ospf" => translator.add_ospf(&params)?,
             "add-routing-general" => translator.add_routing_general(&params),
             "add-routing-filter" => translator.add_routing_filter(&params)?,
             "add-routing-bgp" | "modify-routing-bgp" => translator.add_routing_bgp(&params)?,
@@ -10506,6 +10953,13 @@ mod tests {
                 "route-map flexiwan-redist-bgp-rm permit 1",
                 " match ip address flexiwan-redist-bgp-acl",
                 "!",
+                // G3: the LAN NAT redistribution skeleton
+                // renders even without LAN NAT rules, so
+                // the address-family reference below is
+                // never dangling.
+                "route-map flexiwan-redist-lan-nat-rm permit 1",
+                " match ip address flexiwan-redist-lan-nat-acl",
+                "!",
                 "router bgp 65001",
                 " bgp disable-ebgp-connected-route-check",
                 " no bgp ebgp-requires-policy",
@@ -10533,6 +10987,241 @@ mod tests {
                 "!",
             ]
         );
+    }
+
+    /// G1 (tranche 16): a physical interface's OSPF
+    /// designation renders on both FRR data planes and
+    /// the zebra-rs plane, in syncgen's exact shape
+    /// (routing objects plus the ospf passthrough).
+    #[test]
+    fn physical_interface_ospf_designation_renders() {
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": "pci:0000:00:08.0", "deviceType": "dpdk", "type": "WAN",
+                "dhcp": "no", "addr": "10.10.1.1/30", "addr6": "",
+                "routing": [{"protocol": "ospf", "area": "0.0.0.0", "cost": 10}],
+                "ospf": {"enabled": true, "area": "0.0.0.0", "cost": 10}
+            }}),
+            json!({"entity": "agent", "message": "add-ospf", "params": {
+                "routerId": "10.10.1.1", "custom": [], "redistributeBgp": false
+            }}),
+        ];
+        // Kernel plane: the real interface name.
+        let plan =
+            translate_with_options(&requests, &names(), ControlPlane::Frr, DataPlane::Kernel)
+                .unwrap();
+        assert!(
+            plan.frr_config
+                .contains(&" network 10.10.1.1/30 area 0.0.0.0".to_string()),
+            "{:?}",
+            plan.frr_config
+        );
+        assert!(
+            plan.frr_config
+                .contains(&"interface GigabitEthernet0/8/0".to_string()),
+            "{:?}",
+            plan.frr_config
+        );
+        assert!(
+            plan.frr_config.contains(&" ip ospf cost 10".to_string()),
+            "{:?}",
+            plan.frr_config
+        );
+        // AF-XDP plane: the linux-cp pair name.
+        let plan =
+            translate_with_options(&requests, &names(), ControlPlane::Frr, DataPlane::VppAfXdp)
+                .unwrap();
+        assert!(
+            plan.frr_config
+                .contains(&" network 10.10.1.1/30 area 0.0.0.0".to_string()),
+            "{:?}",
+            plan.frr_config
+        );
+        assert!(
+            plan.frr_config.contains(&"interface vpp0".to_string()),
+            "{:?}",
+            plan.frr_config
+        );
+        assert!(
+            plan.frr_config.contains(&" ip ospf cost 10".to_string()),
+            "{:?}",
+            plan.frr_config
+        );
+        // zebra-rs plane: the area interface entry.
+        let plan = translate_with_options(
+            &requests,
+            &names(),
+            ControlPlane::ZebraRs,
+            DataPlane::Kernel,
+        )
+        .unwrap();
+        let yaml = plan.routing_yaml.join("\n");
+        assert!(yaml.contains("GigabitEthernet0/8/0"), "{yaml}");
+        assert!(yaml.contains("cost: 10"), "{yaml}");
+    }
+
+    /// G1 forms: the document string, integer area,
+    /// string/float cost, DHCP (area in the interface
+    /// block), explicit disable, and named failures for
+    /// unknown protocols and unparseable fields.
+    #[test]
+    fn interface_ospf_designation_forms_and_errors() {
+        let iface = |params: Value| {
+            vec![json!({"entity": "agent", "message": "add-interface", "params": params})]
+        };
+        let base = json!({
+            "dev_id": "pci:0000:00:08.0", "deviceType": "dpdk", "type": "WAN",
+            "dhcp": "no", "addr": "10.10.1.1/30", "addr6": ""
+        });
+        let mut params = base.clone();
+        params["routing"] = json!("OSPF,BGP");
+        params["ospf"] = json!({"area": 5, "cost": "20"});
+        let plan = translate_with_options(
+            &iface(params),
+            &names(),
+            ControlPlane::Frr,
+            DataPlane::Kernel,
+        )
+        .unwrap();
+        assert!(
+            plan.frr_config
+                .contains(&" network 10.10.1.1/30 area 5".to_string()),
+            "{:?}",
+            plan.frr_config
+        );
+        assert!(plan.frr_config.contains(&" ip ospf cost 20".to_string()));
+        // DHCP: no network line, the area enables OSPF
+        // on the interface itself.
+        let mut params = base.clone();
+        params["dhcp"] = json!("yes");
+        params["addr"] = json!("");
+        params["routing"] = json!([{"protocol": "ospf", "area": "0.0.0.1", "cost": 10.0}]);
+        let plan = translate_with_options(
+            &iface(params),
+            &names(),
+            ControlPlane::Frr,
+            DataPlane::Kernel,
+        )
+        .unwrap();
+        assert!(
+            plan.frr_config
+                .contains(&" ip ospf area 0.0.0.1".to_string()),
+            "{:?}",
+            plan.frr_config
+        );
+        assert!(plan.frr_config.contains(&" ip ospf cost 10".to_string()));
+        assert!(
+            !plan
+                .frr_config
+                .iter()
+                .any(|line| line.contains("network 10.")),
+            "{:?}",
+            plan.frr_config
+        );
+        // Explicit disable wins over the routing entry,
+        // with a note.
+        let mut params = base.clone();
+        params["routing"] = json!([{"protocol": "ospf"}]);
+        params["ospf"] = json!({"enabled": false});
+        let plan = translate_with_options(
+            &iface(params),
+            &names(),
+            ControlPlane::Frr,
+            DataPlane::Kernel,
+        )
+        .unwrap();
+        assert!(
+            !plan.frr_config.iter().any(|line| line.contains("ospf")),
+            "{:?}",
+            plan.frr_config
+        );
+        assert!(plan.notes.iter().any(|note| note.contains("is false")));
+        // Unknown protocol and unparseable cost fail by
+        // name, never a silent default.
+        let mut params = base.clone();
+        params["routing"] = json!("RIP");
+        let err = translate_with_options(
+            &iface(params),
+            &names(),
+            ControlPlane::Frr,
+            DataPlane::Kernel,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("rip"), "{err}");
+        let mut params = base;
+        params["routing"] = json!([{"protocol": "ospf", "cost": "fast"}]);
+        let err = translate_with_options(
+            &iface(params),
+            &names(),
+            ControlPlane::Frr,
+            DataPlane::Kernel,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("cost"), "{err}");
+    }
+
+    /// G2 (tranche 16): sendCommunity in the producer
+    /// bool form and the stored kind form both render;
+    /// an unknown kind fails by name. Zero timers and
+    /// multi-hop (the producer's unset form) render
+    /// nothing, and string ASNs/timers parse.
+    #[test]
+    fn bgp_send_community_forms_render() {
+        let bgp = |neighbor: Value| {
+            vec![
+                json!({"entity": "agent", "message": "add-routing-bgp", "params": {
+                    "routerId": "2.2.2.2", "localAsn": "65001",
+                    "networks": ["192.168.50.0/24"],
+                    "neighbors": [neighbor]
+                }}),
+            ]
+        };
+        let neighbor = |send: Value| {
+            json!({
+                "ip": "10.10.1.2", "remoteAsn": "65002",
+                "holdInterval": 0, "keepaliveInterval": 0,
+                "multiHop": 0, "sendCommunity": send, "custom": []
+            })
+        };
+        for (send, expected) in [
+            (json!(true), "  neighbor 10.10.1.2 send-community all"),
+            (json!("both"), "  neighbor 10.10.1.2 send-community both"),
+            (json!(""), "  no neighbor 10.10.1.2 send-community all"),
+            (json!(false), "  no neighbor 10.10.1.2 send-community all"),
+        ] {
+            let plan = translate(&bgp(neighbor(send)), &names()).unwrap();
+            assert!(
+                plan.frr_config.contains(&expected.to_string()),
+                "{expected} in {:?}",
+                plan.frr_config
+            );
+            assert!(
+                plan.frr_config
+                    .contains(&" neighbor 10.10.1.2 ebgp-multihop 1".to_string()),
+                "{:?}",
+                plan.frr_config
+            );
+            assert!(
+                !plan.frr_config.iter().any(|line| line.contains("timers")),
+                "{:?}",
+                plan.frr_config
+            );
+            assert!(
+                plan.frr_config
+                    .contains(&"  network 192.168.50.0/24".to_string()),
+                "{:?}",
+                plan.frr_config
+            );
+            // G3 skeleton present without LAN NAT.
+            assert!(
+                plan.frr_config
+                    .contains(&"route-map flexiwan-redist-lan-nat-rm permit 1".to_string()),
+                "{:?}",
+                plan.frr_config
+            );
+        }
+        let err = translate(&bgp(neighbor(json!("everything"))), &names()).unwrap_err();
+        assert!(err.to_string().contains("sendCommunity"), "{err}");
     }
 
     fn lan_interface() -> Value {

@@ -680,6 +680,46 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Fixed
 
+- **物理インタフェースの OSPF 指定と BGP
+  send-community が描画されるようになりました**
+  （backend + agent、パッチ150、Phase 6 第16弾発見
+  G1/G2/G3）：インタフェースの OSPF 指定は syncgen
+  が `routing` オブジェクト＋`ospf` 素通しに変換
+  していましたが、agent の物理インタフェース変換
+  がそれを消費せず、FRR に `network` 行が出ない
+  ためインタフェース指定だけでは隣接が張れません
+  でした（`ospf.custom` の回避策は実機で有効）。
+  syncgen は保存形式の全て（文書文字列、名前リスト、
+  オブジェクトリスト、`ospf` オブジェクト、`bgp`
+  フラグ）を正規化し、agent は物理・カーネル所有・
+  loopback インタフェースで、カーネルと VPP/AF-XDP
+  の FRR プレーン（`network <addr> area`＋
+  インタフェース毎の cost/priority/network-type/
+  タイマー、DHCP は `ip ospf area`）と zebra-rs の
+  area インタフェース項目として描画します。BGP
+  neighbor の `sendCommunity`（保存形は kind 文字列、
+  syncgen は JSON bool で出し agent は文字列として
+  読んでいた）は無言で
+  `no neighbor ... send-community all` になって
+  いました。syncgen は kind を出し（`true` は
+  `all`）、agent は両形式を受け付け、未知の kind は
+  名指しで失敗します。同監査で syncgen/agent 境界の
+  同族の無言脱落も修正しました：インタフェース
+  `bandwidthMbps` と `dnsServers` が境界を越えて
+  いなかった、BGP グローバル `custom` と OSPF
+  グローバルタイマーの脱落、neighbor IP の保存
+  プレフィックス残留、ゼロのタイマー/multi-hop の
+  文字通り描画、両側での bool/string/number 生産者
+  形式（文字列 bool、数値文字列、整数値 float）の
+  既定値落ち。解析できない routing フィールドは
+  名指しで失敗します。G3：LAN NAT 再配布 route-map
+  の骨格は BGP 設定時に常時描画され、
+  `redistribute static route-map
+  flexiwan-redist-lan-nat-rm` の参照が宙に浮く
+  ことはありません。描画と境界跨ぎ生成はテスト
+  検証済み、実機再検証は第17弾待ちで、このパッチで
+  ED-02d/ED-14 の脚が合格することはありません。
+
 - **tunnel-mode ESP の内側 GRE が保護 GRE で
   落ちなくなりました**（agent、パッチ147、Phase 6
   発見 F45）：tunnel-mode 対向（strongSwan、カーネル

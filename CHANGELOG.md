@@ -726,6 +726,49 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **Physical-interface OSPF designation and BGP
+  send-community now render** (backend + agent,
+  patch 150, Phase 6 tranche 16 findings G1/G2/G3):
+  an interface's OSPF designation was converted by
+  syncgen into `routing` objects plus an `ospf`
+  passthrough that the agent's physical-interface
+  translation never consumed, so no `network` line
+  reached FRR and no adjacency formed from the
+  interface designation alone (the `ospf.custom`
+  workaround worked live). Syncgen now normalises
+  every stored routing form (document string, name
+  list, object list, `ospf` object, `bgp` flag) and
+  the agent renders the designation on physical,
+  kernel-owned and loopback interfaces on the kernel
+  and VPP/AF-XDP FRR planes (`network <addr> area`
+  plus per-interface cost/priority/network-type/
+  timers; DHCP interfaces get `ip ospf area`) and as
+  the zebra-rs area interface entry. BGP neighbor
+  `sendCommunity` — a kind string in the stored
+  shape, emitted by syncgen as a JSON bool the agent
+  read as a string — silently rendered
+  `no neighbor ... send-community all`; syncgen now
+  emits the kind (`true` means `all`) and the agent
+  accepts both forms, failing by name on an unknown
+  kind. The same audit fixed sibling silent drops
+  across the syncgen/agent boundary: interface
+  `bandwidthMbps` and `dnsServers` never crossed,
+  BGP global `custom` and OSPF global timers were
+  dropped, neighbor IPs kept their stored prefix,
+  zero timers/multi-hop rendered literally, and
+  bool/string/number producer forms (string booleans,
+  numeric strings, integral floats) fell back to
+  defaults on both sides; present-but-unparseable
+  routing fields now fail naming the field. G3: the
+  LAN NAT redistribution route-map skeleton renders
+  whenever BGP is configured, so the
+  `redistribute static route-map
+  flexiwan-redist-lan-nat-rm` reference is never
+  dangling. Rendering and cross-boundary generation
+  are test-verified; live re-validation is pending
+  tranche 17, and no ED-02d/ED-14 leg passes on this
+  patch.
+
 - **Tunnel-mode ESP inner GRE no longer drops at
   the protected GRE** (agent, patch 147, Phase 6
   finding F45): with a tunnel-mode peer (strongSwan,

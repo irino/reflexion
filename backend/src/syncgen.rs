@@ -114,12 +114,208 @@ fn get<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
     v.get(key).filter(|x| !x.is_null())
 }
 
+/// A stored string field. Numeric stored forms (the
+/// schema declares several string fields whose examples
+/// are numeric, and vice versa) normalise to their
+/// text instead of vanishing (patch 150 audit).
 fn s(v: &Value, key: &str) -> Option<String> {
-    get(v, key).and_then(Value::as_str).map(str::to_string)
+    get(v, key).and_then(|x| match x {
+        Value::String(text) => Some(text.clone()),
+        Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    })
 }
 
+/// A stored boolean field in any producer form: JSON
+/// bool, the string spellings (`true`/`yes`/`on`/`1`,
+/// `false`/`no`/`off`/`0`), or the numbers 1/0. A
+/// bool-only read silently dropped the string forms
+/// (the G2 class).
 fn b(v: &Value, key: &str) -> Option<bool> {
-    get(v, key).and_then(Value::as_bool)
+    get(v, key).and_then(|x| match x {
+        Value::Bool(flag) => Some(*flag),
+        Value::String(text) => match text.trim().to_ascii_lowercase().as_str() {
+            "true" | "yes" | "on" | "1" => Some(true),
+            "false" | "no" | "off" | "0" | "" => Some(false),
+            _ => None,
+        },
+        Value::Number(number) => match number.as_i64() {
+            Some(1) => Some(true),
+            Some(0) => Some(false),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+/// One interface's routing designation, normalised to
+/// the agent's entry form (`[{"protocol": ..}]`, with
+/// the OSPF settings riding the ospf entry) from every
+/// stored form (G1): the document string
+/// (`routing: "OSPF,BGP"`), a list of names, a list of
+/// objects, the `ospf: {enabled, area, cost}` object,
+/// and the `bgp` flag/object. The old fold only ran
+/// when `routing` was an empty array, so a string
+/// designation, or an ospf object beside another
+/// protocol, never reached the agent. An unknown
+/// protocol fails generation naming it; an explicit
+/// `ospf.enabled: false` removes the ospf entry.
+fn interface_routing(iface: &Value, dev_id: &str) -> Result<Vec<Value>, String> {
+    let mut entries: Vec<Value> = Vec::new();
+    let push = |entries: &mut Vec<Value>, protocol: &str, object: Option<&Value>| {
+        if let Some(existing) = entries
+            .iter_mut()
+            .find(|entry| s(entry, "protocol").as_deref() == Some(protocol))
+        {
+            if let (Some(dst), Some(src)) = (existing.as_object_mut(), object.and_then(obj)) {
+                for (key, value) in src {
+                    if key != "protocol" && !value.is_null() {
+                        dst.entry(key.clone()).or_insert_with(|| value.clone());
+                    }
+                }
+            }
+        } else {
+            let mut entry = json!({"protocol": protocol});
+            if let (Some(dst), Some(src)) = (entry.as_object_mut(), object.and_then(obj)) {
+                for (key, value) in src {
+                    if key != "protocol" && !value.is_null() {
+                        dst.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+            entries.push(entry);
+        }
+    };
+    let mut names: Vec<(String, Option<Value>)> = Vec::new();
+    match get(iface, "routing") {
+        None => {}
+        Some(Value::String(text)) => {
+            for name in text.split(',') {
+                let name = name.trim().to_ascii_lowercase();
+                if !name.is_empty() {
+                    names.push((name, None));
+                }
+            }
+        }
+        Some(Value::Array(items)) => {
+            for item in items {
+                match item {
+                    Value::String(text) => {
+                        for name in text.split(',') {
+                            let name = name.trim().to_ascii_lowercase();
+                            if !name.is_empty() {
+                                names.push((name, None));
+                            }
+                        }
+                    }
+                    Value::Object(_) => {
+                        let protocol = s(item, "protocol").ok_or_else(|| {
+                            format!(
+                                "apply: interface {dev_id} routing entry {item} carries no protocol name"
+                            )
+                        })?;
+                        names.push((protocol.trim().to_ascii_lowercase(), Some(item.clone())));
+                    }
+                    other => {
+                        return Err(format!(
+                            "apply: interface {dev_id} routing entry {other} is neither a protocol name nor an object"
+                        ));
+                    }
+                }
+            }
+        }
+        Some(other) => {
+            return Err(format!(
+                "apply: interface {dev_id} routing value {other} is neither a string nor an array"
+            ));
+        }
+    }
+    for (protocol, object) in &names {
+        match protocol.as_str() {
+            "ospf" | "bgp" | "static" | "none" => push(&mut entries, protocol, object.as_ref()),
+            other => {
+                return Err(format!(
+                    "apply: interface {dev_id} routing protocol {other} has no agent rendering (ospf, bgp, static, none)"
+                ));
+            }
+        }
+    }
+    if let Some(ospf) = get(iface, "ospf") {
+        match ospf {
+            Value::Object(_) => {
+                if b(ospf, "enabled") == Some(false) {
+                    entries.retain(|entry| s(entry, "protocol").as_deref() != Some("ospf"));
+                } else if b(ospf, "enabled") == Some(true)
+                    || entries
+                        .iter()
+                        .any(|entry| s(entry, "protocol").as_deref() == Some("ospf"))
+                {
+                    // The object's settings ride the entry
+                    // whether it designated OSPF itself or
+                    // routing did.
+                    let mut settings = ospf.clone();
+                    if let Some(object) = settings.as_object_mut() {
+                        object.remove("enabled");
+                    }
+                    push(&mut entries, "ospf", Some(&settings));
+                }
+            }
+            other => match b(&json!({"v": other}), "v") {
+                Some(true) => push(&mut entries, "ospf", None),
+                Some(false) => {
+                    entries.retain(|entry| s(entry, "protocol").as_deref() != Some("ospf"))
+                }
+                None => {
+                    return Err(format!(
+                        "apply: interface {dev_id} ospf value {other} is neither an object nor a boolean"
+                    ));
+                }
+            },
+        }
+    }
+    match get(iface, "bgp") {
+        Some(Value::Object(object)) => {
+            let wrapped = Value::Object(object.clone());
+            if b(&wrapped, "enabled") == Some(true) {
+                push(&mut entries, "bgp", None);
+            }
+        }
+        Some(other) if b(&json!({"v": other}), "v") == Some(true) => {
+            push(&mut entries, "bgp", None);
+        }
+        Some(_) => {}
+        None => {}
+    }
+    Ok(entries)
+}
+
+/// A BGP neighbor's `sendCommunity` in the agent's
+/// kind-string form (G2): the stored/original shape is
+/// the kind enum, a stored bool `true` means `all`,
+/// and anything else fails generation naming it
+/// instead of emitting a bool the agent dropped.
+fn send_community(neighbor: &Value) -> Result<String, String> {
+    match get(neighbor, "sendCommunity") {
+        None => Ok(String::new()),
+        Some(Value::String(kind)) => {
+            let kind = kind.trim().to_ascii_lowercase();
+            match kind.as_str() {
+                "" | "false" | "no" | "0" => Ok(String::new()),
+                "true" | "yes" | "1" => Ok("all".into()),
+                "all" | "both" | "extended" | "large" | "standard" => Ok(kind),
+                _ => Err(format!(
+                    "apply: bgp neighbor sendCommunity {kind:?} is not a community kind (all, both, extended, large, standard)"
+                )),
+            }
+        }
+        Some(other) => match b(&json!({"v": other}), "v") {
+            Some(true) => Ok("all".into()),
+            Some(false) => Ok(String::new()),
+            None => Err(format!(
+                "apply: bgp neighbor sendCommunity {other} is neither a community kind nor a boolean"
+            )),
+        },
+    }
 }
 
 fn i(v: &Value, key: &str) -> Option<i64> {
@@ -387,19 +583,9 @@ impl Ctx {
                     labels.push(name);
                 }
             }
-            let mut routing: Vec<Value> = arr(iface, "routing").into_iter().cloned().collect();
-            if routing.is_empty() {
-                if let Some(ospf) = get(iface, "ospf").filter(|o| b(o, "enabled") == Some(true)) {
-                    let mut entry = json!({"protocol": "ospf"});
-                    if let Some(area) = get(ospf, "area") {
-                        entry["area"] = area.clone();
-                    }
-                    if let Some(cost) = get(ospf, "cost") {
-                        entry["cost"] = cost.clone();
-                    }
-                    routing.push(entry);
-                }
-            }
+            // G1: every stored routing form normalises
+            // here; the agent renders the designation.
+            let routing = interface_routing(iface, &dev_id)?;
             let mut entry = json!({
                 "dev_id": dev_id,
                 "dhcp": if dhcp { "yes" } else { "no" },
@@ -419,6 +605,25 @@ impl Ctx {
             }
             if let Some(ospf) = get(iface, "ospf") {
                 entry["ospf"] = ospf.clone();
+            }
+            // The agent's QoS slices read the configured
+            // bandwidth from the add-interface params;
+            // it never crossed this boundary before
+            // patch 150, so policer/HTB rates silently
+            // used defaults.
+            if let Some(bandwidth) = get(iface, "bandwidthMbps") {
+                let mut rendered = json!({});
+                for key in ["tx", "rx"] {
+                    if let Some(value) = get(bandwidth, key) {
+                        let number = f(bandwidth, key).ok_or_else(|| {
+                            format!(
+                                "apply: interface {dev_id} bandwidthMbps.{key} value {value} is not a number"
+                            )
+                        })?;
+                        rendered[key] = json!(number);
+                    }
+                }
+                entry["bandwidthMbps"] = rendered;
             }
             if ty == "WAN" {
                 if let Some(gw) = s(iface, "gateway") {
@@ -449,7 +654,19 @@ impl Ctx {
                 if let Some(mon) = get(iface, "monitorInternet") {
                     entry["monitorInternet"] = mon.clone();
                 }
-                let dns: Vec<Value> = arr(iface, "dns").into_iter().cloned().collect();
+                // Stored as `dnsServers` in the schema
+                // shape, `dns` in others; either may be a
+                // list or one string.
+                let dns: Vec<Value> = ["dns", "dnsServers"]
+                    .iter()
+                    .flat_map(|key| match get(iface, key) {
+                        Some(Value::Array(items)) => items.clone(),
+                        Some(Value::String(single)) if !single.is_empty() => {
+                            vec![json!(single)]
+                        }
+                        _ => Vec::new(),
+                    })
+                    .collect();
                 if !dns.is_empty() {
                     entry["dns"] = json!(dns);
                 }
@@ -475,7 +692,7 @@ impl Ctx {
             let ip = s(lb, "ip")
                 .or_else(|| s(lb, "addr"))
                 .ok_or_else(|| format!("apply: edge loopback {idx} without ip"))?;
-            if !valid_cidr(&ip) {
+            if !valid_cidr(&ip) && ip.parse::<IpAddr>().is_err() {
                 return Err(format!(
                     "apply: edge loopback {idx} ip {ip} is not a valid CIDR"
                 ));
@@ -489,7 +706,7 @@ impl Ctx {
                 "multilink": {"labels": []},
                 "deviceType": "dpdk",
                 "configuration": {},
-                "routing": arr(lb, "routing").into_iter().cloned().collect::<Vec<_>>(),
+                "routing": interface_routing(lb, &format!("loopback:{idx}"))?,
             }));
         }
         // One add-interface request per interface (the fork
@@ -514,20 +731,26 @@ impl Ctx {
         });
         if let Some(ospf) = ospf_src {
             if b(&ospf, "enabled") != Some(false) {
-                requests.push(request(
-                    "add-ospf",
-                    json!({
-                        "routerId": s(&ospf, "routerId").unwrap_or_default(),
-                        "custom": custom_lines(get(&ospf, "custom")),
-                        "redistributeBgp": b(&ospf, "redistributeBgp").unwrap_or(false)
-                            && get(payload, "bgp")
-                                .map(|bgp| {
-                                    b(bgp, "enable") != Some(false)
-                                        && b(bgp, "enabled") != Some(false)
-                                })
-                                .unwrap_or(false),
-                    }),
-                ));
+                let mut params = json!({
+                    "routerId": s(&ospf, "routerId").unwrap_or_default(),
+                    "custom": custom_lines(get(&ospf, "custom")),
+                    "redistributeBgp": b(&ospf, "redistributeBgp").unwrap_or(false)
+                        && get(payload, "bgp")
+                            .map(|bgp| {
+                                b(bgp, "enable") != Some(false)
+                                    && b(bgp, "enabled") != Some(false)
+                            })
+                            .unwrap_or(false),
+                });
+                // The stored global timers cross too; the
+                // agent counts them (no router-level FRR
+                // form) instead of dropping them here.
+                for key in ["helloInterval", "deadInterval"] {
+                    if let Some(value) = i(&ospf, key) {
+                        params[key] = json!(value);
+                    }
+                }
+                requests.push(request("add-ospf", params));
             }
         }
 
@@ -571,7 +794,9 @@ impl Ctx {
             let mut neighbors = Vec::new();
             for n in arr(bgp, "neighbors") {
                 neighbors.push(json!({
-                    "ip": s(n, "ip").unwrap_or_default(),
+                    // The stored form may carry a prefix
+                    // (`1.1.1.1/24`); a neighbor is a host.
+                    "ip": ip_part(&s(n, "ip").unwrap_or_default()).to_string(),
                     "remoteAsn": i(n, "remoteASN")
                         .or_else(|| i(n, "remoteAsn"))
                         .unwrap_or_default(),
@@ -585,7 +810,7 @@ impl Ctx {
                         .or_else(|| i(n, "keepaliveInterval"))
                         .unwrap_or_default(),
                     "custom": custom_lines(get(n, "custom")),
-                    "sendCommunity": b(n, "sendCommunity").unwrap_or(false),
+                    "sendCommunity": send_community(n)?,
                     "multiHop": i(n, "multiHop").unwrap_or_default(),
                 }));
             }
@@ -611,20 +836,18 @@ impl Ctx {
                         "holdInterval": i(bgp, "holdInterval").unwrap_or_default(),
                         "keepaliveInterval": i(bgp, "keepaliveInterval").unwrap_or_default(),
                         "custom": [],
-                        "sendCommunity": false,
+                        "sendCommunity": "",
                         "multiHop": 0,
                     }));
                 }
             }
             let mut networks = Vec::new();
             for iface in &assigned {
-                let routing_bgp = arr(iface, "routing").iter().any(|entry| {
-                    entry.as_str() == Some("BGP") || s(entry, "protocol").as_deref() == Some("bgp")
-                });
-                if routing_bgp
-                    || b(iface, "bgp") == Some(true)
-                    || get(iface, "bgp").map(|v| b(v, "enabled") == Some(true)) == Some(true)
-                {
+                let dev_id = s(iface, "devId").unwrap_or_default();
+                let routing_bgp = interface_routing(iface, &dev_id)?
+                    .iter()
+                    .any(|entry| s(entry, "protocol").as_deref() == Some("bgp"));
+                if routing_bgp {
                     if let Some(addr) = cidr_of(iface, "addr", "IPv4", "IPv4Mask") {
                         networks.push(json!({"ipv4": addr}));
                     }
@@ -642,6 +865,7 @@ impl Ctx {
                     "redistributeOspf": b(bgp, "redistributeOspf").unwrap_or(false),
                     "bestPathMultipathRelax": b(bgp, "bestPathMultipathRelax")
                         .unwrap_or(false),
+                    "custom": custom_lines(get(bgp, "custom")),
                 }),
             ));
         }
@@ -2417,6 +2641,151 @@ mod tests {
             conf.content.contains("local_ts = 10.0.0.0/32[tcp/8443]"),
             "{}",
             conf.content
+        );
+    }
+
+    /// G1/G2 cross-boundary (tranche 16): the stored
+    /// shapes that silently dropped — an interface
+    /// OSPF designation (document string form plus the
+    /// ospf object) and BGP `sendCommunity` (kind
+    /// string and bool) — generate requests the real
+    /// agent translator renders on the kernel and
+    /// AF-XDP FRR planes and the zebra-rs plane. The
+    /// fixture is syncgen's exact serialized output,
+    /// not a hand-written approximation.
+    #[tokio::test]
+    async fn interface_ospf_and_send_community_cross_the_boundary() {
+        let (store, mut device) = seeded_store().await;
+        let payload = &mut device.payload;
+        payload["interfaces"][0]["routing"] = json!("OSPF");
+        payload["interfaces"][0]["ospf"] = json!({"enabled": true, "area": "0.0.0.0", "cost": 10});
+        payload["interfaces"][0]["bandwidthMbps"] = json!({"tx": 300.0, "rx": "200"});
+        payload["interfaces"][0]["dnsServers"] = json!(["192.168.1.1"]);
+        payload["interfaces"][1]["bgp"] = json!(true);
+        payload["ospf"] = json!({
+            "routerId": "10.10.1.1", "custom": "",
+            "helloInterval": 10, "deadInterval": 40,
+        });
+        payload["bgp"] = json!({
+            "enable": true, "localASN": "65001", "routerId": "10.10.1.1",
+            "redistributeOspf": "true",
+            "neighbors": [
+                {"ip": "10.10.1.2/30", "remoteASN": "65002",
+                 "sendCommunity": "both", "multiHop": 1},
+                {"ip": "10.10.1.6", "remoteASN": 65003,
+                 "sendCommunity": true, "multiHop": 1},
+            ],
+        });
+        let generated = generate(&store, &device).await.unwrap();
+        let requests: Vec<Value> = generated
+            .requests
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r["message"].as_str(),
+                    Some("add-interface" | "add-ospf" | "add-routing-bgp")
+                )
+            })
+            .cloned()
+            .collect();
+        // The exact producer shapes.
+        let wan = requests
+            .iter()
+            .find(|r| r["params"]["dev_id"] == "pci:0000:00:08.00")
+            .expect("wan add-interface generated");
+        assert_eq!(
+            wan["params"]["routing"],
+            json!([{"protocol": "ospf", "area": "0.0.0.0", "cost": 10}])
+        );
+        assert_eq!(wan["params"]["bandwidthMbps"]["tx"], 300.0);
+        assert_eq!(wan["params"]["bandwidthMbps"]["rx"], 200.0);
+        assert_eq!(wan["params"]["dns"], json!(["192.168.1.1"]));
+        let bgp = verb(&generated.requests, "add-routing-bgp").expect("bgp generated");
+        assert_eq!(bgp["neighbors"][0]["ip"], "10.10.1.2");
+        assert_eq!(bgp["neighbors"][0]["sendCommunity"], "both");
+        assert_eq!(bgp["neighbors"][1]["sendCommunity"], "all");
+        assert_eq!(bgp["networks"], json!([{"ipv4": "192.168.50.1/24"}]));
+
+        let names = std::collections::HashMap::from([
+            ("pci:0000:00:08.00".to_string(), "enp0s8".to_string()),
+            ("pci:0000:00:09.00".to_string(), "enp0s9".to_string()),
+        ]);
+        for dataplane in [
+            reflexion_agent::edge::DataPlane::Kernel,
+            reflexion_agent::edge::DataPlane::VppAfXdp,
+        ] {
+            let plan = reflexion_agent::edge::translate_with_options(
+                &requests,
+                &names,
+                reflexion_agent::edge::ControlPlane::Frr,
+                dataplane,
+            )
+            .unwrap();
+            for expected in [
+                " network 192.168.1.78/24 area 0.0.0.0",
+                " ip ospf cost 10",
+                "  neighbor 10.10.1.2 send-community both",
+                "  neighbor 10.10.1.6 send-community all",
+                "  network 192.168.50.1/24",
+                "route-map flexiwan-redist-lan-nat-rm permit 1",
+            ] {
+                assert!(
+                    plan.frr_config.contains(&expected.to_string()),
+                    "{dataplane:?}: {expected} in {:?}",
+                    plan.frr_config
+                );
+            }
+            assert!(
+                !plan
+                    .frr_config
+                    .contains(&"  no neighbor 10.10.1.6 send-community all".to_string()),
+                "{:?}",
+                plan.frr_config
+            );
+        }
+        let plan = reflexion_agent::edge::translate_with_options(
+            &requests,
+            &names,
+            reflexion_agent::edge::ControlPlane::ZebraRs,
+            reflexion_agent::edge::DataPlane::Kernel,
+        )
+        .unwrap();
+        let yaml = plan.routing_yaml.join("\n");
+        assert!(yaml.contains("if-name: enp0s8"), "{yaml}");
+        assert!(yaml.contains("cost: 10"), "{yaml}");
+        // The send-community designation is counted on
+        // the zebra-rs plane, not silently dropped.
+        assert!(
+            plan.notes
+                .iter()
+                .any(|note| note.contains("send-community")),
+            "{:?}",
+            plan.notes
+        );
+    }
+
+    #[test]
+    fn routing_designation_errors_name_the_field() {
+        let err = interface_routing(&json!({"routing": "RIP"}), "pci:x").unwrap_err();
+        assert!(err.contains("rip"), "{err}");
+        let err = send_community(&json!({"sendCommunity": "everything"})).unwrap_err();
+        assert!(err.contains("sendCommunity"), "{err}");
+        // An ospf object beside another protocol still
+        // designates OSPF (the old fold dropped it).
+        let entries = interface_routing(
+            &json!({
+                "routing": ["BGP"],
+                "ospf": {"enabled": true, "area": 5, "cost": "20"},
+            }),
+            "pci:x",
+        )
+        .unwrap();
+        assert_eq!(
+            entries,
+            vec![
+                json!({"protocol": "bgp"}),
+                json!({"protocol": "ospf", "area": 5, "cost": "20"}),
+            ]
         );
     }
 }

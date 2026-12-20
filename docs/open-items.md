@@ -1664,6 +1664,19 @@ closes, count stays 21 parents.
       VPP FIB with no manual lcp-sync; the P6-11b topical set was not run.
     - ED-02d.3 FRR + VPP+DPDK (linux-cp leg on the DPDK attachment). **Not run**.
     - ED-02d.4 FRR + cradle — **N/A, with reason**: cradle requires zebra-rs.
+    - G1/G2/G3 note (patch 150): tranche 16 found the physical-interface
+      OSPF designation unrendered (G1), BGP `sendCommunity` silently
+      dropped (G2), and the LAN NAT redistribution route-map reference
+      dangling without LAN NAT (G3, accepted by the live FRR). All three
+      are code-fixed in patch 150 (syncgen routing normalisation, agent
+      rendering on kernel and VPP/AF-XDP FRR planes and the zebra-rs
+      area entry, kind-string send-community with the bool form accepted,
+      route-map skeleton whenever BGP is configured), with a
+      syncgen/agent boundary audit for sibling silent drops. Live
+      re-validation is pending tranche 17 (P6-11a interface-designated
+      OSPF adjacency without the `ospf.custom` workaround, send-community
+      readback, P6-11b/11d as judged there); no ED-02d sub-entry passes
+      on the code fix alone.
   - ED-02e `FRR_NAME_PREFIX` on hardware: the constant `"flexiwan"` (from the original's
     `frr.config_prefix`) is assumed, not confirmed on a real device. No variant split: the
     prefix is an FRR construct; zebra-rs is N/A for this sub-item.
@@ -2537,6 +2550,10 @@ closes, count stays 21 parents.
   tunnel routes) and, via linux-cp, into the VPP FIB on AF-XDP (tranches 5-7). Partial
   evidence for ED-14a/b only; the P6-11 topical set (OSPF+static apply with readback,
   prefix/policy, `get-bgp-status` live data) was not run, so no ED-14 sub-entry passes.
+- G1/G2/G3 note (patch 150): see ED-02d. The interface-OSPF rendering,
+  BGP send-community and LAN NAT route-map skeleton fixes are
+  code-complete and test-verified; ED-14a/b live re-validation is
+  pending tranche 17 and no sub-entry passes on this patch.
 - Confidence: needs coordinator check.
 
 ---
