@@ -7825,8 +7825,21 @@ impl Translator {
             //   reflexion-local-control node, ordered
             //   before nat-pre-out2in, diverts a packet
             //   addressed to a local /32 straight to
-            //   ip4-lookup. It keys off the FIB receive
-            //   entry, so it also covers a DHCP-learned
+            //   ip4-lookup, and likewise any local-
+            //   destined packet at TTL 1 (F48: NAT44
+            //   out2in applies its transit TTL check
+            //   before session/static/identity
+            //   arbitration, so the peer's BGP OPEN --
+            //   IP_TTL 1 on bgpd's connected socket,
+            //   default TTL on the handshake -- died
+            //   with ICMP time-exceeded and never
+            //   reached the identity mapping; the
+            //   pinned-VPP probe shows session replies
+            //   and static forwards at TTL 1 dying the
+            //   same way, so the diversion takes no
+            //   delivery away from NAT44). It keys off
+            //   the FIB receive entry, so it also
+            //   covers a DHCP-learned
             //   WAN address; the identity half needs the
             //   static address at render time, and a
             //   DHCP WAN gets a note instead of silence.
@@ -7858,7 +7871,7 @@ impl Translator {
                         }
                     }
                     None => notes.push(format!(
-                        "add-interface {}: WAN NAT is enabled but the interface has no static IPv4 address in this set (DHCP); the WAN-address NAT44 identity mapping for local control-plane delivery (BGP/IKE/BFD, F46) is not generated, only the local-control bypass for protocols NAT44 cannot translate (OSPF)",
+                        "add-interface {}: WAN NAT is enabled but the interface has no static IPv4 address in this set (DHCP); the WAN-address NAT44 identity mapping for local control-plane delivery (BGP/IKE/BFD, F46) is not generated, only the local-control bypass for protocols NAT44 cannot translate (OSPF) and for TTL-1 local-destined packets (BGP OPEN, F48)",
                         iface.dev_id
                     )),
                 }

@@ -259,17 +259,33 @@ autoendian define reflexion_dscp_mark_details
  * This plugin's reflexion-local-control node therefore
  * sits on the ip4-unicast arc before nat-pre-out2in
  * and diverts a packet straight to ip4-lookup when
- * its protocol is one NAT44 cannot translate (not
- * TCP/UDP/ICMP, so no NAT44 session or static mapping
- * can exist for it) and its destination is a local
- * /32 in the packet's FIB (the receive entry: the WAN
- * address itself, a loopback, a DHCP-learned address
- * alike -- no agent-programmed address list to go
- * stale). Everything else continues down the arc
- * untouched, NAT44 included. The FIB then delivers
- * the packet to ip4-local / the linux-cp punt exactly
- * as it does for multicast hello, which already
- * worked.
+ * its destination is a local /32 in the packet's FIB
+ * (the receive entry: the WAN address itself, a
+ * loopback, a DHCP-learned address alike -- no
+ * agent-programmed address list to go stale) and
+ * either its protocol is one NAT44 cannot translate
+ * (not TCP/UDP/ICMP, so no NAT44 session or static
+ * mapping can exist for it) or its TTL is 1 (F48:
+ * tranche 17 reached BGP OpenSent / OSPF Exchange,
+ * then the peer's BGP OPEN never arrived -- bgpd
+ * sets IP_TTL 1 on the connected socket while the
+ * handshake rode the default TTL, and the pinned-VPP
+ * probe shows NAT44 out2in applying its transit TTL
+ * check before any session, static-mapping or
+ * identity-mapping arbitration, so every TTL-1
+ * packet addressed to this box, TCP/UDP/ICMP and
+ * SYN included, dies with ICMP time-exceeded; the
+ * same probe shows session replies and static
+ * forwards at TTL 1 dying the same way, so the
+ * diversion cannot take delivery away from an
+ * arbitration that would have succeeded, though a
+ * TTL-1 packet that matched a session or static
+ * mapping now punts to the local stack instead of
+ * drawing the time-exceeded). Everything else
+ * continues down the arc untouched, NAT44 included.
+ * The FIB then delivers the packet to ip4-local /
+ * the linux-cp punt exactly as it does for multicast
+ * hello, which already worked.
  */
 
 /** @brief Enable or disable local-control delivery on

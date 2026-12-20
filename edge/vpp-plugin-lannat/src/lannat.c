@@ -667,23 +667,40 @@ VNET_FEATURE_INIT (reflexion_dscp_mark, static) = {
 
 
 /*
- * Local-control delivery past NAT44 (F46): see the
- * reflexion_local_control_set comment in
- * reflexion_lannat.api. A packet whose protocol NAT44
- * cannot translate (not TCP/UDP/ICMP -- OSPF proto 89
- * is the live case) and whose destination is a local
+ * Local-control delivery past NAT44 (F46/F48): see
+ * the reflexion_local_control_set comment in
+ * reflexion_lannat.api. A packet addressed to a local
  * /32 in the packet's FIB skips the rest of the
  * ip4-unicast arc, nat-pre-out2in included, and goes
  * straight to ip4-lookup, where the receive entry
- * delivers it to ip4-local / the linux-cp punt. The
- * packet is read at its current data (the AF-XDP
- * placement is b->data + 256, F36/F41) and no buffer
- * opaque field is touched, so a packet that is not
- * diverted reaches NAT44 with the sv-reassembly cache
- * exactly as the dscp-mark repair left it (F43).
+ * delivers it to ip4-local / the linux-cp punt, when
+ * either its protocol is one NAT44 cannot translate
+ * (not TCP/UDP/ICMP -- OSPF proto 89 is the live
+ * case, F46) or its TTL is 1 (F48: NAT44 out2in
+ * applies its transit TTL check before any session,
+ * static-mapping or identity-mapping arbitration, so
+ * a TTL-1 packet addressed to this box -- a BGP OPEN,
+ * whose sender sets IP_TTL 1 on the connected socket
+ * while the handshake rode the default TTL -- dies
+ * with ICMP time-exceeded and never reaches the
+ * identity mapping; probe-verified on the pinned
+ * VPP for TCP/UDP/ICMP, SYN included, and for
+ * session replies and static forwards alike, so
+ * diverting the TTL-1 form cannot take delivery away
+ * from any NAT44 arbitration that would have
+ * succeeded). TTL above 1 TCP/UDP/ICMP stays on the
+ * arc: NAT44 owns its arbitration (session, static
+ * mapping, then the agent's WAN-address identity
+ * mapping). The packet is read at its current data
+ * (the AF-XDP placement is b->data + 256, F36/F41)
+ * and no buffer opaque field is touched, so a packet
+ * that is not diverted reaches NAT44 with the
+ * sv-reassembly cache exactly as the dscp-mark repair
+ * left it (F43).
  */
 #define foreach_reflexion_local_control_error         \
   _ (DIVERTED, "local-destined packets diverted to lookup") \
+  _ (DIVERTED_TTL, "ttl-1 local-destined packets diverted to lookup") \
   _ (PASSED, "packets passed down the arc")
 
 typedef enum
@@ -710,6 +727,7 @@ typedef struct
 {
   u32 sw_if_index;
   u8 protocol;
+  u8 ttl;
   u8 diverted;
 } reflexion_local_control_trace_t;
 
@@ -721,8 +739,8 @@ format_reflexion_local_control_trace (u8 *s, va_list *args)
   reflexion_local_control_trace_t *t =
     va_arg (*args, reflexion_local_control_trace_t *);
 
-  s = format (s, "reflexion-local-control: sw_if_index %d proto %u %s",
-	      t->sw_if_index, t->protocol,
+  s = format (s, "reflexion-local-control: sw_if_index %d proto %u ttl %u %s",
+	      t->sw_if_index, t->protocol, t->ttl,
 	      t->diverted ? "diverted to ip4-lookup" : "passed");
   return s;
 }
@@ -730,7 +748,15 @@ format_reflexion_local_control_trace (u8 *s, va_list *args)
 /* Whether dst is a local /32 (a receive entry) in the
    given FIB: the WAN interface address, a loopback or
    a DHCP-learned address alike. A connected prefix, an
-   adjacency or a drop entry is not local delivery. */
+   adjacency or a drop entry is not local delivery.
+   The FIB index must come from
+   vlib_buffer_get_ip4_fib_index: the buffer field
+   named ip.fib_index is a save_protocol union the
+   sv-reassembly cache writes for TCP/UDP, and reading
+   it as a FIB index (the F46 form, harmless only
+   while the value happened to be the default FIB)
+   crashes the lookup once TTL-1 TCP reaches this
+   node (F48 probe). */
 static_always_inline int
 local_control_dst_is_local (u32 fib_index, const ip4_address_t *dst)
 {
@@ -781,25 +807,32 @@ VLIB_NODE_FN (reflexion_local_control_node)
 	  sw_if_index0 = vnet_buffer (b0)->sw_if_index[VLIB_RX];
 	  ip0 = vlib_buffer_get_current (b0);
 
-	  /* TCP/UDP/ICMP stay on the arc: NAT44 owns
-	     their arbitration (session, static mapping,
-	     then the agent's WAN-address identity
-	     mapping, F46). Only a protocol NAT44 cannot
+	  /* TCP/UDP/ICMP above TTL 1 stay on the arc:
+	     NAT44 owns their arbitration (session, static
+	     mapping, then the agent's WAN-address identity
+	     mapping, F46). A protocol NAT44 cannot
 	     translate -- so no session or mapping can
-	     exist for it -- may bypass out2in, and only
-	     when it is addressed to this box. */
-	  if (ip0->protocol != IP_PROTOCOL_TCP
-	      && ip0->protocol != IP_PROTOCOL_UDP
-	      && ip0->protocol != IP_PROTOCOL_ICMP
+	     exist for it -- may bypass out2in when it is
+	     addressed to this box, and so may any
+	     local-destined packet at TTL 1, which NAT44
+	     would kill with ICMP time-exceeded before
+	     arbitrating at all (F48, the BGP OPEN case). */
+	  if ((ip0->ttl <= 1
+	       || (ip0->protocol != IP_PROTOCOL_TCP
+		   && ip0->protocol != IP_PROTOCOL_UDP
+		   && ip0->protocol != IP_PROTOCOL_ICMP))
 	      && local_control_dst_is_local (
-		   vnet_buffer (b0)->ip.fib_index,
+		   vlib_buffer_get_ip4_fib_index (b0),
 		   &ip0->dst_address))
 	    diverted = 1;
 
 	  if (diverted)
 	    vlib_node_increment_counter (
 	      vm, reflexion_local_control_node.index,
-	      REFLEXION_LOCAL_CONTROL_ERROR_DIVERTED, 1);
+	      ip0->ttl <= 1
+		? REFLEXION_LOCAL_CONTROL_ERROR_DIVERTED_TTL
+		: REFLEXION_LOCAL_CONTROL_ERROR_DIVERTED,
+	      1);
 	  else
 	    {
 	      vlib_node_increment_counter (
@@ -815,6 +848,7 @@ VLIB_NODE_FN (reflexion_local_control_node)
 		vlib_add_trace (vm, node, b0, sizeof (*t));
 	      t->sw_if_index = sw_if_index0;
 	      t->protocol = ip0->protocol;
+	      t->ttl = ip0->ttl;
 	      t->diverted = diverted;
 	    }
 

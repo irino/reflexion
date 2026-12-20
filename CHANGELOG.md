@@ -750,6 +750,35 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **TTL-1 control traffic to the WAN address is
+  delivered locally on VPP planes** (plugin + agent,
+  patch 154, Phase 6 tranche 17 finding F48): tranche
+  17 reached BGP OpenSent and OSPF Exchange on AF-XDP
+  (the F46 halves working), then the peer's BGP OPEN
+  never arrived — bgpd sets IP_TTL 1 on the connected
+  socket while the handshake rode the default TTL,
+  and NAT44 out2in applies its transit TTL check
+  before any session, static-mapping or
+  identity-mapping arbitration, so every TTL-1 packet
+  addressed to the WAN address (TCP/UDP/ICMP, SYN
+  included; pinned-VPP probe matrix) died with ICMP
+  time-exceeded, matching the live counter arithmetic
+  (+2 hop-limit/blackholed across two OPEN
+  retransmits). The `reflexion-local-control` node now
+  also diverts a local-destined packet at TTL 1 to
+  `ip4-lookup`, counted separately; TTL above 1 keeps
+  NAT44 arbitration, and the probe shows session
+  replies and static forwards at TTL 1 were never
+  delivered either, so no arbitration outcome is
+  taken away (such a packet now punts to the local
+  stack instead of drawing the time-exceeded). The
+  same probe caught the F46 node reading the buffer's
+  `ip.fib_index` save_protocol union as a FIB index —
+  harmless only while the value was the default FIB,
+  a crash once TTL-1 TCP reached the node — now
+  `vlib_buffer_get_ip4_fib_index`. Live re-validation
+  is pending tranche 18 (P6-11b BGP Established); no
+  pass is claimed and the open count stays 21 parents.
 - **The saved interface MTU reaches the VPP interface
   and its linux-cp tap** (agent, patch 153, Phase 6
   tranche 17 finding F47): the `mtu` field crossed

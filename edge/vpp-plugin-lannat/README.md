@@ -90,10 +90,20 @@ time-exceeded — tranche 16, P6-11b). The agent covers
 TCP/UDP/ICMP with an address-only NAT44 identity
 mapping for the WAN address; this node, ordered after
 `reflexion-dscp-mark` and before `nat-pre-out2in`,
-diverts a packet in a protocol NAT44 cannot translate
-(not TCP/UDP/ICMP, so no session or static mapping can
-exist for it) whose destination is a local /32 in the
-packet's FIB straight to `ip4-lookup`. Per-interface
+diverts a packet whose destination is a local /32 in
+the packet's FIB straight to `ip4-lookup` when its
+protocol is one NAT44 cannot translate (not
+TCP/UDP/ICMP, so no session or static mapping can
+exist for it) or its TTL is 1 (F48: NAT44 out2in
+applies its transit TTL check before any session,
+static-mapping or identity-mapping arbitration, so a
+TTL-1 packet addressed to this box — a BGP OPEN, sent
+at IP_TTL 1 while the handshake rode the default TTL —
+died with ICMP time-exceeded; session replies and
+static forwards at TTL 1 died the same way, so the
+diversion takes no delivery away from NAT44, though
+such a packet now punts to the local stack instead of
+drawing the time-exceeded). Per-interface
 enable/disable and readback ride
 `reflexion_local_control_set` / `_dump`; the agent's
 preflight requires the messages for any plan with a

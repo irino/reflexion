@@ -703,6 +703,37 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Fixed
 
+- **WAN アドレス宛の TTL 1 制御トラフィックが VPP
+  プレーンでローカル配送されるようになりました**
+  （plugin + agent、パッチ154、Phase 6 第17弾発見
+  F48）：第17弾は AF-XDP で BGP OpenSent と OSPF
+  Exchange まで進みましたが（F46 の両半分は動作）、
+  対向の BGP OPEN が届きませんでした。bgpd は接続
+  済みソケットに IP_TTL 1 を設定し、ハンドシェイクは
+  既定 TTL で通っていたのに対し、NAT44 out2in は
+  セッション・静的マッピング・identity mapping の
+  どの裁定よりも前にトランジット TTL チェックを
+  適用するため、WAN アドレス宛の TTL 1 パケットは
+  すべて（TCP/UDP/ICMP、SYN 含む。ピン留め VPP
+  プローブのマトリクスで確認）ICMP time-exceeded で
+  死んでいました。実機のカウンタ算術（OPEN 再送2回で
+  hop-limit/blackholed が +2）とも一致します。
+  `reflexion-local-control` ノードはローカル宛 TTL 1
+  パケットも `ip4-lookup` へ振り分けるようになり、
+  別カウンタで数えます。TTL 2 以上は NAT44 裁定の
+  ままです。セッション戻りと静的フォワードも TTL 1
+  では従来配送されていなかったことをプローブで
+  確認済みのため、裁定結果を奪うことはありません
+  （そのようなパケットは time-exceeded の代わりに
+  ローカルスタックへ punt されます）。同じプローブで
+  F46 ノードがバッファの `ip.fib_index`
+  （save_protocol 共用体）を FIB インデックスとして
+  読んでいたことも判明しました。値が既定 FIB の
+  間だけ無害で、TTL 1 TCP がノードに届くと
+  クラッシュするため、`vlib_buffer_get_ip4_fib_index`
+  に修正しました。実機再検証は第18弾（P6-11b BGP
+  Established）待ちで、合格主張はなく、未決は親21件
+  のままです。
 - **保存インタフェース MTU が VPP インタフェースと
   その linux-cp tap に届くようになりました**
   （agent、パッチ153、Phase 6 第17弾発見 F47）：

@@ -1749,6 +1749,41 @@ closes, count stays 21 parents.
       NO_MATCH journal, P6-16a no-traffic empty list); no ED-02d
       sub-entry passes on the code fix alone, and F48 (BGP OPEN not
       reaching bgpd) is a separate step.
+    - F48 note (patch 154): tranche 17 P6-11b reached BGP OpenSent
+      and OSPF Exchange (the F46 identity mapping and local-control
+      arc read back, generic TTL-64 TCP both ways), then the peer's
+      BGP OPEN never arrived (msgRcvd 0, no ACK, retransmits; the
+      record's vpp0 capture attribution is not supported by the
+      interleaved captures, and the ip4-icmp-error / null-node
+      counters rose by exactly the two OPEN retransmits in the
+      capture window). Mechanism proven on the pinned VPP: bgpd
+      sets IP_TTL 1 on the connected socket while the handshake
+      rode the default TTL, and NAT44 out2in applies its transit
+      TTL check before any session, static-mapping or
+      identity-mapping arbitration, so every TTL-1 packet
+      addressed to the WAN address (TCP/UDP/ICMP, SYN included)
+      dies with ICMP time-exceeded; LAN session replies and static
+      forwards at TTL 1 die the same way, at TTL 64 both
+      translate. Code-fixed in patch 154: the
+      reflexion-local-control node also diverts a local-destined
+      (local /32 in the packet's FIB) packet at TTL 1 to
+      ip4-lookup, counted separately (ttl-1 local-destined
+      packets diverted to lookup); TTL above 1 keeps NAT44
+      arbitration, and a TTL-1 session/static packet now punts
+      to the local stack instead of drawing the time-exceeded
+      (never delivered before, recorded). The fix also replaces
+      the F46 node's read of the buffer ip.fib_index
+      save_protocol union with vlib_buffer_get_ip4_fib_index
+      (crash once TTL-1 TCP reached the node, probe-caught).
+      Both-pin plugin build warning-free, composite probe pass;
+      the linux-cp tap hop to bgpd is unprobed locally. Live
+      re-validation is pending tranche 18 (P6-11b BGP
+      Established with msgRcvd above 0 and Send-Q 0, ttl-1
+      diverted counter rising, ip4-icmp-error flat across OPEN
+      retransmits, OSPF Full, routes in kernel + VPP FIB, client
+      ping both ways, DIA/session/static regression, second
+      apply, retract); ED-02d.2 does not pass on the code fix
+      alone.
   - ED-02e `FRR_NAME_PREFIX` on hardware: the constant `"flexiwan"` (from the original's
     `frr.config_prefix`) is assumed, not confirmed on a real device. No variant split: the
     prefix is an FRR construct; zebra-rs is N/A for this sub-item. **PARTIAL (P6-11d,
@@ -2664,6 +2699,12 @@ closes, count stays 21 parents.
   code-complete and test-verified; ED-14b live re-validation is
   pending tranche 18 (P6-11b/11d, P6-16a) and no sub-entry passes
   on this patch. F48 is a separate step.
+- F48 note (patch 154): see ED-02d. The TTL-1 local-control
+  diversion (NAT44 out2in TTL check before arbitration killed
+  the peer's BGP OPEN) is code-complete and probe-verified on
+  the pinned VPP; ED-14b live re-validation is pending tranche
+  18 (P6-11b BGP Established) and no sub-entry passes on this
+  patch.
 - Confidence: needs coordinator check.
 
 ---
