@@ -54,6 +54,32 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Changed
 
+- **IKEv2 証明書プロビジョニング、agent 生成**
+  （パッチ161、未決事項 ED-02a.1／P6-13b）：本人決定
+  2026-12-21、選択肢A（原典準拠）。agent が原典の
+  `get-device-certificate` job（`{days, type: "ikev2",
+  new}`）に答えるようになりました。端末上で RSA-4096
+  自己署名証明書（`CN=<machineId>`、既定360日）を
+  `openssl` CLI で生成します——原典のプログラムと
+  引数そのままで、Rust crate 群より選択（ring は RSA
+  鍵生成不可、openssl crate は rustls 方針が避ける
+  システム OpenSSL リンクを再導入。根拠は
+  `edge/agent/src/ikev2cert.rs` に記録、新規 Cargo
+  依存なし）。秘密鍵は状態ディレクトリ配下
+  （`ikev2/local_key_<machineId>.pem`、
+  `local_certificate_<machineId>.pem` の隣）に 0600 で
+  書き、カーネル系プレーンでは strongSwan の
+  private／x509 ディレクトリへ鏡像します。端末外へ
+  出ず、plan にもログ・エラーにも現れません（秘匿
+  テスト済み）。backend へ返るのは公開証明書と期限
+  のみです。Edge Ansible は全プレーンで `openssl`
+  パッケージを導入し、strongSwan と共に
+  `/etc/swanctl/private`（0700）を作成します。
+  自証明書描画・VPP local-key 投入・backend の
+  トリガー／保存／再配布／ローテーションはパッチ
+  162–163 で続きます。実機検証（P6-13b）は待ちで、
+  脚合格は主張しません。
+
 - **F49 trace 捕捉：VPP 挙動、ping レート受入**（パッチ158、
   未決事項 AG-09）：文書のみ、本人決定2026-12-21
   （プローブ先行）。ピン留め VPP ローカルプローブ

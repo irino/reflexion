@@ -33,8 +33,25 @@ impl AgentConfig {
     /// is set, else `/etc/machine-id` when readable,
     /// otherwise a persisted generated id from the state dir.
     pub fn machine_id(&self) -> std::io::Result<String> {
-        if let Some(id) = &self.machine_id_override {
-            return Ok(id.clone());
+        resolve_machine_id(&self.state_dir, self.machine_id_override.as_deref())
+    }
+}
+
+/// This machine's id without a full [`AgentConfig`]:
+/// the configured override when one is set, else
+/// `/etc/machine-id` when readable, otherwise a
+/// persisted generated id from the state dir. The
+/// channel handler resolves it this way for the
+/// `get-device-certificate` job (the certificate CN
+/// is the machine id, as in the original), where no
+/// config value is threaded through.
+pub fn resolve_machine_id(
+    state_dir: &Path,
+    machine_id_override: Option<&str>,
+) -> std::io::Result<String> {
+    {
+        if let Some(id) = machine_id_override {
+            return Ok(id.to_string());
         }
         if let Ok(text) = fs::read_to_string("/etc/machine-id") {
             let id = text.trim();
@@ -42,11 +59,11 @@ impl AgentConfig {
                 return Ok(id.to_string());
             }
         }
-        let path = self.state_dir.join("machine-id");
+        let path = state_dir.join("machine-id");
         if let Ok(text) = fs::read_to_string(&path) {
             return Ok(text.trim().to_string());
         }
-        fs::create_dir_all(&self.state_dir)?;
+        fs::create_dir_all(state_dir)?;
         let id = generate_machine_id();
         fs::write(&path, &id)?;
         Ok(id)

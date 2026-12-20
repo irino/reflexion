@@ -32,6 +32,7 @@ pub mod dump;
 pub mod edge;
 pub mod fwabf;
 pub mod healing;
+pub mod ikev2cert;
 pub mod inject;
 pub mod kernelml;
 pub mod linkmonitor;

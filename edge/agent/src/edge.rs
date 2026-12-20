@@ -191,6 +191,15 @@ pub const SWANCTL_CONF_PATH: &str = "/etc/swanctl/conf.d/reflexion.conf";
 /// connection's `remote.certs` names the file (ED-10).
 pub const SWANCTL_X509_DIR: &str = "/etc/swanctl/x509";
 
+/// strongSwan's private-key directory: the device's
+/// own IKEv2 key is mirrored there (0600) by the
+/// `get-device-certificate` job, and `swanctl
+/// --load-all` loads it beside the local certificate
+/// in [`SWANCTL_X509_DIR`] (ED-02a.1, P6-13b). The
+/// key never rides a plan — plans are persisted and
+/// reported, keys are not.
+pub const SWANCTL_PRIVATE_DIR: &str = "/etc/swanctl/private";
+
 /// One host file the applier provisions: a whole file
 /// (path, permission bits, content) carried by the
 /// plan and converged by the real target before the

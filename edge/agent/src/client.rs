@@ -571,7 +571,7 @@ pub async fn run_with_settings(
                     let response = if ignored {
                         request.ok(json!({}))
                     } else {
-                        handle_request_with_apps(&request, engine, period, &apps)
+                        handle_request_with_apps(&request, engine, period, &apps, &machine_id)
                     };
                     // F10: a persisted token rotation ends
                     // this channel once the acknowledgement
@@ -754,7 +754,9 @@ pub fn handle_request(
     stats_period_secs: u64,
 ) -> crate::protocol::Response {
     let apps = crate::applications::Applications::new(engine.applier().state_dir());
-    handle_request_with_apps(request, engine, stats_period_secs, &apps)
+    let machine_id =
+        crate::config::resolve_machine_id(engine.applier().state_dir(), None).unwrap_or_default();
+    handle_request_with_apps(request, engine, stats_period_secs, &apps, &machine_id)
 }
 
 fn handle_request_with_apps(
@@ -762,6 +764,7 @@ fn handle_request_with_apps(
     engine: &SyncEngine,
     stats_period_secs: u64,
     apps: &crate::applications::Applications,
+    machine_id: &str,
 ) -> crate::protocol::Response {
     let applier = engine.applier();
     match (request.entity(), request.message()) {
@@ -792,7 +795,7 @@ fn handle_request_with_apps(
                     jobid: None,
                 };
                 let response =
-                    handle_request_with_apps(&sub_request, engine, stats_period_secs, apps);
+                    handle_request_with_apps(&sub_request, engine, stats_period_secs, apps, machine_id);
                 if response.msg.ok != 1 {
                     return response;
                 }
@@ -1176,6 +1179,27 @@ fn handle_request_with_apps(
             eprintln!("device token rotated (rotation {rotation_id}); reconnecting");
             request.ok(json!({ "rotated": true, "rotationId": rotation_id }))
         }
+        // IKEv2 device certificate (ED-02a.1, P6-13b;
+        // option A, original-faithful): the backend's
+        // `get-device-certificate` job
+        // (`{days, type: "ikev2", new: true}`) generates
+        // the RSA-4096 self-signed pair on this device
+        // (CN = machine id); only the public certificate
+        // and expiry return. `new: false` reports the
+        // existing pair, generating one when none
+        // exists yet. The private key never leaves the
+        // device and never rides a plan or a log line
+        // (see crate::ikev2cert).
+        (Some("agent"), Some("get-device-certificate")) => {
+            let params = request.params().cloned().unwrap_or(Value::Null);
+            match device_certificate(&params, engine, machine_id) {
+                Ok(cert) => request.ok(json!({
+                    "certificate": cert.certificate_pem,
+                    "expireTime": cert.expire_time_unix,
+                })),
+                Err(err) => request.err(err),
+            }
+        }
         // Self-upgrade (OP-09): the original's job verb.
         // The instruction is validated and recorded here;
         // download/verify/swap runs on the executor thread
@@ -1297,6 +1321,77 @@ fn handle_request_with_apps(
             request.message().unwrap_or("<none>")
         )),
     }
+}
+
+/// The `get-device-certificate` job body: parses the
+/// original's params (`days` number or numeric
+/// string, `type: "ikev2"`, `new` bool or string —
+/// producer shapes, never a silent default for a
+/// present-but-unparseable field) and generates or
+/// reports the pair. The strongSwan mirror dirs ride
+/// only on kernel-family planes; on a VPP plane the
+/// pair lives in the IKEv2 directory alone and the
+/// mirror is healed at apply time if the plane later
+/// switches (see the real target's host-file
+/// convergence).
+fn device_certificate(
+    params: &Value,
+    engine: &SyncEngine,
+    machine_id: &str,
+) -> Result<crate::ikev2cert::LocalCertificate, String> {
+    if let Some(kind) = params.get("type") {
+        if kind.as_str() != Some("ikev2") {
+            return Err(format!(
+                "get-device-certificate: type `{kind}` is not `ikev2`"
+            ));
+        }
+    }
+    let days = match params.get("days") {
+        None => crate::ikev2cert::DEFAULT_DAYS,
+        Some(Value::Number(number)) => number.as_u64().ok_or_else(|| {
+            format!("get-device-certificate: days `{number}` is not a positive integer")
+        })?,
+        Some(Value::String(text)) => text.trim().parse::<u64>().map_err(|_| {
+            format!("get-device-certificate: days `{text}` is not a positive integer")
+        })?,
+        Some(other) => {
+            return Err(format!(
+                "get-device-certificate: days `{other}` is not a positive integer"
+            ))
+        }
+    };
+    let new = match params.get("new") {
+        None => true,
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::String(text)) => match text.trim().to_ascii_lowercase().as_str() {
+            "true" | "yes" | "1" => true,
+            "false" | "no" | "0" => false,
+            _ => {
+                return Err(format!(
+                    "get-device-certificate: new `{text}` is not a boolean"
+                ))
+            }
+        },
+        Some(other) => {
+            return Err(format!(
+                "get-device-certificate: new `{other}` is not a boolean"
+            ))
+        }
+    };
+    let kernel_family = !engine.dataplane().uses_vpp();
+    let dirs = crate::ikev2cert::CertDirs {
+        ikev2_dir: engine.applier().state_dir().join("ikev2"),
+        swanctl_x509_dir: kernel_family
+            .then(|| std::path::PathBuf::from(crate::edge::SWANCTL_X509_DIR)),
+        swanctl_private_dir: kernel_family
+            .then(|| std::path::PathBuf::from(crate::edge::SWANCTL_PRIVATE_DIR)),
+    };
+    if !new {
+        if let Some(existing) = crate::ikev2cert::existing(&dirs, machine_id, "openssl")? {
+            return Ok(existing);
+        }
+    }
+    crate::ikev2cert::generate(&dirs, machine_id, days, "openssl")
 }
 
 /// Jitter seed for a scheduled upgrade: the persisted
@@ -2236,6 +2331,7 @@ mod handler_tests {
             &engine,
             0,
             &apps,
+            "edge-test",
         );
         assert_eq!(response.msg.ok, 1, "{}", response.msg.message);
         let installed = apps.installed().unwrap();
@@ -2254,6 +2350,7 @@ mod handler_tests {
             &engine,
             0,
             &apps,
+            "edge-test",
         );
         assert_eq!(response.msg.ok, 0);
     }
@@ -2279,6 +2376,7 @@ mod handler_tests {
             &engine,
             0,
             &apps,
+            "edge-test",
         );
         assert_eq!(response.msg.ok, 1, "{}", response.msg.message);
         // The applied set holds the configuration
@@ -2297,6 +2395,7 @@ mod handler_tests {
             &engine,
             0,
             &apps,
+            "edge-test",
         );
         assert_eq!(response.msg.ok, 1);
         assert!(
@@ -2396,6 +2495,7 @@ mod handler_tests {
             &engine,
             0,
             &apps,
+            "edge-test",
         );
         assert_eq!(response.msg.ok, 1, "{}", response.msg.message);
         // The REST fake fails, so the proxied action
@@ -2412,8 +2512,61 @@ mod handler_tests {
             &engine,
             0,
             &apps,
+            "edge-test",
         );
         assert_eq!(response.msg.ok, 0);
         assert_eq!(response.msg.identity.as_deref(), Some(MONITORNTOP_ID));
+    }
+
+    #[test]
+    fn get_device_certificate_generates_and_reports_only_the_public_half() {
+        // The original job shape; the reply carries the
+        // public certificate + expiry and no key
+        // material anywhere (redaction).
+        let dir = tempfile::tempdir().unwrap();
+        let engine = SyncEngine::new(dir.path()).unwrap();
+        let response = handle_request(
+            &request(json!({
+                "entity": "agent", "message": "get-device-certificate",
+                "params": { "days": 360, "type": "ikev2", "new": true },
+            })),
+            &engine,
+            0,
+        );
+        assert_eq!(response.msg.ok, 1, "{}", response.msg.message);
+        let message = &response.msg.message;
+        let cert = message["certificate"].as_str().unwrap();
+        assert!(cert.contains("BEGIN CERTIFICATE"));
+        assert!(message["expireTime"].as_u64().unwrap() > 0);
+        let rendered = serde_json::to_string(message).unwrap();
+        assert!(!rendered.contains("PRIVATE KEY"), "{rendered}");
+        // new:false reports the same pair without
+        // regenerating (producer string shapes too).
+        let again = handle_request(
+            &request(json!({
+                "entity": "agent", "message": "get-device-certificate",
+                "params": { "days": "360", "type": "ikev2", "new": "false" },
+            })),
+            &engine,
+            0,
+        );
+        assert_eq!(again.msg.ok, 1, "{}", again.msg.message);
+        assert_eq!(again.msg.message["certificate"], message["certificate"]);
+        // A present-but-unparseable field fails by name,
+        // never a silent default.
+        let bad = handle_request(
+            &request(json!({
+                "entity": "agent", "message": "get-device-certificate",
+                "params": { "days": "soon", "type": "ikev2", "new": true },
+            })),
+            &engine,
+            0,
+        );
+        assert_eq!(bad.msg.ok, 0);
+        assert!(
+            bad.msg.message.to_string().contains("days"),
+            "{}",
+            bad.msg.message
+        );
     }
 }

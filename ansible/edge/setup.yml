@@ -979,6 +979,21 @@
       when: edge_ntop | bool
       failed_when: false
 
+    # ------------------------------------------------ openssl (ED-02a.1)
+    # The IKEv2 device certificate is generated on the
+    # device by the agent's get-device-certificate job
+    # driving the openssl CLI, exactly as the original
+    # agent does (RSA-4096 self-signed, CN=machineId;
+    # the private key never leaves the device). Every
+    # plane can carry a certificate tunnel, so the
+    # package is unconditional — a missing program
+    # would fail the job by name at apply time instead.
+    - name: Install openssl (IKEv2 device-certificate generation)
+      ansible.builtin.apt:
+        name: openssl
+        state: present
+        update_cache: true
+
     # ------------------------------------------------ strongSwan (ED-10)
     # The IKE daemon for kernel-family IKEv2 tunnels: the
     # agent renders the swanctl configuration and the
@@ -1000,6 +1015,17 @@
       loop:
         - /etc/swanctl/conf.d
         - /etc/swanctl/x509
+      when: edge_strongswan | bool
+
+    # The device's own IKEv2 key is mirrored here (0600)
+    # by the get-device-certificate job; charon loads it
+    # with `swanctl --load-all` beside the local
+    # certificate in x509 (ED-02a.1, P6-13b).
+    - name: Ensure the swanctl private-key directory exists
+      ansible.builtin.file:
+        path: /etc/swanctl/private
+        state: directory
+        mode: "0700"
       when: edge_strongswan | bool
 
     - name: Enable and start strongSwan (charon)

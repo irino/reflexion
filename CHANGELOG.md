@@ -55,6 +55,34 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Changed
 
+- **IKEv2 certificate provisioning, agent generation**
+  (patch 161, open item ED-02a.1 / P6-13b): maintainer
+  decision 2026-12-21, option A (original-faithful).
+  The agent now answers the original's
+  `get-device-certificate` job (`{days, type: "ikev2",
+  new}`): it generates an RSA-4096 self-signed
+  certificate on the device (`CN=<machineId>`, 360
+  days default) with the `openssl` CLI — the original's
+  program and arguments, chosen over a Rust crate
+  family (ring cannot generate RSA; the openssl crate
+  would reintroduce the system-OpenSSL link the rustls
+  posture avoids; rationale recorded in
+  `edge/agent/src/ikev2cert.rs`, no new Cargo
+  dependency). The private key is written 0600 under
+  the state directory (`ikev2/local_key_<machineId>.pem`
+  beside `local_certificate_<machineId>.pem`) and
+  mirrored into strongSwan's private/x509 directories
+  on kernel-family planes; it never leaves the device,
+  never rides a plan and never appears in a log or
+  error (redaction-tested). Only the public certificate
+  and expiry return to the backend. The Edge Ansible
+  installs the `openssl` package on every plane and
+  creates `/etc/swanctl/private` (0700) with strongSwan.
+  Local-certificate rendering, the VPP local-key load
+  and the backend trigger/save/redistribute/rotation
+  follow in patches 162-163; live validation (P6-13b)
+  is pending, no leg pass claimed.
+
 - **F49 trace capture: VPP behaviour, ping-rate acceptance**
   (patch 158, open item AG-09): documentation only,
   maintainer decision 2026-12-21 (probe-first). The
