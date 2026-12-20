@@ -750,6 +750,39 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **The saved interface MTU reaches the VPP interface
+  and its linux-cp tap** (agent, patch 153, Phase 6
+  tranche 17 finding F47): the `mtu` field crossed
+  from the backend into the add-interface request but
+  was consumed by nobody, so VPP interfaces and their
+  taps kept VPP's 9000 default against a saved 1500,
+  the next apply's linux-cp sync reset a manual tap
+  correction back to 9000, and OSPF database-description
+  packets advertising MTU 9000 were rejected by the
+  1500 peer (adjacency stuck in Exchange/ExStart;
+  a manual tap MTU of 1500 brought OSPF Full, routes
+  in both the kernel and VPP FIBs, and ping through —
+  mechanism proven live). The converter now renders
+  the MTU (default 1500, present-but-invalid values
+  fail by name) onto the VPP interface before
+  `lcp create`, onto the kernel device on
+  kernel-family planes, and onto the edge-loopback,
+  kernel-owned (LTE/WiFi plain form) and explicit-MTU
+  local-tap forms the same audit found; after the CLI
+  section the agent sets the tap side explicitly and
+  reads both sides back, failing the apply by name on
+  a mismatch before routing starts, and an interface
+  leaving the plan restores the 1500 default. The
+  same patch closes two tranche-17 observations: the
+  redistribution route-maps' access-lists now carry
+  explicit `deny any` bodies when empty (P6-11d; bgpd
+  no longer logs NO_MATCH warnings for a nonexistent
+  list, and LAN NAT permit entries are never shadowed),
+  and an empty packet trace answers the empty list
+  instead of `["No packets in trace buffer"]`
+  (P6-16a). Live re-validation is pending tranche 18;
+  no pass is claimed and the open count stays 21
+  parents.
 - **Control-plane unicast to the WAN address is
   delivered locally on VPP planes** (agent + plugin,
   patch 151, Phase 6 tranche 16 finding F46): NAT44's

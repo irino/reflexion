@@ -143,6 +143,21 @@
 //! stopping mid-apply; a plan using neither applies
 //! cleanly on a VPP that loads neither.
 //!
+//! MTU discipline (F47, Phase 6 tranche 17): the saved
+//! interface MTU was consumed by nobody, so VPP
+//! interfaces and their linux-cp taps kept VPP's 9000
+//! default against a saved 1500, the next apply's
+//! linux-cp sync reset a manual tap correction back to
+//! 9000, and OSPF DBD packets advertising MTU 9000 were
+//! rejected by the peer. The converter renders the MTU
+//! onto the VPP interface before `lcp create` (and onto
+//! the kernel device on kernel-family planes); after
+//! the CLI section the target sets the tap side
+//! explicitly and reads both sides back, failing by
+//! name on a mismatch, before routing starts. Leaving
+//! the plan restores a physical interface to the 1500
+//! default; the tap dies with its pair.
+//!
 //! Plane-switch discipline (F29, Phase 6 tranche 8):
 //! the Edge Ansible stops the non-selected plane's
 //! daemons before the agent's first apply on the new
@@ -363,6 +378,13 @@ pub struct FakeRunner {
     /// then succeed (finding F44: a daemon that comes
     /// back inside the retry budget).
     fail_first: Vec<(String, usize, String)>,
+    /// MTUs set through the fake, by device/interface
+    /// name (finding F47): the readback shapes answer
+    /// from these, as the real tap/VPP would after the
+    /// set calls. A test for the mismatch shape
+    /// overrides the readback with `respond`.
+    tap_mtus: Vec<(String, u64)>,
+    vpp_mtus: Vec<(String, u64)>,
 }
 
 impl FakeRunner {
@@ -449,6 +471,55 @@ impl CommandRunner for FakeRunner {
                      path:[19] pl-index:17 ip4 weight=1 pref=0 attached-nexthop:  \
                      oper-flags:resolved,\n"
                 ),
+                stderr: String::new(),
+                success: true,
+            });
+        }
+        // F47 MTU simulation: record the set calls and
+        // answer the readbacks from them.
+        let toks: Vec<&str> = argv.to_vec();
+        match toks.as_slice() {
+            ["ip", "link", "set", "dev", name, "mtu", mtu] => {
+                if let Ok(mtu) = mtu.parse::<u64>() {
+                    self.tap_mtus.retain(|(seen, _)| seen != name);
+                    self.tap_mtus.push((name.to_string(), mtu));
+                }
+            }
+            [_, "-s", _, line] => {
+                let line_toks: Vec<&str> = line.split_whitespace().collect();
+                if let ["set", "interface", "mtu", "packet", mtu, name] = line_toks.as_slice() {
+                    if let Ok(mtu) = mtu.parse::<u64>() {
+                        self.vpp_mtus.retain(|(seen, _)| seen != name);
+                        self.vpp_mtus.push((name.to_string(), mtu));
+                    }
+                }
+            }
+            _ => {}
+        }
+        if let ["ip", "-o", "link", "show", "dev", name] = toks.as_slice() {
+            if let Some((_, mtu)) = self.tap_mtus.iter().find(|(seen, _)| seen == name) {
+                return Ok(CmdOutput {
+                    stdout: format!(
+                        "2: {name}: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu {mtu} \
+                         qdisc fq_codel state UNKNOWN mode DEFAULT group default qlen 1000\n"
+                    ),
+                    stderr: String::new(),
+                    success: true,
+                });
+            }
+        }
+        if joined.ends_with("show interface") && !self.vpp_mtus.is_empty() {
+            let mut stdout = String::from(
+                "              Name               Idx    State  MTU (L3/IP4/IP6/MPLS)     Counter          Count\n",
+            );
+            for (index, (name, mtu)) in self.vpp_mtus.iter().enumerate() {
+                stdout.push_str(&format!(
+                    "{name} {} up {mtu}/0/0/0 rx packets 0\n",
+                    index + 1
+                ));
+            }
+            return Ok(CmdOutput {
+                stdout,
                 stderr: String::new(),
                 success: true,
             });
@@ -4882,9 +4953,21 @@ pub fn invert_host_command(line: &str) -> Result<Option<Vec<String>>, String> {
                 None => Err(uninvertible()),
             }
         }
+        ["ip", "link", "set", "dev", name, "mtu", _] => {
+            // F47 restore: the prior MTU is not in the
+            // line, so retraction restores the 1500
+            // default the saved model itself defaults to
+            // (the resulting plan's own MTU line, when
+            // the interface stays, runs after this and
+            // wins). Before this arm the tunnel devices'
+            // MTU lines had no inverse and every delta
+            // touching one escalated to a full sync.
+            Ok(owned(&["ip", "link", "set", "dev", name, "mtu", "1500"]))
+        }
         ["ip", "link", "set", ..] => {
-            // `... up` <-> `... down` is the only set form
-            // the translator emits with a mechanical inverse.
+            // `... up` <-> `... down` is the other set
+            // form the translator emits with a mechanical
+            // inverse.
             let mut inv: Vec<&str> = strs.clone();
             match inv.last() {
                 Some(&"up") => *inv.last_mut().expect("non-empty") = "down",
@@ -5037,6 +5120,89 @@ fn plan_interface_names(plan: &EdgePlan) -> Vec<String> {
         }
     }
     names
+}
+
+/// One interface MTU a plan desires (F47), as
+/// `(vpp_name, host_name, mtu)`: `host_name` is the
+/// linux-cp pair (`lcp create <vpp> host-if <host>`) or
+/// the tapv2 host side (`create tap id <n>
+/// host-if-name <host>`), `None` for an interface with
+/// no host side (the internal transport loopback).
+/// Extracted from the plan's own CLI lines, so the
+/// convergence below covers every interface kind the
+/// converter renders an MTU for — physical, tunnel and
+/// edge loopbacks, the bridge BVI, local taps — without
+/// a second list to keep in sync. A later MTU line for
+/// the same interface wins, as it does in VPP.
+fn plan_interface_mtus(plan: &EdgePlan) -> Vec<(String, Option<String>, u64)> {
+    let mut hosts: Vec<(String, String)> = Vec::new();
+    let mut mtus: Vec<(String, u64)> = Vec::new();
+    for line in &plan.vpp_cli {
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        match toks.as_slice() {
+            ["lcp", "create", name, "host-if", host] => {
+                hosts.retain(|(seen, _)| seen != name);
+                hosts.push((name.to_string(), host.to_string()));
+            }
+            ["create", "tap", "id", id, "host-if-name", host] => {
+                let name = format!("tap{id}");
+                hosts.retain(|(seen, _)| seen != &name);
+                hosts.push((name, host.to_string()));
+            }
+            ["set", "interface", "mtu", "packet", mtu, name] => {
+                if let Ok(mtu) = mtu.parse::<u64>() {
+                    mtus.retain(|(seen, _)| seen != name);
+                    mtus.push((name.to_string(), mtu));
+                }
+            }
+            _ => {}
+        }
+    }
+    mtus.into_iter()
+        .map(|(name, mtu)| {
+            let host = hosts
+                .iter()
+                .find(|(seen, _)| *seen == name)
+                .map(|(_, host)| host.clone());
+            (name, host, mtu)
+        })
+        .collect()
+}
+
+/// Parses `vppctl show interface` header lines into
+/// `(name, packet MTU)`: the header is `name idx state
+/// mtu/...` (the captured tranche-17 shape
+/// `p6-wan-a/1 2 up 9000/0/0/0 rx packets ...`), and
+/// the first MTU component is the packet/L3 MTU the
+/// plan's `set interface mtu packet` line sets.
+fn parse_show_interface_mtus(text: &str) -> Vec<(String, u64)> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if line.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        let (Some(name), Some(idx), Some(mtu)) = (parts.first(), parts.get(1), parts.get(3)) else {
+            continue;
+        };
+        if idx.parse::<u32>().is_err() {
+            continue;
+        }
+        if let Some(mtu) = mtu.split('/').next().and_then(|n| n.parse::<u64>().ok()) {
+            out.push((name.to_string(), mtu));
+        }
+    }
+    out
+}
+
+/// Parses the MTU out of `ip -o link show dev <name>`
+/// output (the captured shape `120: vpp0: <...> mtu
+/// 9000 qdisc ...`).
+fn parse_ip_link_mtu(text: &str) -> Option<u64> {
+    let toks: Vec<&str> = text.split_whitespace().collect();
+    toks.windows(2)
+        .find(|pair| pair[0] == "mtu")
+        .and_then(|pair| pair[1].parse::<u64>().ok())
 }
 
 /// The static routes a plan installs, as
@@ -5631,6 +5797,31 @@ impl RealTarget {
                         // are a parse error on `protect
                         // del`, patch 118 probe).
                         Some(Some(format!("ipsec tunnel protect del {gre}")))
+                    }
+                }
+                // F47 restore: a physical interface's MTU
+                // outlives its plan membership (the tap is
+                // deleted with the pair, the VPP interface
+                // is not), so leaving the plan restores
+                // the 1500 default — unless the resulting
+                // plan carries its own MTU line for the
+                // interface, which overrides. Loopback and
+                // tap devices are deleted by their own
+                // retract lines and need no restore.
+                ["set", "interface", "mtu", "packet", _, name]
+                    if !name.starts_with("loop") && !name.starts_with("tap") =>
+                {
+                    let overridden = resulting.iter().any(|line| {
+                        let toks: Vec<&str> = line.split_whitespace().collect();
+                        matches!(
+                            toks.as_slice(),
+                            ["set", "interface", "mtu", "packet", _, seen] if seen == name
+                        )
+                    });
+                    if overridden {
+                        Some(None)
+                    } else {
+                        Some(Some(format!("set interface mtu packet 1500 {name}")))
                     }
                 }
                 // Overridden by the resulting plan, removed
@@ -6247,6 +6438,81 @@ impl RealTarget {
             output.stdout.trim(),
             output.stderr.trim()
         ))
+    }
+
+    /// The F47 linux-cp MTU convergence: after the VPP
+    /// CLI section has created the pairs, every MTU the
+    /// plan desires is set on the host side too and
+    /// read back on both sides. Tranche 17: the saved
+    /// interface MTU (1500) was consumed by nobody, so
+    /// the VPP interface and its tap kept VPP's 9000
+    /// default, a manual tap correction was reset to
+    /// 9000 by the next apply's linux-cp sync, and OSPF
+    /// DBD packets advertising MTU 9000 were rejected
+    /// by the 1500 peer. The converter now renders the
+    /// MTU onto the VPP interface before `lcp create`;
+    /// this step does not rely on linux-cp propagating
+    /// it — it sets the tap explicitly (idempotent:
+    /// re-setting the same MTU is a no-op) and verifies
+    /// the tap by `ip -o link` readback and the VPP
+    /// interface by `show interface`, failing the apply
+    /// by name on a mismatch instead of returning
+    /// success over a pair FRR will misjudge. It runs
+    /// before the routing apply, so OSPF/BGP start on
+    /// the converged MTU, and on every apply, so manual
+    /// drift heals the same way the DIA apply used to
+    /// reset it to 9000.
+    fn lcp_mtu_converge(&mut self, plan: &EdgePlan) -> Result<(), String> {
+        let desired = plan_interface_mtus(plan);
+        if desired.is_empty() {
+            return Ok(());
+        }
+        for (name, host, mtu) in &desired {
+            let Some(host) = host else { continue };
+            let mtu_arg = mtu.to_string();
+            let output = self.run(&["ip", "link", "set", "dev", host, "mtu", &mtu_arg])?;
+            if !output.success {
+                return Err(format!(
+                    "linux-cp MTU convergence failed: cannot set tap {host} \
+                     (pair of {name}) to MTU {mtu}: {} {} (finding F47)",
+                    output.stdout.trim(),
+                    output.stderr.trim()
+                ));
+            }
+            let output = self.run(&["ip", "-o", "link", "show", "dev", host])?;
+            let actual = parse_ip_link_mtu(&output.stdout);
+            if !output.success || actual != Some(*mtu) {
+                return Err(format!(
+                    "linux-cp MTU readback mismatch: tap {host} (pair of \
+                     {name}) reads MTU {actual:?}, desired {mtu} (finding F47)"
+                ));
+            }
+        }
+        let socket = self.cfg.vpp_cli_socket.display().to_string();
+        let vppctl = self.cfg.vppctl.display().to_string();
+        let output = self.run(&[&vppctl, "-s", &socket, "show interface"])?;
+        if !output.success {
+            return Err(format!(
+                "linux-cp MTU readback failed: `show interface` failed: {} {} \
+                 (finding F47)",
+                output.stdout.trim(),
+                output.stderr.trim()
+            ));
+        }
+        let actual = parse_show_interface_mtus(&output.stdout);
+        for (name, _, mtu) in &desired {
+            let read = actual
+                .iter()
+                .find(|(seen, _)| seen == name)
+                .map(|(_, mtu)| *mtu);
+            if read != Some(*mtu) {
+                return Err(format!(
+                    "linux-cp MTU readback mismatch: VPP interface {name} \
+                     reads MTU {read:?}, desired {mtu} (finding F47)"
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// The F44 linux-cp readback: after the FRR apply,
@@ -8092,6 +8358,10 @@ impl RealTarget {
         }
         if plan.dataplane.uses_vpp() {
             self.exec_vpp_cli(&immediate_cli)?;
+            // F47: the pairs exist now; set and read back
+            // the tap side of every desired MTU before
+            // the routing daemons judge the interfaces.
+            self.lcp_mtu_converge(plan)?;
             self.exec_vpp_api(plan, lan_nat_needed, local_control_needed)?;
             if !deferred_cli.is_empty() {
                 self.exec_vpp_cli(&deferred_cli)?;
@@ -10184,6 +10454,163 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
             "no VPP state was programmed"
         );
         assert_eq!(runner.calls_matching("configure terminal"), 0);
+    }
+
+    #[test]
+    fn lcp_mtu_converges_both_sides_and_fails_named_on_mismatch() {
+        // F47 tranche-17 shape: the tap sat at MTU 9000
+        // against a saved 1500 and the next apply reset a
+        // manual correction. The apply now sets the tap
+        // side after the CLI section and reads both
+        // sides back; a mismatch on either side fails by
+        // name instead of returning success.
+        let plan = EdgePlan {
+            vpp_cli: vec![
+                "set interface ip address p6-wan-a/1 10.10.1.1/30".to_string(),
+                "set interface mtu packet 1500 p6-wan-a/1".to_string(),
+                "set interface state p6-wan-a/1 up".to_string(),
+                "lcp create p6-wan-a/1 host-if vpp0".to_string(),
+            ],
+            ..Default::default()
+        };
+        // Converged: tap set + both readbacks run, in
+        // that order, and the apply succeeds. A second
+        // apply re-asserts the same MTU (idempotent).
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner::default();
+        let mut target = make_target(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::VppAfXdp,
+        );
+        target.apply_full(&plan).unwrap();
+        target.apply_full(&plan).unwrap();
+        let calls: Vec<String> = runner
+            .calls()
+            .iter()
+            .map(|(argv, _)| argv.join(" "))
+            .collect();
+        let position = |needle: &str| {
+            calls
+                .iter()
+                .position(|call| call.contains(needle))
+                .unwrap_or_else(|| panic!("{needle} in {calls:?}"))
+        };
+        assert!(
+            position("lcp create p6-wan-a/1") < position("ip link set dev vpp0 mtu 1500"),
+            "{calls:?}"
+        );
+        assert!(
+            position("ip link set dev vpp0 mtu 1500") < position("ip -o link show dev vpp0"),
+            "{calls:?}"
+        );
+        assert_eq!(runner.calls_matching("ip link set dev vpp0 mtu 1500"), 2);
+        // Tap readback mismatch (the tranche-17 9000):
+        // named failure.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = FakeRunner::new().respond(
+            "ip -o link show dev vpp0",
+            CmdOutput {
+                stdout: "120: vpp0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 9000 \
+                         qdisc fq_codel state UNKNOWN mode DEFAULT group default qlen 1000\n"
+                    .to_string(),
+                stderr: String::new(),
+                success: true,
+            },
+        );
+        let mut target = make_target(
+            dir.path(),
+            boxed(runner),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::VppAfXdp,
+        );
+        let err = target.apply_full(&plan).unwrap_err();
+        assert!(err.contains("tap vpp0"), "{err}");
+        assert!(err.contains("9000"), "{err}");
+        assert!(err.contains("F47"), "{err}");
+        // VPP-side readback mismatch: named failure too.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = FakeRunner::new().respond(
+            "show interface",
+            CmdOutput {
+                stdout: "              Name               Idx    State  MTU (L3/IP4/IP6/MPLS)     Counter          Count\n\
+                         p6-wan-a/1                        2      up          9000/0/0/0     rx packets                   165\n"
+                    .to_string(),
+                stderr: String::new(),
+                success: true,
+            },
+        );
+        let mut target = make_target(
+            dir.path(),
+            boxed(runner),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::VppAfXdp,
+        );
+        let err = target.apply_full(&plan).unwrap_err();
+        assert!(err.contains("VPP interface p6-wan-a/1"), "{err}");
+        assert!(err.contains("F47"), "{err}");
+    }
+
+    #[test]
+    fn lcp_mtu_retract_restores_the_physical_default() {
+        // F47 restore: a physical interface leaving the
+        // plan returns to the 1500 default (its tap dies
+        // with the pair); a resulting MTU line overrides
+        // the restore; loopback/tap devices are deleted
+        // by their own lines and get no restore.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner::default();
+        let mut target = make_target(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::VppAfXdp,
+        );
+        let displaced = vec![
+            "set interface mtu packet 9000 p6-wan-a/1".to_string(),
+            "set interface mtu packet 1420 loop0".to_string(),
+            "lcp create p6-wan-a/1 host-if vpp0".to_string(),
+            "lcp create loop0 host-if vpp1".to_string(),
+        ];
+        target.exec_vpp_cli_retract(&displaced, &[]).unwrap();
+        assert_eq!(
+            runner.calls_matching("set interface mtu packet 1500 p6-wan-a/1"),
+            1
+        );
+        assert_eq!(runner.calls_matching("mtu packet 1500 loop0"), 0);
+        // Overridden by the resulting plan: no restore.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner::default();
+        let mut target = make_target(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::VppAfXdp,
+        );
+        target
+            .exec_vpp_cli_retract(
+                &displaced,
+                &["set interface mtu packet 1492 p6-wan-a/1".to_string()],
+            )
+            .unwrap();
+        assert_eq!(
+            runner.calls_matching("set interface mtu packet 1500 p6-wan-a/1"),
+            0
+        );
+        // Host-command inverse: restore the default.
+        assert_eq!(
+            invert_host_command("ip link set dev eth1 mtu 9000").unwrap(),
+            Some(vec![
+                "ip".to_string(),
+                "link".to_string(),
+                "set".to_string(),
+                "dev".to_string(),
+                "eth1".to_string(),
+                "mtu".to_string(),
+                "1500".to_string(),
+            ])
+        );
     }
 
     #[test]

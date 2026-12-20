@@ -613,6 +613,16 @@ struct Iface {
     /// the request): outbound NAT sources from these
     /// instead of the interface address when present.
     wan_nat_addresses: Vec<String>,
+    /// The interface MTU the request carries (`mtu`,
+    /// defaulting to 1500 as the backend's device view
+    /// does — F47): rendered onto the VPP interface and
+    /// its linux-cp pair, or onto the kernel device on
+    /// kernel-family planes. Before patch 153 nothing
+    /// consumed the field, so a VPP interface and its
+    /// tap kept VPP's 9000 default while the saved
+    /// interface said 1500, and OSPF DBD packets
+    /// advertising MTU 9000 were rejected by the peer.
+    mtu: u64,
 }
 
 /// One LAN-NAT 1:1 rule in the canonical (original)
@@ -1378,6 +1388,18 @@ impl Translator {
                 }
             }
         }
+        // F47: the saved MTU reaches the VPP interface
+        // before the linux-cp pair is created, so the
+        // tap is born at the same MTU; the real target
+        // additionally sets and reads back the tap side
+        // after the CLI section, because linux-cp sync
+        // alone left the tap at VPP's 9000 default in
+        // tranche 17 (the field was consumed by nobody).
+        // The packet form is the L3 MTU setter the
+        // loopbacks already use (F25).
+        let mtu = interface_mtu(params, &format!("add-interface {dev_id}"))?;
+        self.vpp_cli
+            .push(format!("set interface mtu packet {mtu} {vpp_name}"));
         self.vpp_cli
             .push(format!("set interface state {vpp_name} up"));
         self.vpp_cli
@@ -1444,6 +1466,7 @@ impl Translator {
             edge_loopback: false,
             wan_nat_enabled: Self::wan_nat_enabled_of(params),
             wan_nat_addresses: Self::wan_nat_addresses_of(params),
+            mtu,
         });
         // Link monitoring (ED-15) attaches through the
         // WAN interface's `monitorInternet` setting —
@@ -1541,6 +1564,11 @@ impl Translator {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
+        // F47 same-class audit: the edge loopback's pair
+        // carried no MTU either, so its tap sat at VPP's
+        // 9000 default; the request's MTU (default 1500)
+        // now renders on both forms.
+        let mtu = interface_mtu(params, &format!("add-interface {dev_id}"))?;
         let (host_name, addr_programmed) = if self.dataplane.uses_vpp() {
             let host_name = self.alloc_host();
             self.vpp_cli
@@ -1551,6 +1579,8 @@ impl Translator {
                 self.vpp_cli
                     .push(format!("set interface ip address {name} {addr6}"));
             }
+            self.vpp_cli
+                .push(format!("set interface mtu packet {mtu} {name}"));
             self.vpp_cli.push(format!("set interface state {name} up"));
             self.vpp_cli
                 .push(format!("lcp create {name} host-if {host_name}"));
@@ -1564,6 +1594,8 @@ impl Translator {
                 self.host_commands
                     .push(format!("ip address add {addr6} dev {name}"));
             }
+            self.host_commands
+                .push(format!("ip link set dev {name} mtu {mtu}"));
             self.host_commands
                 .push(format!("ip link set dev {name} up"));
             (name.clone(), false)
@@ -1583,6 +1615,7 @@ impl Translator {
             edge_loopback: true,
             wan_nat_enabled: false,
             wan_nat_addresses: Vec::new(),
+            mtu,
         });
         self.note_interface_ospf(params, dev_id, &host_name, Some(&addr_cidr))?;
         Ok(())
@@ -1631,6 +1664,9 @@ impl Translator {
             ));
         }
         let dhcp = params.get("dhcp").and_then(bool_value) == Some(true);
+        // F47 same-class audit: the kernel-owned form
+        // ignored the saved MTU too.
+        let mtu = interface_mtu(params, &format!("add-interface {dev_id}"))?;
         let iface_type = params
             .get("type")
             .and_then(Value::as_str)
@@ -1677,6 +1713,15 @@ impl Translator {
             self.notes.push(format!(
                 "add-interface {dev_id}: deviceType {device_type} is kernel-owned and carries a configuration; brought up through NetworkManager (AG-11)"
             ));
+            if mtu != 1500 {
+                // No NM MTU property is rendered for the
+                // WiFi/GSM forms (the property differs by
+                // connection type and neither form was
+                // probed); disclose instead of dropping.
+                self.notes.push(format!(
+                    "add-interface {dev_id}: mtu {mtu} is not rendered into the NetworkManager connection; the device keeps its NetworkManager MTU"
+                ));
+            }
         } else if configuration.is_some() {
             // Designated but disabled in the model (both
             // WiFi bands off, LTE enable=false): no
@@ -1709,6 +1754,8 @@ impl Translator {
                 }
             }
             self.host_commands
+                .push(format!("ip link set dev {name} mtu {mtu}"));
+            self.host_commands
                 .push(format!("ip link set dev {name} up"));
         }
         let ospf_addr = if dhcp { None } else { addr_cidr.clone() };
@@ -1727,6 +1774,7 @@ impl Translator {
             edge_loopback: false,
             wan_nat_enabled: Self::wan_nat_enabled_of(params),
             wan_nat_addresses: Self::wan_nat_addresses_of(params),
+            mtu,
         });
         // A kernel-owned WAN device (an LTE modem is
         // the original's monitored case) attaches to
@@ -2483,6 +2531,20 @@ impl Translator {
             .and_then(Value::as_str)
             .unwrap_or("lan")
             .to_ascii_uppercase();
+        // F47 same-class audit: a local tap renders an
+        // MTU only when the request carries one — the
+        // application taps (remotevpn, monitorntop) carry
+        // none and keep the tapv2 default, while an
+        // explicit MTU now reaches both sides (the real
+        // target sets and reads back the host side).
+        let explicit_mtu = match params.get("mtu") {
+            None | Some(Value::Null) => None,
+            Some(_) => Some(interface_mtu(
+                params,
+                &format!("add-local-interface {dev_id}"),
+            )?),
+        };
+        let mtu = explicit_mtu.unwrap_or(1500);
         let (host_name, resolved_name) = if self.dataplane.uses_vpp() {
             let name = format!("tap{tap_id}");
             self.vpp_cli.push(format!(
@@ -2491,6 +2553,10 @@ impl Translator {
             if let Some(addr) = addr {
                 self.vpp_cli
                     .push(format!("set interface ip address {name} {addr}"));
+            }
+            if let Some(mtu) = explicit_mtu {
+                self.vpp_cli
+                    .push(format!("set interface mtu packet {mtu} {name}"));
             }
             self.vpp_cli.push(format!("set interface state {name} up"));
             if !tap_flavour {
@@ -2530,6 +2596,7 @@ impl Translator {
             edge_loopback: false,
             wan_nat_enabled: false,
             wan_nat_addresses: Vec::new(),
+            mtu,
         });
         let local = LocalIface {
             tap_id,
@@ -4104,7 +4171,18 @@ impl Translator {
             // The route-map the kernel redistribution in
             // the address-family below points at. Its ACL
             // accumulates prefixes at runtime; only the
-            // skeleton is configuration.
+            // skeleton is configuration. The ACL body is
+            // an explicit deny-any (tranche 17, P6-11d):
+            // a match against an access-list that does
+            // not exist makes bgpd log "Access List ...
+            // does not exist yet, default will be
+            // NO_MATCH" on every apply, while a deny-any
+            // body evaluates to the same NO_MATCH with
+            // the list present in `show access-list`.
+            self.frr_route_maps.push(format!(
+                "access-list {FRR_NAME_PREFIX}-redist-bgp-acl deny any"
+            ));
+            self.frr_route_maps.push("!".to_string());
             self.frr_route_maps.push(format!(
                 "route-map {FRR_NAME_PREFIX}-redist-bgp-rm permit 1"
             ));
@@ -7435,6 +7513,13 @@ impl Translator {
                         ));
                     }
                 }
+                // F47: the saved MTU on the kernel device
+                // itself — the kernel-family form of the
+                // VPP interface + linux-cp pair rendering.
+                ip_cmds.push(format!(
+                    "ip link set dev {} mtu {}",
+                    iface.resolved_name, iface.mtu
+                ));
                 ip_cmds.push(format!("ip link set dev {} up", iface.resolved_name));
             }
             // On the kernel-family data planes the
@@ -7909,10 +7994,20 @@ impl Translator {
             // route-map, but its body only rendered with
             // LAN NAT rules, leaving a dangling reference
             // the live FRR happened to accept. Render the
-            // empty skeleton — the same match against an
-            // ACL with no entries, so nothing redistributes
-            // until LAN NAT prefixes exist — whenever BGP
-            // is configured.
+            // skeleton whenever BGP is configured, with
+            // an explicit deny-any ACL body (tranche 17,
+            // P6-11d): a match against a nonexistent
+            // access-list logs a bgpd NO_MATCH warning on
+            // every apply, while deny-any evaluates to
+            // the same no-redistribution result with the
+            // list present. When LAN NAT prefixes exist
+            // the permit entries above are the body and
+            // no deny-any is rendered, so entry order
+            // never shadows a permit.
+            frr_config.push(format!(
+                "access-list {FRR_NAME_PREFIX}-redist-lan-nat-acl deny any"
+            ));
+            frr_config.push("!".to_string());
             frr_config.push(format!(
                 "route-map {FRR_NAME_PREFIX}-redist-lan-nat-rm permit 1"
             ));
@@ -9299,6 +9394,27 @@ fn u64_field(params: &Value, key: &str, context: &str) -> Result<Option<u64>, Ed
     }
 }
 
+/// The MTU an interface request carries (F47): the
+/// saved interface's `mtu`, which syncgen passes
+/// through when present. Absent means 1500 — the
+/// backend's device view defaults the stored field
+/// the same way, so the plan and the saved document
+/// agree — and a present value that does not parse,
+/// or falls outside the range either stack accepts,
+/// fails naming the field instead of silently keeping
+/// the dataplane default (9000 on VPP, which is how
+/// tranche 17's OSPF DBD came to advertise an MTU the
+/// peer rejected).
+fn interface_mtu(params: &Value, context: &str) -> Result<u64, EdgeError> {
+    let mtu = u64_field(params, "mtu", context)?.unwrap_or(1500);
+    if !(68..=65535).contains(&mtu) {
+        return Err(EdgeError::Invalid(format!(
+            "{context}: field mtu value {mtu} is outside the accepted range 68..=65535"
+        )));
+    }
+    Ok(mtu)
+}
+
 /// An OSPF area in any producer form (the stored
 /// schema allows a numeric string, an integer, or an
 /// IPv4 string): normalised to the text the routing
@@ -9920,9 +10036,11 @@ mod tests {
             plan.vpp_cli,
             vec![
                 "set interface ip address GigabitEthernet0/8/0 203.0.113.2/30",
+                "set interface mtu packet 1500 GigabitEthernet0/8/0",
                 "set interface state GigabitEthernet0/8/0 up",
                 "lcp create GigabitEthernet0/8/0 host-if vpp0",
                 "set interface ip address GigabitEthernet0/9/0 192.168.1.1/24",
+                "set interface mtu packet 1500 GigabitEthernet0/9/0",
                 "set interface state GigabitEthernet0/9/0 up",
                 "lcp create GigabitEthernet0/9/0 host-if vpp1",
             ]
@@ -9958,11 +10076,99 @@ mod tests {
         assert_eq!(
             plan.vpp_cli,
             vec![
+                "set interface mtu packet 1500 GigabitEthernet0/8/0",
                 "set interface state GigabitEthernet0/8/0 up",
                 "lcp create GigabitEthernet0/8/0 host-if vpp0",
             ]
         );
         assert!(plan.notes[0].contains("DHCP"));
+    }
+
+    #[test]
+    fn interface_mtu_reaches_the_vpp_interface_and_kernel_device() {
+        // F47: the saved MTU was consumed by nobody, so
+        // the VPP interface and its linux-cp tap kept
+        // VPP's 9000 default against a saved 1500 and
+        // OSPF DBD advertised an MTU the peer rejected.
+        // Every producer form renders; absent defaults
+        // to 1500 (the backend device view's default);
+        // a present unparseable or out-of-range value
+        // fails naming the field.
+        for (mtu, rendered) in [
+            (json!(1492), 1492),
+            (json!("9000"), 9000),
+            (json!(1500.0), 1500),
+        ] {
+            let requests = vec![
+                json!({"entity": "agent", "message": "add-interface", "params": {
+                    "dev_id": "pci:0000:00:08.0", "deviceType": "dpdk", "type": "WAN",
+                    "dhcp": "no", "addr": "203.0.113.2/30", "addr6": "", "mtu": mtu
+                }}),
+            ];
+            let plan = translate(&requests, &names()).unwrap();
+            let mtu_line = format!("set interface mtu packet {rendered} GigabitEthernet0/8/0");
+            let mtu_pos = plan.vpp_cli.iter().position(|line| line == &mtu_line);
+            let lcp_pos = plan
+                .vpp_cli
+                .iter()
+                .position(|line| line == "lcp create GigabitEthernet0/8/0 host-if vpp0");
+            assert!(
+                mtu_pos.is_some() && mtu_pos < lcp_pos,
+                "MTU renders before the pair is created: {:?}",
+                plan.vpp_cli
+            );
+            // Kernel-family form: the device itself.
+            let plan =
+                translate_with_options(&requests, &names(), ControlPlane::Frr, DataPlane::Kernel)
+                    .unwrap();
+            assert!(
+                plan.host_commands.contains(&format!(
+                    "ip link set dev GigabitEthernet0/8/0 mtu {rendered}"
+                )),
+                "{:?}",
+                plan.host_commands
+            );
+        }
+        for mtu in [json!("jumbo"), json!(0), json!(65536), json!(-1)] {
+            let requests = vec![
+                json!({"entity": "agent", "message": "add-interface", "params": {
+                    "dev_id": "pci:0000:00:08.0", "deviceType": "dpdk", "type": "WAN",
+                    "dhcp": "no", "addr": "203.0.113.2/30", "addr6": "", "mtu": mtu
+                }}),
+            ];
+            let err = translate(&requests, &names()).unwrap_err();
+            assert!(
+                format!("{err:?}").contains("mtu"),
+                "present-but-invalid mtu fails by name: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn redist_acl_bodies_exist_without_lan_nat() {
+        // P6-11d (tranche 17): both redistribution
+        // route-maps matched access-lists with no body,
+        // so bgpd logged NO_MATCH warnings on every
+        // apply. The skeleton ACLs are explicit deny-any
+        // bodies; with LAN NAT prefixes the permit
+        // entries are the body and no deny-any shadows
+        // them.
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-routing-bgp", "params": {
+                "localAsn": 65001, "neighbors": []
+            }}),
+        ];
+        let plan = translate(&requests, &names()).unwrap();
+        for line in [
+            "access-list flexiwan-redist-bgp-acl deny any",
+            "access-list flexiwan-redist-lan-nat-acl deny any",
+        ] {
+            assert!(
+                plan.frr_config.contains(&line.to_string()),
+                "{line} in {:?}",
+                plan.frr_config
+            );
+        }
     }
 
     #[test]
@@ -10007,6 +10213,7 @@ mod tests {
             plan.vpp_cli,
             vec![
                 "set interface ip address GigabitEthernet0/8/0 203.0.113.2/30",
+                "set interface mtu packet 1500 GigabitEthernet0/8/0",
                 "set interface state GigabitEthernet0/8/0 up",
                 "lcp create GigabitEthernet0/8/0 host-if vpp0",
                 "create loopback interface instance 0",
@@ -10801,7 +11008,7 @@ mod tests {
         assert_eq!(plan.plane, ControlPlane::ZebraRs);
         assert!(plan.frr_config.is_empty());
         // The dataplane sections are plane-independent.
-        assert_eq!(plan.vpp_cli.len(), 6);
+        assert_eq!(plan.vpp_cli.len(), 8);
         assert_eq!(
             plan.routing_yaml,
             vec![
@@ -11026,13 +11233,20 @@ mod tests {
         assert_eq!(
             plan.frr_config,
             vec![
+                "access-list flexiwan-redist-bgp-acl deny any",
+                "!",
                 "route-map flexiwan-redist-bgp-rm permit 1",
                 " match ip address flexiwan-redist-bgp-acl",
                 "!",
                 // G3: the LAN NAT redistribution skeleton
                 // renders even without LAN NAT rules, so
                 // the address-family reference below is
-                // never dangling.
+                // never dangling; P6-11d: its ACL body is
+                // an explicit deny-any, as is the bgp one
+                // above, so no match points at a
+                // nonexistent access-list.
+                "access-list flexiwan-redist-lan-nat-acl deny any",
+                "!",
                 "route-map flexiwan-redist-lan-nat-rm permit 1",
                 " match ip address flexiwan-redist-lan-nat-acl",
                 "!",
@@ -13186,9 +13400,11 @@ mod tests {
             plan.vpp_cli,
             vec![
                 "set interface ip address GigabitEthernet0/9/0 192.168.2.1/24",
+                "set interface mtu packet 1500 GigabitEthernet0/9/0",
                 "set interface state GigabitEthernet0/9/0 up",
                 "lcp create GigabitEthernet0/9/0 host-if vpp0",
                 "set interface ip address GigabitEthernet0/8/0 192.168.2.1/24",
+                "set interface mtu packet 1500 GigabitEthernet0/8/0",
                 "set interface state GigabitEthernet0/8/0 up",
                 "lcp create GigabitEthernet0/8/0 host-if vpp1",
                 "create loopback interface instance 0",
@@ -13273,6 +13489,7 @@ mod tests {
             vec![
                 "ip address add 10.10.0.2/24 dev wwan0",
                 "ip address add fd00::2/64 dev wwan0",
+                "ip link set dev wwan0 mtu 1500",
                 "ip link set dev wwan0 up",
             ]
         );
@@ -13310,6 +13527,7 @@ mod tests {
             lines,
             vec![
                 &"ip address add 192.168.9.1/24 dev wlan0".to_string(),
+                &"ip link set dev wlan0 mtu 1500".to_string(),
                 &"ip link set dev wlan0 up".to_string(),
             ]
         );
@@ -13325,7 +13543,10 @@ mod tests {
             }}),
         ];
         let plan = translate(&requests, &names).unwrap();
-        assert_eq!(plan.host_commands, vec!["ip link set dev wwan0 up"]);
+        assert_eq!(
+            plan.host_commands,
+            vec!["ip link set dev wwan0 mtu 1500", "ip link set dev wwan0 up"]
+        );
         assert!(plan
             .notes
             .iter()
@@ -13349,6 +13570,7 @@ mod tests {
             plan.host_commands,
             vec![
                 "ip address add 10.10.0.2/24 dev wwan0",
+                "ip link set dev wwan0 mtu 1500",
                 "ip link set dev wwan0 up",
                 "ip address del 10.10.0.2/24 dev wwan0",
                 "ip link set dev wwan0 down",
@@ -15477,6 +15699,7 @@ mod tests {
             vec![
                 "create loopback interface instance 16290",
                 "set interface ip address loop16290 10.100.0.1/32",
+                "set interface mtu packet 1500 loop16290",
                 "set interface state loop16290 up",
                 "lcp create loop16290 host-if vpp0",
             ]
@@ -15544,6 +15767,7 @@ mod tests {
                 vec![
                     "ip link add loop16290 type dummy",
                     "ip address add 10.100.0.1/32 dev loop16290",
+                    "ip link set dev loop16290 mtu 1500",
                     "ip link set dev loop16290 up",
                 ],
                 "{dataplane:?}"

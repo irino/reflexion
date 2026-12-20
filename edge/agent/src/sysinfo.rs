@@ -1270,14 +1270,35 @@ pub fn trace_nodes(dataplane: DataPlane) -> &'static [&'static str] {
 }
 
 /// Shapes `vppctl show trace` output into the answer lines:
-/// the header line is dropped (the original's shape), and an
-/// empty capture is the empty list.
+/// the per-thread header lines are dropped (the original's
+/// shape), and an empty capture is the empty list. The
+/// pinned VPP prints the thread header first and then
+/// `No packets in trace buffer` for an empty capture
+/// (tranche 17, P6-16a: the answer came back as
+/// `["No packets in trace buffer"]` because only the
+/// first line was dropped), so both shapes are filtered
+/// wherever they appear, not just at the head.
 pub fn shape_trace_output(text: &str) -> Vec<String> {
-    let mut lines = text.lines();
-    match lines.next() {
-        None => Vec::new(),
-        Some(_) => lines.map(str::to_string).collect(),
+    let mut lines: Vec<String> = text
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim();
+            trimmed != "No packets in trace buffer"
+                && !(trimmed.starts_with("---") && trimmed.contains("Start of thread"))
+        })
+        .map(str::to_string)
+        .collect();
+    // Blank separators inside a capture are the
+    // original's shape and stay; blanks left at the
+    // edges by the filtered header/message do not, so
+    // an empty capture is exactly the empty list.
+    while lines.first().is_some_and(|line| line.trim().is_empty()) {
+        lines.remove(0);
     }
+    while lines.last().is_some_and(|line| line.trim().is_empty()) {
+        lines.pop();
+    }
+    lines
 }
 
 /// Whether one vppctl invocation's output carries a CLI
@@ -2290,7 +2311,11 @@ Total number of neighbors 2
                         "trace add: no such node".to_string()
                     }
                     ["vppctl", "show", "trace", "max", _] => {
-                        "Packet 1\n  af_xdp-input: sw_if_index 1\nPacket 2\n".to_string()
+                        // The captured tranche-17 shape:
+                        // thread header, then Packet blocks
+                        // with blank separators.
+                        "-------------------- Start of thread 0 vpp_main -------------------\nPacket 1\n\n00:05:59:600114: af_xdp-input\n  af_xdp: p6-wan-a/1 (2) next-node ethernet-input\n\nPacket 2\n"
+                            .to_string()
                     }
                     _ => String::new(),
                 })
@@ -2298,7 +2323,17 @@ Total number of neighbors 2
             &mut |duration| slept.borrow_mut().push(duration),
         )
         .unwrap();
-        assert_eq!(traces, ["  af_xdp-input: sw_if_index 1", "Packet 2"]);
+        assert_eq!(
+            traces,
+            [
+                "Packet 1",
+                "",
+                "00:05:59:600114: af_xdp-input",
+                "  af_xdp: p6-wan-a/1 (2) next-node ethernet-input",
+                "",
+                "Packet 2",
+            ]
+        );
         assert_eq!(
             calls.borrow().as_slice(),
             [
@@ -2313,7 +2348,14 @@ Total number of neighbors 2
             slept.borrow().as_slice(),
             [std::time::Duration::from_secs(2)]
         );
-        // Empty capture: header only, empty list.
+        // Empty capture: the pinned VPP prints the thread
+        // header and then the no-packets line (tranche 17
+        // P6-16a); the answer is the empty list, not the
+        // message as a one-element list.
+        assert!(shape_trace_output(
+            "-------------------- Start of thread 0 vpp_main -------------------\nNo packets in trace buffer\n"
+        )
+        .is_empty());
         assert!(shape_trace_output("No packets in trace buffer\n").is_empty());
         assert!(shape_trace_output("").is_empty());
     }

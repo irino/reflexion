@@ -1714,6 +1714,41 @@ closes, count stays 21 parents.
       Established / routes in kernel + VPP FIB, DIA/LAN-NAT/QoS
       regression, second apply, retract); ED-02d.2 does not pass on
       the code fix alone.
+    - F47 note (patch 153): tranche 17 found the linux-cp tap MTU at
+      VPP's 9000 default against a saved interface MTU of 1500 — the
+      `mtu` field crossed into the add-interface request but was
+      consumed by nobody, a manual tap correction was reset to 9000
+      by the next apply, and OSPF DBD packets advertising MTU 9000
+      were rejected by the 1500 peer (Exchange/ExStart; manual tap
+      MTU 1500 brought OSPF Full, routes in kernel + VPP FIB and
+      ping through, mechanism proven live). Code-fixed in patch 153:
+      the converter renders the MTU (default 1500, invalid values
+      fail by name) onto the VPP interface before `lcp create` and
+      onto the kernel device on kernel-family planes, the agent sets
+      the tap side explicitly after the CLI section and reads both
+      sides back (mismatch fails the apply by name before routing
+      starts), and leaving the plan restores the 1500 default. The
+      same-class audit also rendered the MTU for edge loopbacks,
+      kernel-owned plain-form devices and explicit-MTU local taps;
+      recorded gaps not fixed here: the bridge BVI MTU is fixed at
+      1500 regardless of member MTU, NetworkManager-managed devices
+      get a counted note instead of an MTU property, the AF-XDP /
+      af-packet host netdev MTU is deployment-owned (Ansible) and
+      can diverge from the saved MTU, and the stored `mtu` is
+      refreshed as an inventory fact, so an operator jumbo setting
+      does not survive inventory refresh until that is decided.
+      MAC needs no propagation: linux-cp derives the tap MAC from
+      the VPP interface (tranche-17 evidence) and no saved MAC
+      configuration exists. The same patch gives the redistribution
+      access-lists explicit `deny any` bodies when empty (P6-11d
+      NO_MATCH journal) and makes an empty packet trace answer the
+      empty list (P6-16a). Live re-validation is pending tranche 18
+      (P6-11b tap/VPP MTU readback at the saved value without manual
+      correction, OSPF Full, second-apply idempotence, retract
+      restore, P6-11d ACL bodies in `show access-list` with no
+      NO_MATCH journal, P6-16a no-traffic empty list); no ED-02d
+      sub-entry passes on the code fix alone, and F48 (BGP OPEN not
+      reaching bgpd) is a separate step.
   - ED-02e `FRR_NAME_PREFIX` on hardware: the constant `"flexiwan"` (from the original's
     `frr.config_prefix`) is assumed, not confirmed on a real device. No variant split: the
     prefix is an FRR construct; zebra-rs is N/A for this sub-item. **PARTIAL (P6-11d,
@@ -2622,6 +2657,13 @@ closes, count stays 21 parents.
   plugin node) is code-complete and probe-verified on the pinned
   VPP; ED-14b live re-validation is pending tranche 17 (P6-11b) and
   no sub-entry passes on this patch.
+- F47 note (patch 153): see ED-02d. The saved-MTU propagation fix
+  (VPP interface rendering, explicit tap set, both-sides readback,
+  retract restore), the redistribution ACL deny-any bodies
+  (P6-11d) and the empty-trace empty list (P6-16a) are
+  code-complete and test-verified; ED-14b live re-validation is
+  pending tranche 18 (P6-11b/11d, P6-16a) and no sub-entry passes
+  on this patch. F48 is a separate step.
 - Confidence: needs coordinator check.
 
 ---
