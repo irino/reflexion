@@ -54,6 +54,29 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Changed
 
+- **Phase 6 第16弾結果の反映**（パッチ152、未決事項
+  ED-02／ED-14／AG-09）：文書のみ。登録簿と互換
+  マトリクスに第16弾の FRR 話題一式と trace 脚
+  （2026-12-20、単一 VM netns 版）を判定どおり記録
+  しました。P6-11a FRR kernel は PARTIAL
+  （`ospf.custom` 経由で OSPF Full/DR・BGP
+  Established・プレフィックス双方向交換・
+  `get-bgp-status` 実データ・FRR 再起動なしの変更
+  収束・2回目 apply 冪等・撤回クリーン。ただし物理
+  IF の OSPF 指定は network 行を描画せず（G1）、
+  再配布の対向可視性は未証明）。P6-11b FRR AF-XDP
+  は FAIL F46（WAN アドレス宛 BGP/OSPF ユニキャスト
+  が NAT44 out2in／ip4-local で落ち、OSPF ExStart・
+  BGP Connect・対向プレフィックス両 FIB 不在）。
+  P6-11d name-prefix は PARTIAL（生成名 `flexiwan-`
+  を両プレーンで保持、G3 未定義 route-map 参照を実
+  FRR が受理）。P6-16a trace は PARTIAL
+  （`af_xdp-input` で実 trace 行、武装解除確認、無
+  交通 empty list 未証明）。G2（`sendCommunity` 無言
+  脱落）は両プレーンで確認。G1/G2/G3 はパッチ150、
+  F46 はパッチ151でコード修正済みですが、実機
+  再検証は第17弾待ちで判定結果は格上げしません。
+  親項目は閉じず、件数は親21件で不変です。
 - **Phase 6 第15弾結果の反映**（パッチ149、未決事項
   ED-02）：文書のみ。登録簿と互換マトリクスに第15弾の
   P6-13e 実機再検証（2026-12-20、単一 VM netns 版、

@@ -55,6 +55,30 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Changed
 
+- **Phase 6 tranche 16 results reflected** (patch 152,
+  open items ED-02/ED-14/AG-09): documentation only. The
+  register and the compatibility matrix now record the
+  tranche 16 FRR topical set and trace leg (2026-12-20,
+  single-VM netns variant) exactly as judged. P6-11a FRR
+  kernel PARTIAL (via `ospf.custom`: OSPF Full/DR, BGP
+  Established, prefix exchange both ways, live
+  `get-bgp-status`, change convergence without an FRR
+  restart, idempotent second apply, clean retract; but
+  the physical-interface OSPF designation rendered no
+  network line (G1) and redistribution peer visibility
+  was unproven). P6-11b FRR AF-XDP FAIL as F46
+  (WAN-address-destined BGP/OSPF unicast dropped at
+  NAT44 out2in / ip4-local; OSPF ExStart, BGP Connect,
+  peer prefix in neither FIB). P6-11d name-prefix
+  PARTIAL (generated `flexiwan-` names retained on both
+  planes; G3 undefined route-map reference accepted by
+  the live FRR). P6-16a trace PARTIAL (real trace rows
+  via `af_xdp-input`, disarm confirmed; no-traffic
+  empty list unproven). G2 (`sendCommunity` silent drop)
+  confirmed on both planes. G1/G2/G3 are code-fixed in
+  patch 150 and F46 in patch 151; live re-validation is
+  pending tranche 17 and does not upgrade these judged
+  results. No parent closes, count stays 21 parents.
 - **Phase 6 tranche 15 results reflected** (patch 149,
   open item ED-02): documentation only. The register and
   the compatibility matrix now record the tranche 15

@@ -1484,12 +1484,15 @@ closes, count stays 21 parents.
 ### AG-09 — Live device-read verbs: implemented (patches 38, 95); live re-test remains (modem reads decided by design)
 - Implemented (patch 38): `get-device-os-routes` returns the host's `ip -json route show` tables (v4 + v6, entries passed through; any failure degrades to `[]`). `get-device-logs` reads the journal for the whitelisted filters (`fwagent` → reflexion-agent, `agentui` → reflexion-agent-ui, `vpp` → vpp, `ospf` → frr, `syslog`/`all` → unfiltered journal; `lines` parsed from its string form, default 100, clamped to 500) and answers an error for filters with no collector (`dhcp`, `hostapd`, `application_ids`, `application`, …) so the backend emits its filter-specific failure instead of a fake empty success. `get-bgp-status` passes `vtysh -c "show bgp summary json"` through on the FRR plane (vtysh absent/failing/malformed → `{}`). `reset-lte` / `modify-lte-pin` fail instead of returning fake success shapes (since patch 58 the failure names the kernel-delegation policy). Collectors live in `edge/agent/src/sysinfo.rs` (pure parsers + thin `Command` runners, all fast and bounded — the channel handler is synchronous).
 - Implemented (patch 95): (1) `get-device-packet-traces` on a VPP dataplane runs the original agent's sequence (`clear trace` → `trace add <input-node> N` → bounded wait → `show trace max N` → `clear trace`, header line dropped) through vppctl. Input nodes are per attachment — `af_xdp-input`/`af-packet-input` (both present in the pinned VPP build's plugins) for VPP+AF-XDP, the original's `dpdk-input`/`virtio-input`/`vmxnet3-input` set for VPP+DPDK — tried in order, a node the running VPP rejects is skipped, and no node accepting is a named error, never a fake empty list. Two deliberate differences from the original: `packets` (default 100, max 1000) and `timeout` (default 5 s, max 7 s) are clamped so the verb fits the backend's 10 s channel wait, and the trace is cleared after capture so tracing is off unless a request is collecting (the original left it armed). Non-VPP planes keep the documented `[]`. (2) `get-bgp-status` on the zebra-rs plane reads `vtyctl vtysh -c "show bgp summary json"` (the read surface the apply path already uses for `show running-config`), falling back to parsing the text table into the same summary shape when no JSON object is answered; any failure is `{}`. Whether zebra-rs 26.12.1 answers the JSON form, and the exact text-table layout, are live-verification points (P6-15e), not assumptions baked into the shape. (3) The LTE/WiFi verbs: **decided by design** (AG-08 kernel delegation, patch 58) — not a remainder. `get-lte-info` / `get-wifi-info` keep the backend's no-modem shapes permanently (generic kernel interface state remains available through the ordinary interface reads), and `reset-lte` / `modify-lte-pin` fail naming the policy instead of implying missing hardware.
-- Remaining: live re-test only. The trace sequence and node names, and the zebra-rs BGP read surface, are implemented against the original agent's shape and the pinned VPP build's plugin contents, with fake-runner unit tests; none of it has run against a live VPP or zebra-rs yet.
+- Remaining: live re-test only. The trace sequence and node names, and the zebra-rs BGP read surface, are implemented against the original agent's shape and the pinned VPP build's plugin contents, with fake-runner unit tests. Tranche 16 (2026-12-20, single-VM netns scope) ran P6-16a as **PARTIAL**: `GET /traces` during traffic returned HTTP 200 with real trace rows (accepted node `af_xdp-input`, lab interfaces, OSPF hello/ARP present) and the trace was disarmed afterwards (`show trace`: no packets in buffer), but the no-traffic empty-list condition was unproven (background OSPF/ARP traces were returned instead of an empty list) and no iperf traffic trace was captured (the P6-11b leg was down, so capture was control/ping attempts). AG-09a.1 does not pass; tranche 17 re-runs the empty-list condition under no traffic plus an iperf-traffic trace. The zebra-rs BGP read surface has still not run against a live zebra-rs.
 - Evidence: `edge/agent/src/sysinfo.rs` live-read collectors and their parser tests; `edge/agent/src/client.rs` dispatch and the rewritten `runtime_reads_answer_the_empty_shapes` handler test; `backend/src/generic.rs` device sub-resource routes (`device_logs`, `device_traces`, …).
 - Why deferred: Phase 3 closed the *backend* side of these operations against the fork's shapes; the agent-side collection was left as stubs. Patch 38 closed the half that is collectable from the host today; the remainder each waits on something outside the agent (a live VPP, a zebra-rs surface).
 - Unblocks: a Phase 6 live session re-testing the implemented verbs — traces on each VPP attachment (P6-16a/b) and the zebra-rs BGP read with a session Established (P6-15e). For LTE/WiFi, nothing — decided by design in AG-08. Runbook: [phase6-validation-runbook.md](phase6-validation-runbook.md) P6-15 step 3 and P6-16, rewritten by patch 95 from surface capture to verb re-test.
 - Sub-entries (patch 83): **AG-09a.1** packet traces on
-  VPP+AF-XDP (sequence verified, verb implemented, re-tested);
+  VPP+AF-XDP (sequence verified, verb implemented; tranche 16
+  P6-16a PARTIAL — real trace rows via `af_xdp-input` and
+  disarm confirmed, no-traffic empty list and iperf-traffic
+  trace unproven, tranche 17 re-run pending);
   **AG-09a.2** packet traces on VPP+DPDK (same three steps —
   the trace node names and input arc differ by attachment, so
   an AF-XDP sequence does not prove the DPDK form, or vice
@@ -1655,13 +1658,31 @@ closes, count stays 21 parents.
     back (in-sandbox only `vtysh -C` syntax acceptance was reached; daemons couldn't run under
     the sandbox's capability limits). Mirrors ED-14a/b/c.
     - ED-02d.1 FRR with kernel FIB (adjacency/session, routes installed, change convergence,
-      `get-bgp-status` FRR form returning live data). **Partial evidence, not passed**:
-      tranches 2-3 installed managed static routes (incl. tunnel routes via fwvx1/fwg1) in
-      the running FRR and kernel FIB through the management workflow, but the P6-11 topical
-      set (OSPF/BGP/prefix/policy readback, `get-bgp-status` live data) was not run.
-    - ED-02d.2 FRR + VPP+AF-XDP (routes visible in VPP via linux-cp). **Partial evidence,
-      not passed**: tranches 5-7 showed addressed linux-cp taps and managed routes in the
-      VPP FIB with no manual lcp-sync; the P6-11b topical set was not run.
+      `get-bgp-status` FRR form returning live data). **PARTIAL (P6-11a, tranche 16,
+      2026-12-20, single-VM netns scope), not passed**: via the `ospf.custom` network-line
+      form, OSPF reached Full/DR and BGP Established, LAN prefixes exchanged both ways
+      (peer RIB confirmed), client ping 3/3 both ways, generated route-map/prefix-list
+      read back as rendered, `get-bgp-status` returned live data (Established, pfxRcd 1,
+      pfxSnt 1), a redistributed static route's add/remove converged without an FRR
+      restart (MainPID/start time unchanged), second apply idempotent, retract clean
+      apart from empty router shells, DIA recovered. Two gaps keep it partial: the
+      physical-interface OSPF designation rendered no network line and formed no
+      adjacency (G1), and redistribution peer visibility was unproven (the redistributed
+      static prefix never appeared in the peer OSPF RIB or the local OSPF external
+      table). BGP `sendCommunity` was also silently dropped on this plane (G2, confirmed
+      on both planes). G1/G2/G3 are code-fixed in patch 150; live re-validation is
+      pending tranche 17 (interface-OSPF-only adjacency without the `ospf.custom`
+      workaround, send-community readback, redistribution peer visibility).
+    - ED-02d.2 FRR + VPP+AF-XDP (routes visible in VPP via linux-cp). **FAIL (P6-11b,
+      tranche 16, F46), not passed**: generated config applied (200) and read back, OSPF
+      hellos exchanged to ExStart, but OSPF never reached Full, BGP stayed in Connect,
+      client ping was 100% loss both ways and the peer LAN prefix was absent from both
+      the kernel and VPP FIBs. Mechanism: WAN-address-destined control unicast (BGP
+      SYN-ACK, OSPF DBD) was dropped at NAT44 out2in / ip4-local while multicast hellos
+      and NAT-session ICMP passed (F46). G2 was confirmed on this plane too. F46 is
+      code-fixed in patch 151; live re-validation is pending tranche 17 (OSPF Full, BGP
+      Established, routes in kernel + VPP FIB, client ping, feature-arc readback,
+      retract). Earlier tranches 5-7 linux-cp evidence stands as partial evidence only.
     - ED-02d.3 FRR + VPP+DPDK (linux-cp leg on the DPDK attachment). **Not run**.
     - ED-02d.4 FRR + cradle — **N/A, with reason**: cradle requires zebra-rs.
     - G1/G2/G3 note (patch 150): tranche 16 found the physical-interface
@@ -1695,7 +1716,18 @@ closes, count stays 21 parents.
       the code fix alone.
   - ED-02e `FRR_NAME_PREFIX` on hardware: the constant `"flexiwan"` (from the original's
     `frr.config_prefix`) is assumed, not confirmed on a real device. No variant split: the
-    prefix is an FRR construct; zebra-rs is N/A for this sub-item.
+    prefix is an FRR construct; zebra-rs is N/A for this sub-item. **PARTIAL (P6-11d,
+    tranche 16, 2026-12-20, single-VM netns scope)**: on both the kernel and AF-XDP
+    planes the generated names (`flexiwan-redist-bgp-rm` matching
+    `flexiwan-redist-bgp-acl`) were retained in the running-config and `show route-map`
+    as rendered; filter-derived names (`rm_p6-in_group_0` etc.) stayed non-prefixed, as
+    scoped. G3 was confirmed: `redistribute static route-map
+    flexiwan-redist-lan-nat-rm` was emitted without LAN NAT and the live FRR accepted
+    the undefined route-map reference (no apply failure, no readback loss). Because the
+    P6-11b leg itself failed as F46, the AF-XDP side confirms name retention only, so
+    ED-02e does not pass standalone. G3 is code-fixed in patch 150 (route-map skeleton
+    whenever BGP is configured); live re-validation is pending tranche 17 (P6-11d
+    skeleton readback alongside the P6-11b re-run).
   - ED-02f zebra-rs YAML live readback beyond a static route (OSPF/BGP/prefix/policy YAML —
     see ED-04). Mirrors ED-04a–d; the runbook previously named no data plane for this leg.
     - ED-02f.1 zebra-rs + kernel. ED-02f.2 zebra-rs + VPP+AF-XDP. ED-02f.3 zebra-rs + VPP+DPDK.
@@ -2566,6 +2598,21 @@ closes, count stays 21 parents.
   tunnel routes) and, via linux-cp, into the VPP FIB on AF-XDP (tranches 5-7). Partial
   evidence for ED-14a/b only; the P6-11 topical set (OSPF+static apply with readback,
   prefix/policy, `get-bgp-status` live data) was not run, so no ED-14 sub-entry passes.
+- Tranche 16 note (patch 152 reflection, 2026-12-20, single-VM netns scope): the P6-11
+  topical set ran. ED-14a (P6-11a, kernel) is PARTIAL — via `ospf.custom`, OSPF Full/DR,
+  BGP Established, prefix exchange both ways, `get-bgp-status` live data, change
+  convergence without an FRR restart, idempotent second apply and clean retract; but
+  the physical-interface OSPF designation rendered nothing (G1), redistribution peer
+  visibility was unproven, and BGP `sendCommunity` was silently dropped (G2, both
+  planes). ED-14b (P6-11b, AF-XDP) FAILed as F46 — WAN-address-destined BGP/OSPF
+  unicast dropped at NAT44 out2in / ip4-local, OSPF stuck in ExStart, BGP in Connect,
+  no peer prefix in either FIB. P6-11d (ED-02e) is PARTIAL — generated `flexiwan-`
+  names retained on both planes, G3 undefined route-map reference accepted by the live
+  FRR. G1/G2/G3 are code-fixed in patch 150 and F46 in patch 151; live re-validation
+  is pending tranche 17 (P6-11a interface-OSPF-only + send-community readback +
+  redistribution visibility; P6-11b Full/Established/FIB/ping/arc readback/retract;
+  P6-11d skeleton). No ED-14 sub-entry passes, and the code fixes do not upgrade the
+  judged tranche 16 results.
 - G1/G2/G3 note (patch 150): see ED-02d. The interface-OSPF rendering,
   BGP send-community and LAN NAT route-map skeleton fixes are
   code-complete and test-verified; ED-14a/b live re-validation is
