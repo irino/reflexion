@@ -55,6 +55,30 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Changed
 
+- **F49 trace capture: VPP behaviour, ping-rate acceptance**
+  (patch 158, open item AG-09): documentation only,
+  maintainer decision 2026-12-21 (probe-first). The
+  pinned-VPP local probe (VM not contacted) excluded every
+  verb-side candidate for the tranche-18 iperf trace miss:
+  live VPP is main-thread only and `show trace` prints all
+  thread buffers, which the verb passes through whole; on
+  the substitute pg-input node, NAT44 streams captured
+  exactly the arm count across packet size (128/1514 B),
+  rate (to 200000 pps), arm count (10/100/1000), mid-stream
+  arming, dual-arm and established-session state; arming
+  ethernet-input/ip4-input captures nothing, so
+  af_xdp-input is the only arm point. F49 is VPP
+  AF-XDP-input capture behaviour at high-rate/full-size
+  forwarded traffic, not a product defect (exact mechanism
+  inside af_xdp-input unproven locally, af_xdp unavailable
+  in the sandbox). AG-09a.1 acceptance is narrowed to
+  ping-rate capture -- real rows under traffic, no-traffic
+  empty list, disarm -- as in the original trace contract,
+  which has no rate guarantee; high-rate capture is
+  explicitly not guaranteed. AG-09a.1 passes in the
+  single-VM netns scope on tranche-18 evidence; AG-09
+  stays open on a.2/b, count stays 21 parents. No code
+  change.
 - **Reverse-initiated ping accepted as NAT semantics**
   (patch 157, open items ED-02/ED-14): documentation only,
   maintainer decision 2026-12-21. The tranche-18 P6-11b

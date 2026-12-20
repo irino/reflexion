@@ -864,9 +864,16 @@ Snapshot point (c) first.
   collecting new packets). Record which candidate node the
   running VPP accepted (`vppctl show node` for the record).
 - **Pass:** the verb returns real trace lines for the
-  attachment under test, the no-traffic form is an empty
-  list, and tracing is left off. A named error or a node
-  name the pinned build does not have is a defect against
+  attachment under test under ping-rate traffic, the
+  no-traffic form is an empty list, and tracing is left
+  off. High-rate capture is not a pass condition and is
+  not guaranteed (F49: VPP AF-XDP-input capture behaviour,
+  probe-proven 2026-12-21 not a verb defect; register
+  AG-09). Optional discriminator, not a pass condition:
+  arm 1000 during iperf, small-packet high-rate and
+  full-size low-rate runs to separate rate from size on
+  the AF-XDP attachment. A named error or a node name the
+  pinned build does not have is a defect against
   AG-09a.1/a.2, recorded with the transcript. AG-09 also
   needs AG-09b (P6-15e).
 - **Evidence:** full vppctl transcript, trace output sample,
