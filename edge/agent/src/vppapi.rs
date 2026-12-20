@@ -1071,6 +1071,14 @@ mod tests {
                 "re-set answers 0; error is a missing profile",
             ),
             (
+                "ikev2_set_local_key",
+                Set,
+                &[],
+                "re-set answers 0 (reloads the key file); \
+                 a missing/unparseable key file is a real \
+                 error -- not probed live yet, P6-13b leg",
+            ),
+            (
                 "ikev2_initiate_sa_init",
                 Action,
                 &[],

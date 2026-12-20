@@ -3061,6 +3061,30 @@ impl Translator {
                                 "add-tunnel {tunnel_id}: ikev2 certificate without a remote-device-id"
                             ))
                         })?;
+                    // The device's own pair (ED-02a.1,
+                    // P6-13b): the local key the
+                    // get-device-certificate job generated
+                    // on this device is loaded into VPP
+                    // (ikev2_set_local_key names the key
+                    // file; the key itself never rides
+                    // the plan). Without a local device
+                    // id the file cannot be named, so
+                    // the translation fails by name
+                    // instead of rendering a profile
+                    // that can never authenticate.
+                    let local_id = ikev2
+                        .get("local-device-id")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty())
+                        .ok_or_else(|| {
+                            EdgeError::Invalid(format!(
+                                "add-tunnel {tunnel_id}: ikev2 certificate without a local-device-id"
+                            ))
+                        })?;
+                    self.vpp_api.push(format!("ikev2 set local-key {local_id}"));
+                    self.notes.push(format!(
+                        "add-tunnel {tunnel_id}: the ikev2 local key for {local_id} is loaded from {IKEV2_CERT_DIR}/local_key_{local_id}.pem (generated on-device by get-device-certificate; the key never rides the plan)"
+                    ));
                     self.vpp_api.push(format!(
                         "ikev2 profile set {profile} auth certificate {remote_id}"
                     ));
@@ -3602,13 +3626,13 @@ impl Translator {
         // Authentication first: it decides the local /
         // remote auth methods, the secrets entry (PSK)
         // and the certificate host file (certificate).
-        let (local_auth, remote_auth, remote_cert_file) = if let Some(psk) = psk {
+        let (local_auth, remote_auth, remote_cert_file, local_cert_file) = if let Some(psk) = psk {
             self.swanctl_secrets.push(format!(
                 "    ike-{name} {{\n        id = {}\n        secret = \"{}\"\n    }}\n",
                 remote_id.unwrap_or(dst),
                 swanctl_escape(psk),
             ));
-            ("psk", "psk", None)
+            ("psk", "psk", None, None)
         } else if certificate_mode {
             let remote_id = remote_id.ok_or_else(|| {
                 EdgeError::Invalid(format!(
@@ -3626,7 +3650,27 @@ impl Translator {
                 mode: 0o644,
                 content: pem,
             });
-            ("pubkey", "pubkey", Some(file_name))
+            // The device's own pair (ED-02a.1,
+            // P6-13b): local.certs names the
+            // certificate the get-device-certificate
+            // job generated on this device and
+            // mirrored into strongSwan's x509
+            // directory; charon loads the matching
+            // key from its private directory. Neither
+            // file rides the plan (the key must not,
+            // and the certificate is already on the
+            // device). Without a local device id the
+            // files cannot be named.
+            let local_id = local_id.ok_or_else(|| {
+                EdgeError::Invalid(format!(
+                    "add-tunnel {tunnel_id}: ikev2 certificate without a local-device-id"
+                ))
+            })?;
+            let local_file_name = format!("local_certificate_{local_id}.pem");
+            self.notes.push(format!(
+                "add-tunnel {tunnel_id}: the ikev2 local certificate {local_file_name} and its key are provisioned on-device by get-device-certificate under {SWANCTL_X509_DIR} and {SWANCTL_PRIVATE_DIR}; neither rides the plan"
+            ));
+            ("pubkey", "pubkey", Some(file_name), Some(local_file_name))
         } else {
             return Err(EdgeError::Invalid(format!(
                 "add-tunnel {tunnel_id}: ikev2 without a psk or a certificate"
@@ -3657,22 +3701,34 @@ impl Translator {
         }
         block.push_str("        local {\n");
         block.push_str(&format!("            auth = {local_auth}\n"));
-        if let Some(local_id) = local_id {
+        if let Some(file_name) = &local_cert_file {
+            block.push_str(&format!("            certs = {file_name}\n"));
+            // No local.id in certificate mode: the
+            // local-device-id is the machine id (the
+            // certificate CN and file-name rule), and
+            // charon takes the identity from the
+            // certificate subject when id is absent.
+            // Rendering the bare machine id as an
+            // FQDN identity would demand a matching
+            // SAN the original's openssl form does
+            // not create.
+        } else if let Some(local_id) = local_id {
             block.push_str(&format!("            id = {local_id}\n"));
         }
         block.push_str("        }\n");
         block.push_str("        remote {\n");
         block.push_str(&format!("            auth = {remote_auth}\n"));
         if let Some(remote_id) = remote_id {
-            // In certificate mode the original qualifies
-            // the remote id with the tunnel number, as
-            // the VPP form does.
-            let rendered = if certificate_mode {
-                format!("{remote_id}-{tunnel_id}")
-            } else {
-                remote_id.to_string()
-            };
-            block.push_str(&format!("            id = {rendered}\n"));
+            // The VPP form qualifies the remote id
+            // with the tunnel number in certificate
+            // mode (the original's rule); strongSwan
+            // must not: charon checks the peer
+            // identity against the pinned certificate,
+            // whose CN is the bare machine id, so the
+            // qualified form could never match. The
+            // pinned remote.certs is the trust anchor
+            // either way.
+            block.push_str(&format!("            id = {remote_id}\n"));
         }
         if let Some(file_name) = &remote_cert_file {
             block.push_str(&format!("            certs = {file_name}\n"));
@@ -8144,6 +8200,16 @@ fn ikev2_certificate_pem(ikev2: &Value, tunnel_id: u64) -> Result<String, EdgeEr
         )))
         }
     };
+    if !pem.contains("-----BEGIN CERTIFICATE-----") {
+        // The backend emits an empty certificate while
+        // the peer's pair is not provisioned yet;
+        // rendering it would install an empty file
+        // and fail inside the daemon. Fail here, by
+        // name, so the apply says what is missing.
+        return Err(EdgeError::Invalid(format!(
+            "add-tunnel {tunnel_id}: ikev2 remote certificate is empty (the peer device certificate is not provisioned yet)"
+        )));
+    }
     if !pem.ends_with('\n') {
         pem.push('\n');
     }
@@ -10609,6 +10675,7 @@ mod tests {
         // proposals or lifetimes in the request.
         let tunnel = ikev2_kernel_tunnel(json!({
             "role": "responder",
+            "local-device-id": "edge-a",
             "remote-device-id": "edge-b",
             "certificate": [
                 "-----BEGIN CERTIFICATE-----\n",
@@ -10637,9 +10704,21 @@ mod tests {
         let conf = &plan.host_files[0];
         assert_eq!(conf.path, SWANCTL_CONF_PATH);
         assert!(conf.content.contains("auth = pubkey"), "{}", conf.content);
-        // The original qualifies the remote id with the
-        // tunnel number in certificate mode.
-        assert!(conf.content.contains("id = edge-b-3"), "{}", conf.content);
+        // strongSwan remote id is the bare machine id
+        // (the certificate CN), never the VPP form's
+        // tunnel-qualified spelling.
+        assert!(conf.content.contains("id = edge-b"), "{}", conf.content);
+        assert!(!conf.content.contains("edge-b-3"), "{}", conf.content);
+        // The local certificate is named, the local
+        // identity is not rendered (charon takes it
+        // from the certificate subject).
+        assert!(
+            conf.content
+                .contains("certs = local_certificate_edge-a.pem"),
+            "{}",
+            conf.content
+        );
+        assert!(!conf.content.contains("id = edge-a"), "{}", conf.content);
         assert!(
             conf.content
                 .contains("certs = remote_certificate_edge-b.pem"),
@@ -10826,6 +10905,36 @@ mod tests {
             format!("{err}").contains("ikev2 certificate without a remote-device-id"),
             "{err}"
         );
+        // Certificate mode without a local device id
+        // cannot name the local pair (both planes).
+        for plane in [DataPlane::Kernel, DataPlane::VppAfXdp] {
+            let tunnel = ikev2_kernel_tunnel(json!({
+                "role": "responder",
+                "remote-device-id": "edge-b",
+                "certificate": "-----BEGIN CERTIFICATE-----\nQUJD\n-----END CERTIFICATE-----\n"
+            }));
+            let err =
+                translate_with_options(&[tunnel], &names(), ControlPlane::Frr, plane).unwrap_err();
+            assert!(
+                format!("{err}").contains("ikev2 certificate without a local-device-id"),
+                "{plane:?}: {err}"
+            );
+        }
+        // An empty remote certificate (peer not
+        // provisioned yet) fails by name, never an
+        // empty host file.
+        let tunnel = ikev2_kernel_tunnel(json!({
+            "role": "initiator",
+            "local-device-id": "edge-a",
+            "remote-device-id": "edge-b",
+            "certificate": ""
+        }));
+        let err = translate_with_options(&[tunnel], &names(), ControlPlane::Frr, DataPlane::Kernel)
+            .unwrap_err();
+        assert!(
+            format!("{err}").contains("remote certificate is empty"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -10835,6 +10944,7 @@ mod tests {
         // used.
         let tunnel = ikev2_kernel_tunnel(json!({
             "role": "initiator",
+            "local-device-id": "edge-a",
             "remote-device-id": "edge-b",
             "certificate": "-----BEGIN CERTIFICATE-----\nQUJD\n-----END CERTIFICATE-----"
         }));
@@ -10842,6 +10952,12 @@ mod tests {
         assert!(plan
             .vpp_api
             .contains(&"ikev2 profile set tunnel_3 auth certificate edge-b".to_string()));
+        // The local key load names the device, never
+        // key material.
+        assert!(plan
+            .vpp_api
+            .contains(&"ikev2 set local-key edge-a".to_string()));
+        assert!(!plan.vpp_api.iter().any(|line| line.contains("PRIVATE KEY")));
         assert_eq!(plan.host_files.len(), 1);
         let cert = &plan.host_files[0];
         assert_eq!(

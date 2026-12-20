@@ -55,6 +55,31 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Changed
 
+- **IKEv2 certificate provisioning, local rendering**
+  (patch 162, open item ED-02a.1 / P6-13b): certificate
+  tunnels now render the device's own credential on
+  both planes. Kernel-family: swanctl `local.certs =
+  local_certificate_<machineId>.pem` (charon loads the
+  matching key from its private directory; no
+  `local.id`, charon takes the identity from the
+  certificate subject, and the remote id is the bare
+  machine id — the certificate CN — not the VPP form's
+  tunnel-qualified spelling charon could never match).
+  VPP: an `ikev2 set local-key <machineId>` plan line
+  loads the on-device key file via
+  `ikev2_set_local_key` (`string[256] key_file`; the
+  key never rides the plan, and retraction is a named
+  no-op — upstream has no unset). Certificate mode
+  without a local/remote device id, or with an empty
+  remote certificate (peer not provisioned yet), fails
+  translation by name instead of rendering a profile
+  that cannot authenticate. After a plane switch the
+  strongSwan mirror heals from the state IKEv2
+  directory before `swanctl --load-all`; a missing
+  pair fails the apply naming the generation job.
+  Backend trigger/save/redistribute/rotation follows
+  in patch 163; live validation P6-13b pending.
+
 - **IKEv2 certificate provisioning, agent generation**
   (patch 161, open item ED-02a.1 / P6-13b): maintainer
   decision 2026-12-21, option A (original-faithful).

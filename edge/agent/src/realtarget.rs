@@ -634,6 +634,13 @@ pub enum Ikev2Op {
     SetProfile(String, Vec<String>),
     /// `ikev2 initiate <name>`.
     Initiate(String),
+    /// `ikev2 set local-key <local-device-id>`: load
+    /// the device's own key file into VPP
+    /// (`ikev2_set_local_key`, ED-02a.1/P6-13b). The
+    /// plan names the device, never key material;
+    /// the executor derives the file path under the
+    /// IKEv2 certificate directory.
+    SetLocalKey(String),
 }
 
 impl Ikev2Op {
@@ -644,6 +651,9 @@ impl Ikev2Op {
             | Ikev2Op::DelProfile(name)
             | Ikev2Op::SetProfile(name, _)
             | Ikev2Op::Initiate(name) => name,
+            // Not a profile: the empty name keeps it
+            // out of the profile convergence set.
+            Ikev2Op::SetLocalKey(_) => "",
         }
     }
 }
@@ -662,6 +672,7 @@ impl std::fmt::Debug for Ikev2Op {
                 vppgen::redact_secrets(&rest.join(" "))
             ),
             Ikev2Op::Initiate(name) => write!(f, "Initiate({name:?})"),
+            Ikev2Op::SetLocalKey(id) => write!(f, "SetLocalKey({id:?})"),
         }
     }
 }
@@ -1941,6 +1952,25 @@ impl VppApiOps for ProdVppApiOps {
             Ikev2Op::SetProfile(name, rest) => {
                 let setting = vppgen::parse_ikev2_setting(rest)?;
                 self.ikev2_setting(name, &setting)
+            }
+            Ikev2Op::SetLocalKey(local_id) => {
+                // The key file the get-device-certificate
+                // job wrote on this device; VPP reads it
+                // itself. A missing file is named here
+                // rather than surfacing as a bare VPP
+                // retval (the job must run first; the
+                // backend ensures it before apply).
+                let path = self
+                    .ikev2_cert_dir
+                    .join(crate::ikev2cert::local_key_file_name(local_id));
+                if !path.exists() {
+                    return Err(format!(
+                        "ikev2 local key {} is missing; a get-device-certificate job must run before a certificate tunnel applies",
+                        path.display()
+                    ));
+                }
+                let body = vppgen::ikev2_set_local_key_body(&path.to_string_lossy());
+                self.call_checked("ikev2_set_local_key", CallIntent::Set, &body)
             }
         }
     }
@@ -3555,6 +3585,27 @@ fn parse_swanctl_connection_names(content: &str) -> Vec<String> {
     names
 }
 
+/// The machine ids whose local certificate a rendered
+/// swanctl configuration names
+/// (`certs = local_certificate_<id>.pem` in a local
+/// section), in first-seen order.
+fn parse_swanctl_local_certificate_ids(content: &str) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for line in content.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix("certs = local_certificate_") else {
+            continue;
+        };
+        let Some(id) = rest.strip_suffix(".pem") else {
+            continue;
+        };
+        if !id.is_empty() && !ids.iter().any(|seen| seen == id) {
+            ids.push(id.to_string());
+        }
+    }
+    ids
+}
+
 // ----------------------------------------------------------------
 // The vpp_api line parser.
 // ----------------------------------------------------------------
@@ -3676,6 +3727,7 @@ fn parse_api_line(line: &str) -> Result<ApiOp, String> {
             rest.iter().map(|tok| tok.to_string()).collect(),
         ))),
         ["ikev2", "initiate", name] => Ok(ApiOp::Ikev2(Ikev2Op::Initiate(name.to_string()))),
+        ["ikev2", "set", "local-key", id] => Ok(ApiOp::Ikev2(Ikev2Op::SetLocalKey(id.to_string()))),
         ["vrrp", "vr", "add", "interface", interface, "vr-id", vr_id, "priority", priority, "interval", interval, "virtual-ip", virtual_ip, "preempt", preempt, "accept", accept] => {
             Ok(ApiOp::Vrrp(VrrpVr {
                 interface: interface.to_string(),
@@ -5656,7 +5708,34 @@ impl RealTarget {
                     ),
                 }
             }
-            if new_swan.is_some() {
+            if let Some(file) = new_swan {
+                // The local pair mirror (ED-02a.1,
+                // P6-13b): a certificate connection
+                // names local_certificate_<id>.pem,
+                // generated on-device into the state
+                // IKEv2 directory. Generation mirrors
+                // it into strongSwan's directories on
+                // kernel-family planes; after a plane
+                // switch (generation ran on VPP) the
+                // mirror may be missing or stale, so
+                // heal it here, before charon loads.
+                // A missing source pair fails the
+                // apply by name.
+                for id in parse_swanctl_local_certificate_ids(&file.content) {
+                    let swan_root = self
+                        .cfg
+                        .swanctl_config_path
+                        .parent()
+                        .and_then(|conf_d| conf_d.parent())
+                        .map(|root| root.to_path_buf())
+                        .unwrap_or_else(|| PathBuf::from("/etc/swanctl"));
+                    crate::ikev2cert::mirror_to_swanctl(
+                        &self.cfg.state_dir.join("ikev2"),
+                        &swan_root.join("x509"),
+                        &swan_root.join("private"),
+                        &id,
+                    )?;
+                }
                 let output = self.run(&[&swanctl, "--load-all"])?;
                 Self::check(&output, "swanctl --load-all")?;
             } else if !record.swanctl_connections.is_empty() {
@@ -6391,6 +6470,13 @@ impl RealTarget {
                 // probed idempotent form (absent answers
                 // -1, classified success), so deleting
                 // once per profile is safe.
+                // The local key has no unset call
+                // upstream; it stays loaded until VPP
+                // restarts or a later certificate
+                // tunnel replaces it. Retracting the
+                // line is a named no-op, not a profile
+                // delete.
+                Ok(ApiOp::Ikev2(Ikev2Op::SetLocalKey(_))) => Ok(()),
                 Ok(ApiOp::Ikev2(op)) => {
                     let profile = op.profile().to_string();
                     if resulting_profiles.contains(&profile) || deleted_profiles.contains(&profile)
@@ -10263,6 +10349,53 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
 
     fn file_mode(path: &Path) -> u32 {
         fs::metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    #[test]
+    fn swanctl_local_pair_mirror_heals_before_load_all() {
+        // Generation ran on a VPP plane (pair in the
+        // state IKEv2 directory only); the first
+        // kernel-family apply mirrors cert+key into
+        // strongSwan's directories before --load-all,
+        // key 0600, and a missing pair fails by name.
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cfg_with_swanctl(dir.path());
+        let conf_path = cfg.swanctl_config_path.clone();
+        let runner = SharedRunner::default();
+        let mut target = make_target_with_cfg(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::Kernel,
+            cfg,
+        );
+        let plan = EdgePlan {
+            host_files: vec![HostFile {
+                path: conf_path.display().to_string(),
+                mode: 0o600,
+                content: "connections {\n    tunnel-3 {\n        local {\n            auth = pubkey\n            certs = local_certificate_edge-a.pem\n        }\n    }\n}\n".to_string(),
+            }],
+            ..Default::default()
+        };
+        // No pair yet: named failure, no load.
+        let err = target.apply_full(&plan).unwrap_err();
+        assert!(err.contains("get-device-certificate"), "{err}");
+        assert_eq!(runner.calls_matching("swanctl --load-all"), 0);
+        // Pair generated on-device: mirror heals.
+        let ikev2 = dir.path().join("ikev2");
+        fs::create_dir_all(&ikev2).unwrap();
+        fs::write(ikev2.join("local_certificate_edge-a.pem"), "CERT").unwrap();
+        fs::write(ikev2.join("local_key_edge-a.pem"), "KEY").unwrap();
+        target.apply_full(&plan).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("swanctl/x509/local_certificate_edge-a.pem"))
+                .unwrap(),
+            "CERT"
+        );
+        let key = dir.path().join("swanctl/private/local_key_edge-a.pem");
+        assert_eq!(fs::read_to_string(&key).unwrap(), "KEY");
+        assert_eq!(file_mode(&key), 0o600);
+        assert_eq!(runner.calls_matching("swanctl --load-all"), 1);
     }
 
     #[test]

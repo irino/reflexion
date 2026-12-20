@@ -54,6 +54,30 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Changed
 
+- **IKEv2 証明書プロビジョニング、自資格情報描画**
+  （パッチ162、未決事項 ED-02a.1／P6-13b）：証明書
+  トンネルが両プレーンで自デバイスの資格情報を描画
+  するようになりました。カーネル系：swanctl の
+  `local.certs = local_certificate_<machineId>.pem`
+  （charon が private ディレクトリから対応鍵を読み
+  ます。`local.id` は描画せず charon が証明書 subject
+  から identity を取り、remote id は証明書 CN である
+  裸の machine id——charon が決して照合できない VPP
+  形のトンネル修飾綴りではありません）。VPP：
+  `ikev2 set local-key <machineId>` plan 行が
+  `ikev2_set_local_key`（`string[256] key_file`）で
+  端末上の鍵ファイルを投入します（鍵は plan に乗らず、
+  撤回は名前付き no-op——上流に unset はありません）。
+  local／remote device id の無い証明書モード、空の
+  対向証明書（対向未プロビジョニング）は、認証不能な
+  profile を描画せず名前付きで変換失敗します。
+  プレーン切替後は `swanctl --load-all` 前に状態
+  IKEv2 ディレクトリから strongSwan 鏡像を修復し、
+  ペア欠落は生成 job を名指しして apply を失敗
+  させます。backend のトリガー／保存／再配布／
+  ローテーションはパッチ163で続きます。実機検証
+  P6-13b は待ちです。
+
 - **IKEv2 証明書プロビジョニング、agent 生成**
   （パッチ161、未決事項 ED-02a.1／P6-13b）：本人決定
   2026-12-21、選択肢A（原典準拠）。agent が原典の

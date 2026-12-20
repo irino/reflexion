@@ -1047,6 +1047,19 @@ pub fn ikev2_profile_set_auth_body(name: &str, method: u8, data: &[u8]) -> Vec<u
     body.0
 }
 
+/// The body of `ikev2_set_local_key`:
+/// `{string[256] key_file}` (pinned
+/// `plugins/ikev2.api`; the upstream CLI form is
+/// `set ikev2 local key <file>`). The call names the
+/// key file the `get-device-certificate` job wrote
+/// on this device — the key bytes themselves never
+/// cross the API from the agent, VPP reads the file.
+pub fn ikev2_set_local_key_body(key_file: &str) -> Vec<u8> {
+    let mut body = BeWriter::default();
+    body.fixed_string(key_file, 256);
+    body.0
+}
+
 /// The body of `ikev2_profile_set_id`: `{string[64] name,
 /// bool is_local, u8 id_type, u32 data_len,
 /// u8 data[data_len]}`.
@@ -2654,6 +2667,11 @@ mod tests {
         expected.extend(13u32.to_be_bytes());
         expected.extend(b"shared-secret");
         assert_eq!(body, expected);
+
+        // set_local_key: string[256] key_file only.
+        let body = ikev2_set_local_key_body("/var/lib/reflexion-agent/ikev2/local_key_edge-a.pem");
+        assert_eq!(body.len(), 256);
+        assert!(body.starts_with(b"/var/lib/reflexion-agent/ikev2/local_key_edge-a.pem\0"));
 
         // set_ts: name + zero indexes + local + proto +
         // ports + the default whole-IPv4 range.
