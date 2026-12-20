@@ -54,6 +54,30 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Changed
 
+- **Phase 6 第18弾結果の反映**（パッチ156、未決事項
+  ED-02／ED-14／AG-09）：文書のみ。登録簿と互換
+  マトリクスに第18弾の FRR AF-XDP・name-prefix・
+  trace 脚（2026-12-20夜、単一 VM netns 版）を判定
+  どおり記録しました。P6-11b FRR AF-XDP は PARTIAL
+  （F47/F48 修正を実機確認：VPP IF/tap MTU 1500 が
+  保存値と手動修正なしで一致、OSPF Full/DR、BGP
+  Established、ttl-1 diverted カウンタ増加・
+  ip4-icmp-error 不変、カーネル＋VPP FIB 経路、
+  順方向 client ping／iperf 529 Mbit/s、2回目 apply
+  冪等、撤回クリーン・DIA 復旧。逆向き開始 ping
+  のみ未達で NAT44 out2in `no translation` が機構
+  確定、通常の NAT 意味論か BGP 広告 LAN との不整合
+  かは本人判断事項で欠陥番号なし）で、ED-02d.2／
+  ED-14b は合格しません。P6-11d name-prefix は PASS
+  （ACL `deny any` 本体を running-config 保持、新規
+  NO_MATCH journal なし）で、ED-02e は単一 VM netns
+  範囲で合格です。P6-16a trace は PARTIAL（無交通
+  `traces:[]` 確認、ping 交通で実 trace・武装解除。
+  iperf 高レート交通は verb が `[]` を返し手動
+  vppctl でもデータ捕捉なし、新規欠陥候補 F49・
+  VPP 捕捉挙動・機構未証明）で、AG-09a.1 は合格
+  しません。ED-02・ED-14・AG-09 は開いたまま、
+  閉じた親はなく、件数は親21件で不変です。
 - **Phase 6 第17弾結果の反映**（パッチ155、未決事項
   ED-02／ED-14／AG-09）：文書のみ。登録簿と互換
   マトリクスに第17弾の FRR 話題一式と trace 脚

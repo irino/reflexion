@@ -55,6 +55,33 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Changed
 
+- **Phase 6 tranche 18 results reflected** (patch 156,
+  open items ED-02/ED-14/AG-09): documentation only. The
+  register and the compatibility matrix now record the
+  tranche 18 FRR AF-XDP, name-prefix and trace legs
+  (2026-12-20 night, single-VM netns variant) exactly as
+  judged. P6-11b FRR AF-XDP PARTIAL: the F47/F48 fixes
+  are confirmed live (VPP interface/tap MTU 1500 matching
+  the saved value with no manual correction, OSPF
+  Full/DR, BGP Established, ttl-1 diverted counter
+  rising with ip4-icmp-error unchanged, routes in kernel
+  + VPP FIB, forward client ping and iperf 529 Mbit/s,
+  idempotent second apply, clean retract, DIA recovery);
+  only the reverse-initiated ping is unmet (NAT44 out2in
+  `no translation`, mechanism determined; normal NAT
+  semantics versus inconsistency with the BGP-advertised
+  LAN is a maintainer judgment item, no defect number
+  assigned), so ED-02d.2/ED-14b do not pass. P6-11d
+  name-prefix PASS (ACL `deny any` bodies retained in
+  the running-config, no new NO_MATCH journal) --
+  ED-02e passes in the single-VM netns scope. P6-16a
+  trace PARTIAL (no-traffic `traces:[]` confirmed, ping
+  traffic real trace rows and disarm; iperf high-rate
+  traffic returns `[]` from the verb and manual vppctl
+  also captures no data packets -- new defect candidate
+  F49, VPP capture behaviour, mechanism unproven), so
+  AG-09a.1 does not pass. ED-02, ED-14 and AG-09 stay
+  open; no parent closes, count stays 21 parents.
 - **Phase 6 tranche 17 results reflected** (patch 155,
   open items ED-02/ED-14/AG-09): documentation only. The
   register and the compatibility matrix now record the
