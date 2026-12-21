@@ -1544,7 +1544,7 @@ closes, count stays 21 parents.
     P6-07c passing
     (below); the IKEv2 legs ran in tranches 11-13 (P6-13a FAIL F40 in tranche 11,
     PASS in tranche 12; P6-13e FAIL F39, then F42, then F44/F45 in tranche 13;
-    P6-13b not run); P6-07b then PASSed in tranche 14 (F43 fix
+    P6-13b ran in tranche 19 as PARTIAL, below); P6-07b then PASSed in tranche 14 (F43 fix
     confirmed live, patch 148 reflection) and P6-13e PASSed in tranche 15
     (F45 fix confirmed live, patch 149 reflection), so ED-02a.2 has no
     remaining legs in the single-VM netns scope, while ED-02a.1 remains
@@ -1574,8 +1574,7 @@ closes, count stays 21 parents.
       SA ESTABLISHED / CHILD INSTALLED AES_CBC-256/HMAC_SHA2_256_128,
       bidirectional tunnel ping, ESP counters rising both ways, clean
       retract; the Ansible strongSwan default set also PASSed there with
-      no override, F38 confirmed live). Remaining: only P6-13b
-      certificate, not run. Credential provisioning is now
+      no override, F38 confirmed live). Credential provisioning is now
       implemented (maintainer decision 2026-12-21, option A
       original-faithful; patches 161-163): the agent generates the
       RSA-4096 self-signed pair on-device via the openssl CLI
@@ -1620,7 +1619,21 @@ closes, count stays 21 parents.
       VPP-to-VPP certificate negotiation (multi-VM), and full
       redistribution proof under both-ends management
       (ED-02a.5), so ED-02a.1 stays partial, 21 parents
-      unchanged.
+      unchanged. The AF-XDP form of the same leg was also
+      PARTIAL in tranche 19: local-key first load and
+      re-set, signed IKE_AUTH reaching the peer, and a
+      clean retract (no profile/SA/GRE residue, remote
+      certificate removed) are proven live; negotiation
+      against the strongSwan peer failed on the same F50
+      identity form, and VPP-to-VPP remains unproven
+      (multi-VM). The optional `wanNatEnabled=false`
+      confirmation leg was not run in tranche 19 (time
+      allocation; not a pass condition). Observation, no
+      defect number: the first DIA apply after the plane
+      switch timed out twice (HTTP 502, device did not
+      respond in time) while the interface/profile had in
+      fact applied; a re-apply returned 200 -- the same
+      first-apply timeout shape seen in tranche 18.
     - ED-02a.2 VPP+AF-XDP (VPP NAT/firewall, LAN-NAT plugin, QoS applied subset, VPP ikev2).
       **Complete in the single-VM netns scope** (all legs PASS; see the
       tranche-14/15 reflections above): P6-03b (forwarding/NAT/firewall) and P6-04b (IPv6) PASS, tranche 5
@@ -2433,13 +2446,26 @@ closes, count stays 21 parents.
   here, not fixed) and the af-packet hybrid already
   proves its netdevs in the ED-18a pre-flight, but
   its stale PACKET-socket analogue has no XDP program
-  to read (recorded, not fixed). Live confirmation is
-  pending tranche 19: recreate a lab veth under a
-  running VPP and see the apply fail by name, capture
-  the real `ip -details link` attached shape and
-  program name/tag, then restart VPP and see the
-  apply succeed. No pass is recorded and the open
-  count stays 21.
+  to read (recorded, not fixed). Live confirmation
+  PASSed in tranche 19 (2026-12-21, single-VM netns
+  scope): healthy `p6-lan1`/`p6-wan-a` carried
+  `prog/xdp xdp_dispatcher` tag `ba2e1a15f08cd656`
+  with ping 3/3; recreating `p6-wan-a` under the
+  running VPP left it with no XDP program and the
+  apply failed HTTP 502 naming the netdev
+  (`AF_XDP attachment check failed (nothing applied):
+  ... carries no XDP program; ... (finding F23) --
+  restart VPP ...; the agent detects this and does
+  not heal it`), nothing applied, traffic 100% loss
+  -- no false success. Restarting VPP reattached
+  `xdp_dispatcher` (same tag); the first apply then
+  failed on the stale API socket (finding F51,
+  below, fixed in code in patch 165) and the second
+  returned 200 with ping 3/3 restored. The
+  detection-only decision is therefore verified
+  live and closed as a decision; self-recovery
+  remains not implemented by that decision. No
+  parent closes and the open count stays 21.
 - Finding F51 (Phase 6 tranche 19, 2026-12-21): the
   F23 recovery sequence worked -- the apply over the
   recreated netdev failed by name with nothing

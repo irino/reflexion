@@ -728,8 +728,7 @@ re-run, agent `--dataplane kernel`, full sync on plane change
 
 ### P6-13 — strongSwan IKEv2 negotiation
 
-- **Items:** ED-02a IKEv2 legs per plane (compatibility doc:
-  no live 26.04 negotiation run yet).
+- **Items:** ED-02a IKEv2 legs per plane.
 - **Sub-entries (patch 83):** **P6-13a** strongSwan PSK form,
   kernel plane; **P6-13b** strongSwan certificate form, kernel
   plane (previously "if time permits" — a PSK pass could
@@ -770,6 +769,13 @@ re-run, agent `--dataplane kernel`, full sync on plane change
   the documentation.
 - **Evidence:** swanctl captures, tcpdump ESP excerpt, iperf3
   JSON, VPP ikev2 show captures.
+- **Tranche 19 result (2026-12-21):** P6-13b PARTIAL on both
+  planes -- generation/storage/secrecy, VPP local-key load
+  and clean retract proven live, negotiation failed on the
+  F50 identity form (fixed in code in patch 164). Remaining:
+  kernel negotiation re-verify in the single-VM netns scope,
+  VPP-to-VPP certificate negotiation and full redistribution
+  proof (multi-VM). ED-02a.1 stays partial.
 
 ## 7. zebra-rs block
 
@@ -1649,8 +1655,7 @@ does not. Snapshot before each plane switch (section 2);
 the namespace lab itself is recreated by `setup` after any
 reboot and needs no snapshot.
 
-**Recreated lab veths need a VPP restart (finding F23
-candidate).** AF_XDP sockets bind to the veth instances
+**Recreated lab veths need a VPP restart (finding F23).** AF_XDP sockets bind to the veth instances
 that existed when VPP started. If the lab is torn down and
 recreated (new veth instances, same names) while VPP keeps
 running, VPP stays bound to the deleted instances: applies
@@ -1669,12 +1674,18 @@ apply checks each listed netdev for an XDP program
 programming anything and fails by name, applying
 nothing, when one is missing. It does not heal --
 restart VPP as above. The tranche-19 confirmation
-leg recreates a lab veth under a running VPP, expects
-that named failure, captures the attached
-`ip -details link` shape and program name/tag, then
-restarts VPP and expects success. A run that skipped
-the ordering rule still proves nothing about the
-data plane.
+leg PASSed (2026-12-21): recreating `p6-wan-a` under
+a running VPP made the apply fail by name with
+nothing applied (healthy shape `prog/xdp
+xdp_dispatcher`, tag captured), and after the VPP
+restart the program reattached and traffic recovered
+-- the first apply after that restart failed on the
+stale API socket (finding F51, fixed in code in
+patch 165; its live re-verify is the first apply
+after a VPP restart under a running agent succeeding).
+Self-recovery remains not implemented by decision. A
+run that skipped the ordering rule still proves
+nothing about the data plane.
 
 **Interface-name resolution preflight.** Management
 configuration references the registered PCI `dev_id`s; the

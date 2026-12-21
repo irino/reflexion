@@ -55,6 +55,39 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Changed
 
+- **Phase 6 tranche 19 results reflected** (patch 166,
+  open item ED-02): documentation only. The register, the
+  compatibility matrix and the Phase 6 runbook (EN+JA)
+  record the tranche 19 certificate and F23 legs
+  (2026-12-21, single-VM netns variant) exactly as
+  judged. P6-13b PARTIAL on both planes: generation,
+  storage and secrecy passed live (RSA-4096,
+  subject=issuer=CN=machineId, key 0600 on-device only,
+  backend stored only the public certificate/expiry),
+  VPP local-key first load/re-set and clean retract
+  proven, but negotiation failed on the F50 identity
+  form alone (kernel-to-kernel included; CN= on both
+  sides established with ESP, proving
+  certificate/key/TS/ESP sound; VPP-to-VPP unproven).
+  F50 is fixed in code in patch 164 and F51 (first apply
+  after a VPP restart failing on the stale API socket)
+  in patch 165, both live re-verify pending -- recorded
+  there, not re-claimed here. F23 detection PASSed live:
+  recreating `p6-wan-a` under a running VPP made the
+  apply fail HTTP 502 naming the netdev with nothing
+  applied and traffic at 100% loss, and the VPP restart
+  reattached `xdp_dispatcher` (same tag) with traffic
+  restored on the second apply; the detection-only
+  decision is verified and closed, self-recovery remains
+  not implemented by decision. The optional
+  `wanNatEnabled=false` leg was not run (not a pass
+  condition); the plane-switch first DIA apply timeout
+  (twice, then 200 on re-apply) is recorded as an
+  observation with no defect number. ED-02a.1 stays
+  partial (kernel negotiation re-verify, redistribution
+  full proof and VPP-to-VPP certificate negotiation
+  remaining); ED-02 stays open, no parent closes, count
+  stays 21 parents.
 - **F50 IKEv2 certificate identity form** (patch 164,
   open item ED-02a.1 / P6-13b): tranche 19 proved
   generation/storage/secrecy live but negotiation
