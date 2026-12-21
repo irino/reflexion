@@ -31,10 +31,70 @@
 //!   sends no terminator of its own.
 //!
 //! One client serves one connection; calls are strictly
-//! sequential, so a single context counter suffices. A
-//! failed call drops the connection (the next call
-//! reconnects): requests are never retried blindly, since
-//! not all of them are idempotent (ACL creation is not).
+//! sequential, so a single context counter suffices.
+//!
+//! Reconnect discipline (finding F51): a VPP restart
+//! leaves this client's cached socket pointing at the
+//! dead previous instance, so tranche 19's first apply
+//! after the F23 recovery restart failed with
+//! `nat44_ed_plugin_enable_disable: Broken pipe` (HTTP
+//! 502) and only the second apply, on a fresh
+//! connection, succeeded. A call, dump or presence probe
+//! that fails with a connection-class error (broken
+//! pipe, connection reset/aborted/refused, not
+//! connected, EOF) therefore drops the connection,
+//! reconnects once -- re-running the `sockclnt_create`
+//! handshake, so the message table and client index are
+//! the new instance's -- and re-sends the request once.
+//! Retval and protocol errors are never retried: VPP
+//! answered, or the peer is not speaking the protocol,
+//! and re-sending would only repeat the answer. A
+//! timeout is not retried either: VPP may be wedged
+//! rather than restarted, and the request may still be
+//! executing. If the retry also fails, the error names
+//! the call and carries both failures.
+//!
+//! Re-sending a request whose first attempt may have
+//! been applied before the disconnect is safe for this
+//! client's callers by the convergence design: applies
+//! re-apply the whole desired plan, add/delete retvals
+//! that mean "already in the desired state" are
+//! classified as success ([`idempotent_retval`], F17),
+//! setters replace, and read-only calls (dumps,
+//! `cli_inband`, `classify_table_ids`) change nothing.
+//! In the restart case that motivates F51 the first
+//! attempt went to the dead instance's socket and the
+//! new instance never saw it; had it applied before
+//! dying, the new instance's state is fresh, so the
+//! re-send is required rather than a duplicate. The
+//! residual case is a connection drop without a VPP
+//! restart after a create-style call landed
+//! (`acl_add_replace` create, `classify_add_del_table`):
+//! the retry allocates a second object, the caller
+//! records the returned index and re-points attachments
+//! at it, and the first object is orphaned unattached
+//! in VPP. That bounded leak is accepted over a
+//! guaranteed first-apply failure after every VPP
+//! restart; one-shot actions re-sent this way
+//! (`ikev2_initiate_sa_init`, stats resets) are
+//! convergent or harmless to repeat.
+//!
+//! Same-shape audit (F51): this client is the agent's
+//! only cached daemon socket -- the real target, the
+//! fwabf transport, the quality monitor and the
+//! watchdog each hold an instance, so all of them get
+//! the reconnect. Everything else is per-call and
+//! cannot go stale across a daemon restart: FRR
+//! (`vtysh`), zebra-rs and cradle (YAML document plus
+//! `vtyctl` readback; cradle has no direct agent
+//! socket), strongSwan (`swanctl` over rendered files),
+//! NetworkManager (`nmcli`), the VPP CLI transport
+//! (`vppctl` subprocess), and host programming (`ip`,
+//! `nft`, `systemctl`) all run through the
+//! `CommandRunner` seam or a fresh subprocess per call.
+//! The backend channel already reconnects with backoff
+//! in the daemon loop, and its HTTP calls build a fresh
+//! client per request.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -75,6 +135,18 @@ pub enum VppApiError {
     Call {
         name: String,
         source: Box<VppApiError>,
+    },
+    /// A call lost its connection (the F51 stale-socket
+    /// shape), the one transparent reconnect-and-retry
+    /// also failed, and both failures ride along: the
+    /// first says why the connection was dropped, the
+    /// second why the retry did not recover it (VPP
+    /// still down, message absent from the new
+    /// instance's table, ...).
+    Reconnect {
+        name: String,
+        first: Box<VppApiError>,
+        second: Box<VppApiError>,
     },
 }
 
@@ -201,6 +273,15 @@ impl std::fmt::Display for VppApiError {
                 None => write!(f, "vpp api call `{call}` failed with retval {code}"),
             },
             VppApiError::Call { name, source } => write!(f, "vpp api call `{name}`: {source}"),
+            VppApiError::Reconnect {
+                name,
+                first,
+                second,
+            } => write!(
+                f,
+                "vpp api call `{name}`: connection lost ({first}); \
+                 reconnect and retry failed: {second}"
+            ),
         }
     }
 }
@@ -212,11 +293,36 @@ impl VppApiError {
     /// a retval, or a wrapped call — passes through.
     fn named(self, name: &str) -> VppApiError {
         match self {
-            VppApiError::Retval { .. } | VppApiError::Call { .. } => self,
+            VppApiError::Retval { .. }
+            | VppApiError::Call { .. }
+            | VppApiError::Reconnect { .. } => self,
             other => VppApiError::Call {
                 name: name.to_string(),
                 source: Box::new(other),
             },
+        }
+    }
+
+    /// Whether this error is connection-class (F51):
+    /// the socket itself is dead or unreachable, so
+    /// dropping it, reconnecting once and re-sending
+    /// can recover. Retval and protocol errors mean
+    /// VPP answered (or is not speaking the protocol)
+    /// and are never retried; a timeout means VPP may
+    /// be wedged with the request still executing and
+    /// is not retried either.
+    fn is_connection_error(&self) -> bool {
+        match self {
+            VppApiError::Io(err) => matches!(
+                err.kind(),
+                io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::NotConnected
+                    | io::ErrorKind::UnexpectedEof
+            ),
+            _ => false,
         }
     }
 
@@ -408,13 +514,62 @@ impl VppApiClient {
     /// already fetched, without sending the plugin a
     /// message. Connecting is the only side effect; a
     /// connection failure is an error, not absence.
+    ///
+    /// The cached table is only as fresh as the
+    /// connection it came from (F51): a plugin deployed
+    /// with a VPP restart would read absent (or a
+    /// removed one present) for as long as the stale
+    /// socket went unprobed, so an existing connection
+    /// is validated with a `control_ping` round trip
+    /// first and a connection-class failure reconnects
+    /// once and answers from the new instance's table.
     pub fn has_message(&mut self, name: &str) -> Result<bool, VppApiError> {
-        let result = self.ensure_connected();
-        if result.is_err() {
-            self.drop_connection();
+        self.with_reconnect(name, |client| {
+            if client.stream.is_some() {
+                client.call_inner("control_ping", &[])?;
+            } else {
+                client.ensure_connected()?;
+            }
+            Ok(client.ids.contains_key(name))
+        })
+    }
+
+    /// Runs one operation, recovering once from a
+    /// connection-class failure (F51): drop the dead
+    /// connection, reconnect (fresh handshake, fresh
+    /// message table) and re-send exactly once. Any
+    /// other failure, and a second failure of any
+    /// class, surfaces named -- the second-failure
+    /// error carries both causes. The connection is
+    /// dropped after any final failure, so the next
+    /// operation starts from a fresh connect rather
+    /// than a half-dead socket.
+    fn with_reconnect<T>(
+        &mut self,
+        name: &str,
+        mut op: impl FnMut(&mut Self) -> Result<T, VppApiError>,
+    ) -> Result<T, VppApiError> {
+        match op(self) {
+            Ok(value) => Ok(value),
+            Err(first) if first.is_connection_error() => {
+                self.drop_connection();
+                match op(self) {
+                    Ok(value) => Ok(value),
+                    Err(second) => {
+                        self.drop_connection();
+                        Err(VppApiError::Reconnect {
+                            name: name.to_string(),
+                            first: Box::new(first),
+                            second: Box::new(second),
+                        })
+                    }
+                }
+            }
+            Err(err) => {
+                self.drop_connection();
+                Err(err.named(name))
+            }
         }
-        result.map_err(|err| err.named(name))?;
-        Ok(self.ids.contains_key(name))
     }
 
     fn id(&self, name: &str) -> Result<u16, VppApiError> {
@@ -423,7 +578,20 @@ impl VppApiClient {
         })
     }
 
+    /// Opens the connection and runs the
+    /// `sockclnt_create` handshake. A failed handshake
+    /// leaves no half-open stream behind: `stream` is
+    /// `Some` only once the message table is the
+    /// connected instance's (F51).
     fn connect(&mut self) -> Result<(), VppApiError> {
+        let result = self.connect_inner();
+        if result.is_err() {
+            self.drop_connection();
+        }
+        result
+    }
+
+    fn connect_inner(&mut self) -> Result<(), VppApiError> {
         let stream = UnixStream::connect(&self.socket_path)?;
         stream.set_read_timeout(Some(IO_TIMEOUT))?;
         stream.set_write_timeout(Some(IO_TIMEOUT))?;
@@ -558,11 +726,7 @@ impl VppApiClient {
     /// raw (its layout is the caller's to parse, starting
     /// with `{u16 id, u32 context}`).
     pub fn call(&mut self, name: &str, body: &[u8]) -> Result<Vec<u8>, VppApiError> {
-        let result = self.call_inner(name, body);
-        if result.is_err() {
-            self.drop_connection();
-        }
-        result.map_err(|err| err.named(name))
+        self.with_reconnect(name, |client| client.call_inner(name, body))
     }
 
     fn call_inner(&mut self, name: &str, body: &[u8]) -> Result<Vec<u8>, VppApiError> {
@@ -593,11 +757,7 @@ impl VppApiClient {
         details_name: &str,
         body: &[u8],
     ) -> Result<Vec<Vec<u8>>, VppApiError> {
-        let result = self.dump_inner(name, details_name, body);
-        if result.is_err() {
-            self.drop_connection();
-        }
-        result.map_err(|err| err.named(name))
+        self.with_reconnect(name, |client| client.dump_inner(name, details_name, body))
     }
 
     fn dump_inner(
@@ -704,6 +864,9 @@ pub(crate) mod test_support {
         /// A dump's detail payloads, each the bytes
         /// after the `{u16 id, u32 context}` header.
         Details(Vec<Vec<u8>>),
+        /// Close the connection without replying: the
+        /// peer died mid-call (F51).
+        Drop,
     }
 
     type FakeHandler = dyn FnMut(&str, &[u8]) -> FakeAction + Send;
@@ -713,6 +876,15 @@ pub(crate) mod test_support {
     pub struct FakeVpp {
         pub path: PathBuf,
         pub received: Received,
+        /// Accepted connections so far (F51: a
+        /// transparent reconnect is a second one; a
+        /// non-retried error stays at one).
+        connections: Arc<AtomicU32>,
+        /// Clones of the accepted streams, so a test
+        /// can kill the client's connection under it
+        /// (the VPP-restart shape, F51) while the
+        /// listener keeps serving as the new instance.
+        streams: Arc<Mutex<Vec<UnixStream>>>,
     }
 
     impl FakeVpp {
@@ -744,15 +916,42 @@ pub(crate) mod test_support {
             }
             let received = Arc::new(Mutex::new(Vec::new()));
             let handler: Arc<Mutex<FakeHandler>> = Arc::new(Mutex::new(handler));
+            let connections = Arc::new(AtomicU32::new(0));
+            let streams: Arc<Mutex<Vec<UnixStream>>> = Arc::new(Mutex::new(Vec::new()));
             let (ids, log, handler) = (Arc::new(ids), received.clone(), handler);
+            let (count, registry) = (connections.clone(), streams.clone());
             std::thread::spawn(move || {
                 for stream in listener.incoming() {
                     let Ok(stream) = stream else { break };
+                    count.fetch_add(1, Ordering::SeqCst);
+                    if let Ok(clone) = stream.try_clone() {
+                        registry.lock().unwrap().push(clone);
+                    }
                     let (ids, log, handler) = (ids.clone(), log.clone(), handler.clone());
                     std::thread::spawn(move || serve(stream, &ids, &log, &handler));
                 }
             });
-            FakeVpp { path, received }
+            FakeVpp {
+                path,
+                received,
+                connections,
+                streams,
+            }
+        }
+
+        /// Accepted connections so far.
+        pub fn connections(&self) -> u32 {
+            self.connections.load(Ordering::SeqCst)
+        }
+
+        /// Kills every accepted connection (the
+        /// VPP-restart shape, F51): the client's cached
+        /// socket is stale, the listener serves the
+        /// reconnect as the new instance.
+        pub fn drop_connections(&self) {
+            for stream in self.streams.lock().unwrap().drain(..) {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
         }
 
         /// The recorded call names, in arrival order.
@@ -851,6 +1050,14 @@ pub(crate) mod test_support {
                     reply.u32(context);
                     reply.bytes(&payload);
                     write_frame(&mut stream, &reply.0);
+                }
+                FakeAction::Drop => {
+                    // Shutdown, not just return: the
+                    // registry's clone would otherwise
+                    // keep the socket open and the client
+                    // would see a read timeout, not EOF.
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                    return;
                 }
                 FakeAction::Details(rows) => {
                     let details = format!("{}_details", name.trim_end_matches("_dump"));
@@ -1374,5 +1581,140 @@ mod tests {
         let reply = client.call("known_call", &[1, 2]).unwrap();
         check_retval("known_call", &reply, 6).unwrap();
         assert_eq!(fake.call_names(), vec!["known_call".to_string()]);
+    }
+
+    #[test]
+    fn stale_socket_reconnects_once_and_the_first_call_succeeds() {
+        // F51, the tranche-19 shape: the client holds a
+        // connection, VPP restarts under it (the fake
+        // kills the accepted connection and keeps
+        // listening as the new instance), and the FIRST
+        // call afterwards must succeed -- pre-fix it
+        // failed with Broken pipe and only the second
+        // apply recovered.
+        use test_support::{FakeAction, FakeVpp};
+        let fake = FakeVpp::start(&["known_call"], |_, _| FakeAction::Retval(0));
+        let mut client = VppApiClient::new(fake.path.clone(), "test");
+        let reply = client.call("known_call", &[1]).unwrap();
+        check_retval("known_call", &reply, 6).unwrap();
+        assert_eq!(fake.connections(), 1);
+        fake.drop_connections();
+        let reply = client.call("known_call", &[2]).unwrap();
+        check_retval("known_call", &reply, 6).unwrap();
+        // Exactly one reconnect, and the re-sent call is
+        // the one the new instance received.
+        assert_eq!(fake.connections(), 2);
+        assert_eq!(
+            fake.call_names(),
+            vec!["known_call".to_string(), "known_call".to_string()]
+        );
+        // The recovered connection is then reused, not
+        // reconnected per call.
+        client.call("known_call", &[3]).unwrap();
+        assert_eq!(fake.connections(), 2);
+    }
+
+    #[test]
+    fn stale_socket_dump_and_presence_probe_reconnect_once() {
+        // F51 same shape on the other two operations:
+        // a dump re-sends on the new connection, and
+        // the presence probe validates its cached table
+        // against the live connection instead of
+        // answering from the dead instance's table.
+        use test_support::{FakeAction, FakeVpp};
+        let fake = FakeVpp::start(&["known_call", "thing_dump", "thing_details"], |name, _| {
+            if name == "thing_dump" {
+                FakeAction::Details(vec![vec![9, 9]])
+            } else {
+                FakeAction::Retval(0)
+            }
+        });
+        let mut client = VppApiClient::new(fake.path.clone(), "test");
+        assert!(client.has_message("known_call").unwrap());
+        assert!(!client.has_message("absent_call").unwrap());
+        assert_eq!(fake.connections(), 1);
+        fake.drop_connections();
+        assert!(client.has_message("known_call").unwrap());
+        assert_eq!(fake.connections(), 2);
+        fake.drop_connections();
+        let rows = client.dump("thing_dump", "thing_details", &[]).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(fake.connections(), 3);
+    }
+
+    #[test]
+    fn second_connection_failure_surfaces_named_with_both_causes() {
+        // F51: the peer dies on every call, so the one
+        // reconnect-and-retry also fails. The error
+        // names the call and carries both failures, and
+        // exactly one retry happened (two connections,
+        // two received calls -- not a retry loop).
+        use test_support::{FakeAction, FakeVpp};
+        let fake = FakeVpp::start(&["known_call"], |_, _| FakeAction::Drop);
+        let mut client = VppApiClient::new(fake.path.clone(), "test");
+        let err = client.call("known_call", &[]).unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("known_call"), "{text}");
+        assert!(text.contains("connection lost"), "{text}");
+        assert!(text.contains("reconnect and retry failed"), "{text}");
+        assert_eq!(fake.connections(), 2);
+        assert_eq!(fake.call_names().len(), 2);
+    }
+
+    #[test]
+    fn non_connection_errors_are_not_retried() {
+        // F51 retry boundary: a retval answer and a
+        // protocol error (message absent from the
+        // server's table) are VPP's answer, not a dead
+        // socket -- no reconnect, no re-send.
+        use test_support::{FakeAction, FakeVpp};
+        let fake = FakeVpp::start(&["known_call"], |_, _| FakeAction::Retval(-73));
+        let mut client = VppApiClient::new(fake.path.clone(), "test");
+        let reply = client.call("known_call", &[]).unwrap();
+        let err = check_retval("known_call", &reply, 6).unwrap_err();
+        assert_eq!(err.retval_code(), Some(-73));
+        assert_eq!(fake.connections(), 1);
+        assert_eq!(fake.call_names().len(), 1);
+        let err = client.call("missing_call", &[]).unwrap_err();
+        assert!(err.to_string().contains("missing_call"), "{err}");
+        assert_eq!(fake.connections(), 1);
+        assert_eq!(fake.call_names().len(), 1);
+    }
+
+    #[test]
+    fn connection_error_classification_is_exact() {
+        // F51: only the connection class retries. A
+        // timeout (wedged VPP, request possibly still
+        // executing) and other I/O errors do not.
+        for kind in [
+            io::ErrorKind::BrokenPipe,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::ConnectionRefused,
+            io::ErrorKind::NotConnected,
+            io::ErrorKind::UnexpectedEof,
+        ] {
+            assert!(
+                VppApiError::Io(io::Error::from(kind)).is_connection_error(),
+                "{kind:?} must be connection-class"
+            );
+        }
+        for kind in [
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::WouldBlock,
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::InvalidData,
+        ] {
+            assert!(
+                !VppApiError::Io(io::Error::from(kind)).is_connection_error(),
+                "{kind:?} must not be retried"
+            );
+        }
+        assert!(!VppApiError::Protocol("x".into()).is_connection_error());
+        assert!(!VppApiError::Retval {
+            call: "x".into(),
+            code: -73
+        }
+        .is_connection_error());
     }
 }

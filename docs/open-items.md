@@ -2440,6 +2440,61 @@ closes, count stays 21 parents.
   program name/tag, then restart VPP and see the
   apply succeed. No pass is recorded and the open
   count stays 21.
+- Finding F51 (Phase 6 tranche 19, 2026-12-21): the
+  F23 recovery sequence worked -- the apply over the
+  recreated netdev failed by name with nothing
+  applied, and the VPP restart reattached the XDP
+  program -- but the first apply after the restart
+  failed `nat44_ed_plugin_enable_disable: Broken
+  pipe` (HTTP 502) on the agent's cached binary-API
+  socket, which still pointed at the dead previous
+  VPP instance; the second apply, on a fresh
+  connection, succeeded and traffic recovered. Every
+  VPP restart under a running agent therefore cost
+  one failed apply. Fixed in code (patch 165), live
+  re-verify pending: a call, dump or plugin-presence
+  probe failing with a connection-class error (broken
+  pipe, connection reset/aborted/refused, not
+  connected, EOF) drops the connection, reconnects
+  once with a fresh `sockclnt_create` handshake and
+  message table, and re-sends once; the presence
+  probe validates its cached table with a
+  `control_ping` round trip first, so a plugin
+  deployed with the restart no longer reads absent
+  from the dead instance's table. Retval, protocol
+  and timeout errors are never retried, and a failed
+  retry surfaces named with both causes. Re-send
+  safety rests on the convergence design (whole-plan
+  re-apply, the F17 already-in-desired-state retval
+  classification, replace-style setters, read-only
+  dumps/probes); in the restart case the new instance
+  never saw the first attempt, and had it applied
+  before dying the new instance's state is fresh, so
+  the re-send is required, not a duplicate. Residual,
+  recorded in the transport documentation: a
+  connection drop without a restart after a
+  create-style call landed (`acl_add_replace` create,
+  `classify_add_del_table`) can orphan one unattached
+  object in VPP, the caller recording the retry's
+  returned index. Same-shape audit: the binary-API
+  client is the agent's only cached daemon socket
+  (real target, fwabf transport, quality monitor and
+  watchdog instances all recover through it); FRR
+  `vtysh`, zebra-rs/cradle (YAML document plus
+  `vtyctl` readback, no direct cradle socket),
+  strongSwan `swanctl`, NetworkManager `nmcli`, the
+  `vppctl` CLI transport and host programming are
+  per-call subprocesses that cannot go stale across a
+  daemon restart, and the backend channel already
+  reconnects with backoff. Verified by fake-socksvr
+  tests (stale-socket call/dump/probe recovery on the
+  first attempt, exactly one retry, named second
+  failure with both causes, retval/protocol errors
+  not retried, classification exactness). Remaining
+  live leg: restart VPP under a running agent (the
+  F23 recovery sequence) and see the first apply
+  succeed with traffic restored. No pass is recorded
+  here and the open count stays 21.
 - Finding F20 follow-up (argument-shape audit,
   2026-12-15, patch 118): the F20 audit (patch 114)
   covered hyphen-vs-underscore token spellings only;

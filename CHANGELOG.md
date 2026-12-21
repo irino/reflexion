@@ -963,6 +963,46 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **First apply after a VPP restart no longer fails on
+  the stale API socket** (agent, patch 165, open item
+  ED-02; finding F51, observed in tranche 19): the
+  binary-API client cached its socket across the
+  restart, so the F23 recovery sequence (restart VPP,
+  then apply) failed its first apply with
+  `nat44_ed_plugin_enable_disable: Broken pipe` (HTTP
+  502) and only the second apply, on a fresh
+  connection, succeeded. A call, dump or
+  plugin-presence probe that fails with a
+  connection-class error (broken pipe, connection
+  reset/aborted/refused, not connected, EOF) now drops
+  the connection, reconnects once with a fresh
+  handshake/message table, and re-sends once; the
+  presence probe validates its cached table with a
+  `control_ping` round trip so a plugin deployed with
+  the restart no longer reads absent. Retval, protocol
+  and timeout errors are never retried, and a failed
+  retry surfaces named with both causes. Re-sending is
+  safe by the convergence design (whole-plan re-apply,
+  F17 already-in-desired-state classification,
+  replace-style setters); in the restart case the new
+  instance never saw the first attempt. The one
+  residual is a connection drop without a restart
+  after a create-style call landed, which can orphan
+  one unattached ACL/classify object in VPP, recorded
+  in the transport documentation. Same-shape audit:
+  this client is the agent's only cached daemon socket
+  (real target, fwabf transport, quality monitor,
+  watchdog); FRR `vtysh`, zebra-rs/cradle `vtyctl`,
+  strongSwan `swanctl`, NetworkManager `nmcli`, the
+  `vppctl` CLI transport and host programming are
+  per-call subprocesses, and the backend channel
+  already reconnects with backoff. Verified by
+  fake-socksvr tests (stale-socket call/dump/probe
+  recovery, exactly one retry, named second failure,
+  non-connection errors not retried); live re-verify
+  pending: restart VPP under a running agent and see
+  the first apply succeed. No pass claimed, 21 parents
+  unchanged.
 - **AF_XDP apply no longer reports success over a dead
   data plane** (agent, patch 160, open item ED-02;
   finding F23, maintainer decision 2026-12-21:
