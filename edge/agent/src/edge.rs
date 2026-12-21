@@ -3133,9 +3133,23 @@ impl Translator {
                 // the line in the pinned CLI's position;
                 // the pre-F39 rendering dropped them and
                 // the executor inferred the type from the
-                // value. Certificate mode's qualified
-                // remote id carries no type (inference,
-                // as before).
+                // value. Certificate mode is the
+                // original's form (F50): BOTH ids are
+                // tunnel-qualified (`<machineId>-<tunnel>`,
+                // fwtranslate_add_tunnel.py) so the two
+                // ends mirror each other exactly -- the
+                // pre-F50 rendering qualified only the
+                // remote id, so a VPP peer presenting its
+                // bare local id could never match this
+                // profile's qualified remote expectation.
+                // The type defaults to fqdn, the
+                // original's default when syncgen's
+                // certificate shape carries no type keys;
+                // VPP matches ids exactly and verifies
+                // the signature against the pinned
+                // certificate file, never against the
+                // certificate subject, so the CN-only
+                // certificate needs no SAN here.
                 for (side, id_key, type_key) in [
                     ("local", "local-device-id", "local-device-id-type"),
                     ("remote", "remote-device-id", "remote-device-id-type"),
@@ -3145,20 +3159,16 @@ impl Translator {
                         .and_then(Value::as_str)
                         .filter(|value| !value.is_empty())
                     {
-                        let qualified = certificate_mode && side == "remote";
-                        let id = if qualified {
+                        let id = if certificate_mode {
                             format!("{id}-{tunnel_id}")
                         } else {
                             id.to_string()
                         };
-                        let id_type = if qualified {
-                            None
-                        } else {
-                            ikev2
-                                .get(type_key)
-                                .and_then(Value::as_str)
-                                .filter(|value| !value.is_empty())
-                        };
+                        let id_type = ikev2
+                            .get(type_key)
+                            .and_then(Value::as_str)
+                            .filter(|value| !value.is_empty())
+                            .or(if certificate_mode { Some("fqdn") } else { None });
                         if let Some(id_type) = id_type {
                             // Validate now, by name, rather
                             // than after the profile exists.
@@ -3707,11 +3717,12 @@ impl Translator {
             // local-device-id is the machine id (the
             // certificate CN and file-name rule), and
             // charon takes the identity from the
-            // certificate subject when id is absent.
-            // Rendering the bare machine id as an
-            // FQDN identity would demand a matching
-            // SAN the original's openssl form does
-            // not create.
+            // certificate subject when id is absent,
+            // presenting IDi = CN=<machineId> (proven
+            // live, tranche 19). Rendering the bare
+            // machine id as an FQDN identity would
+            // demand a matching SAN the original's
+            // openssl form does not create.
         } else if let Some(local_id) = local_id {
             block.push_str(&format!("            id = {local_id}\n"));
         }
@@ -3719,16 +3730,28 @@ impl Translator {
         block.push_str("        remote {\n");
         block.push_str(&format!("            auth = {remote_auth}\n"));
         if let Some(remote_id) = remote_id {
-            // The VPP form qualifies the remote id
-            // with the tunnel number in certificate
-            // mode (the original's rule); strongSwan
-            // must not: charon checks the peer
-            // identity against the pinned certificate,
-            // whose CN is the bare machine id, so the
-            // qualified form could never match. The
-            // pinned remote.certs is the trust anchor
-            // either way.
-            block.push_str(&format!("            id = {remote_id}\n"));
+            if remote_cert_file.is_some() {
+                // Certificate mode (F50): the peer
+                // presents its certificate subject,
+                // CN=<machineId> -- the original's
+                // openssl form creates no SAN, so the
+                // bare machine id renders as an FQDN
+                // identity the pinned certificate does
+                // not contain and charon finds no peer
+                // config / no trusted key (tranche 19,
+                // AUTH_FAILED even kernel-to-kernel;
+                // CN= on both sides established with
+                // ESP on the wire). The DN form names
+                // exactly the identity in the pinned
+                // certificate. The VPP form's
+                // tunnel-qualified spelling must not
+                // appear here either.
+                block.push_str(&format!("            id = CN={remote_id}\n"));
+            } else {
+                // PSK mode: the modelled identity as
+                // before, unchanged.
+                block.push_str(&format!("            id = {remote_id}\n"));
+            }
         }
         if let Some(file_name) = &remote_cert_file {
             block.push_str(&format!("            certs = {file_name}\n"));
@@ -10704,10 +10727,15 @@ mod tests {
         let conf = &plan.host_files[0];
         assert_eq!(conf.path, SWANCTL_CONF_PATH);
         assert!(conf.content.contains("auth = pubkey"), "{}", conf.content);
-        // strongSwan remote id is the bare machine id
-        // (the certificate CN), never the VPP form's
-        // tunnel-qualified spelling.
-        assert!(conf.content.contains("id = edge-b"), "{}", conf.content);
+        // F50: strongSwan remote id is the DN form
+        // CN=<machineId> -- the identity the peer
+        // presents from its CN-only certificate (no
+        // SAN) -- never the bare FQDN spelling (no
+        // peer config / no trusted key, tranche 19)
+        // and never the VPP form's tunnel-qualified
+        // spelling.
+        assert!(conf.content.contains("id = CN=edge-b"), "{}", conf.content);
+        assert!(!conf.content.contains("id = edge-b\n"), "{}", conf.content);
         assert!(!conf.content.contains("edge-b-3"), "{}", conf.content);
         // The local certificate is named, the local
         // identity is not rendered (charon takes it
@@ -10719,6 +10747,7 @@ mod tests {
             conf.content
         );
         assert!(!conf.content.contains("id = edge-a"), "{}", conf.content);
+        assert!(!conf.content.contains("CN=edge-a"), "{}", conf.content);
         assert!(
             conf.content
                 .contains("certs = remote_certificate_edge-b.pem"),
@@ -10957,6 +10986,22 @@ mod tests {
         assert!(plan
             .vpp_api
             .contains(&"ikev2 set local-key edge-a".to_string()));
+        // F50: both ids tunnel-qualified fqdn, the
+        // original's form, so the peer's mirror
+        // rendering (local edge-b-3, remote edge-a-3)
+        // matches this profile exactly. The pre-F50
+        // local id was bare and could never match a
+        // peer's qualified remote expectation.
+        assert!(plan
+            .vpp_api
+            .contains(&"ikev2 profile set tunnel_3 id local fqdn edge-a-3".to_string()));
+        assert!(plan
+            .vpp_api
+            .contains(&"ikev2 profile set tunnel_3 id remote fqdn edge-b-3".to_string()));
+        assert!(!plan
+            .vpp_api
+            .iter()
+            .any(|line| line.contains("id local edge-a") || line.contains("CN=")));
         assert!(!plan.vpp_api.iter().any(|line| line.contains("PRIVATE KEY")));
         assert_eq!(plan.host_files.len(), 1);
         let cert = &plan.host_files[0];

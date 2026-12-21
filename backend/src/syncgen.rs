@@ -2703,6 +2703,13 @@ mod tests {
         let ikev2 = &tunnel["params"]["ikev2"];
         assert_eq!(ikev2["local-device-id"], "machine-a");
         assert_eq!(ikev2["remote-device-id"], "machine-b");
+        // F50: the certificate shape carries no
+        // id-type keys (the peer PSK shape does); the
+        // agent derives each plane's identity form
+        // from the bare machine ids alone.
+        assert!(ikev2.get("local-device-id-type").is_none());
+        assert!(ikev2.get("remote-device-id-type").is_none());
+        assert!(ikev2.get("psk").is_none());
         assert!(ikev2["certificate"]
             .as_str()
             .unwrap()
@@ -2736,6 +2743,24 @@ mod tests {
             "{}",
             conf.content
         );
+        // F50: remote.id is the DN form matching the
+        // peer's CN-only certificate subject; no
+        // local.id (charon presents CN=machine-a from
+        // the local certificate), no bare FQDN remote
+        // id, no tunnel-qualified spelling.
+        assert!(
+            conf.content.contains("id = CN=machine-b"),
+            "{}",
+            conf.content
+        );
+        assert!(
+            !conf.content.contains("id = machine-b\n"),
+            "{}",
+            conf.content
+        );
+        assert!(!conf.content.contains("machine-b-7"), "{}", conf.content);
+        assert!(!conf.content.contains("id = machine-a"), "{}", conf.content);
+        assert!(!conf.content.contains("CN=machine-a"), "{}", conf.content);
         // VPP plane: local-key load + auth certificate.
         let plan = reflexion_agent::edge::translate_with_options(
             &[tunnel],
@@ -2750,6 +2775,15 @@ mod tests {
         assert!(plan
             .vpp_api
             .contains(&"ikev2 profile set tunnel_7 auth certificate machine-b".to_string()));
+        // F50: both VPP ids tunnel-qualified fqdn
+        // (the original's form), mirroring the peer's
+        // local machine-b-7 / remote machine-a-7.
+        assert!(plan
+            .vpp_api
+            .contains(&"ikev2 profile set tunnel_7 id local fqdn machine-a-7".to_string()));
+        assert!(plan
+            .vpp_api
+            .contains(&"ikev2 profile set tunnel_7 id remote fqdn machine-b-7".to_string()));
     }
 
     /// G1/G2 cross-boundary (tranche 16): the stored

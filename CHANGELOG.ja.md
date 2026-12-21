@@ -54,6 +54,32 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Changed
 
+- **F50 IKEv2 証明書 identity 形式**（パッチ164、
+  未決事項 ED-02a.1／P6-13b）：第19弾で生成・保存・
+  秘匿は実機証明済みだが、交渉は identity 形式のみで
+  失敗しました。カーネル strongSwan は `local.id` 無しで
+  証明書 subject から `CN=<machineId>` を提示する一方、
+  `remote.id` は裸の machine id（CN のみの証明書に
+  含まれない FQDN identity）で描画され、peer config
+  不一致／信頼鍵なしで kernel 同士でも AUTH_FAILED。
+  両側 `CN=` 形式では ESTABLISHED・ESP ワイヤ確認済み。
+  証明書モードの `remote.id` を `CN=<remote-device-id>`
+  で描画するよう修正（PSK identity は不変）。VPP は
+  両 id とも原典形式のトンネル修飾 fqdn
+  （`<machineId>-<tunnel>`）で描画します。F50 前は
+  local id が裸で、VPP 対向の鏡像期待と決して一致
+  しませんでした。SAN は追加しません：原典の openssl
+  コマンド（`-subj '/CN=<machineId>'`、`-addext` 無し）を
+  維持し、既存プロビジョニング済み証明書がそのまま
+  使え、VPP は subject を照合せず固定証明書ファイルで
+  署名検証します。既知の制限として記録します：
+  kernel⇔VPP の証明書トンネルは依然交渉できません
+  （VPP は修飾 FQDN を CERT ペイロード無しで提示し
+  strongSwan は `CN=<machineId>` を期待、その逆も同様）。
+  この組み合わせは原典形式ではなく、必要になれば
+  本人判断が要ります。コード修正済み・実機再検証待ち：
+  P6-13b kernel 交渉、VPP⇔VPP 証明書交渉（多VM）。
+  ED-02a.1 は部分合格のまま、親21件不変。
 - **IKEv2 証明書プロビジョニング、backend**
   （パッチ163、未決事項 ED-02a.1／P6-13b）：選択肢A
   の backend 半分。apply 時と毎時ローテーション

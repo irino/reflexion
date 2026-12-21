@@ -55,6 +55,37 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Changed
 
+- **F50 IKEv2 certificate identity form** (patch 164,
+  open item ED-02a.1 / P6-13b): tranche 19 proved
+  generation/storage/secrecy live but negotiation
+  failed on identity form alone. Kernel strongSwan
+  presented `CN=<machineId>` (no `local.id`, identity
+  from the certificate subject) while `remote.id`
+  rendered the bare machine id, an FQDN identity the
+  CN-only certificate does not contain -- no peer
+  config / no trusted key, AUTH_FAILED even
+  kernel-to-kernel; `CN=` on both sides established
+  with ESP on the wire. `remote.id` now renders
+  `CN=<remote-device-id>` in certificate mode (PSK
+  identities unchanged). On VPP both ids now render
+  tunnel-qualified fqdn (`<machineId>-<tunnel>`), the
+  original's form; the pre-F50 local id was bare, so
+  a VPP peer's mirror expectation could never match.
+  No SAN is added: the original's openssl command
+  (`-subj '/CN=<machineId>'`, no `-addext`) is kept,
+  existing provisioned certificates keep working,
+  and VPP verifies the signature against the pinned
+  certificate file without checking the subject.
+  Known limitation, recorded not hidden: a
+  kernel-to-VPP certificate tunnel still cannot
+  negotiate (VPP presents the qualified FQDN with no
+  CERT payload; strongSwan expects `CN=<machineId>`,
+  and vice versa) -- that combination is not an
+  original form and needs a maintainer decision if
+  it is ever required. Fixed in code, live re-verify
+  pending: P6-13b kernel negotiation, VPP-to-VPP
+  certificate negotiation (multi-VM). ED-02a.1 stays
+  partial, 21 parents unchanged.
 - **IKEv2 certificate provisioning, backend**
   (patch 163, open item ED-02a.1 / P6-13b): the
   backend half of option A. Apply and an hourly

@@ -1585,13 +1585,42 @@ closes, count stays 21 parents.
       generation at apply and on an hourly rotation sweep (30-day
       window), stores IKEv2.certificate/expireTime/jobQueued, and
       redistributes by two-stage modify-tunnel (responder peers,
-      initiator peers, then the device itself). Live leg pending:
-      P6-13b proves own-certificate generation/storage/expiry
-      report plus negotiation against a hand-placed peer
-      certificate in the single-VM netns scope; full redistribution
-      proof awaits both-ends management (ED-02a.5, multi-VM) and is
-      recorded as that reservation, so ED-02a.1 stays partial until
-      the leg passes.
+      initiator peers, then the device itself). Tranche 19
+      (2026-12-21) ran P6-13b as PARTIAL: generation, storage and
+      secrecy passed live (RSA-4096, subject=issuer=CN=machineId,
+      key 0600 on-device only, backend stored only the public
+      certificate/expiry), but negotiation failed as new defect
+      F50 -- identity form only. Kernel strongSwan presented
+      CN=<machineId> (no local.id) against a bare-machine-id
+      remote.id (FQDN identity absent from the CN-only
+      certificate): no matching peer config, AUTH_FAILED even
+      kernel-to-kernel; CN= on both sides established with ESP
+      on the wire, proving certificate/key/TS/ESP sound. The
+      VPP form presented fqdn <machineId> locally and the
+      qualified remote id, with no CERT payload, so a strongSwan
+      peer could not trust it; VPP-to-VPP was unproven. F50 is
+      fixed in code (patch 164), live re-verify pending:
+      strongSwan remote.id renders CN=<remote-device-id> in
+      certificate mode (local.id stays absent, PSK unchanged),
+      and VPP renders BOTH ids tunnel-qualified fqdn
+      (<machineId>-<tunnel>), restoring the original's mirror
+      form the pre-F50 bare local id broke. SAN decision: none
+      added -- the original openssl form (-subj '/CN=<machineId>',
+      no -addext, fwikev2.py) is kept, already-provisioned
+      certificates keep working without waiting out the 30-day
+      rotation window, and VPP matches ids exactly and verifies
+      the signature against the pinned certificate file, never
+      the subject, so its qualified FQDN needs no SAN. Recorded
+      limitation: kernel-to-VPP certificate tunnels still cannot
+      negotiate (qualified FQDN without CERT payload versus
+      CN=<machineId> expectation, both directions); that
+      combination has no original form and awaits a maintainer
+      decision if required. Remaining live legs: P6-13b kernel
+      negotiation re-verify in the single-VM netns scope,
+      VPP-to-VPP certificate negotiation (multi-VM), and full
+      redistribution proof under both-ends management
+      (ED-02a.5), so ED-02a.1 stays partial, 21 parents
+      unchanged.
     - ED-02a.2 VPP+AF-XDP (VPP NAT/firewall, LAN-NAT plugin, QoS applied subset, VPP ikev2).
       **Complete in the single-VM netns scope** (all legs PASS; see the
       tranche-14/15 reflections above): P6-03b (forwarding/NAT/firewall) and P6-04b (IPv6) PASS, tranche 5
