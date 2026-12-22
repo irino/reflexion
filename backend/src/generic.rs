@@ -202,6 +202,8 @@ async fn update_coll(
 }
 
 /// Deletes one document; answers 200 with an empty body.
+/// Referenced documents of the guarded collections are
+/// refused first (finding F54, see `guard_delete`).
 async fn delete_coll(
     state: &AppState,
     headers: &HeaderMap,
@@ -211,12 +213,539 @@ async fn delete_coll(
 ) -> ApiResult<Response> {
     let user = current_user(state, headers).await?;
     let doc = load_coll(state, &user, collection, scope, id).await?;
+    guard_delete(state, collection, &doc).await?;
     state
         .store
         .delete_doc(collection, &doc.id)
         .await
         .map_err(internal_error)?;
     Ok(StatusCode::OK.into_response())
+}
+
+// ----------------------------------------------------------------
+// Deletion reference guards (finding F54)
+//
+// The generic delete used to remove any document, so
+// deleting a path label that interfaces, tunnels or ML
+// policies still named left a dangling reference behind
+// and every later apply failed with
+// `pathlabel <id> not found` until the stored
+// configuration was repaired by hand. The original
+// flexiWAN refuses such a deletion (and a path label
+// type change) while the label is in use, answering 400
+// `Path label is used by N devices, N tunnels, N
+// policies` with zero terms omitted; that wording and
+// status are kept here. The same-shape audit in this
+// patch guards the sibling collections whose deletion
+// would dangle the same way: peers named by active
+// tunnels, link monitors named by interfaces, the
+// ML/firewall/QoS policies installed in a device's
+// policy slot (QoS also via interface `qosPolicy`),
+// application identifications named by policy
+// `trafficId`/`appId` references, and devices named by
+// active tunnels. Where the original answers 500 for a
+// refused deletion, reflexion deliberately answers 400
+// uniformly: the request is well-formed but conflicts
+// with stored state, and a 500 reads as a server fault.
+// A successful delete still answers 200 with an empty
+// body (the contract the clients already use).
+//
+// Operational consequence: cleanup order now matters.
+// References must be removed first (unassign the label
+// from interfaces, delete or deactivate the tunnels,
+// uninstall the policy, drop the ML rule), and only
+// then does the delete succeed; a bulk teardown that
+// deletes labels or policies before the devices and
+// tunnels naming them will be refused part-way.
+//
+// All counts are organization-scoped: only devices and
+// documents of the deleted document's organization are
+// consulted, so another organization's references never
+// block (or leak into) the answer.
+// ----------------------------------------------------------------
+
+/// Every string a stored reference can carry: a bare
+/// string, a populated object (`_id` / `id` / `name` /
+/// `label`, the label value itself possibly a nested
+/// reference), or an array of either. Empty strings
+/// carry no reference and are dropped.
+fn ref_strings(value: &Value) -> Vec<String> {
+    match value {
+        Value::String(text) if !text.is_empty() => vec![text.clone()],
+        Value::Array(items) => items.iter().flat_map(ref_strings).collect(),
+        Value::Object(_) => {
+            let mut out = Vec::new();
+            for key in ["_id", "id", "name"] {
+                if let Some(text) = value.get(key).and_then(Value::as_str) {
+                    if !text.is_empty() {
+                        out.push(text.to_string());
+                    }
+                }
+            }
+            if let Some(label) = value.get("label") {
+                out.extend(ref_strings(label));
+            }
+            out
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Whether a stored reference names any of `needles`.
+fn ref_matches(value: Option<&Value>, needles: &[&str]) -> bool {
+    value
+        .map(ref_strings)
+        .unwrap_or_default()
+        .iter()
+        .any(|text| needles.contains(&text.as_str()))
+}
+
+/// A stored boolean in any producer form (JSON bool, the
+/// string spellings, 1/0), as in syncgen.
+fn stored_bool(value: &Value, key: &str) -> Option<bool> {
+    match value.get(key)? {
+        Value::Bool(flag) => Some(*flag),
+        Value::String(text) => match text.to_ascii_lowercase().as_str() {
+            "true" | "yes" | "on" | "1" => Some(true),
+            "false" | "no" | "off" | "0" => Some(false),
+            _ => None,
+        },
+        Value::Number(number) => match number.as_i64() {
+            Some(1) => Some(true),
+            Some(0) => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// An active tunnel: `isActive` and not pending (the
+/// syncgen definition of a tunnel that generates).
+fn tunnel_active(tunnel: &Value) -> bool {
+    stored_bool(tunnel, "isActive") == Some(true) && stored_bool(tunnel, "isPending") != Some(true)
+}
+
+/// The interfaces of a stored device payload.
+fn device_interfaces(device: &Value) -> &[Value] {
+    device
+        .get("interfaces")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+}
+
+/// Whether one interface names a path label (by id or by
+/// name: interfaces carry ids, but stored shapes also
+/// carry names). The reference list lives under
+/// `pathlabels` / `pathLabels`, the legacy `labels`
+/// key, or a flat `label`; each entry is a bare string
+/// or an object (`_id` / `id` / `name` / `{label}`).
+fn interface_names_label(interface: &Value, id: &str, name: &str) -> bool {
+    ["pathlabels", "pathLabels", "labels", "label"]
+        .iter()
+        .any(|key| ref_matches(interface.get(key), &[id, name]))
+}
+
+/// Whether one ML policy names a path label in a rule's
+/// `action.links[].pathlabels` (legacy `labels` too).
+/// Links carry label names; ids are matched as well so
+/// either stored form guards.
+fn mlpolicy_names_label(policy: &Value, id: &str, name: &str) -> bool {
+    let rules = policy
+        .get("rules")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    rules.iter().any(|rule| {
+        let links = rule
+            .get("action")
+            .and_then(|action| action.get("links"))
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        links.iter().any(|link| {
+            ["pathlabels", "pathLabels", "labels", "label"]
+                .iter()
+                .any(|key| ref_matches(link.get(key), &[id, name]))
+        })
+    })
+}
+
+/// Path label usage as `(devices, tunnels, policies)`:
+/// devices with an interface naming the label, active
+/// tunnels naming it, ML policies naming it in a rule.
+fn pathlabel_usage(
+    id: &str,
+    name: &str,
+    devices: &[Value],
+    tunnels: &[Value],
+    mlpolicies: &[Value],
+) -> (usize, usize, usize) {
+    let devices = devices
+        .iter()
+        .filter(|device| {
+            device_interfaces(device)
+                .iter()
+                .any(|interface| interface_names_label(interface, id, name))
+        })
+        .count();
+    let tunnels = tunnels
+        .iter()
+        .filter(|tunnel| tunnel_active(tunnel) && ref_matches(tunnel.get("pathlabel"), &[id, name]))
+        .count();
+    let policies = mlpolicies
+        .iter()
+        .filter(|policy| mlpolicy_names_label(policy, id, name))
+        .count();
+    (devices, tunnels, policies)
+}
+
+/// The original's refusal wording, zero terms omitted;
+/// `None` when the label is unused.
+fn pathlabel_used_message(usage: (usize, usize, usize)) -> Option<String> {
+    let mut terms = Vec::new();
+    for (count, noun) in [
+        (usage.0, "devices"),
+        (usage.1, "tunnels"),
+        (usage.2, "policies"),
+    ] {
+        if count > 0 {
+            terms.push(format!("{count} {noun}"));
+        }
+    }
+    if terms.is_empty() {
+        None
+    } else {
+        Some(format!("Path label is used by {}", terms.join(", ")))
+    }
+}
+
+/// Active tunnels naming a peer.
+fn peer_usage(id: &str, tunnels: &[Value]) -> usize {
+    tunnels
+        .iter()
+        .filter(|tunnel| tunnel_active(tunnel) && ref_matches(tunnel.get("peer"), &[id]))
+        .count()
+}
+
+/// Devices with an interface naming a link monitor
+/// (`interfaces[].monitorInternet`).
+fn linkmonitor_usage(id: &str, devices: &[Value]) -> usize {
+    devices
+        .iter()
+        .filter(|device| {
+            device_interfaces(device)
+                .iter()
+                .any(|interface| ref_matches(interface.get("monitorInternet"), &[id]))
+        })
+        .count()
+}
+
+/// Whether a device's policy slot (`policies.<family>`
+/// = `{policy, status}`) installs the given policy: the
+/// slot names it and the status is an `install*` state
+/// (the syncgen generation condition).
+fn slot_installs(device: &Value, family: &str, id: &str) -> bool {
+    let Some(slot) = device
+        .get("policies")
+        .and_then(|policies| policies.get(family))
+    else {
+        return false;
+    };
+    let installing = slot
+        .get("status")
+        .and_then(Value::as_str)
+        .map(|status| status.starts_with("install"))
+        .unwrap_or(false);
+    installing && ref_matches(slot.get("policy"), &[id])
+}
+
+/// Devices installing a policy of one family in their
+/// policy slot.
+fn policy_slot_usage(family: &str, id: &str, devices: &[Value]) -> usize {
+    devices
+        .iter()
+        .filter(|device| slot_installs(device, family, id))
+        .count()
+}
+
+/// Devices using a QoS policy: installed in the `qos`
+/// slot, or named by an interface's `qosPolicy` (the
+/// form syncgen actually generates from). A device
+/// counts once.
+fn qospolicy_usage(id: &str, devices: &[Value]) -> usize {
+    devices
+        .iter()
+        .filter(|device| {
+            slot_installs(device, "qos", id)
+                || device_interfaces(device)
+                    .iter()
+                    .any(|interface| ref_matches(interface.get("qosPolicy"), &[id]))
+        })
+        .count()
+}
+
+/// Whether a stored document names an application
+/// identification anywhere under a `trafficId` / `appId`
+/// key (policy classification shapes nest these).
+fn names_appidentification(value: &Value, needles: &[&str]) -> bool {
+    match value {
+        Value::Object(map) => map.iter().any(|(key, entry)| {
+            (matches!(key.as_str(), "trafficId" | "appId") && ref_matches(Some(entry), needles))
+                || names_appidentification(entry, needles)
+        }),
+        Value::Array(items) => items
+            .iter()
+            .any(|item| names_appidentification(item, needles)),
+        _ => false,
+    }
+}
+
+/// Policies (ML / firewall / QoS) naming an application
+/// identification by `trafficId` / `appId`. The stored
+/// identification's own `id` field is a needle beside
+/// the document id: syncgen generates that form.
+fn appidentification_usage(id: &str, stored_id: &str, policies: &[Value]) -> usize {
+    policies
+        .iter()
+        .filter(|policy| names_appidentification(policy, &[id, stored_id]))
+        .count()
+}
+
+/// Active tunnels naming a device as either end
+/// (`deviceA` / `deviceB`, by document id or machine
+/// id, as syncgen resolves them).
+fn device_tunnel_usage(id: &str, machine_id: &str, tunnels: &[Value]) -> usize {
+    tunnels
+        .iter()
+        .filter(|tunnel| {
+            tunnel_active(tunnel)
+                && ["deviceA", "deviceB"]
+                    .iter()
+                    .any(|key| ref_matches(tunnel.get(key), &[id, machine_id]))
+        })
+        .count()
+}
+
+/// The payloads of one collection in one organization.
+async fn org_payloads(
+    state: &AppState,
+    collection: &str,
+    doc: &DocRecord,
+) -> ApiResult<Vec<Value>> {
+    Ok(state
+        .store
+        .list_docs(collection, &doc.org_id, &doc.account_id)
+        .await
+        .map_err(internal_error)?
+        .into_iter()
+        .map(|doc| doc.payload)
+        .collect())
+}
+
+/// The payloads of the devices of one organization.
+async fn org_device_payloads(state: &AppState, org_id: &str) -> ApiResult<Vec<Value>> {
+    Ok(state
+        .store
+        .list_devices(org_id)
+        .await
+        .map_err(internal_error)?
+        .into_iter()
+        .map(|device| device.payload)
+        .collect())
+}
+
+/// Refuses deleting a still-referenced document of a
+/// guarded collection with 400 (finding F54); every
+/// other collection deletes as before.
+async fn guard_delete(state: &AppState, collection: &str, doc: &DocRecord) -> ApiResult<()> {
+    let refusal = match collection {
+        "pathlabels" => {
+            let name = doc
+                .payload
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let devices = org_device_payloads(state, &doc.org_id).await?;
+            let tunnels = org_payloads(state, "tunnels", doc).await?;
+            let mlpolicies = org_payloads(state, "mlpolicies", doc).await?;
+            pathlabel_used_message(pathlabel_usage(
+                &doc.id,
+                name,
+                &devices,
+                &tunnels,
+                &mlpolicies,
+            ))
+        }
+        "peers" => {
+            let tunnels = org_payloads(state, "tunnels", doc).await?;
+            let count = peer_usage(&doc.id, &tunnels);
+            (count > 0).then(|| format!("Peer is used by {count} tunnels"))
+        }
+        "linkmonitors" => {
+            let devices = org_device_payloads(state, &doc.org_id).await?;
+            let count = linkmonitor_usage(&doc.id, &devices);
+            (count > 0).then(|| format!("Link monitor is used by {count} devices"))
+        }
+        "mlpolicies" => {
+            let devices = org_device_payloads(state, &doc.org_id).await?;
+            let count = policy_slot_usage("multilink", &doc.id, &devices);
+            (count > 0).then(|| format!("Multilink policy is used by {count} devices"))
+        }
+        "firewallpolicies" => {
+            let devices = org_device_payloads(state, &doc.org_id).await?;
+            let count = policy_slot_usage("firewall", &doc.id, &devices);
+            (count > 0).then(|| format!("Firewall policy is used by {count} devices"))
+        }
+        "qospolicies" => {
+            let devices = org_device_payloads(state, &doc.org_id).await?;
+            let count = qospolicy_usage(&doc.id, &devices);
+            (count > 0).then(|| format!("QoS policy is used by {count} devices"))
+        }
+        "appidentifications" => {
+            let stored_id = doc
+                .payload
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let mut policies = org_payloads(state, "mlpolicies", doc).await?;
+            policies.extend(org_payloads(state, "firewallpolicies", doc).await?);
+            policies.extend(org_payloads(state, "qospolicies", doc).await?);
+            let count = appidentification_usage(&doc.id, stored_id, &policies);
+            (count > 0).then(|| format!("Application identification is used by {count} policies"))
+        }
+        _ => None,
+    };
+    match refusal {
+        Some(message) => Err(api_error(StatusCode::BAD_REQUEST, &message)),
+        None => Ok(()),
+    }
+}
+
+/// Refuses deleting a device an active tunnel still
+/// names (finding F54, the device arm of the same
+/// guard); shared by the single and bulk device
+/// deletes.
+pub(crate) async fn guard_device_delete(
+    state: &AppState,
+    device: &crate::store::DeviceRecord,
+) -> ApiResult<()> {
+    let tunnels: Vec<Value> = state
+        .store
+        .list_docs("tunnels", &device.org_id, "")
+        .await
+        .map_err(internal_error)?
+        .into_iter()
+        .map(|doc| doc.payload)
+        .collect();
+    let machine_id = device
+        .payload
+        .get("machineId")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let count = device_tunnel_usage(&device.id, machine_id, &tunnels);
+    if count > 0 {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            &format!("Device is used by {count} tunnels"),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod delete_guard_tests {
+    use super::*;
+
+    #[test]
+    fn pathlabel_usage_counts_every_reference_shape() {
+        // Interfaces carry ids (bare, populated, legacy
+        // `labels`, flat `label`, `{label}`); ML links
+        // carry names (and the legacy `labels` key).
+        let devices = vec![
+            json!({"interfaces": [{"pathlabels": ["label-id"]}]}),
+            json!({"interfaces": [{"pathlabels": [{"_id": "label-id"}]}]}),
+            json!({"interfaces": [{"labels": [{"name": "voice"}]}]}),
+            json!({"interfaces": [{"label": {"label": "voice"}}]}),
+            json!({"interfaces": [{"pathlabels": ["other"]}]}),
+            json!({"interfaces": []}),
+        ];
+        let tunnels = vec![
+            json!({"isActive": true, "pathlabel": "label-id"}),
+            json!({"isActive": true, "pathlabel": {"name": "voice"}}),
+            // Inactive and pending tunnels do not guard.
+            json!({"isActive": false, "pathlabel": "label-id"}),
+            json!({"isActive": true, "isPending": true, "pathlabel": "label-id"}),
+        ];
+        let mlpolicies = vec![
+            json!({"rules": [{"action": {"links": [{"pathlabels": ["voice"]}]}}]}),
+            json!({"rules": [{"action": {"links": [{"labels": ["label-id"]}]}}]}),
+            json!({"rules": [{"action": {"links": [{"pathlabels": ["other"]}]}}]}),
+        ];
+        assert_eq!(
+            pathlabel_usage("label-id", "voice", &devices, &tunnels, &mlpolicies),
+            (4, 2, 2)
+        );
+        assert_eq!(
+            pathlabel_used_message((4, 2, 2)).as_deref(),
+            Some("Path label is used by 4 devices, 2 tunnels, 2 policies")
+        );
+        // Zero terms are omitted (the original wording).
+        assert_eq!(
+            pathlabel_used_message((0, 1, 0)).as_deref(),
+            Some("Path label is used by 1 tunnels")
+        );
+        assert_eq!(pathlabel_used_message((0, 0, 0)), None);
+    }
+
+    #[test]
+    fn sibling_usage_counts() {
+        let tunnels = vec![
+            json!({"isActive": true, "peer": "peer-1", "deviceA": "dev-1"}),
+            json!({"isActive": "true", "peer": {"_id": "peer-1"}, "deviceB": "machine-1"}),
+            json!({"isActive": false, "peer": "peer-1", "deviceA": "dev-1"}),
+        ];
+        assert_eq!(peer_usage("peer-1", &tunnels), 2);
+        assert_eq!(device_tunnel_usage("dev-1", "machine-1", &tunnels), 2);
+        assert_eq!(device_tunnel_usage("dev-2", "", &tunnels), 0);
+
+        let devices = vec![
+            json!({
+                "interfaces": [{"monitorInternet": "mon-1", "qosPolicy": "qos-1"}],
+                "policies": {
+                    "multilink": {"policy": "ml-1", "status": "installed"},
+                    "firewall": {"policy": "fw-1", "status": "installing"},
+                    "qos": {"policy": "qos-1", "status": "installed"},
+                },
+            }),
+            json!({
+                "interfaces": [{"monitorInternet": {"_id": "mon-1"}}],
+                "policies": {
+                    "multilink": {"policy": "ml-1", "status": "deleted"},
+                    "qos": {"policy": "qos-2", "status": "installed"},
+                },
+            }),
+            json!({"interfaces": [], "policies": {}}),
+        ];
+        assert_eq!(linkmonitor_usage("mon-1", &devices), 2);
+        // Only install* slots guard; a deleted slot is free.
+        assert_eq!(policy_slot_usage("multilink", "ml-1", &devices), 1);
+        assert_eq!(policy_slot_usage("firewall", "fw-1", &devices), 1);
+        // QoS counts a device once across slot + interface.
+        assert_eq!(qospolicy_usage("qos-1", &devices), 1);
+        assert_eq!(qospolicy_usage("qos-2", &devices), 1);
+    }
+
+    #[test]
+    fn appidentification_usage_matches_traffic_and_app_ids() {
+        let policies = vec![
+            json!({"rules": [{"classification": {"source": {"trafficId": "app-1"}}}]}),
+            json!({"rules": [{"classification": {"destination": {"appId": "stored-1"}}}]}),
+            json!({"rules": [{"classification": {"source": {"trafficId": "other"}}}]}),
+        ];
+        assert_eq!(appidentification_usage("app-1", "stored-1", &policies), 2);
+        assert_eq!(appidentification_usage("app-2", "", &policies), 0);
+    }
 }
 
 /// Shallow-merges `body`'s fields into `target`.
@@ -317,14 +846,30 @@ pub async fn get_pathlabel(
     get_coll(&s, &h, "pathlabels", Scope::Org, &id).await
 }
 
-/// `PUT /api/pathlabels/{id}`.
+/// `PUT /api/pathlabels/{id}`. Changing the `type` of a
+/// label still in use is refused with the deletion
+/// guard's wording (finding F54, the original's PUT
+/// guard): interfaces and ML rules were written against
+/// the old kind, and syncgen filters DIA labels by it,
+/// so a silent kind flip would rewire applies. Other
+/// field updates merge as before.
 pub async fn update_pathlabel(
     State(s): State<Arc<AppState>>,
     h: HeaderMap,
     Path(id): Path<String>,
     Json(b): Json<Value>,
 ) -> ApiResult<Response> {
-    update_coll(&s, &h, "pathlabels", Scope::Org, &id, b).await
+    let user = current_user(&s, &h).await?;
+    let mut doc = load_coll(&s, &user, "pathlabels", Scope::Org, &id).await?;
+    if let Some(new_type) = b.get("type").and_then(Value::as_str) {
+        let old_type = doc.payload.get("type").and_then(Value::as_str);
+        if old_type != Some(new_type) {
+            guard_delete(&s, "pathlabels", &doc).await?;
+        }
+    }
+    merge(&mut doc.payload, &b);
+    s.store.replace_doc(&doc).await.map_err(internal_error)?;
+    Ok(Json(doc_json(&doc)).into_response())
 }
 
 /// `DELETE /api/pathlabels/{id}`.
@@ -3664,8 +4209,17 @@ pub async fn delete_devices_bulk(
             .unwrap_or_default(),
         _ => Vec::new(),
     };
+    // Validate first (finding F54): every named device
+    // must exist and be free of active tunnels before
+    // any deletion, so a refused bulk delete removes
+    // nothing instead of stopping part-way.
+    let mut devices = Vec::new();
     for id in &ids {
         let device = visible_device(&s, &user, id).await?;
+        guard_device_delete(&s, &device).await?;
+        devices.push(device);
+    }
+    for device in &devices {
         s.store
             .delete_device(&device.id)
             .await

@@ -2521,6 +2521,55 @@ closes, count stays 21 parents.
   F23 recovery sequence) and see the first apply
   succeed with traffic restored. No pass is recorded
   here and the open count stays 21.
+- Finding F54 (2026-12-22): the backend generic
+  delete had no reference check, so deleting a path
+  label that device interfaces, active tunnels or ML
+  policy rule links still named succeeded and left a
+  dangling reference: every later apply failed 400
+  `pathlabel <id> not found` until the stored
+  configuration was repaired by hand. The original
+  flexiWAN refuses the deletion (and a path label
+  type change in PUT) while in use, answering 400
+  `Path label is used by N devices, N tunnels, N
+  policies` with zero terms omitted. Fixed in code
+  (patch 169), live re-verify pending:
+  `guard_delete` runs before the generic delete,
+  organization-scoped, matching path labels by id and
+  name (interfaces carry ids, ML links carry names;
+  legacy `labels` key, flat form, `{label}` and
+  populated-object forms included) with the original
+  wording, and the same guard refuses a `type` change
+  in `update_pathlabel`. Same-shape audit in the same
+  patch: peers named by active tunnels, link monitors
+  named by `interfaces[].monitorInternet`, ML and
+  firewall policies installed in a device policy slot
+  (`install*` status), QoS policies via the slot or
+  interface `qosPolicy`, application identifications
+  named by policy `trafficId`/`appId` (document id and
+  stored `id`), and devices named by active tunnels
+  as `deviceA`/`deviceB` (document or machine id) --
+  single delete and bulk delete, bulk validating
+  every named device before deleting any, so a
+  refused bulk delete removes nothing. Where the
+  original answers 500 for a refused deletion,
+  reflexion deliberately answers 400 uniformly (the
+  request conflicts with stored state; 500 reads as a
+  server fault); a successful delete still answers
+  200 with an empty body, keeping the contract.
+  Operational consequence, recorded for cleanup
+  procedures: removal order now matters -- references
+  come off first (unassign the label, delete or
+  deactivate the tunnels, uninstall the policy, drop
+  the ML rule), and a teardown script that deletes
+  labels or policies before the devices and tunnels
+  naming them will be refused part-way instead of
+  silently dangling. Verified by unit tests of the
+  pure usage counters over every reference shape and
+  a contract test (create, reference, DELETE 400 by
+  name, document still exists, type change 400, bulk
+  validate-first, references removed, DELETE 200 for
+  every guarded kind). No pass is recorded here and
+  the open count stays 21.
 - Finding F53 (2026-12-22): the VPP binary-API
   socket answers before the startup-config exec
   creates the AF-XDP interfaces (a ~7s window

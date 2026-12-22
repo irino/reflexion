@@ -996,6 +996,44 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **Deleting a still-referenced path label (or peer,
+  link monitor, installed policy, application
+  identification, or tunnelled device) is refused**
+  (backend, patch 169, open item ED-02; finding F54):
+  the generic delete removed any document, so deleting
+  a path label that interfaces, tunnels or ML policies
+  still named left a dangling reference and every later
+  apply failed `pathlabel <id> not found` until the
+  stored configuration was repaired by hand. Deletion
+  is now refused with 400 while in use, in the
+  original's wording for path labels (`Path label is
+  used by N devices, N tunnels, N policies`, zero
+  terms omitted; interfaces match by id or name, ML
+  rule links by name or id, including the legacy
+  `labels` key, flat and `{label}` forms), and a path
+  label `type` change is refused the same way. The
+  same-shape audit guards peers named by active
+  tunnels, link monitors named by interfaces, ML /
+  firewall / QoS policies installed in a device policy
+  slot (`install*`; QoS also via interface
+  `qosPolicy`), application identifications named by
+  policy `trafficId`/`appId`, and devices named by
+  active tunnels (single and bulk delete; bulk
+  validates first and removes nothing when refused).
+  Counts are organization-scoped. Where the original
+  answers 500 for a refused deletion, reflexion
+  deliberately answers 400 uniformly; a successful
+  delete still answers 200. Operational consequence:
+  cleanup order now matters -- remove the references
+  first (unassign, deactivate/delete tunnels,
+  uninstall policies), then delete; a teardown that
+  deletes labels or policies before the devices and
+  tunnels naming them is refused part-way. Verified
+  by unit tests of the usage counters (every reference
+  shape) and a contract test (refused by name, still
+  exists, type change refused, bulk validate-first,
+  deletes succeed after references are removed); live
+  re-verify pending.
 - **First apply after a VPP restart waits for the
   interfaces to exist** (agent, patch 168, open item
   ED-02; finding F53): the VPP binary-API socket

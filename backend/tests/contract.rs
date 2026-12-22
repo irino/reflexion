@@ -2744,3 +2744,350 @@ async fn tunnel_creation_via_apply_method() {
         .status();
     assert_eq!(status, reqwest::StatusCode::BAD_REQUEST);
 }
+
+/// Finding F54: deleting a still-referenced path label
+/// (or peer, link monitor, installed policy, application
+/// identification, or tunnelled device) is refused with
+/// 400 naming the usage, and succeeds once the
+/// references are removed. A path label type change is
+/// refused the same way while in use.
+#[tokio::test]
+async fn referenced_resources_cannot_be_deleted() {
+    let (base_url, mailer, state) = start().await;
+    let mut client = Client::new(base_url.clone());
+    client
+        .register(&registration("guard@example.com"))
+        .await
+        .unwrap();
+    let (id, token) = verification_link_params(&mailer);
+    client
+        .verify_account(&VerifyAccountRequest { id, token })
+        .await
+        .unwrap();
+    client
+        .login(&LoginRequest {
+            username: "guard@example.com".to_string(),
+            password: "correct horse battery staple".to_string(),
+            captcha: None,
+        })
+        .await
+        .unwrap();
+    let jwt = client.token().unwrap().to_string();
+    let http = reqwest::Client::new();
+    let org: serde_json::Value = http
+        .post(format!("{base_url}/api/organizations"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({ "name": "Guarded", "group": "default" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let org_id = org["_id"].as_str().unwrap().to_string();
+
+    // Create one of each guarded resource. The ML policy
+    // names the label by name in a rule link (the stored
+    // form) and the application identification by
+    // trafficId.
+    async fn create(
+        http: &reqwest::Client,
+        base_url: &str,
+        jwt: &str,
+        path: &str,
+        body: serde_json::Value,
+    ) -> String {
+        let created: serde_json::Value = http
+            .post(format!("{base_url}{path}"))
+            .bearer_auth(jwt)
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        created["_id"].as_str().unwrap().to_string()
+    }
+    let label_id = create(
+        &http,
+        &base_url,
+        &jwt,
+        "/api/pathlabels",
+        serde_json::json!({ "name": "voice", "type": "DIA" }),
+    )
+    .await;
+    let peer_id = create(
+        &http,
+        &base_url,
+        &jwt,
+        "/api/peers",
+        serde_json::json!({ "name": "peer-1" }),
+    )
+    .await;
+    let monitor_id = create(
+        &http,
+        &base_url,
+        &jwt,
+        "/api/linkmonitors",
+        serde_json::json!({ "name": "mon-1" }),
+    )
+    .await;
+    let app_id = create(
+        &http,
+        &base_url,
+        &jwt,
+        "/api/appidentifications",
+        serde_json::json!({ "name": "voice-app" }),
+    )
+    .await;
+    let ml_id = create(
+        &http,
+        &base_url,
+        &jwt,
+        "/api/mlpolicies",
+        serde_json::json!({
+            "name": "ml-1",
+            "rules": [{
+                "classification": { "source": { "trafficId": app_id } },
+                "action": { "links": [{ "pathlabels": ["voice"] }] },
+            }],
+        }),
+    )
+    .await;
+    let fw_id = create(
+        &http,
+        &base_url,
+        &jwt,
+        "/api/firewallpolicies",
+        serde_json::json!({ "name": "fw-1" }),
+    )
+    .await;
+    let qos_id = create(
+        &http,
+        &base_url,
+        &jwt,
+        "/api/qosPolicies",
+        serde_json::json!({ "name": "qos-1" }),
+    )
+    .await;
+
+    // Seed a device referencing the label (by id), the
+    // monitor and the QoS policy on its interface, with
+    // all three policies installed in their slots; a
+    // second, unreferenced device for the bulk check;
+    // and an active tunnel naming the peer, the label
+    // and the first device.
+    let device_id = reflexion_backend::auth::new_id();
+    state
+        .store
+        .insert_device(&reflexion_backend::store::DeviceRecord {
+            id: device_id.clone(),
+            org_id: org_id.clone(),
+            name: "edge-1".to_string(),
+            payload: serde_json::json!({
+                "name": "edge-1",
+                "interfaces": [{
+                    "devId": "wan0",
+                    "pathlabels": [label_id],
+                    "monitorInternet": monitor_id,
+                    "qosPolicy": qos_id,
+                }],
+                "policies": {
+                    "multilink": { "policy": ml_id, "status": "installed" },
+                    "firewall": { "policy": fw_id, "status": "installed" },
+                    "qos": { "policy": qos_id, "status": "installed" },
+                },
+            }),
+        })
+        .await
+        .unwrap();
+    let free_device_id = reflexion_backend::auth::new_id();
+    state
+        .store
+        .insert_device(&reflexion_backend::store::DeviceRecord {
+            id: free_device_id.clone(),
+            org_id: org_id.clone(),
+            name: "edge-2".to_string(),
+            payload: serde_json::json!({ "name": "edge-2", "interfaces": [] }),
+        })
+        .await
+        .unwrap();
+    let account_id = state
+        .store
+        .get_user_by_username("guard@example.com")
+        .await
+        .unwrap()
+        .unwrap()
+        .account_id;
+    let tunnel_id = reflexion_backend::auth::new_id();
+    state
+        .store
+        .insert_doc(&reflexion_backend::store::DocRecord {
+            id: tunnel_id.clone(),
+            collection: "tunnels".to_string(),
+            org_id: org_id.clone(),
+            account_id,
+            payload: serde_json::json!({
+                "isActive": true,
+                "peer": peer_id,
+                "deviceA": device_id,
+                "pathlabel": label_id,
+            }),
+        })
+        .await
+        .unwrap();
+
+    // Every guarded delete is refused by name.
+    for (path, message) in [
+        (
+            format!("/api/pathlabels/{label_id}"),
+            "Path label is used by 1 devices, 1 tunnels, 1 policies",
+        ),
+        (format!("/api/peers/{peer_id}"), "Peer is used by 1 tunnels"),
+        (
+            format!("/api/linkmonitors/{monitor_id}"),
+            "Link monitor is used by 1 devices",
+        ),
+        (
+            format!("/api/mlpolicies/{ml_id}"),
+            "Multilink policy is used by 1 devices",
+        ),
+        (
+            format!("/api/firewallpolicies/{fw_id}"),
+            "Firewall policy is used by 1 devices",
+        ),
+        (
+            format!("/api/qosPolicies/{qos_id}"),
+            "QoS policy is used by 1 devices",
+        ),
+        (
+            format!("/api/appidentifications/{app_id}"),
+            "Application identification is used by 1 policies",
+        ),
+        (
+            format!("/api/devices/{device_id}"),
+            "Device is used by 1 tunnels",
+        ),
+    ] {
+        let response = http
+            .delete(format!("{base_url}{path}"))
+            .bearer_auth(&jwt)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "{path}"
+        );
+        let body: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(body["error"], message, "{path}");
+    }
+    // The label still exists, its type cannot change
+    // while in use, but an unrelated field still merges.
+    let status = http
+        .get(format!("{base_url}/api/pathlabels/{label_id}"))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(status, reqwest::StatusCode::OK);
+    let response = http
+        .put(format!("{base_url}/api/pathlabels/{label_id}"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({ "type": "MPLS" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(
+        body["error"],
+        "Path label is used by 1 devices, 1 tunnels, 1 policies"
+    );
+    let status = http
+        .put(format!("{base_url}/api/pathlabels/{label_id}"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({ "color": "blue" }))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(status, reqwest::StatusCode::OK);
+
+    // Bulk device delete validates first: the free
+    // device listed before the guarded one survives the
+    // refused bulk delete.
+    let response = http
+        .delete(format!("{base_url}/api/devices"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({ "ids": [free_device_id, device_id] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    let status = http
+        .get(format!("{base_url}/api/devices/{free_device_id}"))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(status, reqwest::StatusCode::OK);
+
+    // Remove every reference: clear the device, empty
+    // the ML rules, delete the tunnel.
+    http.put(format!("{base_url}/api/devices/{device_id}"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({ "interfaces": [], "policies": {} }))
+        .send()
+        .await
+        .unwrap();
+    http.put(format!("{base_url}/api/mlpolicies/{ml_id}"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({ "rules": [] }))
+        .send()
+        .await
+        .unwrap();
+    let status = http
+        .delete(format!("{base_url}/api/tunnels/{tunnel_id}"))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(status, reqwest::StatusCode::OK);
+
+    // Now every delete succeeds with the contract's 200.
+    for path in [
+        format!("/api/pathlabels/{label_id}"),
+        format!("/api/peers/{peer_id}"),
+        format!("/api/linkmonitors/{monitor_id}"),
+        format!("/api/mlpolicies/{ml_id}"),
+        format!("/api/firewallpolicies/{fw_id}"),
+        format!("/api/qosPolicies/{qos_id}"),
+        format!("/api/appidentifications/{app_id}"),
+        format!("/api/devices/{device_id}"),
+    ] {
+        let status = http
+            .delete(format!("{base_url}{path}"))
+            .bearer_auth(&jwt)
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(status, reqwest::StatusCode::OK, "{path}");
+    }
+    let labels: serde_json::Value = http
+        .get(format!("{base_url}/api/pathlabels"))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(labels.as_array().unwrap().len(), 0);
+}

@@ -917,6 +917,44 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Fixed
 
+- **参照中の path label（および peer、link monitor、
+  インストール済みポリシー、application
+  identification、トンネル使用中デバイス）の削除が
+  拒否されるようになりました**（backend、パッチ169、
+  未決事項 ED-02。発見事項 F54）：汎用 delete は
+  任意の文書を削除していたため、インタフェース・
+  トンネル・ML ポリシーがまだ名指ししている path
+  label を消すと参照が宙に浮き、保存設定を手で直す
+  まで以降の apply が全て
+  `pathlabel <id> not found` で失敗しました。削除は
+  使用中は 400 で拒否され、path label は原典の文言
+  （`Path label is used by N devices, N tunnels, N
+  policies`、ゼロ項は省略。インタフェースは id／
+  name 両照合、ML ルールの link は name／id 両照合
+  で、旧 `labels` キー・flat 形・`{label}` 形も
+  含む）を使い、path label の `type` 変更も同様に
+  拒否されます。同型監査として、active トンネルが
+  名指しする peer、インタフェースが名指しする link
+  monitor、デバイスのポリシースロットに
+  インストール済み（`install*`）の ML／firewall／
+  QoS ポリシー（QoS はインタフェース `qosPolicy`
+  経由も）、ポリシーの `trafficId`／`appId` が
+  名指しする application identification、active
+  トンネルが名指しするデバイス（単体・bulk 削除。
+  bulk は先に全件検証し、拒否時は1件も消さない）
+  もガードします。件数は組織スコープです。原典が
+  拒否時に 500 を返す箇所では、reflexion は意図的に
+  一律 400 を返します。削除成功は従来どおり 200
+  です。運用上の影響：撤去順序が重要になります。
+  先に参照を外し（割当解除、トンネルの無効化・
+  削除、ポリシーのアンインストール）、その後に
+  削除してください。デバイスやトンネルより先に
+  label やポリシーを消す teardown は途中で拒否
+  されます。検証は使用件数カウンタの unit テスト
+  （参照形状全種）と contract テスト（名前付き
+  拒否、存続確認、type 変更拒否、bulk の事前検証、
+  参照除去後の削除成功）までで、実機再検証は
+  待ちです。
 - **VPP 再起動直後の初回 apply が、インタフェースの
   生成を待つようになりました**（agent、パッチ168、
   未決事項 ED-02。発見事項 F53）：VPP の binary-API

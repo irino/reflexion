@@ -1270,6 +1270,9 @@ pub async fn delete_device(
 ) -> ApiResult<Response> {
     let user = current_user(&state, &headers).await?;
     let device = visible_device(&state, &user, &id).await?;
+    // Finding F54: an active tunnel naming this device
+    // refuses the deletion (400) instead of dangling.
+    crate::generic::guard_device_delete(&state, &device).await?;
     state
         .store
         .delete_device(&device.id)
