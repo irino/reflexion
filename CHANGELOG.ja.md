@@ -917,6 +917,49 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Fixed
 
+- **multilink リンク DPO が、リンク追加後に next hop が
+  解決してもブラックホールしなくなりました**（fwabf
+  プラグイン、パッチ167、未決事項 ED-02。発見事項 F52、
+  第20弾で観測）：リンク毎の転送 DPO はリンク追加時に
+  1回だけ `fib_path_list_contribute_forwarding` した
+  スナップショットで、FIB child 登録が無かったため、
+  load-balance bucket の next-node がその時点の解決状態で
+  凍結していました——ゲートウェイ隣接未解決なら
+  `ip4-arp`、インタフェースにアドレス／up より先に
+  リンクを投入すれば drop。隣接解決は adjacency を
+  その場で完成させるだけで bucket に触れず、agent は
+  不変のリンクを再追加しないため、操舵されたパケットは
+  永久にブラックホールしました（`ip4-arp` の
+  "ARP requests resolved" がパケット毎に +1、ラベル
+  hits は動き、show 系は全て健全）。治るのはリンク
+  del＋再追加のみでした。プラグインは
+  `reflexion-fwabf-link` FIB ノード型を登録し、各リンクを
+  その path list の child として登録
+  （`fib_path_list_child_add`／`child_remove`）、
+  back-walk コールバックが転送を再寄与
+  （`dpo_copy`＋`dpo_stack_from_node`）して shim 表の
+  （fwd, dpo_index, next_node）を差し替え、旧 DPO を
+  unlock します。Rust 側は (dpo_index, next_node) の組を
+  一切キャッシュせず、データパスがフレーム中保持する
+  プラグイン状態ロックの下で、パケット毎に shim getter
+  経由で現在の組を読みます。検証はピン留め VPP
+  27.02-rc0~975 へのパケット注入（pg インタフェース）：
+  隣接未解決で追加したリンクが解決後に再追加なしで
+  対向 MAC 付き egress、アドレス／up 前に追加した
+  リンクが後から egress、解決済み priority／swap が
+  選択 WAN へ egress、リンク del／再追加サイクルも
+  クリーン（7/7）。`shim.c` はピン留め 26.06 ヘッダでも
+  コンパイルでき、FIB／DPO シンボルは全て同ツリーの
+  libvnet で解決します（`fib_node_register_new_type` は
+  両ピン版で export 済み）。ツリー内プラグインビルドは
+  プラグイン README 記録の既存理由（vendored crate）で
+  27.02 専用のままで、26.06 プラグインロードは主張
+  しません。実機再検証は第21弾待ち。残件として記録し
+  未実装：キャリアダウン切替は別途の設計判断で、
+  AF-XDP キャリアは VPP ハードウェアリンク状態へ伝播
+  せず、priority 順序はリンク品質を無視します——
+  キャリアが落ちたリンクは本修正ではまだ切り替わり
+  ません。合格主張なし、親21件不変。
 - **VPP 再起動後の初回 apply が古い API ソケットで失敗
   しなくなりました**（agent、パッチ165、未決事項
   ED-02。発見事項 F51、第19弾で観測）：binary-API

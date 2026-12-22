@@ -501,18 +501,18 @@ fn show_requirements_command(vm: &mut BarrierHeldMainRef, _input: &str) -> Resul
         // Per-policy overrides (ML-03), with the
         // effective merged profile beside each.
         for &id in &s.policy_ids {
-            if let Some(policy) = s.engine.policy(id) {
-                if let Some(over) = &policy.requirement_override {
-                    lines.push(format!(
-                        "policy {} override {} effective {}",
-                        id,
-                        control::describe_override(over),
-                        control::describe_requirement(
-                            &policy.class,
-                            &s.engine.effective_requirement(policy),
-                        )
-                    ));
-                }
+            if let Some(policy) = s.engine.policy(id)
+                && let Some(over) = &policy.requirement_override
+            {
+                lines.push(format!(
+                    "policy {} override {} effective {}",
+                    id,
+                    control::describe_override(over),
+                    control::describe_requirement(
+                        &policy.class,
+                        &s.engine.effective_requirement(policy),
+                    )
+                ));
             }
         }
         lines

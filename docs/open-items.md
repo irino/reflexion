@@ -2521,6 +2521,56 @@ closes, count stays 21 parents.
   F23 recovery sequence) and see the first apply
   succeed with traffic restored. No pass is recorded
   here and the open count stays 21.
+- Finding F52 (Phase 6 tranche 20, 2026-12-22): the
+  multilink legs matched and counted but no steered
+  packet egressed either WAN. Mechanism, proven by a
+  pinned-VPP 27.02 injection probe with the tranche-20
+  plugin: the fwabf link DPO was a one-time
+  `fib_path_list_contribute_forwarding` snapshot at
+  link-add with no FIB child/back-walk refresh, so the
+  load-balance bucket next-node froze at the resolution
+  state of that moment - `ip4-arp` when the gateway
+  neighbour was unresolved (after resolution the packet
+  still went `ip4-load-balance -> ip4-arp -> ip4-drop`,
+  "ARP requests resolved" +1 per packet, exactly the
+  live signature), drop/null when the link was added
+  before the interface had an address/up. Neighbour
+  resolution completes the adjacency in place and never
+  re-contributes; the agent never re-adds an unchanged
+  link; a link del + re-add after resolution healed it,
+  and links added with the neighbour pre-resolved
+  egressed correctly in priority and swap order (also
+  with the classification ACL), which is why the defect
+  is ordering-dependent. Fixed in code (patch 167), live
+  re-verify pending tranche 21: the shim registers a
+  `reflexion-fwabf-link` FIB node type
+  (`fib_node_register_new_type`, exported by both pinned
+  VPPs 26.06 and 27.02 - headers and libvnet symbol
+  tables checked, and `shim.c` compiles against both
+  header sets with all FIB/DPO symbols resolving),
+  registers each link as a child of its path list on add
+  and removes it on delete, and the back-walk callback
+  re-contributes (`dpo_copy` + `dpo_stack_from_node`),
+  swaps the shim table's (fwd, dpo_index, next_node) and
+  unlocks the superseded DPO. The Rust side drops the
+  (dpo_index, next_node) cache entirely (shim, datapath,
+  control): the data path reads the current pair through
+  a shim getter per packet under the plugin state lock.
+  Verified by injection against pinned 27.02-rc0~975:
+  (a) link added neighbour-unresolved, then resolved,
+  egresses with the peer MAC and no re-add; (b) link
+  added before address/up egresses after; (c) resolved
+  priority/swap egress on the selected WAN; link
+  del/re-add cycle clean (7/7). The in-tree plugin build
+  is 27.02-only for the pre-existing vendored-crate
+  reason recorded in the plugin README, so no 26.06
+  plugin load/traffic result is claimed. Remaining,
+  separate design decision, not implemented here:
+  carrier-down failover - AF-XDP carrier is not
+  propagated to VPP hardware link state and priority
+  order ignores link quality, so this fix heals
+  resolution changes, not carrier loss. No pass is
+  recorded here and the open count stays 21.
 - Finding F20 follow-up (argument-shape audit,
   2026-12-15, patch 118): the F20 audit (patch 114)
   covered hyphen-vs-underscore token spellings only;

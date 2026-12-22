@@ -996,6 +996,52 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **Multilink link DPO no longer blackholes when the
+  next hop resolves after link add** (fwabf plugin,
+  patch 167, open item ED-02; finding F52, observed in
+  tranche 20): the per-link forwarding DPO was a one-time
+  `fib_path_list_contribute_forwarding` snapshot taken at
+  link-add, with no FIB child registration, so its
+  load-balance bucket next-node froze at whatever the
+  resolution was then - `ip4-arp` while the gateway
+  neighbour was unresolved, drop when the link was
+  programmed before the interface had an address/up.
+  Neighbour resolution completes the adjacency in place
+  without touching the bucket, the agent never re-adds an
+  unchanged link, and steered packets blackholed forever
+  (`ip4-arp` "ARP requests resolved" +1 per packet, label
+  hits moving, every show command healthy); only a link
+  del + re-add healed it. The plugin now registers a
+  `reflexion-fwabf-link` FIB node type, registers each
+  link as a child of its path list
+  (`fib_path_list_child_add`/`child_remove`), and the
+  back-walk callback re-contributes the forwarding
+  (`dpo_copy` + `dpo_stack_from_node`), swaps the shim
+  table's (fwd, dpo_index, next_node) and unlocks the
+  superseded DPO. The Rust side no longer caches the
+  (dpo_index, next_node) pair at all: the data path reads
+  the current pair through a shim getter per packet,
+  under the plugin state lock it already holds for the
+  frame. Verified against the pinned VPP
+  27.02-rc0~975 with packet injection (pg interfaces):
+  link added neighbour-unresolved then resolved egresses
+  with the peer MAC with no re-add, link added before
+  address/up egresses after, resolved priority/swap
+  egress on the selected WAN, and a link del/re-add cycle
+  stays clean (7/7). `shim.c` also compiles against the
+  pinned 26.06 headers with every FIB/DPO symbol
+  resolving in that tree's libvnet
+  (`fib_node_register_new_type` is exported by both
+  pinned versions); the in-tree plugin build remains
+  27.02-only for the pre-existing vendored-crate reason
+  the plugin README records, so no 26.06 plugin load is
+  claimed. Live re-verify pending tranche 21. Remaining,
+  recorded not implemented: carrier-down failover is a
+  separate design decision - AF-XDP carrier is not
+  propagated to VPP hardware link state, and priority
+  order ignores link quality - so a link whose carrier
+  drops is not yet failed over by this fix. No pass
+  claimed, 21 parents unchanged.
 - **First apply after a VPP restart no longer fails on
   the stale API socket** (agent, patch 165, open item
   ED-02; finding F51, observed in tranche 19): the

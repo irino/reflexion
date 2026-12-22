@@ -15,16 +15,21 @@ use vpp_plugin::bindings::vlib_buffer_t;
 /// `is_permit` encoding).
 pub const ACL_ACTION_PERMIT: u32 = 1;
 
-/// One programmed link's forwarding DPO, as built by the
-/// shim at link-add time: the DPO index to stamp into the
-/// buffer, and the `reflexion-fwabf` next-node slot that
-/// drives the packet to it.
+/// One programmed link's forwarding DPO: only the shim-side
+/// handle. The DPO index / next-node pair is deliberately
+/// not cached here (F52): the shim registers the link as a
+/// FIB child of its path list and a back-walk swaps the
+/// contribution when the next hop's resolution changes
+/// (neighbour completing after link add, interface coming
+/// up later), so any pair copied out at add time goes stale
+/// and blackholes steered traffic. The data path reads the
+/// current pair through [`link_dpo_current`] per packet,
+/// under the plugin state lock.
 #[derive(Clone, Copy, Debug)]
 pub struct LinkDpo {
-    /// Shim-side handle for release at link delete.
+    /// Shim-side handle for the getter and for release at
+    /// link delete.
     pub handle: u32,
-    pub dpo_index: u32,
-    pub next_node: u16,
 }
 
 unsafe extern "C" {
@@ -56,9 +61,8 @@ unsafe extern "C" {
         is_ip6: c_int,
         sw_if_index: u32,
         handle: *mut u32,
-        dpo_index: *mut u32,
-        next_node: *mut u16,
     ) -> c_int;
+    fn fwabf_link_dpo_get(handle: u32, dpo_index: *mut u32, next_node: *mut u16) -> c_int;
     fn fwabf_link_dpo_del(handle: u32);
     fn fwabf_buffer_set_adj(b: *mut vlib_buffer_t, dpo_index: u32);
 }
@@ -185,11 +189,13 @@ pub fn if_state(sw_if_index: u32) -> (bool, bool) {
 /// load-balance DPO stacked from the `reflexion-fwabf`
 /// node). The next hop's family selects the path protocol
 /// and forwarding chain, so an IPv6 link's DPO is an ip6
-/// load-balance. Control plane only (CLI/API handlers).
+/// load-balance. The shim registers the link as a FIB child
+/// of the path list, so the contribution is refreshed by
+/// back-walk when the resolution changes (F52); read the
+/// current pair with [`link_dpo_current`], never cache it.
+/// Control plane only (CLI/API handlers).
 pub fn link_dpo_add(next_hop: IpAddr, sw_if_index: u32) -> Option<LinkDpo> {
     let mut handle = 0u32;
-    let mut dpo_index = 0u32;
-    let mut next_node = 0u16;
     let bytes4;
     let bytes6;
     let octets: &[u8] = match &next_hop {
@@ -202,7 +208,7 @@ pub fn link_dpo_add(next_hop: IpAddr, sw_if_index: u32) -> Option<LinkDpo> {
             &bytes6
         }
     };
-    // SAFETY: all out-pointers are valid; the address bytes
+    // SAFETY: the out-pointer is valid; the address bytes
     // are in network order, as the shim expects, and the
     // shim reads 4 or 16 of them per the family flag.
     let rv = unsafe {
@@ -211,16 +217,29 @@ pub fn link_dpo_add(next_hop: IpAddr, sw_if_index: u32) -> Option<LinkDpo> {
             c_int::from(next_hop.is_ipv6()),
             sw_if_index,
             &mut handle,
-            &mut dpo_index,
-            &mut next_node,
         )
     };
     if rv == 0 {
-        Some(LinkDpo {
-            handle,
-            dpo_index,
-            next_node,
-        })
+        Some(LinkDpo { handle })
+    } else {
+        None
+    }
+}
+
+/// The link's current (DPO index, next-node slot) pair, as
+/// last contributed by the shim - at link add, or by the
+/// most recent FIB back-walk after a resolution change
+/// (F52). `None` when the handle names no live link. The
+/// caller holds the plugin state lock (the data path does,
+/// for the whole frame), as it does for link add/delete.
+pub fn link_dpo_current(dpo: &LinkDpo) -> Option<(u32, u16)> {
+    let mut dpo_index = 0u32;
+    let mut next_node = 0u16;
+    // SAFETY: both out-pointers are valid; the handle came
+    // from link_dpo_add.
+    let rv = unsafe { fwabf_link_dpo_get(dpo.handle, &mut dpo_index, &mut next_node) };
+    if rv == 0 {
+        Some((dpo_index, next_node))
     } else {
         None
     }

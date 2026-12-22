@@ -6,8 +6,12 @@
 //! change: a buffer's next can be an arbitrary slot of this
 //! node's next-node table, because enforcing a label means
 //! enqueueing to the slot `dpo_stack_from_node` created for
-//! the link's DPO when the link was programmed - not one of
-//! the statically declared next nodes. Per buffer:
+//! the link's DPO - not one of the statically declared next
+//! nodes. That slot (and the DPO index stamped into the
+//! buffer) is read from the shim per packet, never cached:
+//! the link is a FIB child of its path list and a back-walk
+//! swaps the contribution when the next hop's resolution
+//! changes after link add (F52). Per buffer:
 //!
 //! 1. The policies attached to the receive interface are
 //!    tried in attach-priority order. A policy with an
@@ -174,9 +178,17 @@ fn process_buffer(
         return match decision {
             Decision::Forward { link, .. } => {
                 let l = s.engine.links()[link].clone();
-                match s.link_dpos.get(&(l.labels, l.next_hop, l.if_index)) {
-                    Some(dpo) => {
-                        let (dpo_index, next_node) = (dpo.dpo_index, dpo.next_node);
+                // The current pair from the shim, under the
+                // state lock this frame already holds: a
+                // back-walk may have swapped the contribution
+                // since the link was added (F52), so nothing
+                // here may cache it across packets.
+                match s
+                    .link_dpos
+                    .get(&(l.labels, l.next_hop, l.if_index))
+                    .and_then(shim::link_dpo_current)
+                {
+                    Some((dpo_index, next_node)) => {
                         // SAFETY: b0 is a valid buffer owned
                         // by this node for the frame's
                         // duration.

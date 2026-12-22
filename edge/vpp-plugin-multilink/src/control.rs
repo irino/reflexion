@@ -42,10 +42,14 @@ fn err<T>(msg: impl Into<String>) -> Result<T, String> {
 
 /// Programs a link: builds its forwarding DPO (design
 /// section 4) the first time the triple is seen, then hands
-/// the link to the engine. A failed DPO build fails the
-/// whole add, as a failed `fwabf link add` would in the
-/// original - a link the node cannot forward through must
-/// not exist in the tables.
+/// the link to the engine. Only the shim handle is kept -
+/// the DPO index / next-node pair lives in the shim and is
+/// swapped there by FIB back-walk when the next hop's
+/// resolution changes (F52), so re-adding an unchanged link
+/// needs no DPO rebuild for resolution to heal. A failed
+/// DPO build fails the whole add, as a failed
+/// `fwabf link add` would in the original - a link the node
+/// cannot forward through must not exist in the tables.
 pub fn add_link(labels: Vec<u8>, next_hop: IpAddr, sw_if_index: u32) -> ControlResult {
     let key = (labels.clone(), next_hop, sw_if_index);
     with_state(|s| {

@@ -55,8 +55,11 @@ pub struct PluginState {
     /// partial `fwabf quality` updates can merge with what
     /// the monitors reported before.
     pub quality: HashMap<u32, Quality>,
-    /// Forwarding DPO per programmed link, built by the
-    /// shim at link add and released at link delete.
+    /// Forwarding DPO handle per programmed link, built by
+    /// the shim at link add and released at link delete.
+    /// The current DPO index / next-node pair stays in the
+    /// shim (swapped there by FIB back-walk, F52) and is
+    /// read per packet under this state lock.
     pub link_dpos: HashMap<LinkKey, LinkDpo>,
     /// ACL lookup context per policy (policies carrying an
     /// `acl_index`), allocated at policy add.
