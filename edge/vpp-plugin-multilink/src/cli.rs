@@ -259,11 +259,7 @@ fn policy_command(vm: &mut BarrierHeldMainRef, input: &str) -> Result<(), ErrorS
 //   ip4 only)
 // ----------------------------------------------------------------
 
-fn attach_impl(
-    vm: &mut BarrierHeldMainRef,
-    input: &str,
-    family: Family,
-) -> Result<(), ErrorStack> {
+fn attach_impl(vm: &mut BarrierHeldMainRef, input: &str, family: Family) -> Result<(), ErrorStack> {
     let mut t = Tokens::new(input);
     let is_add = match t.next()? {
         "add" => true,
@@ -413,6 +409,49 @@ fn quality_requirements_command(
         }
         other => Err(bad(format!("expected class|policy, got '{other}'"))),
     }
+}
+
+// ----------------------------------------------------------------
+// fwabf link-state <interface> up|down|clear
+//   (carrier-down failover extension: feed the host
+//   netdev's carrier for an interface; the datapath ANDs
+//   a fresh feed into the hardware link flag, a feed
+//   stale by 5 s is ignored, clear removes it)
+// show fwabf link-state
+// ----------------------------------------------------------------
+
+#[vlib_cli_command(
+    path = "fwabf link-state",
+    short_help = "fwabf link-state <interface> up|down|clear"
+)]
+fn link_state_command(vm: &mut BarrierHeldMainRef, input: &str) -> Result<(), ErrorStack> {
+    let mut t = Tokens::new(input);
+    let if_index = parse_if(vm, t.next()?)?;
+    let state = match t.next()? {
+        "up" => Some(true),
+        "down" => Some(false),
+        "clear" => None,
+        other => return Err(bad(format!("expected up|down|clear, got '{other}'"))),
+    };
+    t.done()?;
+    control::set_link_state(if_index, state).map_err(bad)
+}
+
+#[vlib_cli_command(path = "show fwabf link-state", short_help = "show fwabf link-state")]
+fn show_link_state_command(vm: &mut BarrierHeldMainRef, _input: &str) -> Result<(), ErrorStack> {
+    for entry in control::link_state_dump() {
+        out(
+            vm,
+            &format!(
+                "fwabf: link-state {} host-carrier {} age {}ms {}",
+                SwIfIndex::new(entry.if_index).display(vm),
+                if entry.host_carrier_up { "up" } else { "down" },
+                entry.age_ms,
+                if entry.fresh { "fresh" } else { "stale" }
+            ),
+        );
+    }
+    Ok(())
 }
 
 // ----------------------------------------------------------------

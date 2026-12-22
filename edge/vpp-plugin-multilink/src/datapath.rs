@@ -275,8 +275,17 @@ fn refresh_if_states(s: &mut PluginState, policies: &[u32]) {
             }
         }
     }
+    let now_ms = s.now_ms();
     for if_index in ifs {
-        let (admin_up, link_up) = shim::if_state(if_index);
+        let (admin_up, hw_link_up) = shim::if_state(if_index);
+        // Carrier-down failover: a fresh host-carrier
+        // feed is ANDed into the hardware flag (on
+        // AF-XDP the flag alone never drops with the
+        // host carrier); unfed or stale, the flag alone
+        // decides, exactly as before.
+        let link_up = s
+            .carrier_feed
+            .effective_link_up(if_index, hw_link_up, now_ms);
         s.engine.set_interface_state(if_index, admin_up, link_up);
     }
 }

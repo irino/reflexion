@@ -411,3 +411,52 @@ autoendian define fwabf_policy_quality_requirements_details
   f64 effective_jitter;
   vl_api_fwabf_metric_t effective_metric;
 };
+
+/*
+ * Host-carrier link-state feed (carrier-down failover,
+ * maintainer decision 2026-12-23, option (a)): a
+ * reflexion extension - the original fwabf ran on DPDK,
+ * where the VPP hardware link flag is the carrier, and
+ * has no such verb. On the AF-XDP plane the hardware
+ * flag does not follow the host netdev's carrier, so
+ * the agent feeds it per interface; the plugin supplies
+ * the selection engine hw_link_up AND host_carrier_up
+ * while the feed is fresh (5 s without a refresh falls
+ * back to the hardware flag alone, so a dead feeder
+ * cannot pin a stale state). The messages below are
+ * additions only; every message above keeps its layout.
+ */
+
+/** @brief Feed or clear one interface's host-carrier
+    state.
+    @param is_add - 1 to feed host_carrier_up, 0 to clear
+           any fed state for the interface (the
+           remaining field is then ignored)
+    @param sw_if_index - the interface
+    @param host_carrier_up - the host netdev's carrier
+*/
+autoendian autoreply define fwabf_link_state_set
+{
+  u32 client_index;
+  u32 context;
+  bool is_add;
+  u32 sw_if_index;
+  bool host_carrier_up;
+};
+
+/** @brief Dump every fed host-carrier state with its
+    age and freshness. */
+autoendian define fwabf_link_state_dump
+{
+  u32 client_index;
+  u32 context;
+};
+
+autoendian define fwabf_link_state_details
+{
+  u32 context;
+  u32 sw_if_index;
+  bool host_carrier_up;
+  u64 age_ms;
+  bool fresh;
+};

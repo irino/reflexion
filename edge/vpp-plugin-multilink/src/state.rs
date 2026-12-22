@@ -22,7 +22,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::sync::{LazyLock, Mutex};
 
-use ml_core::{Engine, Quality, Rng};
+use ml_core::{CarrierFeed, Engine, Quality, Rng};
 
 use crate::shim::LinkDpo;
 
@@ -70,6 +70,13 @@ pub struct PluginState {
     /// match (the same outcome as a policy whose ACL does
     /// not exist).
     pub acl_ready: bool,
+    /// Fed host-carrier states (carrier-down failover):
+    /// ANDed into the hardware link flag the datapath
+    /// supplies the engine while fresh; see
+    /// `ml_core::CarrierFeed`.
+    pub carrier_feed: CarrierFeed,
+    /// Monotonic epoch for carrier-feed timestamps.
+    pub epoch: std::time::Instant,
 }
 
 impl PluginState {
@@ -89,11 +96,21 @@ impl PluginState {
             link_dpos: HashMap::new(),
             acl_contexts: HashMap::new(),
             acl_ready: false,
+            carrier_feed: CarrierFeed::new(),
+            epoch: std::time::Instant::now(),
         }
     }
 }
 
 static STATE: LazyLock<Mutex<PluginState>> = LazyLock::new(|| Mutex::new(PluginState::new()));
+
+impl PluginState {
+    /// Milliseconds on the state's monotonic clock (the
+    /// carrier feed's timestamp base).
+    pub fn now_ms(&self) -> u64 {
+        self.epoch.elapsed().as_millis() as u64
+    }
+}
 
 /// Runs `f` against the plugin state.
 pub fn with_state<R>(f: impl FnOnce(&mut PluginState) -> R) -> R {

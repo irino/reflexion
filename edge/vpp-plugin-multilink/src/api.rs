@@ -427,6 +427,44 @@ impl Handlers for ApiHandler {
             }
         }
     }
+    fn fwabf_link_state_set(
+        _vm: &BarrierHeldMainRef,
+        mp: &FwabfLinkStateSet,
+    ) -> Result<vlibapi::Message<FwabfLinkStateSetReply>, i32> {
+        let r = control::set_link_state(
+            mp.sw_if_index,
+            if mp.is_add {
+                Some(mp.host_carrier_up)
+            } else {
+                None
+            },
+        );
+        to_api(r, Default::default())
+    }
+
+    fn fwabf_link_state_dump(
+        _vm: &BarrierHeldMainRef,
+        mp: &FwabfLinkStateDump,
+        mut stream: vlibapi::Stream<FwabfLinkStateDetails>,
+    ) {
+        for entry in control::link_state_dump() {
+            // SAFETY: stream is the dump's reply channel;
+            // each details message is fully initialised.
+            unsafe {
+                stream.send_message(
+                    FwabfLinkStateDetails {
+                        context: mp.context,
+                        sw_if_index: entry.if_index,
+                        host_carrier_up: entry.host_carrier_up,
+                        age_ms: entry.age_ms,
+                        fresh: entry.fresh,
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
+        }
+    }
 }
 
 /// Registers all binary-API handlers with VPP. Called from

@@ -72,6 +72,27 @@ been feeding byte-swapped quality values and ceilings).
 Design section 11 has the full record. Live traffic
 remains ML-01 / Phase 6.
 
+Carrier-down failover (patch 172, maintainer decision
+2026-12-23, option (a)): on the AF-XDP plane the VPP
+hardware link flag does not follow the host netdev's
+carrier (Phase 6 tranches 20/21: carrier down, label
+hits kept rising on the down WAN), so the agent feeds
+the host carrier per interface through the new
+`fwabf_link_state_set` binary message / `fwabf
+link-state <interface> up|down|clear` CLI (additive
+`.api` messages, with a `fwabf_link_state_dump` /
+`show fwabf link-state` readback carrying age and
+freshness). The datapath supplies the selection engine
+`hw_link_up AND host_carrier_up` while the feed is
+fresh; a feed stale by 5 s (`ml_core::CarrierFeed`)
+falls back to the hardware flag alone, so a dead
+feeder cannot pin a stale state, and a fed up never
+resurrects a hardware down. Unfed interfaces (DPDK,
+where the hardware flag already is the carrier) behave
+exactly as before. The agent-side feeder is patch 173;
+the live timed failover leg is Phase 6 tranche 22
+(P6-09b), not yet run.
+
 ## Building
 
 The `vpp-plugin` crate binds against the VPP headers on the

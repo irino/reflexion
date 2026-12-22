@@ -463,6 +463,118 @@ struct Eligibility {
     streak: u32,
 }
 
+/// How long a fed host-carrier state stays authoritative
+/// without a refresh, in milliseconds. The agent feeds
+/// every second while multilink is applied on the AF-XDP
+/// plane (patch 173), so five missed feeds mean the
+/// feeder is gone (agent stopped, plane switched,
+/// multilink removed without a clear) and the plugin
+/// must fall back to the VPP hardware link flag alone
+/// rather than pinning a stale down (or up) forever --
+/// the fail-safe shape of the kernel form's quality
+/// staleness. Five seconds bounds a feeder outage's
+/// wrong-state window while tolerating scheduling
+/// hiccups in the 1 s feed loop.
+pub const CARRIER_FEED_STALE_MS: u64 = 5_000;
+
+/// One interface's fed host-carrier state, as dumped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CarrierFeedEntry {
+    /// The VPP interface index the state was fed for.
+    pub if_index: u32,
+    /// The last fed host-carrier state.
+    pub host_carrier_up: bool,
+    /// Milliseconds since the last feed, at dump time.
+    pub age_ms: u64,
+    /// Whether the feed is still within
+    /// [`CARRIER_FEED_STALE_MS`] (and therefore still
+    /// ANDed into the effective link state).
+    pub fresh: bool,
+}
+
+/// The host-carrier override feed (carrier-down failover,
+/// maintainer decision 2026-12-23, option (a)).
+///
+/// On the AF-XDP plane the VPP hardware link flag does
+/// not follow the host netdev's carrier (measured in
+/// tranches 20/21: carrier down, label hits kept rising
+/// on the down WAN, no failover), so the agent feeds the
+/// host carrier per interface and the plugin supplies
+/// the engine `hw_link_up && host_carrier_up`. On DPDK
+/// the hardware flag already is the carrier and nothing
+/// is fed; an unfed interface behaves exactly as before.
+///
+/// Time is a caller-supplied monotonic millisecond
+/// clock, so the staleness rule is unit-testable without
+/// sleeping. A feed older than [`CARRIER_FEED_STALE_MS`]
+/// is ignored (hardware flag only) until refreshed or
+/// cleared; clearing removes the entry outright.
+#[derive(Default)]
+pub struct CarrierFeed {
+    /// if_index -> (host_carrier_up, fed_at_ms).
+    entries: HashMap<u32, (bool, u64)>,
+}
+
+impl CarrierFeed {
+    /// An empty feed: every interface is hardware-flag
+    /// only.
+    pub fn new() -> Self {
+        CarrierFeed::default()
+    }
+
+    /// Records `host_carrier_up` for `if_index` at
+    /// `now_ms`, replacing any previous feed and
+    /// restarting its freshness window.
+    pub fn set(&mut self, if_index: u32, host_carrier_up: bool, now_ms: u64) {
+        self.entries.insert(if_index, (host_carrier_up, now_ms));
+    }
+
+    /// Removes any fed state for `if_index` (the feeder
+    /// stopped deliberately: multilink removed or plane
+    /// changed). Clearing an unfed interface is a no-op.
+    pub fn clear(&mut self, if_index: u32) {
+        self.entries.remove(&if_index);
+    }
+
+    /// The effective link state for `if_index`:
+    /// `hw_link_up` ANDed with the fed host carrier
+    /// while the feed is fresh, `hw_link_up` alone when
+    /// nothing was fed or the feed went stale. The AND
+    /// is one-directional: a fed up can never resurrect
+    /// an interface VPP itself reports link-down.
+    pub fn effective_link_up(&self, if_index: u32, hw_link_up: bool, now_ms: u64) -> bool {
+        match self.entries.get(&if_index) {
+            Some(&(host_carrier_up, fed_at_ms))
+                if now_ms.saturating_sub(fed_at_ms) <= CARRIER_FEED_STALE_MS =>
+            {
+                hw_link_up && host_carrier_up
+            }
+            _ => hw_link_up,
+        }
+    }
+
+    /// Every fed entry, sorted by interface index, with
+    /// its age and freshness at `now_ms` (the dump /
+    /// readback surface).
+    pub fn dump(&self, now_ms: u64) -> Vec<CarrierFeedEntry> {
+        let mut entries: Vec<CarrierFeedEntry> = self
+            .entries
+            .iter()
+            .map(|(&if_index, &(host_carrier_up, fed_at_ms))| {
+                let age_ms = now_ms.saturating_sub(fed_at_ms);
+                CarrierFeedEntry {
+                    if_index,
+                    host_carrier_up,
+                    age_ms,
+                    fresh: age_ms <= CARRIER_FEED_STALE_MS,
+                }
+            })
+            .collect();
+        entries.sort_by_key(|entry| entry.if_index);
+        entries
+    }
+}
+
 #[derive(Default)]
 struct IfState {
     admin_up: bool,
@@ -1959,6 +2071,70 @@ mod tests {
             e.decide(1, fib6(), &mut rng),
             Decision::Forward { label: 1, link: 0 }
         );
+    }
+
+    #[test]
+    fn carrier_feed_ands_with_the_hw_flag_only_while_fresh() {
+        let mut feed = CarrierFeed::new();
+        // Unfed: hardware flag alone, both ways.
+        assert!(feed.effective_link_up(7, true, 0));
+        assert!(!feed.effective_link_up(7, false, 0));
+        // Fed down at t=1000: fresh down overrides a
+        // hardware up (the AF-XDP carrier case).
+        feed.set(7, false, 1_000);
+        assert!(!feed.effective_link_up(7, true, 1_000));
+        assert!(!feed.effective_link_up(7, true, 1_000 + CARRIER_FEED_STALE_MS));
+        // Stale: falls back to the hardware flag alone,
+        // so a dead feeder cannot pin the link down.
+        assert!(feed.effective_link_up(7, true, 1_001 + CARRIER_FEED_STALE_MS));
+        // Fed up never resurrects a hardware down.
+        feed.set(7, true, 10_000);
+        assert!(feed.effective_link_up(7, true, 10_000));
+        assert!(!feed.effective_link_up(7, false, 10_000));
+        // A refresh restarts the freshness window.
+        feed.set(7, false, 20_000);
+        feed.set(7, false, 24_000);
+        assert!(!feed.effective_link_up(7, true, 24_000 + CARRIER_FEED_STALE_MS));
+        assert!(feed.effective_link_up(7, true, 24_001 + CARRIER_FEED_STALE_MS));
+        // Other interfaces are unaffected.
+        assert!(feed.effective_link_up(8, true, 24_000));
+        // Clear removes the override immediately;
+        // clearing again is a no-op.
+        feed.clear(7);
+        assert!(feed.effective_link_up(7, true, 24_000));
+        feed.clear(7);
+        assert!(feed.dump(24_000).is_empty());
+    }
+
+    #[test]
+    fn carrier_feed_dump_reports_age_and_freshness() {
+        let mut feed = CarrierFeed::new();
+        feed.set(9, true, 1_000);
+        feed.set(3, false, 2_000);
+        let dump = feed.dump(2_500);
+        assert_eq!(
+            dump,
+            vec![
+                CarrierFeedEntry {
+                    if_index: 3,
+                    host_carrier_up: false,
+                    age_ms: 500,
+                    fresh: true,
+                },
+                CarrierFeedEntry {
+                    if_index: 9,
+                    host_carrier_up: true,
+                    age_ms: 1_500,
+                    fresh: true,
+                },
+            ]
+        );
+        // Past the bound the entry stays visible but
+        // reports stale, so readback shows why the
+        // override stopped applying.
+        let dump = feed.dump(2_000 + CARRIER_FEED_STALE_MS + 1);
+        assert!(dump.iter().all(|entry| !entry.fresh));
+        assert_eq!(dump[0].age_ms, CARRIER_FEED_STALE_MS + 1);
     }
 
     #[test]

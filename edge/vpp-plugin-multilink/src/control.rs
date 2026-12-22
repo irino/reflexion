@@ -12,9 +12,9 @@ use ml_core::{Fallback, Family, Link, Policy, Requirement, RequirementOverride};
 use vpp_plugin::vlib::BarrierHeldMainRef;
 use vpp_plugin::vnet::types::SwIfIndex;
 
-use crate::{FWABF_FEAT, FWABF_FEAT6};
 use crate::shim;
 use crate::state::with_state;
+use crate::{FWABF_FEAT, FWABF_FEAT6};
 
 /// Tries to initialise the ACL plugin's method table
 /// (idempotent once it has succeeded) and records the
@@ -137,7 +137,10 @@ fn feature_set(
 /// The per-family set of interfaces with at least one
 /// attached policy (the feature is enabled exactly on
 /// these, per arc).
-fn attach_ifs(s: &mut crate::state::PluginState, family: Family) -> &mut std::collections::BTreeSet<u32> {
+fn attach_ifs(
+    s: &mut crate::state::PluginState,
+    family: Family,
+) -> &mut std::collections::BTreeSet<u32> {
     match family {
         Family::V4 => &mut s.attach_ifs,
         Family::V6 => &mut s.attach6_ifs,
@@ -288,6 +291,36 @@ pub fn set_quality(
         s.engine.set_quality(sw_if_index, q);
     });
     Ok(())
+}
+
+/// Feeds (`Some(up)`) or clears (`None`) one
+/// interface's host-carrier state (carrier-down
+/// failover). The datapath ANDs a fresh feed into the
+/// hardware link flag it supplies the engine; a stale
+/// feed (5 s without refresh) is ignored there, so
+/// clearing is the deliberate-stop form and staleness
+/// the dead-feeder fail-safe. Feeding an interface no
+/// link sits on is accepted and simply never consulted
+/// until a link lands there -- the agent feeds by
+/// interface, ahead of or behind link programming.
+pub fn set_link_state(sw_if_index: u32, host_carrier_up: Option<bool>) -> ControlResult {
+    with_state(|s| match host_carrier_up {
+        Some(up) => {
+            let now = s.now_ms();
+            s.carrier_feed.set(sw_if_index, up, now);
+        }
+        None => s.carrier_feed.clear(sw_if_index),
+    });
+    Ok(())
+}
+
+/// The fed host-carrier states with age/freshness, for
+/// the dump surfaces.
+pub fn link_state_dump() -> Vec<ml_core::CarrierFeedEntry> {
+    with_state(|s| {
+        let now = s.now_ms();
+        s.carrier_feed.dump(now)
+    })
 }
 
 pub fn set_requirement(class: &str, requirement: Requirement) -> ControlResult {
