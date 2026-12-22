@@ -1394,9 +1394,14 @@ pub(crate) async fn apply_device_core(
     });
     // The real dispatcher shape: {entity, message, params}.
     let job = json!({ "entity": "agent", "message": "sync-device", "params": config.clone() });
+    // Job-class budget (F55): the original's jobTimeout
+    // (180 s), so an apply that waits out the agent's
+    // bounded convergence (interface readiness, FRR,
+    // FIB) still answers success instead of 502.
+    let timeout = crate::device_api::DeviceTimeout::Job.duration(&state.config, &job);
     let response = state
         .channels
-        .send_job(&machine_id, job, std::time::Duration::from_secs(10))
+        .send_job(&machine_id, job, timeout)
         .await
         .map_err(|err| api_error(StatusCode::BAD_GATEWAY, &err))?;
     // The channel layer accepts ok === true or ok === 1; the

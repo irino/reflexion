@@ -3004,9 +3004,10 @@ async fn forward_job(
             "Device is not connected",
         ));
     }
+    let timeout = crate::device_api::DeviceTimeout::for_message_duration(&state.config, &job);
     let response = state
         .channels
-        .send_job(&machine_id, job, std::time::Duration::from_secs(10))
+        .send_job(&machine_id, job, timeout)
         .await
         .map_err(|err| api_error(StatusCode::BAD_GATEWAY, &err))?;
     let ok = match response.get("ok") {
@@ -3171,9 +3172,10 @@ async fn channel_message(
     if machine_id.is_empty() || !state.channels.is_connected(machine_id) {
         return Err(ChannelFail::Unavailable);
     }
+    let timeout = crate::device_api::DeviceTimeout::for_message_duration(&state.config, &msg);
     let response = state
         .channels
-        .send_job(machine_id, msg, std::time::Duration::from_secs(10))
+        .send_job(machine_id, msg, timeout)
         .await
         .map_err(|_| ChannelFail::Unavailable)?;
     let ok = match response.get("ok") {

@@ -50,10 +50,10 @@ pub const EXPIRE_DAYS: u64 = 360;
 /// Rotation window: regenerate when expiry is this
 /// close (the original's `ikev2RenewBeforeExpireDays`).
 pub const RENEW_BEFORE_DAYS: u64 = 30;
-/// How long a generation job may take: RSA-4096
-/// keygen on a loaded edge is seconds, not the
-/// channel's usual 10 s.
-const GENERATION_TIMEOUT: Duration = Duration::from_secs(120);
+// Generation waits use the certificate timeout class
+// (120 s; RSA-4096 keygen on a loaded edge is seconds,
+// not the direct-read budget) — see
+// `device_api::DeviceTimeout` (F55).
 
 /// The generation job in the original's shape.
 pub fn generation_task() -> Value {
@@ -367,7 +367,11 @@ pub async fn request_certificate(
     }
     let response = state
         .channels
-        .send_job(&machine_id, generation_task(), GENERATION_TIMEOUT)
+        .send_job(
+            &machine_id,
+            generation_task(),
+            crate::device_api::DeviceTimeout::Certificate.duration(&state.config, &Value::Null),
+        )
         .await
         .map_err(|err| format!("get-device-certificate to {}: {err}", device.id))?;
     let (certificate, expire) = parse_agent_reply(&response, now_unix())?;
@@ -438,7 +442,7 @@ async fn send_modify_tunnel(
         && matches!(
             state
                 .channels
-                .send_job(&machine_id, task.clone(), Duration::from_secs(30))
+                .send_job(&machine_id, task.clone(), crate::device_api::DeviceTimeout::QueuedResend.duration(&state.config, &task))
                 .await,
             Ok(response) if matches!(response.get("ok"),
                 Some(Value::Bool(true)))

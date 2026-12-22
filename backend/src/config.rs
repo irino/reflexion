@@ -383,6 +383,33 @@ impl Config {
         std::time::Duration::from_millis(millis.max(1_000))
     }
 
+    /// Device job timeout (`jobTimeout`, env `JOB_TIMEOUT`,
+    /// milliseconds): how long the backend waits for a
+    /// job-class device message (sync-device apply, token
+    /// rotation, mutations) to answer. The original
+    /// `configs.js` value is 180000 (180 s); the previous
+    /// fixed 10 s was an invented shorter value and made
+    /// the first apply after a VPP restart 502 while the
+    /// agent was still converging inside its own bounded
+    /// waits (F55, tranche 21). Values below one second
+    /// are clamped to one second.
+    pub fn job_timeout(&self) -> std::time::Duration {
+        let millis = self.get_u64("jobTimeout").unwrap_or(180_000);
+        std::time::Duration::from_millis(millis.max(1_000))
+    }
+
+    /// Direct device-message timeout
+    /// (`directMessageTimeout`, env
+    /// `DIRECT_MESSAGE_TIMEOUT`, milliseconds): how long
+    /// the backend waits for a direct read from a device
+    /// (statistics, info, routes, logs, status). The
+    /// original `configs.js` value is 15000 (15 s).
+    /// Values below one second are clamped to one second.
+    pub fn direct_message_timeout(&self) -> std::time::Duration {
+        let millis = self.get_u64("directMessageTimeout").unwrap_or(15_000);
+        std::time::Duration::from_millis(millis.max(1_000))
+    }
+
     /// Database URL (`databaseUrl` / `DATABASE_URL`). Defaults to
     /// an embedded SQLite file so the binary runs standalone.
     pub fn database_url(&self) -> String {
@@ -522,6 +549,14 @@ impl Config {
         // `statsPollPeriod`, milliseconds): one
         // `get-device-stats` per connected device per period.
         put("statsPollPeriod", Value::from(30_000));
+        // The original's device-channel timeouts
+        // (configs.js `jobTimeout` / `directMessageTimeout`,
+        // milliseconds, env JOB_TIMEOUT /
+        // DIRECT_MESSAGE_TIMEOUT): job-class messages
+        // (sync-device apply above all) get 180 s, direct
+        // reads 15 s. See `Config::job_timeout` (F55).
+        put("jobTimeout", Value::from(180_000));
+        put("directMessageTimeout", Value::from(15_000));
         map
     }
 }
@@ -602,6 +637,41 @@ mod tests {
             config.stats_poll_period(),
             std::time::Duration::from_secs(1)
         );
+    }
+
+    #[test]
+    fn device_timeouts_default_to_the_original_and_take_overrides() {
+        let config = Config::from_sources(None, &env(&[]));
+        assert_eq!(config.job_timeout(), std::time::Duration::from_secs(180));
+        assert_eq!(
+            config.direct_message_timeout(),
+            std::time::Duration::from_secs(15)
+        );
+        let config = Config::from_sources(
+            None,
+            &env(&[("JOB_TIMEOUT", "60000"), ("DIRECT_MESSAGE_TIMEOUT", "5000")]),
+        );
+        assert_eq!(config.job_timeout(), std::time::Duration::from_secs(60));
+        assert_eq!(
+            config.direct_message_timeout(),
+            std::time::Duration::from_secs(5)
+        );
+        // Sub-second values clamp to one second, like
+        // statsPollPeriod; a zero timeout would fail every
+        // device message instantly.
+        let config = Config::from_sources(
+            None,
+            &env(&[("JOB_TIMEOUT", "0"), ("DIRECT_MESSAGE_TIMEOUT", "10")]),
+        );
+        assert_eq!(config.job_timeout(), std::time::Duration::from_secs(1));
+        assert_eq!(
+            config.direct_message_timeout(),
+            std::time::Duration::from_secs(1)
+        );
+        // The JSON overlay carries the same key names.
+        let file = json!({"default": {"jobTimeout": 90000}});
+        let config = Config::from_sources(Some(&file), &env(&[]));
+        assert_eq!(config.job_timeout(), std::time::Duration::from_secs(90));
     }
 
     #[test]

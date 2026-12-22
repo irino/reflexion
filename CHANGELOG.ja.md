@@ -941,6 +941,34 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Fixed
 
+- **デバイス job タイムアウトを原典値へ復帰**
+  （backend、パッチ171、未決事項 ED-02。発見事項
+  F55）：デバイスチャネルの待ちは全て根拠のない
+  固定10秒だったため、VPP 再起動直後の初回 apply
+  （インタフェース作成待ち preflight＋全再投入。
+  第21弾では約38秒で収束）が、agent が収束しても
+  HTTP 502 `device did not respond in time` になり
+  （2/2再現）、configVersion が進みませんでした。
+  待ちを明示的に分類します：job 系（sync-device
+  apply、トークンローテーション、変更系、未知の
+  raw メッセージ）は原典 `jobTimeout`（180秒、環境
+  変数 `JOB_TIMEOUT`）、直接読み取り系（統計、
+  info、経路、ログ、BGP/LTE/WiFi 状態）は原典
+  `directMessageTimeout`（15秒、環境変数
+  `DIRECT_MESSAGE_TIMEOUT`。パケットトレースは
+  捕捉窓＋余裕を許容し job 予算で頭打ち）、
+  証明書生成は従来の120秒、キューへフォール
+  バックする配送試行は有界な30秒のままです。
+  両キーは既存の configs.js 互換設定（JSON
+  オーバーレイ／環境変数、1秒未満は1秒へ
+  クランプ）に従います。frontend/api-client は
+  fetch タイムアウトを設定していないため先に
+  切れることはありません。前段のリバース
+  プロキシが長い apply を先に切る可能性は原典
+  構成でも同じ前提で残ります。分類・設定の
+  単体テストで検証済み。実機再検証（再起動直後
+  初回 apply）は第22弾待ちです。
+
 - **参照中の path label（および peer、link monitor、
   インストール済みポリシー、application
   identification、トンネル使用中デバイス）の削除が

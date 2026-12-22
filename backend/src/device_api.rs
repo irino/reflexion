@@ -122,6 +122,106 @@ impl ChannelRegistry {
     }
 }
 
+/// Timeout class of one device-channel message (F55).
+///
+/// The original backend distinguishes job-class messages
+/// (`jobTimeout`, 180 s) from direct reads
+/// (`directMessageTimeout`, 15 s) in `configs.js`; this
+/// backend previously waited a fixed invented 10 s for
+/// everything, which the first apply after a VPP restart
+/// (interface-readiness preflight plus full
+/// reprogramming, converging in about 38 s in tranche
+/// 21) could never meet, so a converged apply answered
+/// 502 and its configVersion never advanced. Every
+/// `send_job` call site classifies explicitly:
+///
+/// - [`DeviceTimeout::Job`] -- mutations and long work —
+///   `sync-device` apply, token rotation, LTE PIN
+///   modification, and any unrecognised/raw message
+///   (the raw send endpoint can carry anything, so it
+///   gets the job budget unless it is a known read).
+/// - [`DeviceTimeout::Direct`] -- direct reads —
+///   statistics, info, routes, logs, BGP/LTE/WiFi
+///   status. Packet traces are reads whose capture
+///   window is a request parameter, so their budget is
+///   the direct timeout or the capture window plus a
+///   margin, whichever is larger, capped at the job
+///   timeout.
+/// - [`DeviceTimeout::Certificate`] -- certificate
+///   generation (RSA-4096 keygen), the established
+///   120 s precedent.
+/// - [`DeviceTimeout::QueuedResend`] -- a bounded 30 s
+///   delivery attempt for work that falls back to the
+///   persistent job queue on failure (queued-job
+///   dispatch, certificate redistribution); waiting
+///   the full job budget there would only delay the
+///   queue fallback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeviceTimeout {
+    Job,
+    Direct,
+    Certificate,
+    QueuedResend,
+}
+
+impl DeviceTimeout {
+    /// Classifies a `{entity, message, params}` device
+    /// message by its verb. Unknown verbs are job-class:
+    /// a mutation must never inherit the short direct
+    /// budget by accident.
+    pub(crate) fn for_message(msg: &Value) -> DeviceTimeout {
+        match msg.get("message").and_then(Value::as_str) {
+            Some(
+                "get-device-stats"
+                | "get-device-info"
+                | "get-device-os-routes"
+                | "get-device-logs"
+                | "get-device-packet-traces"
+                | "get-bgp-status"
+                | "get-lte-info"
+                | "get-wifi-info",
+            ) => DeviceTimeout::Direct,
+            Some("get-device-certificate") => DeviceTimeout::Certificate,
+            _ => DeviceTimeout::Job,
+        }
+    }
+
+    /// The wait budget for this class under `config`;
+    /// `msg` is consulted only for the packet-trace
+    /// capture window.
+    pub(crate) fn duration(self, config: &crate::config::Config, msg: &Value) -> Duration {
+        match self {
+            DeviceTimeout::Job => config.job_timeout(),
+            DeviceTimeout::Direct => {
+                let direct = config.direct_message_timeout();
+                if msg.get("message").and_then(Value::as_str) == Some("get-device-packet-traces") {
+                    let capture = msg
+                        .get("params")
+                        .and_then(|params| params.get("timeout"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(5);
+                    // The agent captures for `timeout`
+                    // seconds before answering; allow the
+                    // window plus a margin, but never past
+                    // the job budget.
+                    direct
+                        .max(Duration::from_secs(capture.saturating_add(5)))
+                        .min(config.job_timeout().max(direct))
+                } else {
+                    direct
+                }
+            }
+            DeviceTimeout::Certificate => Duration::from_secs(120),
+            DeviceTimeout::QueuedResend => Duration::from_secs(30),
+        }
+    }
+
+    /// Convenience: classify `msg` and resolve its budget.
+    pub(crate) fn for_message_duration(config: &crate::config::Config, msg: &Value) -> Duration {
+        DeviceTimeout::for_message(msg).duration(config, msg)
+    }
+}
+
 /// Outcome of a device-token rotation request (F10). Carries
 /// no token value: the new token travels only over the
 /// authenticated device channel.
@@ -375,7 +475,11 @@ async fn deliver_pending_rotation(
     });
     let result = state
         .channels
-        .send_job(&machine_id, job, Duration::from_secs(10))
+        .send_job(
+            &machine_id,
+            job.clone(),
+            DeviceTimeout::for_message_duration(&state.config, &job),
+        )
         .await;
     let delivery_error = match &result {
         Ok(response) => {
@@ -863,7 +967,11 @@ pub(crate) async fn dispatch_queued_jobs(state: &AppState, device: &DeviceRecord
         }
         match state
             .channels
-            .send_job(&machine_id, task.clone(), Duration::from_secs(30))
+            .send_job(
+                &machine_id,
+                task.clone(),
+                DeviceTimeout::QueuedResend.duration(&state.config, &task),
+            )
             .await
         {
             Ok(response) => {
@@ -1488,7 +1596,7 @@ pub(crate) async fn refresh_device_interfaces(
         .send_job(
             &machine_id,
             json!({ "entity": "agent", "message": "get-device-info", "params": {} }),
-            Duration::from_secs(10),
+            DeviceTimeout::Direct.duration(&state.config, &Value::Null),
         )
         .await?;
     let reported = response
@@ -1593,6 +1701,68 @@ mod tests {
         assert!(rx.try_recv().is_err(), "not resolved before the last chunk");
         resolve_response(&handle, &second);
         assert_eq!(rx.try_recv().expect("waiter resolved"), body);
+    }
+
+    #[test]
+    fn timeout_classification_follows_the_original_classes() {
+        use crate::config::Config;
+        let config = Config::from_sources(None, &HashMap::new());
+        let budget = |msg: Value| DeviceTimeout::for_message_duration(&config, &msg);
+        // Job class: apply and mutations get jobTimeout.
+        for verb in [
+            "sync-device",
+            "rotate-device-token",
+            "modify-lte-pin",
+            "modify-tunnel",
+        ] {
+            let msg = json!({"entity": "agent", "message": verb});
+            assert_eq!(
+                DeviceTimeout::for_message(&msg),
+                DeviceTimeout::Job,
+                "{verb}"
+            );
+            assert_eq!(budget(msg), Duration::from_secs(180), "{verb}");
+        }
+        // Unknown/raw verbs are job-class, never direct.
+        let msg = json!({"entity": "agent", "message": "some-future-verb"});
+        assert_eq!(budget(msg), Duration::from_secs(180));
+        let msg = json!({"entity": "agent"});
+        assert_eq!(budget(msg), Duration::from_secs(180));
+        // Direct reads get directMessageTimeout.
+        for verb in [
+            "get-device-stats",
+            "get-device-info",
+            "get-device-os-routes",
+            "get-device-logs",
+            "get-bgp-status",
+            "get-lte-info",
+            "get-wifi-info",
+        ] {
+            let msg = json!({"entity": "agent", "message": verb});
+            assert_eq!(
+                DeviceTimeout::for_message(&msg),
+                DeviceTimeout::Direct,
+                "{verb}"
+            );
+            assert_eq!(budget(msg), Duration::from_secs(15), "{verb}");
+        }
+        // Certificate generation keeps its 120 s precedent.
+        let msg = json!({"entity": "agent", "message": "get-device-certificate"});
+        assert_eq!(budget(msg), Duration::from_secs(120));
+        // Packet traces: direct budget for the default
+        // capture window, window-plus-margin beyond it,
+        // capped at the job budget.
+        let msg = json!({"message": "get-device-packet-traces", "params": {"timeout": 5}});
+        assert_eq!(budget(msg), Duration::from_secs(15));
+        let msg = json!({"message": "get-device-packet-traces", "params": {"timeout": 30}});
+        assert_eq!(budget(msg), Duration::from_secs(35));
+        let msg = json!({"message": "get-device-packet-traces", "params": {"timeout": 9999}});
+        assert_eq!(budget(msg), Duration::from_secs(180));
+        // Queued resend is its own bounded class.
+        assert_eq!(
+            DeviceTimeout::QueuedResend.duration(&config, &Value::Null),
+            Duration::from_secs(30)
+        );
     }
 
     #[test]

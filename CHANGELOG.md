@@ -1027,6 +1027,36 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **Device job timeouts return to the original values**
+  (backend, patch 171, open item ED-02; finding F55):
+  every device-channel wait was a fixed invented 10 s,
+  so the first apply after a VPP restart -- interface
+  readiness preflight plus full reprogramming,
+  converging in about 38 s in tranche 21 -- answered
+  HTTP 502 `device did not respond in time` (2/2)
+  while the agent converged anyway, and the applied
+  configVersion never advanced. Waits are now
+  classified explicitly: job-class messages
+  (sync-device apply, token rotation, mutations, and
+  any unrecognised raw message) use the original
+  `jobTimeout` (180 s, env `JOB_TIMEOUT`), direct
+  reads (statistics, info, routes, logs, BGP/LTE/WiFi
+  status) use the original `directMessageTimeout`
+  (15 s, env `DIRECT_MESSAGE_TIMEOUT`; packet traces
+  allow their capture window plus a margin, capped at
+  the job budget), certificate generation keeps its
+  120 s precedent, and queued-work delivery attempts
+  that fall back to the persistent queue keep their
+  bounded 30 s. Both keys follow the existing
+  configs.js-compatible configuration (JSON overlay
+  or environment, sub-second values clamped to 1 s).
+  The frontend/api-client set no fetch timeout, so
+  nothing aborts earlier there; a reverse proxy in
+  front can still cut a long apply first, as in the
+  original deployment shape. Verified by
+  classification and configuration unit tests; live
+  re-verify (restart first-apply) pending tranche 22.
+
 - **Deleting a still-referenced path label (or peer,
   link monitor, installed policy, application
   identification, or tunnelled device) is refused**

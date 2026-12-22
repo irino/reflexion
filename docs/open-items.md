@@ -2581,6 +2581,38 @@ closes, count stays 21 parents.
   F53 is fixed in code in patch 168; the confirming
   re-verify is pending tranche 21. No pass is
   recorded here and the open count stays 21.
+- Finding F55 (Phase 6 tranche 21, 2026-12-22): the
+  first apply after a VPP restart answered HTTP 502
+  `device did not respond in time` at 10.7 s, twice
+  (2/2), although the agent converged: F51 reconnect,
+  the F53 interface-readiness preflight (about 5 s of
+  its 30 s budget) and the patch-159 dump-reconcile
+  re-inject all worked, watchdog restore converged
+  in about 38 s and traffic returned, but the
+  backend's fixed invented 10 s device-job timeout
+  expired first, so configVersion never advanced and
+  a converged apply was recorded as failed. Fixed in
+  code (patch 171), live re-verify pending tranche
+  22, by maintainer decision 2026-12-23 option (i):
+  device-channel waits are classified explicitly and
+  return to the original `configs.js` values --
+  job-class messages (sync-device apply, token
+  rotation, mutations, unrecognised raw messages)
+  `jobTimeout` 180 s, direct reads
+  `directMessageTimeout` 15 s (packet traces allow
+  their capture window plus a margin, capped at the
+  job budget), certificate generation keeping its
+  120 s precedent and queued-work delivery attempts
+  their bounded 30 s before queue fallback. Both
+  keys are configurable through the existing
+  configs.js-compatible configuration (JSON overlay
+  or `JOB_TIMEOUT` / `DIRECT_MESSAGE_TIMEOUT`,
+  sub-second clamped to 1 s). The frontend/api-client
+  set no fetch timeout; a fronting reverse proxy can
+  still cut a long apply first, as in the original
+  shape. Verified by classification and
+  configuration unit tests. No pass is recorded here
+  and the open count stays 21.
 - Finding F54 (2026-12-22): the backend generic
   delete had no reference check, so deleting a path
   label that device interfaces, active tunnels or ML
