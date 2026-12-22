@@ -521,6 +521,46 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Added
 
+- **AF-XDP multilink carrier-down failover** (agent +
+  fwabf plugin, patches 172-173, open item ED-02;
+  maintainer decision 2026-12-23, option (a)): on the
+  AF-XDP plane the VPP hardware link flag does not
+  follow the host netdev's carrier, so a priority
+  policy kept steering into a carrier-down WAN
+  (tranches 20/21). The agent now polls each applied
+  multilink link's host netdev carrier every second
+  (on the quality monitor's resident thread, but
+  independent of its link-quality gate -- priority
+  and load-balancing orders fail over too) and feeds
+  it to the plugin through the new additive
+  `fwabf_link_state_set` binary message / `fwabf
+  link-state <interface> up|down|clear` CLI, with a
+  dump/readback carrying age and freshness. The
+  plugin supplies the selection engine `hw_link_up
+  AND host_carrier_up` while the feed is fresh; a
+  feed stale by 5 s falls back to the hardware flag
+  alone, so a dead feeder cannot pin a stale state,
+  and a fed up never resurrects a hardware down.
+  Mapping is interface-map first (PCI dev_id through
+  sysfs), then registered names, then the AF-XDP
+  netdev list / `<netdev>/<instance>` form; an
+  unresolvable mapping or unreadable carrier warns
+  by name once and feeds nothing. Removal of a link
+  or of multilink clears its fed entries; apply,
+  agent restart and VPP restart all converge within
+  a tick. DPDK is not fed (its hardware flag already
+  is the carrier), kernel/cradle already read
+  operstate, and the af-packet hybrid is not fed
+  until its carrier behaviour is measured (ED-18a).
+  Verified by ml-core and agent unit tests (AND /
+  staleness / mapping / transitions / clear) and a
+  pinned-VPP 27.02 probe (injection: feed down moves
+  hits to the other WAN, stale feed falls back,
+  clear restores; binary-API set/dump/clear
+  round-trip through the production transport). The
+  live timed failover leg (P6-09b) is pending tranche
+  22; ED-02b.2 is not closed.
+
 - **ED-18a hybrid data plane, step 5: docs + runbook**
   (patch 105, open item ED-18): documentation only, no code
   or behaviour change. The user guide gains section 2.1.1 for

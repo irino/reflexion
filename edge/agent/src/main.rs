@@ -526,9 +526,27 @@ async fn run_channel(config: &AgentConfig, args: &ParsedArgs) -> ExitCode {
     // own monitor instances; the file target and
     // `simulate` never start any of them.
     let _quality_monitor = if real_target && dataplane.uses_vpp() {
+        // Carrier-down failover: only the AF-XDP plane
+        // feeds host carrier to the plugin (DPDK's
+        // hardware flag already is the carrier; see
+        // carrier.rs for the parity audit). A malformed
+        // list already refused engine construction, so
+        // an error here only disables the feeder, loudly.
+        let carrier = if dataplane == reflexion_agent::edge::DataPlane::VppAfXdp {
+            match reflexion_agent::carrier::CarrierFeedConfig::from_env() {
+                Ok(config) => Some(config),
+                Err(err) => {
+                    eprintln!("carrier feed disabled: {err}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         Some(reflexion_agent::monitor::spawn_quality_monitor(
             config.state_dir.clone(),
             reflexion_agent::realtarget::TargetConfig::default().vpp_api_socket,
+            carrier,
         ))
     } else {
         None

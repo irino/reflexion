@@ -466,6 +466,44 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Added
 
+- **AF-XDP multilink の carrier-down failover**
+  （agent＋fwabf プラグイン、パッチ172〜173、未決
+  事項 ED-02。2026-12-23本人決定 (a)）：AF-XDP
+  プレーンでは VPP の hw link flag がホスト netdev
+  の carrier に追随しないため、priority ポリシーが
+  carrier 断の WAN へ操舵し続けていました
+  （第20・21弾）。agent は適用中 multilink リンク
+  のホスト netdev carrier を1秒毎に読み（品質
+  モニタの常駐スレッド上、ただし link-quality
+  ゲートとは独立。priority／load-balancing でも
+  切り替わります）、新規の追加 binary メッセージ
+  `fwabf_link_state_set`／CLI `fwabf link-state
+  <interface> up|down|clear` でプラグインへ投入
+  します（age・鮮度付き dump／読み戻しあり）。
+  プラグインは feed が新鮮な間、選択エンジンへ
+  `hw_link_up AND host_carrier_up` を供給し、5秒
+  鮮度切れでは hw flag のみへフォールバックする
+  ため、feeder が死んでも古い状態が固定されず、
+  feed の up が hw down を蘇らせることもあり
+  ません。対応付けは interface-map（PCI dev_id は
+  sysfs 経由）→登録名→AF-XDP netdev リスト／
+  `<netdev>/<instance>` 形の順で、解決できない
+  対応付け・読めない carrier は名指しで一度警告
+  して投入しません。リンク／multilink の撤去で
+  投入済みエントリを消去し、apply・agent 再起動・
+  VPP 再起動はいずれも1 tick で収束します。DPDK
+  は投入しません（hw flag 自体が carrier）。
+  kernel／cradle は operstate を既に読みます。
+  af-packet ハイブリッドは carrier 挙動の実測まで
+  投入しません（ED-18a）。ml-core／agent 単体
+  テスト（AND・鮮度・対応付け・遷移・消去）と
+  ピン留め VPP 27.02 プローブ（注入：down 投入で
+  hits が他方 WAN へ移動、鮮度切れでフォール
+  バック、clear で復旧。binary API の
+  set/dump/clear を本番 transport で往復）で検証
+  済み。実機 timed failover 脚（P6-09b）は第22弾
+  待ちで、ED-02b.2 は閉じていません。
+
 - **ED-18a ハイブリッドデータプレーン、手順5:
   文書＋ランブック**（パッチ105、未決事項 ED-18）：
   文書のみで、コードも挙動変更もありません。ユーザー

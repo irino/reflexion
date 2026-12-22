@@ -1980,6 +1980,20 @@ mod tests {
         ) -> Result<(), crate::fwabf::FwabfError> {
             Ok(())
         }
+        fn set_link_state(
+            &mut self,
+            sw_if_index: u32,
+            host_carrier_up: Option<bool>,
+        ) -> Result<(), crate::fwabf::FwabfError> {
+            self.calls
+                .push(format!("set_link_state {sw_if_index} {host_carrier_up:?}"));
+            Ok(())
+        }
+        fn dump_link_states(
+            &mut self,
+        ) -> Result<Vec<crate::fwabf::LinkStateEntry>, crate::fwabf::FwabfError> {
+            Ok(Vec::new())
+        }
         fn set_quality_requirements(
             &mut self,
             _class: &str,
@@ -2130,6 +2144,18 @@ mod tests {
             j: f64,
         ) -> Result<(), crate::fwabf::FwabfError> {
             delegate!(self, set_quality, sw_if_index, l, d, j)
+        }
+        fn set_link_state(
+            &mut self,
+            sw_if_index: u32,
+            host_carrier_up: Option<bool>,
+        ) -> Result<(), crate::fwabf::FwabfError> {
+            delegate!(self, set_link_state, sw_if_index, host_carrier_up)
+        }
+        fn dump_link_states(
+            &mut self,
+        ) -> Result<Vec<crate::fwabf::LinkStateEntry>, crate::fwabf::FwabfError> {
+            delegate!(self, dump_link_states,)
         }
         fn set_quality_requirements(
             &mut self,

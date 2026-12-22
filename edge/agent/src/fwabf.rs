@@ -350,6 +350,21 @@ pub struct LabelCounters {
     pub enforced_misses: u64,
 }
 
+/// One fed host-carrier state, as dumped by the plugin
+/// (carrier-down failover, patch 172).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LinkStateEntry {
+    /// The VPP interface the state was fed for.
+    pub sw_if_index: u32,
+    /// The last fed host-carrier state.
+    pub host_carrier_up: bool,
+    /// Milliseconds since the last feed, at dump time.
+    pub age_ms: u64,
+    /// Whether the feed is still fresh (ANDed into the
+    /// effective link state) or stale (ignored).
+    pub fresh: bool,
+}
+
 /// One ACL rule (the acl plug-in's `acl_rule` layout).
 /// Both prefixes are of one family: the wire form's
 /// address union is family-tagged per prefix, and a
@@ -575,6 +590,18 @@ pub trait FwabfTransport: Send {
         delay_ms: f64,
         jitter_ms: f64,
     ) -> Result<(), FwabfError>;
+    /// Feeds (`Some(up)`) or clears (`None`) one
+    /// interface's host-carrier state (carrier-down
+    /// failover): the plugin ANDs a fresh feed into the
+    /// hardware link flag its selection engine sees.
+    fn set_link_state(
+        &mut self,
+        sw_if_index: u32,
+        host_carrier_up: Option<bool>,
+    ) -> Result<(), FwabfError>;
+    /// Dumps every fed host-carrier state with age and
+    /// freshness (readback / convergence check).
+    fn dump_link_states(&mut self) -> Result<Vec<LinkStateEntry>, FwabfError>;
     /// Replaces one class profile of the
     /// quality-requirement table.
     fn set_quality_requirements(
@@ -824,6 +851,38 @@ impl FwabfTransport for ApiTransport {
         body.f64(jitter_ms);
         let reply = self.client.call("fwabf_quality_set", &body.0)?;
         plugin_retval("fwabf_quality_set", CallIntent::Set, &reply)
+    }
+
+    fn set_link_state(
+        &mut self,
+        sw_if_index: u32,
+        host_carrier_up: Option<bool>,
+    ) -> Result<(), FwabfError> {
+        let mut body = BeWriter::default();
+        body.u8(host_carrier_up.is_some() as u8);
+        body.u32(sw_if_index);
+        body.u8(host_carrier_up.unwrap_or(false) as u8);
+        let reply = self.client.call("fwabf_link_state_set", &body.0)?;
+        plugin_retval("fwabf_link_state_set", CallIntent::Set, &reply)
+    }
+
+    fn dump_link_states(&mut self) -> Result<Vec<LinkStateEntry>, FwabfError> {
+        let frames = self
+            .client
+            .dump("fwabf_link_state_dump", "fwabf_link_state_details", &[])?;
+        let mut out = Vec::new();
+        for frame in &frames {
+            let mut r = BeReader::new(frame);
+            let _id = r.u16()?;
+            let _context = r.u32()?;
+            out.push(LinkStateEntry {
+                sw_if_index: r.u32()?,
+                host_carrier_up: r.u8()? != 0,
+                age_ms: r.u64()?,
+                fresh: r.u8()? != 0,
+            });
+        }
+        Ok(out)
     }
 
     fn set_quality_requirements(
@@ -1256,6 +1315,72 @@ impl FwabfTransport for CliTransport {
             "fwabf quality {name} loss {loss_pct} delay {delay_ms} jitter {jitter_ms}"
         ))?;
         Ok(())
+    }
+
+    fn set_link_state(
+        &mut self,
+        sw_if_index: u32,
+        host_carrier_up: Option<bool>,
+    ) -> Result<(), FwabfError> {
+        let name = self.if_name(sw_if_index)?;
+        let verb = match host_carrier_up {
+            Some(true) => "up",
+            Some(false) => "down",
+            None => "clear",
+        };
+        self.run(&format!("fwabf link-state {name} {verb}"))?;
+        Ok(())
+    }
+
+    fn dump_link_states(&mut self) -> Result<Vec<LinkStateEntry>, FwabfError> {
+        let text = self.run("show fwabf link-state")?;
+        let names: std::collections::HashMap<String, u32> = self
+            .interfaces()?
+            .into_iter()
+            .map(|(index, name)| (name, index))
+            .collect();
+        let mut out = Vec::new();
+        for line in text.lines() {
+            // fwabf: link-state <name> host-carrier
+            // up|down age <n>ms fresh|stale
+            let Some(rest) = line.strip_prefix("fwabf: link-state ") else {
+                continue;
+            };
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            let parsed = (|| {
+                let name = parts.first()?;
+                let sw_if_index = *names.get(*name)?;
+                if parts.get(1) != Some(&"host-carrier") {
+                    return None;
+                }
+                let host_carrier_up = match parts.get(2) {
+                    Some(&"up") => true,
+                    Some(&"down") => false,
+                    _ => return None,
+                };
+                if parts.get(3) != Some(&"age") {
+                    return None;
+                }
+                let age_ms: u64 = parts.get(4)?.strip_suffix("ms")?.parse().ok()?;
+                let fresh = match parts.get(5) {
+                    Some(&"fresh") => true,
+                    Some(&"stale") => false,
+                    _ => return None,
+                };
+                Some(LinkStateEntry {
+                    sw_if_index,
+                    host_carrier_up,
+                    age_ms,
+                    fresh,
+                })
+            })();
+            out.push(
+                parsed.ok_or_else(|| {
+                    FwabfError::Cli(format!("unparsable link-state line: {line}"))
+                })?,
+            );
+        }
+        Ok(out)
     }
 
     fn set_quality_requirements(

@@ -2613,6 +2613,24 @@ closes, count stays 21 parents.
   shape. Verified by classification and
   configuration unit tests. No pass is recorded here
   and the open count stays 21.
+- Carrier-down failover implemented in code
+  (patches 172-173, maintainer decision 2026-12-23
+  option (a), the host-carrier feed): the agent
+  polls AF-XDP multilink links' host netdev carrier
+  every second while multilink is applied (any
+  selection order, independent of the quality gate)
+  and feeds the plugin's new link-state verb; the
+  datapath ANDs a fresh feed into the hardware link
+  flag, with a 5 s staleness fallback to the flag
+  alone. DPDK is not fed (flag is the carrier),
+  kernel/cradle already read operstate, the
+  af-packet hybrid awaits carrier measurement
+  (ED-18a). Verified by unit tests and a pinned
+  VPP 27.02 injection probe (feed down moves hits,
+  stale falls back, clear restores, binary-API
+  round-trip). The live timed leg P6-09b is pending
+  tranche 22; ED-02b.2 / ML-01a are not closed by
+  this and the open count stays 21.
 - Finding F54 (2026-12-22): the backend generic
   delete had no reference check, so deleting a path
   label that device interfaces, active tunnels or ML

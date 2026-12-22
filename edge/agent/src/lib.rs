@@ -22,6 +22,7 @@ pub const PROTOCOL_VERSION: &str = "6.5.1";
 pub mod afpacket;
 pub mod applications;
 pub mod applier;
+pub mod carrier;
 pub mod cli;
 pub mod client;
 pub mod config;

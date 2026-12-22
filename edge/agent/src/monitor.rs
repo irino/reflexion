@@ -830,9 +830,17 @@ pub fn publish_quality_snapshot<P: ProbeTransport>(
 ///
 /// The thread runs for the daemon's lifetime; errors are
 /// reported on stderr and the next tick retries.
+///
+/// `carrier` is `Some` only on the AF-XDP plane: the
+/// host-carrier feeder (crate::carrier) then runs on
+/// the same tick and connection, independent of the
+/// quality gate. Other planes pass `None` -- DPDK's
+/// hardware flag already is the carrier, and the
+/// kernel/cradle loops read operstate themselves.
 pub fn spawn_quality_monitor(
     state_dir: PathBuf,
     vpp_api_socket: PathBuf,
+    carrier: Option<crate::carrier::CarrierFeedConfig>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let applier = match Applier::new(&state_dir) {
@@ -844,11 +852,25 @@ pub fn spawn_quality_monitor(
         };
         let mut feed = ApiTransport::new(vpp_api_socket);
         let mut monitor = QualityMonitor::new(IcmpProbe::new());
+        // Carrier-down failover: on the AF-XDP plane the
+        // host-carrier feeder rides this thread's 1 s
+        // tick (its own gate: multilink applied, any
+        // selection order -- not the quality gate).
+        let mut carrier_feeder = carrier.map(crate::carrier::CarrierFeeder::new);
         loop {
             match applier.applied_state() {
                 Ok(Some(state)) => {
                     if let Err(err) = monitor.cycle(&state.multilink, &mut feed) {
                         eprintln!("quality monitor: cycle failed: {err}");
+                    }
+                    if let Some(feeder) = carrier_feeder.as_mut() {
+                        let summary = feeder.cycle(&state.multilink, &mut feed);
+                        for warning in &summary.warnings {
+                            eprintln!("{warning}");
+                        }
+                        for failure in &summary.failures {
+                            eprintln!("{failure}");
+                        }
                     }
                     publish_quality_snapshot(
                         &monitor,
@@ -859,7 +881,16 @@ pub fn spawn_quality_monitor(
                             .unwrap_or(0),
                     );
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    // No applied state: clear anything the
+                    // carrier feeder fed earlier.
+                    if let Some(feeder) = carrier_feeder.as_mut() {
+                        let summary = feeder.cycle(&MultilinkState::default(), &mut feed);
+                        for failure in &summary.failures {
+                            eprintln!("{failure}");
+                        }
+                    }
+                }
                 Err(err) => {
                     eprintln!("quality monitor: cannot read applied state: {err}");
                 }
