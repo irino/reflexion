@@ -275,7 +275,7 @@ use crate::multilink::MultilinkTarget;
 use crate::sync::{diff_plans, FileTarget, PlanTarget};
 use crate::vppapi::{BeReader, BeWriter, CallIntent, VppApiClient};
 use crate::vppgen::{self, Ikev2Setting};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -2639,6 +2639,12 @@ pub struct FakeVppApiOps {
     pub calls: Vec<String>,
     /// The canned `sw_interface_dump` result.
     pub dump_result: Result<Vec<(u32, String)>, String>,
+    /// Scripted `sw_interface_dump` results, consumed
+    /// one per dump before `dump_result` answers
+    /// (finding F53: the startup-config race, where
+    /// the API socket answers before the interfaces
+    /// exist, is a sequence, not a single result).
+    pub dump_script: VecDeque<Result<Vec<(u32, String)>, String>>,
     /// Whether the LAN-NAT plugin reports as loaded
     /// (F6 preflight); not recorded in `calls`, like the
     /// production probe sends no plugin message.
@@ -2670,6 +2676,7 @@ impl Default for FakeVppApiOps {
         FakeVppApiOps {
             calls: Vec::new(),
             dump_result: Ok(Vec::new()),
+            dump_script: VecDeque::new(),
             lan_nat_present: true,
             dscp_mark_present: true,
             local_control_present: true,
@@ -2703,6 +2710,14 @@ impl FakeVppApiOps {
     /// profiles (builder form, F42 residue fixtures).
     pub fn with_ikev2_profiles(mut self, profiles: &[&str]) -> Self {
         self.ikev2_profiles = profiles.iter().map(|name| name.to_string()).collect();
+        self
+    }
+
+    /// Ops whose `sw_interface_dump` answers these
+    /// results in order, then `dump_result` (builder
+    /// form, F53 readiness fixtures).
+    pub fn with_dump_script(mut self, script: Vec<Result<Vec<(u32, String)>, String>>) -> Self {
+        self.dump_script = script.into();
         self
     }
 
@@ -2930,7 +2945,10 @@ impl VppApiOps for FakeVppApiOps {
 
     fn sw_interface_dump(&mut self) -> Result<Vec<(u32, String)>, String> {
         self.calls.push("sw_interface_dump".to_string());
-        self.dump_result.clone()
+        match self.dump_script.pop_front() {
+            Some(result) => result,
+            None => self.dump_result.clone(),
+        }
     }
 
     fn af_packet_dump(&mut self) -> Result<Vec<vppgen::AfPacketInterface>, String> {
@@ -3038,6 +3056,28 @@ pub struct TargetConfig {
     pub fib_converge_budget: std::time::Duration,
     /// Delay between FIB readback polls.
     pub fib_poll_interval: std::time::Duration,
+    /// How long an apply waits for the plan's
+    /// physical interfaces to appear in VPP's
+    /// `sw_interface_dump` before failing by name
+    /// with nothing applied (finding F53): the VPP
+    /// binary-API socket answers before the
+    /// startup-config exec creates the AF-XDP
+    /// interfaces (a ~7s window measured against
+    /// the pinned VPP), so a first apply or restore
+    /// racing a VPP restart programmed against
+    /// interfaces that did not exist yet -- the
+    /// `set interface ...` lines silently no-opped
+    /// as unknown-interface and `lcp create`
+    /// hard-failed as unknown input behind a 502.
+    /// The budget covers the measured window with
+    /// margin, like the F44 budgets; it is not a
+    /// general VPP timeout -- once every interface
+    /// is present the apply proceeds at once, and a
+    /// plan naming no VPP physical interface never
+    /// waits at all.
+    pub interface_ready_budget: std::time::Duration,
+    /// Delay between F53 interface-readiness polls.
+    pub interface_ready_poll_interval: std::time::Duration,
     /// The `nmcli` binary (AG-11): invoked only when a
     /// plan designates NetworkManager bring-up for a
     /// kernel-owned LTE/WiFi interface (or a recorded
@@ -3070,6 +3110,8 @@ impl Default for TargetConfig {
             frr_retry_interval: std::time::Duration::from_secs(2),
             fib_converge_budget: std::time::Duration::from_secs(30),
             fib_poll_interval: std::time::Duration::from_secs(1),
+            interface_ready_budget: std::time::Duration::from_secs(30),
+            interface_ready_poll_interval: std::time::Duration::from_millis(500),
         }
     }
 }
@@ -7898,6 +7940,112 @@ impl RealTarget {
         }
     }
 
+    /// The F53 interface-readiness pre-flight, run
+    /// after the F18 link-up re-assert and before the
+    /// F23 attachment check: on a VPP plane, every
+    /// physical interface the resulting plan names
+    /// (kernel-owned devices excluded -- they never
+    /// enter VPP; placeholder resolved names excluded
+    /// too -- the flattened-dev_id convention is not
+    /// a VPP name and can never appear in the dump,
+    /// so waiting on it would conflate the
+    /// unresolved-name shape with the startup race
+    /// and change nothing else about that apply)
+    /// must be present in a live
+    /// `sw_interface_dump` before anything is
+    /// programmed or retracted. The pinned-VPP probe
+    /// proved the race: the binary-API socket
+    /// answers before the startup-config exec
+    /// creates the AF-XDP interfaces (a ~7s window),
+    /// so a first apply/restore landing in that
+    /// window ran `set interface ...` lines that
+    /// silently no-opped as unknown-interface and
+    /// then hard-failed on `lcp create` as unknown
+    /// input -- a 502 over a half-programmed plan,
+    /// the F44 shape on the VPP side. The dump is
+    /// polled within
+    /// [`TargetConfig::interface_ready_budget`]
+    /// (each poll rides the F51 transparent
+    /// reconnect, so a socket that is not up yet is
+    /// the same not-ready state as an interface
+    /// that is not created yet); a dump error is
+    /// not-ready, never fatal by itself, and the
+    /// last error is remembered for the expiry
+    /// message. Waiting is logged once. Exhausting
+    /// the budget fails by name with nothing
+    /// applied, listing the missing interfaces, the
+    /// budget and the last dump error. A plan
+    /// naming no VPP physical interface (kernel /
+    /// cradle planes, tunnel-only plans,
+    /// kernel-owned devices only) never waits and
+    /// never dumps.
+    fn interface_readiness_preflight(&mut self, plan: &EdgePlan) -> Result<(), String> {
+        if !plan.dataplane.uses_vpp() {
+            return Ok(());
+        }
+        let mut wanted: Vec<String> = Vec::new();
+        for iface in &plan.physical_interfaces {
+            if iface.kernel_owned || iface.resolved_name == iface.dev_id.replace([':', '.'], "-") {
+                continue;
+            }
+            if !wanted.contains(&iface.resolved_name) {
+                wanted.push(iface.resolved_name.clone());
+            }
+        }
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        let deadline = std::time::Instant::now() + self.cfg.interface_ready_budget;
+        let mut missing: Vec<String> = wanted.clone();
+        let mut last_error: Option<String> = None;
+        let mut logged = false;
+        loop {
+            match self.vpp.sw_interface_dump() {
+                Ok(dump) => {
+                    missing = wanted
+                        .iter()
+                        .filter(|name| !dump.iter().any(|(_, seen)| seen == *name))
+                        .cloned()
+                        .collect();
+                    if missing.is_empty() {
+                        return Ok(());
+                    }
+                }
+                Err(err) => {
+                    last_error = Some(err);
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(format!(
+                    "VPP interface(s) {} not present in sw_interface_dump \
+                     within the interface-readiness budget {:?}; nothing \
+                     applied (finding F53: the VPP API socket answers \
+                     before the startup-config exec creates the \
+                     interfaces, so an apply racing a VPP restart must \
+                     wait for them instead of programming against \
+                     unknown interfaces; last sw_interface_dump error: \
+                     {}; check that VPP finished its startup exec and \
+                     created the plan's interfaces -- the interface \
+                     map / resolved names included -- then re-apply)",
+                    missing.join(", "),
+                    self.cfg.interface_ready_budget,
+                    last_error.as_deref().unwrap_or("none"),
+                ));
+            }
+            if !logged {
+                eprintln!(
+                    "reflexion-agent: waiting for VPP interface(s) {} to \
+                     appear in sw_interface_dump within the F53 \
+                     interface-readiness budget {:?}",
+                    missing.join(", "),
+                    self.cfg.interface_ready_budget,
+                );
+                logged = true;
+            }
+            std::thread::sleep(self.cfg.interface_ready_poll_interval);
+        }
+    }
+
     /// AF_XDP attachment detection (finding F23,
     /// maintainer decision 2026-12-21: detection only,
     /// no self-recovery), run at the head of every
@@ -8464,6 +8612,18 @@ impl RealTarget {
         // action — cannot silently persist behind an
         // otherwise successful sync.
         self.host_netdevs_up(plan, &retract)?;
+        // Interface-readiness pre-flight (finding
+        // F53) before anything moves: the VPP API
+        // socket answers before the startup-config
+        // exec creates the interfaces, so an apply
+        // racing a VPP restart waits (bounded) for
+        // the plan's physical interfaces to appear
+        // in the dump instead of silently no-opping
+        // `set interface ...` lines and hard-failing
+        // on `lcp create`. It precedes the F23 check:
+        // an interface VPP has not created yet has
+        // no XDP attachment to judge.
+        self.interface_readiness_preflight(plan)?;
         // AF_XDP attachment detection (finding F23,
         // detection only) before anything moves: a
         // listed netdev recreated under a running VPP
@@ -9586,6 +9746,9 @@ mod tests {
             frr_retry_interval: std::time::Duration::from_millis(10),
             fib_converge_budget: std::time::Duration::from_millis(60),
             fib_poll_interval: std::time::Duration::from_millis(10),
+            // F53 budget at test scale, same reason.
+            interface_ready_budget: std::time::Duration::from_millis(60),
+            interface_ready_poll_interval: std::time::Duration::from_millis(10),
             ..TargetConfig::default()
         }
     }
@@ -14621,6 +14784,371 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
         assert!(err.contains("cannot prove an XDP program"), "{err}");
     }
 
+    // -- F53: interface-readiness pre-flight --
+
+    /// A shared-cell fake for the F53 tests below, so
+    /// the dump sequence an apply consumed stays
+    /// inspectable after the apply.
+    struct F53Ops(Arc<Mutex<FakeVppApiOps>>);
+    impl VppApiOps for F53Ops {
+        fn acl_replace(&mut self, tag: &str, rules: &[AclRule]) -> Result<u32, String> {
+            self.0.lock().unwrap().acl_replace(tag, rules)
+        }
+        fn acl_apply(&mut self, interface: &str, tag: &str) -> Result<(), String> {
+            self.0.lock().unwrap().acl_apply(interface, tag)
+        }
+        fn nat44_interface_feature(&mut self, f: &Nat44Feature) -> Result<(), String> {
+            self.0.lock().unwrap().nat44_interface_feature(f)
+        }
+        fn nat44_static_mapping(&mut self, m: &Nat44Mapping) -> Result<(), String> {
+            self.0.lock().unwrap().nat44_static_mapping(m)
+        }
+        fn ikev2(&mut self, op: &Ikev2Op) -> Result<(), String> {
+            self.0.lock().unwrap().ikev2(op)
+        }
+        fn ikev2_profile_names(&mut self) -> Result<Vec<String>, String> {
+            self.0.lock().unwrap().ikev2_profile_names()
+        }
+        fn vrrp_vr(&mut self, vr: &VrrpVr) -> Result<(), String> {
+            self.0.lock().unwrap().vrrp_vr(vr)
+        }
+        fn lan_nat_converge(
+            &mut self,
+            rules: &[LanNatRule],
+            loopback: Option<&str>,
+        ) -> Result<(), String> {
+            self.0.lock().unwrap().lan_nat_converge(rules, loopback)
+        }
+        fn qos_converge(
+            &mut self,
+            traffic_map: &[(String, String, String)],
+            policies: &[QosPolicyIface],
+        ) -> Result<(), String> {
+            self.0.lock().unwrap().qos_converge(traffic_map, policies)
+        }
+        fn appid_converge(
+            &mut self,
+            apps: &[AppIdApp],
+            attaches: &[String],
+            policies: &[QosPolicyIface],
+        ) -> Result<(), String> {
+            self.0
+                .lock()
+                .unwrap()
+                .appid_converge(apps, attaches, policies)
+        }
+        fn sw_interface_dump(&mut self) -> Result<Vec<(u32, String)>, String> {
+            self.0.lock().unwrap().sw_interface_dump()
+        }
+    }
+
+    fn f53_dump_count(ops: &Arc<Mutex<FakeVppApiOps>>) -> usize {
+        ops.lock()
+            .unwrap()
+            .calls
+            .iter()
+            .filter(|call| call.as_str() == "sw_interface_dump")
+            .count()
+    }
+
+    /// A plan naming `interfaces` as its physical
+    /// interfaces (`(resolved_name, kernel_owned)`),
+    /// with one CLI line naming the first of them, so
+    /// a test can prove whether programming ran.
+    fn f53_plan(dataplane: DataPlane, interfaces: &[(&str, bool)]) -> EdgePlan {
+        EdgePlan {
+            dataplane,
+            physical_interfaces: interfaces
+                .iter()
+                .enumerate()
+                .map(|(index, (name, kernel_owned))| crate::edge::PlanInterface {
+                    dev_id: format!("pci:0000:00:0{index}.0"),
+                    iface_type: "WAN".to_string(),
+                    resolved_name: name.to_string(),
+                    kernel_owned: *kernel_owned,
+                })
+                .collect(),
+            vpp_cli: vec!["set interface state p6-wan-a/1 up".to_string()],
+            ..Default::default()
+        }
+    }
+
+    /// Test-scale F53 budgets with headroom: the
+    /// scripted sequence, not the wall clock, decides
+    /// these tests, so a loaded test host must not
+    /// expire the budget between scripted polls.
+    fn f53_cfg(dir: &Path) -> TargetConfig {
+        let mut cfg = cfg_for(dir);
+        cfg.interface_ready_budget = std::time::Duration::from_secs(5);
+        cfg
+    }
+
+    #[test]
+    fn interface_readiness_waits_out_the_startup_exec_race() {
+        // F53: the API socket answers before the
+        // startup-config exec creates the interfaces;
+        // the dump fills in over the first polls and
+        // the apply then programs against interfaces
+        // that exist, instead of silently no-opping
+        // the `set interface ...` line and
+        // hard-failing on `lcp create`.
+        let dir = tempfile::tempdir().unwrap();
+        let both = vec![(1, "p6-wan-a/1".to_string()), (2, "p6-lan1/1".to_string())];
+        let ops = Arc::new(Mutex::new(
+            FakeVppApiOps {
+                dump_result: Ok(both.clone()),
+                ..Default::default()
+            }
+            .with_dump_script(vec![
+                Ok(Vec::new()),
+                Ok(vec![(1, "p6-wan-a/1".to_string())]),
+                Ok(both),
+            ]),
+        ));
+        let runner = SharedRunner::default();
+        let mut target = make_target_with_cfg(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(F53Ops(ops.clone())),
+            DataPlane::VppDpdk,
+            f53_cfg(dir.path()),
+        );
+        // The duplicate resolved name is one wanted
+        // interface, not two.
+        let plan = f53_plan(
+            DataPlane::VppDpdk,
+            &[
+                ("p6-wan-a/1", false),
+                ("p6-lan1/1", false),
+                ("p6-wan-a/1", false),
+            ],
+        );
+        target.apply_full(&plan).unwrap();
+        // Three readiness polls, then the end-of-apply
+        // name refresh dump.
+        assert_eq!(f53_dump_count(&ops), 4);
+        assert_eq!(
+            runner.calls_matching("set interface state p6-wan-a/1 up"),
+            1
+        );
+    }
+
+    #[test]
+    fn interface_readiness_never_appears_fails_by_name_nothing_applied() {
+        // F53 expiry: one interface never appears
+        // inside the budget. The apply fails by name
+        // -- missing interface, budget, last dump
+        // error, remedy -- with nothing programmed:
+        // no lcp-sync re-assert, no plan CLI line, no
+        // file-record advance.
+        let dir = tempfile::tempdir().unwrap();
+        let ops = Arc::new(Mutex::new(FakeVppApiOps {
+            dump_result: Ok(vec![(1, "p6-wan-a/1".to_string())]),
+            ..Default::default()
+        }));
+        let runner = SharedRunner::default();
+        let mut target = make_target(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(F53Ops(ops.clone())),
+            DataPlane::VppDpdk,
+        );
+        let plan = f53_plan(
+            DataPlane::VppDpdk,
+            &[("p6-wan-a/1", false), ("p6-lan1/1", false)],
+        );
+        let err = target.apply_full(&plan).unwrap_err();
+        assert!(err.contains("finding F53"), "{err}");
+        assert!(err.contains("p6-lan1/1"), "{err}");
+        assert!(!err.contains("p6-wan-a/1"), "{err}");
+        assert!(err.contains("60ms"), "{err}");
+        assert!(err.contains("nothing applied"), "{err}");
+        assert!(err.contains("re-apply"), "{err}");
+        assert!(f53_dump_count(&ops) >= 2, "polled, not one-shot");
+        assert_eq!(runner.calls_matching("lcp lcp-sync on"), 0);
+        assert_eq!(runner.calls_matching("set interface state"), 0);
+        assert!(!dir.path().join("plan-current.txt").exists());
+
+        // A dump that only ever errors is the same
+        // not-ready state, and the expiry message
+        // carries the last error.
+        let dir = tempfile::tempdir().unwrap();
+        let ops = Arc::new(Mutex::new(FakeVppApiOps {
+            dump_result: Err("Connection refused (os error 111)".to_string()),
+            ..Default::default()
+        }));
+        let runner = SharedRunner::default();
+        let mut target = make_target(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(F53Ops(ops.clone())),
+            DataPlane::VppDpdk,
+        );
+        let err = target.apply_full(&plan).unwrap_err();
+        assert!(err.contains("finding F53"), "{err}");
+        assert!(err.contains("p6-wan-a/1"), "{err}");
+        assert!(err.contains("p6-lan1/1"), "{err}");
+        assert!(err.contains("Connection refused"), "{err}");
+        assert!(err.contains("nothing applied"), "{err}");
+        assert_eq!(runner.calls_matching("set interface state"), 0);
+    }
+
+    #[test]
+    fn interface_readiness_dump_error_then_ready_converges() {
+        // F53/F51: the socket is not up yet, so the
+        // first dumps error (each riding the F51
+        // reconnect in production); that is not-ready,
+        // not fatal, and the apply converges once the
+        // dump answers with the interfaces present.
+        let dir = tempfile::tempdir().unwrap();
+        let both = vec![(1, "p6-wan-a/1".to_string()), (2, "p6-lan1/1".to_string())];
+        let ops = Arc::new(Mutex::new(
+            FakeVppApiOps {
+                dump_result: Ok(both.clone()),
+                ..Default::default()
+            }
+            .with_dump_script(vec![
+                Err("Connection refused (os error 111)".to_string()),
+                Err("Broken pipe (os error 32)".to_string()),
+                Ok(both),
+            ]),
+        ));
+        let runner = SharedRunner::default();
+        let mut target = make_target_with_cfg(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(F53Ops(ops.clone())),
+            DataPlane::VppDpdk,
+            f53_cfg(dir.path()),
+        );
+        let plan = f53_plan(
+            DataPlane::VppDpdk,
+            &[("p6-wan-a/1", false), ("p6-lan1/1", false)],
+        );
+        target.apply_full(&plan).unwrap();
+        assert_eq!(f53_dump_count(&ops), 4);
+        assert_eq!(
+            runner.calls_matching("set interface state p6-wan-a/1 up"),
+            1
+        );
+    }
+
+    #[test]
+    fn interface_readiness_never_waits_without_vpp_physical_interfaces() {
+        // Kernel plane: the physical interfaces are
+        // kernel netdevs; no dump is ever issued, even
+        // though the fake would only error.
+        let dir = tempfile::tempdir().unwrap();
+        let ops = Arc::new(Mutex::new(FakeVppApiOps {
+            dump_result: Err("no VPP here".to_string()),
+            ..Default::default()
+        }));
+        let mut target = make_target(
+            dir.path(),
+            boxed(FakeRunner::new()),
+            Box::new(F53Ops(ops.clone())),
+            DataPlane::Kernel,
+        );
+        let mut plan = f53_plan(DataPlane::Kernel, &[("eth1", false)]);
+        plan.vpp_cli.clear();
+        target.apply_full(&plan).unwrap();
+        assert_eq!(f53_dump_count(&ops), 0);
+
+        // Tunnel-only VPP plan and kernel-owned-only
+        // VPP plan: nothing to wait for, so the only
+        // dump is the end-of-apply name refresh --
+        // the scripted errors would expire the
+        // test-scale budget if readiness polled.
+        for interfaces in [
+            Vec::new(),
+            vec![("lte0", true)],
+            // Placeholder resolved name (the
+            // flattened dev_id of index 0): not a VPP
+            // name, never waited on.
+            vec![("pci-0000-00-00-0", false)],
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let ops = Arc::new(Mutex::new(FakeVppApiOps::default().with_dump_script(vec![
+                Err("not ready".to_string()),
+                Err("not ready".to_string()),
+                Err("not ready".to_string()),
+            ])));
+            let mut target = make_target(
+                dir.path(),
+                boxed(FakeRunner::new()),
+                Box::new(F53Ops(ops.clone())),
+                DataPlane::VppDpdk,
+            );
+            let refs: Vec<(&str, bool)> = interfaces
+                .iter()
+                .map(|(name, kernel_owned)| (*name, *kernel_owned))
+                .collect();
+            let plan = f53_plan(DataPlane::VppDpdk, &refs);
+            target.apply_full(&plan).unwrap();
+            assert_eq!(f53_dump_count(&ops), 1, "{interfaces:?}");
+        }
+    }
+
+    #[test]
+    fn interface_readiness_runs_before_the_f23_attachment_check() {
+        // Order: readiness first, F23 after. The
+        // interface appears on the second poll; only
+        // then is the (missing) XDP attachment
+        // judged, and the failure is F23's.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner::default();
+        runner.respond(
+            "ip -details link show dev p6-wan-a",
+            "3: p6-wan-a: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 \
+             qdisc noqueue state UP mode DEFAULT group default \
+             qlen 1000\n    link/ether 4a:18:96:eb:83:b2 brd \
+             ff:ff:ff:ff:ff:ff\n",
+        );
+        let ops = Arc::new(Mutex::new(
+            FakeVppApiOps {
+                dump_result: Ok(vec![(1, "p6-wan-a/1".to_string())]),
+                ..Default::default()
+            }
+            .with_dump_script(vec![
+                Ok(Vec::new()),
+                Ok(vec![(1, "p6-wan-a/1".to_string())]),
+            ]),
+        ));
+        let mut cfg = af_xdp_cfg(dir.path(), &["p6-wan-a"]);
+        cfg.interface_ready_budget = std::time::Duration::from_secs(5);
+        let mut target = make_target_with_cfg(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(F53Ops(ops.clone())),
+            DataPlane::VppAfXdp,
+            cfg,
+        );
+        let plan = f53_plan(DataPlane::VppAfXdp, &[("p6-wan-a/1", false)]);
+        let err = target.apply_full(&plan).unwrap_err();
+        assert!(err.contains("finding F23"), "{err}");
+        assert_eq!(f53_dump_count(&ops), 2);
+        assert_eq!(runner.calls_matching("ip -details link show"), 1);
+
+        // The converse: the interface never appears,
+        // so readiness expires and the F23 check is
+        // never reached -- an interface VPP has not
+        // created yet has no attachment to judge.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner::default();
+        let ops = Arc::new(Mutex::new(FakeVppApiOps::default()));
+        let mut target = make_target_with_cfg(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(F53Ops(ops.clone())),
+            DataPlane::VppAfXdp,
+            af_xdp_cfg(dir.path(), &["p6-wan-a"]),
+        );
+        let err = target.apply_full(&plan).unwrap_err();
+        assert!(err.contains("finding F53"), "{err}");
+        assert_eq!(runner.calls_matching("ip -details link show"), 0);
+        assert_eq!(runner.calls_matching("set interface state"), 0);
+    }
+
     // -- F21: linux-cp lcp-sync re-assert --
 
     #[test]
@@ -14829,10 +15357,13 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
         let err = target.apply_full(&af_packet_plan()).unwrap_err();
         assert!(err.contains("tc qdisc show dev eth1"), "{err}");
 
-        // The af-packet interface is missing from VPP.
+        // The af-packet interface is missing from VPP:
+        // the sw dump carries the resolved name (so
+        // the F53 readiness pre-flight passes) but
+        // af_packet_dump has no row for the netdev.
         let dir = tempfile::tempdir().unwrap();
         let ops = FakeVppApiOps {
-            dump_result: Ok(vec![]),
+            dump_result: Ok(vec![(3, "host-eth1".to_string())]),
             af_packet_result: Ok(vec![]),
             ..Default::default()
         };

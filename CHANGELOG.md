@@ -996,6 +996,35 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **First apply after a VPP restart waits for the
+  interfaces to exist** (agent, patch 168, open item
+  ED-02; finding F53): the VPP binary-API socket
+  answers before the startup-config exec creates the
+  AF-XDP interfaces (a ~7s window measured against
+  the pinned VPP), so a first apply/restore racing a
+  VPP restart programmed against interfaces that did
+  not exist yet -- the `set interface ...` lines
+  silently no-opped as unknown-interface and
+  `lcp create` hard-failed as unknown input behind a
+  502. The agent now runs an interface-readiness
+  pre-flight at the head of every VPP-plane apply,
+  after the F18 link-up re-assert and before the F23
+  attachment check: every non-kernel-owned physical
+  interface the resulting plan names by a resolved
+  VPP name (placeholder names excluded) must appear
+  in a live `sw_interface_dump`, polled within a 30s
+  budget at 500ms intervals (the F44 bounded-wait
+  shape; each poll rides the F51 transparent
+  reconnect, and a dump error is not-ready, not
+  fatal). Waiting is logged once; exhausting the
+  budget fails by name with nothing applied, listing
+  the missing interfaces, the budget and the last
+  dump error. Kernel/cradle plans, tunnel-only plans
+  and kernel-owned devices never wait. Verified by
+  scripted-dump agent tests (race converges, dump
+  error then ready, never-appears named failure with
+  nothing applied, no-wait shapes, F23 order); live
+  re-verify pending.
 - **Multilink link DPO no longer blackholes when the
   next hop resolves after link add** (fwabf plugin,
   patch 167, open item ED-02; finding F52, observed in

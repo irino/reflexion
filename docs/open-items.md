@@ -2521,6 +2521,38 @@ closes, count stays 21 parents.
   F23 recovery sequence) and see the first apply
   succeed with traffic restored. No pass is recorded
   here and the open count stays 21.
+- Finding F53 (2026-12-22): the VPP binary-API
+  socket answers before the startup-config exec
+  creates the AF-XDP interfaces (a ~7s window
+  measured against the pinned VPP), so a first
+  apply/restore racing a VPP restart programmed
+  against interfaces that did not exist yet: the
+  `set interface ...` lines silently no-opped as
+  unknown-interface and `lcp create` hard-failed as
+  unknown input behind a 502, over a half-programmed
+  plan. Fixed in code (patch 168), live re-verify
+  pending, following the F44 bounded-preflight
+  precedent: an interface-readiness pre-flight at
+  the head of every VPP-plane apply, after the F18
+  link-up re-assert and before the F23 attachment
+  check, polls `sw_interface_dump` (each poll rides
+  the F51 transparent reconnect; a dump error is
+  not-ready with the last error remembered) until
+  every non-kernel-owned physical interface the
+  resulting plan names by a resolved VPP name
+  (placeholder names excluded) is present, within
+  a 30s budget at 500ms intervals, logging the wait
+  once.
+  Exhausting the budget fails by name with nothing
+  applied, listing the missing interfaces, the
+  budget, the last dump error and the remedy.
+  Kernel/cradle plans, tunnel-only plans and
+  kernel-owned devices never wait and never dump.
+  Verified by scripted-dump agent tests (race
+  converges, dump error then ready, never-appears
+  named failure with nothing applied, no-wait
+  shapes, F23 order). No pass is recorded here and
+  the open count stays 21.
 - Finding F52 (Phase 6 tranche 20, 2026-12-22): the
   multilink legs matched and counted but no steered
   packet egressed either WAN. Mechanism, proven by a
