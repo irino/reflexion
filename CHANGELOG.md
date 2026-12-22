@@ -55,6 +55,37 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Changed
 
+- **Phase 6 tranche 20 results reflected** (patch 170,
+  open item ED-02): documentation only. The register, the
+  compatibility matrix and the Phase 6 runbook (EN+JA)
+  record tranche 20 (2026-12-22, single-VM netns variant)
+  exactly as judged, with no upgrades. P6-13b kernel PASS:
+  the F50 certificate identity fix (patch 164) confirmed
+  live -- mirrored CN= identities, both ends
+  ESTABLISHED/INSTALLED, bidirectional tunnel ping/iperf,
+  ESP counters rising, secrecy re-confirmed, clean
+  retract -- closing ED-02a.1's single-VM remainder;
+  ED-02a.1 stays partial on VPP-to-VPP certificate
+  negotiation and full redistribution proof (multi-VM),
+  with the kernel-to-VPP certificate limitation standing.
+  The AF-XDP multilink core legs FAILed as F52: counters
+  and label hits moved in priority/swap order but steered
+  traffic blackholed out of neither WAN and carrier-down
+  failover was absent, while plain DIA was healthy
+  (`wanNatEnabled=false` reverse reachability confirmed
+  there) and retract restored traffic; ED-02b.2/ML-01a do
+  not pass. The VPP-restart leg was PARTIAL: F51's broken
+  pipe gone (first apply reconnected and reached CLI
+  execution), the patch-159 dump-reconcile re-inject
+  working and the watchdog restore converging in about
+  52 s, but the first apply still 502ing on the F53
+  interface-creation race. F52, F53 and F54 are fixed in
+  code in patches 167-169, live re-verify pending tranche
+  21 -- recorded there, not re-claimed here. The runbook
+  also records the tranche-20 lab interface-map naming
+  mistake (host netdev names in the AF-XDP drop-in instead
+  of VPP interface names) as a caution. No parent closes,
+  count stays 21 parents.
 - **Phase 6 tranche 19 results reflected** (patch 166,
   open item ED-02): documentation only. The register, the
   compatibility matrix and the Phase 6 runbook (EN+JA)

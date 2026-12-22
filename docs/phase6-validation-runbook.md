@@ -520,6 +520,17 @@ Recording rules:
   load-balancing uses both links.
 - **Evidence:** fwabf show output before/after each leg,
   interface counter pairs, iperf3 JSON.
+- **Tranche 20 result (2026-12-22):** P6-08b FAIL (finding
+  F52). The policy installed and the matched/applied counters
+  and label hits moved in priority and swap order, but
+  steered traffic blackholed out of neither WAN (ping 100%
+  loss both directions, iperf unable to connect, nothing
+  captured at the peer); plain DIA without the policy was
+  healthy (incl. `wanNatEnabled=false` reverse reachability)
+  and retract restored traffic. ED-02b.2 / ML-01a do not
+  pass. F52 is fixed in code in patch 167; re-run P6-08b (and
+  P6-09b) in tranche 21 -- counters moving alone is not a
+  pass, egress must be captured at the peer.
 
 ### P6-09 — Multilink failover and quality re-selection
 
@@ -578,6 +589,16 @@ Recording rules:
 - **Evidence:** timestamped ping logs spanning each event,
   counter pairs proving path change, fwabf show captures,
   impairment commands used, measured interruption times.
+- **Tranche 20 result (2026-12-22):** the carrier-down leg of
+  P6-09b FAILed with P6-08b (F52): with WAN-A carrier down,
+  label hits kept rising on the down WAN (+17) and never
+  moved to WAN-B -- no failover, on top of the F52 traffic
+  blackhole. Carrier-down failover is a separate
+  unimplemented design decision recorded under F52 in the
+  register (AF-XDP carrier is not propagated to VPP hardware
+  link state); the patch-167 F52 fix heals resolution
+  changes, not carrier loss, so tranche 21 must record
+  failover behaviour as observed, not assume it.
 
 ### P6-10 — Plugin throughput / mutex observation
 
@@ -776,6 +797,15 @@ re-run, agent `--dataplane kernel`, full sync on plane change
   kernel negotiation re-verify in the single-VM netns scope,
   VPP-to-VPP certificate negotiation and full redistribution
   proof (multi-VM). ED-02a.1 stays partial.
+- **Tranche 20 result (2026-12-22):** P6-13b kernel PASS
+  (F50 confirmed live): rendered `remote.id`
+  `CN=p6-peer-machine`, both ends ESTABLISHED/INSTALLED,
+  bidirectional tunnel ping/iperf, ESP counters rising,
+  idempotent re-apply holding the SA, secrecy re-confirmed,
+  clean retract. ED-02a.1's single-VM remainder is closed;
+  it stays partial on VPP-to-VPP certificate negotiation and
+  full redistribution proof (multi-VM), with the
+  kernel-to-VPP certificate limitation standing.
 
 ## 7. zebra-rs block
 
@@ -1681,9 +1711,20 @@ xdp_dispatcher`, tag captured), and after the VPP
 restart the program reattached and traffic recovered
 -- the first apply after that restart failed on the
 stale API socket (finding F51, fixed in code in
-patch 165; its live re-verify is the first apply
-after a VPP restart under a running agent succeeding).
-Self-recovery remains not implemented by decision. A
+patch 165). Tranche 20 (2026-12-22) re-ran the restart
+leg as PARTIAL: F51's broken pipe did not recur (the
+first apply reconnected and reached CLI execution),
+the patch-159 dump-reconcile re-injected the multilink
+policy in full and the watchdog restore converged in
+about 52 s, but the first apply still returned 502 on
+the F53 interface-creation race (`lcp create` unknown
+input -- the API socket answers before the startup
+config creates the AF-XDP interfaces), and traffic
+stayed blackholed by F52. F52/F53 are fixed in code in
+patches 167/168; tranche 21 re-verifies the first apply
+after a VPP restart under a running agent succeeding
+with traffic restored. Self-recovery remains not
+implemented by decision. A
 run that skipped the ordering rule still proves
 nothing about the data plane.
 
@@ -1711,7 +1752,17 @@ F11) the documented seeding path is
 in the agent unit environment, seeded as manual records
 at startup; inventory auto-seeding never overwrites an
 existing record, so the real NICs being kernel-visible no
-longer clobbers the lab mapping.
+longer clobbers the lab mapping. **Caution (tranche 20 lab
+mistake):** the map values are plane-specific -- on the
+kernel plane they are the host netdev names
+(`p6-lan1`/`p6-wan-a`/`p6-wan-b`), on the AF-XDP plane the
+VPP interface names (`p6-lan1/0`, `p6-wan-a/1`,
+`p6-wan-b/2`). Writing the host names into the AF-XDP
+drop-in made every apply fail 502 (`lcp create p6-wan-a
+... unknown input`); that is a lab configuration error,
+not a product finding -- check the name form against
+`vppctl show interface` before the first apply of each
+plane block.
 
 ### 12.4 CPU guidance (4 vCPU)
 

@@ -415,6 +415,16 @@ Docker の状態を採取し、`SHA256SUMS` で封をして tar 化します。
   を使う。
 - **証拠：** 脚毎前後の fwabf show、インタフェースカウンタペア、
   iperf3 JSON。
+- **第20弾結果（2026-12-22）：** P6-08b は FAIL（発見事項
+  F52）。ポリシー投入は成立し matched/applied カウンタと
+  label hits は priority/swap 順に動きましたが、操舵交通は
+  どちらの WAN からも出ずブラックホール（ping 双方向100%
+  loss、iperf 接続不可、対向捕捉なし）。ポリシー無しの素
+  DIA は正常（wanNatEnabled=false 逆向き到達含む）で、撤回
+  で交通が復旧しました。ED-02b.2／ML-01a は不合格。F52 は
+  パッチ167でコード修正済み。第21弾で P6-08b（と P6-09b）を
+  再実行すること——カウンタ増加だけでは合格ではなく、
+  対向での egress 捕捉が必要です。
 
 ### P6-09 — multilink フェイルオーバと品質再選択
 
@@ -454,6 +464,16 @@ Docker の状態を採取し、`SHA256SUMS` で封をして tar 化します。
 - **証拠：** 各事象を跨ぐタイムスタンプ付き ping ログ、経路変更を
   証明するカウンタペア、fwabf show 採取、使用した劣化コマンド、
   計測中断時間。
+- **第20弾結果（2026-12-22）：** P6-09b のキャリア断脚は
+  P6-08b と共に FAIL（F52）。WAN-A carrier down 中も label
+  hits は断側 WAN に増え続け（+17）WAN-B へ移らず、
+  failover は不成立で、F52 の交通ブラックホールも重なり
+  ました。carrier-down failover は登録簿 F52 に記録した
+  別途未実装の設計判断です（AF-XDP carrier は VPP
+  ハードウェアリンク状態へ伝播しない）。パッチ167の F52
+  修正は解決状態の変化を治すものでキャリア喪失は治さない
+  ため、第21弾では failover 挙動を前提せず観測どおり記録
+  すること。
 
 ### P6-10 — プラグインスループット／Mutex 観測
 
@@ -593,6 +613,14 @@ agent `--dataplane kernel`、プレーン変更時の full sync（ユーザー
   （パッチ164でコード修正済み）。残り：単一VM netns範囲の
   kernel 交渉再検証、VPP⇔VPP 証明書交渉と再配布完全証明
   （多VM）。ED-02a.1 は部分合格のまま。
+- **第20弾結果（2026-12-22）：** P6-13b kernel は PASS
+  （F50 実機解消確認）。描画 remote.id は
+  CN=p6-peer-machine、両端 ESTABLISHED/INSTALLED、トンネル
+  ping/iperf 双方向、ESP カウンタ増加、冪等再 apply で SA
+  維持、秘匿再確認、撤回クリーン。ED-02a.1 の単一VM残件は
+  閉じましたが、VPP⇔VPP 証明書交渉と再配布完全証明
+  （多VM）で部分合格のままで、kernel⇔VPP 証明書制限も
+  存続します。
 
 ## 7. zebra-rs ブロック
 
@@ -1409,9 +1437,18 @@ PASS しました（2026-12-21）：稼働中 VPP 下で p6-wan-a を
 （健康形 `prog/xdp xdp_dispatcher`、tag 捕捉済み）、VPP
 再起動後にプログラムが再付着して交通が復旧しました
 ——その再起動直後の初回 apply は古い API ソケットで
-失敗しました（発見事項 F51、パッチ165でコード修正済み。
-実機再検証は稼働中 agent 下の VPP 再起動後の初回 apply
-成功）。自己回復は決定により未実装のままです。順序規則を
+失敗しました（発見事項 F51、パッチ165でコード修正済み）。
+第20弾（2026-12-22）の再起動脚は PARTIAL でした：F51 の
+broken pipe は再現せず（初回 apply は再接続して CLI 実行
+まで到達）、パッチ159の dump 照合が multilink ポリシーを
+全再投入し watchdog restore は約52秒で収束しましたが、
+初回 apply は F53 のインタフェース作成競合（lcp create
+unknown input——API ソケットが startup config の AF-XDP
+インタフェース作成より先に応答する）で502となり、交通も
+F52 でブラックホールのままでした。F52・F53 はパッチ
+167／168でコード修正済み。第21弾で、稼働中 agent 下の
+VPP 再起動後の初回 apply 成功と交通復旧を再検証します。
+自己回復は決定により未実装のままです。順序規則を
 飛ばした実行がデータプレーンについて何も証明しないことは
 変わりません。
 
@@ -1437,7 +1474,16 @@ agent ユニット環境の
 `REFLEXION_INTERFACE_MAP=<lan-dev-id>=p6-lan1,<wan-a-dev-id>=p6-wan-a,<wan-b-dev-id>=p6-wan-b`
 で、起動時に手動レコードとしてシードされます。インベントリ
 自動シードは既存レコードを上書きしないため、実 NIC が
-カーネル可視でもラボのマッピングは壊れません。
+カーネル可視でもラボのマッピングは壊れません。**注意
+（第20弾のラボ側設定誤り）：** マップの値はプレーン毎に
+異なります——kernel プレーンではホスト netdev 名
+（p6-lan1／p6-wan-a／p6-wan-b）、AF-XDP プレーンでは VPP
+インタフェース名（p6-lan1/0、p6-wan-a/1、p6-wan-b/2）。
+AF-XDP 用 drop-in にホスト名を書くと全 apply が502
+（lcp create p6-wan-a … unknown input）になります。これは
+製品の発見事項ではなくラボ設定誤りです。各プレーンブロック
+の初回 apply 前に、名前形式を vppctl show interface と
+照合してください。
 
 ### 12.4 CPU 指針（4 vCPU）
 

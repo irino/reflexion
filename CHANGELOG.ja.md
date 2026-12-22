@@ -54,6 +54,30 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Changed
 
+- **Phase 6 第20弾結果の反映**（パッチ170、未決事項
+  ED-02）：文書のみ。登録簿・互換マトリクス・Phase 6
+  ランブック（日英）に第20弾（2026-12-22、単一VM netns版）
+  を判定どおり、格上げなしで記録しました。P6-13b kernel
+  は PASS：F50 証明書 identity 修正（パッチ164）を実機確認
+  （鏡像 CN= identity、両端 ESTABLISHED/INSTALLED、トンネル
+  ping/iperf 双方向、ESP カウンタ増加、秘匿再確認、撤回
+  クリーン）し、ED-02a.1 の単一VM残件は閉じました。
+  ED-02a.1 は VPP⇔VPP 証明書交渉と再配布完全証明（多VM）で
+  部分合格のままで、kernel⇔VPP 証明書制限も存続します。
+  AF-XDP multilink 中核脚は F52 で FAIL：カウンタと label
+  hits は priority/swap 順に動きましたが操舵交通はブラック
+  ホールで carrier-down failover も不成立、素 DIA は正常
+  （wanNatEnabled=false 逆向き到達もそこで確認）で撤回により
+  交通復旧。ED-02b.2／ML-01a は不合格。VPP 再起動脚は
+  PARTIAL：F51 の broken pipe は消え（初回 apply は再接続し
+  CLI 実行まで到達）、パッチ159の dump 照合再投入が動作し
+  watchdog restore は約52秒で収束しましたが、初回 apply は
+  F53 インタフェース作成競合で502。F52・F53・F54 はパッチ
+  167〜169でコード修正済み・実機再検証は第21弾待ち——記録は
+  そちらにあり、本反映では再主張しません。ランブックには
+  第20弾のラボ interface-map 命名誤り（AF-XDP drop-in に
+  VPP インタフェース名でなくホスト netdev 名）も注意として
+  記録しました。閉じた親はなく、件数は親21件で不変。
 - **Phase 6 第19弾結果の反映**（パッチ166、未決事項
   ED-02）：文書のみ。登録簿・互換マトリクス・Phase 6
   ランブック（日英）に第19弾の証明書脚と F23 脚

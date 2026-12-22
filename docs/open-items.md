@@ -1526,7 +1526,8 @@ closes, count stays 21 parents.
 - Partially validated (patch 121 reflection of tranches 1-7, patch 128 reflection of
   tranche 8, patch 134 reflection of tranche 9, patch 136 reflection of
   tranche 10, patch 140 reflection of tranche 11, patch 143 reflection of
-  tranche 12 and patch 146 reflection of tranche 13, 2026-12-13 to 2026-12-19,
+  tranche 12, patch 146 reflection of tranche 13, patch 166 reflection of
+  tranche 19 and patch 170 reflection of tranche 20, 2026-12-13 to 2026-12-22,
   single-VM netns variant: clients/peer as namespaces in the maintainer's VirtualBox VM,
   virtio/veth medium, management workflow throughout). The legs actually run and their final
   verdicts are recorded per sub-entry below and in the tranche summary at the end of this
@@ -1544,11 +1545,13 @@ closes, count stays 21 parents.
     P6-07c passing
     (below); the IKEv2 legs ran in tranches 11-13 (P6-13a FAIL F40 in tranche 11,
     PASS in tranche 12; P6-13e FAIL F39, then F42, then F44/F45 in tranche 13;
-    P6-13b ran in tranche 19 as PARTIAL, below); P6-07b then PASSed in tranche 14 (F43 fix
+    P6-13b ran in tranche 19 as PARTIAL and its kernel form PASSed in
+    tranche 20, below); P6-07b then PASSed in tranche 14 (F43 fix
     confirmed live, patch 148 reflection) and P6-13e PASSed in tranche 15
     (F45 fix confirmed live, patch 149 reflection), so ED-02a.2 has no
-    remaining legs in the single-VM netns scope, while ED-02a.1 remains
-    partial on P6-13b alone and ED-02a as a whole stays open on the
+    remaining legs in the single-VM netns scope and ED-02a.1's
+    single-VM remainder is closed, while ED-02a.1 remains partial on
+    the multi-VM certificate legs below and ED-02a as a whole stays open on the
     .3/.4/.5 variants. Each variant requires the
     full topical set in that variant's form: forwarding, NAT (masquerade), firewall deny/restore,
     IPv6 forwarding, tunnels, LAN-NAT 1:1, QoS form, IKEv2 form (see runbook P6-03–P6-07,
@@ -1598,7 +1601,19 @@ closes, count stays 21 parents.
       VPP form presented fqdn <machineId> locally and the
       qualified remote id, with no CERT payload, so a strongSwan
       peer could not trust it; VPP-to-VPP was unproven. F50 is
-      fixed in code (patch 164), live re-verify pending:
+      fixed in code (patch 164) and confirmed live in tranche 20
+      (2026-12-22): P6-13b kernel PASS -- the rendered
+      `remote.id` was `CN=p6-peer-machine`, both ends
+      ESTABLISHED/INSTALLED with mirrored CN= identities,
+      bidirectional tunnel ping 3/3, iperf ~211/217 Mbit/s, ESP
+      counters rising from zero, idempotent re-apply holding the
+      SA, secrecy re-confirmed (key 0600 on-device only, no
+      private key in the plan, backend storing only
+      certificate/expireTime/jobQueued), and a clean retract
+      (SA, rendered config, remote certificate and tunnel device
+      gone; charon's lingering connection definition is the
+      known ED-10 swanctl no-unload limitation, not a new
+      defect). The identity rendering is:
       strongSwan remote.id renders CN=<remote-device-id> in
       certificate mode (local.id stays absent, PSK unchanged),
       and VPP renders BOTH ids tunnel-qualified fqdn
@@ -1614,12 +1629,12 @@ closes, count stays 21 parents.
       negotiate (qualified FQDN without CERT payload versus
       CN=<machineId> expectation, both directions); that
       combination has no original form and awaits a maintainer
-      decision if required. Remaining live legs: P6-13b kernel
-      negotiation re-verify in the single-VM netns scope,
-      VPP-to-VPP certificate negotiation (multi-VM), and full
-      redistribution proof under both-ends management
-      (ED-02a.5), so ED-02a.1 stays partial, 21 parents
-      unchanged. The AF-XDP form of the same leg was also
+      decision if required. ED-02a.1's single-VM remainder is
+      therefore closed; it stays partial on the remaining
+      multi-VM legs -- VPP-to-VPP certificate negotiation and
+      full redistribution proof under both-ends management
+      (ED-02a.5) -- with the kernel-to-VPP certificate
+      limitation above standing, 21 parents unchanged. The AF-XDP form of the same leg was also
       PARTIAL in tranche 19: local-key first load and
       re-set, signed IKE_AUTH reaching the peer, and a
       clean retract (no profile/SA/GRE residue, remote
@@ -1628,7 +1643,9 @@ closes, count stays 21 parents.
       identity form, and VPP-to-VPP remains unproven
       (multi-VM). The optional `wanNatEnabled=false`
       confirmation leg was not run in tranche 19 (time
-      allocation; not a pass condition). Observation, no
+      allocation; not a pass condition) and was confirmed in
+      tranche 20 in the plain-DIA control configuration
+      (reverse-initiated ping reachable with NAT off). Observation, no
       defect number: the first DIA apply after the plane
       switch timed out twice (HTTP 502, device did not
       respond in time) while the interface/profile had in
@@ -1708,12 +1725,41 @@ closes, count stays 21 parents.
       quality re-selection, carrier-down failover, IPv6 steering, ECMP form, and the
       tunnel-link egress question (kernel tunnel device is not an eBPF port). Required
       since ED-08a/b are implemented; previously N/A while no steering form existed.
+    - Tranche 20 (2026-12-22, single-VM netns scope) ran the AF-XDP
+      multilink core legs as FAIL (finding F52 below): the policy
+      installed (apply 200, fwabf policy/label present) and the
+      matched/applied counters and label hits moved in priority
+      and swap order, but steered traffic blackholed -- ping 100%
+      loss both directions in priority, swap, carrier-down/up and
+      after idempotent re-apply, iperf unable to connect, nothing
+      captured on either WAN or the LAN at the peer, no error-drop
+      increase, only `ip4-arp` "ARP requests resolved" +1 per
+      ping. Carrier-down failover was absent: hits kept rising on
+      the down WAN (+17) and never moved to the other. The plain
+      DIA control (both WANs, NAT off, no policy) was healthy
+      (ping both directions, iperf3 -P8 333 Mbit/s, and the
+      `wanNatEnabled=false` reverse-initiated reachability
+      confirmed there), and retracting the policy restored
+      traffic. ED-02b.2 / ML-01a do not pass; F52 is fixed in
+      code in patch 167, live re-verify pending tranche 21, and
+      carrier-down failover remains a separate unimplemented
+      design decision recorded under F52. The VPP-restart leg in
+      the same tranche was PARTIAL (finding F53 below).
     - Dump-reconcile note (patch 159): multilink convergence after a VPP restart
       under a running agent is implemented (dump-verified invalidation and full
       re-inject; design `docs/edge/phase5/phase5-multilink-dump-reconcile.md`).
-      Live re-validation is pending tranche 19 with the P6-08b/c traffic legs
-      (restart leg: apply without agent restart, counters move, re-apply
-      idempotent). No ED-02b sub-entry passes on this; ED-02b stays open.
+      It worked live in tranche 20: after the restart the agent
+      journal recorded the recorded state not matching the fwabf
+      dump, invalidated it and re-injected the policy in full
+      (counters moving again), and the watchdog restore converged
+      to "saved plan restored (full sync)" about 52 s after the
+      restart, through the F53 lcp race and an F44 retry. The leg
+      is PARTIAL, not a pass: the first apply after the restart
+      still returned 502 on the F53 interface-creation race, and
+      traffic stayed blackholed by F52. F53 is fixed in code in
+      patch 168; live re-verify of the restart leg (first apply
+      succeeding, traffic restored) is pending tranche 21. No
+      ED-02b sub-entry passes on this; ED-02b stays open.
   - ED-02c DPDK PMD binding: `dpdk_mode=vm-nic` (vfio-pci whitelist). The previous wording
     ("on a real/VM NIC") let either medium close it.
     - ED-02c.1 binding on VM (virtio) NICs, surviving reboot. **Partial** (P6-02a, tranche 2,
@@ -2318,9 +2364,14 @@ closes, count stays 21 parents.
   hysteresis-only feed (unconditional re-feed every
   60 ticks) and recorded cradle-steering-loop /
   application install-skip instances with severity.
-  Live re-validation pending tranche 19 (VPP restart
-  under a running agent with the P6-08b/c multilink
-  legs); no pass claimed, count stays 21 parents.
+  Live re-validation ran in tranche 20 as PARTIAL:
+  the dump-reconcile re-injected in full after a VPP
+  restart under a running agent and the watchdog
+  restore converged in about 52 s, but the first
+  apply 502ed on F53 and traffic stayed blackholed
+  by F52 (both fixed in code in patches 167/168,
+  re-verify pending tranche 21); no pass claimed,
+  count stays 21 parents.
   Original finding: multilink convergence diffs
   against persisted recorded state (links,
   policies, attachments, label registry, policy
@@ -2519,8 +2570,17 @@ closes, count stays 21 parents.
   not retried, classification exactness). Remaining
   live leg: restart VPP under a running agent (the
   F23 recovery sequence) and see the first apply
-  succeed with traffic restored. No pass is recorded
-  here and the open count stays 21.
+  succeed with traffic restored. Tranche 20
+  (2026-12-22) ran that leg as PARTIAL: the broken
+  pipe did not recur -- the first apply reconnected
+  and reached CLI execution, so the F51 mechanism is
+  confirmed gone live -- but the apply itself still
+  returned 502 on the separate F53 interface-creation
+  race (`lcp create` unknown input), so the
+  first-apply-succeeds criterion is not yet met.
+  F53 is fixed in code in patch 168; the confirming
+  re-verify is pending tranche 21. No pass is
+  recorded here and the open count stays 21.
 - Finding F54 (2026-12-22): the backend generic
   delete had no reference check, so deleting a path
   label that device interfaces, active tunnels or ML
@@ -2532,7 +2592,7 @@ closes, count stays 21 parents.
   type change in PUT) while in use, answering 400
   `Path label is used by N devices, N tunnels, N
   policies` with zero terms omitted. Fixed in code
-  (patch 169), live re-verify pending:
+  (patch 169), live re-verify pending tranche 21:
   `guard_delete` runs before the generic delete,
   organization-scoped, matching path labels by id and
   name (interfaces carry ids, ML links carry names;
@@ -2580,7 +2640,7 @@ closes, count stays 21 parents.
   unknown-interface and `lcp create` hard-failed as
   unknown input behind a 502, over a half-programmed
   plan. Fixed in code (patch 168), live re-verify
-  pending, following the F44 bounded-preflight
+  pending tranche 21, following the F44 bounded-preflight
   precedent: an interface-readiness pre-flight at
   the head of every VPP-plane apply, after the F18
   link-up re-assert and before the F23 attachment
@@ -3146,6 +3206,13 @@ closes, count stays 21 parents.
   enforcement direction, tunnel-loopback traffic, quality-driven re-selection, carrier-down failover.
   Control plane, CLI, binary-API round-trip, full-sync/no-op/revoke cycles were all verified live
   against extracted VPP 26.06 and pinned 27.02 in the sandbox — with all counters at 0.
+  Tranche 20 (2026-12-22, single-VM netns scope) ran the AF-XDP
+  core legs as FAIL (F52): counters and label hits moved in
+  priority/swap order, but steered traffic blackholed out of
+  neither WAN and carrier-down failover was absent, while plain
+  DIA without the policy was healthy and retract restored
+  traffic. ML-01a does not pass; F52 is fixed in code in patch
+  167, live re-verify pending tranche 21.
 - Evidence: PLAN D3 note ("traffic injection is blocked in this sandbox… leftovers handed to real hardware"), D4/D5 notes ("all that remains is the real-traffic verification on the user's VM, shared with the main body of D4 (including counter movement and quality-driven re-selection)"); `edge/vpp-plugin-multilink/README.md` (~108–114); multilink design status header (said "D5 open" until patch 22 corrected it).
 - Why deferred: Traffic injection is impossible in the sandbox (see ED-02b).
 - Unblocks: ED-02 VM setup with two interfaces/links and a traffic generator or peer. Runbook: [phase6-validation-runbook.md](phase6-validation-runbook.md) P6-08/P6-09. The single-VM netns variant (runbook section 12) supplies both links and the peer inside the existing VM and unblocks the quality re-selection leg via `tc netem` (no impairment VM); forwarding/counters/failover/quality can pass ML-01a there on the vpp-af-xdp plane; ML-01 itself stays open until ML-01b (DPDK) and ML-01c (managed both ends) pass, and performance remains ML-04/hardware.
@@ -3172,9 +3239,14 @@ closes, count stays 21 parents.
   dump-reconcile re-inject (option (i); design
   `docs/edge/phase5/phase5-multilink-dump-reconcile.md`),
   including the quality-monitor periodic re-feed from
-  the same-shape audit. Live re-validation pending
-  tranche 19 (P6-08b/c traffic legs plus the restart
-  leg); ML-01/ML-01a do not pass on this and the count
+  the same-shape audit. It worked live in tranche 20
+  (dump mismatch journalled, state invalidated, policy
+  re-injected in full, watchdog restore converged in
+  about 52 s), but that restart leg was PARTIAL: the
+  first apply still 502ed on the F53 race and traffic
+  stayed blackholed by F52. F52/F53 are fixed in code
+  in patches 167/168, live re-verify pending tranche
+  21; ML-01/ML-01a do not pass on this and the count
   stays 21 parents.
 - Confidence: high.
 
