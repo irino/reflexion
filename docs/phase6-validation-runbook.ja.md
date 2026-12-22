@@ -425,6 +425,18 @@ Docker の状態を採取し、`SHA256SUMS` で封をして tar 化します。
   パッチ167でコード修正済み。第21弾で P6-08b（と P6-09b）を
   再実行すること——カウンタ増加だけでは合格ではなく、
   対向での egress 捕捉が必要です。
+- **第21弾結果（2026-12-22）：** multilink AF-XDP 中核
+  再検証は PASS（F52 脚条件：neighbor 未解決からの
+  ml-on で再 apply なし、ping 双方向、priority/swap の
+  label hits と対向捕捉 egress は選択 WAN 4/4・他方0、
+  iperf 約315/364 Mbit/s、adjacency 解決かつ ip4-arp
+  「ARP requests resolved」シグネチャなし、ml-off 撤回と
+  DIA 復旧）。F54 参照中 label 削除拒否も併せて PASS
+  （DELETE 400 名指し、文書残存、apply・交通維持、
+  順序付き撤去クリーン）。これは中核脚条件の合格のみで、
+  ED-02b.2／ML-01a 閉鎖は主張しません——P6-09b carrier
+  timed 脚、品質再選択、IPv6、override、load-balancing、
+  kernel 脚が残ります。
 
 ### P6-09 — multilink フェイルオーバと品質再選択
 
@@ -474,6 +486,15 @@ Docker の状態を採取し、`SHA256SUMS` で封をして tar 化します。
   修正は解決状態の変化を治すものでキャリア喪失は治さない
   ため、第21弾では failover 挙動を前提せず観測どおり記録
   すること。
+- **第21弾結果（2026-12-22）：** carrier-down は観測のみ
+  （合否脚ではない）：priority 成立中に WAN-A carrier
+  down で ping 10/10 loss、label hits は断側 WAN に
+  +17 増え続け移らず、carrier up で即復旧——当時の実装
+  どおり failover 不成立。パッチ172〜173でホスト carrier
+  feed を実装済み（2026-12-23本人決定 (a)）。第22弾で
+  手順1を timed 脚として実行します（ping -D -i 0.2 で
+  中断時間計測、failback 記録）。品質・IPv6・override
+  脚は第21弾では未実施です。
 
 ### P6-10 — プラグインスループット／Mutex 観測
 
@@ -1448,6 +1469,16 @@ unknown input——API ソケットが startup config の AF-XDP
 F52 でブラックホールのままでした。F52・F53 はパッチ
 167／168でコード修正済み。第21弾で、稼働中 agent 下の
 VPP 再起動後の初回 apply 成功と交通復旧を再検証します。
+第21弾結果（2026-12-22）：新規発見事項 F55 で PARTIAL
+——F51/F53 機構は消え（再接続、インタフェース作成待ち
+preflight、dump 照合再投入が全て動作）、watchdog
+restore は約38秒で収束し交通も戻りましたが、初回 apply
+（と診断再試行、2/2）は backend 固定10秒デバイス job
+タイムアウトで HTTP 502 となり、configVersion が進まず
+収束した apply が失敗として記録されました。F55 は
+パッチ171でコード修正済み（原典 jobTimeout 180秒／
+directMessageTimeout 15秒、呼び出し箇所毎に分類）。
+第22弾で初回 apply 成功と version 前進を再検証します。
 自己回復は決定により未実装のままです。順序規則を
 飛ばした実行がデータプレーンについて何も証明しないことは
 変わりません。

@@ -1743,7 +1743,17 @@ closes, count stays 21 parents.
       traffic. ED-02b.2 / ML-01a do not pass; F52 is fixed in
       code in patch 167, live re-verify pending tranche 21, and
       carrier-down failover remains a separate unimplemented
-      design decision recorded under F52. The VPP-restart leg in
+      design decision recorded under F52. Tranche 21
+      (2026-12-22) PASSed the core re-verify (F52 confirmed
+      fixed live: neighbor-unresolved ml-on, bidirectional
+      traffic, priority/swap peer-captured egress, clean
+      retract; F54 deletion refusal PASS alongside) with
+      carrier-down observation only (failover absent
+      pre-patches-172/173, host-carrier feed implemented
+      there, timed leg pending tranche 22); ED-02b.2 /
+      ML-01a closure is not claimed (carrier timed,
+      quality/IPv6/override/load-balancing, kernel legs
+      remain). The VPP-restart leg in
       the same tranche was PARTIAL (finding F53 below).
     - Dump-reconcile note (patch 159): multilink convergence after a VPP restart
       under a running agent is implemented (dump-verified invalidation and full
@@ -1760,6 +1770,11 @@ closes, count stays 21 parents.
       patch 168; live re-verify of the restart leg (first apply
       succeeding, traffic restored) is pending tranche 21. No
       ED-02b sub-entry passes on this; ED-02b stays open.
+      Tranche 21 ran it as PARTIAL on new finding F55:
+      F51/F53 gone, watchdog converged in about 38 s with
+      traffic restored, first apply 502ed at the backend
+      10 s job timeout (fixed in code in patch 171,
+      re-verify pending tranche 22).
   - ED-02c DPDK PMD binding: `dpdk_mode=vm-nic` (vfio-pci whitelist). The previous wording
     ("on a real/VM NIC") let either medium close it.
     - ED-02c.1 binding on VM (virtio) NICs, surviving reboot. **Partial** (P6-02a, tranche 2,
@@ -2371,7 +2386,11 @@ closes, count stays 21 parents.
   apply 502ed on F53 and traffic stayed blackholed
   by F52 (both fixed in code in patches 167/168,
   re-verify pending tranche 21); no pass claimed,
-  count stays 21 parents.
+  count stays 21 parents. Tranche 21 confirmed the
+  re-inject/restore live (converged in about 38 s,
+  multilink traffic restored) with the first apply
+  still 502ing as F55 (patch 171, re-verify tranche
+  22).
   Original finding: multilink convergence diffs
   against persisted recorded state (links,
   policies, attachments, label registry, policy
@@ -2580,7 +2599,9 @@ closes, count stays 21 parents.
   first-apply-succeeds criterion is not yet met.
   F53 is fixed in code in patch 168; the confirming
   re-verify is pending tranche 21. No pass is
-  recorded here and the open count stays 21.
+  recorded here and the open count stays 21. Tranche
+  21 confirmed F51/F53 gone live; the leg stayed
+  PARTIAL on F55 (below).
 - Finding F55 (Phase 6 tranche 21, 2026-12-22): the
   first apply after a VPP restart answered HTTP 502
   `device did not respond in time` at 10.7 s, twice
@@ -2642,7 +2663,9 @@ closes, count stays 21 parents.
   type change in PUT) while in use, answering 400
   `Path label is used by N devices, N tunnels, N
   policies` with zero terms omitted. Fixed in code
-  (patch 169), live re-verify pending tranche 21:
+  (patch 169), live re-verify pending tranche 21
+  (PASSed there: DELETE 400 by name, document intact,
+  apply/traffic maintained, ordered teardown clean):
   `guard_delete` runs before the generic delete,
   organization-scoped, matching path labels by id and
   name (interfaces carry ids, ML links carry names;
@@ -2690,7 +2713,9 @@ closes, count stays 21 parents.
   unknown-interface and `lcp create` hard-failed as
   unknown input behind a 502, over a half-programmed
   plan. Fixed in code (patch 168), live re-verify
-  pending tranche 21, following the F44 bounded-preflight
+  pending tranche 21 (confirmed there: preflight waited,
+  no lcp unknown-input; the leg stayed PARTIAL on F55),
+  following the F44 bounded-preflight
   precedent: an interface-readiness pre-flight at
   the head of every VPP-plane apply, after the F18
   link-up re-assert and before the F23 attachment
@@ -2733,7 +2758,9 @@ closes, count stays 21 parents.
   egressed correctly in priority and swap order (also
   with the classification ACL), which is why the defect
   is ordering-dependent. Fixed in code (patch 167), live
-  re-verify pending tranche 21: the shim registers a
+  re-verify pending tranche 21 (PASSed there, core leg
+  conditions in full; ED-02b.2 closure not claimed):
+  the shim registers a
   `reflexion-fwabf-link` FIB node type
   (`fib_node_register_new_type`, exported by both pinned
   VPPs 26.06 and 27.02 - headers and libvnet symbol
@@ -3262,7 +3289,11 @@ closes, count stays 21 parents.
   neither WAN and carrier-down failover was absent, while plain
   DIA without the policy was healthy and retract restored
   traffic. ML-01a does not pass; F52 is fixed in code in patch
-  167, live re-verify pending tranche 21.
+  167, live re-verify pending tranche 21. Tranche 21
+  PASSed the core re-verify (F52 confirmed fixed live);
+  ML-01a still does not pass (carrier timed leg pending
+  tranche 22 after patches 172-173, quality/IPv6/
+  override/load-balancing and kernel legs remain).
 - Evidence: PLAN D3 note ("traffic injection is blocked in this sandbox… leftovers handed to real hardware"), D4/D5 notes ("all that remains is the real-traffic verification on the user's VM, shared with the main body of D4 (including counter movement and quality-driven re-selection)"); `edge/vpp-plugin-multilink/README.md` (~108–114); multilink design status header (said "D5 open" until patch 22 corrected it).
 - Why deferred: Traffic injection is impossible in the sandbox (see ED-02b).
 - Unblocks: ED-02 VM setup with two interfaces/links and a traffic generator or peer. Runbook: [phase6-validation-runbook.md](phase6-validation-runbook.md) P6-08/P6-09. The single-VM netns variant (runbook section 12) supplies both links and the peer inside the existing VM and unblocks the quality re-selection leg via `tc netem` (no impairment VM); forwarding/counters/failover/quality can pass ML-01a there on the vpp-af-xdp plane; ML-01 itself stays open until ML-01b (DPDK) and ML-01c (managed both ends) pass, and performance remains ML-04/hardware.

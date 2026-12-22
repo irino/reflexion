@@ -54,6 +54,29 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Changed
 
+- **Phase 6 第21弾結果の反映**（パッチ174、未決事項
+  ED-02）：文書のみ。登録簿・互換マトリクス・Phase 6
+  ランブック（日英）に第21弾（2026-12-22、単一VM
+  netns版）を判定どおり、格上げなしで記録しました。
+  AF-XDP multilink 中核再検証は PASS：F52 修正
+  （パッチ167）を実機確認（neighbor 未解決からの
+  ml-on で再 apply なし、ping 双方向、priority/swap
+  の label hits と対向捕捉 egress、iperf 約
+  315/364 Mbit/s、ip4-arp resolved シグネチャなし、
+  撤回と DIA 復旧クリーン）。F54 参照中 label 削除
+  拒否（パッチ169）も実機 PASS。carrier-down は観測
+  のみで、パッチ172〜173前は failover 不成立（hits
+  は断側に増え続け、carrier up で即復旧）。timed 脚
+  は第22弾待ちです。VPP 再起動脚は新規発見事項
+  F55 で PARTIAL：F51/F53 機構は消え watchdog
+  restore は約38秒で収束し交通も戻りましたが、初回
+  apply は backend 固定10秒 job タイムアウトで502
+  （2/2）となり configVersion が進みませんでした。
+  F55 はパッチ171でコード修正済み・実機再検証は
+  第22弾待ちです。ED-02b.2／ML-01a 閉鎖は主張
+  しません（carrier timed 脚、品質／IPv6／
+  override／load-balancing、kernel 脚が残ります）。
+  閉じた親はなく親21件不変です。
 - **Phase 6 第20弾結果の反映**（パッチ170、未決事項
   ED-02）：文書のみ。登録簿・互換マトリクス・Phase 6
   ランブック（日英）に第20弾（2026-12-22、単一VM netns版）

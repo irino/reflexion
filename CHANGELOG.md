@@ -55,6 +55,32 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Changed
 
+- **Phase 6 tranche 21 results reflected** (patch 174,
+  open item ED-02): documentation only. The register,
+  the compatibility matrix and the Phase 6 runbook
+  (EN+JA) record tranche 21 (2026-12-22, single-VM
+  netns variant) exactly as judged, with no upgrades.
+  The AF-XDP multilink core re-verify PASSed: the F52
+  fix (patch 167) confirmed live -- neighbor-unresolved
+  ml-on without re-apply, bidirectional ping, priority/
+  swap label hits and peer-captured egress, iperf
+  about 315/364 Mbit/s, no ip4-arp resolved-counter
+  signature, clean retract with DIA recovery; the F54
+  referenced-label deletion refusal (patch 169) also
+  PASSed live. Carrier-down was observation only:
+  failover absent pre-patches-172/173 (hits kept
+  rising on the down WAN, immediate recovery on
+  carrier up), the timed leg now pending tranche 22.
+  The VPP-restart leg was PARTIAL as new finding F55:
+  F51/F53 mechanisms gone and watchdog restore
+  converged in about 38 s with traffic restored, but
+  the first apply 502ed at the backend's fixed 10 s
+  job timeout (2/2) and configVersion never advanced;
+  F55 is fixed in code in patch 171, live re-verify
+  pending tranche 22. ED-02b.2/ML-01a closure is not
+  claimed: the carrier timed leg, quality/IPv6/
+  override/load-balancing topics and the kernel leg
+  remain. No parent closes, count stays 21 parents.
 - **Phase 6 tranche 20 results reflected** (patch 170,
   open item ED-02): documentation only. The register, the
   compatibility matrix and the Phase 6 runbook (EN+JA)

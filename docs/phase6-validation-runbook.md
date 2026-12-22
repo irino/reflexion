@@ -531,6 +531,20 @@ Recording rules:
   pass. F52 is fixed in code in patch 167; re-run P6-08b (and
   P6-09b) in tranche 21 -- counters moving alone is not a
   pass, egress must be captured at the peer.
+- **Tranche 21 result (2026-12-22):** the multilink
+  AF-XDP core re-verify PASSed (the F52 leg conditions:
+  neighbor-unresolved ml-on with no re-apply, bidirectional
+  ping, priority/swap label hits and peer-captured egress
+  4/4 on the selected WAN and 0 on the other, iperf about
+  315/364 Mbit/s, adjacency resolved with no ip4-arp
+  "ARP requests resolved" signature, ml-off retract with
+  DIA recovery). The F54 referenced-label deletion refusal
+  PASSed alongside (DELETE 400 by name, document intact,
+  apply and traffic maintained, ordered teardown clean).
+  This passes the core leg conditions only: ED-02b.2 /
+  ML-01a closure is not claimed -- P6-09b's carrier timed
+  leg, quality re-selection, IPv6, overrides and
+  load-balancing, and the kernel leg, remain.
 
 ### P6-09 — Multilink failover and quality re-selection
 
@@ -599,6 +613,17 @@ Recording rules:
   link state); the patch-167 F52 fix heals resolution
   changes, not carrier loss, so tranche 21 must record
   failover behaviour as observed, not assume it.
+- **Tranche 21 result (2026-12-22):** carrier-down was
+  observation only (not a pass/fail leg): with priority
+  established and WAN-A carrier down, ping lost 10/10,
+  label hits kept rising on the down WAN (+17) and never
+  moved, and carrier up restored traffic immediately --
+  failover absent as implemented then. Patches 172-173
+  implement the host-carrier feed (maintainer decision
+  2026-12-23, option (a)); tranche 22 runs procedure 1
+  as the timed leg (ping -D -i 0.2 interruption
+  measurement, failback recorded). Quality, IPv6 and
+  override legs were not run in tranche 21.
 
 ### P6-10 — Plugin throughput / mutex observation
 
@@ -1723,7 +1748,18 @@ config creates the AF-XDP interfaces), and traffic
 stayed blackholed by F52. F52/F53 are fixed in code in
 patches 167/168; tranche 21 re-verifies the first apply
 after a VPP restart under a running agent succeeding
-with traffic restored. Self-recovery remains not
+with traffic restored. Tranche 21 result (2026-12-22):
+PARTIAL as new finding F55 -- F51/F53 mechanisms gone
+(reconnect, interface-readiness preflight, dump-reconcile
+re-inject all worked) and watchdog restore converged in
+about 38 s with traffic restored, but the first apply
+(and a diagnostic retry, 2/2) answered HTTP 502 at the
+backend's fixed 10 s device-job timeout, so
+configVersion never advanced and the converged apply
+was recorded as failed. F55 is fixed in code in patch
+171 (original jobTimeout 180 s / directMessageTimeout
+15 s, classified per call site); tranche 22 re-verifies
+the first apply succeeding with its version advancing. Self-recovery remains not
 implemented by decision. A
 run that skipped the ordering rule still proves
 nothing about the data plane.
