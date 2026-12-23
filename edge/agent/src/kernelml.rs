@@ -696,6 +696,11 @@ impl SteeringEngine {
                 if let Some(&(loss, delay, jitter)) = quality.get(&link.if_name) {
                     core.set_quality(
                         if_index,
+                        if link_is_v6(link) {
+                            ml_core::Family::V6
+                        } else {
+                            ml_core::Family::V4
+                        },
                         Quality {
                             loss_pct: loss,
                             delay_ms: delay,
@@ -754,6 +759,11 @@ impl SteeringEngine {
                 .unwrap_or((0.0, 0.0, 0.0));
             core.set_quality(
                 if_index,
+                if link_is_v6(link) {
+                    ml_core::Family::V6
+                } else {
+                    ml_core::Family::V4
+                },
                 Quality {
                     loss_pct: loss,
                     delay_ms: delay,

@@ -115,6 +115,25 @@ this state and `docs/open-items.md` for everything still open.
   verification is pending tranche 24 and no item
   closes (open parents stay 21).
 
+- **Per-family multilink quality in ml-core and the
+  fwabf plug-in** (finding F57, open item ED-02):
+  quality is now fed and judged per family -- a
+  dual-stack interface's IPv4 and IPv6 gateways are
+  distinct probe targets, so one family's loss no
+  longer marks the other family's link ineligible
+  (previously both families' monitors fed one
+  per-interface slot and overwrote each other). The
+  plug-in gains the additive `fwabf_quality6_set`
+  binary message and `fwabf quality ip6` CLI form;
+  every existing message keeps its layout. Probed on
+  the pinned VPP 27.02: CLI and binary-API quality6
+  set/re-set, link6 add/re-add via a link-local next
+  hop, label6 dump, link6 delete (re-delete answers
+  retval -73, as fwabf deletes already did). The
+  agent monitor/kernel/cradle feeding follows in the
+  next patch; live leg pending tranche 24, no item
+  closes (open parents stay 21).
+
 ### Changed
 
 - **Phase 6 tranche 23 results reflected** (open item

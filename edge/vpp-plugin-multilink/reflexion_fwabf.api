@@ -134,6 +134,27 @@ autoendian autoreply define fwabf_quality_set
   f64 jitter;
 };
 
+/** @brief Feed one interface's IPv6 quality values
+    (F57): the fwabf_quality_set shape for the IPv6
+    family. A dual-stack interface's two gateways are
+    probed separately, so quality is per family and a
+    link is judged by its own family's sample; the
+    IPv4 message above keeps its layout and meaning.
+    @param sw_if_index - the interface
+    @param loss - loss, percent
+    @param delay - delay (RTT), milliseconds
+    @param jitter - jitter, milliseconds
+*/
+autoendian autoreply define fwabf_quality6_set
+{
+  u32 client_index;
+  u32 context;
+  u32 sw_if_index;
+  f64 loss;
+  f64 delay;
+  f64 jitter;
+};
+
 /** @brief Replace one class profile of the quality
     requirement table (design section 9.4). A metric whose
     has_* flag is clear becomes non-binding.
@@ -220,9 +241,9 @@ autoendian autoreply define fwabf_label_reset_stats
  * the original fwabf is IPv4-only. The messages below are
  * additions only; every message above keeps its layout, so
  * existing consumers of the IPv4 surface are unaffected.
- * Policies, links and quality are shared between the
- * families (a link's family is its next hop's); attachment
- * and counters are per family.
+ * Policies and links are shared between the families (a
+ * link's family is its next hop's); attachment, counters
+ * and (since F57) quality are per family.
  */
 
 /** @brief Program or remove an IPv6 link: the

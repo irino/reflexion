@@ -307,6 +307,22 @@ fn attach6_command(vm: &mut BarrierHeldMainRef, input: &str) -> Result<(), Error
     short_help = "fwabf quality <interface> loss <pct> delay <ms> jitter <ms>"
 )]
 fn quality_command(vm: &mut BarrierHeldMainRef, input: &str) -> Result<(), ErrorStack> {
+    quality_impl(vm, input, Family::V4)
+}
+
+#[vlib_cli_command(
+    path = "fwabf quality ip6",
+    short_help = "fwabf quality ip6 <interface> loss <pct> delay <ms> jitter <ms>"
+)]
+fn quality6_command(vm: &mut BarrierHeldMainRef, input: &str) -> Result<(), ErrorStack> {
+    quality_impl(vm, input, Family::V6)
+}
+
+fn quality_impl(
+    vm: &mut BarrierHeldMainRef,
+    input: &str,
+    family: Family,
+) -> Result<(), ErrorStack> {
     let mut t = Tokens::new(input);
     let if_index = parse_if(vm, t.next()?)?;
     let (mut loss, mut delay, mut jitter) = (None, None, None);
@@ -318,7 +334,7 @@ fn quality_command(vm: &mut BarrierHeldMainRef, input: &str) -> Result<(), Error
             other => return Err(bad(format!("unrecognised option '{other}'"))),
         }
     }
-    control::set_quality(if_index, loss, delay, jitter).map_err(bad)
+    control::set_quality(if_index, family, loss, delay, jitter).map_err(bad)
 }
 
 // ----------------------------------------------------------------

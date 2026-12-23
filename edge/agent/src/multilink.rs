@@ -1980,6 +1980,15 @@ mod tests {
         ) -> Result<(), crate::fwabf::FwabfError> {
             Ok(())
         }
+        fn set_quality6(
+            &mut self,
+            _sw_if_index: u32,
+            _l: f64,
+            _d: f64,
+            _j: f64,
+        ) -> Result<(), crate::fwabf::FwabfError> {
+            Ok(())
+        }
         fn set_link_state(
             &mut self,
             sw_if_index: u32,
@@ -2144,6 +2153,15 @@ mod tests {
             j: f64,
         ) -> Result<(), crate::fwabf::FwabfError> {
             delegate!(self, set_quality, sw_if_index, l, d, j)
+        }
+        fn set_quality6(
+            &mut self,
+            sw_if_index: u32,
+            l: f64,
+            d: f64,
+            j: f64,
+        ) -> Result<(), crate::fwabf::FwabfError> {
+            delegate!(self, set_quality6, sw_if_index, l, d, j)
         }
         fn set_link_state(
             &mut self,

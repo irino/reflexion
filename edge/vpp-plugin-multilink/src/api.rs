@@ -171,6 +171,21 @@ impl Handlers for ApiHandler {
     ) -> Result<vlibapi::Message<FwabfQualitySetReply>, i32> {
         let r = control::set_quality(
             mp.sw_if_index,
+            Family::V4,
+            Some(mp.loss),
+            Some(mp.delay),
+            Some(mp.jitter),
+        );
+        to_api(r, Default::default())
+    }
+
+    fn fwabf_quality6_set(
+        _vm: &BarrierHeldMainRef,
+        mp: &FwabfQuality6Set,
+    ) -> Result<vlibapi::Message<FwabfQuality6SetReply>, i32> {
+        let r = control::set_quality(
+            mp.sw_if_index,
+            Family::V6,
             Some(mp.loss),
             Some(mp.delay),
             Some(mp.jitter),

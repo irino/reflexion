@@ -39,9 +39,12 @@ pub type LabelId = u8;
 /// 68), so the family is carried explicitly wherever the
 /// two families' state must not mix: attachments are
 /// per-family (a policy attaches on the ip4 arc, the ip6
-/// arc, or both), counters are kept per family, and a
-/// packet is only ever steered over a link whose next
-/// hop is of the packet's own family.
+/// arc, or both), counters are kept per family, quality
+/// is fed per family (F57: a dual-stack interface's IPv4
+/// and IPv6 gateways are probed separately, so one
+/// family's loss must not mark the other family's link
+/// ineligible), and a packet is only ever steered over
+/// a link whose next hop is of the packet's own family.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Family {
     V4,
@@ -579,7 +582,26 @@ impl CarrierFeed {
 struct IfState {
     admin_up: bool,
     link_up: bool,
-    quality: Quality,
+    /// Measured quality per family: the two families'
+    /// gateways on one interface are distinct probe
+    /// targets (F57), so their samples never merge.
+    quality: [Quality; 2],
+}
+
+impl IfState {
+    fn quality_mut(&mut self, family: Family) -> &mut Quality {
+        match family {
+            Family::V4 => &mut self.quality[0],
+            Family::V6 => &mut self.quality[1],
+        }
+    }
+
+    fn quality(&self, family: Family) -> Quality {
+        match family {
+            Family::V4 => self.quality[0],
+            Family::V6 => self.quality[1],
+        }
+    }
 }
 
 /// The multilink engine: all tables plus the decision
@@ -617,10 +639,14 @@ impl Engine {
         state.link_up = link_up;
     }
 
-    /// Feeds one interface's quality values (the monitors'
-    /// smoothed values; design section 2.4).
-    pub fn set_quality(&mut self, if_index: u32, quality: Quality) {
-        self.ifs.entry(if_index).or_default().quality = quality;
+    /// Feeds one interface's quality values for one
+    /// family (the monitors' smoothed values; design
+    /// section 2.4). Per family since F57: a dual-stack
+    /// WAN's IPv4 and IPv6 links share the interface but
+    /// probe different gateways, and eligibility reads
+    /// the link's own family's sample.
+    pub fn set_quality(&mut self, if_index: u32, family: Family, quality: Quality) {
+        *self.ifs.entry(if_index).or_default().quality_mut(family) = quality;
     }
 
     fn if_usable(&self, if_index: u32) -> bool {
@@ -629,10 +655,17 @@ impl Engine {
             .is_some_and(|state| state.admin_up && state.link_up)
     }
 
-    fn quality_of(&self, if_index: u32) -> Quality {
+    fn quality_of(&self, if_index: u32, family: Family) -> Quality {
         self.ifs
             .get(&if_index)
-            .map_or(Quality::default(), |s| s.quality)
+            .map_or(Quality::default(), |s| s.quality(family))
+    }
+
+    /// The quality sample a link is judged by: its own
+    /// family's sample on its interface.
+    fn link_quality(&self, link_idx: usize) -> Quality {
+        let link = &self.links[link_idx];
+        self.quality_of(link.if_index, Family::of(link.next_hop))
     }
 
     // ---- links ---------------------------------------------
@@ -954,7 +987,7 @@ impl Engine {
     /// takes effect immediately; later changes need
     /// [`HYSTERESIS_EVALUATIONS`] consecutive samples.
     fn eligible(&mut self, policy_id: u32, profile: &Requirement, link_idx: usize) -> bool {
-        let raw = profile.is_eligible(&self.quality_of(self.links[link_idx].if_index));
+        let raw = profile.is_eligible(&self.link_quality(link_idx));
         let state = self.eligibility.entry((policy_id, link_idx)).or_default();
         match state.effective {
             None => state.effective = Some(raw),
@@ -1129,12 +1162,8 @@ impl Engine {
                         if eligible != beligible {
                             eligible
                         } else {
-                            profile
-                                .metric
-                                .value(self.quality_of(self.links[idx].if_index))
-                                < profile
-                                    .metric
-                                    .value(self.quality_of(self.links[bidx].if_index))
+                            profile.metric.value(self.link_quality(idx))
+                                < profile.metric.value(self.link_quality(bidx))
                         }
                     }
                 };
@@ -1159,12 +1188,8 @@ impl Engine {
                     if cand.2 != beligible {
                         cand.2
                     } else {
-                        profile
-                            .metric
-                            .value(self.quality_of(self.links[cand.1].if_index))
-                            < profile
-                                .metric
-                                .value(self.quality_of(self.links[bidx].if_index))
+                        profile.metric.value(self.link_quality(cand.1))
+                            < profile.metric.value(self.link_quality(bidx))
                     }
                 }
             };
@@ -1408,6 +1433,7 @@ mod tests {
         // 10%, if 11 loses 0%.
         e.set_quality(
             10,
+            Family::V4,
             Quality {
                 loss_pct: 10.0,
                 delay_ms: 50.0,
@@ -1416,6 +1442,7 @@ mod tests {
         );
         e.set_quality(
             11,
+            Family::V4,
             Quality {
                 loss_pct: 0.0,
                 delay_ms: 80.0,
@@ -1440,6 +1467,7 @@ mod tests {
         // for telephony is loss).
         e.set_quality(
             10,
+            Family::V4,
             Quality {
                 loss_pct: 20.0,
                 delay_ms: 50.0,
@@ -1448,6 +1476,7 @@ mod tests {
         );
         e.set_quality(
             11,
+            Family::V4,
             Quality {
                 loss_pct: 8.0,
                 delay_ms: 50.0,
@@ -1471,6 +1500,7 @@ mod tests {
         // lower-delay link wins even with higher loss.
         e.set_quality(
             10,
+            Family::V4,
             Quality {
                 loss_pct: 0.0,
                 delay_ms: 300.0,
@@ -1479,6 +1509,7 @@ mod tests {
         );
         e.set_quality(
             11,
+            Family::V4,
             Quality {
                 loss_pct: 0.5,
                 delay_ms: 100.0,
@@ -1503,6 +1534,7 @@ mod tests {
         // eligible and slower.
         e.set_quality(
             10,
+            Family::V4,
             Quality {
                 loss_pct: 0.0,
                 delay_ms: 100.0,
@@ -1511,6 +1543,7 @@ mod tests {
         );
         e.set_quality(
             11,
+            Family::V4,
             Quality {
                 loss_pct: 0.0,
                 delay_ms: 300.0,
@@ -1532,6 +1565,7 @@ mod tests {
         // to ineligible and the eligible if 11 wins.
         e.set_quality(
             10,
+            Family::V4,
             Quality {
                 loss_pct: 5.0,
                 delay_ms: 100.0,
@@ -1563,6 +1597,7 @@ mod tests {
         // (eligible). Eligible wins -> label 2.
         e.set_quality(
             10,
+            Family::V4,
             Quality {
                 loss_pct: 0.0,
                 delay_ms: 500.0,
@@ -1571,6 +1606,7 @@ mod tests {
         );
         e.set_quality(
             11,
+            Family::V4,
             Quality {
                 loss_pct: 0.0,
                 delay_ms: 300.0,
@@ -1592,6 +1628,7 @@ mod tests {
         // if 10 to eligible and it wins on delay.
         e.set_quality(
             10,
+            Family::V4,
             Quality {
                 loss_pct: 0.0,
                 delay_ms: 100.0,
@@ -1620,6 +1657,7 @@ mod tests {
         let mut e = three_links();
         e.set_quality(
             10,
+            Family::V4,
             Quality {
                 loss_pct: 10.0,
                 delay_ms: 50.0,
@@ -1628,6 +1666,7 @@ mod tests {
         );
         e.set_quality(
             11,
+            Family::V4,
             Quality {
                 loss_pct: 0.0,
                 delay_ms: 50.0,
@@ -1876,6 +1915,7 @@ mod tests {
         // 50) is ineligible, if 11 (loss 0, delay 80) wins.
         e.set_quality(
             10,
+            Family::V4,
             Quality {
                 loss_pct: 10.0,
                 delay_ms: 50.0,
@@ -1884,6 +1924,7 @@ mod tests {
         );
         e.set_quality(
             11,
+            Family::V4,
             Quality {
                 loss_pct: 0.0,
                 delay_ms: 80.0,
@@ -1945,6 +1986,7 @@ mod tests {
         // fast; if 11 loses 0% but is slow.
         e.set_quality(
             10,
+            Family::V4,
             Quality {
                 loss_pct: 50.0,
                 delay_ms: 10.0,
@@ -1953,6 +1995,7 @@ mod tests {
         );
         e.set_quality(
             11,
+            Family::V4,
             Quality {
                 loss_pct: 0.0,
                 delay_ms: 900.0,
@@ -2039,6 +2082,7 @@ mod tests {
         e.add_link(link6(&[2], 11));
         e.set_quality(
             10,
+            Family::V6,
             Quality {
                 loss_pct: 10.0,
                 delay_ms: 50.0,
@@ -2047,6 +2091,7 @@ mod tests {
         );
         e.set_quality(
             11,
+            Family::V6,
             Quality {
                 loss_pct: 0.0,
                 delay_ms: 80.0,
@@ -2070,6 +2115,52 @@ mod tests {
         assert_eq!(
             e.decide(1, fib6(), &mut rng),
             Decision::Forward { label: 1, link: 0 }
+        );
+    }
+
+    #[test]
+    fn quality_is_per_family_on_one_interface() {
+        // F57: a dual-stack WAN's IPv4 and IPv6 links
+        // share the interface but probe different
+        // gateways. Feeding one family's loss must not
+        // mark the other family's link ineligible.
+        let mut e = Engine::new();
+        for if_index in [10, 11] {
+            e.set_interface_state(if_index, true, true);
+        }
+        // Label 1 on if 10 and label 2 on if 11, both
+        // families (the gateway6 shape).
+        e.add_link(link(&[1], 10));
+        e.add_link(link(&[2], 11));
+        e.add_link(link6(&[1], 10));
+        e.add_link(link6(&[2], 11));
+        let bad = Quality {
+            loss_pct: 50.0,
+            delay_ms: 50.0,
+            jitter_ms: 1.0,
+        };
+        let good = Quality {
+            loss_pct: 0.0,
+            delay_ms: 50.0,
+            jitter_ms: 1.0,
+        };
+        // IPv4: if 10 bad, if 11 good. IPv6: reversed.
+        e.set_quality(10, Family::V4, bad);
+        e.set_quality(11, Family::V4, good);
+        e.set_quality(10, Family::V6, good);
+        e.set_quality(11, Family::V6, bad);
+        e.add_policy(Policy::new(
+            1,
+            vec![group(GroupOrder::LinkQuality, &[1, 2])],
+        ));
+        let mut rng = Rng::new(1);
+        assert_eq!(
+            e.decide(1, fib(), &mut rng),
+            Decision::Forward { label: 2, link: 1 }
+        );
+        assert_eq!(
+            e.decide(1, fib6(), &mut rng),
+            Decision::Forward { label: 1, link: 2 }
         );
     }
 

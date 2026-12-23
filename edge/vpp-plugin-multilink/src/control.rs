@@ -266,18 +266,21 @@ pub fn detach(
     Ok(())
 }
 
-/// Feeds quality values for one interface. `None` components
-/// keep the previously fed value, so the CLI can update one
-/// metric at a time; the binary API always sends all three,
-/// as the original's monitors do.
+/// Feeds quality values for one interface in one family
+/// (F57: the IPv4 and IPv6 gateways on one interface are
+/// probed separately and judged separately). `None`
+/// components keep the previously fed value, so the CLI
+/// can update one metric at a time; the binary API
+/// always sends all three, as the original's monitors do.
 pub fn set_quality(
     sw_if_index: u32,
+    family: Family,
     loss: Option<f64>,
     delay: Option<f64>,
     jitter: Option<f64>,
 ) -> ControlResult {
     with_state(|s| {
-        let q = s.quality.entry(sw_if_index).or_default();
+        let q = s.quality.entry((sw_if_index, family)).or_default();
         if let Some(v) = loss {
             q.loss_pct = v;
         }
@@ -288,7 +291,7 @@ pub fn set_quality(
             q.jitter_ms = v;
         }
         let q = *q;
-        s.engine.set_quality(sw_if_index, q);
+        s.engine.set_quality(sw_if_index, family, q);
     });
     Ok(())
 }

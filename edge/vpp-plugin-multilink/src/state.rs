@@ -22,7 +22,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::sync::{LazyLock, Mutex};
 
-use ml_core::{CarrierFeed, Engine, Quality, Rng};
+use ml_core::{CarrierFeed, Engine, Family, Quality, Rng};
 
 use crate::shim::LinkDpo;
 
@@ -51,10 +51,12 @@ pub struct PluginState {
     /// `attach_ifs`; the feature is enabled per arc, so the
     /// two sets are independent).
     pub attach6_ifs: BTreeSet<u32>,
-    /// Last quality values fed per interface, so the CLI's
-    /// partial `fwabf quality` updates can merge with what
-    /// the monitors reported before.
-    pub quality: HashMap<u32, Quality>,
+    /// Last quality values fed per (interface, family),
+    /// so the CLI's partial `fwabf quality` updates can
+    /// merge with what the monitors reported before.
+    /// Per family since F57: one interface's two
+    /// gateways are distinct probe targets.
+    pub quality: HashMap<(u32, Family), Quality>,
     /// Forwarding DPO handle per programmed link, built by
     /// the shim at link add and released at link delete.
     /// The current DPO index / next-node pair stays in the

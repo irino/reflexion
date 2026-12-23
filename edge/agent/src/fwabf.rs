@@ -582,8 +582,20 @@ pub trait FwabfTransport: Send {
     ) -> Result<u32, FwabfError>;
     /// Deletes an ACL.
     fn delete_acl(&mut self, acl_index: u32) -> Result<(), FwabfError>;
-    /// Feeds one interface's measured quality values.
+    /// Feeds one interface's measured IPv4 quality
+    /// values.
     fn set_quality(
+        &mut self,
+        sw_if_index: u32,
+        loss_pct: f64,
+        delay_ms: f64,
+        jitter_ms: f64,
+    ) -> Result<(), FwabfError>;
+    /// Feeds one interface's measured IPv6 quality
+    /// values (F57: quality is per family, so a
+    /// dual-stack interface's gateway6 probe never
+    /// overwrites its IPv4 sample, or vice versa).
+    fn set_quality6(
         &mut self,
         sw_if_index: u32,
         loss_pct: f64,
@@ -844,13 +856,17 @@ impl FwabfTransport for ApiTransport {
         delay_ms: f64,
         jitter_ms: f64,
     ) -> Result<(), FwabfError> {
-        let mut body = BeWriter::default();
-        body.u32(sw_if_index);
-        body.f64(loss_pct);
-        body.f64(delay_ms);
-        body.f64(jitter_ms);
-        let reply = self.client.call("fwabf_quality_set", &body.0)?;
-        plugin_retval("fwabf_quality_set", CallIntent::Set, &reply)
+        self.set_quality_family(sw_if_index, false, loss_pct, delay_ms, jitter_ms)
+    }
+
+    fn set_quality6(
+        &mut self,
+        sw_if_index: u32,
+        loss_pct: f64,
+        delay_ms: f64,
+        jitter_ms: f64,
+    ) -> Result<(), FwabfError> {
+        self.set_quality_family(sw_if_index, true, loss_pct, delay_ms, jitter_ms)
     }
 
     fn set_link_state(
@@ -1010,6 +1026,31 @@ impl FwabfTransport for ApiTransport {
 }
 
 impl ApiTransport {
+    /// One family's quality feed: the message is per
+    /// family (`fwabf_quality_set` / `fwabf_quality6_set`,
+    /// F57), the body shape identical.
+    fn set_quality_family(
+        &mut self,
+        sw_if_index: u32,
+        v6: bool,
+        loss_pct: f64,
+        delay_ms: f64,
+        jitter_ms: f64,
+    ) -> Result<(), FwabfError> {
+        let mut body = BeWriter::default();
+        body.u32(sw_if_index);
+        body.f64(loss_pct);
+        body.f64(delay_ms);
+        body.f64(jitter_ms);
+        let call = if v6 {
+            "fwabf_quality6_set"
+        } else {
+            "fwabf_quality_set"
+        };
+        let reply = self.client.call(call, &body.0)?;
+        plugin_retval(call, CallIntent::Set, &reply)
+    }
+
     fn link_add_del(&mut self, link: &LinkSpec, is_add: bool) -> Result<(), FwabfError> {
         // The link message is per family: the IPv4 form
         // carries a 4-byte next hop, the ML-02 IPv6 form
@@ -1313,6 +1354,20 @@ impl FwabfTransport for CliTransport {
         let name = self.if_name(sw_if_index)?;
         self.run(&format!(
             "fwabf quality {name} loss {loss_pct} delay {delay_ms} jitter {jitter_ms}"
+        ))?;
+        Ok(())
+    }
+
+    fn set_quality6(
+        &mut self,
+        sw_if_index: u32,
+        loss_pct: f64,
+        delay_ms: f64,
+        jitter_ms: f64,
+    ) -> Result<(), FwabfError> {
+        let name = self.if_name(sw_if_index)?;
+        self.run(&format!(
+            "fwabf quality ip6 {name} loss {loss_pct} delay {delay_ms} jitter {jitter_ms}"
         ))?;
         Ok(())
     }

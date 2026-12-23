@@ -117,6 +117,24 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
   後続パッチです。実機検証は第24弾待ちで、閉じる
   項目は無く未決親は21件のままです。
 
+- **ml-core と fwabf プラグインの family 毎
+  multilink 品質**（発見事項 F57、未決事項 ED-02）：
+  品質を family 毎に feed・判定するようになりました
+  ——dual-stack インタフェースの IPv4 と IPv6 の
+  gateway は別々の probe 対象のため、一方の family の
+  loss が他方の family のリンクを不適格にしません
+  （従来は両 family の monitor がインタフェース毎の
+  1スロットを上書きし合っていました）。プラグインに
+  追加形の `fwabf_quality6_set` バイナリメッセージと
+  `fwabf quality ip6` CLI 形を追加し、既存メッセージ
+  のレイアウトは不変です。ピン留め VPP 27.02 で
+  プローブ済み：CLI・バイナリAPI の quality6
+  set/再set、link-local next hop の link6 add/再add、
+  label6 dump、link6 delete（再delete は従来どおり
+  retval -73）。agent の monitor/kernel/cradle feed は
+  次パッチです。実機脚は第24弾待ちで、閉じる項目は
+  無く未決親は21件のままです。
+
 ### Changed
 
 - **Phase 6 第23弾結果の反映**（未決事項 ED-02）：
