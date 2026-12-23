@@ -7371,8 +7371,109 @@ impl Translator {
         Ok(())
     }
 
+    /// F57 silent-drop audit: a multilink rule whose
+    /// classification family has no link of that family
+    /// behind any of its labels can never steer — every
+    /// plane falls back (the VPP policy6 counters showed
+    /// matched == fallback with applied 0 in tranche 23,
+    /// and the kernel form installed no `ip -6` rule at
+    /// all, both under an apply that returned success).
+    /// The saved interface shape carries one gateway
+    /// (IPv4 for a static WAN, as in the original) and
+    /// no IPv6 next hop, so an `addr6` DIA interface
+    /// renders only its IPv4 link until a v6 next-hop
+    /// source is decided; what must not happen meanwhile
+    /// is silence. The audit reads the plan's own API
+    /// lines (link adds, the `ml-<rule>` ACLs, policy
+    /// rules), so it covers every link producer
+    /// (interface, tunnel) on every plane and does not
+    /// depend on request order in the set. A `via ?`
+    /// link is IPv4: downstream it programs as 0.0.0.0.
+    fn note_unsteerable_multilink_rules(&mut self) {
+        // Label name -> (has an IPv4 link, has an IPv6 link).
+        let mut link_families: HashMap<String, (bool, bool)> = HashMap::new();
+        // ACL tag -> destination token of its first entry.
+        let mut acl_dst: HashMap<String, String> = HashMap::new();
+        for line in &self.vpp_api {
+            let toks: Vec<&str> = line.split_whitespace().collect();
+            match toks.as_slice() {
+                ["multilink", "link", "add", _key, "labels", labels, "via", via, "if", _name] => {
+                    let v6 = via.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_ipv6());
+                    for label in labels.split(',').filter(|label| !label.is_empty()) {
+                        let entry = link_families.entry(label.to_string()).or_default();
+                        if v6 {
+                            entry.1 = true;
+                        } else {
+                            entry.0 = true;
+                        }
+                    }
+                }
+                ["acl", tag, _permit, "src", _src, "sport", _sport, "dst", dst, ..] => {
+                    acl_dst
+                        .entry(tag.to_string())
+                        .or_insert_with(|| dst.to_string());
+                }
+                _ => {}
+            }
+        }
+        let mut notes = Vec::new();
+        for line in &self.vpp_api {
+            let toks: Vec<&str> = line.split_whitespace().collect();
+            let ["multilink", "policy", "rule", id, ..] = toks.as_slice() else {
+                continue;
+            };
+            let field = |key: &str| {
+                toks.windows(2)
+                    .find(|pair| pair[0] == key)
+                    .map(|pair| pair[1])
+            };
+            let (Some(tag), Some(groups)) = (field("acl"), field("groups")) else {
+                continue;
+            };
+            let Some(dst) = acl_dst.get(tag) else {
+                continue;
+            };
+            let labels: Vec<&str> = groups
+                .split(';')
+                .filter_map(|group| group.split_once(':').map(|(_, names)| names))
+                .flat_map(|names| names.split(','))
+                .filter(|label| !label.is_empty())
+                .collect();
+            // `dst any` classifies both families.
+            let families: &[bool] = if dst == "any" {
+                &[false, true]
+            } else if dst.contains(':') {
+                &[true]
+            } else {
+                &[false]
+            };
+            for &v6 in families {
+                let steerable = labels.iter().any(|label| {
+                    link_families
+                        .get(*label)
+                        .is_some_and(|(has_v4, has_v6)| if v6 { *has_v6 } else { *has_v4 })
+                });
+                if steerable {
+                    continue;
+                }
+                let family = if v6 { "IPv6" } else { "IPv4" };
+                let fallback = if field("fallback") == Some("drop") {
+                    "matched traffic is dropped by the rule's fallback"
+                } else {
+                    "matched traffic falls back to plain destination routing"
+                };
+                notes.push(format!(
+                    "add-multilink-policy rule {id}: no {family} multilink link behind labels [{}] in this configuration set, so the rule cannot steer {family} traffic to {dst}; {fallback} (F57)",
+                    labels.join(",")
+                ));
+            }
+        }
+        self.notes.extend(notes);
+    }
+
     fn finish(mut self) -> Result<EdgePlan, EdgeError> {
         self.bind_static_routes()?;
+        self.note_unsteerable_multilink_rules();
         // Application identification (ED-11) renders
         // here, with the set's QoS state complete (the
         // DSCP derivation reads the traffic map and the
@@ -12877,6 +12978,114 @@ mod tests {
     }
 
     #[test]
+    fn ipv6_multilink_rule_without_a_v6_link_is_noted_by_name() {
+        // F57 (tranche 23): the saved interface shape
+        // carries addr6 but a single (IPv4) gateway, so
+        // each DIA interface renders only its IPv4 link
+        // and an IPv6 rule's labels resolve to no IPv6
+        // link on any plane — policy6 fell back for
+        // every packet and the kernel form installed no
+        // `ip -6` rule, both silently under apply 200.
+        // Until a v6 next-hop source is decided, the
+        // plan must name the unsteerable rule instead.
+        let wan = |dev_id: &str, addr: &str, addr6: &str, gateway: &str, label: &str| {
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": dev_id, "deviceType": "dpdk", "type": "WAN",
+                "dhcp": "no", "addr": addr, "addr6": addr6,
+                "gateway": gateway,
+                "multilink": {"labels": [label]}
+            }})
+        };
+        let policy = |id: &str, ip: &str, fallback: &str| {
+            json!({"entity": "agent", "message": "add-multilink-policy", "params": {
+                "id": "mlp6",
+                "rules": [{
+                    "id": id, "priority": 10,
+                    "classification": {"prefix": {"ip": ip, "ports": "", "protocols": []}},
+                    "apply-on-wan-rx": false, "override-default-route": false,
+                    "action": {"links": [{"pathlabels": ["dia-a", "dia-b"], "order": "priority"}],
+                               "fallback": fallback, "order": "priority"}
+                }]
+            }})
+        };
+        let requests = vec![
+            wan(
+                "pci:0000:00:08.0",
+                "203.0.113.2/24",
+                "2001:db8:a::2/64",
+                "203.0.113.1",
+                "dia-a",
+            ),
+            wan(
+                "pci:0000:00:09.0",
+                "198.51.100.2/24",
+                "2001:db8:b::2/64",
+                "198.51.100.1",
+                "dia-b",
+            ),
+            policy("mlr6", "fd00:60::/64", "by-destination"),
+            policy("mlr4", "192.168.60.0/24", "by-destination"),
+        ];
+        for plane in [DataPlane::VppDpdk, DataPlane::Kernel, DataPlane::Cradle] {
+            let plan =
+                translate_with_options(&requests, &names(), ControlPlane::Frr, plane).unwrap();
+            // Only the IPv4 links render (the F57 shape);
+            // the IPv4 rule steers, the IPv6 rule is
+            // named in the notes exactly once.
+            assert!(
+                plan.vpp_api
+                    .iter()
+                    .filter(|line| line.starts_with("multilink link add"))
+                    .all(|line| !line.contains("via 2001:")),
+                "{plane:?}: {:?}",
+                plan.vpp_api
+            );
+            let f57: Vec<&String> = plan
+                .notes
+                .iter()
+                .filter(|note| note.contains("(F57)"))
+                .collect();
+            assert_eq!(f57.len(), 1, "{plane:?}: {:?}", plan.notes);
+            assert!(
+                f57[0].contains("rule mlr6")
+                    && f57[0].contains("no IPv6 multilink link")
+                    && f57[0].contains("dia-a,dia-b")
+                    && f57[0].contains("fd00:60::/64")
+                    && f57[0].contains("plain destination routing"),
+                "{plane:?}: {}",
+                f57[0]
+            );
+        }
+        // A v6 link behind a label (here a tunnel peer)
+        // silences the audit for that rule, and a
+        // fallback-drop rule says drop, not plain routing.
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-tunnel", "params": {
+                "tunnel-id": 1, "encryption-mode": "none",
+                "src": "203.0.113.2", "dst": "198.51.100.2",
+                "loopback-iface": {"addr": "2001:db8::10/127", "mac": "02:00:27:fd:00:02",
+                    "mtu": 1500, "routing": "ospf",
+                    "multilink": {"labels": ["dia-a"]}}
+            }}),
+            policy("mlr6", "fd00:60::/64", "drop"),
+        ];
+        let plan = translate(&requests, &names()).unwrap();
+        assert!(
+            !plan.notes.iter().any(|note| note.contains("(F57)")),
+            "{:?}",
+            plan.notes
+        );
+        // The same rule without the tunnel names the drop.
+        let plan = translate(&requests[1..], &names()).unwrap();
+        assert!(
+            plan.notes.iter().any(|note| note.contains("rule mlr6")
+                && note.contains("dropped by the rule's fallback")),
+            "{:?}",
+            plan.notes
+        );
+    }
+
+    #[test]
     fn multilink_quality_requirements_override_renders_and_validates() {
         // ML-03 (patch 69): the reflexion extension field
         // `qualityRequirements` renders into the policy
@@ -13007,9 +13216,16 @@ mod tests {
             plan.notes
         );
         // No such note on the VPP form, whose selection
-        // is per-packet.
+        // is per-packet. The only note is the F57 audit:
+        // this partial set carries no link behind the
+        // labels at all.
         let plan = translate(&requests, &names()).unwrap();
-        assert!(plan.notes.is_empty(), "{:?}", plan.notes);
+        assert_eq!(plan.notes.len(), 1, "{:?}", plan.notes);
+        assert!(
+            plan.notes[0].contains("rule mlr5: no IPv4 multilink link"),
+            "{:?}",
+            plan.notes
+        );
     }
 
     #[test]

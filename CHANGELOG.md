@@ -55,6 +55,27 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Changed
 
+- **Unsteerable multilink rules are named, not silent**
+  (finding F57, open item ED-02): the saved interface
+  shape carries `addr6` but a single gateway (IPv4 for
+  a static WAN, exactly as in the original — there is
+  no `gateway6` in the original agent, management, or
+  golden master), so a DIA interface renders only its
+  IPv4 multilink link and an IPv6 rule's labels resolve
+  to no IPv6 link on any plane. Tranche 23 showed the
+  result: policy6 fell back for every packet and the
+  kernel form installed no `ip -6` rule, both under a
+  successful apply. The translator now audits its own
+  plan lines and notes each rule whose classification
+  family has no link of that family behind its labels,
+  naming the rule, labels, destination, and the
+  fallback the traffic actually takes. This does not
+  add IPv6 DIA steering: the v6 next-hop source (a new
+  saved field, runtime discovery, or another shape) is
+  a compatibility design decision still to be taken.
+  Translator tests cover the tranche-23 shape on the
+  VPP, kernel, and cradle planes; live re-verification
+  is pending.
 - **Phase 6 tranche 22 results reflected** (patch 176,
   open item ED-02): documentation only. The register,
   the compatibility matrix and the Phase 6 runbook

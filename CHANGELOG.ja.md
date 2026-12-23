@@ -54,6 +54,27 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Changed
 
+- **steering できない multilink ルールを無言にせず
+  名指し**（発見事項 F57、未決事項 ED-02）：保存
+  インタフェース形状は `addr6` を持つ一方 gateway は
+  単一で（静的 WAN では IPv4、原典どおり。原典
+  agent・管理・golden master のいずれにも
+  `gateway6` はありません）、DIA インタフェースは
+  IPv4 の multilink リンクしか描画されず、IPv6
+  ルールのラベルはどのプレーンでも IPv6 リンクに
+  解決しません。第23弾でその結果が確認されました：
+  policy6 は全パケット fallback、kernel 形式は
+  `ip -6` rule 自体が入らず、いずれも apply 成功の
+  下で無言でした。translator は自 plan 行を監査し、
+  分類 family のリンクがラベルの背後に無いルールを、
+  ルール・ラベル・宛先・実際に取る fallback を
+  名指しして note するようになりました。これは
+  IPv6 DIA steering の追加ではありません：v6
+  next-hop の供給源（新規保存フィールド、実行時
+  発見、その他の形状）は互換性設計判断として未決
+  です。translator テストが第23弾形状を VPP・
+  kernel・cradle 各プレーンでカバーします。実機
+  再検証は未実施です。
 - **Phase 6 第22弾結果の反映**（パッチ176、未決事項
   ED-02）：文書のみ。登録簿・互換マトリクス・Phase 6
   ランブック（日英）に第22弾（2026-12-23、単一VM
