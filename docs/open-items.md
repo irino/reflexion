@@ -2634,6 +2634,64 @@ closes, count stays 21 parents.
   shape. Verified by classification and
   configuration unit tests. No pass is recorded here
   and the open count stays 21.
+- Finding F56 (Phase 6 tranche 22, 2026-12-23): the
+  first apply after a VPP restart answered HTTP 502
+  after 36.0 s with configVersion unchanged, on the
+  F44 linux-cp readback (`static route(s)
+  192.168.60.0/24, fd00:60::/64 absent from the VPP
+  FIB after the FRR apply`). The leg timeline
+  excludes the candidate races: the F53 preflight
+  waited and the interfaces appeared about 5 s after
+  the restart, the route pre-flight passed through
+  the tap (so the tap address/connected route was
+  already in the kernel before the FRR apply), the
+  readback then polled its full 30 s budget, and
+  the watchdog restore started only after the failed
+  apply released the transport and succeeded in the
+  same second; the second apply answered 200. So
+  there was no apply/watchdog race and no
+  tap-address-sync gap: the linux-cp copy of the
+  kernel routes into the VPP FIB simply did not
+  happen within 30 s of the FRR apply in the
+  restart-proximate apply -- the route event missed
+  by linux_nl during restart churn, or a copy slower
+  than the budget; the two are indistinguishable
+  locally (no cap_net_admin/netns here, so linux-cp
+  cannot be probed), and neither is claimed. The
+  proven convergence trigger is re-asserting the FRR
+  configuration (watchdog restore full sync / second
+  apply, both immediate). Fixed in code (patch 175),
+  live re-verify pending the tranche 23 restart leg:
+  the FIB readback re-asserts still-missing routes
+  within the same apply -- negate and re-add the
+  plan's FRR lines (IPv6 statics render in the same
+  `ip route <prefix> ...` form) through the
+  validated vtysh apply path at one-third and
+  two-thirds of the converge budget, at most twice,
+  each logged by name, then keeps polling to the
+  budget end; the first point is late enough that a
+  normally syncing route never triggers it (fast
+  path unchanged: present on the first poll means no
+  vtysh re-assert and no added latency) and the
+  second still leaves a third of the budget to
+  observe the copy. A failed re-assert is logged and
+  polling continues. Still missing at budget end
+  fails by the same name, now stating the re-assert
+  attempts (findings F44/F56), the file record does
+  not advance, and the next sync re-asserts the full
+  configuration as before. Same-shape audit: the F53
+  interface-readiness wait fails before anything is
+  applied and the agent owns no trigger that creates
+  VPP interfaces, so named failure there stays
+  correct; the F44 vtysh-unavailable path already
+  retries inside its budget; the F47 MTU readback is
+  synchronous set-then-read with no async sync hop.
+  Verified by unit tests (route appears only after
+  re-assert and the apply succeeds with exactly the
+  missing route re-asserted; never syncs fails by
+  name after exactly two re-asserts; present
+  immediately means no re-assert call). No pass is
+  recorded here and the open count stays 21.
 - Carrier-down failover implemented in code
   (patches 172-173, maintainer decision 2026-12-23
   option (a), the host-carrier feed): the agent

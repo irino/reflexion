@@ -385,6 +385,15 @@ pub struct FakeRunner {
     /// overrides the readback with `respond`.
     tap_mtus: Vec<(String, u64)>,
     vpp_mtus: Vec<(String, u64)>,
+    /// Prefixes whose FIB entry stays absent until the
+    /// FRR static route is re-asserted (`no ip route
+    /// <prefix> ...` seen), then answers present
+    /// (finding F56: the restart-proximate apply whose
+    /// linux-cp copy only happened once the FRR
+    /// configuration was re-asserted).
+    fib_missing_until_reassert: Vec<String>,
+    /// Prefixes already re-asserted through the fake.
+    fib_reasserted: Vec<String>,
 }
 
 impl FakeRunner {
@@ -422,6 +431,14 @@ impl FakeRunner {
         self
     }
 
+    /// Keeps `prefix`'s FIB entry absent until its FRR
+    /// static route is re-asserted (builder form,
+    /// finding F56).
+    pub fn fib_missing_until_reassert(mut self, prefix: &str) -> Self {
+        self.fib_missing_until_reassert.push(prefix.to_string());
+        self
+    }
+
     /// How many recorded calls contain `needle` in their
     /// joined argv.
     pub fn calls_matching(&self, needle: &str) -> usize {
@@ -447,6 +464,32 @@ impl CommandRunner for FakeRunner {
             return Ok(CmdOutput::failed(format!(
                 "fake failure injected for `{needle}`"
             )));
+        }
+        // F56 simulation: a re-assert (`no ip route
+        // <prefix> ...`) is the convergence trigger;
+        // until it is seen the FIB readback answers the
+        // absent shape (the covering default entry).
+        for prefix in &self.fib_missing_until_reassert {
+            if joined.contains(&format!("no ip route {prefix} "))
+                && !self.fib_reasserted.contains(prefix)
+            {
+                self.fib_reasserted.push(prefix.clone());
+            }
+        }
+        if joined.contains("show ip fib ") || joined.contains("show ip6 fib ") {
+            let prefix = joined.rsplit(' ').next().unwrap_or_default();
+            if self.fib_missing_until_reassert.iter().any(|p| p == prefix)
+                && !self.fib_reasserted.iter().any(|p| p == prefix)
+            {
+                return Ok(CmdOutput {
+                    stdout: "0.0.0.0/0 fib:0 index:0 locks:2\n  \
+                        default-route refs:1 entry-flags:drop,\n        \
+                        [@0]: dpo-drop ip4\n"
+                        .to_string(),
+                    stderr: String::new(),
+                    success: true,
+                });
+            }
         }
         if let Some((_, output)) = self
             .responses
@@ -3052,7 +3095,9 @@ pub struct TargetConfig {
     /// (finding F44): after an FRR restart the routes
     /// returned only by the second apply, so a single
     /// apply returning success proved nothing about
-    /// the FIB.
+    /// the FIB. Routes still missing at one-third and
+    /// two-thirds of the budget are re-asserted in
+    /// FRR within the same apply (finding F56).
     pub fib_converge_budget: std::time::Duration,
     /// Delay between FIB readback polls.
     pub fib_poll_interval: std::time::Duration,
@@ -6775,25 +6820,88 @@ impl RealTarget {
     /// the CLI `via rx-ip4` route (F27/F33), not a
     /// linux-cp sync of the FRR line. Kernel/cradle
     /// plans have no VPP FIB to read back.
+    ///
+    /// Finding F56 (tranche 22): the first apply after
+    /// a VPP restart still failed this readback -- the
+    /// F53 preflight waited, the interfaces appeared,
+    /// the route pre-flight proved the tap address and
+    /// connected route already in the kernel, the FRR
+    /// apply succeeded, and the static routes never
+    /// reached the VPP FIB inside the whole 30 s
+    /// budget (502, configVersion unchanged); the
+    /// watchdog restore that started only after that
+    /// apply released the transport, and the second
+    /// apply, both converged at once, so an
+    /// apply/watchdog race is excluded and the proven
+    /// convergence trigger is re-asserting the FRR
+    /// configuration. Whether linux-cp missed the
+    /// kernel route event amid the restart churn or
+    /// the copy is merely slower than the budget is
+    /// indistinguishable from here (linux-cp cannot be
+    /// probed without cap_net_admin/netns), so this
+    /// readback now performs that re-assert inside the
+    /// same apply instead of failing the first apply
+    /// and relying on the next sync: routes still
+    /// missing at one-third and at two-thirds of the
+    /// budget are negated and re-added through the
+    /// validated vtysh apply path, at most twice --
+    /// the first point is late enough that a normally
+    /// syncing route never triggers it (the fast path
+    /// is unchanged, no vtysh call, no added latency)
+    /// and early enough to leave two-thirds of the
+    /// budget to observe the copy; the second covers
+    /// a first re-assert landing in residual churn
+    /// while still leaving a third to poll. A failed
+    /// re-assert is logged by name and polling
+    /// continues: the copy may still land on its own,
+    /// and the budget-end error names the attempts.
     fn fib_readback(&mut self, plan: &EdgePlan) -> Result<(), String> {
         if self.plane != ControlPlane::Frr || !plan.dataplane.uses_vpp() {
             return Ok(());
         }
-        let prefixes: Vec<String> = plan_static_routes(plan)
-            .into_iter()
-            .filter(|(prefix, _, interface)| {
-                !prefix.is_empty()
-                    && interface.as_deref() != Some("Null0")
-                    && interface.as_deref() != Some(crate::edge::LAN_NAT_DUMMY)
-            })
-            .map(|(prefix, _, _)| prefix)
-            .collect();
-        if prefixes.is_empty() {
+        // The checked routes with their full FRR lines
+        // (the F56 re-assert replays the line verbatim;
+        // IPv6 statics render in the same `ip route
+        // <prefix> ...` form, so one shape covers both
+        // families). Exclusions match the readback's:
+        // Null0 and the LAN NAT dummy-device routes.
+        let mut checked: Vec<(String, String)> = Vec::new();
+        for line in &plan.frr_config {
+            let line = line.trim();
+            let Some(rest) = line.strip_prefix("ip route ") else {
+                continue;
+            };
+            let mut toks = rest.split_whitespace();
+            let Some(prefix) = toks.next() else {
+                continue;
+            };
+            let interface = toks.find(|tok| tok.parse::<std::net::IpAddr>().is_err());
+            if interface == Some("Null0") || interface == Some(crate::edge::LAN_NAT_DUMMY) {
+                continue;
+            }
+            let entry = (prefix.to_string(), line.to_string());
+            if !checked.contains(&entry) {
+                checked.push(entry);
+            }
+        }
+        if checked.is_empty() {
             return Ok(());
+        }
+        let mut prefixes: Vec<String> = Vec::new();
+        for (prefix, _) in &checked {
+            if !prefixes.contains(prefix) {
+                prefixes.push(prefix.clone());
+            }
         }
         let socket = self.cfg.vpp_cli_socket.display().to_string();
         let vppctl = self.cfg.vppctl.display().to_string();
-        let deadline = std::time::Instant::now() + self.cfg.fib_converge_budget;
+        let started = std::time::Instant::now();
+        let deadline = started + self.cfg.fib_converge_budget;
+        let reassert_points = [
+            started + self.cfg.fib_converge_budget / 3,
+            started + self.cfg.fib_converge_budget * 2 / 3,
+        ];
+        let mut reasserts = 0usize;
         loop {
             let mut missing: Vec<String> = Vec::new();
             for prefix in &prefixes {
@@ -6810,13 +6918,41 @@ impl RealTarget {
             if missing.is_empty() {
                 return Ok(());
             }
-            if std::time::Instant::now() >= deadline {
+            let now = std::time::Instant::now();
+            if now >= deadline {
                 return Err(format!(
                     "linux-cp route sync did not converge: static route(s) {} \
-                     absent from the VPP FIB after the FRR apply (finding F44; \
+                     absent from the VPP FIB after the FRR apply and \
+                     {reasserts} in-apply FRR re-assert(s) (findings F44/F56; \
                      the next sync re-asserts the full FRR configuration)",
                     missing.join(", ")
                 ));
+            }
+            if reasserts < reassert_points.len() && now >= reassert_points[reasserts] {
+                reasserts += 1;
+                let mut commands: Vec<String> = Vec::new();
+                for (prefix, line) in &checked {
+                    if missing.contains(prefix) {
+                        commands.push(format!("no {line}"));
+                        commands.push(line.clone());
+                    }
+                }
+                eprintln!(
+                    "reflexion-agent: linux-cp route sync: static route(s) {} \
+                     absent from the VPP FIB; re-asserting the FRR static \
+                     route(s) within this apply (attempt {reasserts}/{}; \
+                     finding F56)",
+                    missing.join(", "),
+                    reassert_points.len()
+                );
+                if let Err(err) = self.frr_apply(&commands) {
+                    eprintln!(
+                        "reflexion-agent: linux-cp route sync: FRR re-assert \
+                         failed ({err}); continuing to poll the VPP FIB \
+                         (finding F56)"
+                    );
+                }
+                continue;
             }
             std::thread::sleep(self.cfg.fib_poll_interval);
         }
@@ -9744,7 +9880,10 @@ mod tests {
             // production budgets in a unit test.
             frr_unavailable_budget: std::time::Duration::from_millis(60),
             frr_retry_interval: std::time::Duration::from_millis(10),
-            fib_converge_budget: std::time::Duration::from_millis(60),
+            // Headroom for the F56 re-assert points at
+            // one-/two-thirds of the budget: scheduler
+            // jitter must not skip a point between polls.
+            fib_converge_budget: std::time::Duration::from_millis(300),
             fib_poll_interval: std::time::Duration::from_millis(10),
             // F53 budget at test scale, same reason.
             interface_ready_budget: std::time::Duration::from_millis(60),
@@ -11125,22 +11264,21 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
         // F44 tranche-13 diag shape: the FRR apply
         // succeeds but the static route never reaches
         // the VPP FIB. The apply must not return
-        // success over the blackhole.
+        // success over the blackhole. F56: the readback
+        // re-asserts the missing route in FRR exactly
+        // twice (at one-/two-thirds of the budget)
+        // before failing by name.
         let dir = tempfile::tempdir().unwrap();
-        let runner = FakeRunner::new().respond(
+        let runner = SharedRunner::default();
+        runner.respond(
             "show ip fib 192.168.60.0/24",
-            CmdOutput {
-                stdout: "0.0.0.0/0 fib:0 index:0 locks:2\n  \
-                    default-route refs:1 entry-flags:drop,\n        \
-                    [@0]: dpo-drop ip4\n"
-                    .to_string(),
-                stderr: String::new(),
-                success: true,
-            },
+            "0.0.0.0/0 fib:0 index:0 locks:2\n  \
+             default-route refs:1 entry-flags:drop,\n        \
+             [@0]: dpo-drop ip4\n",
         );
         let mut target = make_target(
             dir.path(),
-            boxed(runner),
+            Box::new(runner.clone()),
             Box::new(FakeVppApiOps::default()),
             DataPlane::VppDpdk,
         );
@@ -11152,6 +11290,93 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
         assert!(err.contains("linux-cp route sync"), "{err}");
         assert!(err.contains("192.168.60.0/24"), "{err}");
         assert!(err.contains("F44"), "{err}");
+        assert!(err.contains("F56"), "{err}");
+        assert!(err.contains("2 in-apply FRR re-assert(s)"), "{err}");
+        assert_eq!(
+            runner.calls_matching("no ip route 192.168.60.0/24 10.10.1.2 vpp0"),
+            2
+        );
+    }
+
+    #[test]
+    fn fib_readback_reasserts_missing_route_within_the_same_apply() {
+        // F56 tranche-22 shape: the static route
+        // reaches the VPP FIB only once the FRR
+        // configuration is re-asserted. The first apply
+        // must converge by re-asserting the missing
+        // route itself (negate + re-add, exactly the
+        // plan's line, exactly once here because the
+        // copy then lands) instead of 502ing and
+        // leaving convergence to the watchdog restore
+        // or a second apply.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner(Arc::new(Mutex::new(
+            FakeRunner::new().fib_missing_until_reassert("192.168.60.0/24"),
+        )));
+        let mut target = make_target(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::VppDpdk,
+        );
+        let plan = EdgePlan {
+            frr_config: vec![
+                "ip route 192.168.60.0/24 10.10.1.2 vpp0".to_string(),
+                "ip route fd00:60::/64 fd00::2 vpp0".to_string(),
+            ],
+            ..Default::default()
+        };
+        target.apply_full(&plan).unwrap();
+        // Exactly one re-assert, for the missing route
+        // only: the IPv6 route was already present and
+        // is not negated.
+        assert_eq!(
+            runner.calls_matching("no ip route 192.168.60.0/24 10.10.1.2 vpp0"),
+            1
+        );
+        assert_eq!(runner.calls_matching("no ip route fd00:60::/64"), 0);
+        let reassert: Vec<Vec<String>> = runner
+            .calls()
+            .into_iter()
+            .map(|(argv, _)| argv)
+            .filter(|argv| {
+                argv.iter()
+                    .any(|arg| arg == "no ip route 192.168.60.0/24 10.10.1.2 vpp0")
+            })
+            .collect();
+        assert_eq!(
+            reassert,
+            vec![vec![
+                "vtysh".to_string(),
+                "-c".to_string(),
+                "configure terminal".to_string(),
+                "-c".to_string(),
+                "no ip route 192.168.60.0/24 10.10.1.2 vpp0".to_string(),
+                "-c".to_string(),
+                "ip route 192.168.60.0/24 10.10.1.2 vpp0".to_string(),
+            ]]
+        );
+    }
+
+    #[test]
+    fn fib_readback_present_route_never_reasserts() {
+        // F56 fast path: a route already in the FIB on
+        // the first poll costs no vtysh re-assert and
+        // no added latency.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner::default();
+        let mut target = make_target(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::VppDpdk,
+        );
+        let plan = EdgePlan {
+            frr_config: vec!["ip route 192.168.60.0/24 10.10.1.2 vpp0".to_string()],
+            ..Default::default()
+        };
+        target.apply_full(&plan).unwrap();
+        assert_eq!(runner.calls_matching("no ip route"), 0);
     }
 
     #[test]

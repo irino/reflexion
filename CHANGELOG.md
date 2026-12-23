@@ -1093,6 +1093,36 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **First apply after a VPP restart re-asserts missing
+  static routes in FRR instead of failing on linux-cp
+  sync** (agent, patch 175, open item ED-02; finding
+  F56): in tranche 22 the restart-proximate first
+  apply waited out the F53 preflight, applied FRR
+  successfully (the tap address/connected route was
+  already in the kernel), yet the static routes
+  never reached the VPP FIB inside the 30 s readback
+  budget, so the apply answered 502 with
+  configVersion unchanged; the watchdog restore
+  (started only after that apply released the
+  transport, so no apply/watchdog race) and the
+  second apply converged at once, proving
+  re-assertion of the FRR configuration is the
+  convergence trigger. Whether linux-cp missed the
+  kernel route event amid the restart churn or the
+  copy is slower than the budget is indistinguishable
+  locally (no cap_net_admin/netns to probe linux-cp).
+  The FIB readback now re-asserts still-missing
+  routes itself -- negate and re-add the plan's FRR
+  lines through the validated vtysh path at
+  one-third and two-thirds of the budget, at most
+  twice, logged by name -- and keeps polling; the
+  fast path (routes present on the first poll) is
+  unchanged. Still missing at budget end fails by
+  name as before, now naming the re-assert attempts
+  (F44/F56). Unit-verified (converges after
+  re-assert, bounded attempts then named failure,
+  no re-assert when present); live re-verify pending
+  the tranche 23 restart leg.
 - **Device job timeouts return to the original values**
   (backend, patch 171, open item ED-02; finding F55):
   every device-channel wait was a fixed invented 10 s,
