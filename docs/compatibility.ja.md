@@ -69,11 +69,34 @@ watchdog restore と2回目 apply は即収束。F56 は
 ED-02b.2／ML-01a 閉鎖は依然主張せず（品質再選択・
 IPv6・override・load-balancing と kernel 脚が第23弾に
 残る）、閉じた親はなく親21件不変。
+第23弾（2026-12-23）では再起動直後初回 apply 脚が
+PARTIAL で F56 が継続し（パッチ175の再投入2回が
+発火しても経路は載らず、35.8秒で502・
+configVersion 不変。後の apply は200で交通復旧。
+根本原因——linux-cp pair の存在前の `lcp-sync`
+再投入と tap アドレス同期の欠落——は証明済みで
+パッチ177でコード修正済み、実機再検証は第24弾
+待ち）、AF-XDP の品質再選択（netem delay400 で
+約15秒で WAN-B へ、約30秒で復帰）・
+load-balancing（両 label に hits）・ポリシー毎
+override が PASS、IPv6 multilink は新規 F57 で
+FAIL（policy6 matched 113,920／applied 0／
+fallback 113,920、素の routing のみ。原典に
+`gateway6` は無く v6 next-hop の供給源は本人の
+設計判断で、パッチ178は名指しのみ）、kernel
+multilink 脚は新規 F58／F59 で FAIL（初回 apply の
+未存在 steering table、ECMP の `table` argv 位置。
+table 事前作成で priority／swap／品質は動作。
+パッチ179でコード修正済み・実機再検証待ち、kernel
+carrier timed は未測定）でした。ED-02b.2／ML-01a
+と ED-02b.1 は閉じず、閉じた親はなく親21件不変
+です。
 DPDK トラフィック脚と cradle は未検証で、multilink
 実トラフィックは AF-XDP 中核が第21弾で PASS（F52 実機
-解消）し carrier timed 脚も第22弾で PASS したものの
-品質／IPv6／override／
-load-balancing と kernel 脚が残ります（未決事項
+解消）し carrier timed 脚も第22弾で PASS、品質
+再選択・load-balancing・override も第23弾で PASS
+したものの IPv6 steering（F57）と kernel 脚
+（F58／F59）が残ります（未決事項
 ED-02）。本番検証済みのデータプレーンは
 ありません。未決の全リストは
 [open-items.ja.md](open-items.ja.md) で、本書はその
@@ -212,7 +235,7 @@ VPP+AF-XDP の合格（単一 VM 版の veth 上を含む）は VPP+DPDK を
 
 |  | VPP+DPDK（既定） | VPP+AF_XDP | VPP+DPDK/af-packet WAN（ハイブリッド、ED-18a） | kernel | cradle |
 |---|---|---|---|---|---|
-| **FRR**（既定） | 原典互換の基本形。VM で Edge Ansible 収束を実地確認済み（P6-01a、2回目冪等）、DPDK vfio バインドと再起動永続化は virtio NIC で実証済み（ラボのリンク基準のみ未達、P6-02a PARTIAL）。**実トラフィック転送は未検証——DPDK トラフィック脚は多 VM／実機構成が必要です（ED-02a.3）。** | プランは DPDK と同一で NIC 接続方式だけが異なります。収束を実地確認済み（P6-01c）で、転送・NAT・firewall（P6-03b）、IPv6（P6-04b）、ポート付き VXLAN トンネル（P6-05b）を単一 VM netns 版（veth 媒体、第5〜第7弾）で実トラフィック検証済み。LAN-NAT 1:1 は第10弾で実トラフィック検証済み（P6-06b：F33 再設計を実機確認——FRR dummy 経路／linux-cp 部分、identity mapping、F26 arc 再 attach 単一含む）、QoS 適用部分集合の脚は第14弾で実トラフィック検証済み（F36 機構2・F41・F43 を経て P6-07b PASS：DSCP EF/AF11 がワイヤに出て ECN 保持、bad チェックサム0、skip17 classify hits、policing 区別、arc 順序 sv-reassembly → policer-classify → dscp-mark → nat-pre の読み戻し、撤回・再適用クリーン。逆向き NAT44 inbound 開始 ICMP loss は合格条件外として記録。VLAN タグ付きインタフェースは既知の制限）、VPP ikev2 脚は第15弾で実トラフィック検証済み（F39・F42・F44・F45 を経て P6-13e PASS：SA 成立、トンネル ping/iperf 双方向、ESP encrypt 7,181／decrypt 81,585、crypto error 0、ip4-local 未知プロトコル増加なし、gre0 rx 増加、10.100.0.5 解決、2回目 apply 冪等、撤回クリーン・DIA 復旧。単一 VM netns 範囲）（ED-02a.2 はこの範囲で完了、残り脚なし）。FRR 話題脚は第18弾（単一 VM netns 範囲）で P6-11b がその証拠で PASS（本人決定2026-12-21。F47/F48 修正を実機確認：VPP IF/tap MTU 1500 が保存値と手動修正なしで一致、OSPF Full/DR、BGP Established、ttl-1 diverted カウンタ増加、ip4-icmp-error 不変、カーネル＋VPP FIB 経路、順方向 client ping／iperf 529 Mbit/s、2回目 apply 冪等、撤回クリーン・DIA 復旧。明示 `wanNatEnabled=True` 下の逆向き開始 ping 遮断は原典 NAT 意味論として受容し N/A、routed-WAN の双方向開始は `wanNatEnabled=false` か明示 inbound 規則、確認脚は任意で後弾同乗可）、P6-11d PASS（ACL `deny any` 本体保持、新規 NO_MATCH journal なし）、trace P6-16a は ping レート受入でその証拠により PASS（2026-12-21決定、F49 プローブ後：無交通 `traces:[]` 確認、ping 交通で実 trace・武装解除。iperf 高レート捕捉が verb・手動 vppctl ともないのは VPP AF-XDP 入力捕捉挙動で verb 欠陥ではなく、高レート捕捉は保証外）。ED-02d.2/ED-14b・ED-02e・AG-09a.1 はこの範囲で合格。multilink 中核脚は第20弾（単一 VM netns 範囲）で F52 により FAIL：ポリシー投入成立、matched/applied カウンタと label hits は priority/swap 順に動くが操舵交通はどちらの WAN からも出ずブラックホール（ping 双方向100% loss、対向捕捉なし）、carrier-down failover 不成立（hits は断側 WAN に増え続けた）、素 DIA 正常で wanNatEnabled=false 逆向き到達確認、撤回で交通復旧。ED-02b.2／ML-01a 不合格、F52 はパッチ167でコード修正済み。第21弾再検証 PASS：neighbor 未解決 ml-on、交通双方向、priority/swap hits と対向捕捉 egress、iperf 約315/364 Mbit/s、F54 削除拒否 PASS、撤回クリーン。carrier-down は観測のみで不成立（パッチ172〜173前、ホスト carrier feed 実装済み・timed 脚第22弾待ち）。ED-02b.2／ML-01a 閉鎖は主張せず。第22弾：carrier timed 脚 P6-09b PASS（中断1.03秒・欠落4発、failback 約3秒、ホスト carrier feed 実機確認）。ED-02b.2／ML-01a 閉鎖は依然主張せず（品質再選択・IPv6・override・load-balancing・kernel 脚が第23弾に残る）。VPP 再起動脚は第20弾 PARTIAL（F53）、第21弾も F55 で PARTIAL（F51/F53 消滅、約38秒収束・交通復旧、初回 apply は backend 固定10秒で502。パッチ171修正済み・再検証第22弾待ち）。第22弾も F56 で PARTIAL（F51/F53/F55 消滅を確認——初回 apply 36.0秒で名前付き応答——F44 linux-cp 読み戻しで502、watchdog restore と2回目 apply は即収束。パッチ175修正済み・再検証第23弾待ち）。以下第20弾記録：F51 の broken pipe は消え（初回 apply は再接続し CLI 実行まで到達）、パッチ159の dump 照合再投入が動作し watchdog restore は約52秒で収束したが、初回 apply は F53 インタフェース作成競合で502（パッチ168でコード修正済み・再検証は第21弾待ち）。 | 実装済み（パッチ101–105）: LAN は DPDK、WAN はカーネル所有 af-packet、HTB ツリーは物理 WAN netdev 上。プレーン同一性、Ansible 描画／拒否、名前解決、事前検査、HTB 描画、撤回、ウォッチドッグは fixture 検証済み。**ライブ実行記録なし——実トラフィック下のシェーピング、撤回／永続化、性能は未検証（ED-18a.3–a.5、ランブック P6-22）。** ED-02 変種脚ではありません（判断 D7）。脚は ED-18 配下にあります。 | 収束を実地確認済み（P6-01b、プレーン排他収束含む）で、転送・NAT・firewall（P6-03c）、IPv6（P6-04c）、VXLAN＋GRE+xfrm トンネル（P6-05c/d）を管理ワークフロー経由・単一 VM netns 版（第3弾）で実トラフィック検証済み。LAN-NAT 1:1 は第9弾で AF-XDP 脚と同一保存ルール（パッチ126統一形式、F30 修正確認）の実トラフィック検証済み（P6-06c）、tc HTB QoS 脚は第10弾で実トラフィック検証済み（P6-07c：EF/AF11 マーキング、ECN 保持、チェックサム正常）で、逆向き policer 区別も第11弾で検証済み（F37：low 約21.8 対 high 約54.3 Mbit/s、EF 0xb8、AF11 0x28、bad cksum 0、P6-07c 退行なし）、strongSwan IKEv2 PSK 脚は第12弾で実トラフィック検証済み（P6-13a PASS：SA/CHILD 成立、トンネル経由双方向 ping、ESP カウンタ増加、撤回クリーン。F38/F40 実機確認。証明書形式 P6-13b は第19弾で PARTIAL（生成・保存・秘匿は実機証明済み、交渉は F50 identity 形式で失敗）、第20弾で PASS（パッチ164の F50 修正を実機確認：鏡像 CN= identity、トンネル ping/iperf 双方向、ESP カウンタ増加、撤回クリーン）——ED-02a.1 の単一VM残件は閉じた）（ED-02a.1 は VPP⇔VPP 証明書交渉と再配布完全証明の多VM残件で部分合格、kernel⇔VPP 証明書トンネルは記録済み制限）。FRR 話題脚は第17弾（単一 VM netns 範囲）で P6-11a PASS（IF-OSPF のみ・G1 確認、OSPF Full/DR・BGP Established・プレフィックス交換、`sendCommunity` 両形式・G2 確認、再配布対向可視性は補完脚で証明し gateway 対向自身形状の留保付き、`get-bgp-status` 実データ・FRR 再起動なし収束）、P6-11d 骨格・生成名保持確認（ACL 本体不在）。ED-02d.1/ED-14a はこの範囲で合格。 | 非対応——cradle は zebra-rs が必須です。 |
+| **FRR**（既定） | 原典互換の基本形。VM で Edge Ansible 収束を実地確認済み（P6-01a、2回目冪等）、DPDK vfio バインドと再起動永続化は virtio NIC で実証済み（ラボのリンク基準のみ未達、P6-02a PARTIAL）。**実トラフィック転送は未検証——DPDK トラフィック脚は多 VM／実機構成が必要です（ED-02a.3）。** | プランは DPDK と同一で NIC 接続方式だけが異なります。収束を実地確認済み（P6-01c）で、転送・NAT・firewall（P6-03b）、IPv6（P6-04b）、ポート付き VXLAN トンネル（P6-05b）を単一 VM netns 版（veth 媒体、第5〜第7弾）で実トラフィック検証済み。LAN-NAT 1:1 は第10弾で実トラフィック検証済み（P6-06b：F33 再設計を実機確認——FRR dummy 経路／linux-cp 部分、identity mapping、F26 arc 再 attach 単一含む）、QoS 適用部分集合の脚は第14弾で実トラフィック検証済み（F36 機構2・F41・F43 を経て P6-07b PASS：DSCP EF/AF11 がワイヤに出て ECN 保持、bad チェックサム0、skip17 classify hits、policing 区別、arc 順序 sv-reassembly → policer-classify → dscp-mark → nat-pre の読み戻し、撤回・再適用クリーン。逆向き NAT44 inbound 開始 ICMP loss は合格条件外として記録。VLAN タグ付きインタフェースは既知の制限）、VPP ikev2 脚は第15弾で実トラフィック検証済み（F39・F42・F44・F45 を経て P6-13e PASS：SA 成立、トンネル ping/iperf 双方向、ESP encrypt 7,181／decrypt 81,585、crypto error 0、ip4-local 未知プロトコル増加なし、gre0 rx 増加、10.100.0.5 解決、2回目 apply 冪等、撤回クリーン・DIA 復旧。単一 VM netns 範囲）（ED-02a.2 はこの範囲で完了、残り脚なし）。FRR 話題脚は第18弾（単一 VM netns 範囲）で P6-11b がその証拠で PASS（本人決定2026-12-21。F47/F48 修正を実機確認：VPP IF/tap MTU 1500 が保存値と手動修正なしで一致、OSPF Full/DR、BGP Established、ttl-1 diverted カウンタ増加、ip4-icmp-error 不変、カーネル＋VPP FIB 経路、順方向 client ping／iperf 529 Mbit/s、2回目 apply 冪等、撤回クリーン・DIA 復旧。明示 `wanNatEnabled=True` 下の逆向き開始 ping 遮断は原典 NAT 意味論として受容し N/A、routed-WAN の双方向開始は `wanNatEnabled=false` か明示 inbound 規則、確認脚は任意で後弾同乗可）、P6-11d PASS（ACL `deny any` 本体保持、新規 NO_MATCH journal なし）、trace P6-16a は ping レート受入でその証拠により PASS（2026-12-21決定、F49 プローブ後：無交通 `traces:[]` 確認、ping 交通で実 trace・武装解除。iperf 高レート捕捉が verb・手動 vppctl ともないのは VPP AF-XDP 入力捕捉挙動で verb 欠陥ではなく、高レート捕捉は保証外）。ED-02d.2/ED-14b・ED-02e・AG-09a.1 はこの範囲で合格。multilink 中核脚は第20弾（単一 VM netns 範囲）で F52 により FAIL：ポリシー投入成立、matched/applied カウンタと label hits は priority/swap 順に動くが操舵交通はどちらの WAN からも出ずブラックホール（ping 双方向100% loss、対向捕捉なし）、carrier-down failover 不成立（hits は断側 WAN に増え続けた）、素 DIA 正常で wanNatEnabled=false 逆向き到達確認、撤回で交通復旧。ED-02b.2／ML-01a 不合格、F52 はパッチ167でコード修正済み。第21弾再検証 PASS：neighbor 未解決 ml-on、交通双方向、priority/swap hits と対向捕捉 egress、iperf 約315/364 Mbit/s、F54 削除拒否 PASS、撤回クリーン。carrier-down は観測のみで不成立（パッチ172〜173前、ホスト carrier feed 実装済み・timed 脚第22弾待ち）。ED-02b.2／ML-01a 閉鎖は主張せず。第22弾：carrier timed 脚 P6-09b PASS（中断1.03秒・欠落4発、failback 約3秒、ホスト carrier feed 実機確認）。ED-02b.2／ML-01a 閉鎖は依然主張せず（品質再選択・IPv6・override・load-balancing・kernel 脚が第23弾に残る）。第23弾：品質再選択 PASS（netem delay400 で約15秒で WAN-B へ、約30秒で復帰）、load-balancing PASS（iperf3 -P 8 で両 label に hits）、ポリシー毎 override PASS（絞った側だけ移動）、IPv6 multilink は F57 で FAIL（policy6 matched 113,920／applied 0／fallback 113,920、素の routing のみ。原典に gateway6 は無く v6 next-hop の供給源は本人の設計判断、パッチ178は名指しのみで steering 追加なし）、kernel multilink は F58／F59 で FAIL（下記）。ED-02b.2／ML-01a と ED-02b.1 は閉じていません。VPP 再起動脚は第20弾 PARTIAL（F53）、第21弾も F55 で PARTIAL（F51/F53 消滅、約38秒収束・交通復旧、初回 apply は backend 固定10秒で502。パッチ171修正済み・再検証第22弾待ち）。第22弾も F56 で PARTIAL（F51/F53/F55 消滅を確認——初回 apply 36.0秒で名前付き応答——F44 linux-cp 読み戻しで502、watchdog restore と2回目 apply は即収束。パッチ175修正済み・再検証第23弾待ち）。第23弾も PARTIAL で F56 継続（パッチ175の再投入2回が発火しても経路は載らず35.8秒で502・configVersion 不変、後の apply は200で交通復旧。根本原因は pair 存在前の lcp-sync 再投入と tap アドレス同期欠落と証明済み、パッチ177でコード修正済み・実機再検証は第24弾待ち）。第23弾も PARTIAL で F56 継続（パッチ175の再投入2回が発火しても経路は載らず35.8秒で502・configVersion 不変、後の apply は200で交通復旧。根本原因は pair 存在前の lcp-sync 再投入と tap アドレス同期欠落と証明済み、パッチ177でコード修正済み・実機再検証は第24弾待ち）。以下第20弾記録：F51 の broken pipe は消え（初回 apply は再接続し CLI 実行まで到達）、パッチ159の dump 照合再投入が動作し watchdog restore は約52秒で収束したが、初回 apply は F53 インタフェース作成競合で502（パッチ168でコード修正済み・再検証は第21弾待ち）。 | 実装済み（パッチ101–105）: LAN は DPDK、WAN はカーネル所有 af-packet、HTB ツリーは物理 WAN netdev 上。プレーン同一性、Ansible 描画／拒否、名前解決、事前検査、HTB 描画、撤回、ウォッチドッグは fixture 検証済み。**ライブ実行記録なし——実トラフィック下のシェーピング、撤回／永続化、性能は未検証（ED-18a.3–a.5、ランブック P6-22）。** ED-02 変種脚ではありません（判断 D7）。脚は ED-18 配下にあります。 | 収束を実地確認済み（P6-01b、プレーン排他収束含む）で、転送・NAT・firewall（P6-03c）、IPv6（P6-04c）、VXLAN＋GRE+xfrm トンネル（P6-05c/d）を管理ワークフロー経由・単一 VM netns 版（第3弾）で実トラフィック検証済み。LAN-NAT 1:1 は第9弾で AF-XDP 脚と同一保存ルール（パッチ126統一形式、F30 修正確認）の実トラフィック検証済み（P6-06c）、tc HTB QoS 脚は第10弾で実トラフィック検証済み（P6-07c：EF/AF11 マーキング、ECN 保持、チェックサム正常）で、逆向き policer 区別も第11弾で検証済み（F37：low 約21.8 対 high 約54.3 Mbit/s、EF 0xb8、AF11 0x28、bad cksum 0、P6-07c 退行なし）、strongSwan IKEv2 PSK 脚は第12弾で実トラフィック検証済み（P6-13a PASS：SA/CHILD 成立、トンネル経由双方向 ping、ESP カウンタ増加、撤回クリーン。F38/F40 実機確認。証明書形式 P6-13b は第19弾で PARTIAL（生成・保存・秘匿は実機証明済み、交渉は F50 identity 形式で失敗）、第20弾で PASS（パッチ164の F50 修正を実機確認：鏡像 CN= identity、トンネル ping/iperf 双方向、ESP カウンタ増加、撤回クリーン）——ED-02a.1 の単一VM残件は閉じた）（ED-02a.1 は VPP⇔VPP 証明書交渉と再配布完全証明の多VM残件で部分合格、kernel⇔VPP 証明書トンネルは記録済み制限）。FRR 話題脚は第17弾（単一 VM netns 範囲）で P6-11a PASS（IF-OSPF のみ・G1 確認、OSPF Full/DR・BGP Established・プレフィックス交換、`sendCommunity` 両形式・G2 確認、再配布対向可視性は補完脚で証明し gateway 対向自身形状の留保付き、`get-bgp-status` 実データ・FRR 再起動なし収束）、P6-11d 骨格・生成名保持確認（ACL 本体不在）。ED-02d.1/ED-14a はこの範囲で合格。 | 非対応——cradle は zebra-rs が必須です。 |
 | **zebra-rs** | 描画検証済み。linux-cp が FRR の場合と同様に zebra-rs のカーネル経路を VPP へ運びます。nexthop オブジェクト／seg6 経路が linux-cp 変換を生き残るかは未検証（ED-09）。 | 描画検証済み。linux-cp の留保は同上。 | 同じプレーン分類で zebra-rs とも選択可能。主張は上記ハイブリッド fixture 証拠であり、linux-cp の留保は同上で、ライブ実行記録はありません（ED-18a.3–a.5）。 | 描画検証済み。zebra-rs のライブ検証は静的経路の適用＋読み戻しまでで、OSPF/BGP/ポリシー YAML の読み戻しは未了（ED-04）。 | verb 配線実装済み（zebra-rs ドキュメント経由のネイティブブリッジ。トンネル/firewall/NAT は開示付きカーネルハイブリッド）。multilink 操舵の cradle 形態はありません（ED-08）。cradle のライブ実行記録なし。 |
 
 データプレーンで形態が変わる機能。「VPP 系」列は共通の VPP 形態を
@@ -222,7 +245,7 @@ VPP+AF-XDP の合格（単一 VM 版の veth 上を含む）は VPP+DPDK を
 
 | 機能 | VPP 系 | VPP+DPDK/af-packet WAN（ハイブリッド） | kernel | cradle |
 |---|---|---|---|---|
-| multilink | 完全形：`reflexion-fwabf` プラグイン、パケット単位選択、IPv4＋IPv6（拡張）、ポリシー毎品質オーバーライド（拡張）。制御プレーンはライブ確認済み、トラフィックは第20弾で F52 により FAIL、第21弾で AF-XDP 中核再検証 PASS（F52 実機解消、priority/swap egress 対向捕捉）。carrier-down failover は当時不成立でパッチ172〜173で実装済み、第22弾で timed 脚 PASS（P6-09b：中断1.03秒・欠落4発、failback 約3秒）のため ML-01a は依然不合格（ML-01：品質再選択／IPv6／override／load-balancing と kernel 脚が第23弾に残る）。CLI トランスポートはピン版数 VPP ビルドで ACL 作成と統計リセットができず、バイナリ API が完全経路です（ML-06、本人の決定で開いたまま）。 | VPP 系と同じ（操舵はプラグインに残り、シェーピング済み WAN の HTB キューイング遅延を品質モニタが観測します）。実装済み、トラフィック未検証（ED-18a.3）。 | agent 専有の `ip rule`／テーブルによる経路レベル操舵、適格性エンジンは共通。load balancing は ECMP フローハッシュ（意味差を開示）。wan-rx attach は表現不可でプラン注記に計数。 | 適用しません——cradle の eBPF パイプラインはカーネルのポリシー経路を見ません（ED-08）。 |
+| multilink | 完全形：`reflexion-fwabf` プラグイン、パケット単位選択、IPv4＋IPv6（拡張）、ポリシー毎品質オーバーライド（拡張）。制御プレーンはライブ確認済み、トラフィックは第20弾で F52 により FAIL、第21弾で AF-XDP 中核再検証 PASS（F52 実機解消、priority/swap egress 対向捕捉）。carrier-down failover は当時不成立でパッチ172〜173で実装済み、第22弾で timed 脚 PASS（P6-09b：中断1.03秒・欠落4発、failback 約3秒）し、第23弾で品質再選択（約15秒で WAN-B へ、約30秒で復帰）・load-balancing（両 label）・ポリシー毎 override が PASS、IPv6 multilink は F57 で FAIL（policy6 全 fallback、素の routing のみ。原典に gateway6 は無く v6 next-hop の供給源は本人の設計判断。パッチ178は名指しのみ）のため ML-01a は依然不合格（IPv6 steering が残る）。CLI トランスポートはピン版数 VPP ビルドで ACL 作成と統計リセットができず、バイナリ API が完全経路です（ML-06、本人の決定で開いたまま）。 | VPP 系と同じ（操舵はプラグインに残り、シェーピング済み WAN の HTB キューイング遅延を品質モニタが観測します）。実装済み、トラフィック未検証（ED-18a.3）。 | agent 専有の `ip rule`／テーブルによる経路レベル操舵、適格性エンジンは共通。load balancing は ECMP フローハッシュ（意味差を開示）。wan-rx attach は表現不可でプラン注記に計数。第23弾 kernel 脚は F58／F59 で FAIL（初回 apply が未存在 steering table で502、ECMP の table argv 位置。table 事前作成で priority／swap／品質は動作、carrier timed 未測定）。パッチ179でコード修正済み・実機再検証待ち、ED-02b.1 は閉じていません。 | 適用しません——cradle の eBPF パイプラインはカーネルのポリシー経路を見ません（ED-08）。 |
 | QoS | 分類・DSCP マーキング・inbound ポリシングを適用。outbound 階層スケジューリングは計数して開示し、適用しません（上流 VPP に HQoS 相当が無く、再移植は検討の上で見送り）。カーネル tc ホップ経由の送出スケジューリングは次列のハイブリッドプレーン（ED-18a）であり、本形態ではありません。 | 分類／DSCP マーキング／inbound ポリシングは VPP 系と同様に VPP 内、加えて VPP の DSCP マークでキーイングした tc HTB 送出ツリーを物理 WAN netdev に描画——スケジューリング行は適用され、数えて落としません。実装済み・fixture 検証済み。ライブシェーピング（クラスカウンタ、realtime 上限、借用、トンネル外側ヘッダマーキング）は未検証（ED-18a.3）。オフロードは判断 D4 で有効のままのため、GSO 下で HTB 会計は歪みます（ユーザーガイド2.1.1節）。 | tc HTB 送出ツリー＋DSCP 分類——HQoS の指定等価物。 | kernel と同じ tc HTB。 |
 | IKEv2 | VPP ikev2 プラグイン。proposal はキーサイズ明示のピン留め CLI 構文で描画（F39 構文・鍵長と IKE/CHILD 交渉は第12弾 P6-13e で実機確認。ESP トンネルトラフィックは第15弾で実トラフィック検証済み、単一 VM netns 範囲で P6-13e PASS：トンネル ping/iperf 双方向、ESP encrypt 7,181／decrypt 81,585、crypto error 0、ip4-local 未知プロトコル増加なし、撤回クリーン、2回目 apply 冪等——F45 の保護 GRE 修正を実機確認。DPDK 接続形式 P6-13d は未実施）。replay 窓は 512（原典の 448 は2の冪でなく、上流の replay チェックは常時有効）。IKE SA 寿命は上流に概念が無く相手主導、PFS は主導・強制不可——残存制限として記録。証明書ファイルは applier が配置。証明書プロビジョニングは原典準拠で実装済み（パッチ161–163。P6-13b は第19弾で PARTIAL——生成・保存・秘匿・local-key・撤回は実機証明済み、交渉は F50——第20弾で kernel PASS、F50 実機解消確認）：端末上 RSA-4096 自己署名生成（openssl CLI、CN=machineId、360日、鍵は端末外に出ない）、backend 保存・再配布・30日ローテーション。再配布の完全証明は両端管理待ち、VPP⇔VPP 証明書交渉は多VM。F50（パッチ164、第19弾発見、kernel 形式は第20弾で実機確認）：strongSwan 証明書 remote.id は CN=<machineId> 描画（CN のみ証明書に SAN 無し、原典 openssl 形式を維持）、VPP は原典どおり両 id トンネル修飾 fqdn 描画。kernel⇔VPP 証明書トンネルは記録済み制限のまま（CERT 無し修飾 FQDN 対 CN= 期待）。 | VPP 系と同じ（VPP ikev2 プラグイン）。スケジューリング用トンネル外側ヘッダ DSCP マーキングは ED-18a.3 で、トンネル形式毎に未検証です。 | swanctl 描画による strongSwan（端末生成証明書の local.certs 含む。P6-13b は第19弾で PARTIAL、第20弾で kernel PASS・パッチ164の F50 修正を実機確認。ED-02a.1 は多VM残件で部分合格）。モデルに DPD パラメータ自体が無いため strongSwan 既定が支配。削除した接続定義は charon 再起動まで残ります（swanctl に unload が無い）。 | kernel と同じ。 |
 | LAN NAT 1:1 | 自前プラグイン `vpp-plugin-lannat` で意味論を再現。第10弾で AF-XDP 実トラフィック検証済み（P6-06b、F33 再設計確認、F26 arc 単一含む）。 | VPP 系と同じ。トラフィック未検証。 | nftables。第9弾で単一 VM netns 版・AF-XDP 脚と共有する統一保存形式の実トラフィック検証済み（P6-06c）。 | nftables（開示付きカーネルハイブリッド）。トラフィック未検証。 |
@@ -278,13 +301,26 @@ VPP+AF-XDP の合格（単一 VM 版の veth 上を含む）は VPP+DPDK を
   パッチ172〜173前で不成立を観測。ED-02b.2／ML-01a
   閉鎖は主張せず）、carrier timed 脚の第22弾 PASS
   （P6-09b：中断1.03秒・欠落4発、failback 約3秒。
-  ED-02b.2／ML-01a 閉鎖は依然主張せず）と VPP
+  ED-02b.2／ML-01a 閉鎖は依然主張せず）、品質
+  再選択・load-balancing・override 脚の第23弾 PASS
+  と IPv6 multilink の F57 FAIL（policy6 全
+  fallback、素の routing のみ）・kernel multilink
+  脚の F58／F59 FAIL（初回 apply の未存在 table、
+  ECMP argv。パッチ179でコード修正済み・実機待ち、
+  carrier timed 未測定。ED-02b.2／ML-01a と
+  ED-02b.1 は閉じていない）と VPP
   再起動脚の第20弾（F53）・第21弾（F55：約38秒収束、
   初回 apply は backend 10秒 job タイムアウトで502。
   パッチ171で修正済み）・第22弾（F56：F51/F53/F55
   消滅、初回 apply 36.0秒で F44 linux-cp 読み戻しの
   名前付き502、watchdog restore と2回目 apply は
-  即収束。パッチ175で修正済み・再検証第23弾待ち）
+  即収束。パッチ175で修正済み・再検証第23弾待ち）・
+  第23弾（F56 継続：パッチ175の再投入2回が発火
+  しても経路は載らず35.8秒で502・configVersion
+  不変、後の apply は200で交通復旧。根本原因は
+  pair 存在前の lcp-sync と tap アドレス同期欠落と
+  証明済み、パッチ177でコード修正済み・実機
+  再検証は第24弾待ち）
   PARTIAL、
   virtio NIC での DPDK vfio バインドと
   再起動永続化（リンク基準はラボで未達）。これは VM／veth
@@ -294,9 +330,11 @@ VPP+AF-XDP の合格（単一 VM 版の veth 上を含む）は VPP+DPDK を
   転送・NAT・トンネル実トラフィック、cradle 転送と操舵、
   全プレーンの multilink 転送・強制方向・品質駆動の
   再選択・キャリア断フェイルオーバー（AF-XDP 中核は
-  第21弾 PASS、carrier timed 脚も第22弾 PASS。品質
-  再選択・IPv6・override・load-balancing と kernel 脚が
-  残る）、VPP⇔VPP 証明書交渉と
+  第21弾 PASS、carrier timed 脚も第22弾 PASS、品質
+  再選択・load-balancing・override も第23弾 PASS。
+  IPv6 steering（F57、設計判断）と kernel 脚
+  （F58／F59、コード修正済み・実機待ち）が残る）、
+  VPP⇔VPP 証明書交渉と
   証明書再配布の完全証明（ED-02a.1 の多VM残件。kernel
   P6-13b 脚は第20弾で合格）と DPDK 形式の
   VPP ikev2 脚 P6-13d、

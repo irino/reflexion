@@ -545,6 +545,23 @@ Recording rules:
   ML-01a closure is not claimed -- P6-09b's carrier timed
   leg, quality re-selection, IPv6, overrides and
   load-balancing, and the kernel leg, remain.
+- **Tranche 23 result (2026-12-23):** the
+  load-balancing leg of P6-08b PASSed (load-balancing
+  group, `iperf3 -P 8` about 94 Mbit/s within the
+  100 Mbps basis, both labels took hits -- WAN-A
+  about +140k, WAN-B about +22k -- so both WANs
+  carried traffic). The kernel form P6-08c FAILed as
+  new findings F58/F59: the first kernel multilink
+  apply answered HTTP 502 on the absent steering
+  table (`ip route show table 200`: `Error: ipv4:
+  FIB table does not exist.`, configVersion
+  unchanged), and kernel load-balancing answered 502
+  on the ECMP argv (`table` trailed after the
+  nexthop sections). With table 200 pre-created by
+  hand, priority and swap steered correctly (ping
+  5/5 each way). Both are fixed in code in patch
+  179; live re-verify pending. ED-02b.1 is not
+  closed.
 
 ### P6-09 — Multilink failover and quality re-selection
 
@@ -639,6 +656,32 @@ Recording rules:
   ED-02b.2 / ML-01a closure is not claimed -- quality
   re-selection, IPv6, overrides, load-balancing and
   the kernel leg remain for tranche 23.
+- **Tranche 23 result (2026-12-23):** quality
+  re-selection PASSed (link-quality group, netem
+  delay400 = 400 ms + 5% loss on WAN-A: re-selected
+  to WAN-B in about 15 s -- WAN-A hits froze, WAN-B
+  hits rose -- and back to WAN-A about 30 s after
+  removal; bidirectional ping 5/5, iperf about 272
+  Mbit/s). The per-policy override PASSed (plugin
+  CLI `fwabf quality-requirements policy 31 rtt 10`
+  tightened only the /24-side rule; under mild
+  impairment the tightened side's pings moved to
+  WAN-B +10 / WAN-A +0 while the default side stayed
+  WAN-A +10 / WAN-B +0; clear removed the override).
+  IPv6 multilink FAILed as new finding F57:
+  fd00:60::/64 priority and swap applied 200 and
+  ping6/iperf6 passed, but policy6 matched 113,920 /
+  applied 0 / fallback 113,920 with label6 hits 0 --
+  plain routing only, no steering. There is no
+  gateway6 in the original, so the v6 next-hop
+  source is a maintainer design decision; patch 178
+  names unsteerable rules and does not add steering.
+  Kernel quality re-selection (P6-09c) worked with
+  the steering table pre-created (about 15 s to
+  WAN-B under delay400, back on removal), but the
+  kernel leg FAILed overall as F58/F59 (P6-08
+  above) and its carrier timed leg is unmeasured.
+  ED-02b.2 / ML-01a and ED-02b.1 are not closed.
 
 ### P6-10 — Plugin throughput / mutex observation
 
@@ -1789,6 +1832,22 @@ converged at once with traffic restored (iperf
 code in patch 175 (in-apply FRR re-assert of missing
 routes during the readback); tranche 23 re-verifies
 the first apply succeeding with its version advancing.
+Tranche 23 result (2026-12-23): PARTIAL, F56
+continued -- both patch-175 in-apply re-asserts
+fired (journal attempts 1/2 and 2/2) and the static
+routes still never landed in the VPP FIB (HTTP 502
+after 35.8 s, configVersion unchanged); a later
+apply answered 200 and traffic recovered (iperf
+about 286 Mbit/s). The root cause is now proven:
+the head-of-apply `lcp lcp-sync on` re-assert ran
+before any linux-cp pair existed and pair creation
+alone does not sync the VPP interfaces' addresses
+onto the taps, so the taps had no connected route
+and the interface-bound statics stayed inactive.
+Fixed in code in patch 177 (second `lcp-sync`
+re-assert after pair creation); tranche 24
+re-verifies the first apply succeeding with its
+version advancing and no watchdog restore needed.
 Self-recovery remains not
 implemented by decision. A
 run that skipped the ordering rule still proves

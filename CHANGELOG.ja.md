@@ -54,6 +54,40 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Changed
 
+- **Phase 6 第23弾結果の反映**（未決事項 ED-02）：
+  文書のみ。登録簿・互換マトリクス・Phase 6
+  ランブック（日英）に第23弾（2026-12-23、単一VM
+  netns版）を判定どおり、格上げなしで記録しました。
+  VPP 再起動直後の初回 apply 脚は PARTIAL で発見事項
+  F56 が継続しました：パッチ175の同一 apply 内 FRR
+  再投入が2回発火しても静的経路は VPP FIB に載らず
+  （35.8秒で HTTP 502、configVersion 不変）、後の
+  apply は200で交通も復旧しました。F56 の根本原因は
+  証明済みです——apply 冒頭の `lcp lcp-sync on`
+  再投入が linux-cp pair の存在前に走り、pair 作成
+  だけでは VPP インタフェースのアドレスが tap へ
+  同期されないため tap に connected 経路が無く、
+  インタフェース束縛の静的経路が不活性のままでした
+  ——パッチ177でコード修正済み、実機再検証は第24弾
+  待ちです。AF-XDP では品質再選択が PASS（netem
+  delay400 で約15秒で WAN-B へ再選択、解除後約30秒
+  で WAN-A へ復帰）、load-balancing が PASS
+  （`iperf3 -P 8` で両 label に hits）、ポリシー毎
+  override が PASS（絞った側のポリシーだけが移動）
+  しました。IPv6 multilink は新規発見事項 F57 で
+  FAIL：policy6 matched 113,920／applied 0／
+  fallback 113,920 で素の routing のみ、steering は
+  効いていません。原典に `gateway6` は無く、v6
+  next-hop の供給源は本人の設計判断です。パッチ178
+  は steering できないルールを名指しするだけで
+  steering は追加しません。kernel multilink 脚は
+  新規発見事項 F58／F59 で FAIL（初回 apply が
+  未存在 steering table で502、ECMP の `table` argv
+  位置不正）。table を事前作成すれば priority／
+  swap／品質は動作しました。両方ともパッチ179で
+  コード修正済み・実機再検証待ちで、kernel carrier
+  timed 脚は未測定です。ED-02b.2／ML-01a と
+  ED-02b.1 は閉じず、閉じた親はなく親21件不変です。
 - **steering できない multilink ルールを無言にせず
   名指し**（発見事項 F57、未決事項 ED-02）：保存
   インタフェース形状は `addr6` を持つ一方 gateway は

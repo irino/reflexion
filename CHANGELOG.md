@@ -55,6 +55,44 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Changed
 
+- **Phase 6 tranche 23 results reflected** (open item
+  ED-02): documentation only. The register, the
+  compatibility matrix and the Phase 6 runbook (EN+JA)
+  record tranche 23 (2026-12-23, single-VM netns
+  variant) exactly as judged, with no upgrades. The
+  VPP-restart first-apply leg was PARTIAL, finding F56
+  continued: patch 175's two in-apply FRR re-asserts
+  fired and the static routes still never landed in
+  the VPP FIB (HTTP 502 after 35.8 s, configVersion
+  unchanged); a later apply answered 200 and traffic
+  recovered. F56's root cause is now proven -- the
+  head-of-apply `lcp lcp-sync on` re-assert ran before
+  any linux-cp pair existed and pair creation alone
+  does not sync the VPP interfaces' addresses onto
+  the taps, so the taps carried no connected route
+  and the interface-bound statics stayed inactive --
+  and is fixed in code in patch 177, live re-verify
+  pending tranche 24. On AF-XDP, quality re-selection
+  PASSed (re-selected to WAN-B in about 15 s under
+  netem delay400, back to WAN-A about 30 s after
+  removal), load-balancing PASSed (both labels took
+  hits under `iperf3 -P 8`), and the per-policy
+  override PASSed (only the tightened policy moved).
+  IPv6 multilink FAILed as new finding F57: policy6
+  matched 113,920 / applied 0 / fallback 113,920 --
+  plain routing only, no steering; there is no
+  `gateway6` in the original, so the v6 next-hop
+  source is a maintainer design decision, and patch
+  178 only names unsteerable rules, it does not add
+  steering. The kernel multilink leg FAILed as new
+  findings F58/F59 (first apply 502 on the absent
+  steering table; ECMP `table` argv position), with
+  priority/swap/quality working once the table was
+  pre-created; both are fixed in code in patch 179,
+  live re-verify pending, and the kernel carrier
+  timed leg is unmeasured. ED-02b.2/ML-01a and
+  ED-02b.1 are not closed; no parent closes, count
+  stays 21 parents.
 - **Unsteerable multilink rules are named, not silent**
   (finding F57, open item ED-02): the saved interface
   shape carries `addr6` but a single gateway (IPv4 for

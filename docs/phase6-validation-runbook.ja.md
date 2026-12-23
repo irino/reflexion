@@ -437,6 +437,21 @@ Docker の状態を採取し、`SHA256SUMS` で封をして tar 化します。
   ED-02b.2／ML-01a 閉鎖は主張しません——P6-09b carrier
   timed 脚、品質再選択、IPv6、override、load-balancing、
   kernel 脚が残ります。
+- **第23弾結果（2026-12-23）：** P6-08b の
+  load-balancing 脚は PASS（load-balancing グループ、
+  `iperf3 -P 8` 約94 Mbit/s で100Mbps basis 内、両
+  label に hits——WAN-A 約+140k、WAN-B 約+22k——で
+  両 WAN が交通を担いました）。kernel 形式 P6-08c は
+  新規発見事項 F58／F59 で FAIL：初回 kernel
+  multilink apply が未存在 steering table で HTTP
+  502（`ip route show table 200`：`Error: ipv4: FIB
+  table does not exist.`、configVersion 不変）、
+  kernel load-balancing も ECMP argv（`table` が
+  nexthop 節の後）で502でした。table 200 を手で
+  事前作成すれば priority・swap とも正しく操舵
+  しました（ping 各5/5）。両方ともパッチ179で
+  コード修正済み、実機再検証待ちです。ED-02b.1 は
+  閉じていません。
 
 ### P6-09 — multilink フェイルオーバと品質再選択
 
@@ -507,6 +522,29 @@ Docker の状態を採取し、`SHA256SUMS` で封をして tar 化します。
   carrier 脚のみで、ED-02b.2／ML-01a 閉鎖は主張せず、
   品質再選択・IPv6・override・load-balancing と kernel
   脚が第23弾に残ります。
+- **第23弾結果（2026-12-23）：** 品質再選択は PASS
+  （link-quality グループ、WAN-A へ netem delay400
+  ＝400ms＋5% loss：約15秒で WAN-B へ再選択——
+  WAN-A hits 凍結、WAN-B hits 増加——解除後約30秒で
+  WAN-A へ復帰。ping 双方向5/5、iperf 約272
+  Mbit/s）。ポリシー毎 override も PASS（プラグイン
+  CLI `fwabf quality-requirements policy 31 rtt 10`
+  で /24 側ルールだけを絞り、mild impairment 下で
+  絞った側は WAN-B +10／WAN-A +0、既定側は WAN-A
+  +10／WAN-B +0。clear で消去確認）。IPv6 multilink
+  は新規発見事項 F57 で FAIL：fd00:60::/64 の
+  priority・swap とも apply 200 で ping6／iperf6 は
+  通りましたが、policy6 matched 113,920／applied
+  0／fallback 113,920、label6 hits 0 で素の routing
+  のみ、steering は効いていません。原典に gateway6
+  は無く、v6 next-hop の供給源は本人の設計判断
+  です。パッチ178は steering できないルールを
+  名指しするだけで steering は追加しません。kernel
+  品質再選択（P6-09c）は steering table 事前作成で
+  動作しました（delay400 で約15秒で WAN-B へ、解除
+  で復帰）が、kernel 脚全体は F58／F59（上記 P6-08）
+  で FAIL、carrier timed 脚は未測定です。
+  ED-02b.2／ML-01a と ED-02b.1 は閉じていません。
 
 ### P6-10 — プラグインスループット／Mutex 観測
 
@@ -1503,6 +1541,20 @@ restore と2回目 apply は共に即収束し交通復旧（iperf
 修正済み（読み戻し中の不足経路の同一 apply 内 FRR
 再投入）。第23弾で初回 apply 成功と version 前進を
 再検証します。
+第23弾結果（2026-12-23）：PARTIAL、F56 継続——
+パッチ175の同一 apply 内再投入が2回とも発火
+（journal attempt 1/2・2/2）しても静的経路は VPP
+FIB に載らず（35.8秒で HTTP 502、configVersion
+不変）、後の apply は200で交通も復旧しました
+（iperf 約286 Mbit/s）。根本原因は証明済みです：
+apply 冒頭の `lcp lcp-sync on` 再投入が linux-cp
+pair の存在前に走り、pair 作成だけでは VPP
+インタフェースのアドレスが tap へ同期されない
+ため、tap に connected 経路が無くインタフェース
+束縛の静的経路が不活性のままでした。パッチ177で
+コード修正済み（pair 作成後の2回目 `lcp-sync`
+再投入）。第24弾で初回 apply 成功・version 前進・
+watchdog restore 不要を再検証します。
 自己回復は決定により未実装のままです。順序規則を
 飛ばした実行がデータプレーンについて何も証明しないことは
 変わりません。

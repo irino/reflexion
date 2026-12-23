@@ -1763,8 +1763,32 @@ closes, count stays 21 parents.
       feed confirmed live); ED-02b.2 / ML-01a closure
       is still not claimed (quality re-selection,
       IPv6, override, load-balancing and the kernel
-      leg remain for tranche 23). The VPP-restart leg in
-      the same tranche was PARTIAL (finding F53 below).
+      leg remain for tranche 23). Tranche 23
+      (2026-12-23) PASSed quality re-selection on
+      AF-XDP (netem delay400 on WAN-A: re-selected to
+      WAN-B in about 15 s, back to WAN-A about 30 s
+      after removal), load-balancing (iperf3 -P 8,
+      both labels took hits) and the per-policy
+      override (only the tightened policy moved to
+      WAN-B under mild impairment, the default policy
+      stayed on WAN-A), and FAILed IPv6 multilink as
+      new finding F57 (policy6 matched 113,920 /
+      applied 0 / fallback 113,920, label6 hits 0 --
+      plain routing only, no steering; no gateway6 in
+      the original, the v6 next-hop source is a
+      maintainer design decision, patch 178 names
+      unsteerable rules without adding steering) and
+      the kernel multilink leg as new findings
+      F58/F59 (first apply 502 on the absent steering
+      table; ECMP table argv position;
+      priority/swap/quality worked with the table
+      pre-created; fixed in code in patch 179, live
+      re-verify pending; kernel carrier timed
+      unmeasured). ED-02b.2 / ML-01a and ED-02b.1
+      are not closed. The VPP-restart leg in
+      tranche 22 was PARTIAL (finding F56 below), and
+      tranche 23 ran it again as PARTIAL, F56
+      continued (below).
     - Dump-reconcile note (patch 159): multilink convergence after a VPP restart
       under a running agent is implemented (dump-verified invalidation and full
       re-inject; design `docs/edge/phase5/phase5-multilink-dump-reconcile.md`).
@@ -1792,6 +1816,15 @@ closes, count stays 21 parents.
       restore and the second apply converged at once
       with traffic restored. F56 is fixed in code in
       patch 175, re-verify pending tranche 23.
+      Tranche 23 ran it as PARTIAL, F56 continued:
+      both patch-175 re-asserts fired and the routes
+      never landed (502 after 35.8 s, configVersion
+      unchanged); a later apply answered 200 and
+      traffic recovered. The root cause is now proven
+      (lcp-sync re-asserted before the linux-cp pairs
+      exist, tap address sync missing; see F56 below)
+      and fixed in code in patch 177, live re-verify
+      pending tranche 24.
   - ED-02c DPDK PMD binding: `dpdk_mode=vm-nic` (vfio-pci whitelist). The previous wording
     ("on a real/VM NIC") let either medium close it.
     - ED-02c.1 binding on VM (virtio) NICs, surviving reboot. **Partial** (P6-02a, tranche 2,
@@ -2712,6 +2745,85 @@ closes, count stays 21 parents.
   name after exactly two re-asserts; present
   immediately means no re-assert call). No pass is
   recorded here and the open count stays 21.
+  Tranche 23 (2026-12-23) ran the restart leg again
+  as PARTIAL, F56 continued, and disproved the
+  mechanism reading above: both in-apply FRR
+  re-asserts fired (attempts 1/2 and 2/2 in the
+  journal) and the static routes still never reached
+  the VPP FIB -- HTTP 502 after 35.8 s,
+  configVersion unchanged; a later apply answered
+  200 and traffic recovered (iperf about 286
+  Mbit/s). Re-asserting the FRR configuration was
+  never the convergence trigger, and the route
+  pre-flight does not prove the tap
+  address/connected route for interface-bound routes
+  (it skips their resolution check). The root cause
+  is now proven from the tranche-21/22 VPP journals:
+  the head-of-apply `lcp lcp-sync on` re-assert runs
+  before any linux-cp pair exists on the first apply
+  after a VPP restart, and pair creation alone does
+  not sync the VPP interfaces' addresses onto the
+  taps, so the taps carry no connected route, the
+  interface-bound statics stay inactive in zebra and
+  out of the kernel, and linux-cp has nothing to copy
+  into the VPP FIB; the sync burst appears only at
+  the next apply's head re-assert, immediately before
+  that apply converges. Fixed in code (patch 177):
+  the apply re-asserts `lcp lcp-sync on` a second
+  time after the plan's CLI section has created the
+  pairs and before the MTU converge and the routing
+  apply; patch 175's bounded re-assert stays as the
+  belt for a genuinely missed kernel route event.
+  Live re-verify pending the tranche-24 restart leg
+  (first apply 200, configVersion advancing, no
+  watchdog restore needed). No pass is recorded here
+  and the open count stays 21.
+- Finding F57 (Phase 6 tranche 23, 2026-12-23):
+  IPv6 multilink steering does not exist on any
+  plane. The saved interface shape carries addr6 but
+  a single gateway (IPv4 for a static WAN, as in the
+  original; there is no gateway6 in the original
+  agent, management, or golden master), so a DIA
+  interface renders only its IPv4 multilink link and
+  an IPv6 rule's labels resolve to no IPv6 link.
+  Tranche 23: fd00:60::/64 priority and swap applied
+  200 with ping6/iperf6 passing, but policy6 matched
+  113,920 / applied 0 / fallback 113,920 and label6
+  hits were 0 on both labels -- plain routing only;
+  the kernel form likewise installed no ip -6 rule,
+  silently, under a successful apply. Patch 178
+  names each unsteerable rule (rule, labels,
+  destination, actual fallback) in the plan notes; it
+  does not add IPv6 DIA steering. The v6 next-hop
+  source (a new saved field, runtime discovery, or
+  another shape) is a maintainer compatibility design
+  decision still to be taken. ED-02b.2 / ML-01a and
+  ED-02b.1 are not closed by tranche 23; the open
+  count stays 21.
+- Findings F58/F59 (Phase 6 tranche 23, 2026-12-23):
+  the kernel multilink leg FAILed. F58: the first
+  kernel multilink apply answered HTTP 502
+  (`ip route show table 200` on the absent band
+  table: `Error: ipv4: FIB table does not exist.`),
+  configVersion unchanged -- the read-before-replace
+  never reached the replace that creates the table,
+  so the first apply always failed. With table 200
+  pre-created by hand, priority, swap and quality
+  re-selection (about 15 s to WAN-B under delay400,
+  back on removal) all worked. F59: kernel
+  load-balancing answered 502 because the ECMP route
+  argv trailed `table 200` after the nexthop
+  sections, which iproute2 rejects. IPv6 steering
+  was absent per F57 (no ip -6 rule, plain routing);
+  the leg's ping6 outage was lab-side (peer address
+  lost on carrier down/up), not a product finding.
+  The kernel carrier timed leg is unmeasured (F58
+  kept steering out). Both fixed in code (patch
+  179): the absent-table read is the empty state for
+  the agent's own band table only, and `table`
+  follows the prefix in every route argv shape. Live
+  re-verify pending; ED-02b.1 is not closed and the
+  open count stays 21.
 - Carrier-down failover implemented in code
   (patches 172-173, maintainer decision 2026-12-23
   option (a), the host-carrier feed): the agent
@@ -2731,9 +2843,11 @@ closes, count stays 21 parents.
   tranche 22 (1.03 s interruption, 4 ping lost,
   hits moved to the surviving WAN, failback about
   3 s after carrier up); ED-02b.2 / ML-01a are not
-  closed by this (quality/IPv6/override/
-  load-balancing and kernel legs remain) and the
-  open count stays 21.
+  closed by this. Tranche 23 then PASSed quality
+  re-selection, load-balancing and override and
+  FAILed IPv6 (F57) and the kernel leg (F58/F59),
+  so ED-02b.2 / ML-01a and ED-02b.1 remain open and
+  the open count stays 21.
 - Finding F54 (2026-12-22): the backend generic
   delete had no reference check, so deleting a path
   label that device interfaces, active tunnels or ML
@@ -3380,7 +3494,19 @@ closes, count stays 21 parents.
   (1.03 s interruption, 4 lost, failback about 3 s);
   ML-01a still does not pass (quality re-selection,
   IPv6, override, load-balancing and kernel legs
-  remain for tranche 23).
+  remain for tranche 23). Tranche 23 PASSed quality
+  re-selection (about 15 s to WAN-B under netem
+  delay400, about 30 s back), load-balancing (both
+  labels took hits) and the per-policy override
+  (only the tightened policy moved), and FAILed
+  IPv6 multilink as F57 (policy6 matched 113,920 /
+  applied 0 / fallback 113,920, plain routing only;
+  no gateway6 in the original, v6 next-hop source a
+  maintainer design decision; patch 178 names
+  unsteerable rules, no steering added); the kernel
+  leg (ED-02b.1, not ML-01) FAILed as F58/F59.
+  ML-01a still does not pass (IPv6 steering
+  remains).
 - Evidence: PLAN D3 note ("traffic injection is blocked in this sandbox… leftovers handed to real hardware"), D4/D5 notes ("all that remains is the real-traffic verification on the user's VM, shared with the main body of D4 (including counter movement and quality-driven re-selection)"); `edge/vpp-plugin-multilink/README.md` (~108–114); multilink design status header (said "D5 open" until patch 22 corrected it).
 - Why deferred: Traffic injection is impossible in the sandbox (see ED-02b).
 - Unblocks: ED-02 VM setup with two interfaces/links and a traffic generator or peer. Runbook: [phase6-validation-runbook.md](phase6-validation-runbook.md) P6-08/P6-09. The single-VM netns variant (runbook section 12) supplies both links and the peer inside the existing VM and unblocks the quality re-selection leg via `tc netem` (no impairment VM); forwarding/counters/failover/quality can pass ML-01a there on the vpp-af-xdp plane; ML-01 itself stays open until ML-01b (DPDK) and ML-01c (managed both ends) pass, and performance remains ML-04/hardware.
