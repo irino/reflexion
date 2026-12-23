@@ -1475,6 +1475,27 @@ mod tests {
     }
 
     #[test]
+    fn with_gateway6_preserves_the_raw_interface_document() {
+        let interfaces = serde_json::json!([
+            {"devId": "pci:0000:00:08.00", "type": "WAN", "locked": true,
+             "addr6": "2001:db8::2/64", "customField": {"keep": [1, 2]}},
+            {"devId": "pci:0000:00:09.00", "type": "LAN"},
+        ]);
+        let next = with_gateway6(&interfaces, "pci:0000:00:08.00", " fe80::1 ");
+        assert_eq!(next[0]["gateway6"], "fe80::1");
+        assert_eq!(next[0]["customField"], serde_json::json!({"keep": [1, 2]}));
+        assert_eq!(next[0]["locked"], true);
+        assert!(next[1].get("gateway6").is_none());
+        // Empty clears the key; unknown devId is a no-op.
+        let cleared = with_gateway6(&next, "pci:0000:00:08.00", "");
+        assert!(cleared[0].get("gateway6").is_none());
+        assert_eq!(
+            with_gateway6(&interfaces, "pci:0000:00:0a.00", "fe80::1"),
+            interfaces
+        );
+    }
+
+    #[test]
     fn summary_line_reads_counters_from_untyped_sections() {
         let section = Some(serde_json::json!({ "connected": 1, "total": 3 }));
         assert_eq!(
@@ -3096,6 +3117,137 @@ fn DeviceJsonSection(
     }
 }
 
+/// Returns the device `interfaces` array with `gateway6`
+/// set (or removed, when `gateway6` is empty) on the
+/// interface with `dev_id`, preserving every other field
+/// of every interface verbatim: the typed `Interface`
+/// model does not carry the whole stored shape, so the
+/// edit runs on the raw document (F57). An unknown
+/// `dev_id` returns the array unchanged.
+fn with_gateway6(interfaces: &Value, dev_id: &str, gateway6: &str) -> Value {
+    let mut next = interfaces.clone();
+    if let Some(list) = next.as_array_mut() {
+        for iface in list.iter_mut() {
+            if iface.get("devId").and_then(Value::as_str) == Some(dev_id) {
+                if let Some(obj) = iface.as_object_mut() {
+                    if gateway6.trim().is_empty() {
+                        obj.remove("gateway6");
+                    } else {
+                        obj.insert(
+                            "gateway6".into(),
+                            Value::String(gateway6.trim().to_string()),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    next
+}
+
+/// One interface row of the WAN IPv6 gateway section:
+/// shows the stored addressing and edits `gateway6`
+/// (F57 extension; empty clears it). Client-side check
+/// is only that a non-empty value parses as a bare IPv6
+/// literal -- the backend enforces the pairing rules
+/// (valid `addr6`, WAN type) and its error is shown.
+#[component]
+fn WanGateway6Row(
+    session: Signal<Option<Session>>,
+    active: Session,
+    id: String,
+    interfaces: Value,
+    iface: Value,
+    on_saved: EventHandler<()>,
+) -> Element {
+    let dev_id = iface
+        .get("devId")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let name = iface
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let kind = iface
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let addr6 = iface
+        .get("addr6")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| {
+            let ip = iface.get("IPv6").and_then(Value::as_str)?;
+            let mask = iface.get("IPv6Mask")?;
+            let mask = mask
+                .as_str()
+                .map(str::to_string)
+                .or_else(|| mask.as_i64().map(|n| n.to_string()))?;
+            Some(format!("{ip}/{mask}"))
+        })
+        .unwrap_or_default();
+    let stored = iface
+        .get("gateway6")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let mut gateway6 = use_signal(|| stored.clone());
+    let mut message = use_signal(|| Option::<String>::None);
+    let save = {
+        let active = active.clone();
+        let id = id.clone();
+        let dev_id = dev_id.clone();
+        move |_| {
+            let value = gateway6.read().trim().to_string();
+            if !value.is_empty() && value.parse::<std::net::Ipv6Addr>().is_err() {
+                message.set(Some(format!("gateway6 {value} is not a bare IPv6 address")));
+                return;
+            }
+            let mut client = client_for(&active);
+            let id = id.clone();
+            let next = with_gateway6(&interfaces, &dev_id, &value);
+            message.set(None);
+            spawn(async move {
+                match client
+                    .update_value(
+                        &format!("/api/devices/{id}"),
+                        &serde_json::json!({ "interfaces": next }),
+                    )
+                    .await
+                {
+                    Ok(_) => on_saved.call(()),
+                    Err(problem) => message.set(Some(problem.to_string())),
+                }
+            });
+        }
+    };
+    let _ = session;
+    rsx! {
+        tr {
+            td { "{name}" }
+            td { "{dev_id}" }
+            td { "{kind}" }
+            td { "{addr6}" }
+            td {
+                input {
+                    value: "{gateway6}",
+                    placeholder: "fe80::1",
+                    oninput: move |event| gateway6.set(event.value()),
+                }
+            }
+            td {
+                button { onclick: save, "Save" }
+                if let Some(text) = message.read().clone() {
+                    p { class: "error", "{text}" }
+                }
+            }
+        }
+    }
+}
+
 /// Device detail extras: apply / delete actions, static routes,
 /// edge loopbacks and the JSON sub-resources of a device.
 #[component]
@@ -3147,6 +3299,26 @@ fn DeviceSections(session: Signal<Option<Session>>, active: Session, id: String)
         }
     });
     expire_session_on_auth_error(session, loopbacks);
+
+    // WAN IPv6 gateways (F57): the raw interfaces array,
+    // edited in place by WanGateway6Row so unmodelled
+    // stored fields survive (see with_gateway6).
+    let interfaces_client = client.clone();
+    let device_id = id.clone();
+    let mut interfaces = use_resource(move || {
+        let mut client = interfaces_client.clone();
+        let device_id = device_id.clone();
+        async move {
+            let document = client
+                .get_value(&format!("/api/devices/{device_id}"))
+                .await?;
+            Ok(document
+                .get("interfaces")
+                .cloned()
+                .unwrap_or(Value::Array(Vec::new())))
+        }
+    });
+    expire_session_on_auth_error(session, interfaces);
 
     let apply = {
         let active = active.clone();
@@ -3476,6 +3648,50 @@ fn DeviceSections(session: Signal<Option<Session>>, active: Session, id: String)
                 }
             }
             button { r#type: "submit", "Add loopback" }
+        }
+        h3 { "WAN IPv6 gateways" }
+        p {
+            "Optional gateway6 per interface (IPv6 DIA steering, F57). "
+            "Requires a valid IPv6 address (addr6) on a WAN interface; "
+            "leave empty to clear. Takes effect on the next apply."
+        }
+        match &*interfaces.read() {
+            None => rsx! { p { "Loading..." } },
+            Some(Err(problem)) => rsx! { p { class: "error", "{problem}" } },
+            Some(Ok(list)) => {
+                let rows: Vec<Value> = list
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                let all = list.clone();
+                rsx! {
+                    table {
+                        thead {
+                            tr {
+                                th { "Name" }
+                                th { "Interface" }
+                                th { "Type" }
+                                th { "IPv6 address" }
+                                th { "gateway6" }
+                                th {}
+                            }
+                        }
+                        tbody {
+                            for iface in rows.iter() {
+                                WanGateway6Row {
+                                    key: "{iface.get(\"devId\").and_then(Value::as_str).unwrap_or_default()}",
+                                    session,
+                                    active: active.clone(),
+                                    id: id.clone(),
+                                    interfaces: all.clone(),
+                                    iface: iface.clone(),
+                                    on_saved: move |_| interfaces.restart(),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         DeviceJsonSection {
             session,

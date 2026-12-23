@@ -103,8 +103,13 @@ fn wan_interfaces(device: &DeviceRecord) -> Vec<Value> {
                 .filter(|iface| {
                     let assigned = iface.get("isAssigned").and_then(Value::as_bool) == Some(true);
                     let kind = iface.get("type").and_then(Value::as_str).unwrap_or("");
-                    let is_wan =
-                        kind == "WAN" || (kind.is_empty() && iface.get("gateway").is_some());
+                    let is_wan = kind == "WAN"
+                        || (kind.is_empty()
+                            && (iface.get("gateway").is_some()
+                                || iface
+                                    .get("gateway6")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|g| !g.is_empty())));
                     let has_ipv4 = iface.get("IPv4").and_then(Value::as_str).is_some()
                         || iface.get("addr").and_then(Value::as_str).is_some();
                     assigned && is_wan && has_ipv4

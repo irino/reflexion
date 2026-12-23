@@ -2794,12 +2794,18 @@ closes, count stays 21 parents.
   silently, under a successful apply. Patch 178
   names each unsteerable rule (rule, labels,
   destination, actual fallback) in the plan notes; it
-  does not add IPv6 DIA steering. The v6 next-hop
-  source (a new saved field, runtime discovery, or
-  another shape) is a maintainer compatibility design
-  decision still to be taken. ED-02b.2 / ML-01a and
-  ED-02b.1 are not closed by tranche 23; the open
-  count stays 21.
+  does not add IPv6 DIA steering. The maintainer took
+  the design decision on 2026-12-24 (option A): a new
+  optional `gateway6` saved field, an extension beyond
+  the golden master. Stage 1 (patches 181-182) lands
+  backend storage/validation, the api-client model,
+  syncgen emission on the add-interface boundary and
+  the frontend input; the agent planes (link-key
+  family-ization, VPP/kernel/cradle rendering, the
+  patch-178 guard adjustment) are stage 2, and live
+  re-verification follows. IPv6 steering does not work
+  yet; ED-02b.2 / ML-01a and ED-02b.1 stay open and
+  the open count stays 21.
 - Findings F58/F59 (Phase 6 tranche 23, 2026-12-23):
   the kernel multilink leg FAILed. F58: the first
   kernel multilink apply answered HTTP 502

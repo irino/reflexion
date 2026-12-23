@@ -610,12 +610,18 @@ impl Ctx {
         let mut inferred_type = 0usize;
         for iface in &assigned {
             let dev_id = s(iface, "devId").ok_or("apply: assigned interface without devId")?;
+            // F57: a stored gateway6 that breaks the
+            // pairing rules fails generation by name,
+            // even on a NONE interface that would
+            // otherwise be skipped silently.
+            validate_gateway6_interfaces(&json!([iface]))
+                .map_err(|message| format!("apply: {message}"))?;
             let mut ty = s(iface, "type").unwrap_or_default();
             if ty == "NONE" {
                 continue;
             }
             if ty.is_empty() {
-                ty = if s(iface, "gateway").is_some() {
+                ty = if s(iface, "gateway").is_some() || gateway6_of(iface).is_some() {
                     "WAN".into()
                 } else {
                     "LAN".into()
@@ -706,6 +712,30 @@ impl Ctx {
                     }
                     entry["gateway"] = json!(gw);
                 }
+                // F57 syncgen -> agent boundary: the
+                // add-interface params carry `gateway6`
+                // (canonical bare IPv6 literal) exactly
+                // when the stored WAN interface sets one,
+                // always beside a non-empty `addr6` CIDR
+                // and the same `multilink.labels` as the
+                // IPv4 link; the key is absent otherwise,
+                // so existing sets are unchanged. Stage 2
+                // (agent) renders one IPv6 multilink link
+                // per such interface -- same labels, via
+                // gateway6, on the same interface, under
+                // a link key distinct from the IPv4 link's
+                // dev_id (proposed `{dev_id}#v6`) -- plus
+                // the v6 default route and the per-plane
+                // forms; until then the agent ignores the
+                // key and the patch-178 note still names
+                // unsteerable IPv6 rules.
+                if let Some(gw6) = gateway6_of(iface) {
+                    let canonical = gw6
+                        .parse::<std::net::Ipv6Addr>()
+                        .expect("validated above")
+                        .to_string();
+                    entry["gateway6"] = json!(canonical);
+                }
                 if let Some(metric) = i(iface, "metric") {
                     entry["metric"] = json!(metric);
                 }
@@ -748,7 +778,7 @@ impl Ctx {
         if inferred_type > 0 {
             self.notes.push(format!(
                 "apply: {inferred_type} assigned interface(s) had no stored type; \
-                 inferred WAN (gateway present) or LAN"
+                 inferred WAN (gateway/gateway6 present) or LAN"
             ));
         }
 
@@ -2490,6 +2520,66 @@ mod tests {
             .iter()
             .find(|r| r["message"].as_str() == Some(name))
             .map(|r| &r["params"])
+    }
+
+    #[tokio::test]
+    async fn gateway6_crosses_the_add_interface_boundary() {
+        // F57 stage 1 cross-boundary fixture: the exact
+        // params shape stage 2 (agent) consumes. Dual-stack
+        // WAN: gateway and gateway6 side by side, addr6
+        // CIDR present, same DIA labels, gateway6
+        // canonicalised. Absent gateway6 stays absent.
+        let (store, mut device) = seeded_store().await;
+        let wan = &mut device.payload["interfaces"][0];
+        wan["addr6"] = json!("2001:db8:1::2/64");
+        wan["gateway6"] = json!("2001:0db8:0001:0000:0000:0000:0000:0001");
+        let generated = generate(&store, &device).await.unwrap();
+        let interfaces: Vec<&Value> = generated
+            .requests
+            .iter()
+            .filter(|r| r["message"].as_str() == Some("add-interface"))
+            .map(|r| &r["params"])
+            .collect();
+        let wan = interfaces[0];
+        assert_eq!(wan["dev_id"], "pci:0000:00:08.00");
+        assert_eq!(wan["type"], "WAN");
+        assert_eq!(wan["addr"], "192.168.1.78/24");
+        assert_eq!(wan["addr6"], "2001:db8:1::2/64");
+        assert_eq!(wan["gateway"], "192.168.1.1");
+        assert_eq!(wan["gateway6"], "2001:db8:1::1");
+        assert_eq!(wan["multilink"]["labels"], json!(["dia-a"]));
+        assert!(interfaces[1].get("gateway6").is_none(), "LAN carries none");
+
+        // v6-only steering: no IPv4 gateway and no stored
+        // type -- gateway6 alone infers WAN and no
+        // `gateway` key is invented.
+        let (store, mut device) = seeded_store().await;
+        let wan = &mut device.payload["interfaces"][0];
+        wan.as_object_mut().unwrap().remove("gateway");
+        wan.as_object_mut().unwrap().remove("type");
+        wan["addr6"] = json!("2001:db8:1::2/64");
+        wan["gateway6"] = json!("fe80::1");
+        let generated = generate(&store, &device).await.unwrap();
+        let wan = generated
+            .requests
+            .iter()
+            .find(|r| {
+                r["message"].as_str() == Some("add-interface")
+                    && r["params"]["dev_id"] == "pci:0000:00:08.00"
+            })
+            .map(|r| &r["params"])
+            .unwrap();
+        assert_eq!(wan["type"], "WAN");
+        assert_eq!(wan["gateway6"], "fe80::1");
+        assert!(wan.get("gateway").is_none());
+
+        // Unpaired stored gateway6 fails generation by
+        // name instead of reaching the agent.
+        let (store, mut device) = seeded_store().await;
+        device.payload["interfaces"][0]["gateway6"] = json!("2001:db8:1::1");
+        let err = generate(&store, &device).await.err().unwrap();
+        assert!(err.contains("gateway6"), "{err}");
+        assert!(err.contains("addr6"), "{err}");
     }
 
     #[tokio::test]

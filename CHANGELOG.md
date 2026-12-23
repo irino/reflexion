@@ -74,6 +74,20 @@ this state and `docs/open-items.md` for everything still open.
   follow, IPv6 steering does not work yet, and no item
   closes (open parents stay 21).
 
+- **`gateway6` syncgen emission and frontend input**
+  (finding F57, open item ED-02): apply generation now
+  carries `gateway6` (canonical bare IPv6 literal) in
+  the `add-interface` params of a WAN interface that
+  sets one, always beside its `addr6` CIDR and the same
+  DIA labels; the key is absent otherwise, so existing
+  configuration sets are unchanged, and an unpaired
+  stored value fails generation by name. The device
+  detail screen gains a per-interface gateway6 input
+  (empty clears; the backend pairing rules decide).
+  The agent does not consume the key yet (stage 2), so
+  IPv6 steering still falls back with the patch-178
+  note; no item closes (open parents stay 21).
+
 ### Changed
 
 - **Phase 6 tranche 23 results reflected** (open item
