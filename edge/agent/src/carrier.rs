@@ -302,6 +302,12 @@ impl CarrierFeeder {
         let mut desired_names: BTreeMap<String, (String, bool)> = BTreeMap::new();
         let mut seen_warnings: HashSet<String> = HashSet::new();
         for link in state.links.values() {
+            // Carrier is a property of the interface,
+            // not of the link family: a dual-stack
+            // WAN's IPv4 and IPv6 links (F57, keys
+            // {dev_id} / {dev_id}#v6) share one feed,
+            // and removing one family's link keeps the
+            // feed while the other remains.
             if desired_names.contains_key(&link.if_name) {
                 continue;
             }
@@ -500,6 +506,37 @@ mod tests {
         let summary = feeder.cycle(&state, &mut feed);
         assert_eq!(summary.fed, 2);
         assert_eq!(&feed.calls[2..], &[(3, Some(false)), (4, Some(false))]);
+    }
+
+    #[test]
+    fn dual_stack_links_share_one_carrier_feed() {
+        // F57: the IPv4 link (wan-0) and the IPv6 link
+        // (wan-0#v6) sit on the same interface; carrier
+        // is a property of the interface, so the feed
+        // is one per interface, and removing only the
+        // v6 link does not clear it.
+        let (_dir, config) = fake_sys();
+        let mut feeder = CarrierFeeder::new(config);
+        let mut state = state_with_links(&["wan-a/1"]);
+        state.links.insert(
+            "wan-0#v6".to_string(),
+            AppliedLink {
+                if_name: "wan-a/1".to_string(),
+                next_hop: "fe80::1".to_string(),
+                labels: vec!["gold".to_string()],
+            },
+        );
+        let mut feed = feed_with(&["wan-a/1"]);
+        let summary = feeder.cycle(&state, &mut feed);
+        assert_eq!(summary.fed, 1);
+        assert_eq!(feed.calls, vec![(3, Some(true))]);
+        state.links.remove("wan-0#v6");
+        let summary = feeder.cycle(&state, &mut feed);
+        assert_eq!(summary.fed, 1);
+        assert_eq!(summary.cleared, 0);
+        state.links.clear();
+        let summary = feeder.cycle(&state, &mut feed);
+        assert_eq!(summary.cleared, 1);
     }
 
     #[test]

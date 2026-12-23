@@ -81,6 +81,13 @@
 //!   configuration disappears or stops carrying
 //!   multilink rules.
 //!
+//! Quality and usability are keyed per link / per
+//! (interface, family) since F57: a dual-stack WAN's
+//! IPv4 and IPv6 links share the interface and labels
+//! under distinct link keys (`{dev_id}` /
+//! `{dev_id}#v6`), and neither family's probe sample or
+//! next-hop usability may poison the other's selection.
+//!
 //! IPv6 (ML-02, patch 68 — a reflexion extension; the
 //! original has no multilink IPv6 on any plane): a rule
 //! whose classification prefix is IPv6 steers in the
@@ -395,8 +402,23 @@ pub(crate) fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
+/// The persisted/captured quality key for one
+/// interface in one family (F57): the plain interface
+/// name for IPv4 (so state persisted before the
+/// extension loads as the IPv4 samples it was), and
+/// `{name}#v6` for IPv6 -- the same family-ization as
+/// the link keys.
+pub(crate) fn quality_key(if_name: &str, v6: bool) -> String {
+    if v6 {
+        format!("{if_name}#v6")
+    } else {
+        if_name.to_string()
+    }
+}
+
 /// The quality view a computation may use at `now`:
-/// only samples fed within [`QUALITY_STALE_SECS`].
+/// only samples fed within [`QUALITY_STALE_SECS`],
+/// keyed by [`quality_key`].
 pub(crate) fn fresh_quality_view(
     state: &KernelMlState,
     now: u64,
@@ -440,6 +462,11 @@ impl LinkStateSource for SysLinkState {
     }
 }
 
+/// Usability by link key (F57): the operstate read is
+/// per interface, but the map is per link, so a
+/// family-specific unusable mark (cradle's unknown-next-hop
+/// rule) on one family's link never poisons the other
+/// family's link on the same interface.
 pub(crate) fn usable_map(
     desired: &KernelDesired,
     source: &mut dyn LinkStateSource,
@@ -447,7 +474,7 @@ pub(crate) fn usable_map(
     desired
         .links
         .iter()
-        .map(|link| (link.if_name.clone(), source.usable(&link.if_name)))
+        .map(|link| (link.key.clone(), source.usable(&link.if_name)))
         .collect()
 }
 
@@ -540,8 +567,9 @@ fn is_default_prefix(prefix: &str) -> bool {
 }
 
 /// Computes every rule's selection for one steering
-/// evaluation. `quality` is keyed by interface name,
-/// `usable` likewise; `default_via_labels` is, per
+/// evaluation. `quality` is keyed by `quality_key`
+/// (interface + family), `usable` by link key;
+/// `default_via_labels` is, per
 /// family `(ipv4, ipv6)`, the label whose link the main
 /// table's default route of that family currently
 /// egresses through, when known (the ml-core
@@ -559,7 +587,7 @@ pub fn compute_selections(
         engine.engines.clear();
     }
     let ids = label_ids(desired);
-    let link_usable = |link: &KernelLink| usable.get(&link.if_name).copied().unwrap_or(false);
+    let link_usable = |link: &KernelLink| usable.get(&link.key).copied().unwrap_or(false);
     // First usable link per label, in plan order, per
     // family: a rule only ever steers over links of its
     // own family (a label naming both a v4 and a v6
@@ -691,9 +719,11 @@ impl SteeringEngine {
                 core.set_interface_state(
                     if_index,
                     true,
-                    usable.get(&link.if_name).copied().unwrap_or(false),
+                    usable.get(&link.key).copied().unwrap_or(false),
                 );
-                if let Some(&(loss, delay, jitter)) = quality.get(&link.if_name) {
+                if let Some(&(loss, delay, jitter)) =
+                    quality.get(&quality_key(&link.if_name, link_is_v6(link)))
+                {
                     core.set_quality(
                         if_index,
                         if link_is_v6(link) {
@@ -751,10 +781,10 @@ impl SteeringEngine {
             core.set_interface_state(
                 if_index,
                 true,
-                usable.get(&link.if_name).copied().unwrap_or(false),
+                usable.get(&link.key).copied().unwrap_or(false),
             );
             let (loss, delay, jitter) = quality
-                .get(&link.if_name)
+                .get(&quality_key(&link.if_name, link_is_v6(link)))
                 .copied()
                 .unwrap_or((0.0, 0.0, 0.0));
             core.set_quality(
@@ -1324,18 +1354,25 @@ pub(crate) fn monitor_view(desired: &KernelDesired) -> MultilinkState {
 /// only needs a stable name <-> index mapping.
 pub(crate) struct CaptureFeed {
     indexes: HashMap<String, u32>,
+    /// Captured samples by [`quality_key`].
     pub(crate) quality: HashMap<String, (f64, f64, f64)>,
 }
 
 impl CaptureFeed {
     pub(crate) fn new(desired: &KernelDesired) -> Self {
+        // One synthetic index per interface name: the
+        // index identifies the interface and the feed's
+        // family flag identifies the sample, exactly as
+        // on the VPP form (F57) -- a dual-stack
+        // interface's two links share the index and
+        // feed distinct quality keys.
+        let mut indexes: HashMap<String, u32> = HashMap::new();
+        for link in &desired.links {
+            let next = indexes.len() as u32 + 1;
+            indexes.entry(link.if_name.clone()).or_insert(next);
+        }
         CaptureFeed {
-            indexes: desired
-                .links
-                .iter()
-                .enumerate()
-                .map(|(idx, link)| (link.if_name.clone(), (idx + 1) as u32))
-                .collect(),
+            indexes,
             quality: HashMap::new(),
         }
     }
@@ -1353,13 +1390,14 @@ impl QualityFeed for CaptureFeed {
     fn set_quality(
         &mut self,
         sw_if_index: u32,
+        v6: bool,
         loss_pct: f64,
         delay_ms: f64,
         jitter_ms: f64,
     ) -> Result<(), String> {
         if let Some((name, _)) = self.indexes.iter().find(|(_, idx)| **idx == sw_if_index) {
             self.quality
-                .insert(name.clone(), (loss_pct, delay_ms, jitter_ms));
+                .insert(quality_key(name, v6), (loss_pct, delay_ms, jitter_ms));
         }
         Ok(())
     }
@@ -1729,7 +1767,12 @@ mod tests {
     }
 
     impl ProbeTransport for FakeProbe {
-        fn probe(&mut self, target: std::net::IpAddr, _timeout: Duration) -> Option<Duration> {
+        fn probe(
+            &mut self,
+            target: std::net::IpAddr,
+            _scope: Option<&str>,
+            _timeout: Duration,
+        ) -> Option<Duration> {
             self.script
                 .get_mut(&target)
                 .and_then(|queue| queue.pop_front())
@@ -1765,7 +1808,7 @@ mod tests {
         desired
             .links
             .iter()
-            .map(|link| (link.if_name.clone(), true))
+            .map(|link| (link.key.clone(), true))
             .collect()
     }
 
@@ -2003,7 +2046,7 @@ mod tests {
         // eth2 goes down: the multipath shrinks to the
         // surviving nexthop.
         let mut usable = usable_all(&desired);
-        usable.insert("eth2".into(), false);
+        usable.insert("pci:2".into(), false);
         let selections = compute_selections(
             &mut engine,
             &desired,
@@ -2307,6 +2350,87 @@ mod tests {
         assert!(kernel.rules.is_empty());
         assert!(kernel.rules6.is_empty());
         assert!(kernel.routes6.is_empty());
+    }
+
+    #[test]
+    fn gateway6_dual_stack_quality_and_retract_are_per_family() {
+        // F57: two dual-stack WANs, same labels per
+        // family, distinct link keys on the same
+        // interfaces. Reversed per-family quality must
+        // steer each family over a different WAN, and
+        // removing the v6 links retracts only the v6
+        // band.
+        let plan = plan_with(vec![
+            "multilink link add pci:1 labels gold via 203.0.113.1 if eth1",
+            "multilink link add pci:1#v6 labels gold via fe80::1 if eth1",
+            "multilink link add pci:2 labels backup via 198.51.100.1 if eth2",
+            "multilink link add pci:2#v6 labels backup via 2001:db8:2::1 if eth2",
+            "acl ml-r1 permit src any sport any dst 10.50.0.0/16 proto any dport any",
+            "multilink policy rule r1 priority 10 acl ml-r1 fallback by-destination order priority attach lan-rx override-default-route false class default groups link-quality:gold,backup",
+            "acl ml-r6 permit src any sport any dst 2001:db8:1::/48 proto any dport any",
+            "multilink policy rule r6 priority 10 acl ml-r6 fallback drop order priority attach lan-rx override-default-route false class default groups link-quality:gold,backup",
+        ]);
+        let desired = desired_from_plan(&plan).unwrap();
+        let keys: Vec<&str> = desired.links.iter().map(|l| l.key.as_str()).collect();
+        assert_eq!(keys, vec!["pci:1", "pci:1#v6", "pci:2", "pci:2#v6"]);
+        // IPv4: gold bad, backup good. IPv6: reversed.
+        let quality = HashMap::from([
+            ("eth1".to_string(), (100.0, 10.0, 0.0)),
+            ("eth1#v6".to_string(), (0.0, 10.0, 0.0)),
+            ("eth2".to_string(), (0.0, 10.0, 0.0)),
+            ("eth2#v6".to_string(), (100.0, 10.0, 0.0)),
+        ]);
+        let mut engine = SteeringEngine::default();
+        let selections = compute_selections(
+            &mut engine,
+            &desired,
+            &quality,
+            &usable_all(&desired),
+            (None, None),
+        );
+        assert_eq!(
+            selections["r1"],
+            SteeringSelection::Forward(vec![Nexthop {
+                dev: "eth2".into(),
+                via: Some("198.51.100.1".into()),
+            }])
+        );
+        assert_eq!(
+            selections["r6"],
+            SteeringSelection::Forward(vec![Nexthop {
+                dev: "eth1".into(),
+                via: Some("fe80::1".into()),
+            }])
+        );
+        let mut kernel = FakeKernel::default();
+        reconcile(&mut kernel, &desired, &selections).unwrap();
+        assert!(kernel.calls.iter().any(|argv| argv
+            .join(" ")
+            .contains("ip -6 route replace 2001:db8:1::/48 table 200 via fe80::1 dev eth1")));
+        let mutations = kernel.mutating_calls();
+        reconcile(&mut kernel, &desired, &selections).unwrap();
+        assert_eq!(kernel.mutating_calls(), mutations);
+        // gateway6 removed on both WANs: only the v6
+        // band retracts, IPv4 steering stands.
+        let plan_v4 = plan_with(vec![
+            "multilink link add pci:1 labels gold via 203.0.113.1 if eth1",
+            "multilink link add pci:2 labels backup via 198.51.100.1 if eth2",
+            "acl ml-r1 permit src any sport any dst 10.50.0.0/16 proto any dport any",
+            "multilink policy rule r1 priority 10 acl ml-r1 fallback by-destination order priority attach lan-rx override-default-route false class default groups link-quality:gold,backup",
+        ]);
+        let desired_v4 = desired_from_plan(&plan_v4).unwrap();
+        let selections_v4 = compute_selections(
+            &mut engine,
+            &desired_v4,
+            &quality,
+            &usable_all(&desired_v4),
+            (None, None),
+        );
+        reconcile(&mut kernel, &desired_v4, &selections_v4).unwrap();
+        assert!(kernel.rules6.is_empty());
+        assert!(kernel.routes6.is_empty());
+        assert_eq!(kernel.rules.len(), 1);
+        assert_eq!(kernel.routes.len(), 1);
     }
 
     #[test]

@@ -135,6 +135,31 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
   次パッチです。実機脚は第24弾待ちで、閉じる項目は
   無く未決親は21件のままです。
 
+- **agent の family 毎の品質 feed・probe・usable**
+  （発見事項 F57、未決事項 ED-02）：品質 monitor は
+  dual-stack WAN の `gateway6` を独立した対象
+  （`{dev_id}#v6`）として probe し、family 毎の
+  スロットへ feed します。link-local な `gateway6`
+  はインタフェース scope 付きで probe され
+  （kernel 系プレーンではカーネル名、VPP 系では
+  適用済みプランから解決した linux-cp ホスト名）、
+  scope が解決できない場合は別インタフェースの
+  gateway を推測せず loss として扱います。
+  kernel/cradle の品質は（インタフェース, family）
+  毎にキー化され（永続化済み IPv4 サンプルは従来の
+  インタフェース名キーのまま）、usable はリンク
+  キー毎のため、IPv4 next hop 不明が同一
+  インタフェースの IPv6 リンクを cradle で不適格に
+  することはなくなりました（逆も同様）。AF-XDP の
+  carrier feed はインタフェース毎に1つで、両 family
+  のリンクが共有します。cradle では、nexthop が
+  gateway6 派生 default エントリの部分集合である
+  `::/0` steering 選択がそのエントリを置換します
+  （ルールを撤回すれば派生エントリが復帰）。
+  別 gateway 経由の運用者 `::/0` は従来どおり
+  名指しで拒否されます。実機脚は第24弾待ちで、
+  閉じる項目は無く未決親は21件のままです。
+
 ### Changed
 
 - **Phase 6 第23弾結果の反映**（未決事項 ED-02）：

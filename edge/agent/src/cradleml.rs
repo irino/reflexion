@@ -220,7 +220,17 @@ fn block_end(lines: &[String], start: usize, indent: usize) -> usize {
 /// ones that do. A steering prefix that already has
 /// an operator static route in the same family is
 /// refused by name — replacing an operator route
-/// silently would be a second writer in effect.
+/// silently would be a second writer in effect. The
+/// one exception is the IPv6 default (F57): the
+/// translator itself renders a `::/0` entry from each
+/// `gateway6`, and a `::/0` steering selection whose
+/// nexthops are a subset of that entry's replaces it
+/// -- steering the default is the rule's whole point,
+/// and retracting the rule restores the derived entry
+/// from the base plan on the next merge. A `::/0`
+/// entry whose nexthops the selection does not cover
+/// (an operator default through another gateway) is
+/// still refused.
 pub fn merge_steering_yaml(
     base: &[String],
     routes: &[SteeringRoute],
@@ -268,14 +278,56 @@ pub fn merge_steering_yaml(
         // Conflict: an existing route entry for the
         // same prefix in this family.
         let prefix_line = format!("- prefix: {}", route.prefix);
-        if find_line(&lines, route_idx + 1, route_end, 6, &prefix_line).is_some() {
-            return Err(format!(
-                "cradle multilink: steering prefix {} collides with an operator static route in the same plan; refusing to replace it",
-                route.prefix
-            ));
+        let mut insert_at = route_end;
+        if let Some(existing) = find_line(&lines, route_idx + 1, route_end, 6, &prefix_line) {
+            let entry_end = (existing + 1..route_end)
+                .find(|&idx| {
+                    let line = &lines[idx];
+                    line.len() - line.trim_start().len() == 6
+                        && line.trim_start().starts_with("- prefix:")
+                })
+                .unwrap_or(route_end);
+            // The gateway6-derived default exception
+            // (see the doc comment): replace the entry
+            // only when every steering nexthop already
+            // is one of its nexthops.
+            let existing_hops: Vec<(String, String)> = {
+                let mut hops = Vec::new();
+                let mut address: Option<String> = None;
+                for line in &lines[existing..entry_end] {
+                    let trimmed = line.trim();
+                    if let Some(value) = trimmed.strip_prefix("- address: ") {
+                        address = Some(value.to_string());
+                    } else if let Some(value) = trimmed.strip_prefix("interface: ") {
+                        if let Some(address) = address.take() {
+                            hops.push((address, value.to_string()));
+                        }
+                    }
+                }
+                hops
+            };
+            let replaces_derived_default = route.v6
+                && route.prefix == "::/0"
+                && !route.blackhole
+                && !route.hops.is_empty()
+                && route.hops.iter().all(|hop| {
+                    hop.via.as_ref().is_some_and(|via| {
+                        existing_hops
+                            .iter()
+                            .any(|(address, dev)| address == via && dev == &hop.dev)
+                    })
+                });
+            if !replaces_derived_default {
+                return Err(format!(
+                    "cradle multilink: steering prefix {} collides with an operator static route in the same plan; refusing to replace it",
+                    route.prefix
+                ));
+            }
+            lines.drain(existing..entry_end);
+            insert_at = block_end(&lines, route_idx, 5);
         }
         for (offset, line) in render_route(route).into_iter().enumerate() {
-            lines.insert(route_end + offset, line);
+            lines.insert(insert_at + offset, line);
         }
     }
     Ok(lines)
@@ -299,7 +351,10 @@ fn cradle_usable(
             .parse::<std::net::IpAddr>()
             .is_ok_and(|addr| !addr.is_unspecified());
         if !via_known || management == Some(link.if_name.as_str()) {
-            usable.insert(link.if_name.clone(), false);
+            // Per link key (F57): an unknown IPv4 next
+            // hop on a dual-stack interface must not
+            // mark its IPv6 link unusable, or vice versa.
+            usable.insert(link.key.clone(), false);
         }
     }
     usable
@@ -843,7 +898,7 @@ mod tests {
         // selection falls to gold on eth1.
         let desired = desired();
         let usable = cradle_usable(&desired, &mut AllUsable, None);
-        assert_eq!(usable.get("eth2"), Some(&false));
+        assert_eq!(usable.get("pci:2"), Some(&false));
         let mut engine = SteeringEngine::default();
         let selections = compute_selections(
             &mut engine,
@@ -858,10 +913,97 @@ mod tests {
     }
 
     #[test]
+    fn dual_stack_unknown_ipv4_next_hop_does_not_poison_the_v6_link() {
+        // F57: eth1's IPv4 link has no known next hop
+        // (unusable for cradle steering), its IPv6 link
+        // (gateway6) on the same interface stays usable
+        // and steers with the link-local nexthop keyed
+        // by interface.
+        let mut desired = desired();
+        desired.links[0].next_hop = "0.0.0.0".to_string();
+        desired.links.push(KernelLink {
+            key: "pci:1#v6".to_string(),
+            if_name: "eth1".to_string(),
+            next_hop: "fe80::1".to_string(),
+            labels: vec!["gold".to_string()],
+        });
+        desired.rules.push(KernelRule {
+            rule_id: "mlr6".to_string(),
+            v6: true,
+            prefix: "2001:db8:1::/48".to_string(),
+            priority: 10,
+            fallback_drop: false,
+            order: "priority".to_string(),
+            override_route: false,
+            class: "default".to_string(),
+            requirements: None,
+            groups: vec![("priority".to_string(), vec!["gold".to_string()])],
+        });
+        let usable = cradle_usable(&desired, &mut AllUsable, None);
+        assert_eq!(usable.get("pci:1"), Some(&false));
+        assert_eq!(usable.get("pci:1#v6"), Some(&true));
+        let mut engine = SteeringEngine::default();
+        let selections = compute_selections(
+            &mut engine,
+            &desired,
+            &HashMap::new(),
+            &usable,
+            (None, None),
+        );
+        let routes = steering_routes(&desired, &selections);
+        let v6_route = routes.iter().find(|r| r.v6).unwrap();
+        assert_eq!(v6_route.hops, vec![hop("eth1", "fe80::1")]);
+        let merged = merge_steering_yaml(&[], &routes).unwrap();
+        let text = merged.join("\n");
+        assert!(text.contains("- prefix: 2001:db8:1::/48"), "{text}");
+        assert!(text.contains("- address: fe80::1"), "{text}");
+        assert!(text.contains("interface: eth1"), "{text}");
+    }
+
+    #[test]
+    fn steering_the_default_replaces_only_the_gateway6_derived_entry() {
+        // F57: the translator's gateway6-derived ::/0
+        // entry (two nexthops) is replaced by a ::/0
+        // steering selection over one of them; an
+        // operator ::/0 through another gateway is
+        // refused by name.
+        let base: Vec<String> = [
+            "router:",
+            "  static:",
+            "    ipv6:",
+            "      route:",
+            "      - prefix: ::/0",
+            "        nexthop:",
+            "        - address: fe80::1",
+            "          interface: eth1",
+            "        - address: 2001:db8:2::1",
+            "          interface: eth2",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let merged =
+            merge_steering_yaml(&base, &[route("::/0", true, vec![hop("eth1", "fe80::1")])])
+                .unwrap();
+        let text = merged.join("\n");
+        assert_eq!(text.matches("- prefix: ::/0").count(), 1, "{text}");
+        assert!(text.contains("- address: fe80::1"), "{text}");
+        assert!(!text.contains("2001:db8:2::1"), "{text}");
+        // Retracting the rule restores the derived
+        // entry: merging no routes returns the base.
+        assert_eq!(merge_steering_yaml(&base, &[]).unwrap(), base);
+        // Operator default elsewhere: refused.
+        let err = merge_steering_yaml(&base, &[route("::/0", true, vec![hop("eth3", "fe80::9")])])
+            .unwrap_err();
+        assert!(err.contains("::/0"), "{err}");
+        assert!(err.contains("operator static route"), "{err}");
+    }
+
+    #[test]
     fn management_egress_is_excluded_and_refused() {
         let desired = desired();
         let usable = cradle_usable(&desired, &mut AllUsable, Some("eth1"));
-        assert_eq!(usable.get("eth1"), Some(&false));
+        assert_eq!(usable.get("pci:1"), Some(&false));
         let mut selections = HashMap::new();
         selections.insert(
             "mlr1".to_string(),

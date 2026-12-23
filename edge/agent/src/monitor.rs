@@ -40,7 +40,14 @@
 //! Probe targets come from the persisted
 //! [`MultilinkState::links`]: a tunnel link (`tunnel-<id>`
 //! plan key) probes its `next_hop` (the peer loopback), a
-//! WAN link probes its `next_hop` (the gateway). A link
+//! WAN link probes its `next_hop` (the gateway), and a
+//! dual-stack WAN's IPv6 link (`{dev_id}#v6`, F57) probes
+//! its `gateway6` as a separate target feeding the
+//! per-family quality slot -- the two families' samples
+//! never overwrite each other. A link-local `gateway6`
+//! is probed with the interface as scope (the kernel
+//! name on kernel-family planes, the linux-cp host name
+//! resolved from the applied plan on VPP planes). A link
 //! whose next hop is `0.0.0.0` or unparseable has nothing to
 //! probe and is skipped. The monitor only runs while some
 //! applied policy carries a `link-quality` group — the
@@ -166,8 +173,11 @@ pub const REFEED_TICKS: u32 = 60;
 /// family selects ICMP or ICMPv6 (the ML-02 extension:
 /// IPv6 tunnel peers are probed with ICMPv6 echo).
 pub trait ProbeTransport: Send {
-    /// Probes `target` once.
-    fn probe(&mut self, target: IpAddr, timeout: Duration) -> Option<Duration>;
+    /// Probes `target` once. `scope` names the host
+    /// interface a link-local IPv6 target is reached
+    /// through (its zone); ignored for other targets.
+    fn probe(&mut self, target: IpAddr, scope: Option<&str>, timeout: Duration)
+        -> Option<Duration>;
 }
 
 /// The production probe: hand-rolled ICMP echo over a raw
@@ -199,7 +209,12 @@ impl Default for IcmpProbe {
 }
 
 impl ProbeTransport for IcmpProbe {
-    fn probe(&mut self, target: IpAddr, timeout: Duration) -> Option<Duration> {
+    fn probe(
+        &mut self,
+        target: IpAddr,
+        scope: Option<&str>,
+        timeout: Duration,
+    ) -> Option<Duration> {
         use socket2::{Domain, Protocol, SockAddr, Socket, Type};
         self.sequence = self.sequence.wrapping_add(1);
         let sequence = self.sequence;
@@ -218,11 +233,25 @@ impl ProbeTransport for IcmpProbe {
                 build_echo_request(self.identifier, sequence, &[0u8; 24]),
                 std::net::SocketAddrV4::new(target, 0).into(),
             ),
-            IpAddr::V6(target) => (
-                Socket::new(Domain::IPV6, Type::RAW, Some(Protocol::ICMPV6)).ok()?,
-                build_echo_request6(self.identifier, sequence, &[0u8; 24]),
-                std::net::SocketAddrV6::new(target, 0, 0, 0).into(),
-            ),
+            IpAddr::V6(target) => {
+                // A link-local gateway6 (F57) is only
+                // reachable through its interface: the
+                // scope (zone) is that interface's index.
+                // Without a resolvable scope the probe
+                // cannot leave, and reads as loss -- the
+                // honest value, never a guess at another
+                // interface's gateway.
+                let scope_id = if target.is_unicast_link_local() {
+                    interface_index(scope?)?
+                } else {
+                    0
+                };
+                (
+                    Socket::new(Domain::IPV6, Type::RAW, Some(Protocol::ICMPV6)).ok()?,
+                    build_echo_request6(self.identifier, sequence, &[0u8; 24]),
+                    std::net::SocketAddrV6::new(target, 0, 0, scope_id).into(),
+                )
+            }
         };
         // Mark the probe with the control-signaling
         // DSCP (see `PROBE_DSCP`): a shaped WAN must
@@ -260,6 +289,17 @@ impl ProbeTransport for IcmpProbe {
             }
         }
     }
+}
+
+/// The kernel interface index of `name` (the IPv6
+/// scope/zone ID), from sysfs; `None` when no such host
+/// interface exists.
+fn interface_index(name: &str) -> Option<u32> {
+    std::fs::read_to_string(format!("/sys/class/net/{name}/ifindex"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
 }
 
 /// Sets the probe socket's TOS (IPv4) / traffic
@@ -365,10 +405,12 @@ pub trait QualityFeed: Send {
     /// The dataplane's interfaces as `(sw_if_index, name)`
     /// pairs.
     fn interfaces(&mut self) -> Result<Vec<(u32, String)>, String>;
-    /// Feeds one interface's measured quality values.
+    /// Feeds one interface's measured quality values
+    /// for one family (F57: the per-family slot).
     fn set_quality(
         &mut self,
         sw_if_index: u32,
+        v6: bool,
         loss_pct: f64,
         delay_ms: f64,
         jitter_ms: f64,
@@ -383,12 +425,17 @@ impl QualityFeed for ApiTransport {
     fn set_quality(
         &mut self,
         sw_if_index: u32,
+        v6: bool,
         loss_pct: f64,
         delay_ms: f64,
         jitter_ms: f64,
     ) -> Result<(), String> {
-        FwabfTransport::set_quality(self, sw_if_index, loss_pct, delay_ms, jitter_ms)
-            .map_err(|err| err.to_string())
+        if v6 {
+            FwabfTransport::set_quality6(self, sw_if_index, loss_pct, delay_ms, jitter_ms)
+        } else {
+            FwabfTransport::set_quality(self, sw_if_index, loss_pct, delay_ms, jitter_ms)
+        }
+        .map_err(|err| err.to_string())
     }
 }
 
@@ -400,12 +447,17 @@ impl QualityFeed for CliTransport {
     fn set_quality(
         &mut self,
         sw_if_index: u32,
+        v6: bool,
         loss_pct: f64,
         delay_ms: f64,
         jitter_ms: f64,
     ) -> Result<(), String> {
-        FwabfTransport::set_quality(self, sw_if_index, loss_pct, delay_ms, jitter_ms)
-            .map_err(|err| err.to_string())
+        if v6 {
+            FwabfTransport::set_quality6(self, sw_if_index, loss_pct, delay_ms, jitter_ms)
+        } else {
+            FwabfTransport::set_quality(self, sw_if_index, loss_pct, delay_ms, jitter_ms)
+        }
+        .map_err(|err| err.to_string())
     }
 }
 
@@ -447,6 +499,9 @@ pub struct ProbeTarget {
     /// or the WAN gateway (either family; an IPv6 peer is
     /// probed with ICMPv6).
     pub address: IpAddr,
+    /// The link's family: which per-family quality slot
+    /// the sample feeds (F57).
+    pub v6: bool,
     /// Tunnel or WAN (window size).
     pub kind: LinkKind,
 }
@@ -484,6 +539,7 @@ pub fn probe_targets(state: &MultilinkState) -> Vec<ProbeTarget> {
                 key: key.clone(),
                 if_name: link.if_name.clone(),
                 address,
+                v6: address.is_ipv6(),
                 kind: if key.starts_with("tunnel-") {
                     LinkKind::Tunnel
                 } else {
@@ -672,6 +728,21 @@ impl<P: ProbeTransport> QualityMonitor<P> {
         state: &MultilinkState,
         feed: &mut dyn QualityFeed,
     ) -> Result<CycleSummary, String> {
+        self.cycle_scoped(state, feed, &HashMap::new())
+    }
+
+    /// One cycle with host-interface scopes for
+    /// link-local probe targets, keyed by the link's
+    /// dataplane interface name (the VPP feeder resolves
+    /// linux-cp host names from the applied plan; on
+    /// kernel-family planes the link's interface name
+    /// already is the host name and no map is needed).
+    pub fn cycle_scoped(
+        &mut self,
+        state: &MultilinkState,
+        feed: &mut dyn QualityFeed,
+        scopes: &HashMap<String, String>,
+    ) -> Result<CycleSummary, String> {
         if !quality_gate_open(state) {
             self.trackers.clear();
             return Ok(CycleSummary::default());
@@ -690,7 +761,11 @@ impl<P: ProbeTransport> QualityMonitor<P> {
                 .trackers
                 .entry(target.key.clone())
                 .or_insert_with(|| LinkTracker::new(target.kind.window()));
-            let outcome = self.probe.probe(target.address, PROBE_TIMEOUT);
+            let scope = scopes
+                .get(&target.if_name)
+                .map(String::as_str)
+                .unwrap_or(&target.if_name);
+            let outcome = self.probe.probe(target.address, Some(scope), PROBE_TIMEOUT);
             tracker.record(outcome);
             summary.probed += 1;
             let Some(&sw_if_index) = indexes.get(&target.if_name) else {
@@ -698,7 +773,7 @@ impl<P: ProbeTransport> QualityMonitor<P> {
             };
             if let Some(values) = tracker.feed_values() {
                 if feed
-                    .set_quality(sw_if_index, values.0, values.1, values.2)
+                    .set_quality(sw_if_index, target.v6, values.0, values.1, values.2)
                     .is_ok()
                 {
                     tracker.mark_fed(values);
@@ -814,6 +889,22 @@ pub fn publish_quality_snapshot<P: ProbeTransport>(
 }
 
 // ----------------------------------------------------------------
+/// The linux-cp host name per VPP interface name in a
+/// plan (`lcp create <vpp> host-if <host>` lines): the
+/// scope a link-local gateway6 probe leaves through on
+/// VPP planes (F57), where the link's interface name is
+/// VPP's and names no host device.
+pub(crate) fn lcp_host_names(plan: &crate::edge::EdgePlan) -> HashMap<String, String> {
+    let mut names = HashMap::new();
+    for line in &plan.vpp_cli {
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        if let ["lcp", "create", vpp_name, "host-if", host_name] = toks.as_slice() {
+            names.insert(vpp_name.to_string(), host_name.to_string());
+        }
+    }
+    names
+}
+
 // The production feeder thread.
 // ----------------------------------------------------------------
 
@@ -860,7 +951,8 @@ pub fn spawn_quality_monitor(
         loop {
             match applier.applied_state() {
                 Ok(Some(state)) => {
-                    if let Err(err) = monitor.cycle(&state.multilink, &mut feed) {
+                    let scopes = lcp_host_names(&state.plan);
+                    if let Err(err) = monitor.cycle_scoped(&state.multilink, &mut feed, &scopes) {
                         eprintln!("quality monitor: cycle failed: {err}");
                     }
                     if let Some(feeder) = carrier_feeder.as_mut() {
@@ -915,6 +1007,7 @@ mod tests {
     struct FakeProbe {
         script: HashMap<IpAddr, VecDeque<Option<Duration>>>,
         calls: Vec<IpAddr>,
+        scopes: Vec<Option<String>>,
     }
 
     impl FakeProbe {
@@ -931,8 +1024,14 @@ mod tests {
     }
 
     impl ProbeTransport for FakeProbe {
-        fn probe(&mut self, target: IpAddr, _timeout: Duration) -> Option<Duration> {
+        fn probe(
+            &mut self,
+            target: IpAddr,
+            scope: Option<&str>,
+            _timeout: Duration,
+        ) -> Option<Duration> {
             self.calls.push(target);
+            self.scopes.push(scope.map(str::to_string));
             self.script
                 .get_mut(&target)
                 .and_then(VecDeque::pop_front)
@@ -945,7 +1044,7 @@ mod tests {
     #[derive(Default)]
     struct FakeFeed {
         interfaces: Vec<(u32, String)>,
-        fed: Vec<(u32, f64, f64, f64)>,
+        fed: Vec<(u32, bool, f64, f64, f64)>,
         fail_feeds: bool,
     }
 
@@ -957,6 +1056,7 @@ mod tests {
         fn set_quality(
             &mut self,
             sw_if_index: u32,
+            v6: bool,
             loss_pct: f64,
             delay_ms: f64,
             jitter_ms: f64,
@@ -964,7 +1064,8 @@ mod tests {
             if self.fail_feeds {
                 return Err("injected feed failure".to_string());
             }
-            self.fed.push((sw_if_index, loss_pct, delay_ms, jitter_ms));
+            self.fed
+                .push((sw_if_index, v6, loss_pct, delay_ms, jitter_ms));
             Ok(())
         }
     }
@@ -1280,8 +1381,76 @@ mod tests {
         let summary = monitor.cycle(&state, &mut feed).unwrap();
         assert_eq!(summary, CycleSummary { probed: 2, fed: 2 });
         // Sorted by key: dev-1 (wan1, index 5) first.
-        assert_eq!(feed.fed[0], (5, 0.0, 20.0, 0.0));
-        assert_eq!(feed.fed[1], (3, 0.0, 40.0, 0.0));
+        assert_eq!(feed.fed[0], (5, false, 0.0, 20.0, 0.0));
+        assert_eq!(feed.fed[1], (3, false, 0.0, 40.0, 0.0));
+    }
+
+    #[test]
+    fn dual_stack_links_probe_and_feed_per_family() {
+        // F57: one interface, two links (dev / dev#v6),
+        // two probe targets, two quality slots. The
+        // link-local gateway6 is probed through the
+        // linux-cp host scope the feeder resolved.
+        let mut state = MultilinkState::default();
+        state
+            .links
+            .insert("dev".to_string(), link("wan1", "192.168.1.1"));
+        state
+            .links
+            .insert("dev#v6".to_string(), link("wan1", "fe80::1"));
+        state.policies.insert(
+            "r1".to_string(),
+            policy(vec![("link-quality", vec!["gold"])]),
+        );
+        let probe = FakeProbe::default()
+            .scripted("192.168.1.1", &[Some(20), Some(20)])
+            .scripted("fe80::1", &[Some(10), Some(10)]);
+        let mut monitor = QualityMonitor::new(probe);
+        let mut feed = FakeFeed {
+            interfaces: vec![(5, "wan1".to_string())],
+            ..FakeFeed::default()
+        };
+        let scopes = HashMap::from([("wan1".to_string(), "vpp0".to_string())]);
+        let summary = monitor.cycle_scoped(&state, &mut feed, &scopes).unwrap();
+        assert_eq!(summary, CycleSummary { probed: 2, fed: 2 });
+        assert!(
+            feed.fed.contains(&(5, false, 0.0, 20.0, 0.0)),
+            "{:?}",
+            feed.fed
+        );
+        assert!(
+            feed.fed.contains(&(5, true, 0.0, 10.0, 0.0)),
+            "{:?}",
+            feed.fed
+        );
+        // Both probes carried the host scope.
+        assert_eq!(
+            monitor.probe.scopes,
+            vec![Some("vpp0".to_string()), Some("vpp0".to_string())]
+        );
+        let snapshot = monitor.quality_snapshot();
+        assert!(snapshot.contains_key("dev"));
+        assert!(snapshot.contains_key("dev#v6"));
+        // Removing gateway6 removes only the v6 target.
+        state.links.remove("dev#v6");
+        let summary = monitor.cycle_scoped(&state, &mut feed, &scopes).unwrap();
+        assert_eq!(summary.probed, 1);
+        assert!(!monitor.quality_snapshot().contains_key("dev#v6"));
+    }
+
+    #[test]
+    fn lcp_host_names_reads_create_lines() {
+        let plan = crate::edge::EdgePlan {
+            vpp_cli: vec![
+                "lcp create wan1 host-if vpp0".to_string(),
+                "set interface state wan1 up".to_string(),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            lcp_host_names(&plan).get("wan1").map(String::as_str),
+            Some("vpp0")
+        );
     }
 
     #[test]
@@ -1300,7 +1469,7 @@ mod tests {
         let summary = monitor.cycle(&state, &mut feed).unwrap();
         // Only the tunnel link changed (loss 0 -> 50).
         assert_eq!(summary.fed, 1);
-        assert_eq!(feed.fed, vec![(3, 50.0, 40.0, 0.0)]);
+        assert_eq!(feed.fed, vec![(3, false, 50.0, 40.0, 0.0)]);
     }
 
     #[test]
@@ -1392,7 +1561,7 @@ mod tests {
         assert_eq!(summary.probed, 2);
         // Only the new link feeds (the WAN link is unchanged
         // inside its hysteresis, the old tracker is gone).
-        assert_eq!(feed.fed, vec![(4, 0.0, 60.0, 0.0)]);
+        assert_eq!(feed.fed, vec![(4, false, 0.0, 60.0, 0.0)]);
     }
 
     #[test]
@@ -1409,6 +1578,6 @@ mod tests {
         let summary = monitor.cycle(&state, &mut feed).unwrap();
         assert_eq!(summary.probed, 2);
         assert_eq!(summary.fed, 1);
-        assert_eq!(feed.fed, vec![(5, 0.0, 20.0, 0.0)]);
+        assert_eq!(feed.fed, vec![(5, false, 0.0, 20.0, 0.0)]);
     }
 }

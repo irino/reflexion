@@ -277,7 +277,7 @@ impl LinkTracker {
         let index = self.next % self.targets.len();
         self.next = self.next.wrapping_add(1);
         let (address, tracker) = &mut self.targets[index];
-        let outcome = probe.probe(IpAddr::V4(*address), self.config.timeout);
+        let outcome = probe.probe(IpAddr::V4(*address), Some(ifname), self.config.timeout);
         tracker.record(
             outcome.is_some(),
             self.config.attempts,
@@ -480,7 +480,12 @@ mod tests {
     }
 
     impl ProbeTransport for FakeProbe {
-        fn probe(&mut self, target: IpAddr, _timeout: Duration) -> Option<Duration> {
+        fn probe(
+            &mut self,
+            target: IpAddr,
+            _scope: Option<&str>,
+            _timeout: Duration,
+        ) -> Option<Duration> {
             self.calls.push(target);
             self.script
                 .get_mut(&target)

@@ -134,6 +134,31 @@ this state and `docs/open-items.md` for everything still open.
   next patch; live leg pending tranche 24, no item
   closes (open parents stay 21).
 
+- **Per-family quality feeding, probing and
+  usability in the agent** (finding F57, open item
+  ED-02): the quality monitor probes a dual-stack
+  WAN's `gateway6` as its own target (`{dev_id}#v6`)
+  and feeds the per-family slot; a link-local
+  `gateway6` is probed through its interface scope
+  (the kernel name on kernel-family planes, the
+  linux-cp host name resolved from the applied plan
+  on VPP planes), and an unresolvable scope reads as
+  loss rather than guessing another interface's
+  gateway. Kernel/cradle quality is keyed per
+  (interface, family) -- persisted IPv4 samples keep
+  their plain interface-name keys -- and usability
+  per link key, so an unknown IPv4 next hop no
+  longer marks the same interface's IPv6 link
+  unusable on cradle (or vice versa). The AF-XDP
+  carrier feed stays one per interface, shared by
+  both family links. On cradle, a `::/0` steering
+  selection whose nexthops are a subset of the
+  gateway6-derived default entry replaces it
+  (retracting the rule restores the derived entry);
+  an operator `::/0` through another gateway is
+  still refused by name. Live leg pending tranche
+  24; no item closes (open parents stay 21).
+
 ### Changed
 
 - **Phase 6 tranche 23 results reflected** (open item

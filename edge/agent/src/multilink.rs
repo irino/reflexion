@@ -1843,7 +1843,10 @@ mod tests {
 
     impl FwabfTransport for FakeTransport {
         fn link_add(&mut self, link: &LinkSpec) -> Result<(), crate::fwabf::FwabfError> {
-            self.calls.push(format!("link_add {:?}", link.label_ids));
+            self.calls.push(format!(
+                "link_add {:?} via {}",
+                link.label_ids, link.next_hop
+            ));
             self.check("link_add")?;
             let rows = self.label_rows(link.next_hop.is_ipv6());
             for label_id in &link.label_ids {
@@ -1863,7 +1866,10 @@ mod tests {
             Ok(())
         }
         fn link_del(&mut self, link: &LinkSpec) -> Result<(), crate::fwabf::FwabfError> {
-            self.calls.push(format!("link_del {:?}", link.label_ids));
+            self.calls.push(format!(
+                "link_del {:?} via {}",
+                link.label_ids, link.next_hop
+            ));
             self.check("link_del")?;
             // The plugin keeps the label's counters after
             // its last link goes: the row stays, its
@@ -2317,6 +2323,84 @@ mod tests {
                 .all(|call| !call.contains("add") && !call.contains("del")),
             "unexpected calls: {new_calls:?}"
         );
+    }
+
+    #[test]
+    fn converge_dual_stack_links_and_retracts_only_the_v6_link() {
+        // F57: {dev_id} and {dev_id}#v6 links share the
+        // label and interface; applying twice is a
+        // no-op, and removing gateway6 (the #v6 line)
+        // deletes only the v6 link.
+        let transport = SharedTransport::default();
+        transport.0.lock().unwrap().interfaces = vec![(1, "loop0".into()), (2, "loop1".into())];
+        let shared = transport.clone();
+        let (_dir, mut target) = target(transport);
+        let dual = plan_with(
+            vec![
+                "multilink link add pci:1 labels gold via 203.0.113.1 if loop1",
+                "multilink link add pci:1#v6 labels gold via fe80::1 if loop1",
+                ACL_LINE,
+                POLICY_LINE,
+            ],
+            vec!["lcp create loop1 host-if lan"],
+        );
+        target.apply_full(&dual).unwrap();
+        let state = target.state();
+        assert!(state.links.contains_key("pci:1"));
+        assert!(state.links.contains_key("pci:1#v6"));
+        assert_eq!(state.registry.refcount("gold"), 3);
+        let calls = shared.calls();
+        assert!(
+            calls
+                .iter()
+                .any(|c| c.contains("link_add") && c.contains("203.0.113.1")),
+            "{calls:?}"
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|c| c.contains("link_add") && c.contains("fe80::1")),
+            "{calls:?}"
+        );
+        // Idempotent.
+        let before = shared.calls().len();
+        target.apply_full(&dual).unwrap();
+        let new_calls = &shared.calls()[before..];
+        assert!(
+            new_calls
+                .iter()
+                .all(|call| !call.contains("add") && !call.contains("del")),
+            "{new_calls:?}"
+        );
+        // gateway6 removed: only the v6 link retracts.
+        let v4_only = plan_with(
+            vec![
+                "multilink link add pci:1 labels gold via 203.0.113.1 if loop1",
+                ACL_LINE,
+                POLICY_LINE,
+            ],
+            vec!["lcp create loop1 host-if lan"],
+        );
+        let before = shared.calls().len();
+        target.apply_full(&v4_only).unwrap();
+        let new_calls = &shared.calls()[before..];
+        assert_eq!(
+            new_calls
+                .iter()
+                .filter(|c| c.contains("link_del"))
+                .collect::<Vec<_>>()
+                .len(),
+            1,
+            "{new_calls:?}"
+        );
+        assert!(new_calls
+            .iter()
+            .any(|c| c.contains("link_del") && c.contains("fe80::1")));
+        assert!(!new_calls.iter().any(|c| c.contains("203.0.113.1")));
+        let state = target.state();
+        assert!(state.links.contains_key("pci:1"));
+        assert!(!state.links.contains_key("pci:1#v6"));
+        assert_eq!(state.registry.refcount("gold"), 2);
     }
 
     #[test]
