@@ -55,6 +55,31 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Changed
 
+- **Phase 6 tranche 22 results reflected** (patch 176,
+  open item ED-02): documentation only. The register,
+  the compatibility matrix and the Phase 6 runbook
+  (EN+JA) record tranche 22 (2026-12-23, single-VM
+  netns variant) exactly as judged, with no upgrades.
+  The carrier timed leg P6-09b PASSed: with priority
+  established (bidirectional ping, iperf about
+  303/355 Mbit/s), WAN-A carrier down during
+  `ping -D -i 0.2` plus a long iperf3 interrupted
+  replies for 1.03 s (4 lost), label hits moved to
+  WAN-B and froze on WAN-A, reverse ping stayed 5/5,
+  and carrier up failed back within about 3 s -- the
+  host-carrier feed (patches 172-173) confirmed live.
+  The VPP-restart leg was PARTIAL as new finding F56:
+  F51/F53/F55 mechanisms confirmed gone (the first
+  apply ran 36.0 s to a named answer, no 10 s
+  timeout), but it 502ed on the F44 linux-cp readback
+  with configVersion unchanged; watchdog restore and
+  the second apply converged at once (traffic
+  restored, iperf 294 Mbit/s). F56 is fixed in code
+  in patch 175, live re-verify pending tranche 23.
+  ED-02b.2/ML-01a closure is not claimed: quality
+  re-selection, IPv6, override and load-balancing
+  topics and the kernel leg remain for tranche 23.
+  No parent closes, count stays 21 parents.
 - **Phase 6 tranche 21 results reflected** (patch 174,
   open item ED-02): documentation only. The register,
   the compatibility matrix and the Phase 6 runbook

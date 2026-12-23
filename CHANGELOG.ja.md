@@ -54,6 +54,28 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Changed
 
+- **Phase 6 第22弾結果の反映**（パッチ176、未決事項
+  ED-02）：文書のみ。登録簿・互換マトリクス・Phase 6
+  ランブック（日英）に第22弾（2026-12-23、単一VM
+  netns版）を判定どおり、格上げなしで記録しました。
+  carrier timed 脚 P6-09b は PASS：priority 成立
+  （ping 双方向、iperf 約303/355 Mbit/s）後、
+  `ping -D -i 0.2`＋長尺 iperf3 中の WAN-A carrier
+  down で応答中断1.03秒（欠落4発）、label hits は
+  WAN-B へ移り WAN-A で凍結、逆向き ping は5/5維持、
+  carrier up で約3秒以内に failback——ホスト
+  carrier feed（パッチ172〜173）を実機確認しました。
+  VPP 再起動脚は新規発見事項 F56 で PARTIAL：
+  F51/F53/F55 機構の消滅を確認（初回 apply は
+  36.0秒で名前付き応答、10秒タイムアウトなし）
+  しましたが、F44 linux-cp 読み戻しで502・
+  configVersion 不変でした。watchdog restore と
+  2回目 apply は即収束（交通復旧、iperf
+  294 Mbit/s）。F56 はパッチ175でコード修正済み・
+  実機再検証は第23弾待ち。ED-02b.2／ML-01a 閉鎖は
+  主張せず、品質再選択・IPv6・override・
+  load-balancing と kernel 脚が第23弾に残ります。
+  閉じた親はなく、親21件不変。
 - **Phase 6 第21弾結果の反映**（パッチ174、未決事項
   ED-02）：文書のみ。登録簿・互換マトリクス・Phase 6
   ランブック（日英）に第21弾（2026-12-22、単一VM

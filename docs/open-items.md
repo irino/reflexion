@@ -1753,7 +1753,17 @@ closes, count stays 21 parents.
       there, timed leg pending tranche 22); ED-02b.2 /
       ML-01a closure is not claimed (carrier timed,
       quality/IPv6/override/load-balancing, kernel legs
-      remain). The VPP-restart leg in
+      remain). Tranche 22 (2026-12-23) PASSed the
+      carrier timed leg P6-09b (priority established,
+      WAN-A carrier down under `ping -D -i 0.2` plus a
+      long iperf3: 1.03 s reply interruption, 4 lost,
+      label hits moved to WAN-B and froze on WAN-A,
+      reverse ping 5/5, failback about 3 s after
+      carrier up; the patches-172/173 host-carrier
+      feed confirmed live); ED-02b.2 / ML-01a closure
+      is still not claimed (quality re-selection,
+      IPv6, override, load-balancing and the kernel
+      leg remain for tranche 23). The VPP-restart leg in
       the same tranche was PARTIAL (finding F53 below).
     - Dump-reconcile note (patch 159): multilink convergence after a VPP restart
       under a running agent is implemented (dump-verified invalidation and full
@@ -1774,7 +1784,14 @@ closes, count stays 21 parents.
       F51/F53 gone, watchdog converged in about 38 s with
       traffic restored, first apply 502ed at the backend
       10 s job timeout (fixed in code in patch 171,
-      re-verify pending tranche 22).
+      re-verify pending tranche 22). Tranche 22 ran it
+      as PARTIAL on new finding F56 (below): F51/F53/F55
+      confirmed gone -- the first apply ran 36.0 s to a
+      named answer -- but 502ed on the F44 linux-cp
+      readback with configVersion unchanged; watchdog
+      restore and the second apply converged at once
+      with traffic restored. F56 is fixed in code in
+      patch 175, re-verify pending tranche 23.
   - ED-02c DPDK PMD binding: `dpdk_mode=vm-nic` (vfio-pci whitelist). The previous wording
     ("on a real/VM NIC") let either medium close it.
     - ED-02c.1 binding on VM (virtio) NICs, surviving reboot. **Partial** (P6-02a, tranche 2,
@@ -2633,7 +2650,10 @@ closes, count stays 21 parents.
   still cut a long apply first, as in the original
   shape. Verified by classification and
   configuration unit tests. No pass is recorded here
-  and the open count stays 21.
+  and the open count stays 21. Tranche 22 confirmed
+  F55 gone live: the restart-proximate first apply
+  ran 36.0 s to a named answer (no 10 s timeout);
+  the leg stayed PARTIAL on F56 (below).
 - Finding F56 (Phase 6 tranche 22, 2026-12-23): the
   first apply after a VPP restart answered HTTP 502
   after 36.0 s with configVersion unchanged, on the
@@ -2707,9 +2727,13 @@ closes, count stays 21 parents.
   (ED-18a). Verified by unit tests and a pinned
   VPP 27.02 injection probe (feed down moves hits,
   stale falls back, clear restores, binary-API
-  round-trip). The live timed leg P6-09b is pending
-  tranche 22; ED-02b.2 / ML-01a are not closed by
-  this and the open count stays 21.
+  round-trip). The live timed leg P6-09b PASSed in
+  tranche 22 (1.03 s interruption, 4 ping lost,
+  hits moved to the surviving WAN, failback about
+  3 s after carrier up); ED-02b.2 / ML-01a are not
+  closed by this (quality/IPv6/override/
+  load-balancing and kernel legs remain) and the
+  open count stays 21.
 - Finding F54 (2026-12-22): the backend generic
   delete had no reference check, so deleting a path
   label that device interfaces, active tunnels or ML
@@ -3352,6 +3376,11 @@ closes, count stays 21 parents.
   ML-01a still does not pass (carrier timed leg pending
   tranche 22 after patches 172-173, quality/IPv6/
   override/load-balancing and kernel legs remain).
+  Tranche 22 PASSed the carrier timed leg P6-09b
+  (1.03 s interruption, 4 lost, failback about 3 s);
+  ML-01a still does not pass (quality re-selection,
+  IPv6, override, load-balancing and kernel legs
+  remain for tranche 23).
 - Evidence: PLAN D3 note ("traffic injection is blocked in this sandbox… leftovers handed to real hardware"), D4/D5 notes ("all that remains is the real-traffic verification on the user's VM, shared with the main body of D4 (including counter movement and quality-driven re-selection)"); `edge/vpp-plugin-multilink/README.md` (~108–114); multilink design status header (said "D5 open" until patch 22 corrected it).
 - Why deferred: Traffic injection is impossible in the sandbox (see ED-02b).
 - Unblocks: ED-02 VM setup with two interfaces/links and a traffic generator or peer. Runbook: [phase6-validation-runbook.md](phase6-validation-runbook.md) P6-08/P6-09. The single-VM netns variant (runbook section 12) supplies both links and the peer inside the existing VM and unblocks the quality re-selection leg via `tc netem` (no impairment VM); forwarding/counters/failover/quality can pass ML-01a there on the vpp-af-xdp plane; ML-01 itself stays open until ML-01b (DPDK) and ML-01c (managed both ends) pass, and performance remains ML-04/hardware.

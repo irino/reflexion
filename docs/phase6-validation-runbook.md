@@ -624,6 +624,21 @@ Recording rules:
   as the timed leg (ping -D -i 0.2 interruption
   measurement, failback recorded). Quality, IPv6 and
   override legs were not run in tranche 21.
+- **Tranche 22 result (2026-12-23):** P6-09b carrier
+  timed leg PASS. Priority established first
+  (bidirectional ping 5/5, iperf about 303/355
+  Mbit/s); WAN-A carrier down during `ping -D -i 0.2`
+  plus a long iperf3 (45 s, 333 Mbit/s sender)
+  interrupted replies for 1.03 s (4 lost), label hits
+  moved to WAN-B (0 -> 11 -> 56) and froze on WAN-A,
+  reverse ping stayed 5/5 during failover, and
+  carrier up failed back within about 3 s (WAN-A hits
+  resumed, WAN-B froze; bidirectional ping 5/5). The
+  host-carrier feed (patches 172-173) is confirmed
+  live. This passes the carrier leg only:
+  ED-02b.2 / ML-01a closure is not claimed -- quality
+  re-selection, IPv6, overrides, load-balancing and
+  the kernel leg remain for tranche 23.
 
 ### P6-10 — Plugin throughput / mutex observation
 
@@ -1759,7 +1774,22 @@ configVersion never advanced and the converged apply
 was recorded as failed. F55 is fixed in code in patch
 171 (original jobTimeout 180 s / directMessageTimeout
 15 s, classified per call site); tranche 22 re-verifies
-the first apply succeeding with its version advancing. Self-recovery remains not
+the first apply succeeding with its version advancing.
+Tranche 22 result (2026-12-23): PARTIAL as new finding
+F56 -- F51/F53/F55 mechanisms confirmed gone (the first
+apply ran 36.0 s to a named answer, no 10 s timeout;
+preflight waited, interfaces appeared, dump-reconcile
+re-inject worked), but it answered HTTP 502 on the F44
+linux-cp readback (static routes absent from the VPP
+FIB after the FRR apply) with configVersion unchanged;
+the watchdog restore, starting only after that apply
+released the transport, and the second apply both
+converged at once with traffic restored (iperf
+294 Mbit/s, bidirectional ping 5/5). F56 is fixed in
+code in patch 175 (in-apply FRR re-assert of missing
+routes during the readback); tranche 23 re-verifies
+the first apply succeeding with its version advancing.
+Self-recovery remains not
 implemented by decision. A
 run that skipped the ordering rule still proves
 nothing about the data plane.

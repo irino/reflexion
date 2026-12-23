@@ -495,6 +495,18 @@ Docker の状態を採取し、`SHA256SUMS` で封をして tar 化します。
   手順1を timed 脚として実行します（ping -D -i 0.2 で
   中断時間計測、failback 記録）。品質・IPv6・override
   脚は第21弾では未実施です。
+- **第22弾結果（2026-12-23）：** P6-09b carrier timed
+  脚 PASS。まず priority 成立（ping 双方向5/5、iperf
+  約303/355 Mbit/s）。`ping -D -i 0.2`＋長尺 iperf3
+  （45秒、333 Mbit/s sender）中の WAN-A carrier down で
+  応答中断1.03秒（欠落4発）、label hits は WAN-B へ
+  移動（0→11→56）し WAN-A で凍結、failover 中も逆向き
+  ping 5/5、carrier up 約3秒で failback（WAN-A hits
+  再開、WAN-B 凍結、ping 双方向5/5）。ホスト carrier
+  feed（パッチ172〜173）を実機確認しました。合格は
+  carrier 脚のみで、ED-02b.2／ML-01a 閉鎖は主張せず、
+  品質再選択・IPv6・override・load-balancing と kernel
+  脚が第23弾に残ります。
 
 ### P6-10 — プラグインスループット／Mutex 観測
 
@@ -1479,6 +1491,18 @@ restore は約38秒で収束し交通も戻りましたが、初回 apply
 パッチ171でコード修正済み（原典 jobTimeout 180秒／
 directMessageTimeout 15秒、呼び出し箇所毎に分類）。
 第22弾で初回 apply 成功と version 前進を再検証します。
+第22弾結果（2026-12-23）：新規発見事項 F56 で PARTIAL
+——F51/F53/F55 機構の消滅を確認（初回 apply は36.0秒で
+名前付き応答、10秒タイムアウトなし。preflight 待ち・
+インタフェース出現・dump 照合再投入が動作）しましたが、
+F44 linux-cp 読み戻し（FRR 適用後も静的経路が VPP FIB
+に無い）で HTTP 502・configVersion 不変でした。その
+apply が transport を解放した後に開始した watchdog
+restore と2回目 apply は共に即収束し交通復旧（iperf
+294 Mbit/s、ping 双方向5/5）。F56 はパッチ175でコード
+修正済み（読み戻し中の不足経路の同一 apply 内 FRR
+再投入）。第23弾で初回 apply 成功と version 前進を
+再検証します。
 自己回復は決定により未実装のままです。順序規則を
 飛ばした実行がデータプレーンについて何も証明しないことは
 変わりません。
