@@ -4800,6 +4800,7 @@ pub fn negate_frr(lines: &[String]) -> Result<Vec<Vec<String>>, String> {
             } else if let Some(stripped) = trimmed.strip_prefix("no ") {
                 groups.push(vec![stripped.to_string()]);
             } else if trimmed.starts_with("ip route ")
+                || trimmed.starts_with("ipv6 route ")
                 || trimmed.starts_with("ip prefix-list ")
                 || trimmed.starts_with("access-list ")
             {
@@ -5453,12 +5454,16 @@ fn parse_ip_link_mtu(text: &str) -> Option<u64> {
 
 /// The static routes a plan installs, as
 /// `(prefix, gateway, bound interface)` — FRR `ip route`
-/// lines and zebra-rs static nexthops (F5 preflight).
+/// / `ipv6 route` lines and zebra-rs static nexthops
+/// (F5 preflight).
 fn plan_static_routes(plan: &EdgePlan) -> Vec<(String, Option<String>, Option<String>)> {
     let mut routes = Vec::new();
     for line in &plan.frr_config {
         let trimmed = line.trim();
-        let Some(rest) = trimmed.strip_prefix("ip route ") else {
+        let Some(rest) = trimmed
+            .strip_prefix("ip route ")
+            .or_else(|| trimmed.strip_prefix("ipv6 route "))
+        else {
             continue;
         };
         let toks: Vec<&str> = rest.split_whitespace().collect();
@@ -6872,14 +6877,17 @@ impl RealTarget {
         }
         // The checked routes with their full FRR lines
         // (the F56 re-assert replays the line verbatim;
-        // IPv6 statics render in the same `ip route
-        // <prefix> ...` form, so one shape covers both
-        // families). Exclusions match the readback's:
+        // IPv6 statics render as `ipv6 route <prefix>
+        // ...`, IPv4 as `ip route ...`). Exclusions
+        // match the readback's:
         // Null0 and the LAN NAT dummy-device routes.
         let mut checked: Vec<(String, String)> = Vec::new();
         for line in &plan.frr_config {
             let line = line.trim();
-            let Some(rest) = line.strip_prefix("ip route ") else {
+            let Some(rest) = line
+                .strip_prefix("ip route ")
+                .or_else(|| line.strip_prefix("ipv6 route "))
+            else {
                 continue;
             };
             let mut toks = rest.split_whitespace();
@@ -11391,7 +11399,7 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
         let plan = EdgePlan {
             frr_config: vec![
                 "ip route 192.168.60.0/24 10.10.1.2 vpp0".to_string(),
-                "ip route fd00:60::/64 fd00::2 vpp0".to_string(),
+                "ipv6 route fd00:60::/64 fd00::2 vpp0".to_string(),
             ],
             ..Default::default()
         };
@@ -11403,7 +11411,7 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
             runner.calls_matching("no ip route 192.168.60.0/24 10.10.1.2 vpp0"),
             1
         );
-        assert_eq!(runner.calls_matching("no ip route fd00:60::/64"), 0);
+        assert_eq!(runner.calls_matching("no ipv6 route fd00:60::/64"), 0);
         let reassert: Vec<Vec<String>> = runner
             .calls()
             .into_iter()
@@ -11467,6 +11475,8 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
             "!",
             "ip route 10.0.0.0/8 192.0.2.1",
             "no ip route 10.9.0.0/16 192.0.2.1",
+            // The gateway6-derived default (F57).
+            "ipv6 route ::/0 fe80::1 vpp0",
             // The LAN NAT advertisement forms (F27).
             "access-list flexiwan-redist-lan-nat-acl permit 100.64.0.0/24",
             "ip route 100.64.0.0/24 Null0",
@@ -11484,6 +11494,7 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
             vec![
                 vec!["no ip route 100.64.0.0/24 Null0"],
                 vec!["no access-list flexiwan-redist-lan-nat-acl permit 100.64.0.0/24"],
+                vec!["no ipv6 route ::/0 fe80::1 vpp0"],
                 vec!["ip route 10.9.0.0/16 192.0.2.1"],
                 vec!["no ip route 10.0.0.0/8 192.0.2.1"],
                 vec!["router ospf", "no redistribute static", "exit"],

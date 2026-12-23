@@ -88,6 +88,33 @@ this state and `docs/open-items.md` for everything still open.
   IPv6 steering still falls back with the patch-178
   note; no item closes (open parents stay 21).
 
+- **`gateway6` agent rendering, stage 2 (translator)**
+  (finding F57, open item ED-02): the agent now
+  consumes the stage-1 `gateway6` boundary field. A
+  labelled WAN interface renders one IPv6 multilink
+  link beside its IPv4 link -- same labels, same
+  interface, via `gateway6`, under the family-ized
+  link key `{dev_id}#v6` -- on every data plane
+  (VPP AF-XDP/DPDK and the ED-18a af-packet hybrid,
+  kernel, cradle), plus one derived `::/0` default
+  static per gateway6 interface bound to its host
+  interface (FRR `ipv6 route`, zebra-rs ipv6 static
+  list grouped by prefix; an operator `::/0` in the
+  set owns the default instead). A v6-only WAN (no
+  IPv4 gateway/address/DHCP) renders only the `#v6`
+  link. The patch-178 audit reads the new link lines,
+  so an IPv6 rule with a v6 link behind its labels is
+  no longer noted; `addr6` without `gateway6` keeps
+  the note. Malformed/unpaired `gateway6` fails by
+  interface name; switch-member, kernel-owned and
+  Edge Loopback forms note and skip it. FRR IPv6
+  statics now render as `ipv6 route` (negation,
+  preflight and FIB readback parse both forms), and
+  zebra-rs statics render per family. Per-family
+  quality feeding follows in the next patches; live
+  verification is pending tranche 24 and no item
+  closes (open parents stay 21).
+
 ### Changed
 
 - **Phase 6 tranche 23 results reflected** (open item

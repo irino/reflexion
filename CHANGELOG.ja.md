@@ -88,6 +88,35 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
   steering はパッチ178の note 付きで fallback の
   ままで、閉じる項目は無く未決親は21件のままです。
 
+- **`gateway6` agent 描画、第2段階（translator）**
+  （発見事項 F57、未決事項 ED-02）：agent が第1段階の
+  `gateway6` 境界フィールドを消費するようになり
+  ました。ラベル付き WAN インタフェースは IPv4
+  リンクの隣に IPv6 multilink リンクを1本描画します
+  ——同じラベル、同じインタフェース、`gateway6`
+  経由、family 化したリンクキー `{dev_id}#v6`——
+  全データプレーン（VPP AF-XDP/DPDK と ED-18a
+  af-packet ハイブリッド、kernel、cradle）で描画し、
+  あわせて gateway6 インタフェース毎にホスト
+  インタフェースへ束縛した派生 `::/0` デフォルト
+  静的経路を1本描画します（FRR `ipv6 route`、
+  zebra-rs ipv6 静的リストは prefix でグループ化。
+  セット内に運用者の `::/0` があればそちらが
+  デフォルトを所有します）。v6-only WAN（IPv4
+  gateway・アドレス・DHCP 無し）は `#v6` リンク
+  のみ描画します。パッチ178の監査は新しいリンク行を
+  読むため、ラベルの背後に v6 リンクがある IPv6
+  ルールはもう note されず、`gateway6` 無しの
+  `addr6` は note のままです。不正・対を欠く
+  `gateway6` はインタフェース名指しで失敗し、
+  switch メンバ・kernel-owned・Edge Loopback 形は
+  note して skip します。FRR の IPv6 静的経路は
+  `ipv6 route` 形になり（否定・preflight・FIB
+  読み戻しは両形を解析）、zebra-rs 静的経路は
+  family 毎に描画します。family 毎の品質 feed は
+  後続パッチです。実機検証は第24弾待ちで、閉じる
+  項目は無く未決親は21件のままです。
+
 ### Changed
 
 - **Phase 6 第23弾結果の反映**（未決事項 ED-02）：

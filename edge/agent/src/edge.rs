@@ -592,6 +592,21 @@ struct Iface {
     /// (`multilink.labels` in the request), for the
     /// multilink link lines.
     ml_labels: Vec<String>,
+    /// Whether the IPv4 multilink link line was emitted
+    /// for this interface (labels present and an IPv4
+    /// side to steer: a gateway, an address, DHCP, or
+    /// the legacy no-gateway6 shape). A v6-only WAN
+    /// (gateway6 with no IPv4 gateway/address/DHCP)
+    /// carries only its `#v6` link, so a same-set
+    /// removal deletes exactly the links that exist.
+    ml_link_v4: bool,
+    /// The canonical `gateway6` next hop (F57 stage 2),
+    /// when the request carried one and this interface
+    /// renders it (not a switch member / kernel-owned /
+    /// loopback, which note and skip it). Drives the
+    /// `#v6` multilink link and the derived `::/0`
+    /// static route.
+    gateway6: Option<String>,
     /// Whether the device is owned by the kernel, not by
     /// VPP (LTE/WiFi under the kernel-delegation policy,
     /// AG-08): it is addressed through host `ip` commands
@@ -942,6 +957,14 @@ struct StaticRoute {
     /// translated (F15).
     tunnel_ref: Option<String>,
     remove: bool,
+    /// Derived from an interface's `gateway6` (the
+    /// `::/0` default, F57 stage 2), not an operator
+    /// `add-route`: its interface binding is definitional
+    /// (never rebound by `bind_static_routes`, so a
+    /// link-local gateway stays on its own interface),
+    /// and an operator `::/0` route in the same set
+    /// replaces it (see `finish`).
+    gateway6_default: bool,
 }
 
 /// The tunnel number a tunnel-device reference names
@@ -1413,17 +1436,45 @@ impl Translator {
             .push(format!("set interface state {vpp_name} up"));
         self.vpp_cli
             .push(format!("lcp create {vpp_name} host-if {host_name}"));
-        if !ml_labels.is_empty() {
+        // F57 stage 2: consume the stage-1 `gateway6`
+        // boundary field. A switch member's addresses
+        // live on the bridge BVI, which carries no IPv6
+        // form in this rendering, so its gateway6 cannot
+        // render either -- noted, never silent (the
+        // patch-178 audit then names any IPv6 rule the
+        // labels cannot steer).
+        let gateway6 = match gateway6_of(params, dev_id)? {
+            Some(gateway6) if member_of.is_some() => {
+                self.notes.push(format!(
+                    "add-interface {dev_id}: gateway6 {gateway6} is not rendered — the interface is a switch member and the bridge rendering carries no IPv6 address"
+                ));
+                None
+            }
+            other => other,
+        };
+        let gateway = params
+            .get("gateway")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty());
+        let has_addr = params
+            .get("addr")
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.is_empty());
+        // The IPv4 link renders exactly as before when
+        // no gateway6 is present (existing sets are
+        // byte-identical). With gateway6, a WAN with no
+        // IPv4 gateway, address or DHCP is v6-only: an
+        // IPv4 `via ?` link would claim an IPv4 link
+        // behind the labels that does not exist.
+        let ml_link_v4 =
+            !ml_labels.is_empty() && (gateway6.is_none() || gateway.is_some() || has_addr || dhcp);
+        if ml_link_v4 {
             // The interface carries path labels: program
             // the multilink link. The next hop is the
             // interface gateway when the request carries
             // one; otherwise the applier resolves it, as
             // in the original (design section 5.2).
-            let via = params
-                .get("gateway")
-                .and_then(Value::as_str)
-                .filter(|value| !value.is_empty())
-                .unwrap_or("?");
+            let via = gateway.unwrap_or("?");
             if via == "?" && self.dataplane == DataPlane::Cradle {
                 // No zebra-rs nexthop form keys an
                 // interface-only link (ED-08): the link
@@ -1437,6 +1488,68 @@ impl Translator {
                 "multilink link add {dev_id} labels {} via {via} if {vpp_name}",
                 ml_labels.join(",")
             ));
+        }
+        if let Some(gateway6) = &gateway6 {
+            // The IPv6 multilink link: same labels, same
+            // interface, via gateway6, under the
+            // family-ized link key `{dev_id}#v6` so the
+            // two families' links never collide in any
+            // keyed state (the VPP target's recorded
+            // links, the kernel/cradle desired sets, the
+            // quality monitor's trackers). Every plane
+            // consumes the same plan line: the VPP
+            // plug-in's link6/policy6 surface (AF-XDP,
+            // DPDK and the ED-18a af-packet hybrid alike
+            // -- the hybrid's WAN is an af-packet host
+            // interface in VPP, so the link and the ip6
+            // attach arc render exactly as on DPDK; only
+            // its carrier feed stays unwired, ED-18a),
+            // the kernel form's `ip -6` rule/table
+            // steering, and cradle's zebra-rs static
+            // nexthop (address + interface, so a
+            // link-local gateway6 is keyed with its
+            // device). The patch-178 audit reads these
+            // lines, so a rule with this link behind its
+            // labels is no longer noted; addr6 without
+            // gateway6 keeps the note.
+            if !ml_labels.is_empty() {
+                self.vpp_api.push(format!(
+                    "multilink link add {dev_id}#v6 labels {} via {gateway6} if {vpp_name}",
+                    ml_labels.join(",")
+                ));
+            }
+            // The v6 default route: one derived `::/0`
+            // static per gateway6 interface, bound to
+            // the interface's host name (the linux-cp
+            // pair on VPP planes, the real name on
+            // kernel-family planes), through the same
+            // static-route machinery an operator
+            // `add-route` uses -- FRR `ipv6 route` or
+            // the zebra-rs ipv6 static list. Unlike the
+            // IPv4 gateway, which renders no default
+            // (the operator route / DHCP owns it, and
+            // existing sets must stay byte-identical),
+            // gateway6 is a new field whose default is
+            // part of its design: without it a
+            // by-destination IPv6 rule falls back to a
+            // default that does not exist. Two gateway6
+            // WANs render two defaults (ECMP in FRR, one
+            // grouped entry in zebra-rs); an operator
+            // `::/0` in the same set replaces the
+            // derived ones (see `finish`).
+            let route = StaticRoute {
+                prefix: "::/0".to_string(),
+                via: gateway6.clone(),
+                host: Some(host_name.clone()),
+                tunnel_ref: None,
+                remove: false,
+                gateway6_default: true,
+            };
+            if self.plane == ControlPlane::ZebraRs {
+                self.zebra_static.push(route);
+            } else {
+                self.frr_routes.push(route);
+            }
         }
         let iface_type = params
             .get("type")
@@ -1470,6 +1583,8 @@ impl Translator {
             addr_programmed,
             resolved_name: vpp_name.clone(),
             ml_labels,
+            ml_link_v4,
+            gateway6,
             kernel_owned: false,
             nm_managed: false,
             edge_loopback: false,
@@ -1568,6 +1683,11 @@ impl Translator {
             EdgeError::Invalid(format!("add-interface {dev_id}: loopback without an addr"))
         })?;
         let addr6_cidr = loopback_addr(params, "addr6", dev_id)?;
+        if let Some(gateway6) = gateway6_of(params, dev_id)? {
+            self.notes.push(format!(
+                "add-interface {dev_id}: gateway6 {gateway6} is not rendered on an Edge Loopback (a logical interface has no WAN next hop)"
+            ));
+        }
         let iface_type = params
             .get("type")
             .and_then(Value::as_str)
@@ -1619,6 +1739,8 @@ impl Translator {
             addr_programmed,
             resolved_name: name,
             ml_labels: Vec::new(),
+            ml_link_v4: false,
+            gateway6: None,
             kernel_owned: false,
             nm_managed: false,
             edge_loopback: true,
@@ -1670,6 +1792,18 @@ impl Translator {
             self.notes.push(format!(
                 "add-interface {dev_id}: multilink labels {} are not generated for a kernel-owned interface (multilink is a VPP-plane feature)",
                 ml_labels.join(",")
+            ));
+        }
+        if let Some(gateway6) = gateway6_of(params, dev_id)? {
+            // The kernel-owned form's addressing belongs
+            // to the host / NetworkManager (AG-08/AG-11);
+            // neither the `#v6` multilink link nor the
+            // derived `::/0` default renders for it, on
+            // any data plane. Named, never silent: the
+            // patch-178 audit still names an IPv6 rule
+            // these labels cannot steer.
+            self.notes.push(format!(
+                "add-interface {dev_id}: gateway6 {gateway6} is not generated for a kernel-owned interface (its addressing is host/NetworkManager-owned; no IPv6 multilink link or default route renders)"
             ));
         }
         let dhcp = params.get("dhcp").and_then(bool_value) == Some(true);
@@ -1778,6 +1912,8 @@ impl Translator {
             addr_programmed: false,
             resolved_name: name.clone(),
             ml_labels: Vec::new(),
+            ml_link_v4: false,
+            gateway6: None,
             kernel_owned: true,
             nm_managed,
             edge_loopback: false,
@@ -2105,8 +2241,11 @@ impl Translator {
                 .push(format!("ip link set dev {} down", iface.resolved_name));
             return Ok(());
         }
-        if !iface.ml_labels.is_empty() {
+        if iface.ml_link_v4 {
             self.vpp_api.push(format!("multilink link del {dev_id}"));
+        }
+        if iface.gateway6.is_some() && !iface.ml_labels.is_empty() {
+            self.vpp_api.push(format!("multilink link del {dev_id}#v6"));
         }
         let vpp_name = names.get(dev_id).ok_or_else(|| {
             EdgeError::Invalid(format!(
@@ -2387,6 +2526,7 @@ impl Translator {
             host,
             tunnel_ref,
             remove: false,
+            gateway6_default: false,
         });
         self.note_route_monitor(params, addr, remove);
         Ok(())
@@ -2424,6 +2564,7 @@ impl Translator {
             host,
             tunnel_ref,
             remove,
+            gateway6_default: false,
         });
         self.note_route_monitor(params, addr, remove);
         Ok(())
@@ -2600,6 +2741,8 @@ impl Translator {
             addr_programmed: addr.is_some(),
             resolved_name,
             ml_labels: Vec::new(),
+            ml_link_v4: false,
+            gateway6: None,
             kernel_owned: false,
             nm_managed: false,
             edge_loopback: false,
@@ -5229,6 +5372,7 @@ impl Translator {
                         host: Some(LAN_NAT_DUMMY.to_string()),
                         tunnel_ref: None,
                         remove: false,
+                        gateway6_default: false,
                     });
                 }
             }
@@ -7175,15 +7319,41 @@ impl Translator {
         }
         out.push("router:".to_string());
         if !self.zebra_static.is_empty() {
+            // Per family (the zebra-rs model keys statics
+            // under `router/static/{ipv4,ipv6}/route`):
+            // an IPv6 prefix under the ipv4 list is not a
+            // route zebra-rs can install. Routes sharing
+            // a prefix group into one entry with several
+            // nexthops -- the list is keyed by prefix, so
+            // two gateway6 defaults (or operator ECMP
+            // statics) as separate entries would collide.
             out.push("  static:".to_string());
-            out.push("    ipv4:".to_string());
-            out.push("      route:".to_string());
-            for route in &self.zebra_static {
-                out.push(format!("      - prefix: {}", route.prefix));
-                out.push("        nexthop:".to_string());
-                out.push(format!("        - address: {}", route.via));
-                if let Some(host) = &route.host {
-                    out.push(format!("          interface: {host}"));
+            for (family, v6) in [("ipv4", false), ("ipv6", true)] {
+                let routes: Vec<&StaticRoute> = self
+                    .zebra_static
+                    .iter()
+                    .filter(|route| route.prefix.contains(':') == v6)
+                    .collect();
+                if routes.is_empty() {
+                    continue;
+                }
+                out.push(format!("    {family}:"));
+                out.push("      route:".to_string());
+                let mut prefixes: Vec<&str> = Vec::new();
+                for route in &routes {
+                    if !prefixes.contains(&route.prefix.as_str()) {
+                        prefixes.push(route.prefix.as_str());
+                    }
+                }
+                for prefix in prefixes {
+                    out.push(format!("      - prefix: {prefix}"));
+                    out.push("        nexthop:".to_string());
+                    for route in routes.iter().filter(|route| route.prefix == prefix) {
+                        out.push(format!("        - address: {}", route.via));
+                        if let Some(host) = &route.host {
+                            out.push(format!("          interface: {host}"));
+                        }
+                    }
                 }
             }
         }
@@ -7335,7 +7505,13 @@ impl Translator {
                 }
                 route.host = Some(tunnel.routing_host.clone());
             }
-            if route.via.is_empty() {
+            if route.via.is_empty() || route.gateway6_default {
+                // A gateway6-derived default's binding is
+                // definitional: the gateway belongs to
+                // its own interface even when another
+                // interface's connected subnet contains
+                // it (and a link-local gateway is in no
+                // connected subnet at all).
                 continue;
             }
             let Ok(via) = route.via.parse::<std::net::IpAddr>() else {
@@ -7378,12 +7554,15 @@ impl Translator {
     /// matched == fallback with applied 0 in tranche 23,
     /// and the kernel form installed no `ip -6` rule at
     /// all, both under an apply that returned success).
-    /// The saved interface shape carries one gateway
-    /// (IPv4 for a static WAN, as in the original) and
-    /// no IPv6 next hop, so an `addr6` DIA interface
-    /// renders only its IPv4 link until a v6 next-hop
-    /// source is decided; what must not happen meanwhile
-    /// is silence. The audit reads the plan's own API
+    /// Since F57 stage 2 a WAN interface carrying
+    /// `gateway6` renders its IPv6 link (`{dev_id}#v6`)
+    /// beside the IPv4 one, and this audit reads it
+    /// like any other link line: a rule with a v6 link
+    /// behind its labels is steerable and not noted.
+    /// An `addr6` interface without `gateway6` still
+    /// renders only its IPv4 link (the original shape),
+    /// and what must not happen then is silence. The
+    /// audit reads the plan's own API
     /// lines (link adds, the `ml-<rule>` ACLs, policy
     /// rules), so it covers every link producer
     /// (interface, tunnel) on every plane and does not
@@ -7472,6 +7651,48 @@ impl Translator {
     }
 
     fn finish(mut self) -> Result<EdgePlan, EdgeError> {
+        // An operator `::/0` route in the set is the
+        // authority for the IPv6 default (the IPv4
+        // posture): the gateway6-derived defaults leave
+        // rather than duplicate or fight it, noted once.
+        // Without one, identical derived defaults (the
+        // same gateway6 named twice) deduplicate.
+        let operator_default6 = self
+            .frr_routes
+            .iter()
+            .chain(self.zebra_static.iter())
+            .any(|route| route.prefix == "::/0" && !route.gateway6_default && !route.remove);
+        if operator_default6 {
+            let derived = self
+                .frr_routes
+                .iter()
+                .chain(self.zebra_static.iter())
+                .filter(|route| route.gateway6_default)
+                .count();
+            if derived > 0 {
+                self.frr_routes.retain(|route| !route.gateway6_default);
+                self.zebra_static.retain(|route| !route.gateway6_default);
+                self.notes.push(format!(
+                    "gateway6: {derived} derived ::/0 default route(s) not rendered — the set carries an operator ::/0 route, which owns the IPv6 default"
+                ));
+            }
+        } else {
+            let mut seen: Vec<(String, Option<String>)> = Vec::new();
+            for routes in [&mut self.frr_routes, &mut self.zebra_static] {
+                routes.retain(|route| {
+                    if !route.gateway6_default {
+                        return true;
+                    }
+                    let key = (route.via.clone(), route.host.clone());
+                    if seen.contains(&key) {
+                        false
+                    } else {
+                        seen.push(key);
+                        true
+                    }
+                });
+            }
+        }
         self.bind_static_routes()?;
         self.note_unsteerable_multilink_rules();
         // Application identification (ED-11) renders
@@ -8250,9 +8471,18 @@ impl Translator {
             frr_config.push("!".to_string());
         }
         for route in &self.frr_routes {
+            // FRR's static syntax is per family: `ip
+            // route` for IPv4, `ipv6 route` for IPv6 (a
+            // v6 prefix on the `ip route` form is not a
+            // command staticd accepts).
             let mut line = format!(
-                "{}ip route {}",
+                "{}{} route {}",
                 if route.remove { "no " } else { "" },
+                if route.prefix.contains(':') {
+                    "ipv6"
+                } else {
+                    "ip"
+                },
                 route.prefix
             );
             if !route.via.is_empty() {
@@ -9121,6 +9351,61 @@ fn ml_groups(action: &Value) -> Vec<(&'static str, Vec<String>)> {
         groups.push((policy_order, flat));
     }
     groups
+}
+
+/// The `gateway6` of an `add-interface` request (F57
+/// stage 2, consuming the stage-1 syncgen boundary):
+/// absent, `null` or empty is `None` (existing sets are
+/// unchanged); a present value must be a bare IPv6
+/// literal beside a non-empty IPv6 `addr6` CIDR on a WAN
+/// interface (empty type infers WAN, as in stage 1) and
+/// is returned canonicalised. Anything else fails by
+/// interface name -- a present-but-unparseable boundary
+/// field must never fall back silently (the backend
+/// pairing validation is the first gate; this is the
+/// agent-side belt for a hand-built or stale set).
+fn gateway6_of(params: &Value, dev_id: &str) -> Result<Option<String>, EdgeError> {
+    let Some(raw) = params.get("gateway6") else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let Some(text) = raw.as_str() else {
+        return Err(EdgeError::Invalid(format!(
+            "add-interface {dev_id}: gateway6 must be a bare IPv6 address string"
+        )));
+    };
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let gateway6: std::net::Ipv6Addr = text.parse().map_err(|_| {
+        EdgeError::Invalid(format!(
+            "add-interface {dev_id}: gateway6 {text} is not a bare IPv6 address"
+        ))
+    })?;
+    let addr6_ok = params
+        .get("addr6")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .is_some_and(|cidr| {
+            cidr.split_once('/').is_some_and(|(addr, prefix)| {
+                addr.parse::<std::net::Ipv6Addr>().is_ok()
+                    && prefix.parse::<u8>().is_ok_and(|bits| bits <= 128)
+            })
+        });
+    if !addr6_ok {
+        return Err(EdgeError::Invalid(format!(
+            "add-interface {dev_id}: gateway6 {gateway6} requires a valid IPv6 addr6 CIDR"
+        )));
+    }
+    let iface_type = params.get("type").and_then(Value::as_str).unwrap_or("");
+    if !iface_type.is_empty() && iface_type != "WAN" {
+        return Err(EdgeError::Invalid(format!(
+            "add-interface {dev_id}: gateway6 is only valid on a WAN interface (type {iface_type})"
+        )));
+    }
+    Ok(Some(gateway6.to_string()))
 }
 
 /// The path labels an interface or a tunnel loopback
@@ -13083,6 +13368,221 @@ mod tests {
             "{:?}",
             plan.notes
         );
+    }
+
+    #[test]
+    fn gateway6_renders_the_v6_link_and_default_on_every_plane() {
+        // F57 stage 2, cross-boundary fixture in the
+        // stage-1 syncgen shape exactly: dual-stack WAN
+        // (gateway + gateway6, addr6 CIDR, DIA labels)
+        // and a link-local gateway6 on the second WAN.
+        let wan =
+            |dev_id: &str, addr: &str, addr6: &str, gateway: &str, gateway6: &str, label: &str| {
+                json!({"entity": "agent", "message": "add-interface", "params": {
+                    "dev_id": dev_id, "deviceType": "dpdk", "type": "WAN",
+                    "dhcp": "no", "addr": addr, "addr6": addr6,
+                    "gateway": gateway, "gateway6": gateway6,
+                    "multilink": {"labels": [label]}
+                }})
+            };
+        let policy = |id: &str, ip: &str| {
+            json!({"entity": "agent", "message": "add-multilink-policy", "params": {
+                "id": "mlp6",
+                "rules": [{
+                    "id": id, "priority": 10,
+                    "classification": {"prefix": {"ip": ip, "ports": "", "protocols": []}},
+                    "apply-on-wan-rx": false, "override-default-route": false,
+                    "action": {"links": [{"pathlabels": ["dia-a", "dia-b"], "order": "priority"}],
+                               "fallback": "by-destination", "order": "priority"}
+                }]
+            }})
+        };
+        let requests = vec![
+            wan(
+                "pci:0000:00:08.0",
+                "192.168.1.78/24",
+                "2001:db8:1::2/64",
+                "192.168.1.1",
+                "2001:db8:1::1",
+                "dia-a",
+            ),
+            wan(
+                "pci:0000:00:09.0",
+                "198.51.100.2/24",
+                "2001:db8:2::2/64",
+                "198.51.100.1",
+                "fe80::1",
+                "dia-b",
+            ),
+            policy("mlr6", "fd00:60::/64"),
+            policy("mlr4", "192.168.60.0/24"),
+        ];
+        for plane in [
+            DataPlane::VppDpdk,
+            DataPlane::VppAfXdp,
+            DataPlane::VppDpdkAfPacketWan,
+            DataPlane::Kernel,
+            DataPlane::Cradle,
+        ] {
+            let plan =
+                translate_with_options(&requests, &names(), ControlPlane::Frr, plane).unwrap();
+            let links: Vec<&String> = plan
+                .vpp_api
+                .iter()
+                .filter(|line| line.starts_with("multilink link add"))
+                .collect();
+            assert_eq!(
+                links,
+                vec![
+                    "multilink link add pci:0000:00:08.0 labels dia-a via 192.168.1.1 if GigabitEthernet0/8/0",
+                    "multilink link add pci:0000:00:08.0#v6 labels dia-a via 2001:db8:1::1 if GigabitEthernet0/8/0",
+                    "multilink link add pci:0000:00:09.0 labels dia-b via 198.51.100.1 if GigabitEthernet0/9/0",
+                    "multilink link add pci:0000:00:09.0#v6 labels dia-b via fe80::1 if GigabitEthernet0/9/0",
+                ],
+                "{plane:?}"
+            );
+            // The v6 link behind the labels silences the
+            // patch-178 audit for the IPv6 rule.
+            assert!(
+                !plan.notes.iter().any(|note| note.contains("(F57)")),
+                "{plane:?}: {:?}",
+                plan.notes
+            );
+            // The derived ::/0 defaults, bound to each
+            // interface's host name (linux-cp pair on VPP
+            // planes, the resolved name on kernel-family
+            // planes -- here the same names map).
+            let host = |vpp: &str, kernel: &str| {
+                if plane.uses_vpp() {
+                    vpp.to_string()
+                } else {
+                    kernel.to_string()
+                }
+            };
+            assert!(
+                plan.frr_config.contains(&format!(
+                    "ipv6 route ::/0 2001:db8:1::1 {}",
+                    host("vpp0", "GigabitEthernet0/8/0")
+                )),
+                "{plane:?}: {:?}",
+                plan.frr_config
+            );
+            assert!(
+                plan.frr_config.contains(&format!(
+                    "ipv6 route ::/0 fe80::1 {}",
+                    host("vpp1", "GigabitEthernet0/9/0")
+                )),
+                "{plane:?}: {:?}",
+                plan.frr_config
+            );
+        }
+        // Cradle/zebra-rs: the defaults land in the ipv6
+        // static list, grouped under one ::/0 entry with
+        // both nexthops (the list is keyed by prefix).
+        let plan = translate_with_options(
+            &requests,
+            &names(),
+            ControlPlane::ZebraRs,
+            DataPlane::Cradle,
+        )
+        .unwrap();
+        let yaml = plan.routing_yaml.join("\n");
+        assert_eq!(yaml.matches("- prefix: ::/0").count(), 1, "{yaml}");
+        assert!(yaml.contains("    ipv6:"), "{yaml}");
+        assert!(yaml.contains("- address: 2001:db8:1::1"), "{yaml}");
+        assert!(yaml.contains("- address: fe80::1"), "{yaml}");
+        assert!(yaml.contains("interface: GigabitEthernet0/9/0"), "{yaml}");
+        // An operator ::/0 owns the default: the derived
+        // routes leave, noted once.
+        let mut with_operator = requests.clone();
+        with_operator.push(
+            json!({"entity": "agent", "message": "add-route", "params": {
+                "addr": "::/0", "via": "2001:db8:1::254", "dev_id": "pci:0000:00:08.0"
+            }}),
+        );
+        let plan = translate(&with_operator, &names()).unwrap();
+        assert!(
+            plan.frr_config
+                .iter()
+                .any(|line| line.starts_with("ipv6 route ::/0 2001:db8:1::254")),
+            "{:?}",
+            plan.frr_config
+        );
+        assert!(
+            !plan
+                .frr_config
+                .iter()
+                .any(|line| line.contains("::/0 fe80::1")),
+            "{:?}",
+            plan.frr_config
+        );
+        assert!(
+            plan.notes
+                .iter()
+                .any(|note| note.contains("operator ::/0 route")),
+            "{:?}",
+            plan.notes
+        );
+        // v6-only WAN (no IPv4 gateway/address/DHCP):
+        // only the #v6 link renders, and removing the
+        // interface in the same set deletes exactly it.
+        let v6_only = vec![
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": "pci:0000:00:08.0", "deviceType": "dpdk", "type": "WAN",
+                "dhcp": "no", "addr6": "2001:db8:1::2/64", "gateway6": "fe80::1",
+                "multilink": {"labels": ["dia-a"]}
+            }}),
+            json!({"entity": "agent", "message": "remove-interface", "params": {
+                "dev_id": "pci:0000:00:08.0", "addr6": "2001:db8:1::2/64"
+            }}),
+        ];
+        let plan = translate(&v6_only, &names()).unwrap();
+        assert!(
+            plan.vpp_api.contains(
+                &"multilink link add pci:0000:00:08.0#v6 labels dia-a via fe80::1 if GigabitEthernet0/8/0"
+                    .to_string()
+            ),
+            "{:?}",
+            plan.vpp_api
+        );
+        assert!(
+            !plan
+                .vpp_api
+                .iter()
+                .any(|line| line.starts_with("multilink link add pci:0000:00:08.0 labels")),
+            "{:?}",
+            plan.vpp_api
+        );
+        assert!(
+            plan.vpp_api
+                .contains(&"multilink link del pci:0000:00:08.0#v6".to_string()),
+            "{:?}",
+            plan.vpp_api
+        );
+        assert!(
+            !plan
+                .vpp_api
+                .contains(&"multilink link del pci:0000:00:08.0".to_string()),
+            "{:?}",
+            plan.vpp_api
+        );
+        // Unpaired / malformed gateway6 fails by name.
+        for params in [
+            json!({"dev_id": "pci:0000:00:08.0", "deviceType": "dpdk", "type": "WAN",
+                   "gateway6": "2001:db8:1::1"}),
+            json!({"dev_id": "pci:0000:00:08.0", "deviceType": "dpdk", "type": "WAN",
+                   "addr6": "2001:db8:1::2/64", "gateway6": "2001:db8:1::1/64"}),
+            json!({"dev_id": "pci:0000:00:08.0", "deviceType": "dpdk", "type": "LAN",
+                   "addr6": "2001:db8:1::2/64", "gateway6": "2001:db8:1::1"}),
+            json!({"dev_id": "pci:0000:00:08.0", "deviceType": "dpdk", "type": "WAN",
+                   "addr6": "2001:db8:1::2/64", "gateway6": 42}),
+        ] {
+            let requests =
+                vec![json!({"entity": "agent", "message": "add-interface", "params": params})];
+            let err = translate(&requests, &names()).unwrap_err();
+            assert!(err.to_string().contains("gateway6"), "{err}");
+            assert!(err.to_string().contains("pci:0000:00:08.0"), "{err}");
+        }
     }
 
     #[test]
