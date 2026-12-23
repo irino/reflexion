@@ -1118,6 +1118,43 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **First apply after a VPP restart syncs linux-cp tap
+  addresses after creating the pairs** (agent, open
+  item ED-02; finding F56, mechanism corrected):
+  tranche 23 disproved patch 175's reading -- both
+  in-apply FRR re-asserts fired and the static routes
+  still never reached the VPP FIB (502, configVersion
+  unchanged), so re-asserting FRR was never the
+  convergence trigger, and its claim that the tap
+  address/connected route was already in the kernel
+  was wrong (interface-bound routes skip the route
+  pre-flight's resolution check, so nothing had proved
+  it). The tranche 21/22 VPP journals prove the real
+  mechanism: the head-of-apply `lcp lcp-sync on`
+  re-assert (F21) runs before any linux-cp pair exists
+  on the first apply after a restart, and pair
+  creation alone does not sync the VPP interfaces'
+  addresses onto the taps -- `pair create` appears
+  with no `set_interface_addr` for the whole first
+  apply, and the `sync_state`/`set_interface_addr`
+  burst appears only at the next apply's head
+  re-assert (watchdog restore / second apply),
+  immediately before that apply converges. Until then
+  the taps carry no connected route, the
+  interface-bound statics stay inactive in zebra and
+  out of the kernel, and linux-cp has nothing to copy
+  into the FIB; negating and re-adding the FRR line
+  cannot cure an inactive nexthop. The apply now
+  re-asserts `lcp lcp-sync on` a second time, after
+  the plan's CLI section has created the pairs and
+  before the MTU converge and the routing apply,
+  performing in the first apply exactly the sync the
+  restore used to perform in the second. Patch 175's
+  bounded in-readback FRR re-assert stays as the belt
+  for a genuinely missed kernel route event.
+  Unit-verified (re-assert order around `lcp create`
+  on every VPP plane, kernel/cradle untouched); live
+  re-verify pending the tranche 24 restart leg.
 - **First apply after a VPP restart re-asserts missing
   static routes in FRR instead of failing on linux-cp
   sync** (agent, patch 175, open item ED-02; finding

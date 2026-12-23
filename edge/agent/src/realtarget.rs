@@ -6824,24 +6824,35 @@ impl RealTarget {
     /// Finding F56 (tranche 22): the first apply after
     /// a VPP restart still failed this readback -- the
     /// F53 preflight waited, the interfaces appeared,
-    /// the route pre-flight proved the tap address and
-    /// connected route already in the kernel, the FRR
-    /// apply succeeded, and the static routes never
-    /// reached the VPP FIB inside the whole 30 s
+    /// the FRR apply succeeded, and the static routes
+    /// never reached the VPP FIB inside the whole 30 s
     /// budget (502, configVersion unchanged); the
     /// watchdog restore that started only after that
     /// apply released the transport, and the second
     /// apply, both converged at once, so an
-    /// apply/watchdog race is excluded and the proven
-    /// convergence trigger is re-asserting the FRR
-    /// configuration. Whether linux-cp missed the
-    /// kernel route event amid the restart churn or
-    /// the copy is merely slower than the budget is
-    /// indistinguishable from here (linux-cp cannot be
-    /// probed without cap_net_admin/netns), so this
-    /// readback now performs that re-assert inside the
-    /// same apply instead of failing the first apply
-    /// and relying on the next sync: routes still
+    /// apply/watchdog race is excluded. Patch 175
+    /// read that as "re-asserting the FRR configuration
+    /// is the convergence trigger" and made this
+    /// readback re-assert inside the same apply;
+    /// tranche 23 disproved it (both re-asserts fired,
+    /// routes never landed). The actual trigger,
+    /// proven from the tranche 21/22 VPP journals, is
+    /// the next apply's head-of-apply `lcp lcp-sync
+    /// on`: on the first apply no linux-cp pair exists
+    /// when that re-assert runs and pair creation does
+    /// not sync the interface addresses onto the taps
+    /// (no `set_interface_addr` in the journal until
+    /// the restore), so the taps have no connected
+    /// route, the interface-bound statics stay inactive
+    /// in zebra and out of the kernel, and linux-cp
+    /// copies nothing. (The route pre-flight never
+    /// proved otherwise: interface-bound routes skip
+    /// its resolution check.) The apply now re-asserts
+    /// lcp-sync after the CLI section creates the pairs
+    /// (see `lcp_sync_on`), so the first apply performs
+    /// the sync itself. This readback's FRR re-assert
+    /// stays as the bounded belt for a genuinely missed
+    /// kernel route event: routes still
     /// missing at one-third and at two-thirds of the
     /// budget are negated and re-added through the
     /// validated vtysh apply path, at most twice --
@@ -8264,8 +8275,9 @@ impl RealTarget {
         }
     }
 
-    /// linux-cp address-sync re-assert (finding F21),
-    /// run at the head of every apply on every VPP
+    /// linux-cp address-sync re-assert (findings
+    /// F21/F56), run at the head of every apply and
+    /// again after the plan's CLI section on every VPP
     /// plane (DPDK, AF_XDP, the ED-18a hybrid — the
     /// agent creates `lcp create` pairs on all three,
     /// and FRR/zebra-rs nexthops resolve through the
@@ -8293,14 +8305,40 @@ impl RealTarget {
     /// is the mechanism, run through the same
     /// `exec_vpp_cli` path as the plan's lines, so a
     /// rejected command (plugin not loaded) fails the
-    /// apply naming the line, with no plan state
-    /// applied. Enabling an already-enabled sync is a
+    /// apply naming the line (at the head, before any
+    /// plan state is applied). Enabling an
+    /// already-enabled sync is a
     /// plain setter in the pinned plugin, so the
     /// re-assert is idempotent and unconditional; it
     /// names no interface and touches no host netdev —
     /// the management interface and `tailscale0` are
     /// never involved. Kernel/cradle plans issue no
     /// such command.
+    ///
+    /// Finding F56 (tranches 21-23): the head re-assert
+    /// alone is not enough on the first apply after a
+    /// VPP restart, because no pair exists yet when it
+    /// runs and creating a pair does not by itself sync
+    /// the VPP interface's addresses onto the tap. The
+    /// captured VPP journals show `pair create` (with
+    /// `linux-cp/router: Early message received` for the
+    /// later pairs) and then no `set_interface_addr`
+    /// for the whole first apply; the burst appears
+    /// only at the next apply's head re-assert
+    /// (watchdog restore / second apply), immediately
+    /// before that apply converges. The address-less
+    /// tap has no connected route, so an
+    /// interface-bound static's nexthop never resolves
+    /// in zebra, the route stays inactive and out of
+    /// the kernel, and linux-cp copies nothing into
+    /// the VPP FIB -- re-asserting the FRR line inside
+    /// the readback (patch 175) cannot cure an inactive
+    /// nexthop, as tranche 23 proved. The apply
+    /// therefore re-asserts once more after the CLI
+    /// section has created the pairs (see
+    /// `apply_inner`), performing in the first apply
+    /// exactly the sync the restore used to perform in
+    /// the second.
     fn lcp_sync_on(&mut self, plan: &EdgePlan) -> Result<(), String> {
         if !plan.dataplane.uses_vpp() {
             return Ok(());
@@ -8308,8 +8346,8 @@ impl RealTarget {
         self.exec_vpp_cli(&["lcp lcp-sync on".to_string()])
             .map_err(|err| {
                 format!(
-                    "linux-cp lcp-sync re-assert failed (finding F21; \
-                     no plan state applied): {err}"
+                    "linux-cp lcp-sync re-assert failed (findings \
+                     F21/F56): {err}"
                 )
             })
     }
@@ -8939,6 +8977,33 @@ impl RealTarget {
         }
         if plan.dataplane.uses_vpp() {
             self.exec_vpp_cli(&immediate_cli)?;
+            // F56: re-assert lcp-sync now that the CLI
+            // section has created the pairs. The head-of-
+            // apply re-assert (F21) runs before any pair
+            // exists on the first apply after a VPP
+            // restart, and pair creation alone does not
+            // sync the VPP interfaces' addresses onto the
+            // taps: the tranche 21/22 VPP journals show
+            // `pair create` with no `set_interface_addr`
+            // until the next apply's head re-assert
+            // (watchdog restore / second apply), whose
+            // `sync_state`/`set_interface_addr` burst is
+            // what put the addresses on the taps. Until
+            // then the taps carry no connected route, so
+            // interface-bound FRR statics stay inactive,
+            // never enter the kernel, and linux-cp has
+            // nothing to copy into the VPP FIB -- the
+            // F44 readback failure patch 175's in-apply
+            // FRR re-assert could not cure (tranche 23:
+            // both re-asserts fired, routes never
+            // landed). This second re-assert performs
+            // that same sync inside the first apply,
+            // before the routing daemons judge the
+            // interfaces; it precedes the MTU converge
+            // so the MTU set/readback stays the last
+            // word on the tap side (F47: linux-cp sync
+            // can reset a tap MTU).
+            self.lcp_sync_on(plan)?;
             // F47: the pairs exist now; set and read back
             // the tap side of every desired MTU before
             // the routing daemons judge the interfaces.
@@ -9936,9 +10001,12 @@ mod tests {
         target.apply_full(&plan).unwrap();
         let calls = runner.calls();
         // The F21 lcp-sync re-assert heads every VPP
-        // apply; the plan's lines follow, one
-        // invocation per line, in order.
-        assert_eq!(calls.len(), 3, "{calls:?}");
+        // apply and the F56 re-assert repeats it after
+        // the plan's CLI section (the pairs that section
+        // created are only synced then); the plan's
+        // lines run between them, one invocation per
+        // line, in order.
+        assert_eq!(calls.len(), 4, "{calls:?}");
         assert!(calls[0].0.join(" ").contains("lcp lcp-sync on"));
         assert!(calls[1]
             .0
@@ -9948,6 +10016,7 @@ mod tests {
             .0
             .join(" ")
             .contains("set interface state loop0 up"));
+        assert!(calls[3].0.join(" ").contains("lcp lcp-sync on"));
         assert!(calls[1].0.join(" ").contains("/run/vpp/cli.sock"));
     }
 
@@ -15384,7 +15453,13 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
         // Every apply on every VPP plane now re-asserts
         // `lcp lcp-sync on` — idempotently, so a
         // re-apply re-asserts — before the plan's own
-        // CLI lines, and never touches a host netdev.
+        // CLI lines and again after them (F56: on the
+        // first apply after a VPP restart no pair exists
+        // at the head re-assert and pair creation alone
+        // does not sync the tap addresses, so only the
+        // post-CLI re-assert puts them on the taps
+        // inside that apply), and never touches a host
+        // netdev.
         for dataplane in [
             DataPlane::VppDpdk,
             DataPlane::VppAfXdp,
@@ -15423,11 +15498,13 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
             target.apply_full(&plan).unwrap();
             assert_eq!(
                 runner.calls_matching("lcp lcp-sync on"),
-                2,
-                "{dataplane:?} re-asserts on every apply"
+                4,
+                "{dataplane:?} re-asserts twice on every apply"
             );
-            // The re-assert precedes the plan's own
-            // lcp create, so the tap is born synced.
+            // One re-assert precedes the plan's own
+            // lcp create and one follows it: the tap is
+            // not born synced (F56), the post-CLI
+            // re-assert syncs it.
             let calls: Vec<String> = runner
                 .calls()
                 .iter()
@@ -15443,6 +15520,17 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
                     .position(|call| call.contains("lcp create loop0"))
                     .unwrap();
                 assert!(sync_at < create_at, "{dataplane:?}: {calls:?}");
+                let resync_at = calls
+                    .iter()
+                    .enumerate()
+                    .skip(create_at + 1)
+                    .find(|(_, call)| call.contains("lcp lcp-sync on"))
+                    .map(|(at, _)| at)
+                    .expect("post-CLI lcp-sync re-assert");
+                assert!(
+                    create_at < resync_at,
+                    "{dataplane:?}: no post-CLI lcp-sync re-assert: {calls:?}"
+                );
             }
             assert_eq!(runner.calls_matching("enp0s17"), 0);
             assert_eq!(runner.calls_matching("tailscale0"), 0);

@@ -1024,6 +1024,42 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Fixed
 
+- **VPP 再起動直後の初回 apply が linux-cp ペア作成後に
+  tap アドレスを同期する**（agent、未決事項 ED-02。
+  発見事項 F56、機構訂正）：第23弾でパッチ175の
+  読みは否定されました——apply 内 FRR 再投入が2回
+  とも発火しても静的経路は VPP FIB へ届かず
+  （502、configVersion 不変）、FRR 再投入は収束
+  トリガーではなく、tap アドレス／接続経路が既に
+  カーネルにあるという主張も誤りでした
+  （インタフェース束縛経路は経路 pre-flight の
+  解決検査を素通りするため、何も証明していません
+  でした）。第21／22弾の VPP ジャーナルが真の
+  機構を証明します：apply 冒頭の
+  `lcp lcp-sync on` 再投入（F21）は再起動直後の
+  初回 apply では linux-cp ペアがまだ存在しない
+  時点で走り、ペア作成だけでは VPP インタフェース
+  のアドレスは tap へ同期されません——
+  `pair create` の後、初回 apply の間
+  `set_interface_addr` は一度も現れず、
+  `sync_state`／`set_interface_addr` の一斉出力は
+  次の apply（watchdog restore／2回目 apply）の
+  冒頭再投入で初めて現れ、その apply は直後に
+  収束します。それまで tap に接続経路は無く、
+  インタフェース束縛の静的経路は zebra で inactive
+  のままカーネルへ入らず、linux-cp が FIB へ
+  コピーするものもありません。FRR 行の否定＋再追加
+  では inactive な nexthop は治りません。apply は
+  今や plan の CLI セクションがペアを作成した後、
+  MTU 収束とルーティング適用の前に
+  `lcp lcp-sync on` を2回目として再投入し、
+  restore が2回目で行っていた同期を初回 apply の
+  中で実行します。パッチ175の読み戻し内 FRR
+  再投入（上限付き）は、カーネル経路イベントの
+  真の取りこぼしに対する保険として残ります。
+  単体検証済み（全 VPP プレーンで `lcp create` を
+  挟む再投入順序、kernel／cradle は不触）。
+  実機再検証は第24弾再起動脚待ち。
 - **VPP 再起動直後の初回 apply が linux-cp 同期失敗で
   落ちず、不足静的経路を FRR へ再投入する**
   （agent、パッチ175、未決事項 ED-02。発見事項
