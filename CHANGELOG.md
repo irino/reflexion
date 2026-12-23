@@ -159,6 +159,15 @@ this state and `docs/open-items.md` for everything still open.
   still refused by name. Live leg pending tranche
   24; no item closes (open parents stay 21).
 
+- **F57 `gateway6` IPv6 DIA steering implemented,
+  live leg pending** (open item ED-02): stage 2
+  (patches 183-185) completes the agent planes on
+  top of stage 1's backend/frontend field; the
+  register and compatibility matrix record the
+  design, the pinned-VPP probe evidence and the
+  tranche-24 live leg. No item closes (open parents
+  stay 21).
+
 ### Changed
 
 - **Phase 6 tranche 23 results reflected** (open item

@@ -103,6 +103,12 @@ worked with the table pre-created; fixed in code in
 patch 179, live re-verify pending; kernel carrier
 timed unmeasured). ED-02b.2/ML-01a and ED-02b.1 are
 not closed, no parent closed, 21 parents unchanged.
+F57's `gateway6` extension is implemented in code
+(stage 1 patches 181-182 backend/frontend, stage 2
+patches 183-185 agent planes with per-family quality;
+pinned-VPP probe only), live re-verify pending the
+tranche-24 IPv6 steering leg; no pass is recorded and
+21 parents stay unchanged.
 The DPDK traffic legs and cradle remain unverified, and
 multilink under traffic PASSed its AF-XDP core
 re-verify in tranche 21 (F52 fixed live), its

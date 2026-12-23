@@ -90,7 +90,12 @@ table 事前作成で priority／swap／品質は動作。
 パッチ179でコード修正済み・実機再検証待ち、kernel
 carrier timed は未測定）でした。ED-02b.2／ML-01a
 と ED-02b.1 は閉じず、閉じた親はなく親21件不変
-です。
+です。F57 の `gateway6` 拡張はコード実装済み
+（第1段階パッチ181〜182 backend／frontend、
+第2段階パッチ183〜185 agent プレーンと family 毎
+品質。ピン留め VPP プローブのみ）で、実機再検証は
+第24弾 IPv6 steering 脚待ち。合格は記録せず
+親21件不変。
 DPDK トラフィック脚と cradle は未検証で、multilink
 実トラフィックは AF-XDP 中核が第21弾で PASS（F52 実機
 解消）し carrier timed 脚も第22弾で PASS、品質

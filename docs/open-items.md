@@ -2800,12 +2800,28 @@ closes, count stays 21 parents.
   the golden master. Stage 1 (patches 181-182) lands
   backend storage/validation, the api-client model,
   syncgen emission on the add-interface boundary and
-  the frontend input; the agent planes (link-key
-  family-ization, VPP/kernel/cradle rendering, the
-  patch-178 guard adjustment) are stage 2, and live
-  re-verification follows. IPv6 steering does not work
-  yet; ED-02b.2 / ML-01a and ED-02b.1 stay open and
-  the open count stays 21.
+  the frontend input. Stage 2 (patches 183-185)
+  implements the agent planes: a labelled WAN with
+  `gateway6` renders its IPv6 link under
+  `{dev_id}#v6` with the same labels (VPP plugin
+  link6/policy6 on AF-XDP/DPDK and the ED-18a
+  af-packet hybrid, whose carrier feed remains
+  unwired pending its measurement; kernel `ip -6`
+  rule/table steering; cradle zebra-rs nexthop keyed
+  by address + interface), plus a derived `::/0`
+  default per gateway6 interface that an operator
+  `::/0` route replaces; quality is probed and fed
+  per family (link-local gateway6 through its
+  interface scope), usability is per link, carrier
+  stays one feed per interface, and the patch-178
+  note now fires only where no v6 link stands behind
+  the labels. Probed locally on the pinned VPP 27.02
+  (quality6/link6 CLI and binary API); live
+  re-verification is the tranche-24 IPv6 steering
+  leg (policy6 applied, not fallback; label6 hits;
+  kernel `ip -6` band; gateway6 retract). No pass is
+  recorded; ED-02b.2 / ML-01a and ED-02b.1 stay open
+  and the open count stays 21.
 - Findings F58/F59 (Phase 6 tranche 23, 2026-12-23):
   the kernel multilink leg FAILed. F58: the first
   kernel multilink apply answered HTTP 502

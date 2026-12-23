@@ -47,6 +47,19 @@ binary-API round-trip of all six new messages plus a v4
 regression pass. Design section 10 has the full record.
 Live IPv6 traffic remains D4 / Phase 6, like the rest.
 
+F57 (patches 183-185, maintainer decision 2026-12-24
+option A): quality is per family. A dual-stack
+interface's IPv4 and IPv6 gateways are distinct probe
+targets, so the plug-in gains the additive
+`fwabf_quality6_set` binary message and
+`fwabf quality ip6` CLI form beside the existing
+IPv4 forms (every existing message unchanged), and
+`ml-core` judges a link by its own family's sample.
+Probed on the pinned VPP 27.02 (CLI and binary-API
+quality6 set/re-set, link6 add/re-add via a link-local
+next hop, label6 dump, link6 delete); the live IPv6
+steering leg is tranche 24.
+
 ML-03 (patch 69, 2026-12-10): per-policy
 quality-requirement overrides, also a reflexion
 extension — neither the fork's multilink policy model
