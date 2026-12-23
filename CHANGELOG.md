@@ -1139,6 +1139,28 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **First kernel multilink apply no longer fails on
+  the not-yet-created steering table, and kernel
+  load-balancing renders a valid ECMP route** (agent,
+  open item ED-02; findings F58/F59): in Phase 6
+  tranche 23 the first kernel multilink apply
+  answered 502 because the agent read its band table
+  with `ip route show table 200` before the
+  `replace` that creates it, and iproute2 fails that
+  read on an absent table (`Error: ipv4: FIB table
+  does not exist.`, exit 2, probed locally on
+  iproute2 6.1.0 for both families) instead of
+  dumping it empty; that one failure is now read as
+  the empty state for the agent's own band table,
+  while any other read failure still fails the
+  apply. The load-balancing (ECMP) form also trailed
+  `table 200` after the `nexthop` sections, which
+  iproute2 rejects (`"nexthop" or end of line is
+  expected instead of "table"`); `table` is part of
+  the NODE_SPEC and now follows the prefix in every
+  shape (single hop, ECMP, blackhole). Unit-verified
+  with a fake kernel modelling both iproute2
+  behaviours; live re-verification is pending.
 - **First apply after a VPP restart syncs linux-cp tap
   addresses after creating the pairs** (agent, open
   item ED-02; finding F56, mechanism corrected):

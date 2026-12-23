@@ -1045,6 +1045,29 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Fixed
 
+- **kernel multilink の初回 apply が未作成の
+  steering テーブルで落ちず、kernel
+  load-balancing が正しい ECMP 経路を描画する**
+  （agent、未決事項 ED-02。発見事項 F58／F59）：
+  Phase 6 第23弾では kernel multilink の初回
+  apply が502となりました。agent が自帯域
+  テーブルを作成する `replace` より前に
+  `ip route show table 200` で読み、iproute2 は
+  未存在テーブルの読みを空ダンプではなく失敗
+  （`Error: ipv4: FIB table does not exist.`、
+  終了コード2。iproute2 6.1.0 で両ファミリを
+  ローカル実測）で返すためです。この失敗だけを
+  自帯域テーブルについては空状態として読み、
+  その他の読み失敗は従来どおり apply を失敗
+  させます。あわせて load-balancing（ECMP）形式が
+  `table 200` を `nexthop` 節の後に置いており
+  iproute2 に拒否されていた（`"nexthop" or end
+  of line is expected instead of "table"`）ため、
+  NODE_SPEC の一部である `table` を全形式
+  （単一ホップ／ECMP／blackhole）で prefix の
+  直後に置くよう修正しました。両方の iproute2
+  挙動を模した fake kernel で単体検証済み、
+  実機再検証は未実施です。
 - **VPP 再起動直後の初回 apply が linux-cp ペア作成後に
   tap アドレスを同期する**（agent、未決事項 ED-02。
   発見事項 F56、機構訂正）：第23弾でパッチ175の

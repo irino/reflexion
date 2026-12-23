@@ -895,6 +895,40 @@ fn run_checked(
     Err(format!("{what} failed: {detail}"))
 }
 
+/// Whether a failed `ip route show table <n>` means
+/// the table does not exist yet, as opposed to a real
+/// read failure. Probed against iproute2 6.1.0:
+/// `ip route show table 200` on an absent table exits
+/// 2 with `Error: ipv4: FIB table does not exist.`
+/// (plus `Dump terminated`) on stderr; the IPv6 form
+/// says `ipv6:`. Phase 6 tranche 23 (F58) saw the same
+/// message on the VM. The classification is by intent,
+/// not by broadening the shared idempotence rule
+/// (which deliberately tolerates nothing for `show`):
+/// this read is the agent checking its own band table
+/// before the `replace` that creates it, so an absent
+/// table is exactly the empty state, while any other
+/// failure still fails the apply. Sibling reads need
+/// no such case: `route show default` and the
+/// `table all` dump are best-effort, and `route flush`
+/// of an absent table is already tolerated by the
+/// deleting intent in `host_command_idempotent`.
+fn absent_table(output: &CmdOutput) -> bool {
+    !output.success
+        && format!("{}{}", output.stdout, output.stderr)
+            .to_ascii_lowercase()
+            .contains("fib table does not exist")
+}
+
+/// The `ip route replace` argv installing `route` in
+/// `table`. `table` belongs to the NODE_SPEC
+/// (`[TYPE] PREFIX [table TABLE_ID] ...`), before the
+/// INFO_SPEC nexthop sections: trailing it after
+/// `nexthop` sections is a syntax error (`"nexthop"
+/// or end of line is expected instead of "table"`,
+/// F59, Phase 6 tranche 23), so every shape — single
+/// hop, ECMP and blackhole — puts it right after the
+/// prefix.
 fn route_argv(prefix: &str, route: &TableRoute, table: u32, v6: bool) -> Vec<String> {
     let mut argv: Vec<String> = vec!["ip".into()];
     if v6 {
@@ -905,9 +939,13 @@ fn route_argv(prefix: &str, route: &TableRoute, table: u32, v6: bool) -> Vec<Str
         TableRoute::Blackhole(prefix) => {
             argv.push("blackhole".into());
             argv.push(prefix.clone());
+            argv.push("table".into());
+            argv.push(table.to_string());
         }
         TableRoute::Route(_, hops) => {
             argv.push(prefix.to_string());
+            argv.push("table".into());
+            argv.push(table.to_string());
             if hops.len() == 1 {
                 if let Some(via) = &hops[0].via {
                     argv.push("via".into());
@@ -928,8 +966,6 @@ fn route_argv(prefix: &str, route: &TableRoute, table: u32, v6: bool) -> Vec<Str
             }
         }
     }
-    argv.push("table".into());
-    argv.push(table.to_string());
     argv
 }
 
@@ -1056,8 +1092,26 @@ fn reconcile_family(
         };
         let mut show_route: Vec<&str> = prefix_cmd.clone();
         show_route.extend(["route", "show", "table", &table_s]);
-        let output = run_checked(runner, &show_route, "ip route show")?;
-        if parse_table_route(&output.stdout, v6).as_ref() != Some(&want) {
+        // On the first apply the band table does not
+        // exist yet (adding the rule does not create
+        // it; the replace below does), and iproute2
+        // answers the read with a failure, not an empty
+        // dump (F58). That one failure is the empty
+        // state; every other read failure is real.
+        let output = runner.run(&show_route, None)?;
+        let live_route = if output.success {
+            parse_table_route(&output.stdout, v6)
+        } else if absent_table(&output) {
+            None
+        } else {
+            let detail = if output.stderr.trim().is_empty() {
+                output.stdout.trim()
+            } else {
+                output.stderr.trim()
+            };
+            return Err(format!("ip route show failed: {detail}"));
+        };
+        if live_route.as_ref() != Some(&want) {
             let argv = route_argv(&rule.prefix, &want, *table, v6);
             let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
             run_checked(runner, &refs, "ip route replace")?;
@@ -1542,6 +1596,18 @@ mod tests {
                 }
                 ["ip", "route", "show", "table", table] => {
                     let table: u32 = table.parse().unwrap();
+                    // Real iproute2 fails the read of a
+                    // table that does not exist yet
+                    // (exit 2, probed on 6.1.0; F58),
+                    // instead of dumping it empty. A
+                    // table with no route in the model
+                    // is absent.
+                    if !routes.contains_key(&table) {
+                        let family = if v6 { "ipv6" } else { "ipv4" };
+                        return Ok(CmdOutput::failed(format!(
+                            "Error: {family}: FIB table does not exist.\nDump terminated"
+                        )));
+                    }
                     let text = match routes.get(&table) {
                         None => String::new(),
                         Some(TableRoute::Blackhole(prefix)) => {
@@ -1572,17 +1638,36 @@ mod tests {
                     Ok(CmdOutput::ok(text))
                 }
                 ["ip", "route", "replace", ..] => {
-                    // argv: ip route replace <prefix|blackhole prefix>
-                    // [via X] dev Y [nexthop ...] table T
-                    let table: u32 = a[a.len() - 1].parse().unwrap();
-                    let body = &a[3..a.len() - 2];
-                    let route = if body[0] == "blackhole" {
-                        TableRoute::Blackhole(body[1].to_string())
+                    // argv: ip route replace
+                    // <prefix|blackhole prefix> table T
+                    // [via X dev Y | nexthop ...]. The
+                    // table is part of the NODE_SPEC:
+                    // real iproute2 rejects it after
+                    // nexthop sections (F59), so the fake
+                    // does too.
+                    let body = &a[3..];
+                    let table_at = body.iter().position(|tok| *tok == "table");
+                    let nexthop_at = body.iter().position(|tok| *tok == "nexthop");
+                    if let (Some(table_at), Some(nexthop_at)) = (table_at, nexthop_at) {
+                        if table_at > nexthop_at {
+                            return Ok(CmdOutput::failed(
+                                "Error: \"nexthop\" or end of line is expected instead of \"table\".",
+                            ));
+                        }
+                    }
+                    let Some(table_at) = table_at else {
+                        return Ok(CmdOutput::failed("Error: table is required."));
+                    };
+                    let table: u32 = body[table_at + 1].parse().unwrap();
+                    let head = &body[..table_at];
+                    let tail = &body[table_at + 2..];
+                    let route = if head[0] == "blackhole" {
+                        TableRoute::Blackhole(head[1].to_string())
                     } else {
-                        let prefix = body[0].to_string();
+                        let prefix = head[0].to_string();
                         let mut hops = Vec::new();
                         let mut via: Option<String> = None;
-                        let mut iter = body[1..].iter().peekable();
+                        let mut iter = tail.iter().peekable();
                         while let Some(tok) = iter.next() {
                             match *tok {
                                 "via" => via = iter.next().map(|s| s.to_string()),
@@ -1921,6 +2006,112 @@ mod tests {
             TableRoute::Route(_, hops) => assert_eq!(hops.len(), 1),
             other => panic!("expected a route, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn first_reconcile_on_an_absent_table_installs_the_route() {
+        // F58 (Phase 6 tranche 23): the first kernel
+        // multilink apply answered 502 because the
+        // band table did not exist yet and
+        // `ip route show table 200` fails on an absent
+        // table instead of dumping it empty; the
+        // replace that would create it was never
+        // reached. The fake models the probed
+        // iproute2 failure, so a fresh kernel here is
+        // the first-apply state.
+        let plan = two_link_plan("priority:gold,backup", "by-destination", "priority");
+        let desired = desired_from_plan(&plan).unwrap();
+        let mut engine = SteeringEngine::default();
+        let selections = compute_selections(
+            &mut engine,
+            &desired,
+            &HashMap::new(),
+            &usable_all(&desired),
+            (None, None),
+        );
+        let mut kernel = FakeKernel::default();
+        reconcile(&mut kernel, &desired, &selections).unwrap();
+        assert!(kernel.routes.contains_key(&200));
+        assert_eq!(kernel.calls_containing("ip route show table 200"), 1);
+        assert_eq!(kernel.calls_containing("ip route replace"), 1);
+
+        // The absent-table tolerance is narrow: any
+        // other failure of the same read still fails
+        // the reconcile, and no replace is attempted.
+        let mut kernel = FakeKernel::default();
+        kernel.fail_on.push("route show table".into());
+        let err = reconcile(&mut kernel, &desired, &selections).unwrap_err();
+        assert!(err.contains("ip route show failed"), "{err}");
+        assert_eq!(kernel.calls_containing("ip route replace"), 0);
+    }
+
+    #[test]
+    fn route_argv_puts_table_before_the_nexthop_sections() {
+        // F59 (Phase 6 tranche 23): the ECMP form
+        // trailed `table 200` after the nexthop
+        // sections, which iproute2 rejects; `table`
+        // is part of the NODE_SPEC and precedes the
+        // INFO_SPEC in every shape.
+        let hop = |dev: &str, via: Option<&str>| Nexthop {
+            dev: dev.into(),
+            via: via.map(str::to_string),
+        };
+        let ecmp = TableRoute::Route(
+            "10.50.0.0/16".into(),
+            vec![hop("eth1", Some("203.0.113.1")), hop("eth2", None)],
+        );
+        assert_eq!(
+            route_argv("10.50.0.0/16", &ecmp, 200, false),
+            vec![
+                "ip",
+                "route",
+                "replace",
+                "10.50.0.0/16",
+                "table",
+                "200",
+                "nexthop",
+                "via",
+                "203.0.113.1",
+                "dev",
+                "eth1",
+                "nexthop",
+                "dev",
+                "eth2",
+            ]
+        );
+        let single = TableRoute::Route(
+            "10.50.0.0/16".into(),
+            vec![hop("eth1", Some("203.0.113.1"))],
+        );
+        assert_eq!(
+            route_argv("10.50.0.0/16", &single, 200, false),
+            vec![
+                "ip",
+                "route",
+                "replace",
+                "10.50.0.0/16",
+                "table",
+                "200",
+                "via",
+                "203.0.113.1",
+                "dev",
+                "eth1",
+            ]
+        );
+        let blackhole = TableRoute::Blackhole("fd00:50::/64".into());
+        assert_eq!(
+            route_argv("fd00:50::/64", &blackhole, 201, true),
+            vec![
+                "ip",
+                "-6",
+                "route",
+                "replace",
+                "blackhole",
+                "fd00:50::/64",
+                "table",
+                "201",
+            ]
+        );
     }
 
     #[test]
