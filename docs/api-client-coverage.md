@@ -351,6 +351,25 @@ as `null`.
 13. **ApplyJobsResponse.ids element type** — spec declares integer[]; backend `generic::apply_devices_bulk` returns the recorded job ids, which are strings. Model accepts both, normalized to strings. The backend response also carries an `errorCodes` array that the spec schema does not declare (kept on the model).
 14. **Query parameters ignored by the backend** — `org` (all operations), `allowOverlapping` (PUT /devices/{id}) and `removeVrrp` (DELETE /devices/{id}) are declared by the spec but not read by any backend handler (device visibility is resolved through the caller's account/default organization). The client still sends them for spec compatibility.
 
+15. **`Interface.gateway6` extension beyond the golden master**
+    (finding F57, maintainer decision 2026-12-24, option A):
+    the golden master's `Interface` schema declares a single
+    `gateway` and no IPv6 next hop, and neither does the
+    original agent or management UI, so IPv6 DIA multilink
+    steering cannot be expressed in the original shape. The
+    backend therefore accepts an optional `gateway6` (bare
+    IPv6 literal, link-local allowed, no prefix/zone) on a
+    WAN interface that carries a valid `addr6`, validated at
+    device save (`PUT /devices/{id}`) and again at apply
+    generation; `addr6` without `gateway6` remains valid.
+    The api-client `Interface` model carries the field as an
+    optional that is omitted when unset, so existing
+    documents and clients are byte-shape unaffected. The
+    device document operations are free-form (not
+    shape-compared), so this divergence is recorded here
+    rather than in `backend/openapi-deviations.yaml`, whose
+    entries must each match a compared divergence.
+
 ### Device sub-resources: static routes, DHCP, routing, interfaces, logs, BGP
 
 - **Write operations return the whole device, not the sub-resource** (`backend/src/generic.rs`, `save_device` → `device_response`): POST/PATCH static routes, POST/PUT/PATCH/DELETE DHCP and PUT OSPF all persist the device document and answer `200` with the full updated device payload (`_id`, `name`, `org`, …), where the spec declares `201 StaticRoute` (create route), `202 Dhcp` (DHCP create/update/patch), `200/202 OspfConfigs`, `204` no-content (DELETE static route) and `202` no-content (DELETE DHCP). The client keeps the spec's signatures and declared response types per the BE-02 task definition; against this backend the returned structs therefore parse tolerantly (all fields optional) and typically come back empty of sub-resource fields, while the `()` deletes work as declared. GET endpoints match the spec.

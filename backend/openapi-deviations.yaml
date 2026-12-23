@@ -20,7 +20,12 @@
 #
 # Free-form (document) operations are not shape-compared
 # at all; their known divergences live in
-# docs/api-client-coverage.md ("Disagreements").
+# docs/api-client-coverage.md ("Disagreements") -- e.g.
+# the F57 `Interface.gateway6` extension beyond the
+# golden master (maintainer decision 2026-12-24), which
+# rides the free-form device document and so has no
+# entry here: an entry without a compared divergence
+# would be stale and fail the diff test.
 
 - operation: POST /api/users/register
   aspect: request

@@ -1393,7 +1393,13 @@ fn normalize_reported(iface: &Value) -> Option<Value> {
         .and_then(Value::as_str)
         .filter(|g| !g.is_empty())
         .map(str::to_string);
-    if gateway.is_some() || device_type == "lte" || device_type == "pppoe" {
+    // F57: a reported gateway6 likewise marks a WAN.
+    let gateway6 = obj
+        .get("gateway6")
+        .and_then(Value::as_str)
+        .filter(|g| !g.is_empty())
+        .map(str::to_string);
+    if gateway.is_some() || gateway6.is_some() || device_type == "lte" || device_type == "pppoe" {
         obj.insert("type".into(), json!("WAN"));
         obj.entry("dhcp").or_insert(json!("no"));
         if device_type == "pppoe" {
@@ -1410,6 +1416,7 @@ fn normalize_reported(iface: &Value) -> Option<Value> {
         obj.insert("dhcp".into(), json!(if dhcp_yes { "yes" } else { "no" }));
         obj.entry("routing").or_insert(json!("NONE"));
         obj.insert("gateway".into(), json!(""));
+        obj.insert("gateway6".into(), json!(""));
         obj.insert("metric".into(), json!(""));
     }
     Some(entry)
@@ -1536,7 +1543,9 @@ pub(crate) fn merge_reported_interfaces(
                     // addressing is operator configuration.
                     let assigned = obj.get("isAssigned").and_then(Value::as_bool) == Some(true);
                     if !assigned {
-                        for key in ["IPv4", "IPv4Mask", "IPv6", "IPv6Mask", "gateway", "type"] {
+                        for key in [
+                            "IPv4", "IPv4Mask", "IPv6", "IPv6Mask", "gateway", "gateway6", "type",
+                        ] {
                             if let Some(value) = fresh_obj.get(key) {
                                 obj.insert(key.into(), value.clone());
                             }

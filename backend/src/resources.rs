@@ -1228,6 +1228,13 @@ pub async fn update_device(
 ) -> ApiResult<Response> {
     let user = current_user(&state, &headers).await?;
     let device = visible_device(&state, &user, &id).await?;
+    // F57 gateway6 extension: reject a malformed or
+    // unpaired value at save time, by interface name,
+    // instead of storing a shape apply must refuse.
+    if let Some(interfaces) = body.get("interfaces") {
+        crate::syncgen::validate_gateway6_interfaces(interfaces)
+            .map_err(|message| api_error(StatusCode::BAD_REQUEST, &message))?;
+    }
     // Atomic read-modify-write: merging onto the snapshot
     // above and writing it back whole would resurrect
     // fields a concurrent transition changed (above all a

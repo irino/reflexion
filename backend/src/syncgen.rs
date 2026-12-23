@@ -387,6 +387,78 @@ fn valid_cidr(c: &str) -> bool {
     }
 }
 
+/// The stored `gateway6` extension (F57, maintainer decision
+/// 2026-12-24, option A): an optional IPv6 next hop on a WAN
+/// interface, beside the original's single `gateway`. The
+/// original agent, management and golden master have no such
+/// field, so this is a deliberate extension beyond the golden
+/// master; it is optional and absent/empty in every existing
+/// document, which keeps existing data and clients working.
+///
+/// Pairing rules (enforced here, at device save, and again at
+/// apply generation): a non-empty `gateway6` must be a bare
+/// IPv6 literal (no prefix length, no zone id -- the link
+/// line it feeds is already bound to one interface, so a
+/// link-local gateway needs no zone), the interface must
+/// carry a valid IPv6 CIDR (`addr6`, or `IPv6`+`IPv6Mask`),
+/// and its type, when stored, must be `WAN` (an empty type
+/// is inferred WAN from the gateway, as for `gateway`).
+/// `addr6` without `gateway6` stays valid and keeps the
+/// patch-178 unsteerable-rule note; `gateway` (IPv4) is
+/// neither required nor implied, so a v6-only-steering WAN
+/// is expressible.
+pub(crate) fn gateway6_of(iface: &Value) -> Option<String> {
+    match get(iface, "gateway6") {
+        Some(Value::String(text)) if !text.trim().is_empty() => Some(text.trim().to_string()),
+        _ => None,
+    }
+}
+
+/// Validates every `gateway6` in a stored interface list;
+/// see [`gateway6_of`] for the rules. Interfaces without
+/// one are untouched.
+pub(crate) fn validate_gateway6_interfaces(interfaces: &Value) -> Result<(), String> {
+    let Some(list) = interfaces.as_array() else {
+        return Ok(());
+    };
+    for iface in list {
+        let Some(raw) = get(iface, "gateway6") else {
+            continue;
+        };
+        if raw.is_null() || raw.as_str().is_some_and(|text| text.trim().is_empty()) {
+            continue;
+        }
+        let dev_id = s(iface, "devId").unwrap_or_else(|| "<unknown>".into());
+        if raw.as_str().is_none() {
+            return Err(format!(
+                "interface {dev_id} gateway6 must be an IPv6 address string"
+            ));
+        }
+        let gateway6 = gateway6_of(iface).expect("non-empty string checked above");
+        let gateway6 = gateway6.as_str();
+        if gateway6.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(format!(
+                "interface {dev_id} gateway6 {gateway6} is not a bare IPv6 address"
+            ));
+        }
+        match cidr_of(iface, "addr6", "IPv6", "IPv6Mask") {
+            Some(addr6) if valid_cidr(&addr6) && addr6.contains(':') => {}
+            _ => {
+                return Err(format!(
+                    "interface {dev_id} gateway6 {gateway6} requires a valid IPv6 addr6"
+                ))
+            }
+        }
+        let ty = s(iface, "type").unwrap_or_default();
+        if !ty.is_empty() && ty != "WAN" {
+            return Err(format!(
+                "interface {dev_id} gateway6 is only valid on a WAN interface (type {ty})"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn ip_part(cidr: &str) -> &str {
     cidr.split('/').next().unwrap_or(cidr)
 }
@@ -2127,6 +2199,68 @@ fn camel(kebab: &str) -> String {
 mod tests {
     use super::*;
     use crate::store::DocRecord;
+
+    #[test]
+    fn gateway6_pairing_rules() {
+        // F57 stage 1: absent/empty is the existing shape
+        // and always valid; addr6 alone stays valid.
+        for ok in [
+            json!([{"devId": "pci:0000:00:08.00", "type": "WAN",
+                    "gateway": "192.168.1.1"}]),
+            json!([{"devId": "pci:0000:00:08.00", "type": "WAN",
+                    "addr6": "2001:db8::2/64", "gateway6": ""}]),
+            json!([{"devId": "pci:0000:00:08.00", "type": "WAN",
+                    "addr6": "2001:db8::2/64"}]),
+            // Dual-stack and link-local gateway, split addr6.
+            json!([{"devId": "pci:0000:00:08.00", "type": "WAN",
+                    "IPv6": "2001:db8::2", "IPv6Mask": "64",
+                    "gateway6": "fe80::1"}]),
+            // v6-only steering: no IPv4 gateway, type inferred.
+            json!([{"devId": "pci:0000:00:08.00",
+                    "addr6": "2001:db8::2/64", "gateway6": "2001:db8::1"}]),
+        ] {
+            assert!(validate_gateway6_interfaces(&ok).is_ok(), "{ok}");
+        }
+        for (bad, needle) in [
+            (
+                json!([{"devId": "pci:0000:00:08.00", "type": "WAN",
+                     "addr6": "2001:db8::2/64", "gateway6": "192.168.1.1"}]),
+                "not a bare IPv6",
+            ),
+            (
+                json!([{"devId": "pci:0000:00:08.00", "type": "WAN",
+                     "addr6": "2001:db8::2/64", "gateway6": "2001:db8::1/64"}]),
+                "not a bare IPv6",
+            ),
+            (
+                json!([{"devId": "pci:0000:00:08.00", "type": "WAN",
+                     "addr6": "2001:db8::2/64", "gateway6": "fe80::1%enp0s8"}]),
+                "not a bare IPv6",
+            ),
+            (
+                json!([{"devId": "pci:0000:00:08.00", "type": "WAN",
+                     "gateway6": "2001:db8::1"}]),
+                "requires a valid IPv6 addr6",
+            ),
+            (
+                json!([{"devId": "pci:0000:00:08.00", "type": "LAN",
+                     "addr6": "2001:db8::2/64", "gateway6": "2001:db8::1"}]),
+                "only valid on a WAN",
+            ),
+            (
+                json!([{"devId": "pci:0000:00:08.00", "type": "WAN",
+                     "addr6": "2001:db8::2/64", "gateway6": 42}]),
+                "must be an IPv6 address string",
+            ),
+        ] {
+            let err = validate_gateway6_interfaces(&bad).unwrap_err();
+            assert!(err.contains(needle), "{err} lacks {needle}");
+            assert!(
+                err.contains("pci:0000:00:08.00"),
+                "{err} names the interface"
+            );
+        }
+    }
 
     #[test]
     fn tunnel_mtu_charges_vxlan_overhead_for_unencrypted() {

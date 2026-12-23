@@ -360,6 +360,13 @@ pub struct Interface {
     /// Default gateway.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gateway: Option<String>,
+    /// IPv6 default gateway (F57 extension beyond the
+    /// golden master, which declares no such field):
+    /// optional bare IPv6 literal, valid only on a WAN
+    /// interface carrying `addr6`; absent in existing
+    /// documents and omitted when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway6: Option<String>,
     /// Route metric. Declared a string in the schema but numeric
     /// in the spec's examples, so it stays untyped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1140,6 +1147,25 @@ mod tests {
         assert_eq!(value["interfaces"][0]["IPv4Mask"], "24");
         assert_eq!(value["edgeLoopbacks"][0]["ip"], "10.100.0.1");
         assert!(value.get("is_approved").is_none());
+    }
+
+    #[test]
+    fn interface_gateway6_extension_round_trips_and_stays_optional() {
+        // F57: gateway6 is absent from the golden master;
+        // existing documents omit it and stay byte-shape
+        // compatible, a set value round-trips.
+        let bare: Interface =
+            serde_json::from_str(r#"{"type":"WAN","gateway":"192.168.1.1"}"#).unwrap();
+        assert_eq!(bare.gateway6, None);
+        assert!(serde_json::to_value(&bare)
+            .unwrap()
+            .get("gateway6")
+            .is_none());
+        let dual: Interface =
+            serde_json::from_str(r#"{"type":"WAN","gateway":"192.168.1.1","gateway6":"fe80::1"}"#)
+                .unwrap();
+        assert_eq!(dual.gateway6.as_deref(), Some("fe80::1"));
+        assert_eq!(serde_json::to_value(&dual).unwrap()["gateway6"], "fe80::1");
     }
 
     #[test]

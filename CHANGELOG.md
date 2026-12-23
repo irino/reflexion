@@ -53,6 +53,27 @@ has not happened yet (open item ED-02). See
 [docs/compatibility.md](docs/compatibility.md) for the matrix form of
 this state and `docs/open-items.md` for everything still open.
 
+### Added
+
+- **`gateway6` interface field, stage 1** (finding F57,
+  open item ED-02; maintainer decision 2026-12-24,
+  option A): a WAN interface may now carry an optional
+  `gateway6` -- a bare IPv6 literal (link-local allowed,
+  no prefix or zone) beside the original's single
+  `gateway`. The original agent, management and golden
+  master have no such field, so this is a deliberate
+  extension beyond the golden master, recorded in
+  `docs/api-client-coverage.md`; it is optional and
+  absent from existing documents, so existing data and
+  clients are unaffected. Pairing is enforced at device
+  save: `gateway6` requires a valid `addr6` and a WAN
+  type (empty type is inferred WAN); `addr6` without
+  `gateway6` stays valid. This stage is backend storage,
+  validation and the api-client model only -- syncgen
+  emission, the frontend input and the agent planes
+  follow, IPv6 steering does not work yet, and no item
+  closes (open parents stay 21).
+
 ### Changed
 
 - **Phase 6 tranche 23 results reflected** (open item

@@ -52,6 +52,28 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 マトリクス形式は [docs/compatibility.ja.md](docs/compatibility.ja.md)、
 未決の全件は `docs/open-items.ja.md` を参照してください。
 
+### Added
+
+- **`gateway6` インタフェースフィールド、第1段階**
+  （発見事項 F57、未決事項 ED-02。2026-12-24 本人
+  決定、選択肢A）：WAN インタフェースに任意の
+  `gateway6`（素の IPv6 リテラル、link-local 可、
+  prefix・zone 不可）を、原典の単一 `gateway` の
+  隣に持てるようになりました。原典 agent・管理・
+  golden master のいずれにも無いフィールドのため、
+  golden master を超える意図的な拡張として
+  `docs/api-client-coverage.md` に記録しています。
+  任意フィールドで既存文書には無いため、既存データ
+  とクライアントに影響はありません。対の規則は
+  デバイス保存時に強制します：`gateway6` には
+  有効な `addr6` と WAN type が必要で（type 空は
+  WAN と推論）、`gateway6` 無しの `addr6` は従来
+  どおり有効です。本段階は backend 保存・検証と
+  api-client モデルのみで、syncgen 送出・frontend
+  入力・agent プレーンは後続です。IPv6 steering は
+  まだ動きません。閉じる項目は無く、未決親は21件
+  のままです。
+
 ### Changed
 
 - **Phase 6 第23弾結果の反映**（未決事項 ED-02）：
