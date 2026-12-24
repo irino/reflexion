@@ -2821,7 +2821,14 @@ closes, count stays 21 parents.
   leg (policy6 applied, not fallback; label6 hits;
   kernel `ip -6` band; gateway6 retract). No pass is
   recorded; ED-02b.2 / ML-01a and ED-02b.1 stay open
-  and the open count stays 21.
+  and the open count stays 21. Tranche 24
+  (2026-12-24) then PASSed kernel IPv6 steering
+  (gateway6 both WANs, priority/swap effective,
+  ping6/iperf6 both ways, retract clean) and FAILed
+  AF-XDP IPv6 as new finding F60 below; the derived
+  `::/0` form above is superseded by F60's candidate
+  model. ED-02b.2 / ML-01a and ED-02b.1 stay open,
+  21 parents unchanged.
 - Findings F58/F59 (Phase 6 tranche 23, 2026-12-23):
   the kernel multilink leg FAILed. F58: the first
   kernel multilink apply answered HTTP 502
@@ -2845,7 +2852,78 @@ closes, count stays 21 parents.
   the agent's own band table only, and `table`
   follows the prefix in every route argv shape. Live
   re-verify pending; ED-02b.1 is not closed and the
-  open count stays 21.
+  open count stays 21. Tranche 24 (2026-12-24) then
+  PASSed kernel multilink with carrier timed
+  failover (priority/swap, load-balancing ECMP,
+  carrier-down re-steer 1 lost / 0.42 s maximum gap,
+  failback), with the caveat that the IPv4 table 200
+  already existed empty so F58's absent-table
+  condition was not reproduced for IPv4 (the IPv6
+  table was absent and its first apply returned
+  200). ED-02b.1 is not closed; 21 parents
+  unchanged.
+- Finding F60 (Phase 6 tranche 24, 2026-12-24):
+  AF-XDP IPv6 steering FAILed because every apply
+  with `gateway6` saved answered HTTP 502. The
+  derived `ipv6 route ::/0 <gateway6> vppN` FRR
+  static (distance 1) lost to the host RA kernel
+  default (management NIC, distance 0), never
+  reached the VPP FIB through linux-cp, and the
+  F44/F56 FIB readback treated the derived `::/0`
+  as mandatory, so apply never converged. The IPv4
+  gateway derived no `0.0.0.0/0` at all, which the
+  maintainer ruled (2026-12-25) an original-parity
+  gap, not a design: IPv4 must behave as the
+  original, IPv6 under the same policy, by whatever
+  mechanism. Fixed in code by the WAN default-route
+  candidate model: one candidate per static
+  gateway/gateway6, DHCP-learned IPv4, RA/DHCPv6-
+  learned IPv6 (only where no gateway6 suppresses
+  it), NetworkManager-learned gateway and operator
+  default route (tunnel defaults included, with a
+  recursion preflight naming an uncovered outer
+  endpoint); all compete by the shared interface
+  metric (operator absent metric 0, agent-boundary
+  absent WAN metric 100 noted, validated
+  `0 <= metric < 2,000,000,000` at save and apply),
+  equal metrics ECMP, carrier-down excluded,
+  link-monitor down adds the original
+  2,000,000,000 watermark, all-down still forwards,
+  multilink policy still overrides plain DIA. Only
+  the forwarding FIB reproduces the original
+  semantics -- the host management default is never
+  taken, mirrored or competed with. Rendering: VPP
+  direct FIB paths under the agent's own FIB source
+  (preference = dense metric rank, link-local
+  gateway6 with egress interface, readback requires
+  the candidate set, not a particular winner);
+  kernel forwarding table 199 with ingress rules
+  and a mirror of main-table non-default routes
+  excluding management routes; cradle zebra-rs
+  winning-group per-nexthop metric (identical
+  link-local nexthops collapse, noted). Observers
+  (monitor/carrier/learned gateway) write only the
+  runtime overlay and ask the sync engine to
+  re-converge; a monitor verdict actuates only
+  where the probe binds to the WAN host netdev, and
+  a family with no probe target is never demoted.
+  Limitations: candidate defaults are not
+  redistributed into OSPF/BGP (no mirror entry);
+  DHCP/RA acquisition stays host-owned (the agent
+  learns from host main-table `dhcp`/`ra` defaults
+  on assigned WANs only and re-renders); FRR
+  non-default statics carry metric as distance rank
+  within the prefix (FRR has no metric field);
+  switch-member WAN gateways render no candidate
+  (noted); PPPoE derives no candidate (no
+  subsystem; a future peer gateway would enter as a
+  learned candidate). Existing gateway+metric
+  configs gain a forwarding default at the next
+  apply (original parity, intentional); an operator
+  default no longer suppresses derived candidates.
+  Live re-validation pending tranche 25; no pass is
+  recorded, ED-02b.2/ML-01a and ED-02b.1 stay open,
+  and the open count stays 21.
 - Carrier-down failover implemented in code
   (patches 172-173, maintainer decision 2026-12-23
   option (a), the host-carrier feed): the agent

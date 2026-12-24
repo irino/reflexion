@@ -1211,3 +1211,73 @@ ED-08 の残件（cradle の multilink 操舵）を、sync
 検証境界: マージ・選択・拒否・撤回はフェイク
 ランナーと engine 統合テストで検証済み。実 cradle
 転送・品質再選択・キャリア断切替は ED-02b.4／Phase 6。
+
+### 12.11 WAN デフォルト経路候補（F60、2026-12-25）
+
+第24弾で AF-XDP IPv6 steering が F60 で FAILした：
+gateway6 派生の FRR 静的 `::/0`（distance 1）が
+ホスト RA のカーネル既定経路（distance 0）に負けて
+linux-cp 経由で VPP FIB に載らず、FIB 読み戻しが
+必須扱いして全 apply が 502 になった。IPv4 gateway
+は `0.0.0.0/0` を導出しておらず、本人はこれを設計
+ではなく原典互換の不足と判定した（2026-12-25：
+IPv4 は原典と同じ動作、IPv6 拡張も同じポリシー、
+実装方法が netplan かどうかは問わない）。
+
+形態は候補モデルである。静的 gateway／gateway6、
+DHCP 学習 IPv4、RA／DHCPv6 学習 IPv6（gateway6 の
+ある WAN では RA 候補を作らない）、NetworkManager
+学習、運用者デフォルト経路（トンネルデフォルト
+含み、外側 endpoint の被覆経路が無ければ名指しで
+失敗する再帰事前検査付き）が、共通インタフェース
+metric で競合する（運用者 metric 無しは0、agent
+境界で WAN metric 無しは100で注記、保存時・apply
+時に `0 <= metric < 2,000,000,000` を検証）。同
+metric は ECMP、carrier down は除外、link-monitor
+down は原典の 2,000,000,000 ウォーターマークを
+加算し、全滅でも候補は残る。multilink ポリシーは
+従来どおり素の DIA より優先する。原典動作を再現
+するのは転送 FIB のみで、ホスト管理デフォルト
+経路は奪わない。
+
+描画はプレーン毎である。VPP は agent 自身の FIB
+source（優先度15、linux-cp の静的16・動的17に
+勝つことをピン留め VPP 27.02 で実測）へ route-v2
+バイナリAPIで集合置換し、preference は実効 metric
+の密順位、読み戻しは候補集合の存在を確認する
+（別候補の勝利・nexthop 未解決は apply 失敗に
+しない）。kernel は転送用 table 199 と入口 rule
+（multilink steering 帯より後）で、main table の
+非デフォルト経路を管理経路と main デフォルトを
+除いて鏡像する。cradle は zebra-rs 静的経路の
+勝利グループのみを nexthop 別 metric で描画する
+（同一 link-local nexthop はアドレスキーで畳まれ
+注記。interface leaf はピン留め zebra-rs が拒否
+することを実測し、既存描画からも除去した）。
+
+単一適用者は不変である。link monitor・carrier・
+学習 gateway の観測者は runtime overlay
+（`default-route-runtime.json`）のみを書き、変化時
+に sync engine へ再収束を要求する。§12.7 の意識的
+逸脱 (a)「metric 書き換えはしない」はこの形で
+置き換えられた。probe は WAN ホスト netdev へ
+束縛し（原典 `fping -I` 相当）、束縛できない
+判定は作動させず注記する。対象家族の target が
+無い家族は降格しない（既定 target は IPv4／IPv6
+両家族）。
+
+制限として明記する：候補デフォルトは OSPF／BGP
+へ再配布されない（ミラー方式はプローブで成立
+しなかった）。DHCP／RA 取得はホスト所有のままで、
+agent は割り当て済み WAN のホスト main table の
+`dhcp`／`ra` 既定経路から学習して再描画する。
+FRR 非デフォルト静的経路の metric は同一 prefix
+内の distance 順位として描画する（FRR に metric
+字段は無い）。switch member WAN の gateway は
+候補を作らず注記する。PPPoE はサブシステムが無く
+候補を導出しない（将来の peer gateway は学習候補
+として入る接続点のみ）。既存 gateway＋metric
+設定は次回 apply から転送デフォルトを持ち、運用者
+`::/0` は導出候補を抑制しなくなる。実機再検証は
+第25弾待ちで、合格は記録せず、ED-02b.2／ML-01a
+と ED-02b.1 は開いたまま未決親21件不変である。

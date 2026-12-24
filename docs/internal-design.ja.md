@@ -367,6 +367,22 @@ Dioxus アプリケーションで、最初の仕事は **基準クライアン�
   VPP の綴りから変換した算法名での GRE + xfrm、nftables
   テーブル1つ）と multilink のグループ構造を含みます。
   設計: phase5-design.md の §4–5、11.7、12。
+- `defaultroute.rs` — WAN デフォルト経路候補モデル
+  （F60）：候補導出の入力、runtime overlay
+  （`default-route-runtime.json`：link-monitor 判定・
+  carrier・学習 gateway）、実効 metric 順位付け
+  （carrier 除外、2,000,000,000 ウォーターマーク、
+  同 metric ECMP）、プレーン毎の純描画（VPP path
+  preference 順位、kernel 転送用 table 199 の経路／
+  rule、zebra-rs 勝利グループ entry）。変換層
+  （`edge.rs`）が候補を導出し、実ターゲットが収束
+  させます（VPP は agent 自身の FIB source で
+  `vppgen.rs` の route-v2 バイナリAPIによる直接 FIB、
+  kernel は table／rule、cradle は `cradleml.rs` の
+  文書マージ）。観測者は `linkmonitor.rs` で overlay
+  のみを書き、sync engine へ再収束を要求します。
+  backend の metric 検証は `syncgen.rs` にあります
+  （保存時・apply 時、`0 <= metric < 2,000,000,000`）。
 - `sync.rs` — **sync エンジン** と `PlanTarget` トレイト
   （「何を適用するか」と「適用せよ」の継ぎ目）:
   `interface_names`（ターゲット経由の解決）、`apply_full`、

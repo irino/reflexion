@@ -453,6 +453,30 @@ Docker の状態を採取し、`SHA256SUMS` で封をして tar 化します。
   コード修正済み、実機再検証待ちです。ED-02b.1 は
   閉じていません。
 
+- **第24弾結果（2026-12-24）：** kernel P6-08c は
+  PASS（priority／swap と load-balancing ECMP が
+  実効。留保：IPv4 table 200 は事前に空で存在した
+  ため F58 の未存在条件は v4 では未再現で、IPv6
+  table は未存在で初回 apply が200でした）。IPv6
+  steering は kernel PASS（gateway6 両WAN、
+  priority／swap、ping6／iperf6 双方向、撤回
+  クリーン）／AF-XDP FAIL（新規 F60：gateway6
+  保存時の全 apply が HTTP 502、導出 `::/0` が
+  ホスト RA 既定経路に負けて VPP FIB に載らない）
+  でした。ED-02b.2／ML-01a と ED-02b.1 は閉じて
+  いません。
+- **第25弾予定（F60 再検証、未実施）：** kernel・
+  AF-XDP・cradle で WAN デフォルト経路候補を
+  検証します。metric 順序と同 metric ECMP、carrier
+  除外、link-local gateway6、運用者 metric 0 対
+  WAN metric 300、トンネルデフォルトの非再帰
+  （endpoint ホスト経路）、DHCP／RA 学習、
+  link-monitor ウォーターマーク降格と復旧、撤回／
+  再 apply／VPP 再起動／プレーン切替の残留、ホスト
+  main 既定経路が不変であることです。証拠は FIB
+  path／preference dump、kernel table 199 と rule、
+  zebra 文書、plan 注記です。DPDK 形式は別です。
+
 ### P6-09 — multilink フェイルオーバと品質再選択
 
 - **項目：** ML-01（フェイルオーバ／品質）、ED-02b、ML-04
@@ -545,6 +569,13 @@ Docker の状態を採取し、`SHA256SUMS` で封をして tar 化します。
   で復帰）が、kernel 脚全体は F58／F59（上記 P6-08）
   で FAIL、carrier timed 脚は未測定です。
   ED-02b.2／ML-01a と ED-02b.1 は閉じていません。
+
+- **第24弾結果（2026-12-24）：** kernel carrier
+  timed failover は PASS（carrier down 再ステア
+  欠落1発、最大応答間隔0.42秒、carrier up で
+  failback）。AF-XDP IPv6 failover は F60 で未到達
+  でした（上記 P6-08）。ED-02b.2／ML-01a と
+  ED-02b.1 は閉じていません。
 
 ### P6-10 — プラグインスループット／Mutex 観測
 
@@ -1555,6 +1586,13 @@ pair の存在前に走り、pair 作成だけでは VPP
 コード修正済み（pair 作成後の2回目 `lcp-sync`
 再投入）。第24弾で初回 apply 成功・version 前進・
 watchdog restore 不要を再検証します。
+第24弾結果（2026-12-24）：PASS——VPP 再起動直後の
+初回 apply は5.1秒で HTTP 200、configVersion
+773→774、パッチ175の再投入保険は不発、静的経路は
+`lcp-rt-dynamic` で VPP FIB に掲載されました。
+gateway6 なし形状です（gateway6 形状は F60 で
+apply 自体が通りませんでした）。F56 は実機解消
+確認済みで、閉じた親はなく未決親21件不変です。
 自己回復は決定により未実装のままです。順序規則を
 飛ばした実行がデータプレーンについて何も証明しないことは
 変わりません。

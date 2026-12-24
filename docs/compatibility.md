@@ -9,7 +9,7 @@ this repository (a design document, a verification note, the
 open-items register); where verification is pending, the matrix says
 so instead of upgrading the claim.
 
-Status at this writing (2026-12-22): **pre-release**. No reflexion
+Status at this writing (2026-12-25): **pre-release**. No reflexion
 release has been cut or tagged; the tree carries version `0.1.0`.
 The management plane and the agent's control paths are exercised
 live, and edge forwarding under traffic has now been observed on
@@ -109,13 +109,51 @@ patches 183-185 agent planes with per-family quality;
 pinned-VPP probe only), live re-verify pending the
 tranche-24 IPv6 steering leg; no pass is recorded and
 21 parents stay unchanged.
+Tranche 24 (2026-12-24) then PASSed the VPP-restart
+first-apply leg (F56 confirmed fixed live, patch 177:
+HTTP 200 in 5.1 s, configVersion 773 to 774, the
+patch-175 re-assert insurance did not fire; the
+gateway6-less shape, because the gateway6 shape could
+not apply at all -- see F60), PASSed kernel multilink
+with carrier timed failover (priority/swap and
+load-balancing ECMP effective, carrier-down re-steer
+with 1 lost ping and a 0.42 s maximum reply gap,
+failback on carrier up; caveat: the IPv4 steering
+table 200 already existed empty, so F58's absent-table
+condition was not reproduced for IPv4, while the IPv6
+table was absent and its first apply returned 200),
+and split IPv6 steering: kernel PASS (gateway6 on both
+WANs, priority/swap effective, ping6 and iperf6 both
+ways, retract clean), AF-XDP FAIL as new finding F60
+(every apply with gateway6 saved answered HTTP 502;
+the derived `::/0` FRR static lost to the host RA
+kernel default and never reached the VPP FIB, and the
+FIB readback treated it as mandatory). ED-02b.2/ML-01a
+and ED-02b.1 are not closed; no parent closes, count
+stays 21 parents.
+F60 is fixed in code (2026-12-25, maintainer policy:
+IPv4 original parity, IPv6 the same policy) by the WAN
+default-route candidate model: gateway/gateway6,
+DHCP/RA/NetworkManager-learned and operator default
+routes compete by metric in the forwarding FIB only
+(VPP direct FIB paths by preference rank, kernel
+forwarding table 199, zebra-rs winning-group metric on
+cradle), with carrier exclusion and the original
+2,000,000,000 link-monitor watermark folded in through
+a runtime overlay and sync-engine re-convergence; the
+host management default is never taken. Live
+re-validation is pending tranche 25; no pass is
+recorded and ED-02b.2/ML-01a and ED-02b.1 stay open
+(21 parents unchanged).
 The DPDK traffic legs and cradle remain unverified, and
 multilink under traffic PASSed its AF-XDP core
 re-verify in tranche 21 (F52 fixed live), its
 carrier timed leg in tranche 22 and quality
 re-selection, load-balancing and override in
-tranche 23, with IPv6 steering (F57) and the kernel
-leg (F58/F59) still outstanding
+tranche 23, kernel multilink with carrier timed
+failover and kernel IPv6 steering in tranche 24, with
+AF-XDP IPv6 steering (F60, fixed in code, live
+re-validation pending tranche 25) still outstanding
 (open item ED-02), so no
 data plane is production-verified. The full list of what is open
 is [open-items.md](open-items.md); this document is the
@@ -349,7 +387,19 @@ Three levels, kept separate everywhere in this project:
   traffic recovered; root cause proven -- lcp-sync
   before the pairs exist, tap address sync missing
   -- fixed in code in patch 177, live re-verify
-  pending tranche 24),
+  pending tranche 24; tranche 24 then PASSed it:
+  200 in 5.1 s, configVersion 773 to 774, insurance
+  not fired, gateway6-less shape), and tranche 24
+  PASSed kernel multilink with carrier timed
+  failover (1 lost, 0.42 s, failback; F58 absent-v4-
+  table condition not reproduced, v6 absent-table
+  first apply 200) and kernel IPv6 steering, while
+  AF-XDP IPv6 FAILed as F60 (every gateway6 apply
+  502; derived `::/0` loses to the host RA default);
+  F60 is fixed in code by the WAN default-route
+  candidate model, live re-validation pending
+  tranche 25; ED-02b.2/ML-01a and ED-02b.1 not
+  closed, 21 parents unchanged,
   plus DPDK vfio binding and reboot persistence on virtio NICs
   (link criterion unmet in the lab). This is a VM/veth medium:
   it proves the management workflow and the forwarding paths,
@@ -361,9 +411,11 @@ Three levels, kept separate everywhere in this project:
   carrier-down failover on every plane (AF-XDP core
   PASSed tranche 21, its carrier timed leg PASSed
   tranche 22 and quality re-selection, load-balancing
-  and override PASSed tranche 23; IPv6 steering
-  (F57, design decision) and the kernel leg
-  (F58/F59, fixed in code, live pending) remain);
+  and override PASSed tranche 23; kernel multilink
+  and kernel IPv6 steering PASSed tranche 24; AF-XDP
+  IPv6 steering (F60, fixed in code by the WAN
+  default-route candidate model) remains, live
+  re-validation pending tranche 25);
   VPP-to-VPP
   certificate negotiation and full certificate
   redistribution proof (the ED-02a.1 multi-VM remainder;
@@ -397,12 +449,23 @@ listed here but open there is process or proposal bookkeeping.
   strongSwan IKEv2 PSK and certificate legs, AF-XDP QoS
   marking/policing
   and the VPP ikev2 ESP leg are verified only in the
-  single-VM netns variant (tranches 9-20);
-  DPDK traffic and cradle are unverified, and multilink
-  under traffic FAILed in tranche 20 (F52, fixed in code
-  in patch 167, live re-verify pending tranche 21). See the
+  single-VM netns variant (tranches 9-24);
+  DPDK traffic and cradle are unverified. See the
   verification boundary above. This is the limitation that
   matters most.
+- **WAN default-route candidates are implemented but
+  not yet live-verified** (F60, tranche 25): gateway/
+  gateway6, DHCP/RA/NetworkManager-learned and operator
+  defaults compete by metric in the forwarding FIB only;
+  the host management default is never taken. Cradle
+  renders the winning group only and collapses identical
+  link-local nexthops (zebra-rs keys nexthops by address,
+  no interface leaf); candidate defaults are not
+  redistributed into OSPF/BGP; DHCP/RA acquisition stays
+  host-owned (the agent learns the gateway from the host
+  main table and re-renders it); a link-monitor verdict
+  actuates only where the probe can bind to the WAN host
+  netdev; PPPoE derives no candidate (no subsystem).
 - **Distribution is tarballs only**: tagged releases publish
   management (backend + frontend bundle) and edge (agent)
   tarballs for `x86_64-unknown-linux-gnu` (glibc 2.39 floor)

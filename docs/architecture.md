@@ -192,16 +192,25 @@ Plan sections:
 | `host_config` | Host service configuration in native syntax (DHCP) |
 | `host_commands` | Host commands (`ip`, `nft`, `ip xfrm`) for the kernel-family planes |
 | `notes` | Decisions the operator/applier must know (deferred constructs, unsupported-on-this-plane features) |
+| `default_routes` | The WAN default-route candidate set (gateway/gateway6, learned and operator defaults with metrics; section 7) |
 
 Two rules define the model:
 
-- **Routes are never programmed into VPP by the agent.** They
-  are configured on the routing daemon, which installs them
-  into the kernel FIB; on the VPP planes, linux-cp mirrors
-  the kernel FIB into VPP. This mirrors the original
-  flexiEdge, where the same job was done by the forked VPP's
-  VPPSB tap-inject (record:
+- **Non-default routes are never programmed into VPP by
+  the agent.** They are configured on the routing daemon,
+  which installs them into the kernel FIB; on the VPP
+  planes, linux-cp mirrors the kernel FIB into VPP. This
+  mirrors the original flexiEdge, where the same job was
+  done by the forked VPP's VPPSB tap-inject (record:
   `docs/edge/phase5/phase5-frr-vpp-sync-findings.md`).
+  The one exception is the WAN default-route candidate
+  set (F60): a derived default rendered as an FRR static
+  loses to the host RA/DHCP kernel default and never
+  reaches the VPP FIB, so candidates are programmed
+  directly into the forwarding FIB under the agent's own
+  FIB source (kernel: forwarding table 199; cradle:
+  zebra-rs winning-group metric), while the host
+  management default is never taken.
 - **An unknown verb fails the whole translation.** Silently
   applying half a configuration is worse than applying none.
 

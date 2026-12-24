@@ -54,6 +54,21 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Added
 
+- **WAN デフォルト経路候補モデル**（発見事項 F60、
+  未決事項 ED-02。2026-12-25 本人方針：IPv4 は原典
+  互換、IPv6 も同じポリシー）：gateway／gateway6、
+  DHCP／RA／NetworkManager 学習、運用者デフォルト
+  経路（トンネルデフォルト含む）が共通インタフェース
+  metric で転送 FIB 内のみで競合します（VPP は
+  preference 順位の直接 FIB path、kernel は転送用
+  table 199、cradle は zebra-rs 勝利グループ metric）。
+  carrier 除外と原典の 2,000,000,000 link-monitor
+  ウォーターマークは runtime overlay と sync engine
+  再収束で反映し、ホスト管理デフォルト経路は奪い
+  ません。metric は保存時・apply 時に
+  `0 <= metric < 2,000,000,000` を検証し、frontend
+  で編集できます。実機再検証は第25弾待ちで、閉じる
+  項目はなく未決親21件不変です。
 - **`gateway6` インタフェースフィールド、第1段階**
   （発見事項 F57、未決事項 ED-02。2026-12-24 本人
   決定、選択肢A）：WAN インタフェースに任意の
@@ -170,6 +185,25 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Changed
 
+- **Phase 6 第24弾結果の反映**（未決事項 ED-02）：
+  登録簿・互換マトリクス・Phase 6 ランブック
+  （日英）に第24弾（2026-12-24、単一VM netns版）を
+  判定どおり、格上げなしで記録しました。VPP
+  再起動直後初回 apply 脚は PASS（F56 実機解消確認、
+  パッチ177：5.1秒で200、configVersion 773→774、
+  保険不発、gateway6 なし形状）、kernel multilink＋
+  carrier timed は PASS（欠落1発、0.42秒、failback。
+  F58 の v4 未存在条件は未再現）、IPv6 steering は
+  kernel PASS／AF-XDP FAIL（F60）でした。
+  ED-02b.2／ML-01a と ED-02b.1 は閉じず、閉じた親は
+  なく未決親21件不変です。
+- **WAN gateway が転送デフォルト経路を導出**
+  （F60）：既存の gateway＋metric 設定は次回 apply
+  からデフォルト経路候補を持ちます（原典互換、
+  意図的変更）。運用者 `::/0` は導出候補を抑制せず
+  metric で競合し、導出 FRR `ipv6 route ::/0` 形式は
+  廃止しました。候補デフォルトは OSPF／BGP へ
+  再配布されません。
 - **Phase 6 第23弾結果の反映**（未決事項 ED-02）：
   文書のみ。登録簿・互換マトリクス・Phase 6
   ランブック（日英）に第23弾（2026-12-23、単一VM

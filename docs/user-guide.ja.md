@@ -995,6 +995,30 @@ zebra-rs が tee で供給する RIB を参照します）。ECMP と
 wan-rx の開示は同じで、gateway の分からないリンクは
 操舵できず、その旨をプランに記します。
 
+### 4.1.1 WAN デフォルト経路と metric
+
+パス選択ポリシーが操舵しない素の DIA 交通は、WAN
+デフォルト経路候補集合から出ます。各 WAN gateway
+（`gateway`／`gateway6`）、DHCP／RA／NetworkManager
+学習 gateway、運用者デフォルト経路（`0.0.0.0/0`／
+`::/0`、トンネルデフォルト含む）が候補となり、全て
+metric で競合します。最小が勝ち、同 metric は交通を
+分け合います（ECMP）。インタフェース `metric` は
+IPv4／IPv6 共通の優先度です（小さい方が優先。backend
+が100刻みで自動採番し、frontend の WAN 行で編集
+できます）。metric の無い運用者経路は0として通常
+勝ちます。metric は 2,000,000,000 未満でなければ
+なりません。carrier down の候補は除外され、監視対象
+WAN（`monitorInternet`）の probe が失敗すると原典と
+同じく 2,000,000,000 降格され、正常な WAN が引き継ぎ、
+全滅でも転送は続きます。この選択に従うのは転送 FIB
+のみで、ホスト管理デフォルト経路は奪われも変更され
+もしません。既存の gateway＋metric 設定は次回 apply
+からこの転送デフォルトを持ちます。候補デフォルトは
+OSPF／BGP へ再配布されず、DHCP／RA アドレス取得は
+ホストスタックの所有のままです（agent は gateway を
+学習して再描画します）。
+
 ### 4.2 QoS
 
 QoS ポリシーは同じアプリケーション識別で分類し、サービス
@@ -1068,6 +1092,7 @@ systemd の `StateDirectory` を指す `REFLEXION_AGENT_STATE`
 | `ui-password` | 任意: ローカル Web UI の管理パスワード（`REFLEXION_UI_PASSWORD` の代替） |
 | `name-book.json` | エージェントのインタフェース記録: 登録 `dev_id` からインタフェース名（と VPP 名から `sw_if_index`）。カーネル系プレーンは不在レコードだけをライブインベントリからシードし、既存レコードは上書きしない。`REFLEXION_INTERFACE_MAP=dev_id=name,…` は起動時に明示マッピングをシードする（dev_id を導出できないラボ veth ペアの束縛方法。管理インタフェースを名指しするマッピングは拒否） |
 | `upgrade.json` | 自己アップグレードの監査記録（5.4節）：フェーズ、目標版数、試行・拒否・ロールバックの履歴 |
+| `default-route-runtime.json` | デフォルト経路 runtime overlay：観測者が記録した link-monitor 判定・carrier 状態・学習 DHCP／RA gateway。sync engine が候補選択へ畳み込む（4.1.1節） |
 
 エージェントは stderr にログを出します。エッジのユニットの
 下では systemd ジャーナルです（`journalctl -u
@@ -1079,8 +1104,15 @@ rollback` は前の設定スナップショットを復元します。
 
 - エッジデータプレーンの実トラフィック検証（トラフィック下
   の multilink 転送、物理 NIC での DPDK、キャリアダウン時の
-  フェイルオーバー）は Phase 6 で、実 VM／ハードウェア待ち
-  です — `README.md` のプロジェクト状態を参照してください。
+  フェイルオーバー）は Phase 6 で、現時点では単一VM netns
+  範囲です。正確な弾の境界は `README.md` のプロジェクト
+  状態と互換マトリクスを参照してください。
+- WAN デフォルト経路候補（4.1.1節）は実装済みですが
+  実機未検証です（Phase 6 第25弾）。cradle では同一
+  link-local nexthop が畳まれ、候補デフォルトは
+  OSPF／BGP へ再配布されず、link-monitor 判定は probe
+  が WAN ホスト netdev に束縛できる場合のみ作動し、
+  PPPoE は候補を導出しません。
 - ハイブリッド `vpp-dpdk-afpacket-wan` プレーン（2.1.1節）は
   実装済みですが実機未検証です。HTB ツリーが実トラフィック下
   で実際にスケジュールするか（トンネル形式毎の外側ヘッダ

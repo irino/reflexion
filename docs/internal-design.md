@@ -417,6 +417,23 @@ protocol / translation / application seams:
 - `examples/multilink_live.rs` — the live harness used to
   verify D5 against a running VPP through the agent's own
   code path.
+- `defaultroute.rs` — the WAN default-route candidate
+  model (F60): candidate derivation inputs, the runtime
+  overlay (`default-route-runtime.json`: monitor verdicts,
+  carrier, learned gateways), effective-metric ranking
+  (carrier exclusion, 2,000,000,000 monitor watermark,
+  equal-metric ECMP), and the pure per-plane renderers
+  (VPP path preference ranks, kernel forwarding table 199
+  routes/rules, zebra-rs winning-group entries). The
+  translator (`edge.rs`) derives candidates; the real
+  target converges them (VPP direct FIB under the agent's
+  own FIB source via the route-v2 binary API in
+  `vppgen.rs`, kernel table/rules, cradle document merge
+  in `cradleml.rs`); observers in `linkmonitor.rs` write
+  only the overlay and ask the sync engine to re-converge.
+  Backend metric validation lives in `syncgen.rs`
+  (save-time and apply-time, `0 <= metric <
+  2,000,000,000`).
 
 ### fwagent CLI parity
 

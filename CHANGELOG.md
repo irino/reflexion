@@ -55,6 +55,24 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Added
 
+- **WAN default-route candidate model** (finding
+  F60, open item ED-02; maintainer policy
+  2026-12-25: IPv4 original parity, IPv6 the same
+  policy): gateway/gateway6, DHCP/RA/
+  NetworkManager-learned and operator default
+  routes (tunnel defaults included) compete by the
+  shared interface metric in the forwarding FIB
+  only -- VPP direct FIB paths by preference rank,
+  kernel forwarding table 199, zebra-rs
+  winning-group metric on cradle -- with carrier
+  exclusion and the original 2,000,000,000
+  link-monitor watermark via a runtime overlay and
+  sync-engine re-convergence. The host management
+  default is never taken. Metric is validated
+  `0 <= metric < 2,000,000,000` at save and apply
+  and editable in the frontend. Live re-validation
+  pending tranche 25; no item closes (open parents
+  stay 21).
 - **`gateway6` interface field, stage 1** (finding F57,
   open item ED-02; maintainer decision 2026-12-24,
   option A): a WAN interface may now carry an optional
@@ -170,6 +188,29 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Changed
 
+- **Phase 6 tranche 24 results reflected** (open
+  item ED-02): the register, compatibility matrix
+  and Phase 6 runbook (EN+JA) record tranche 24
+  (2026-12-24, single-VM netns variant) exactly as
+  judged, with no upgrades. The VPP-restart
+  first-apply leg PASSed (F56 confirmed fixed
+  live, patch 177: 200 in 5.1 s, configVersion
+  773 to 774, insurance not fired, gateway6-less
+  shape), kernel multilink with carrier timed
+  failover PASSed (1 lost, 0.42 s, failback; F58
+  absent-v4-table condition not reproduced), and
+  IPv6 steering split kernel PASS / AF-XDP FAIL
+  as F60. ED-02b.2/ML-01a and ED-02b.1 are not
+  closed; no parent closes, count stays 21
+  parents.
+- **WAN gateway now derives a forwarding
+  default** (F60): existing gateway+metric configs
+  gain a default-route candidate at the next apply
+  (original parity, intentional); an operator
+  `::/0` no longer suppresses derived candidates
+  (all compete by metric), and the derived FRR
+  `ipv6 route ::/0` form is removed. Candidate
+  defaults are not redistributed into OSPF/BGP.
 - **Phase 6 tranche 23 results reflected** (open item
   ED-02): documentation only. The register, the
   compatibility matrix and the Phase 6 runbook (EN+JA)

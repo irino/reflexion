@@ -1006,6 +1006,32 @@ tees into it, not kernel policy routes), with the same
 ECMP and wan-rx disclosures; a link without a known
 gateway cannot steer there, which the plan notes.
 
+### 4.1.1 WAN default routes and metrics
+
+Plain DIA traffic (anything no path-selection policy
+steers) leaves by the WAN default-route candidate set.
+Each WAN gateway (`gateway` / `gateway6`), each
+DHCP/RA/NetworkManager-learned gateway, and each
+operator default route (`0.0.0.0/0` / `::/0`, tunnel
+defaults included) is a candidate; all compete by
+metric, lowest wins, equal metrics share traffic
+(ECMP). The interface `metric` is the shared IPv4/IPv6
+priority (lower is preferred; the backend auto-assigns
+100 steps, and the frontend WAN row edits it); an
+operator route without a metric counts as 0 and so
+normally wins. Metrics must be below 2,000,000,000.
+Carrier-down candidates are excluded; a monitored WAN
+(`monitorInternet`) whose probes fail is demoted by
+2,000,000,000, as on the original, so a healthy WAN
+takes over and an all-down set still forwards. Only
+the forwarding FIB follows this selection -- the host
+management default route is never taken or changed.
+Existing gateway+metric configurations gain this
+forwarding default at the next apply. Candidate
+defaults are not redistributed into OSPF/BGP, and
+DHCP/RA address acquisition stays with the host stack
+(the agent learns the gateway and re-renders it).
+
 ### 4.2 QoS
 
 QoS policies classify by the same application identifications
@@ -1081,6 +1107,7 @@ in step even if the directory is renamed):
 | `ui-password` | Optional: the local web UI's admin password (alternative to `REFLEXION_UI_PASSWORD`) |
 | `name-book.json` | The agent's interface records: registered `dev_id` to interface name (and VPP name to `sw_if_index`). Kernel-family planes seed absent records from the live inventory and never overwrite an existing record; `REFLEXION_INTERFACE_MAP=dev_id=name,…` seeds explicit mappings at startup (the way to bind lab veth pairs, whose dev_id cannot be derived; a mapping naming the management interface is refused) |
 | `upgrade.json` | The self-upgrade audit record (section 5.4): phase, target version, and the history of attempts, refusals and rollbacks |
+| `default-route-runtime.json` | The default-route runtime overlay: link-monitor verdicts, carrier state and learned DHCP/RA gateways the observers recorded; the sync engine folds it into candidate selection (section 4.1.1) |
 
 The agent logs to stderr; under the edge unit that is the
 systemd journal (`journalctl -u reflexion-agent`). The
@@ -1092,8 +1119,16 @@ rollback` restores the previous configuration snapshot.
 
 - Real-traffic verification of the edge data plane (multilink
   forwarding under traffic, DPDK on physical NICs, carrier-down
-  failover) is Phase 6 and pending a real VM/hardware — see the
-  project status in `README.md`.
+  failover) is Phase 6, single-VM netns scope so far -- see
+  the project status in `README.md` and the compatibility
+  matrix for the exact tranche boundary.
+- WAN default-route candidates (section 4.1.1) are
+  implemented but not yet live-verified (Phase 6
+  tranche 25). On cradle, identical link-local nexthops
+  collapse to one; candidate defaults are not
+  redistributed into OSPF/BGP; a link-monitor verdict
+  actuates only where the probe can bind to the WAN
+  host netdev; PPPoE derives no candidate.
 - The hybrid `vpp-dpdk-afpacket-wan` plane (section 2.1.1) is
   implemented but not live-verified: whether its HTB tree
   actually schedules under traffic (including tunnel

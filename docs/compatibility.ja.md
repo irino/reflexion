@@ -10,7 +10,7 @@ reflexion が何と互換で、何の上で動き、どのコンポーネント�
 その旨を書きます。英語版 `docs/compatibility.md` が正本で、
 本書はその日本語版です。
 
-現時点（2026-12-22）の状態：**プレリリース**。reflexion の
+現時点（2026-12-25）の状態：**プレリリース**。reflexion の
 リリースはまだ切られておらず、タグもありません。ツリー内の
 版数は `0.1.0` です。管理プレーンと agent の制御経路は
 実地に動かしており、エッジの実トラフィック転送は Phase 6
@@ -99,10 +99,31 @@ carrier timed は未測定）でした。ED-02b.2／ML-01a
 DPDK トラフィック脚と cradle は未検証で、multilink
 実トラフィックは AF-XDP 中核が第21弾で PASS（F52 実機
 解消）し carrier timed 脚も第22弾で PASS、品質
-再選択・load-balancing・override も第23弾で PASS
-したものの IPv6 steering（F57）と kernel 脚
-（F58／F59）が残ります（未決事項
-ED-02）。本番検証済みのデータプレーンは
+再選択・load-balancing・override も第23弾で PASS、
+kernel multilink＋carrier timed と kernel IPv6
+steering も第24弾で PASSしたものの、AF-XDP IPv6
+steering（F60、コード修正済み・実機再検証は第25弾
+待ち）が残ります（未決事項 ED-02）。第24弾
+（2026-12-24）では VPP 再起動直後初回 apply 脚も
+PASSしました（F56 実機解消確認、パッチ177：
+5.1秒で200、configVersion 773→774、保険不発、
+gateway6 なし形状）。kernel multilink＋carrier
+timed は PASS（欠落1発、0.42秒、failback。F58 の
+v4 未存在条件は未再現で、v6 未存在 table の初回
+apply は200）、IPv6 steering は kernel PASS／
+AF-XDP FAIL（F60：gateway6 保存時の全 apply が
+502、導出 `::/0` がホスト RA 既定経路に負けて
+VPP FIB に載らない）でした。ED-02b.2／ML-01a と
+ED-02b.1 は閉じず、閉じた親はなく未決親21件不変
+です。F60 は2026-12-25に WAN デフォルト経路候補
+モデルでコード修正済みです（本人方針：IPv4 は
+原典互換、IPv6 も同じポリシー。gateway／
+gateway6、DHCP／RA／NetworkManager 学習、運用者
+デフォルトが metric で転送 FIB 内のみで競合し、
+ホスト管理デフォルト経路は奪いません）。実機
+再検証は第25弾待ちで、合格は記録せず
+ED-02b.2／ML-01a と ED-02b.1 は開いたまま未決親
+21件不変です。本番検証済みのデータプレーンは
 ありません。未決の全リストは
 [open-items.ja.md](open-items.ja.md) で、本書はその
 利用者向け要約です。
@@ -371,12 +392,22 @@ VPP+AF-XDP の合格（単一 VM 版の veth 上を含む）は VPP+DPDK を
   LAN-NAT 1:1、kernel tc HTB QoS（逆向き policer 含む）、
   strongSwan IKEv2 PSK・証明書脚、AF-XDP QoS マーキング／
   policing、VPP ikev2 ESP 脚は単一 VM netns 版でのみ
-  検証済みで（第9〜第20弾）、DPDK トラフィックと cradle
-  は未検証、multilink 実トラフィックは AF-XDP 中核が
-  第21弾で PASS（F52 実機解消）したものの carrier／
-  品質／IPv6／override／load-balancing と kernel 脚が
-  残ります。上記の検証境界を参照。これが最も重い
+  検証済みで（第9〜第24弾）、DPDK トラフィックと cradle
+  は未検証です。上記の検証境界を参照。これが最も重い
   制限です。
+- **WAN デフォルト経路候補は実装済みだが実機未検証**
+  （F60、第25弾）：gateway／gateway6、DHCP／RA／
+  NetworkManager 学習、運用者デフォルトが metric で
+  転送 FIB 内のみで競合し、ホスト管理デフォルト経路は
+  奪いません。cradle は勝利グループのみ描画し、同一
+  link-local nexthop は畳まれます（zebra-rs は nexthop
+  をアドレスでキー化し interface leaf がありません）。
+  候補デフォルトは OSPF／BGP へ再配布されません。
+  DHCP／RA 取得はホスト所有のままです（agent はホスト
+  main table から学習して再描画します）。link-monitor
+  判定は probe が WAN ホスト netdev に束縛できる場合
+  のみ作動します。PPPoE は候補を導出しません
+  （サブシステム無し）。
 - **配布は tarball のみ**：タグ付きリリースは管理
   （backend＋frontend バンドル）とエッジ（agent）の tarball
   （`x86_64-unknown-linux-gnu`、glibc 下限 2.39）を

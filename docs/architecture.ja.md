@@ -192,15 +192,23 @@ smart sync + full sync フォールバック — は
 | `host_config` | ホストサービス設定、そのネイティブ構文で（DHCP） |
 | `host_commands` | カーネル系プレーン向けホストコマンド（`ip`、`nft`、`ip xfrm`） |
 | `notes` | 運用者／適用側が知るべき決定（先送りした構成物、このプレーンで非対応の機能） |
+| `default_routes` | WAN デフォルト経路候補集合（gateway／gateway6、学習・運用者デフォルトと metric。第7節） |
 
 モデルを定義する規則は2つです。
 
-- **経路はエージェントが VPP に直接書かない。** ルーティング
-  デーモンに設定し、デーモンがカーネル FIB に入れ、VPP
-  プレーンでは linux-cp がカーネル FIB を VPP に写します。
-  原典 flexiEdge でも同じ役割を fork 版 VPP の VPPSB
-  tap-inject が担っていました（記録:
+- **非デフォルト経路はエージェントが VPP に直接書かない。**
+  ルーティングデーモンに設定し、デーモンがカーネル FIB に
+  入れ、VPP プレーンでは linux-cp がカーネル FIB を VPP に
+  写します。原典 flexiEdge でも同じ役割を fork 版 VPP の
+  VPPSB tap-inject が担っていました（記録:
   `docs/edge/phase5/phase5-frr-vpp-sync-findings.md`）。
+  唯一の例外は WAN デフォルト経路候補集合（F60）です。
+  導出デフォルトを FRR 静的経路として描くとホスト
+  RA／DHCP のカーネル既定経路に負けて VPP FIB に載らない
+  ため、候補は agent 自身の FIB source で転送 FIB へ
+  直接投入します（kernel は転送用 table 199、cradle は
+  zebra-rs 勝利グループ metric）。ホスト管理デフォルト
+  経路は奪いません。
 - **未知の動詞は変換全体を失敗させる。** 設定の半分を黙って
   適用する方が、何も適用しないより悪い。
 

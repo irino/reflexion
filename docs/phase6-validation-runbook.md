@@ -562,6 +562,31 @@ Recording rules:
   5/5 each way). Both are fixed in code in patch
   179; live re-verify pending. ED-02b.1 is not
   closed.
+- **Tranche 24 result (2026-12-24):** kernel
+  P6-08c PASSed (priority/swap and load-balancing
+  ECMP effective; caveat: the IPv4 table 200
+  already existed empty, so F58's absent-table
+  condition was not reproduced for IPv4, while the
+  IPv6 table was absent and its first apply
+  returned 200). IPv6 steering split: kernel PASS
+  (gateway6 both WANs, priority/swap, ping6/iperf6
+  both ways, retract clean), AF-XDP FAIL as new
+  finding F60 (every gateway6 apply HTTP 502;
+  derived `::/0` loses to the host RA default and
+  never reaches the VPP FIB). ED-02b.2 / ML-01a
+  and ED-02b.1 are not closed.
+- **Tranche 25 planned (F60 re-validation, not
+  run):** WAN default-route candidates on kernel,
+  AF-XDP and cradle: metric order and equal-metric
+  ECMP, carrier exclusion, link-local gateway6,
+  operator metric 0 vs WAN metric 300, tunnel
+  default non-recursion (endpoint host route),
+  DHCP/RA learned gateways, link-monitor watermark
+  demotion and recovery, retract / re-apply / VPP
+  restart / plane switch residue, and the host main
+  default unchanged throughout. Evidence: FIB path
+  and preference dump, kernel table 199 and rules,
+  zebra document, plan notes. DPDK form separate.
 
 ### P6-09 — Multilink failover and quality re-selection
 
@@ -681,6 +706,12 @@ Recording rules:
   WAN-B under delay400, back on removal), but the
   kernel leg FAILed overall as F58/F59 (P6-08
   above) and its carrier timed leg is unmeasured.
+  ED-02b.2 / ML-01a and ED-02b.1 are not closed.
+- **Tranche 24 result (2026-12-24):** kernel
+  carrier timed failover PASSed (carrier-down
+  re-steer with 1 lost ping, 0.42 s maximum reply
+  gap, failback on carrier up). AF-XDP IPv6
+  failover was unreached (F60, P6-08 above).
   ED-02b.2 / ML-01a and ED-02b.1 are not closed.
 
 ### P6-10 — Plugin throughput / mutex observation
@@ -1848,6 +1879,14 @@ Fixed in code in patch 177 (second `lcp-sync`
 re-assert after pair creation); tranche 24
 re-verifies the first apply succeeding with its
 version advancing and no watchdog restore needed.
+Tranche 24 result (2026-12-24): PASS -- first
+apply after VPP restart answered HTTP 200 in
+5.1 s, configVersion 773 to 774, the patch-175
+re-assert insurance did not fire, static routes in
+the VPP FIB as `lcp-rt-dynamic`; the gateway6-less
+shape, because the gateway6 shape could not apply
+(F60). F56 is confirmed fixed live; no parent
+closes, count stays 21 parents.
 Self-recovery remains not
 implemented by decision. A
 run that skipped the ordering rule still proves
