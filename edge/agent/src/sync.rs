@@ -285,6 +285,27 @@ pub fn render_plan(plan: &EdgePlan) -> String {
             ));
         }
     }
+    out.push_str("# default routes\n");
+    for candidate in &plan.default_routes {
+        out.push_str(&format!(
+            "default-route {} {} dev {} via {} if {} host {} metric {} monitor {}\n",
+            candidate.family.prefix(),
+            candidate.origin.token(),
+            candidate.dev_id,
+            candidate.nexthop.as_deref().unwrap_or("learned"),
+            candidate.interface,
+            candidate.host_interface.as_deref().unwrap_or("-"),
+            candidate.metric,
+            if candidate.monitored {
+                candidate.monitor_id.as_deref().unwrap_or("defaults")
+            } else {
+                "none"
+            }
+        ));
+    }
+    for iface in &plan.forwarding_interfaces {
+        out.push_str(&format!("forwarding-interface {iface}\n"));
+    }
     out.push_str("# notes\n");
     for line in &plan.notes {
         out.push_str(line);
@@ -788,6 +809,8 @@ fn plan_is_empty(plan: &EdgePlan) -> bool {
         && plan.monitored_links.is_empty()
         && plan.healing_policies.is_empty()
         && plan.nm_connections.is_empty()
+        && plan.default_routes.is_empty()
+        && plan.forwarding_interfaces.is_empty()
 }
 
 /// The identity of the configuration entity a request speaks
@@ -821,7 +844,17 @@ pub fn entity_key(request: &Value) -> String {
         "add-tunnel" | "remove-tunnel" | "modify-tunnel" => {
             format!("tunnel:{}", field("tunnel-id"))
         }
-        "add-route" | "remove-route" => format!("route:{}", field("addr")),
+        // Several default routes may share one prefix
+        // (operator ECMP / metric competition, F60), so
+        // a route entity keys by prefix, gateway and
+        // device; a metric change is a modification of
+        // the same entity.
+        "add-route" | "remove-route" => format!(
+            "route:{}|{}|{}",
+            field("addr"),
+            field("via"),
+            field("dev_id")
+        ),
         "add-ospf-interface" => format!("ospf-interface:{}", field("dev_id")),
         "add-vrrp-group" | "remove-vrrp-group" => {
             format!("vrrp:{}:{}", field("devId"), field("virtualRouterId"))
@@ -1128,6 +1161,10 @@ pub fn diff_plans(old: &EdgePlan, new: &EdgePlan) -> (EdgePlan, EdgePlan) {
     let (nm_connections, retract_nm) = diff_records(&old.nm_connections, &new.nm_connections);
     let (physical_interfaces, retract_physical) =
         diff_records(&old.physical_interfaces, &new.physical_interfaces);
+    let (default_routes, retract_default_routes) =
+        diff_records(&old.default_routes, &new.default_routes);
+    let (forwarding_interfaces, retract_forwarding) =
+        diff_records(&old.forwarding_interfaces, &new.forwarding_interfaces);
     (
         EdgePlan {
             vpp_cli,
@@ -1143,6 +1180,8 @@ pub fn diff_plans(old: &EdgePlan, new: &EdgePlan) -> (EdgePlan, EdgePlan) {
             healing_policies,
             nm_connections,
             physical_interfaces,
+            default_routes,
+            forwarding_interfaces,
             notes: Vec::new(),
             ..Default::default()
         },
@@ -1160,6 +1199,8 @@ pub fn diff_plans(old: &EdgePlan, new: &EdgePlan) -> (EdgePlan, EdgePlan) {
             healing_policies: retract_policies,
             nm_connections: retract_nm,
             physical_interfaces: retract_physical,
+            default_routes: retract_default_routes,
+            forwarding_interfaces: retract_forwarding,
             notes: Vec::new(),
             ..Default::default()
         },

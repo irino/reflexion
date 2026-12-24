@@ -1496,6 +1496,27 @@ mod tests {
     }
 
     #[test]
+    fn metric_input_parsing_and_raw_edit() {
+        assert_eq!(parse_metric_input(""), Ok(None));
+        assert_eq!(parse_metric_input(" 0 "), Ok(Some(0)));
+        assert_eq!(parse_metric_input("1999999999"), Ok(Some(1999999999)));
+        for bad in ["-1", "2000000000", "abc", "1.5"] {
+            assert!(parse_metric_input(bad).is_err(), "{bad}");
+        }
+        let interfaces = serde_json::json!([
+            {"devId": "wan1", "type": "WAN", "customField": {"keep": [1]}},
+            {"devId": "lan1", "type": "LAN"},
+        ]);
+        let next = with_metric(&interfaces, "wan1", Some(200));
+        assert_eq!(next[0]["metric"], 200);
+        assert_eq!(next[0]["customField"], serde_json::json!({"keep": [1]}));
+        assert!(next[1].get("metric").is_none());
+        let cleared = with_metric(&next, "wan1", None);
+        assert!(cleared[0].get("metric").is_none());
+        assert_eq!(with_metric(&interfaces, "missing", Some(1)), interfaces);
+    }
+
+    #[test]
     fn summary_line_reads_counters_from_untyped_sections() {
         let section = Some(serde_json::json!({ "connected": 1, "total": 3 }));
         assert_eq!(
@@ -3145,6 +3166,51 @@ fn with_gateway6(interfaces: &Value, dev_id: &str, gateway6: &str) -> Value {
     next
 }
 
+/// Parses a metric input (F60): empty is `None`
+/// (cleared / auto-assigned), otherwise an integer in
+/// `0 <= metric < 2_000_000_000`, mirroring the backend
+/// save-time validation.
+fn parse_metric_input(text: &str) -> Result<Option<i64>, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let metric: i64 = text
+        .parse()
+        .map_err(|_| format!("metric {text} is not an integer"))?;
+    if !(0..2_000_000_000).contains(&metric) {
+        return Err(format!(
+            "metric {metric} must be at least 0 and below 2000000000 (the link-monitor down watermark)"
+        ));
+    }
+    Ok(Some(metric))
+}
+
+/// Returns the device `interfaces` array with `metric`
+/// set (as a number, the stored auto-metric shape) or
+/// removed on the interface with `dev_id`, preserving
+/// every other field verbatim (F60).
+fn with_metric(interfaces: &Value, dev_id: &str, metric: Option<i64>) -> Value {
+    let mut next = interfaces.clone();
+    if let Some(list) = next.as_array_mut() {
+        for iface in list.iter_mut() {
+            if iface.get("devId").and_then(Value::as_str) == Some(dev_id) {
+                if let Some(obj) = iface.as_object_mut() {
+                    match metric {
+                        Some(metric) => {
+                            obj.insert("metric".into(), Value::from(metric));
+                        }
+                        None => {
+                            obj.remove("metric");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    next
+}
+
 /// One interface row of the WAN IPv6 gateway section:
 /// shows the stored addressing and edits `gateway6`
 /// (F57 extension; empty clears it). Client-side check
@@ -3194,7 +3260,16 @@ fn WanGateway6Row(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
+    let stored_metric = iface
+        .get("metric")
+        .map(|value| match value {
+            Value::String(text) => text.clone(),
+            Value::Number(number) => number.to_string(),
+            _ => String::new(),
+        })
+        .unwrap_or_default();
     let mut gateway6 = use_signal(|| stored.clone());
+    let mut metric = use_signal(|| stored_metric.clone());
     let mut message = use_signal(|| Option::<String>::None);
     let save = {
         let active = active.clone();
@@ -3206,9 +3281,20 @@ fn WanGateway6Row(
                 message.set(Some(format!("gateway6 {value} is not a bare IPv6 address")));
                 return;
             }
+            let metric_value = match parse_metric_input(&metric.read()) {
+                Ok(metric) => metric,
+                Err(problem) => {
+                    message.set(Some(problem));
+                    return;
+                }
+            };
             let mut client = client_for(&active);
             let id = id.clone();
-            let next = with_gateway6(&interfaces, &dev_id, &value);
+            let next = with_metric(
+                &with_gateway6(&interfaces, &dev_id, &value),
+                &dev_id,
+                metric_value,
+            );
             message.set(None);
             spawn(async move {
                 match client
@@ -3236,6 +3322,17 @@ fn WanGateway6Row(
                     value: "{gateway6}",
                     placeholder: "fe80::1",
                     oninput: move |event| gateway6.set(event.value()),
+                }
+            }
+            td {
+                input {
+                    r#type: "number",
+                    min: "0",
+                    max: "1999999999",
+                    step: "1",
+                    value: "{metric}",
+                    placeholder: "100",
+                    oninput: move |event| metric.set(event.value()),
                 }
             }
             td {
@@ -3418,6 +3515,13 @@ fn DeviceSections(session: Signal<Option<Session>>, active: Session, id: String)
                 ifname.read().clone(),
                 metric.read().clone(),
             );
+            let metric = match parse_metric_input(&m) {
+                Ok(metric) => metric.map(|metric| metric.to_string()),
+                Err(problem) => {
+                    message.set(Some(problem));
+                    return;
+                }
+            };
             message.set(None);
             spawn(async move {
                 match client
@@ -3427,7 +3531,7 @@ fn DeviceSections(session: Signal<Option<Session>>, active: Session, id: String)
                             destination: Some(d),
                             gateway: Some(g),
                             ifname: Some(i),
-                            metric: Some(m),
+                            metric,
                             ..Default::default()
                         },
                         &org,
@@ -3653,7 +3757,9 @@ fn DeviceSections(session: Signal<Option<Session>>, active: Session, id: String)
         p {
             "Optional gateway6 per interface (IPv6 DIA steering, F57). "
             "Requires a valid IPv6 address (addr6) on a WAN interface; "
-            "leave empty to clear. Takes effect on the next apply."
+            "leave empty to clear. Metric is the shared WAN default-route "
+            "priority (0 to 1999999999, lower wins; empty clears and may "
+            "be auto-assigned). Takes effect on the next apply."
         }
         match &*interfaces.read() {
             None => rsx! { p { "Loading..." } },
@@ -3673,6 +3779,7 @@ fn DeviceSections(session: Signal<Option<Session>>, active: Session, id: String)
                                 th { "Type" }
                                 th { "IPv6 address" }
                                 th { "gateway6" }
+                                th { "Metric" }
                                 th {}
                             }
                         }

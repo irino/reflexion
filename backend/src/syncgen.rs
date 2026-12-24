@@ -459,6 +459,90 @@ pub(crate) fn validate_gateway6_interfaces(interfaces: &Value) -> Result<(), Str
     Ok(())
 }
 
+/// A stored metric (interface WAN metric or static-route
+/// metric, F60): absent/empty is `None`; a present value
+/// must be an integer in `0 <= metric < 2_000_000_000`
+/// (below the link-monitor down watermark), in number or
+/// numeric-string form. Anything else fails generation
+/// by name instead of reaching the agent as a silent
+/// default.
+fn metric_of(value: Option<&Value>, context: &str) -> Result<Option<i64>, String> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if value.is_null() || value.as_str().is_some_and(|text| text.trim().is_empty()) {
+        return Ok(None);
+    }
+    let metric = value
+        .as_i64()
+        .or_else(|| {
+            value.as_f64().and_then(|number| {
+                (number.is_finite() && number.fract() == 0.0).then_some(number as i64)
+            })
+        })
+        .or_else(|| {
+            value
+                .as_str()
+                .and_then(|text| text.trim().parse::<i64>().ok())
+        })
+        .ok_or_else(|| format!("{context} metric {value} is not an integer"))?;
+    if !(0..2_000_000_000).contains(&metric) {
+        return Err(format!(
+            "{context} metric {metric} must be at least 0 and below 2000000000 (the link-monitor down watermark)"
+        ));
+    }
+    Ok(Some(metric))
+}
+
+/// Save-time metric validation for a stored interface
+/// list (F60), scoped exactly as apply generation: only
+/// assigned, non-`NONE`, effective-WAN interfaces carry
+/// a candidate metric, so a latent bad value elsewhere
+/// does not block an unrelated save.
+pub(crate) fn validate_metric_interfaces(interfaces: &Value) -> Result<(), String> {
+    let Some(list) = interfaces.as_array() else {
+        return Ok(());
+    };
+    for iface in list {
+        if b(iface, "isAssigned") != Some(true) {
+            continue;
+        }
+        let ty = s(iface, "type").unwrap_or_default();
+        if ty == "NONE" {
+            continue;
+        }
+        let effective_wan = ty == "WAN"
+            || (ty.is_empty()
+                && (s(iface, "gateway").is_some_and(|g| !g.trim().is_empty())
+                    || gateway6_of(iface).is_some()));
+        if !effective_wan {
+            continue;
+        }
+        let dev_id = s(iface, "devId").unwrap_or_else(|| "<unknown>".into());
+        metric_of(get(iface, "metric"), &format!("interface {dev_id}"))?;
+    }
+    Ok(())
+}
+
+/// Save-time metric validation for a stored static-route
+/// list (F60), scoped as apply generation: pending
+/// routes are skipped.
+pub(crate) fn validate_metric_static_routes(routes: &Value) -> Result<(), String> {
+    let Some(list) = routes.as_array() else {
+        return Ok(());
+    };
+    for route in list {
+        if b(route, "isPending") == Some(true) || b(route, "pending") == Some(true) {
+            continue;
+        }
+        let destination = s(route, "destination")
+            .or_else(|| s(route, "addr"))
+            .unwrap_or_else(|| "<unknown>".into());
+        metric_of(get(route, "metric"), &format!("static route {destination}"))?;
+    }
+    Ok(())
+}
+
 fn ip_part(cidr: &str) -> &str {
     cidr.split('/').next().unwrap_or(cidr)
 }
@@ -736,7 +820,10 @@ impl Ctx {
                         .to_string();
                     entry["gateway6"] = json!(canonical);
                 }
-                if let Some(metric) = i(iface, "metric") {
+                if let Some(metric) =
+                    metric_of(get(iface, "metric"), &format!("interface {dev_id}"))
+                        .map_err(|message| format!("apply: {message}"))?
+                {
                     entry["metric"] = json!(metric);
                 }
                 entry["useStun"] = json!(b(iface, "useStun").unwrap_or(true));
@@ -997,13 +1084,21 @@ impl Ctx {
                     "addr": destination,
                     "via": gateway,
                     "dev_id": dev,
-                    "metric": i(route, "metric").unwrap_or_default(),
+                    "metric": metric_of(
+                        get(route, "metric"),
+                        &format!("static route {destination}"),
+                    )
+                    .map_err(|message| format!("apply: {message}"))?
+                    .unwrap_or_default(),
                     "redistributeViaOSPF": b(route, "redistributeViaOSPF").unwrap_or(false),
                     "redistributeViaBGP": b(route, "redistributeViaBGP").unwrap_or(false),
                     "onLink": b(route, "onLink").unwrap_or(false),
                 });
                 if let Some(cond) = get(route, "condition") {
                     entry["condition"] = cond.clone();
+                }
+                if let Some(mon) = get(route, "monitorInternet") {
+                    entry["monitorInternet"] = mon.clone();
                 }
                 routes.push(entry);
             }
@@ -2229,6 +2324,47 @@ fn camel(kebab: &str) -> String {
 mod tests {
     use super::*;
     use crate::store::DocRecord;
+
+    #[test]
+    fn metric_save_validation_scopes_like_apply() {
+        // F60: accepted forms and range.
+        for ok in [
+            json!([{"devId":"wan1","type":"WAN","isAssigned":true,"metric":0}]),
+            json!([{"devId":"wan1","type":"WAN","isAssigned":true,"metric":1999999999}]),
+            json!([{"devId":"wan1","type":"WAN","isAssigned":true,"metric":"100"}]),
+            json!([{"devId":"wan1","type":"WAN","isAssigned":true,"metric":100.0}]),
+            json!([{"devId":"wan1","type":"WAN","isAssigned":true}]),
+            // Out of apply scope: LAN, unassigned, NONE.
+            json!([{"devId":"lan1","type":"LAN","isAssigned":true,"metric":-1}]),
+            json!([{"devId":"wan1","type":"WAN","isAssigned":false,"metric":-1}]),
+            json!([{"devId":"wan1","type":"NONE","isAssigned":true,"metric":-1}]),
+        ] {
+            assert!(validate_metric_interfaces(&ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            json!([{"devId":"wan1","type":"WAN","isAssigned":true,"metric":-1}]),
+            json!([{"devId":"wan1","type":"WAN","isAssigned":true,"metric":2000000000}]),
+            json!([{"devId":"wan1","type":"WAN","isAssigned":true,"metric":"abc"}]),
+            json!([{"devId":"wan1","type":"WAN","isAssigned":true,"metric":1.5}]),
+            json!([{"devId":"wan1","isAssigned":true,"gateway6":"fe80::1","metric":-1}]),
+        ] {
+            let err = validate_metric_interfaces(&bad).unwrap_err();
+            assert!(err.contains("interface wan1 metric"), "{err}");
+        }
+        assert!(validate_metric_static_routes(
+            &json!([{"destination":"0.0.0.0/0","metric":"100"}])
+        )
+        .is_ok());
+        assert!(validate_metric_static_routes(
+            &json!([{"destination":"0.0.0.0/0","metric":-1,"pending":true}])
+        )
+        .is_ok());
+        let err = validate_metric_static_routes(
+            &json!([{"destination":"0.0.0.0/0","metric":2000000000}]),
+        )
+        .unwrap_err();
+        assert!(err.contains("static route 0.0.0.0/0 metric"), "{err}");
+    }
 
     #[test]
     fn gateway6_pairing_rules() {

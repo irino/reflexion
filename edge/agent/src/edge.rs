@@ -12,12 +12,21 @@
 //!
 //! - `vpp_cli`: VPP CLI commands, in application order. Only
 //!   dataplane constructs live here (interfaces, tunnels, NAT,
-//!   ACLs). Routes are *never* programmed into VPP by the agent.
+//!   ACLs).
+//! - `default_routes`: the typed WAN default-route
+//!   candidates ([`crate::defaultroute`]). Non-default
+//!   routes are never programmed into VPP by the agent;
+//!   default candidates are the one exception, rendered
+//!   by the applier into each plane's forwarding FIB so
+//!   plain DIA follows the original's gateway/metric
+//!   policy without taking the host management route
+//!   (finding F60).
 //! - `frr_config`: the routing daemon's configuration text.
-//!   Static routes and OSPF/BGP live here; they reach the VPP
-//!   FIB through the kernel FIB and linux-cp, exactly as FRR's
-//!   routes did on the original flexiEdge through VPPSB
-//!   tap-inject (see `phase5-frr-vpp-sync-findings.md`).
+//!   Non-default static routes and OSPF/BGP live here; they
+//!   reach the VPP FIB through the kernel FIB and linux-cp,
+//!   exactly as FRR's routes did on the original flexiEdge
+//!   through VPPSB tap-inject (see
+//!   `phase5-frr-vpp-sync-findings.md`).
 //! - `vpp_api`: operations the original agent performs
 //!   through the VPP binary API rather than the CLI — the
 //!   ACL plugin and NAT44 — in a deterministic textual form
@@ -273,6 +282,10 @@ pub struct LinkMonitorDef {
 /// `WAN_MONITORING_THRESHOLD` globals (20 probes, 12 to
 /// flip).
 pub const LINK_MONITOR_DEFAULT_TARGETS: [&str; 2] = ["1.1.1.1", "8.8.8.8"];
+/// Built-in IPv6 link-monitor targets (F60): the same
+/// two anycast operators as the IPv4 defaults.
+pub const LINK_MONITOR_DEFAULT_TARGETS6: [&str; 2] =
+    ["2606:4700:4700::1111", "2001:4860:4860::8888"];
 /// The built-in per-probe timeout, milliseconds.
 pub const LINK_MONITOR_DEFAULT_TIMEOUT_MS: u64 = 1000;
 /// The built-in sliding-window size, in probes.
@@ -476,6 +489,22 @@ pub struct EdgePlan {
     /// `stat_interfaces`.
     #[serde(default)]
     pub physical_interfaces: Vec<PlanInterface>,
+    /// WAN default-route candidates (finding F60): the
+    /// plain-DIA fallback set, derived from static WAN
+    /// gateways, DHCP/RA/NM learning designations and
+    /// operator default routes, competing by metric.
+    /// Converged by the real target into the forwarding
+    /// FIB of the plan's data plane; the host management
+    /// default route is never part of this set.
+    #[serde(default)]
+    pub default_routes: Vec<crate::defaultroute::DefaultRouteCandidate>,
+    /// Ingress interfaces whose forwarded traffic the
+    /// kernel forwarding table serves (LAN interfaces
+    /// and tunnel routing devices, kernel names). Empty
+    /// on VPP/cradle plans, whose FIB needs no ingress
+    /// rule.
+    #[serde(default)]
+    pub forwarding_interfaces: Vec<String>,
     /// Notes for the operator / applier.
     pub notes: Vec<String>,
 }
@@ -602,11 +631,27 @@ struct Iface {
     ml_link_v4: bool,
     /// The canonical `gateway6` next hop (F57 stage 2),
     /// when the request carried one and this interface
-    /// renders it (not a switch member / kernel-owned /
-    /// loopback, which note and skip it). Drives the
-    /// `#v6` multilink link and the derived `::/0`
-    /// static route.
+    /// renders it (not a switch member / loopback, which
+    /// note and skip it). Drives the `#v6` multilink link
+    /// and the IPv6 default-route candidate (F60).
     gateway6: Option<String>,
+    /// The static IPv4 WAN gateway, when the request
+    /// carried one: the IPv4 default-route candidate's
+    /// next hop (F60) and the multilink link's via.
+    gateway: Option<String>,
+    /// The shared WAN metric (`metric`, auto-assigned by
+    /// the backend in 100 steps): both families'
+    /// default-route candidate metric. Absent at this
+    /// boundary reads as 100, noted in `finish`.
+    metric: Option<u32>,
+    /// Whether the interface acquires its IPv4 address
+    /// (and gateway) by DHCP: a learned default-route
+    /// candidate instead of a static one.
+    dhcp: bool,
+    /// Whether this interface is a switch-bridge member
+    /// (its address lives on the BVI): no default-route
+    /// candidate renders for it, noted in `finish`.
+    switch_member: bool,
     /// Whether the device is owned by the kernel, not by
     /// VPP (LTE/WiFi under the kernel-delegation policy,
     /// AG-08): it is addressed through host `ip` commands
@@ -957,14 +1002,21 @@ struct StaticRoute {
     /// translated (F15).
     tunnel_ref: Option<String>,
     remove: bool,
-    /// Derived from an interface's `gateway6` (the
-    /// `::/0` default, F57 stage 2), not an operator
-    /// `add-route`: its interface binding is definitional
-    /// (never rebound by `bind_static_routes`, so a
-    /// link-local gateway stays on its own interface),
-    /// and an operator `::/0` route in the same set
-    /// replaces it (see `finish`).
-    gateway6_default: bool,
+    /// The route's metric (`metric`, absent = 0): kept
+    /// for the routing-daemon rendering of non-default
+    /// routes and as the candidate metric when the route
+    /// is a default route (F60). Before F60 it was
+    /// dropped at this boundary.
+    metric: u32,
+    /// The device the route named (`dev_id`), when any:
+    /// the operator candidate's identity and monitor
+    /// attachment key.
+    dev_id: Option<String>,
+    /// Link-monitor attachment from the route's
+    /// `monitorInternet`, for a default route.
+    monitor_id: Option<String>,
+    /// Whether `monitorInternet` attaches monitoring.
+    monitored: bool,
 }
 
 /// The tunnel number a tunnel-device reference names
@@ -1518,38 +1570,12 @@ impl Translator {
                     ml_labels.join(",")
                 ));
             }
-            // The v6 default route: one derived `::/0`
-            // static per gateway6 interface, bound to
-            // the interface's host name (the linux-cp
-            // pair on VPP planes, the real name on
-            // kernel-family planes), through the same
-            // static-route machinery an operator
-            // `add-route` uses -- FRR `ipv6 route` or
-            // the zebra-rs ipv6 static list. Unlike the
-            // IPv4 gateway, which renders no default
-            // (the operator route / DHCP owns it, and
-            // existing sets must stay byte-identical),
-            // gateway6 is a new field whose default is
-            // part of its design: without it a
-            // by-destination IPv6 rule falls back to a
-            // default that does not exist. Two gateway6
-            // WANs render two defaults (ECMP in FRR, one
-            // grouped entry in zebra-rs); an operator
-            // `::/0` in the same set replaces the
-            // derived ones (see `finish`).
-            let route = StaticRoute {
-                prefix: "::/0".to_string(),
-                via: gateway6.clone(),
-                host: Some(host_name.clone()),
-                tunnel_ref: None,
-                remove: false,
-                gateway6_default: true,
-            };
-            if self.plane == ControlPlane::ZebraRs {
-                self.zebra_static.push(route);
-            } else {
-                self.frr_routes.push(route);
-            }
+            // The IPv6 default route is a candidate
+            // derived in `finish` from this gateway6 and
+            // the shared WAN metric (F60), competing with
+            // operator and learned candidates instead of
+            // rendering as an FRR/zebra static that a
+            // host RA route could shadow (tranche 24).
         }
         let iface_type = params
             .get("type")
@@ -1585,6 +1611,10 @@ impl Translator {
             ml_labels,
             ml_link_v4,
             gateway6,
+            gateway: gateway.map(str::to_string),
+            metric: interface_metric(params, dev_id)?,
+            dhcp,
+            switch_member: member_of.is_some(),
             kernel_owned: false,
             nm_managed: false,
             edge_loopback: false,
@@ -1741,6 +1771,10 @@ impl Translator {
             ml_labels: Vec::new(),
             ml_link_v4: false,
             gateway6: None,
+            gateway: None,
+            metric: None,
+            dhcp: false,
+            switch_member: false,
             kernel_owned: false,
             nm_managed: false,
             edge_loopback: true,
@@ -1794,18 +1828,25 @@ impl Translator {
                 ml_labels.join(",")
             ));
         }
-        if let Some(gateway6) = gateway6_of(params, dev_id)? {
+        let gateway6 = gateway6_of(params, dev_id)?;
+        if let Some(gateway6) = &gateway6 {
             // The kernel-owned form's addressing belongs
-            // to the host / NetworkManager (AG-08/AG-11);
-            // neither the `#v6` multilink link nor the
-            // derived `::/0` default renders for it, on
-            // any data plane. Named, never silent: the
-            // patch-178 audit still names an IPv6 rule
-            // these labels cannot steer.
+            // to the host / NetworkManager (AG-08/AG-11),
+            // so no `#v6` multilink link renders; the
+            // IPv6 default-route candidate does (F60:
+            // plain DIA parity for LTE/WiFi WANs), bound
+            // to the kernel device. Named, never silent:
+            // the patch-178 audit still names an IPv6
+            // rule these labels cannot steer.
             self.notes.push(format!(
-                "add-interface {dev_id}: gateway6 {gateway6} is not generated for a kernel-owned interface (its addressing is host/NetworkManager-owned; no IPv6 multilink link or default route renders)"
+                "add-interface {dev_id}: gateway6 {gateway6} renders a default-route candidate on the kernel-owned interface; no IPv6 multilink link renders (its addressing is host/NetworkManager-owned)"
             ));
         }
+        let gateway = params
+            .get("gateway")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
         let dhcp = params.get("dhcp").and_then(bool_value) == Some(true);
         // F47 same-class audit: the kernel-owned form
         // ignored the saved MTU too.
@@ -1913,7 +1954,11 @@ impl Translator {
             resolved_name: name.clone(),
             ml_labels: Vec::new(),
             ml_link_v4: false,
-            gateway6: None,
+            gateway6,
+            gateway,
+            metric: interface_metric(params, dev_id)?,
+            dhcp,
+            switch_member: false,
             kernel_owned: true,
             nm_managed,
             edge_loopback: false,
@@ -2161,9 +2206,31 @@ impl Translator {
         }
         properties.push(NmProperty::new("ipv4.method", "auto"));
         properties.push(NmProperty::new("ipv6.method", "auto"));
-        let metric = metric.and_then(u64_value);
-        if let Some(metric) = metric.filter(|metric| *metric > 0) {
+        // The shared WAN metric is both families'
+        // route metric (F60), so the learned NM default
+        // competes in the same order the candidate set
+        // renders. IPv6 route-metric 0 is forced to
+        // 1024 by the kernel, so 0 renders only for
+        // IPv4.
+        let metric = match metric {
+            Some(value) if !value.is_null() => {
+                let raw = u64_value(value).ok_or_else(|| {
+                    EdgeError::Invalid(format!(
+                        "add-interface {dev_id}: metric {value} is not a non-negative integer"
+                    ))
+                })?;
+                Some(
+                    crate::defaultroute::validate_metric(raw, &format!("add-interface {dev_id}"))
+                        .map_err(EdgeError::Invalid)?,
+                )
+            }
+            _ => None,
+        };
+        if let Some(metric) = metric {
             properties.push(NmProperty::new("ipv4.route-metric", metric.to_string()));
+            if metric > 0 {
+                properties.push(NmProperty::new("ipv6.route-metric", metric.to_string()));
+            }
         }
         self.upsert_nm_connection(NmConnection {
             name: connection_name(dev_id, NmKind::Gsm),
@@ -2506,7 +2573,7 @@ impl Translator {
                 "add-route {addr} has neither a gateway nor an interface"
             )));
         }
-        if via.is_empty() {
+        if via.is_empty() && crate::defaultroute::default_family(addr).is_none() {
             self.notes.push(format!(
                 "add-route {addr}: interface-only static routes have no zebra-rs YAML form yet; skipped"
             ));
@@ -2520,13 +2587,21 @@ impl Translator {
         {
             self.zebra_redistribute_ospf("static");
         }
+        let (monitored, monitor_id) = monitor_attachment(params);
         self.zebra_static.push(StaticRoute {
             prefix: addr.to_string(),
             via: via.to_string(),
             host,
             tunnel_ref,
             remove: false,
-            gateway6_default: false,
+            metric: route_metric(params, addr)?,
+            dev_id: params
+                .get("dev_id")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string),
+            monitor_id,
+            monitored,
         });
         self.note_route_monitor(params, addr, remove);
         Ok(())
@@ -2558,13 +2633,21 @@ impl Translator {
         {
             self.redistribute_static = true;
         }
+        let (monitored, monitor_id) = monitor_attachment(params);
         self.frr_routes.push(StaticRoute {
             prefix: addr.to_string(),
             via: via.to_string(),
             host,
             tunnel_ref,
             remove,
-            gateway6_default: false,
+            metric: route_metric(params, addr)?,
+            dev_id: params
+                .get("dev_id")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string),
+            monitor_id,
+            monitored,
         });
         self.note_route_monitor(params, addr, remove);
         Ok(())
@@ -2743,6 +2826,10 @@ impl Translator {
             ml_labels: Vec::new(),
             ml_link_v4: false,
             gateway6: None,
+            gateway: None,
+            metric: None,
+            dhcp: false,
+            switch_member: false,
             kernel_owned: false,
             nm_managed: false,
             edge_loopback: false,
@@ -5372,7 +5459,10 @@ impl Translator {
                         host: Some(LAN_NAT_DUMMY.to_string()),
                         tunnel_ref: None,
                         remove: false,
-                        gateway6_default: false,
+                        metric: 0,
+                        dev_id: None,
+                        monitor_id: None,
+                        monitored: false,
                     });
                 }
             }
@@ -7350,8 +7440,17 @@ impl Translator {
                     out.push("        nexthop:".to_string());
                     for route in routes.iter().filter(|route| route.prefix == prefix) {
                         out.push(format!("        - address: {}", route.via));
-                        if let Some(host) = &route.host {
-                            out.push(format!("          interface: {host}"));
+                        // No interface leaf: the pinned
+                        // zebra-rs static model rejects it
+                        // (`unknown key interface`, F60
+                        // probe); zebra resolves the
+                        // egress from its FIB. The saved
+                        // metric rides the nexthop (the
+                        // model's per-nexthop metric,
+                        // measured to install as the
+                        // kernel route metric).
+                        if route.metric != 0 {
+                            out.push(format!("          metric: {}", route.metric));
                         }
                     }
                 }
@@ -7505,13 +7604,7 @@ impl Translator {
                 }
                 route.host = Some(tunnel.routing_host.clone());
             }
-            if route.via.is_empty() || route.gateway6_default {
-                // A gateway6-derived default's binding is
-                // definitional: the gateway belongs to
-                // its own interface even when another
-                // interface's connected subnet contains
-                // it (and a link-local gateway is in no
-                // connected subnet at all).
+            if route.via.is_empty() {
                 continue;
             }
             let Ok(via) = route.via.parse::<std::net::IpAddr>() else {
@@ -7650,50 +7743,342 @@ impl Translator {
         self.notes.extend(notes);
     }
 
-    fn finish(mut self) -> Result<EdgePlan, EdgeError> {
-        // An operator `::/0` route in the set is the
-        // authority for the IPv6 default (the IPv4
-        // posture): the gateway6-derived defaults leave
-        // rather than duplicate or fight it, noted once.
-        // Without one, identical derived defaults (the
-        // same gateway6 named twice) deduplicate.
-        let operator_default6 = self
-            .frr_routes
+    /// Derives the default-route candidate set (F60)
+    /// from the bound static routes and the interface
+    /// table, removing operator default routes from the
+    /// routing-daemon lists: defaults compete as
+    /// candidates by metric on every plane, so an
+    /// operator `::/0` no longer suppresses the
+    /// gateway6 candidates (the tranche-24 posture) and
+    /// a WAN gateway finally derives the IPv4 default
+    /// the original's netplan rendering always made.
+    /// Returns the candidates and the kernel forwarding
+    /// ingress interfaces.
+    fn derive_default_routes(
+        &mut self,
+    ) -> Result<(Vec<crate::defaultroute::DefaultRouteCandidate>, Vec<String>), EdgeError> {
+        use crate::defaultroute::{
+            default_family, DefaultRouteCandidate, DefaultRouteFamily, DefaultRouteOrigin,
+        };
+        let mut candidates: Vec<DefaultRouteCandidate> = Vec::new();
+        let mut push = |candidate: DefaultRouteCandidate, notes: &mut Vec<String>| {
+            if let Some(existing) = candidates
+                .iter_mut()
+                .find(|seen| seen.key() == candidate.key())
+            {
+                if existing.metric != candidate.metric
+                    || existing.monitored != candidate.monitored
+                    || existing.monitor_id != candidate.monitor_id
+                {
+                    notes.push(format!(
+                        "default-route candidate {} is configured twice with different metric/monitor settings; keeping metric {}",
+                        candidate.key(),
+                        existing.metric.min(candidate.metric)
+                    ));
+                    existing.metric = existing.metric.min(candidate.metric);
+                    existing.monitored |= candidate.monitored;
+                    if existing.monitor_id.is_none() {
+                        existing.monitor_id = candidate.monitor_id;
+                    }
+                }
+                return;
+            }
+            candidates.push(candidate);
+        };
+        let mut notes: Vec<String> = Vec::new();
+        // Operator default routes, bound by
+        // `bind_static_routes` above.
+        let mut operator: Vec<StaticRoute> = Vec::new();
+        for routes in [&mut self.frr_routes, &mut self.zebra_static] {
+            let mut kept = Vec::new();
+            for route in routes.drain(..) {
+                if default_family(&route.prefix).is_some() {
+                    if !route.remove {
+                        operator.push(route);
+                    }
+                } else {
+                    kept.push(route);
+                }
+            }
+            *routes = kept;
+        }
+        for route in operator {
+            let family = default_family(&route.prefix).expect("checked above");
+            let (interface, host_interface, dev_id) = match &route.host {
+                Some(host) => {
+                    if let Some(iface) = self.ifaces.iter().find(|iface| &iface.host_name == host) {
+                        (
+                            iface.resolved_name.clone(),
+                            Some(iface.host_name.clone()),
+                            route.dev_id.clone().unwrap_or_else(|| iface.dev_id.clone()),
+                        )
+                    } else if let Some(tunnel) = self
+                        .tunnels
+                        .iter()
+                        .find(|tunnel| &tunnel.routing_host == host)
+                    {
+                        let interface = if self.dataplane.uses_vpp() {
+                            tunnel.loop0.clone()
+                        } else {
+                            tunnel.routing_host.clone()
+                        };
+                        (
+                            interface,
+                            Some(tunnel.routing_host.clone()),
+                            route
+                                .dev_id
+                                .clone()
+                                .unwrap_or_else(|| tunnel.routing_host.clone()),
+                        )
+                    } else {
+                        (
+                            host.clone(),
+                            Some(host.clone()),
+                            route.dev_id.clone().unwrap_or_default(),
+                        )
+                    }
+                }
+                None => (
+                    String::new(),
+                    None,
+                    route.dev_id.clone().unwrap_or_default(),
+                ),
+            };
+            push(
+                DefaultRouteCandidate {
+                    family,
+                    origin: DefaultRouteOrigin::Operator,
+                    dev_id,
+                    nexthop: if !route.via.is_empty() {
+                        Some(route.via.clone())
+                    } else if family == DefaultRouteFamily::Ipv4 {
+                        // Tunnel-bound default without a
+                        // via: the peer end of the routing
+                        // loopback /31 is the nexthop.
+                        self.tunnels
+                            .iter()
+                            .find(|tunnel| {
+                                tunnel.loop0 == interface || tunnel.routing_host == interface
+                            })
+                            .and_then(|tunnel| {
+                                tunnel
+                                    .loop0_addr
+                                    .split('/')
+                                    .next()
+                                    .and_then(|addr| addr.parse::<std::net::Ipv4Addr>().ok())
+                                    .map(|addr| {
+                                        std::net::Ipv4Addr::from(u32::from(addr) ^ 1).to_string()
+                                    })
+                            })
+                    } else {
+                        None
+                    },
+                    interface,
+                    host_interface,
+                    metric: route.metric,
+                    monitor_id: route.monitor_id.clone(),
+                    monitored: route.monitored,
+                },
+                &mut notes,
+            );
+        }
+        // WAN interface candidates.
+        for iface in &self.ifaces {
+            if iface.iface_type != "WAN" || iface.edge_loopback {
+                continue;
+            }
+            if iface.switch_member {
+                if iface.gateway.is_some() || iface.gateway6.is_some() || iface.dhcp {
+                    notes.push(format!(
+                        "add-interface {}: WAN gateway on a switch member renders no default-route candidate — the bridge rendering carries the address on the BVI (F60)",
+                        iface.dev_id
+                    ));
+                }
+                continue;
+            }
+            let monitor = self
+                .monitored_links
+                .iter()
+                .find(|link| link.dev_id == iface.dev_id);
+            let monitored = monitor.is_some();
+            let monitor_id = monitor.and_then(|link| link.monitor_id.clone());
+            let derives_candidate = iface.dhcp
+                || iface.gateway.is_some()
+                || iface.gateway6.is_some()
+                || iface.addr6_cidr.is_some();
+            let metric = match iface.metric {
+                Some(metric) => metric,
+                None => {
+                    if derives_candidate {
+                        notes.push(format!(
+                            "add-interface {}: no WAN metric in the set; default-route candidates use metric 100 (the backend auto-assigns 100 steps)",
+                            iface.dev_id
+                        ));
+                    }
+                    100
+                }
+            };
+            let host_interface = Some(iface.host_name.clone());
+            let wan_candidate = |family, origin, nexthop| DefaultRouteCandidate {
+                family,
+                origin,
+                dev_id: iface.dev_id.clone(),
+                nexthop,
+                interface: iface.resolved_name.clone(),
+                host_interface: host_interface.clone(),
+                metric,
+                monitor_id: monitor_id.clone(),
+                monitored,
+            };
+            if iface.dhcp {
+                if iface.gateway.is_some() {
+                    notes.push(format!(
+                        "add-interface {}: DHCP WAN also carries a static gateway; the learned DHCP gateway is the default-route candidate and the static value is ignored",
+                        iface.dev_id
+                    ));
+                }
+                let origin = if iface.nm_managed {
+                    DefaultRouteOrigin::NetworkManager
+                } else {
+                    DefaultRouteOrigin::Dhcp
+                };
+                push(
+                    wan_candidate(DefaultRouteFamily::Ipv4, origin, None),
+                    &mut notes,
+                );
+            } else if let Some(gateway) = &iface.gateway {
+                push(
+                    wan_candidate(
+                        DefaultRouteFamily::Ipv4,
+                        DefaultRouteOrigin::StaticWan,
+                        Some(gateway.clone()),
+                    ),
+                    &mut notes,
+                );
+            }
+            if let Some(gateway6) = &iface.gateway6 {
+                push(
+                    wan_candidate(
+                        DefaultRouteFamily::Ipv6,
+                        DefaultRouteOrigin::StaticWan,
+                        Some(gateway6.clone()),
+                    ),
+                    &mut notes,
+                );
+            } else if iface.addr6_cidr.is_some() || iface.dhcp {
+                // RA/DHCPv6 learning is designated only
+                // where the WAN carries IPv6 addressing
+                // intent; a gateway6 WAN never also takes
+                // its RA default as a candidate.
+                let origin = if iface.nm_managed {
+                    DefaultRouteOrigin::NetworkManager
+                } else {
+                    DefaultRouteOrigin::Ra
+                };
+                push(
+                    wan_candidate(DefaultRouteFamily::Ipv6, origin, None),
+                    &mut notes,
+                );
+            }
+        }
+        candidates.sort_by_key(|candidate| (candidate.family, candidate.metric, candidate.key()));
+        let has_wan = self
+            .ifaces
             .iter()
-            .chain(self.zebra_static.iter())
-            .any(|route| route.prefix == "::/0" && !route.gateway6_default && !route.remove);
-        if operator_default6 {
-            let derived = self
+            .any(|iface| iface.iface_type == "WAN" && !iface.edge_loopback);
+        if has_wan
+            && !candidates
+                .iter()
+                .any(|candidate| candidate.family == DefaultRouteFamily::Ipv4)
+        {
+            notes.push(
+                "no IPv4 default-route candidate in this set (no WAN gateway, DHCP WAN or operator 0.0.0.0/0); plain DIA fallback has no IPv4 default"
+                    .to_string(),
+            );
+        }
+        let wants_v6 = self.ifaces.iter().any(|iface| {
+            iface.iface_type == "WAN" && (iface.addr6_cidr.is_some() || iface.gateway6.is_some())
+        });
+        if wants_v6
+            && !candidates
+                .iter()
+                .any(|candidate| candidate.family == DefaultRouteFamily::Ipv6)
+        {
+            notes.push(
+                "no IPv6 default-route candidate in this set (no gateway6, RA-designated WAN or operator ::/0); plain DIA fallback has no IPv6 default"
+                    .to_string(),
+            );
+        }
+        self.notes.extend(notes);
+        let forwarding_interfaces = if self.dataplane == DataPlane::Kernel {
+            let mut ingress: Vec<String> = Vec::new();
+            for iface in &self.ifaces {
+                if iface.iface_type.eq_ignore_ascii_case("LAN") && !iface.edge_loopback {
+                    ingress.push(iface.resolved_name.clone());
+                }
+            }
+            for tunnel in &self.tunnels {
+                ingress.push(tunnel.routing_host.clone());
+            }
+            ingress.sort();
+            ingress.dedup();
+            ingress
+        } else {
+            Vec::new()
+        };
+        // Tunnel-default recursion preflight (F60): a
+        // default candidate egressing a tunnel must not
+        // capture the tunnel's own outer endpoint. The
+        // endpoint needs a covering connected subnet or
+        // a non-default static route; otherwise the
+        // outer packet recurses into the tunnel.
+        for tunnel in &self.tunnels {
+            let tunnel_default = candidates.iter().any(|candidate| {
+                candidate.origin == DefaultRouteOrigin::Operator
+                    && (candidate.interface == tunnel.loop0
+                        || candidate.interface == tunnel.routing_host)
+            });
+            if !tunnel_default {
+                continue;
+            }
+            let endpoint = tunnel
+                .gre_delete
+                .as_ref()
+                .map(|(_, dst)| dst.clone())
+                .or_else(|| tunnel.vxlan_delete.as_ref().map(|(_, dst, _)| dst.clone()))
+                .or_else(|| tunnel.kernel_sa.as_ref().map(|(_, dst, _, _)| dst.clone()));
+            let Some(endpoint) = endpoint else { continue };
+            let Ok(endpoint_addr) = endpoint.parse::<std::net::IpAddr>() else {
+                continue;
+            };
+            let connected = self.ifaces.iter().any(|iface| {
+                [&iface.addr_cidr, &iface.addr6_cidr]
+                    .into_iter()
+                    .flatten()
+                    .any(|cidr| cidr_contains(cidr, endpoint_addr))
+            });
+            let covered = self
                 .frr_routes
                 .iter()
                 .chain(self.zebra_static.iter())
-                .filter(|route| route.gateway6_default)
-                .count();
-            if derived > 0 {
-                self.frr_routes.retain(|route| !route.gateway6_default);
-                self.zebra_static.retain(|route| !route.gateway6_default);
-                self.notes.push(format!(
-                    "gateway6: {derived} derived ::/0 default route(s) not rendered — the set carries an operator ::/0 route, which owns the IPv6 default"
-                ));
-            }
-        } else {
-            let mut seen: Vec<(String, Option<String>)> = Vec::new();
-            for routes in [&mut self.frr_routes, &mut self.zebra_static] {
-                routes.retain(|route| {
-                    if !route.gateway6_default {
-                        return true;
-                    }
-                    let key = (route.via.clone(), route.host.clone());
-                    if seen.contains(&key) {
-                        false
-                    } else {
-                        seen.push(key);
-                        true
-                    }
+                .any(|route| {
+                    !route.remove
+                        && default_family(&route.prefix).is_none()
+                        && cidr_contains(&route.prefix, endpoint_addr)
                 });
+            if !connected && !covered {
+                return Err(EdgeError::Invalid(format!(
+                    "add-route default via tunnel {}: outer endpoint {endpoint} has no covering connected subnet or non-default static route; the tunnel default would recurse — add a host route for {endpoint} via the WAN gateway",
+                    tunnel.routing_host
+                )));
             }
         }
+        Ok((candidates, forwarding_interfaces))
+    }
+
+    fn finish(mut self) -> Result<EdgePlan, EdgeError> {
         self.bind_static_routes()?;
+        let (default_routes, forwarding_interfaces) = self.derive_default_routes()?;
         self.note_unsteerable_multilink_rules();
         // Application identification (ED-11) renders
         // here, with the set's QoS state complete (the
@@ -8381,6 +8766,8 @@ impl Translator {
                 stat_interfaces,
                 nm_connections,
                 physical_interfaces,
+                default_routes: default_routes.clone(),
+                forwarding_interfaces: forwarding_interfaces.clone(),
                 notes,
             });
         }
@@ -8471,6 +8858,26 @@ impl Translator {
             frr_config.push("!".to_string());
         }
         for route in &self.frr_routes {
+            // FRR statics have no metric field (probed:
+            // the trailing number is distance 1..=255).
+            // A saved metric therefore renders as the
+            // distance rank of its metric within the
+            // same prefix, preserving selection order
+            // and ECMP among equal metrics; a lone route
+            // keeps distance 1 (no suffix).
+            let mut metrics: Vec<u32> = self
+                .frr_routes
+                .iter()
+                .filter(|seen| seen.prefix == route.prefix)
+                .map(|seen| seen.metric)
+                .collect();
+            metrics.sort_unstable();
+            metrics.dedup();
+            let distance = metrics
+                .iter()
+                .position(|metric| *metric == route.metric)
+                .map(|rank| rank + 1)
+                .unwrap_or(1);
             // FRR's static syntax is per family: `ip
             // route` for IPv4, `ipv6 route` for IPv6 (a
             // v6 prefix on the `ip route` form is not a
@@ -8490,6 +8897,9 @@ impl Translator {
             }
             if let Some(host) = &route.host {
                 line.push_str(&format!(" {host}"));
+            }
+            if metrics.len() > 1 {
+                line.push_str(&format!(" {}", distance.min(255)));
             }
             frr_config.push(line);
         }
@@ -8517,6 +8927,8 @@ impl Translator {
             stat_interfaces,
             nm_connections,
             physical_interfaces,
+            default_routes,
+            forwarding_interfaces,
             notes,
         })
     }
@@ -9406,6 +9818,63 @@ fn gateway6_of(params: &Value, dev_id: &str) -> Result<Option<String>, EdgeError
         )));
     }
     Ok(Some(gateway6.to_string()))
+}
+
+/// The shared WAN metric of an `add-interface` request
+/// (F60): absent/null/empty is `None` (the candidate
+/// derivation defaults it, noted); a present value must
+/// be a non-negative integer below the link-monitor
+/// watermark in any producer form (number, integral
+/// float, numeric string — the F37 forms).
+fn interface_metric(params: &Value, dev_id: &str) -> Result<Option<u32>, EdgeError> {
+    let Some(raw) = params.get("metric") else {
+        return Ok(None);
+    };
+    if raw.is_null() || raw.as_str().is_some_and(|text| text.trim().is_empty()) {
+        return Ok(None);
+    }
+    let value = u64_value(raw).ok_or_else(|| {
+        EdgeError::Invalid(format!(
+            "add-interface {dev_id}: metric {raw} is not a non-negative integer"
+        ))
+    })?;
+    crate::defaultroute::validate_metric(value, &format!("add-interface {dev_id}"))
+        .map(Some)
+        .map_err(EdgeError::Invalid)
+}
+
+/// The metric of an `add-route` request (F60): absent
+/// reads as 0, the operator-route default that normally
+/// wins against WAN candidates; a present value is
+/// validated like an interface metric.
+fn route_metric(params: &Value, addr: &str) -> Result<u32, EdgeError> {
+    let Some(raw) = params.get("metric") else {
+        return Ok(0);
+    };
+    if raw.is_null() || raw.as_str().is_some_and(|text| text.trim().is_empty()) {
+        return Ok(0);
+    }
+    let value = u64_value(raw).ok_or_else(|| {
+        EdgeError::Invalid(format!(
+            "add-route {addr}: metric {raw} is not a non-negative integer"
+        ))
+    })?;
+    crate::defaultroute::validate_metric(value, &format!("add-route {addr}"))
+        .map_err(EdgeError::Invalid)
+}
+
+/// The `monitorInternet` attachment of a request:
+/// `(monitored, monitor_id)` — absent/null is
+/// unmonitored, an empty or non-string value attaches
+/// the built-in defaults, a non-empty string names a
+/// definition. The same reading `note_monitor_attachment`
+/// applies to interfaces.
+fn monitor_attachment(params: &Value) -> (bool, Option<String>) {
+    match params.get("monitorInternet") {
+        None | Some(Value::Null) => (false, None),
+        Some(Value::String(id)) if !id.is_empty() => (true, Some(id.clone())),
+        Some(_) => (true, None),
+    }
 }
 
 /// The path labels an interface or a tunnel loopback
@@ -10558,7 +11027,18 @@ mod tests {
                 "!",
             ]
         );
-        assert_eq!(plan.notes.len(), 1);
+        // start-router, plus the plain-DIA fallback
+        // disclosure: the WAN carries no gateway, so
+        // no IPv4 default-route candidate derives (F60).
+        assert_eq!(plan.notes.len(), 2);
+        assert!(
+            plan.notes
+                .iter()
+                .any(|note| note.contains("no IPv4 default-route candidate")),
+            "{:?}",
+            plan.notes
+        );
+        assert!(plan.default_routes.is_empty());
     }
 
     #[test]
@@ -11588,7 +12068,6 @@ mod tests {
                 "      - prefix: 10.20.0.0/16",
                 "        nexthop:",
                 "        - address: 203.0.113.1",
-                "          interface: vpp0",
                 "  ospf:",
                 "    redistribute:",
                 "      static: {}",
@@ -11601,8 +12080,9 @@ mod tests {
                 "        cost: 10",
             ]
         );
-        // start-router plus the unmapped OSPF priority.
-        assert_eq!(plan.notes.len(), 2);
+        // start-router, the unmapped OSPF priority,
+        // and the no-IPv4-candidate disclosure (F60).
+        assert_eq!(plan.notes.len(), 3);
     }
 
     #[test]
@@ -13448,37 +13928,70 @@ mod tests {
                 "{plane:?}: {:?}",
                 plan.notes
             );
-            // The derived ::/0 defaults, bound to each
-            // interface's host name (linux-cp pair on VPP
-            // planes, the resolved name on kernel-family
-            // planes -- here the same names map).
-            let host = |vpp: &str, kernel: &str| {
+            // The derived defaults are candidates now
+            // (F60), not FRR statics: both families, both
+            // WANs, bound to the forwarding interface
+            // (VPP name on VPP planes, resolved name on
+            // kernel-family planes) with the host name
+            // beside it, and no default route in the
+            // routing-daemon configuration at all.
+            assert!(
+                !plan
+                    .frr_config
+                    .iter()
+                    .any(|line| line.contains("route ::/0") || line.contains("route 0.0.0.0/0")),
+                "{plane:?}: {:?}",
+                plan.frr_config
+            );
+            let candidates: Vec<String> = plan
+                .default_routes
+                .iter()
+                .map(|candidate| {
+                    format!(
+                        "{} {} via {} if {} host {} metric {}",
+                        candidate.family.token(),
+                        candidate.origin.token(),
+                        candidate.nexthop.as_deref().unwrap_or("-"),
+                        candidate.interface,
+                        candidate.host_interface.as_deref().unwrap_or("-"),
+                        candidate.metric
+                    )
+                })
+                .collect();
+            let host_if = |vpp: &'static str, kernel: &'static str| -> &'static str {
                 if plane.uses_vpp() {
-                    vpp.to_string()
+                    vpp
                 } else {
-                    kernel.to_string()
+                    kernel
                 }
             };
-            assert!(
-                plan.frr_config.contains(&format!(
-                    "ipv6 route ::/0 2001:db8:1::1 {}",
-                    host("vpp0", "GigabitEthernet0/8/0")
-                )),
-                "{plane:?}: {:?}",
-                plan.frr_config
-            );
-            assert!(
-                plan.frr_config.contains(&format!(
-                    "ipv6 route ::/0 fe80::1 {}",
-                    host("vpp1", "GigabitEthernet0/9/0")
-                )),
-                "{plane:?}: {:?}",
-                plan.frr_config
+            assert_eq!(
+                candidates,
+                vec![
+                    format!(
+                        "ipv4 static-wan via 192.168.1.1 if GigabitEthernet0/8/0 host {} metric 100",
+                        host_if("vpp0", "GigabitEthernet0/8/0")
+                    ),
+                    format!(
+                        "ipv4 static-wan via 198.51.100.1 if GigabitEthernet0/9/0 host {} metric 100",
+                        host_if("vpp1", "GigabitEthernet0/9/0")
+                    ),
+                    format!(
+                        "ipv6 static-wan via 2001:db8:1::1 if GigabitEthernet0/8/0 host {} metric 100",
+                        host_if("vpp0", "GigabitEthernet0/8/0")
+                    ),
+                    format!(
+                        "ipv6 static-wan via fe80::1 if GigabitEthernet0/9/0 host {} metric 100",
+                        host_if("vpp1", "GigabitEthernet0/9/0")
+                    ),
+                ],
+                "{plane:?}"
             );
         }
-        // Cradle/zebra-rs: the defaults land in the ipv6
-        // static list, grouped under one ::/0 entry with
-        // both nexthops (the list is keyed by prefix).
+        // Cradle/zebra-rs: the plan document carries no
+        // default entry; the candidates merge into it at
+        // apply time (cradleml), so the translator output
+        // stays candidate-free.
         let plan = translate_with_options(
             &requests,
             &names(),
@@ -13487,13 +14000,13 @@ mod tests {
         )
         .unwrap();
         let yaml = plan.routing_yaml.join("\n");
-        assert_eq!(yaml.matches("- prefix: ::/0").count(), 1, "{yaml}");
-        assert!(yaml.contains("    ipv6:"), "{yaml}");
-        assert!(yaml.contains("- address: 2001:db8:1::1"), "{yaml}");
-        assert!(yaml.contains("- address: fe80::1"), "{yaml}");
-        assert!(yaml.contains("interface: GigabitEthernet0/9/0"), "{yaml}");
-        // An operator ::/0 owns the default: the derived
-        // routes leave, noted once.
+        assert!(!yaml.contains("- prefix: ::/0"), "{yaml}");
+        assert_eq!(plan.default_routes.len(), 4);
+        // An operator ::/0 no longer suppresses the
+        // gateway6 candidates (F60): it joins the
+        // candidate set at its own metric (absent = 0,
+        // so it wins) and the WAN candidates remain as
+        // backups.
         let mut with_operator = requests.clone();
         with_operator.push(
             json!({"entity": "agent", "message": "add-route", "params": {
@@ -13502,26 +14015,31 @@ mod tests {
         );
         let plan = translate(&with_operator, &names()).unwrap();
         assert!(
-            plan.frr_config
-                .iter()
-                .any(|line| line.starts_with("ipv6 route ::/0 2001:db8:1::254")),
-            "{:?}",
-            plan.frr_config
-        );
-        assert!(
             !plan
                 .frr_config
                 .iter()
-                .any(|line| line.contains("::/0 fe80::1")),
+                .any(|line| line.contains("route ::/0")),
             "{:?}",
             plan.frr_config
         );
-        assert!(
-            plan.notes
-                .iter()
-                .any(|note| note.contains("operator ::/0 route")),
-            "{:?}",
-            plan.notes
+        let v6: Vec<(&str, u32)> = plan
+            .default_routes
+            .iter()
+            .filter(|candidate| candidate.family.is_ipv6())
+            .map(|candidate| {
+                (
+                    candidate.nexthop.as_deref().unwrap_or("-"),
+                    candidate.metric,
+                )
+            })
+            .collect();
+        assert_eq!(
+            v6,
+            vec![
+                ("2001:db8:1::254", 0),
+                ("2001:db8:1::1", 100),
+                ("fe80::1", 100)
+            ]
         );
         // v6-only WAN (no IPv4 gateway/address/DHCP):
         // only the #v6 link renders, and removing the
@@ -15638,8 +16156,10 @@ mod tests {
             .notes
             .iter()
             .any(|note| note.contains("fwvx1 resolves to vpp1")));
-        // zebra-rs rendering carries the resolved binding
-        // as the nexthop interface.
+        // zebra-rs rendering carries the nexthop
+        // address only: the pinned model has no
+        // interface leaf on a static nexthop (F60
+        // probe), so no interface line renders.
         let plan = translate_with_options(
             &kernel_vxlan_route_set("fwvx1"),
             &kernel_names(),
@@ -15650,7 +16170,15 @@ mod tests {
         assert!(
             plan.routing_yaml
                 .iter()
-                .any(|line| line.trim() == "interface: fwvx1"),
+                .any(|line| line.trim() == "- address: 10.100.0.5"),
+            "{:?}",
+            plan.routing_yaml
+        );
+        assert!(
+            !plan
+                .routing_yaml
+                .iter()
+                .any(|line| line.trim().starts_with("interface:")),
             "{:?}",
             plan.routing_yaml
         );

@@ -1234,6 +1234,14 @@ pub async fn update_device(
     if let Some(interfaces) = body.get("interfaces") {
         crate::syncgen::validate_gateway6_interfaces(interfaces)
             .map_err(|message| api_error(StatusCode::BAD_REQUEST, &message))?;
+        crate::syncgen::validate_metric_interfaces(interfaces)
+            .map_err(|message| api_error(StatusCode::BAD_REQUEST, &message))?;
+    }
+    for key in ["staticRoutes", "staticroutes"] {
+        if let Some(routes) = body.get(key) {
+            crate::syncgen::validate_metric_static_routes(routes)
+                .map_err(|message| api_error(StatusCode::BAD_REQUEST, &message))?;
+        }
     }
     // Atomic read-modify-write: merging onto the snapshot
     // above and writing it back whole would resurrect

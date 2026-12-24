@@ -2428,6 +2428,8 @@ pub async fn create_staticroute(
     Json(mut b): Json<Value>,
 ) -> ApiResult<Response> {
     let user = current_user(&s, &h).await?;
+    crate::syncgen::validate_metric_static_routes(&json!([b]))
+        .map_err(|message| api_error(StatusCode::BAD_REQUEST, &message))?;
     if let Some(obj) = b.as_object_mut() {
         obj.entry("id".to_string()).or_insert(json!(auth::new_id()));
     }
@@ -2476,6 +2478,22 @@ pub async fn update_staticroute(
     Json(b): Json<Value>,
 ) -> ApiResult<Response> {
     let user = current_user(&s, &h).await?;
+    // Validate the merged entry before saving (F60):
+    // a patch that only flips `pending` off a route
+    // with a bad stored metric is refused by name too.
+    {
+        let device = visible_device(&s, &user, &id).await?;
+        let list = device_list(&device, "staticRoutes");
+        match entry_index(&list, &route) {
+            Some(index) => {
+                let mut merged = list[index].clone();
+                merge(&mut merged, &b);
+                crate::syncgen::validate_metric_static_routes(&json!([merged]))
+                    .map_err(|message| api_error(StatusCode::BAD_REQUEST, &message))?;
+            }
+            None => return Err(api_error(StatusCode::NOT_FOUND, "Route not found")),
+        }
+    }
     let mut found = false;
     let response = save_device(&s, &user, &id, |device| {
         let mut list = device_list(device, "staticRoutes");
