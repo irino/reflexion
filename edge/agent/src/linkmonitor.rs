@@ -55,20 +55,22 @@
 //! Deliberate differences from the original, all
 //! recorded in design 12.7:
 //!
-//! - **No route-metric actuation.** The original also
-//!   drives WAN failover by rewriting the default
-//!   route's metric (+2,000,000,000 while disconnected)
-//!   — a second writer into the routing state, which
-//!   reflexion's single-applier design forbids. Link
-//!   state here is observed and reported; steering
-//!   consumers use their own machinery (ML-07 /
-//!   kernelml).
-//! - **No source-device binding.** The original binds
-//!   `fping -I <dev>`; the shared ICMP probe does not
-//!   bind (the ML-07 monitor's recorded limitation), so
-//!   on a multi-WAN device a probe may egress another
-//!   link. Per-link truth on real hardware is Phase 6
-//!   territory, with ML-01.
+//! - **Route-metric actuation through the single
+//!   applier (F60).** The original drives WAN failover
+//!   by rewriting the default route's metric
+//!   (+2,000,000,000 while disconnected). Here the
+//!   monitor only records its per-family verdict in
+//!   the default-route runtime overlay and asks the
+//!   sync engine to re-converge; the apply folds the
+//!   watermark into the candidate's effective metric.
+//!   The monitor thread never writes a route itself.
+//! - **Source-device binding.** Probes bind to the
+//!   candidate's host netdev (`SO_BINDTODEVICE`, the
+//!   original's `fping -I <dev>`) when that device
+//!   exists. A monitored WAN with no host netdev to
+//!   bind (DPDK) is still reported, but its verdict
+//!   does not actuate: an unbound probe may egress
+//!   another link, so demoting on it would be a guess.
 //! - **HTTP definitions are not probed.** The
 //!   original's WAN monitor reads only the `icmp`
 //!   branch of a stored monitor — an HTTP definition
@@ -89,16 +91,22 @@
 //! real WAN joins ED-02 / Phase 6.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::applier::Applier;
+use crate::defaultroute::{
+    learned_gateway, monitor_key, parse_kernel_routes, save_runtime_state, DefaultRouteFamily,
+    RuntimeState,
+};
 use crate::edge::{
     EdgePlan, LinkMonitorDef, LinkMonitorKind, MonitoredLink, LINK_MONITOR_DEFAULT_ATTEMPTS,
-    LINK_MONITOR_DEFAULT_TARGETS, LINK_MONITOR_DEFAULT_THRESHOLD, LINK_MONITOR_DEFAULT_TIMEOUT_MS,
+    LINK_MONITOR_DEFAULT_TARGETS, LINK_MONITOR_DEFAULT_TARGETS6, LINK_MONITOR_DEFAULT_THRESHOLD,
+    LINK_MONITOR_DEFAULT_TIMEOUT_MS,
 };
 use crate::monitor::{IcmpProbe, ProbeTransport};
+use crate::sync::SyncEngine;
 
 /// The probe tick (the original monitors run on their
 /// thread's 1 s tick; the ML-07 monitor's too).
@@ -142,7 +150,7 @@ pub struct LinkReport {
 /// miss and uses its defaults the same way).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ResolvedMonitor {
-    targets: Vec<Ipv4Addr>,
+    targets: Vec<IpAddr>,
     timeout: Duration,
     attempts: usize,
     threshold: usize,
@@ -154,6 +162,7 @@ fn defaults() -> ResolvedMonitor {
     ResolvedMonitor {
         targets: LINK_MONITOR_DEFAULT_TARGETS
             .iter()
+            .chain(LINK_MONITOR_DEFAULT_TARGETS6.iter())
             .filter_map(|target| target.parse().ok())
             .collect(),
         timeout: Duration::from_millis(LINK_MONITOR_DEFAULT_TIMEOUT_MS),
@@ -175,7 +184,7 @@ fn resolve(defs: &[LinkMonitorDef], link: &MonitoredLink) -> Option<ResolvedMoni
         // probed and not reported.
         return None;
     }
-    let targets: Vec<Ipv4Addr> = def
+    let targets: Vec<IpAddr> = def
         .targets
         .iter()
         .filter_map(|target| target.parse().ok())
@@ -248,7 +257,7 @@ impl TargetTracker {
 #[derive(Debug)]
 struct LinkTracker {
     config: ResolvedMonitor,
-    targets: Vec<(Ipv4Addr, TargetTracker)>,
+    targets: Vec<(IpAddr, TargetTracker)>,
     next: usize,
     rtt_ewma_ms: Option<f64>,
     /// The last probed target's window failure rate.
@@ -271,31 +280,66 @@ impl LinkTracker {
         }
     }
 
-    /// Probes the next target once and returns the
-    /// link's current report.
-    fn cycle(&mut self, probe: &mut dyn ProbeTransport, ifname: &str) -> LinkReport {
-        let index = self.next % self.targets.len();
-        self.next = self.next.wrapping_add(1);
-        let (address, tracker) = &mut self.targets[index];
-        let outcome = probe.probe(IpAddr::V4(*address), Some(ifname), self.config.timeout);
-        tracker.record(
-            outcome.is_some(),
-            self.config.attempts,
-            self.config.threshold,
-        );
-        self.drop_rate = tracker.drop_rate();
-        if let Some(rtt) = outcome {
-            let sample_ms = rtt.as_secs_f64() * 1000.0;
-            self.rtt_ewma_ms = Some(match self.rtt_ewma_ms {
-                None => sample_ms,
-                Some(prev) => prev + (sample_ms - prev) / crate::monitor::EWMA_DIVISOR,
-            });
+    /// Per-family verdict: `Some(up)` when the
+    /// definition carries a target of that family (up
+    /// when any such target is up), `None` when it
+    /// carries none — that family is never demoted on
+    /// a verdict nobody measured (F60).
+    fn family_up(&self, family: DefaultRouteFamily) -> Option<bool> {
+        let mut seen = false;
+        let mut up = false;
+        for (address, tracker) in &self.targets {
+            if address.is_ipv6() == family.is_ipv6() {
+                seen = true;
+                up |= tracker.ok;
+            }
         }
+        seen.then_some(up)
+    }
+
+    /// Probes the next target of each family once (so
+    /// both families keep the original's 1 s cadence)
+    /// and returns the link's current report. The
+    /// published `connected` keeps its IPv4 meaning
+    /// when IPv4 targets exist.
+    fn cycle(&mut self, probe: &mut dyn ProbeTransport, ifname: &str) -> LinkReport {
+        for ipv6 in [false, true] {
+            let indices: Vec<usize> = self
+                .targets
+                .iter()
+                .enumerate()
+                .filter(|(_, (address, _))| address.is_ipv6() == ipv6)
+                .map(|(index, _)| index)
+                .collect();
+            if indices.is_empty() {
+                continue;
+            }
+            let index = indices[self.next % indices.len()];
+            let (address, tracker) = &mut self.targets[index];
+            let outcome = probe.probe(*address, Some(ifname), self.config.timeout);
+            tracker.record(
+                outcome.is_some(),
+                self.config.attempts,
+                self.config.threshold,
+            );
+            self.drop_rate = tracker.drop_rate();
+            if let Some(rtt) = outcome {
+                let sample_ms = rtt.as_secs_f64() * 1000.0;
+                self.rtt_ewma_ms = Some(match self.rtt_ewma_ms {
+                    None => sample_ms,
+                    Some(prev) => prev + (sample_ms - prev) / crate::monitor::EWMA_DIVISOR,
+                });
+            }
+        }
+        self.next = self.next.wrapping_add(1);
         LinkReport {
             ifname: ifname.to_string(),
             rtt: round2(self.rtt_ewma_ms.unwrap_or(0.0)),
             drop_rate: round2(self.drop_rate),
-            connected: self.targets.iter().any(|(_, tracker)| tracker.ok),
+            connected: self
+                .family_up(DefaultRouteFamily::Ipv4)
+                .or_else(|| self.family_up(DefaultRouteFamily::Ipv6))
+                .unwrap_or(false),
         }
     }
 }
@@ -314,6 +358,7 @@ fn round2(value: f64) -> f64 {
 pub struct LinkMonitor<P: ProbeTransport> {
     probe: P,
     trackers: HashMap<String, LinkTracker>,
+    family_states: BTreeMap<String, bool>,
 }
 
 impl<P: ProbeTransport> LinkMonitor<P> {
@@ -322,6 +367,7 @@ impl<P: ProbeTransport> LinkMonitor<P> {
         LinkMonitor {
             probe,
             trackers: HashMap::new(),
+            family_states: BTreeMap::new(),
         }
     }
 
@@ -354,11 +400,45 @@ impl<P: ProbeTransport> LinkMonitor<P> {
                 .trackers
                 .entry(link.dev_id.clone())
                 .or_insert_with(|| LinkTracker::new(config));
-            let report = tracker.cycle(&mut self.probe, &link.ifname);
+            // Probe through the candidate's host netdev
+            // when the plan carries one (bindable); the
+            // reported ifname stays the resolved name.
+            let probe_iface = plan
+                .default_routes
+                .iter()
+                .find(|candidate| candidate.dev_id == link.dev_id)
+                .and_then(|candidate| candidate.host_interface.as_deref())
+                .unwrap_or(&link.ifname)
+                .to_string();
+            let report = tracker.cycle(&mut self.probe, &probe_iface);
+            let mut report = report;
+            report.ifname = link.ifname.clone();
+            for family in [DefaultRouteFamily::Ipv4, DefaultRouteFamily::Ipv6] {
+                let key = monitor_key(&link.dev_id, family);
+                match tracker.family_up(family) {
+                    Some(up) => {
+                        self.family_states.insert(key, up);
+                    }
+                    None => {
+                        self.family_states.remove(&key);
+                    }
+                }
+            }
             reports.insert(link.dev_id.clone(), report);
         }
         self.trackers.retain(|dev_id, _| live.contains(dev_id));
+        self.family_states.retain(|key, _| {
+            live.iter()
+                .any(|dev_id| key.starts_with(&format!("{dev_id}|")))
+        });
         reports
+    }
+
+    /// Per-family verdicts from the last cycle, keyed
+    /// by [`monitor_key`]. A family with no target in
+    /// the definition is absent (never demoted).
+    pub fn family_states(&self) -> &BTreeMap<String, bool> {
+        &self.family_states
     }
 }
 
@@ -402,23 +482,108 @@ pub fn save_link_state(
 // The production monitor thread.
 // ----------------------------------------------------------------
 
-/// Spawns the production link-monitor thread: every
-/// [`TICK`] it re-reads the persisted applied state
-/// from `state_dir` (so it follows whatever the sync
-/// engine last converged, across restarts and
-/// re-applies) and runs one monitor cycle, publishing
-/// the reports to the state file the channel handlers
-/// read. All probe IO happens on this dedicated
-/// thread, never inside the channel-loop task.
-///
-/// The monitor observes and reports only — it never
-/// actuates the dataplane (module doc) — so the
-/// daemon starts it with the real target on every
-/// data plane; the file target and `simulate` never
-/// start it. The thread runs for the daemon's
-/// lifetime; errors are reported on stderr and the
-/// next tick retries.
-pub fn spawn_link_monitor(state_dir: PathBuf) -> std::thread::JoinHandle<()> {
+/// Whether `device` is a host netdev a probe can bind
+/// to (and carrier can be read from).
+fn host_netdev_exists(device: &str) -> bool {
+    Path::new("/sys/class/net").join(device).exists()
+}
+
+/// Reads host carrier for `device`: `Some(true/false)`
+/// from `/sys/class/net/<dev>/carrier`, `None` when
+/// unreadable (unobserved — never excludes).
+fn read_carrier(device: &str) -> Option<bool> {
+    match std::fs::read_to_string(Path::new("/sys/class/net").join(device).join("carrier")) {
+        Ok(text) => match text.trim() {
+            "1" => Some(true),
+            "0" => Some(false),
+            _ => None,
+        },
+        Err(_) => None,
+    }
+}
+
+/// One family's main-table routes as the kernel reports
+/// them (`ip -json route show table main`); empty on
+/// any failure (nothing observed, never desired state).
+fn main_table_routes(family: DefaultRouteFamily) -> Vec<crate::defaultroute::KernelRoute> {
+    let mut command = std::process::Command::new("ip");
+    if family.is_ipv6() {
+        command.arg("-6");
+    }
+    let output = command
+        .args(["-json", "route", "show", "table", "main"])
+        .output();
+    match output {
+        Ok(output) if output.status.success() => {
+            parse_kernel_routes(&String::from_utf8_lossy(&output.stdout), family)
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Folds one observer tick into the runtime overlay:
+/// monitor verdicts (only where the probe could bind
+/// to the candidate's host netdev — an unbound verdict
+/// never actuates), carrier, and learned DHCP/RA/NM
+/// gateways from the main table. Pure over its inputs
+/// so the actuation rules are unit-tested; the thread
+/// supplies the live observations. Returns the new
+/// overlay and notes for verdicts that cannot actuate.
+pub fn observe_runtime(
+    plan: &EdgePlan,
+    family_states: &BTreeMap<String, bool>,
+    main_routes: &[crate::defaultroute::KernelRoute],
+    bindable: &dyn Fn(&str) -> bool,
+    carrier: &dyn Fn(&str) -> Option<bool>,
+) -> (RuntimeState, Vec<String>) {
+    let mut runtime = RuntimeState::default();
+    let mut notes = Vec::new();
+    for candidate in &plan.default_routes {
+        let host = candidate.host_interface.as_deref();
+        if candidate.monitored {
+            let key = monitor_key(&candidate.dev_id, candidate.family);
+            match (family_states.get(&key), host) {
+                (Some(up), Some(host)) if bindable(host) => {
+                    runtime.monitor.insert(key, *up);
+                }
+                (Some(_), _) => {
+                    notes.push(format!(
+                        "default-route candidate {}: link-monitor verdict does not actuate — no host netdev to bind the probe to",
+                        candidate.key()
+                    ));
+                }
+                (None, _) => {}
+            }
+        }
+        if let Some(host) = host {
+            if let Some(up) = carrier(host) {
+                runtime.carrier.insert(candidate.key(), up);
+            }
+        }
+        if candidate.origin.learned() {
+            if let Some(learned) = learned_gateway(candidate, main_routes) {
+                runtime.learned.insert(candidate.key(), learned);
+            }
+        }
+    }
+    (runtime, notes)
+}
+
+/// Spawns the production link-monitor / default-route
+/// observer thread: every [`TICK`] it re-reads the
+/// persisted applied state from `state_dir`, runs one
+/// monitor cycle, publishes the reports, and folds
+/// monitor verdicts, carrier and learned gateways into
+/// the default-route runtime overlay. When the overlay
+/// (or, on the kernel plane, the mirrored main-table
+/// route set) changes, it asks the sync engine to
+/// re-converge — it never writes a route itself (the
+/// single-applier rule). The file target and
+/// `simulate` never start it.
+pub fn spawn_link_monitor(
+    engine: std::sync::Arc<SyncEngine>,
+    state_dir: PathBuf,
+) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let applier = match Applier::new(&state_dir) {
             Ok(applier) => applier,
@@ -429,6 +594,9 @@ pub fn spawn_link_monitor(state_dir: PathBuf) -> std::thread::JoinHandle<()> {
         };
         let mut monitor = LinkMonitor::new(IcmpProbe::new());
         let mut published = String::new();
+        let mut last_runtime: Option<RuntimeState> = None;
+        let mut last_mirror = String::new();
+        let mut noted: Vec<String> = Vec::new();
         loop {
             match applier.applied_state() {
                 Ok(Some(state)) => {
@@ -438,6 +606,43 @@ pub fn spawn_link_monitor(state_dir: PathBuf) -> std::thread::JoinHandle<()> {
                         match save_link_state(&state_dir, &reports) {
                             Ok(()) => published = serialized,
                             Err(err) => eprintln!("link monitor: {err}"),
+                        }
+                    }
+                    if !state.plan.default_routes.is_empty() {
+                        let mut main_routes = main_table_routes(DefaultRouteFamily::Ipv4);
+                        main_routes.extend(main_table_routes(DefaultRouteFamily::Ipv6));
+                        let (runtime, notes) = observe_runtime(
+                            &state.plan,
+                            monitor.family_states(),
+                            &main_routes,
+                            &host_netdev_exists,
+                            &read_carrier,
+                        );
+                        for note in &notes {
+                            if !noted.contains(note) {
+                                eprintln!("link monitor: {note}");
+                                noted.push(note.clone());
+                            }
+                        }
+                        // Kernel forwarding mirrors the
+                        // main table's non-default routes;
+                        // a change there re-converges too.
+                        let mirror = if state.plan.forwarding_interfaces.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{main_routes:?}")
+                        };
+                        let changed =
+                            last_runtime.as_ref() != Some(&runtime) || mirror != last_mirror;
+                        if changed {
+                            if let Err(err) = save_runtime_state(&state_dir, &runtime) {
+                                eprintln!("link monitor: cannot save runtime overlay: {err}");
+                            }
+                            last_runtime = Some(runtime);
+                            last_mirror = mirror;
+                            if let Err(err) = engine.resync(&state.requests) {
+                                eprintln!("link monitor: re-convergence failed: {err}");
+                            }
                         }
                     }
                 }
@@ -581,11 +786,16 @@ mod tests {
         let plan = plan(vec![], vec![link("pci:1", None)]);
         let reports = monitor.cycle(&plan);
         assert!(reports["pci:1"].connected);
-        // The built-in defaults probe 1.1.1.1 first.
+        // The built-in defaults probe one target per
+        // family per tick (F60).
         assert_eq!(
             monitor.probe.calls,
-            vec!["1.1.1.1".parse::<IpAddr>().unwrap()]
+            vec![
+                "1.1.1.1".parse::<IpAddr>().unwrap(),
+                "2606:4700:4700::1111".parse::<IpAddr>().unwrap()
+            ]
         );
+        assert!(monitor.family_states()[&monitor_key("pci:1", DefaultRouteFamily::Ipv6)]);
     }
 
     #[test]
@@ -593,10 +803,8 @@ mod tests {
         let mut monitor = LinkMonitor::new(FakeProbe::default());
         let plan = plan(vec![], vec![link("pci:1", Some("missing"))]);
         monitor.cycle(&plan);
-        assert_eq!(
-            monitor.probe.calls,
-            vec!["1.1.1.1".parse::<IpAddr>().unwrap()]
-        );
+        assert_eq!(monitor.probe.calls.len(), 2);
+        assert_eq!(monitor.probe.calls[0], "1.1.1.1".parse::<IpAddr>().unwrap());
     }
 
     #[test]
@@ -675,5 +883,65 @@ mod tests {
         std::fs::create_dir_all(&empty).unwrap();
         assert!(load_link_state(&empty).is_empty());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn observer_actuates_only_bindable_verdicts_and_learns_gateways() {
+        use crate::defaultroute::{DefaultRouteCandidate, DefaultRouteOrigin};
+        let candidate =
+            |family, origin, nexthop: Option<&str>, host: Option<&str>| DefaultRouteCandidate {
+                family,
+                origin,
+                dev_id: "wan1".to_string(),
+                nexthop: nexthop.map(str::to_string),
+                interface: "wan1-if".to_string(),
+                host_interface: host.map(str::to_string),
+                metric: 100,
+                monitor_id: None,
+                monitored: true,
+            };
+        let mut plan = plan(vec![], vec![]);
+        plan.default_routes = vec![
+            candidate(
+                DefaultRouteFamily::Ipv4,
+                DefaultRouteOrigin::Dhcp,
+                None,
+                Some("wan1-host"),
+            ),
+            candidate(
+                DefaultRouteFamily::Ipv6,
+                DefaultRouteOrigin::StaticWan,
+                Some("fe80::1"),
+                None,
+            ),
+        ];
+        let mut states = BTreeMap::new();
+        states.insert(monitor_key("wan1", DefaultRouteFamily::Ipv4), false);
+        states.insert(monitor_key("wan1", DefaultRouteFamily::Ipv6), false);
+        let main = parse_kernel_routes(
+            r#"[{"dst":"default","gateway":"203.0.113.1","dev":"wan1-host","protocol":"dhcp","metric":100}]"#,
+            DefaultRouteFamily::Ipv4,
+        );
+        let (runtime, notes) = observe_runtime(
+            &plan,
+            &states,
+            &main,
+            &|host| host == "wan1-host",
+            &|host| (host == "wan1-host").then_some(true),
+        );
+        // Bindable IPv4 verdict actuates; unbindable
+        // IPv6 verdict is noted, never recorded.
+        assert!(!runtime.monitor[&monitor_key("wan1", DefaultRouteFamily::Ipv4)]);
+        assert!(!runtime
+            .monitor
+            .contains_key(&monitor_key("wan1", DefaultRouteFamily::Ipv6)));
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("does not actuate"));
+        assert_eq!(runtime.learned.len(), 1);
+        assert_eq!(
+            runtime.learned.values().next().unwrap().nexthop,
+            "203.0.113.1"
+        );
+        assert_eq!(runtime.carrier.len(), 1);
     }
 }

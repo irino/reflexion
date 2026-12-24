@@ -253,6 +253,19 @@ impl ProbeTransport for IcmpProbe {
                 )
             }
         };
+        // Bind to the named host device when it exists
+        // (F60): the original binds `fping -I <dev>`, and
+        // per-WAN verdicts are only truthful when the
+        // probe cannot egress another link. A scope that
+        // is not a host netdev (a VPP name, a tunnel
+        // routing host without a device) leaves the probe
+        // unbound, as before; callers that actuate on the
+        // verdict check bindability themselves.
+        if let Some(device) = scope {
+            if std::path::Path::new("/sys/class/net").join(device).exists() {
+                socket.bind_device(Some(device.as_bytes())).ok()?;
+            }
+        }
         // Mark the probe with the control-signaling
         // DSCP (see `PROBE_DSCP`): a shaped WAN must
         // not queue measurement behind bulk data. A
