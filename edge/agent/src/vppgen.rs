@@ -57,6 +57,11 @@
 //! | `policer_classify_set_interface` | `core/classify.api.json` | `0xde7ad708` |
 //! | `af_packet_dump` | `plugins/af_packet.api.json` | `0x51077d14` |
 //! | `af_packet_details` | `plugins/af_packet.api.json` | `0x58c7c042` |
+//! | `ip_route_add_del_v2` | `core/ip.api.json` | `0x521ef330` |
+//! | `ip_route_lookup_v2` | `core/ip.api.json` | `0x710d6471` |
+//! | `fib_source_add` | `core/fib.api.json` | `0xb3ac2aec` |
+//! | `fib_source_dump` | `core/fib.api.json` | `0x51077d14` |
+//! | `fib_source_details` | `core/fib.api.json` | `0x8668acdb` |
 //!
 //! Field conventions measured from the same tree's
 //! headers (F17 probe): a `string[N]` field is a fixed
@@ -2271,11 +2276,319 @@ pub fn appid_session_matches(
         .collect())
 }
 
+// ----------------------------------------------------------------
+// WAN default routes (F60): the FIB source + route-v2 family.
+//
+// Measured against the pinned 27.02 (F60 probe v2,
+// 2026-12-25): FIB source priorities are lcp-rt 16,
+// lcp-rt-dynamic 17, API 128, CLI 129, and preference
+// only orders paths inside one source -- a plain CLI or
+// API default is shadowed by any linux-cp-synced
+// default. The candidate set therefore renders under
+// the agent's own source (`reflexion-wan-default`,
+// priority 15, just above both linux-cp sources) through
+// `ip_route_add_del_v2`, whose `src` field is the u8
+// source id `fib_source_add` returns. The v2 messages
+// are `in_progress` in the pinned definition, so the
+// caller checks the table CRCs before encoding.
+// ----------------------------------------------------------------
+
+/// The agent's FIB source name for WAN default-route
+/// candidates.
+pub const WAN_DEFAULT_SOURCE: &str = "reflexion-wan-default";
+/// Its priority: above `lcp-rt` (16) and
+/// `lcp-rt-dynamic` (17), below the interface /
+/// adjacency / special sources.
+pub const WAN_DEFAULT_SOURCE_PRIORITY: u8 = 15;
+
+/// The pinned CRCs of the route-v2 family the caller
+/// verifies against the server's message table.
+pub const ROUTE_V2_CRCS: [(&str, &str); 6] = [
+    ("ip_route_add_del_v2", "521ef330"),
+    ("ip_route_add_del_v2_reply", "1992deab"),
+    ("ip_route_lookup_v2", "710d6471"),
+    ("ip_route_lookup_v2_reply", "84cc9e03"),
+    ("fib_source_add", "b3ac2aec"),
+    ("fib_source_details", "8668acdb"),
+];
+
+/// The body of `fib_source_add`: `{u8 priority, u8 id,
+/// string name[64]}`. The input id is ignored by the
+/// pinned VPP (the next free id is assigned and returned
+/// in the reply); registering the same name twice makes
+/// two sources, so the caller dumps first and reuses.
+pub fn fib_source_add_body(priority: u8, name: &str) -> Vec<u8> {
+    let mut body = BeWriter::default();
+    body.u8(priority);
+    body.u8(0); // id (ignored on input)
+    body.fixed_string(name, 64);
+    body.0
+}
+
+/// Parses one `fib_source_details` payload:
+/// `{u16 id, u32 context, u8 priority, u8 source_id,
+/// string name[64]}`.
+pub fn fib_source_details_parse(payload: &[u8]) -> Result<(u8, u8, String), String> {
+    let mut r = BeReader::new(payload);
+    let _id = r.u16().map_err(|err| err.to_string())?;
+    let _context = r.u32().map_err(|err| err.to_string())?;
+    let priority = r.u8().map_err(|err| err.to_string())?;
+    let source_id = r.u8().map_err(|err| err.to_string())?;
+    let name = r.fixed_string(64).map_err(|err| err.to_string())?;
+    Ok((priority, source_id, name))
+}
+
+/// One path of an `ip_route_add_del_v2` call, already
+/// resolved to a `sw_if_index`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteV2Path {
+    /// Egress interface index.
+    pub sw_if_index: u32,
+    /// Nexthop address; `None` renders the unspecified
+    /// address (an interface-only path).
+    pub nexthop: Option<String>,
+    /// Path preference (rank of the effective metric).
+    pub preference: u8,
+}
+
+fn prefix_bytes(body: &mut BeWriter, v6: bool) {
+    // The default prefix of the family: af byte, the
+    // 16-byte union (all zero), length 0.
+    body.u8(v6 as u8);
+    body.bytes(&[0u8; 16]);
+    body.u8(0);
+}
+
+fn fib_path_bytes(body: &mut BeWriter, v6: bool, path: &RouteV2Path) -> Result<(), String> {
+    // fib_path (167 bytes): sw_if_index, table_id,
+    // rpf_id, weight, preference, type, flags, proto,
+    // nexthop union[16], via_label, obj_id, classify,
+    // n_labels, label_stack[16] of 7 bytes.
+    body.u32(path.sw_if_index);
+    body.u32(0); // table_id
+    body.u32(0); // rpf_id
+    body.u8(1); // weight
+    body.u8(path.preference);
+    body.u32(0); // type: normal
+    body.u32(0); // flags
+    body.u32(v6 as u32); // proto: 0 = IPv4 nexthop, 1 = IPv6
+    let mut union = [0u8; 16];
+    if let Some(nexthop) = &path.nexthop {
+        let addr: IpAddr = nexthop
+            .parse()
+            .map_err(|_| format!("not an IP address: `{nexthop}`"))?;
+        match (v6, addr) {
+            (false, IpAddr::V4(v4)) => union[..4].copy_from_slice(&v4.octets()),
+            (true, IpAddr::V6(v6_addr)) => union.copy_from_slice(&v6_addr.octets()),
+            _ => {
+                return Err(format!(
+                    "nexthop {nexthop} does not match the {} default family",
+                    if v6 { "IPv6" } else { "IPv4" }
+                ))
+            }
+        }
+    }
+    body.bytes(&union);
+    body.u32(0xffff_ffff); // via_label: none
+    body.u32(0); // obj_id
+    body.u32(0); // classify
+    body.u8(0); // n_labels
+    body.bytes(&[0u8; 16 * 7]); // label_stack
+    Ok(())
+}
+
+/// The body of `ip_route_add_del_v2` for one family's
+/// default prefix under source `src`: `is_add` with
+/// `is_multipath = 0` replaces the source's whole path
+/// set in one call (preference changes included,
+/// measured); `!is_add` with `is_multipath = 0` and no
+/// paths deletes the set. An empty add is an error in
+/// the pinned VPP (retval -52), so callers delete
+/// instead.
+pub fn ip_route_add_del_v2_body(
+    is_add: bool,
+    v6: bool,
+    src: u8,
+    paths: &[RouteV2Path],
+) -> Result<Vec<u8>, String> {
+    if paths.len() > u8::MAX as usize {
+        return Err(format!(
+            "default-route candidate set has {} paths; the v2 call carries at most 255",
+            paths.len()
+        ));
+    }
+    let mut body = BeWriter::default();
+    body.u8(is_add as u8);
+    body.u8(0); // is_multipath: replace / delete the set
+    body.u32(0); // table_id
+    body.u32(0); // stats_index (ignored on input)
+    prefix_bytes(&mut body, v6);
+    body.u8(paths.len() as u8);
+    body.u8(src);
+    for path in paths {
+        fib_path_bytes(&mut body, v6, path)?;
+    }
+    Ok(body.0)
+}
+
+/// The body of `ip_route_lookup_v2` for one family's
+/// default prefix, exact match.
+pub fn ip_route_lookup_v2_body(v6: bool) -> Vec<u8> {
+    let mut body = BeWriter::default();
+    body.u32(0); // table_id
+    body.u8(1); // exact
+    prefix_bytes(&mut body, v6);
+    body.0
+}
+
+/// Parses an `ip_route_lookup_v2_reply` payload:
+/// `{u16 id, u32 context, i32 retval, ip_route_v2}`.
+/// Returns the winning source id and its paths as
+/// `(sw_if_index, nexthop, preference)` rows; a
+/// non-zero retval is the error.
+/// One path row of an `ip_route_lookup_v2` reply:
+/// `(sw_if_index, nexthop, preference)`.
+pub type RouteV2LookupPath = (u32, Option<String>, u8);
+
+pub fn ip_route_lookup_v2_parse(
+    payload: &[u8],
+    v6: bool,
+) -> Result<(u8, Vec<RouteV2LookupPath>), String> {
+    let mut r = BeReader::new(payload);
+    let _id = r.u16().map_err(|err| err.to_string())?;
+    let _context = r.u32().map_err(|err| err.to_string())?;
+    let retval = r.i32().map_err(|err| err.to_string())?;
+    if retval != 0 {
+        return Err(format!("ip_route_lookup_v2 retval {retval}"));
+    }
+    let _table_id = r.u32().map_err(|err| err.to_string())?;
+    let _stats_index = r.u32().map_err(|err| err.to_string())?;
+    let _af = r.u8().map_err(|err| err.to_string())?;
+    let _prefix = r.bytes(16).map_err(|err| err.to_string())?;
+    let _len = r.u8().map_err(|err| err.to_string())?;
+    let n_paths = r.u8().map_err(|err| err.to_string())?;
+    let src = r.u8().map_err(|err| err.to_string())?;
+    let mut paths = Vec::new();
+    for _ in 0..n_paths {
+        let sw_if_index = r.u32().map_err(|err| err.to_string())?;
+        let _table = r.u32().map_err(|err| err.to_string())?;
+        let _rpf = r.u32().map_err(|err| err.to_string())?;
+        let _weight = r.u8().map_err(|err| err.to_string())?;
+        let preference = r.u8().map_err(|err| err.to_string())?;
+        let _type = r.u32().map_err(|err| err.to_string())?;
+        let _flags = r.u32().map_err(|err| err.to_string())?;
+        let _proto = r.u32().map_err(|err| err.to_string())?;
+        let union = r.bytes(16).map_err(|err| err.to_string())?;
+        let nexthop = if v6 {
+            let addr = std::net::Ipv6Addr::from(<[u8; 16]>::try_from(union).unwrap());
+            (!addr.is_unspecified()).then(|| addr.to_string())
+        } else {
+            let addr = std::net::Ipv4Addr::new(union[0], union[1], union[2], union[3]);
+            (!addr.is_unspecified()).then(|| addr.to_string())
+        };
+        let _via_label = r.u32().map_err(|err| err.to_string())?;
+        let _obj_id = r.u32().map_err(|err| err.to_string())?;
+        let _classify = r.u32().map_err(|err| err.to_string())?;
+        let _n_labels = r.u8().map_err(|err| err.to_string())?;
+        let _labels = r.bytes(16 * 7).map_err(|err| err.to_string())?;
+        paths.push((sw_if_index, nexthop, preference));
+    }
+    Ok((src, paths))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     // -- nat44 ------------------------------------------------
+
+    #[test]
+    fn route_v2_bodies_match_the_probe_encoding() {
+        // fib_source_add {priority, id=0, name[64]}.
+        let body = fib_source_add_body(15, WAN_DEFAULT_SOURCE);
+        assert_eq!(body.len(), 66);
+        assert_eq!(body[0], 15);
+        assert_eq!(body[1], 0);
+        assert!(body[2..].starts_with(WAN_DEFAULT_SOURCE.as_bytes()));
+        // ip_route_add_del_v2 replace set, one v4 path:
+        // is_add, is_multipath=0, table, stats, prefix
+        // (af, union[16], len), n_paths, src, fib_path.
+        let body = ip_route_add_del_v2_body(
+            true,
+            false,
+            38,
+            &[RouteV2Path {
+                sw_if_index: 3,
+                nexthop: Some("192.0.2.1".to_string()),
+                preference: 0,
+            }],
+        )
+        .unwrap();
+        assert_eq!(body.len(), 2 + 8 + 18 + 2 + 167);
+        assert_eq!(&body[..2], &[1, 0]);
+        assert_eq!(body[10], 0); // af = IPv4
+        assert_eq!(body[27], 0); // prefix length
+        assert_eq!(body[28], 1); // n_paths
+        assert_eq!(body[29], 38); // src
+        assert_eq!(&body[30..34], &3u32.to_be_bytes()); // sw_if_index
+        assert_eq!(body[30 + 12], 1); // weight
+        assert_eq!(body[30 + 13], 0); // preference
+                                      // Nexthop union sits after type/flags/proto.
+        assert_eq!(&body[30 + 26..30 + 30], &[192, 0, 2, 1]);
+        // Delete-all form: no paths.
+        let body = ip_route_add_del_v2_body(false, true, 38, &[]).unwrap();
+        assert_eq!(&body[..2], &[0, 0]);
+        assert_eq!(body[10], 1); // af = IPv6
+        assert_eq!(body[28], 0);
+        // Family mismatch is refused agent-side.
+        assert!(ip_route_add_del_v2_body(
+            false,
+            false,
+            38,
+            &[RouteV2Path {
+                sw_if_index: 3,
+                nexthop: Some("fe80::1".to_string()),
+                preference: 0,
+            }],
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn route_v2_lookup_reply_parses() {
+        // {id, context, retval, table, stats, prefix,
+        // n_paths, src, fib_path...} as the probe read.
+        let mut payload = vec![0u8; 2 + 4 + 4 + 8 + 18 + 2];
+        payload[24] = 1; // n_paths (after prefix at 18..36? see below)
+                         // Rebuild precisely instead of offset arithmetic.
+        let mut body = BeWriter::default();
+        body.u16(7);
+        body.u32(9);
+        body.u32(0); // retval
+        body.u32(0); // table
+        body.u32(5); // stats
+        body.u8(1); // af v6
+        body.bytes(&[0u8; 16]);
+        body.u8(0); // len
+        body.u8(1); // n_paths
+        body.u8(38); // src
+        let mut path = BeWriter::default();
+        fib_path_bytes(
+            &mut path,
+            true,
+            &RouteV2Path {
+                sw_if_index: 4,
+                nexthop: Some("fe80::1".to_string()),
+                preference: 2,
+            },
+        )
+        .unwrap();
+        body.bytes(&path.0);
+        let _ = payload;
+        let (src, paths) = ip_route_lookup_v2_parse(&body.0, true).unwrap();
+        assert_eq!(src, 38);
+        assert_eq!(paths, vec![(4, Some("fe80::1".to_string()), 2)]);
+    }
 
     #[test]
     fn nat44_plugin_enable_body_matches_the_api_definition() {

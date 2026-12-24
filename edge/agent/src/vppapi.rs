@@ -479,6 +479,7 @@ pub struct VppApiClient {
     /// Received bytes not yet consumed as a frame.
     buffered: Vec<u8>,
     ids: HashMap<String, u16>,
+    crcs: HashMap<String, String>,
     client_index: u32,
     context: u32,
 }
@@ -494,6 +495,7 @@ impl VppApiClient {
             stream: None,
             buffered: Vec::new(),
             ids: HashMap::new(),
+            crcs: HashMap::new(),
             client_index: 0,
             context: 0,
         }
@@ -504,6 +506,16 @@ impl VppApiClient {
     /// connected.
     pub fn message_id(&self, name: &str) -> Option<u16> {
         self.ids.get(name).copied()
+    }
+
+    /// The CRC suffix the server's table assigns to a
+    /// base name, once connected. Callers whose wire
+    /// layout is pinned to one definition (the
+    /// `in_progress` route-v2 family, F60) check it
+    /// before sending: a drifted definition must fail
+    /// by name, never encode against the wrong layout.
+    pub fn message_crc(&self, name: &str) -> Option<&str> {
+        self.crcs.get(name).map(String::as_str)
     }
 
     /// Whether the server's message table carries the
@@ -620,15 +632,17 @@ impl VppApiClient {
         self.client_index = r.u32()?;
         let count = r.u16()?;
         let mut ids = HashMap::new();
+        let mut crcs = HashMap::new();
         for _ in 0..count {
             let index = r.u16()?;
             let raw_name = r.fixed_string(64)?;
             // Table names are "<name>_<crc>"; the base
             // name is everything before the last '_'.
-            let base = raw_name
-                .rsplit_once('_')
-                .map(|(base, _)| base.to_string())
-                .unwrap_or(raw_name);
+            let (base, crc) = match raw_name.rsplit_once('_') {
+                Some((base, crc)) => (base.to_string(), crc.to_string()),
+                None => (raw_name, String::new()),
+            };
+            crcs.insert(base.clone(), crc);
             ids.insert(base, index);
         }
         if ids.get("sockclnt_create") != Some(&SOCKCLNT_CREATE) {
@@ -637,6 +651,7 @@ impl VppApiClient {
             ));
         }
         self.ids = ids;
+        self.crcs = crcs;
         Ok(())
     }
 
@@ -651,6 +666,7 @@ impl VppApiClient {
         self.stream = None;
         self.buffered.clear();
         self.ids.clear();
+        self.crcs.clear();
     }
 
     /// Sends one framed message and reads one framed

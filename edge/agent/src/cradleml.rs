@@ -39,6 +39,18 @@
 //!   state after computing and skips its apply if a
 //!   sync landed meanwhile, so it never overwrites a
 //!   newer plan with a stale derivation;
+//! - the WAN default-route candidates (F60) merge
+//!   into the same document first, as one static entry
+//!   per family whose nexthops carry their effective
+//!   metrics; a `::/0` / `0.0.0.0/0` steering selection
+//!   then replaces the candidate entry when its
+//!   nexthops are a subset of it, and retracting the
+//!   rule restores the candidate entry from the base
+//!   merge. The pinned zebra-rs static model has no
+//!   interface leaf on a nexthop (measured F60:
+//!   `unknown key interface`), so steering and
+//!   candidate nexthops render address-only and zebra
+//!   resolves the egress from its FIB;
 //! - fallback `by-destination` omits the steering
 //!   route (the normal RIB decides), fallback `drop`
 //!   renders the nexthop-key `blackhole` discard form
@@ -156,12 +168,13 @@ pub fn steering_routes(
 }
 
 /// Renders one steering route in the zebra-rs static
-/// YAML shape the translator already emits for
-/// operator routes (`- prefix:` / `nexthop:` /
-/// `- address:` + `interface:`), at route-list
-/// indentation. The discard form keys the nexthop by
-/// the `blackhole` enumeration value, as upstream's
-/// model defines it.
+/// YAML shape (`- prefix:` / `nexthop:` /
+/// `- address:`), at route-list indentation. No
+/// interface leaf: the pinned model rejects it
+/// (`unknown key interface`, F60 probe), so the egress
+/// is zebra's FIB resolution of the nexthop. The
+/// discard form keys the nexthop by the `blackhole`
+/// enumeration value, as upstream's model defines it.
 fn render_route(route: &SteeringRoute) -> Vec<String> {
     let mut out = vec![format!("      - prefix: {}", route.prefix)];
     out.push("        nexthop:".to_string());
@@ -175,7 +188,6 @@ fn render_route(route: &SteeringRoute) -> Vec<String> {
             // reach a selection (see `cradle_usable`).
             if let Some(via) = &hop.via {
                 out.push(format!("        - address: {via}"));
-                out.push(format!("          interface: {}", hop.dev));
             }
         }
     }
@@ -291,30 +303,28 @@ pub fn merge_steering_yaml(
             // (see the doc comment): replace the entry
             // only when every steering nexthop already
             // is one of its nexthops.
-            let existing_hops: Vec<(String, String)> = {
-                let mut hops = Vec::new();
-                let mut address: Option<String> = None;
+            let existing_hops: Vec<(String, Option<String>)> = {
+                let mut hops: Vec<(String, Option<String>)> = Vec::new();
                 for line in &lines[existing..entry_end] {
                     let trimmed = line.trim();
                     if let Some(value) = trimmed.strip_prefix("- address: ") {
-                        address = Some(value.to_string());
+                        hops.push((value.to_string(), None));
                     } else if let Some(value) = trimmed.strip_prefix("interface: ") {
-                        if let Some(address) = address.take() {
-                            hops.push((address, value.to_string()));
+                        if let Some(last) = hops.last_mut() {
+                            last.1 = Some(value.to_string());
                         }
                     }
                 }
                 hops
             };
-            let replaces_derived_default = route.v6
-                && route.prefix == "::/0"
+            let replaces_derived_default = (route.prefix == "::/0" || route.prefix == "0.0.0.0/0")
                 && !route.blackhole
                 && !route.hops.is_empty()
                 && route.hops.iter().all(|hop| {
                     hop.via.as_ref().is_some_and(|via| {
-                        existing_hops
-                            .iter()
-                            .any(|(address, dev)| address == via && dev == &hop.dev)
+                        existing_hops.iter().any(|(address, dev)| {
+                            address == via && dev.as_deref().is_none_or(|dev| dev == hop.dev)
+                        })
                     })
                 });
             if !replaces_derived_default {
@@ -454,8 +464,17 @@ impl CradleMultilinkTarget {
                 (default4.as_deref(), default6.as_deref()),
             );
             refuse_management_egress(&selections, management)?;
+            let runtime = crate::defaultroute::load_runtime_state(&self.state_dir);
+            let (with_candidates, notes) = crate::defaultroute::merge_zebra_candidates(
+                &plan.routing_yaml,
+                &plan.default_routes,
+                &runtime,
+            );
+            for note in notes {
+                eprintln!("reflexion-agent: {note}");
+            }
             let merged =
-                merge_steering_yaml(&plan.routing_yaml, &steering_routes(&desired, &selections))?;
+                merge_steering_yaml(&with_candidates, &steering_routes(&desired, &selections))?;
             self.state.desired = desired;
             self.state.selections = selections;
             save_state_to(&self.state_dir, STATE_FILE, &self.state)?;
@@ -625,10 +644,17 @@ fn steering_cycle<P: ProbeTransport>(
             .as_ref()
             .is_some_and(|state| state.plan == applied.plan);
         if unchanged {
-            let merged = merge_steering_yaml(
+            let runtime = crate::defaultroute::load_runtime_state(state_dir);
+            let (with_candidates, notes) = crate::defaultroute::merge_zebra_candidates(
                 &applied.plan.routing_yaml,
-                &steering_routes(&desired, &selections),
-            )?;
+                &applied.plan.default_routes,
+                &runtime,
+            );
+            for note in notes {
+                eprintln!("reflexion-agent: {note}");
+            }
+            let merged =
+                merge_steering_yaml(&with_candidates, &steering_routes(&desired, &selections))?;
             apply_document(
                 runner,
                 vtyctl,
@@ -659,12 +685,20 @@ fn retract_steering(
     if applied.plan.dataplane != DataPlane::Cradle {
         return Ok(());
     }
+    // The fail-safe document keeps the plain-DIA
+    // candidate defaults; only steering leaves.
+    let runtime = crate::defaultroute::load_runtime_state(state_dir);
+    let (with_candidates, _) = crate::defaultroute::merge_zebra_candidates(
+        &applied.plan.routing_yaml,
+        &applied.plan.default_routes,
+        &runtime,
+    );
     apply_document(
         runner,
         vtyctl,
         &state_dir.join("zebra-config.yaml"),
         &applied.plan.system_config,
-        &applied.plan.routing_yaml,
+        &with_candidates,
     )?;
     let mut stored = load_state_from(state_dir, STATE_FILE)?;
     stored.selections.clear();
@@ -765,7 +799,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             merged.join("\n"),
-            "system:\n  ebpf:\nrouter:\n  static:\n    ipv4:\n      route:\n      - prefix: 10.50.0.0/16\n        nexthop:\n        - address: 203.0.113.1\n          interface: eth1"
+            "system:\n  ebpf:\nrouter:\n  static:\n    ipv4:\n      route:\n      - prefix: 10.50.0.0/16\n        nexthop:\n        - address: 203.0.113.1"
         );
     }
 
@@ -813,12 +847,12 @@ mod tests {
         // appended inside the existing ipv4 list, the
         // ospf section untouched after it.
         assert!(text.contains(
-            "      - prefix: 10.50.0.0/16\n        nexthop:\n        - address: 203.0.113.1\n          interface: eth1\n        - address: 198.51.100.1\n          interface: eth2\n      - prefix: 10.60.0.0/16\n        nexthop:\n        - address: blackhole"
+            "      - prefix: 10.50.0.0/16\n        nexthop:\n        - address: 203.0.113.1\n        - address: 198.51.100.1\n      - prefix: 10.60.0.0/16\n        nexthop:\n        - address: blackhole"
         ), "{text}");
         assert!(text.contains("  ospf:\n    router-id: 10.0.0.1"), "{text}");
         // IPv6 gets its own family section.
         assert!(text.contains(
-            "    ipv6:\n      route:\n      - prefix: 2001:db8:50::/48\n        nexthop:\n        - address: 2001:db8::1\n          interface: eth1"
+            "    ipv6:\n      route:\n      - prefix: 2001:db8:50::/48\n        nexthop:\n        - address: 2001:db8::1"
         ), "{text}");
     }
 
@@ -917,8 +951,9 @@ mod tests {
         // F57: eth1's IPv4 link has no known next hop
         // (unusable for cradle steering), its IPv6 link
         // (gateway6) on the same interface stays usable
-        // and steers with the link-local nexthop keyed
-        // by interface.
+        // and steers with the link-local nexthop
+        // (address-only in the document: the pinned
+        // model has no interface leaf, F60).
         let mut desired = desired();
         desired.links[0].next_hop = "0.0.0.0".to_string();
         desired.links.push(KernelLink {
@@ -957,7 +992,7 @@ mod tests {
         let text = merged.join("\n");
         assert!(text.contains("- prefix: 2001:db8:1::/48"), "{text}");
         assert!(text.contains("- address: fe80::1"), "{text}");
-        assert!(text.contains("interface: eth1"), "{text}");
+        assert!(!text.contains("interface:"), "{text}");
     }
 
     #[test]

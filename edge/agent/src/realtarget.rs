@@ -922,6 +922,19 @@ pub trait VppApiOps: Send {
         attaches: &[String],
         policies: &[QosPolicyIface],
     ) -> Result<(), String>;
+    /// Converges the WAN default-route candidate paths
+    /// (F60) in the VPP FIB under the agent's own FIB
+    /// source, replacing each family's set in one call
+    /// and reading the winner back. An empty path set
+    /// deletes both families' sets. The default is a
+    /// no-op (test ops that do not model the FIB); the
+    /// production ops program the pinned VPP.
+    fn default_route_converge(
+        &mut self,
+        _paths: &[crate::defaultroute::VppPath],
+    ) -> Result<(), String> {
+        Ok(())
+    }
     /// The dataplane's interfaces as
     /// `(sw_if_index, name)` pairs.
     fn sw_interface_dump(&mut self) -> Result<Vec<(u32, String)>, String>;
@@ -2429,6 +2442,185 @@ impl VppApiOps for ProdVppApiOps {
         Ok(())
     }
 
+    fn default_route_converge(
+        &mut self,
+        paths: &[crate::defaultroute::VppPath],
+    ) -> Result<(), String> {
+        // The route-v2 family is `in_progress` in the
+        // pinned definition: verify the table CRCs
+        // before encoding against the probed layout
+        // (F60 probe v2). has_message connects (and
+        // reconnects across a VPP restart, F51), so the
+        // CRCs read are the live instance's.
+        for (name, crc) in vppgen::ROUTE_V2_CRCS {
+            if !self
+                .client
+                .has_message(name)
+                .map_err(|err| err.to_string())?
+            {
+                return Err(format!(
+                    "default-route convergence: message {name} is not in the VPP API table; the pinned VPP 27.02 route-v2 family is required (F60)"
+                ));
+            }
+            match self.client.message_crc(name) {
+                Some(seen) if seen == crc => {}
+                seen => {
+                    return Err(format!(
+                        "default-route convergence: message {name} CRC {} does not match the pinned {crc}; refusing to encode against a drifted route-v2 layout (F60)",
+                        seen.unwrap_or("<absent>")
+                    ));
+                }
+            }
+        }
+        // Find or register the agent's FIB source.
+        // Registering the same name twice makes two
+        // sources and the later one is shadowed by the
+        // earlier at equal priority (measured), so an
+        // existing source is always reused: the
+        // smallest id at the pinned priority is the
+        // owner, duplicates' sets are deleted, and a
+        // same-name source at another priority is a
+        // named error rather than a silent second
+        // source.
+        let rows = self
+            .client
+            .dump("fib_source_dump", "fib_source_details", &[])
+            .map_err(|err| err.to_string())?;
+        let mut ours: Vec<u8> = Vec::new();
+        for row in &rows {
+            let (priority, source_id, name) = vppgen::fib_source_details_parse(row)?;
+            if name == vppgen::WAN_DEFAULT_SOURCE {
+                if priority != vppgen::WAN_DEFAULT_SOURCE_PRIORITY {
+                    return Err(format!(
+                        "default-route convergence: FIB source {} already exists at priority {priority}, not {}; refusing to register a second source (F60)",
+                        vppgen::WAN_DEFAULT_SOURCE,
+                        vppgen::WAN_DEFAULT_SOURCE_PRIORITY
+                    ));
+                }
+                ours.push(source_id);
+            }
+        }
+        ours.sort_unstable();
+        let source_id = match ours.first() {
+            Some(id) => *id,
+            None => {
+                let body = vppgen::fib_source_add_body(
+                    vppgen::WAN_DEFAULT_SOURCE_PRIORITY,
+                    vppgen::WAN_DEFAULT_SOURCE,
+                );
+                let reply = self
+                    .client
+                    .call("fib_source_add", &body)
+                    .map_err(|err| err.to_string())?;
+                crate::vppapi::check_retval("fib_source_add", &reply, 6)
+                    .map_err(|err| err.to_string())?;
+                // Reply: {u16, u32 context, i32 retval,
+                // u8 id}.
+                *reply.get(10).ok_or_else(|| {
+                    "fib_source_add reply too short to carry the source id".to_string()
+                })?
+            }
+        };
+        // Resolve every interface before mutating: an
+        // unknown interface fails the apply by name
+        // with the previous set intact (the replace
+        // call itself is also atomic per family,
+        // measured: an invalid path leaves the old set
+        // untouched).
+        let interfaces = self.transport.interfaces().map_err(String::from)?;
+        let index_of = |name: &str| -> Result<u32, String> {
+            interfaces
+                .iter()
+                .find(|(_, seen)| seen == name)
+                .map(|(index, _)| *index)
+                .ok_or_else(|| {
+                    format!("default-route candidate interface {name} not in the dataplane")
+                })
+        };
+        for family in [
+            crate::defaultroute::DefaultRouteFamily::Ipv4,
+            crate::defaultroute::DefaultRouteFamily::Ipv6,
+        ] {
+            let family_paths: Vec<vppgen::RouteV2Path> = paths
+                .iter()
+                .filter(|path| path.family == family)
+                .map(|path| {
+                    Ok(vppgen::RouteV2Path {
+                        sw_if_index: index_of(&path.interface)?,
+                        nexthop: path.nexthop.clone(),
+                        preference: path.preference,
+                    })
+                })
+                .collect::<Result<_, String>>()?;
+            // Duplicate sources from an earlier double
+            // registration: clear their sets so only the
+            // owner can contribute.
+            for duplicate in ours.iter().skip(1) {
+                let body =
+                    vppgen::ip_route_add_del_v2_body(false, family.is_ipv6(), *duplicate, &[])?;
+                self.call_checked("ip_route_add_del_v2", CallIntent::Delete, &body)?;
+            }
+            let body = vppgen::ip_route_add_del_v2_body(
+                !family_paths.is_empty(),
+                family.is_ipv6(),
+                source_id,
+                &family_paths,
+            )?;
+            self.call_checked(
+                "ip_route_add_del_v2",
+                if family_paths.is_empty() {
+                    CallIntent::Delete
+                } else {
+                    CallIntent::Set
+                },
+                &body,
+            )?;
+            // Readback: the lookup names the winning
+            // source and its paths. Another candidate
+            // winning inside the set is the design (the
+            // preference order), and an unresolved
+            // nexthop still reads back as its path; what
+            // must hold is that our source contributes
+            // exactly the desired set -- shadowed or
+            // missing paths fail by name instead of
+            // silently forwarding elsewhere (the F60
+            // shape). An empty set must not win.
+            let reply = self
+                .client
+                .call(
+                    "ip_route_lookup_v2",
+                    &vppgen::ip_route_lookup_v2_body(family.is_ipv6()),
+                )
+                .map_err(|err| err.to_string())?;
+            let (winner, held) = vppgen::ip_route_lookup_v2_parse(&reply, family.is_ipv6())?;
+            if family_paths.is_empty() {
+                if winner == source_id {
+                    return Err(format!(
+                        "default-route readback: {} still contributes from source {} after the candidate set was emptied (F60)",
+                        family.prefix(),
+                        vppgen::WAN_DEFAULT_SOURCE
+                    ));
+                }
+                continue;
+            }
+            let mut want: Vec<(u32, Option<String>, u8)> = family_paths
+                .iter()
+                .map(|path| (path.sw_if_index, path.nexthop.clone(), path.preference))
+                .collect();
+            let mut got = held;
+            want.sort();
+            got.sort();
+            if winner != source_id || got != want {
+                return Err(format!(
+                    "default-route readback: {} winner source {winner} paths {got:?}, want source {source_id} ({}) paths {want:?}; the candidate set is shadowed or incomplete (F60)",
+                    family.prefix(),
+                    vppgen::WAN_DEFAULT_SOURCE
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn sw_interface_dump(&mut self) -> Result<Vec<(u32, String)>, String> {
         self.transport.interfaces().map_err(String::from)
     }
@@ -2984,6 +3176,25 @@ impl VppApiOps for FakeVppApiOps {
             policies.len(),
             classified.join(",")
         ))
+    }
+
+    fn default_route_converge(
+        &mut self,
+        paths: &[crate::defaultroute::VppPath],
+    ) -> Result<(), String> {
+        let rows: Vec<String> = paths
+            .iter()
+            .map(|path| {
+                format!(
+                    "{} via {} {} pref {}",
+                    path.family.prefix(),
+                    path.nexthop.as_deref().unwrap_or("-"),
+                    path.interface,
+                    path.preference
+                )
+            })
+            .collect();
+        self.record(format!("default_route_converge [{}]", rows.join("; ")))
     }
 
     fn sw_interface_dump(&mut self) -> Result<Vec<(u32, String)>, String> {
@@ -5357,6 +5568,17 @@ fn plan_interface_names(plan: &EdgePlan) -> Vec<String> {
     for conn in &plan.nm_connections {
         push(&conn.ifname);
     }
+    for candidate in &plan.default_routes {
+        if !candidate.interface.is_empty() {
+            push(&candidate.interface);
+        }
+        if let Some(host) = &candidate.host_interface {
+            push(host);
+        }
+    }
+    for interface in &plan.forwarding_interfaces {
+        push(interface);
+    }
     for line in plan.system_config.iter().chain(plan.routing_yaml.iter()) {
         let trimmed = line.trim();
         if let Some(name) = trimmed
@@ -6871,6 +7093,146 @@ impl RealTarget {
     /// re-assert is logged by name and polling
     /// continues: the copy may still land on its own,
     /// and the budget-end error names the attempts.
+    /// Converges the plan's WAN default-route candidates
+    /// (F60) into the data plane's forwarding FIB, after
+    /// the routing daemon applied: VPP planes program
+    /// the candidate set directly under the agent's FIB
+    /// source (never through FRR/zebra, whose static
+    /// default loses to the host RA/DHCP default in the
+    /// RIB -- the tranche-24 F60 mechanism); the kernel
+    /// plane renders candidates plus a mirror of the
+    /// main table's non-default routes into the
+    /// forwarding table and points LAN/tunnel ingress at
+    /// it, leaving the management main table untouched;
+    /// cradle renders candidates into the zebra-rs
+    /// document (merged before the steering routes, see
+    /// [`crate::cradleml`]), so nothing remains here.
+    /// Runtime facts (learned gateways, carrier, monitor
+    /// verdicts) come from the observers' overlay; this
+    /// apply is the only route writer. Notes for
+    /// candidates that cannot render yet are journaled
+    /// by name, never silently dropped, and never fail
+    /// the apply (a learned gateway that has not
+    /// arrived yet is a state, not an error).
+    fn converge_default_routes(
+        &mut self,
+        plan: &EdgePlan,
+        retract: &EdgePlan,
+    ) -> Result<(), String> {
+        let runtime = crate::defaultroute::load_runtime_state(&self.cfg.state_dir);
+        if plan.dataplane.uses_vpp() {
+            let (paths, notes) = crate::defaultroute::vpp_paths(&plan.default_routes, &runtime);
+            for note in notes {
+                eprintln!("reflexion-agent: {note}");
+            }
+            // Always converge, even with an empty set:
+            // a plane switch or a removed WAN must clear
+            // the agent source's previous paths, and a
+            // VPP restart must re-assert them.
+            return self.vpp.default_route_converge(&paths);
+        }
+        if plan.dataplane == DataPlane::Cradle {
+            return Ok(());
+        }
+        // Kernel plane. With no candidate in the
+        // resulting or displaced plan there is nothing
+        // to converge or clean up.
+        if plan.default_routes.is_empty() && retract.default_routes.is_empty() {
+            return Ok(());
+        }
+        let management = self.management_interface(plan, retract);
+        let mut main_routes = Vec::new();
+        for family in [
+            crate::defaultroute::DefaultRouteFamily::Ipv4,
+            crate::defaultroute::DefaultRouteFamily::Ipv6,
+        ] {
+            let mut argv: Vec<&str> = vec!["ip"];
+            if family.is_ipv6() {
+                argv.push("-6");
+            }
+            argv.extend(["-json", "route", "show", "table", "main"]);
+            let output = self.run(&argv)?;
+            Self::check(&output, "ip route show table main")?;
+            main_routes.extend(crate::defaultroute::parse_kernel_routes(
+                &output.stdout,
+                family,
+            ));
+        }
+        let (desired, notes) = crate::defaultroute::kernel_forwarding_routes(
+            &plan.default_routes,
+            &runtime,
+            &main_routes,
+            management.as_deref(),
+        );
+        for note in notes {
+            eprintln!("reflexion-agent: {note}");
+        }
+        let mut current = Vec::new();
+        for family in [
+            crate::defaultroute::DefaultRouteFamily::Ipv4,
+            crate::defaultroute::DefaultRouteFamily::Ipv6,
+        ] {
+            let table = crate::defaultroute::KERNEL_FORWARDING_TABLE.to_string();
+            let mut argv: Vec<&str> = vec!["ip"];
+            if family.is_ipv6() {
+                argv.push("-6");
+            }
+            argv.extend(["-json", "route", "show", "table", &table]);
+            let output = self.run(&argv)?;
+            Self::check(&output, "ip route show forwarding table")?;
+            current.extend(crate::defaultroute::parse_kernel_routes(
+                &output.stdout,
+                family,
+            ));
+        }
+        for argv in crate::defaultroute::kernel_route_commands(&desired, &current) {
+            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+            let output = self.run(&refs)?;
+            // A delete of a row that vanished meanwhile
+            // (device teardown removes its routes) is
+            // the desired state already.
+            let is_delete = argv.get(2).map(String::as_str) == Some("del")
+                || argv.get(3).map(String::as_str) == Some("del");
+            if !output.success && !is_delete {
+                Self::check(&output, &argv.join(" "))?;
+            }
+        }
+        // Ingress rules: only while candidates exist.
+        // With no candidate the forwarding table holds
+        // only the mirror, and pointing ingress at it
+        // would change plain routing for nothing.
+        let desired_interfaces: &[String] = if plan.default_routes.is_empty() {
+            &[]
+        } else {
+            &plan.forwarding_interfaces
+        };
+        let mut current_rules = Vec::new();
+        for family in [
+            crate::defaultroute::DefaultRouteFamily::Ipv4,
+            crate::defaultroute::DefaultRouteFamily::Ipv6,
+        ] {
+            let mut argv: Vec<&str> = vec!["ip"];
+            if family.is_ipv6() {
+                argv.push("-6");
+            }
+            argv.extend(["rule", "show"]);
+            let output = self.run(&argv)?;
+            Self::check(&output, "ip rule show")?;
+            current_rules.extend(crate::defaultroute::parse_forwarding_rules(
+                &output.stdout,
+                family,
+            ));
+        }
+        for argv in crate::defaultroute::kernel_rule_commands(desired_interfaces, &current_rules) {
+            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+            let output = self.run(&refs)?;
+            if !output.success && !argv.iter().any(|tok| tok == "del") {
+                Self::check(&output, &argv.join(" "))?;
+            }
+        }
+        Ok(())
+    }
+
     fn fib_readback(&mut self, plan: &EdgePlan) -> Result<(), String> {
         if self.plane != ControlPlane::Frr || !plan.dataplane.uses_vpp() {
             return Ok(());
@@ -7722,6 +8084,29 @@ impl RealTarget {
             // a nexthop to leak onto.
             return Ok(());
         };
+        // Nexthops the plan itself binds by
+        // construction -- candidate gateways and
+        // multilink link gateways merged into the
+        // zebra-rs document address-only (the model has
+        // no interface leaf, F60) -- are not unbound
+        // operator gateways: their egress was decided
+        // by the translator / steering usable map,
+        // which excludes management.
+        let mut bound_vias: Vec<String> = plan
+            .default_routes
+            .iter()
+            .filter_map(|candidate| candidate.nexthop.clone())
+            .collect();
+        for line in &plan.vpp_api {
+            let toks: Vec<&str> = line.split_whitespace().collect();
+            if toks.starts_with(&["multilink", "link", "add"]) {
+                if let Some(pos) = toks.iter().position(|tok| *tok == "via") {
+                    if let Some(via) = toks.get(pos + 1) {
+                        bound_vias.push(via.to_string());
+                    }
+                }
+            }
+        }
         let resulting_names = plan_interface_names(plan);
         let retract_only: Vec<String> = plan_interface_names(retract)
             .into_iter()
@@ -7739,6 +8124,9 @@ impl RealTarget {
             let Some(via) = via else {
                 continue;
             };
+            if bound_vias.contains(&via) {
+                continue;
+            }
             let argv: Vec<&str> = if via.contains(':') {
                 vec!["ip", "-6", "route", "get", &via]
             } else {
@@ -9090,6 +9478,10 @@ impl RealTarget {
         // a 200 without them was tranche 13's silent
         // blackhole after the FRR restart.
         self.fib_readback(plan)?;
+        // WAN default-route candidates (F60) converge
+        // into the forwarding FIB once interfaces,
+        // tunnels and the routing daemon are in place.
+        self.converge_default_routes(plan, &retract)?;
         self.exec_host_config(&plan.host_config)?;
         self.refresh_names_from_dump();
         // The file record moves LAST: it is the engine's
