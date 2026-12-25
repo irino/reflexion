@@ -9702,6 +9702,69 @@ impl PlanTarget for RealTarget {
         self.apply_guarded(resulting, ApplyMode::Delta { apply, retract })
     }
 
+    /// Runtime re-convergence (finding F61): only the
+    /// WAN default-route candidates re-converge, with
+    /// the fresh overlay folded in — no other section
+    /// of the applied plan is re-programmed, and the
+    /// file record does not move. VPP and kernel
+    /// planes converge the candidate set directly;
+    /// cradle candidates live in the zebra-rs
+    /// document, so the candidate-merged document is
+    /// re-applied only when it differs from the saved
+    /// one (an overlay tick that changes no rendered
+    /// nexthop or winner issues no vtyctl call). The
+    /// cradle steering loop is not a second writer
+    /// for this: it re-reads the overlay whenever a
+    /// selection change makes it apply, and
+    /// overlay-only changes converge here, under the
+    /// sync engine's target lock.
+    fn converge_runtime(&mut self, plan: &EdgePlan) -> Result<(), String> {
+        if plan.dataplane != DataPlane::Cradle {
+            return self.converge_default_routes(plan, &EdgePlan::default());
+        }
+        let merged_routing_yaml = if self.cradle_ml.is_some() {
+            let management = self.management_interface(plan, &EdgePlan::default());
+            let cradle_ml = self.cradle_ml.as_mut().expect("checked above");
+            cradle_ml.merged_routing_yaml(plan, &mut *self.runner, management.as_deref())?
+        } else {
+            // No steering component composed: the
+            // candidate merge alone is the document.
+            let runtime = crate::defaultroute::load_runtime_state(&self.cfg.state_dir);
+            let (merged, notes) = crate::defaultroute::merge_zebra_candidates(
+                &plan.routing_yaml,
+                &plan.default_routes,
+                &runtime,
+            );
+            for note in notes {
+                eprintln!("reflexion-agent: {note}");
+            }
+            merged
+        };
+        let mut doc: Vec<&str> = Vec::new();
+        doc.extend(plan.system_config.iter().map(String::as_str));
+        doc.extend(merged_routing_yaml.iter().map(String::as_str));
+        let text = if doc.is_empty() {
+            "{}\n".to_string()
+        } else {
+            let mut text = doc.join("\n");
+            text.push('\n');
+            text
+        };
+        if fs::read_to_string(self.zebra_path()).ok().as_deref() == Some(text.as_str()) {
+            return Ok(());
+        }
+        // The merged document judges by the same
+        // nexthop preflight as an apply's (F5): a
+        // learned gateway that resolves onto the
+        // management path is refused by name, and the
+        // saved document stays authoritative.
+        let mut effective = plan.clone();
+        effective.routing_yaml = merged_routing_yaml.clone();
+        self.route_preflight(&effective, &EdgePlan::default())?;
+        let had_previous = self.zebra_path().exists();
+        self.exec_zebra(plan, &merged_routing_yaml, had_previous)
+    }
+
     fn multilink_state(&self) -> crate::multilink::MultilinkState {
         self.multilink
             .as_ref()
@@ -16822,6 +16885,91 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
         assert_ne!(report.mode, SyncMode::Noop);
         let document = fs::read_to_string(dir.path().join("zebra-config.yaml")).unwrap();
         assert!(!document.contains("10.50.0.0/16"), "{document}");
+    }
+
+    #[test]
+    fn cradle_overlay_only_change_reconverges_the_document() {
+        // F61: with the request set unchanged, a
+        // carrier-down overlay fact must re-render the
+        // candidate merge (the backup WAN becomes the
+        // winning default) through runtime
+        // re-convergence; a second re-convergence with
+        // the same overlay applies nothing again.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner(Arc::new(Mutex::new(FakeRunner::new().respond(
+            "show running-config",
+            CmdOutput::ok("system:\ninterface:\n- if-name: pci-1\n- if-name: pci-2\nrouter:\n"),
+        ))));
+        let mut cfg = cfg_for(dir.path());
+        cfg.management_interface = Some("mgmt0".to_string());
+        let mut target = RealTarget::new(
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            dir.path(),
+            cfg,
+            ControlPlane::ZebraRs,
+            DataPlane::Cradle,
+            None,
+        )
+        .unwrap();
+        let steering = crate::cradleml::CradleMultilinkTarget::with_link_states(
+            dir.path(),
+            Box::new(AllUsable),
+        )
+        .unwrap();
+        target.set_cradle_multilink(steering);
+        let engine = SyncEngine::with_options_and_target(
+            dir.path(),
+            ControlPlane::ZebraRs,
+            DataPlane::Cradle,
+            Box::new(target),
+        )
+        .unwrap();
+        let wan = |dev_id: &str, addr: &str, gateway: &str, metric: u64| {
+            json!({
+                "entity": "interfaces", "message": "add-interface",
+                "params": {
+                    "dev_id": dev_id, "deviceType": "dpdk", "type": "WAN",
+                    "addr": addr, "gateway": gateway, "isAssigned": true,
+                    "metric": metric,
+                },
+            })
+        };
+        let set = vec![
+            wan("pci:1", "203.0.113.2/24", "203.0.113.1", 100),
+            wan("pci:2", "198.51.100.2/24", "198.51.100.1", 200),
+        ];
+        engine.sync(&set, false).unwrap();
+        let document = fs::read_to_string(dir.path().join("zebra-config.yaml")).unwrap();
+        assert!(document.contains("- address: 203.0.113.1"), "{document}");
+        assert!(!document.contains("198.51.100.1"), "{document}");
+        let applies = runner.calls_matching("apply --filename");
+
+        // Carrier down on the winning WAN, overlay
+        // only: the request set does not change.
+        let applied = engine.applier().applied_state().unwrap().unwrap();
+        let winner = applied
+            .plan
+            .default_routes
+            .iter()
+            .find(|candidate| candidate.nexthop.as_deref() == Some("203.0.113.1"))
+            .expect("winning candidate");
+        let mut runtime = crate::defaultroute::RuntimeState::default();
+        runtime.carrier.insert(winner.key(), false);
+        crate::defaultroute::save_runtime_state(dir.path(), &runtime).unwrap();
+        engine.reconverage_runtime().unwrap();
+        let document = fs::read_to_string(dir.path().join("zebra-config.yaml")).unwrap();
+        assert!(document.contains("- address: 198.51.100.1"), "{document}");
+        assert!(!document.contains("203.0.113.1"), "{document}");
+        assert_eq!(runner.calls_matching("apply --filename"), applies + 1);
+
+        // Same overlay again: the merged document is
+        // unchanged, so nothing is re-applied.
+        engine.reconverage_runtime().unwrap();
+        assert_eq!(runner.calls_matching("apply --filename"), applies + 1);
+        // The applied record never moved.
+        let applied = engine.applier().applied_state().unwrap().unwrap();
+        assert_eq!(applied.requests, set);
     }
 
     #[test]

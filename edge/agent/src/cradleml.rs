@@ -38,7 +38,16 @@
 //!   one level up). The loop re-reads the applied
 //!   state after computing and skips its apply if a
 //!   sync landed meanwhile, so it never overwrites a
-//!   newer plan with a stale derivation;
+//!   newer plan with a stale derivation. An
+//!   overlay-only change (carrier / monitor verdict /
+//!   learned gateway, finding F61) is not the loop's
+//!   to apply: it converges through the sync engine's
+//!   runtime re-convergence into the real target,
+//!   which re-applies the candidate-merged document
+//!   when it differs from the saved one. The loop
+//!   re-reads the overlay whenever a selection change
+//!   makes it apply, so its document never reverts a
+//!   candidate merge the re-convergence installed;
 //! - the WAN default-route candidates (F60) merge
 //!   into the same document first, as one static entry
 //!   per family whose nexthops carry their effective
@@ -595,6 +604,11 @@ fn steering_cycle<P: ProbeTransport>(
         return Ok(());
     }
     let desired = desired_from_plan(&applied.plan)?;
+    // No steering rules: nothing for this loop to do.
+    // Plain-DIA candidate changes from the overlay
+    // still converge — through the sync engine's
+    // runtime re-convergence into the real target
+    // (F61), not through a second writer here.
     if desired.rules.is_empty() {
         if !stored.desired.rules.is_empty() {
             stored.desired = KernelDesired::default();
@@ -634,6 +648,13 @@ fn steering_cycle<P: ProbeTransport>(
         (default4.as_deref(), default6.as_deref()),
     );
     refuse_management_egress(&selections, management)?;
+    // The gate is selection/desired change only: an
+    // overlay-only change (F61) converges through the
+    // sync engine's runtime re-convergence, not here,
+    // so the document keeps one writer per cause. The
+    // overlay is re-read inside the gate, so a
+    // selection-driven apply carries the latest
+    // candidate merge and never reverts it.
     if selections != stored.selections || desired != stored.desired {
         // A sync may have landed while probing: never
         // overwrite a newer plan with a stale

@@ -82,6 +82,34 @@ use std::path::PathBuf;
 use crate::fwabf::FwabfTransport;
 use crate::multilink::MultilinkState;
 
+/// Resolves one dev_id to its physical host netdev
+/// name, when it names one: a `pci:<addr>` dev_id
+/// through the PCI device's net directory
+/// (`/sys/bus/pci/devices/<addr>/net`), any other
+/// dev_id when it is itself an existing netdev.
+/// Shared by the carrier feeder and the default-route
+/// observer (finding F61): on VPP planes a candidate's
+/// `host_interface` is the linux-cp tap (`vpp0`-style),
+/// whose carrier does not follow the physical link,
+/// so carrier must be read from the device the
+/// dev_id names, not from the tap.
+pub(crate) fn netdev_for_dev_id(sys_root: &std::path::Path, dev_id: &str) -> Option<String> {
+    if let Some(addr) = dev_id.strip_prefix("pci:") {
+        let dir = sys_root.join("bus/pci/devices").join(addr).join("net");
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .ok()?
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        return names.into_iter().next();
+    }
+    if sys_root.join("class/net").join(dev_id).exists() {
+        return Some(dev_id.to_string());
+    }
+    None
+}
+
 /// The feeder's configuration: how to map VPP
 /// interface names to host netdevs, and where sysfs
 /// lives (a parameter so tests can build a fake tree).
@@ -131,24 +159,9 @@ impl CarrierFeedConfig {
     }
 
     /// Resolves one dev_id to a host netdev name, when
-    /// it names one: a `pci:<addr>` dev_id through the
-    /// PCI device's net directory, any other dev_id
-    /// when it is itself an existing netdev.
+    /// it names one (see [`netdev_for_dev_id`]).
     fn netdev_for_dev_id(&self, dev_id: &str) -> Option<String> {
-        if let Some(addr) = dev_id.strip_prefix("pci:") {
-            let dir = self.sys_root.join("bus/pci/devices").join(addr).join("net");
-            let mut names: Vec<String> = std::fs::read_dir(dir)
-                .ok()?
-                .filter_map(|entry| entry.ok())
-                .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                .collect();
-            names.sort();
-            return names.into_iter().next();
-        }
-        if self.netdev_exists(dev_id) {
-            return Some(dev_id.to_string());
-        }
-        None
+        netdev_for_dev_id(&self.sys_root, dev_id)
     }
 
     /// The host netdev behind a link's VPP interface

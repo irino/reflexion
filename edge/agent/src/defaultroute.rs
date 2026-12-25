@@ -1142,6 +1142,42 @@ mod render_tests {
     }
 
     #[test]
+    fn nhid_form_routes_still_carry_the_gateway() {
+        // F64 check, measured against iproute2 6.1.0
+        // in a network namespace: a default route
+        // installed through a nexthop id (the
+        // systemd-networkd DHCP/RA shape) still
+        // renders `gateway` and `dev` beside `nhid` in
+        // `ip -json route` output, both families, so
+        // the learned-gateway pickup needs no nexthop
+        // resolution of its own.
+        let main4 = parse_kernel_routes(
+            r#"[{"dst":"default","nhid":42,"gateway":"192.0.2.1","dev":"wan0","protocol":"dhcp","metric":100,"flags":[]},{"dst":"192.0.2.0/24","dev":"wan0","protocol":"kernel","scope":"link","prefsrc":"192.0.2.2","flags":[]}]"#,
+            DefaultRouteFamily::Ipv4,
+        );
+        let candidate4 = DefaultRouteCandidate {
+            host_interface: Some("wan0".to_string()),
+            ..wan(DefaultRouteFamily::Ipv4, "wan1", None, 100)
+        };
+        assert_eq!(
+            learned_gateway(&candidate4, &main4).unwrap().nexthop,
+            "192.0.2.1"
+        );
+        let main6 = parse_kernel_routes(
+            r#"[{"dst":"default","nhid":43,"gateway":"fe80::1","dev":"wan0","protocol":"ra","metric":100,"flags":[],"pref":"medium"}]"#,
+            DefaultRouteFamily::Ipv6,
+        );
+        let candidate6 = DefaultRouteCandidate {
+            host_interface: Some("wan0".to_string()),
+            ..wan(DefaultRouteFamily::Ipv6, "wan1", None, 100)
+        };
+        assert_eq!(
+            learned_gateway(&candidate6, &main6).unwrap().nexthop,
+            "fe80::1"
+        );
+    }
+
+    #[test]
     fn learned_gateway_takes_only_dhcp_or_ra_defaults() {
         let candidate = wan(DefaultRouteFamily::Ipv6, "wan1", None, 100);
         let main = parse_kernel_routes(

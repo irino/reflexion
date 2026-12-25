@@ -89,6 +89,22 @@ pub trait PlanTarget: Send {
         retract: &EdgePlan,
         resulting: &EdgePlan,
     ) -> Result<(), String>;
+    /// Re-converges the runtime-derived state of the
+    /// already-applied `plan` after an observer fact
+    /// changed (finding F61): the WAN default-route
+    /// candidates' effective metrics / learned gateways
+    /// fold in the runtime overlay at converge time, so
+    /// an overlay-only change must reach the target even
+    /// though the desired request set — and therefore
+    /// the plan diff — is unchanged. This is not an
+    /// apply: it must not re-program the plan's other
+    /// sections, and it runs under the same single
+    /// writer (the sync engine's target lock) as every
+    /// apply. Targets with no runtime-derived state
+    /// (the file target) keep the default no-op.
+    fn converge_runtime(&mut self, _plan: &EdgePlan) -> Result<(), String> {
+        Ok(())
+    }
     /// The multilink state this target wants persisted
     /// in the applied state after a successful apply
     /// (design 5.1). Targets without multilink state
@@ -482,6 +498,45 @@ impl SyncEngine {
     /// stamp a change the operator never made.
     pub fn resync(&self, desired: &[Value]) -> Result<SyncReport, String> {
         self.sync_impl(desired, false, false)
+    }
+
+    /// Re-converges the runtime-derived state of the
+    /// applied plan after an observer fact changed
+    /// (finding F61): the link-monitor / carrier /
+    /// learned-gateway overlay, or the kernel main-table
+    /// mirror it feeds. The desired request set does
+    /// not change on an overlay tick, so routing this
+    /// through [`SyncEngine::resync`] is absorbed by
+    /// the empty-diff `Noop` and the candidate
+    /// convergence never runs — tranche 25's carrier
+    /// exclusion and monitor watermark were recorded
+    /// in the overlay and never actuated. This entry
+    /// instead hands the persisted applied plan to
+    /// [`PlanTarget::converge_runtime`] under the
+    /// target lock (the single writer), without
+    /// touching the applied record, its history, or
+    /// the configuration-applied hook: no configuration
+    /// changed. A failed applied state, or one from
+    /// other planes, escalates to the ordinary sync
+    /// (which forces a full replacement) rather than
+    /// converging runtime state over a plan that is
+    /// not known to be installed. With nothing applied
+    /// there is nothing to converge.
+    pub fn reconverage_runtime(&self) -> Result<(), String> {
+        let state = self
+            .applier
+            .applied_state()
+            .map_err(|err| err.to_string())?;
+        let Some(state) = state else {
+            return Ok(());
+        };
+        if state.failed || state.plan.plane != self.plane || state.plan.dataplane != self.dataplane
+        {
+            self.sync_impl(&state.requests, false, false)?;
+            return Ok(());
+        }
+        let mut target = self.target.lock().expect("sync target mutex");
+        target.converge_runtime(&state.plan)
     }
 
     fn sync_impl(
@@ -1706,6 +1761,9 @@ mod tests {
         /// The displaced plans full replacements carried
         /// (F5), shared with the test.
         replacements: std::sync::Arc<std::sync::Mutex<Vec<EdgePlan>>>,
+        /// The plans `converge_runtime` was handed
+        /// (F61), shared with the test.
+        runtime_converges: std::sync::Arc<std::sync::Mutex<Vec<EdgePlan>>>,
     }
 
     impl Default for MockTarget {
@@ -1714,6 +1772,7 @@ mod tests {
                 full_script: Default::default(),
                 delta_result: Ok(()),
                 replacements: Default::default(),
+                runtime_converges: Default::default(),
             }
         }
     }
@@ -1750,6 +1809,14 @@ mod tests {
         ) -> Result<(), String> {
             self.delta_result.clone()
         }
+
+        fn converge_runtime(&mut self, plan: &EdgePlan) -> Result<(), String> {
+            self.runtime_converges
+                .lock()
+                .expect("runtime converges lock")
+                .push(plan.clone());
+            Ok(())
+        }
     }
 
     fn engine(target: MockTarget) -> (tempfile::TempDir, SyncEngine) {
@@ -1777,6 +1844,43 @@ mod tests {
 
         let report = engine.sync(&changed, true).unwrap();
         assert_eq!(report.mode, SyncMode::Full);
+    }
+
+    #[test]
+    fn runtime_reconvergence_bypasses_the_noop_diff() {
+        // F61: an overlay-only change leaves the
+        // request set identical, so a plain resync is a
+        // Noop that never reaches the target's runtime
+        // convergence; reconverage_runtime must hand
+        // the applied plan to converge_runtime anyway,
+        // without moving the applied record.
+        let converges: std::sync::Arc<std::sync::Mutex<Vec<EdgePlan>>> = Default::default();
+        let target = MockTarget {
+            runtime_converges: converges.clone(),
+            ..Default::default()
+        };
+        let (_dir, engine) = engine(target);
+        // Nothing applied yet: nothing to converge.
+        engine.reconverage_runtime().unwrap();
+        assert!(converges.lock().expect("lock").is_empty());
+
+        let set = vec![iface("pci:1", "10.0.0.1/24")];
+        engine.sync(&set, false).unwrap();
+        let report = engine.resync(&set).unwrap();
+        assert_eq!(report.mode, SyncMode::Noop);
+        assert!(
+            converges.lock().expect("lock").is_empty(),
+            "a plain resync stays a noop (F61 keeps the Noop discipline)"
+        );
+
+        engine.reconverage_runtime().unwrap();
+        engine.reconverage_runtime().unwrap();
+        let seen = converges.lock().expect("lock");
+        assert_eq!(seen.len(), 2, "each overlay tick re-converges");
+        let applied = engine.applier().applied_state().unwrap().unwrap();
+        assert_eq!(seen[0], applied.plan);
+        assert_eq!(applied.requests, set);
+        assert!(!applied.failed);
     }
 
     #[test]

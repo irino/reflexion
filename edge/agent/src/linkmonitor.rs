@@ -529,12 +529,26 @@ fn main_table_routes(family: DefaultRouteFamily) -> Vec<crate::defaultroute::Ker
 /// so the actuation rules are unit-tested; the thread
 /// supplies the live observations. Returns the new
 /// overlay and notes for verdicts that cannot actuate.
+///
+/// Carrier is read from the physical netdev the
+/// candidate's dev_id resolves to (finding F61): on
+/// VPP planes `host_interface` is the linux-cp tap,
+/// whose carrier stays up while the physical link is
+/// down, so reading it there never excludes a dead
+/// WAN. The probe bind and the learned-gateway
+/// observation stay on the host interface — the tap
+/// is where DHCP/RA routes and probe egress live.
+/// A dev_id that resolves to no physical netdev
+/// (lab veth shapes, tunnel operator defaults) falls
+/// back to the host interface, with a note naming
+/// both; the thread reports each distinct note once.
 pub fn observe_runtime(
     plan: &EdgePlan,
     family_states: &BTreeMap<String, bool>,
     main_routes: &[crate::defaultroute::KernelRoute],
     bindable: &dyn Fn(&str) -> bool,
     carrier: &dyn Fn(&str) -> Option<bool>,
+    sys_root: &Path,
 ) -> (RuntimeState, Vec<String>) {
     let mut runtime = RuntimeState::default();
     let mut notes = Vec::new();
@@ -555,8 +569,21 @@ pub fn observe_runtime(
                 (None, _) => {}
             }
         }
-        if let Some(host) = host {
-            if let Some(up) = carrier(host) {
+        let carrier_dev = match crate::carrier::netdev_for_dev_id(sys_root, &candidate.dev_id) {
+            Some(netdev) => Some(netdev),
+            None => {
+                if let Some(host) = host {
+                    notes.push(format!(
+                        "default-route candidate {}: dev_id {} resolves to no physical netdev; carrier is observed on host interface {host} instead",
+                        candidate.key(),
+                        candidate.dev_id
+                    ));
+                }
+                host.map(str::to_string)
+            }
+        };
+        if let Some(dev) = carrier_dev {
+            if let Some(up) = carrier(&dev) {
                 runtime.carrier.insert(candidate.key(), up);
             }
         }
@@ -617,6 +644,7 @@ pub fn spawn_link_monitor(
                             &main_routes,
                             &host_netdev_exists,
                             &read_carrier,
+                            Path::new("/sys"),
                         );
                         for note in &notes {
                             if !noted.contains(note) {
@@ -640,7 +668,13 @@ pub fn spawn_link_monitor(
                             }
                             last_runtime = Some(runtime);
                             last_mirror = mirror;
-                            if let Err(err) = engine.resync(&state.requests) {
+                            // F61: an overlay/mirror-only
+                            // change leaves the request set
+                            // identical, so this must not go
+                            // through resync — its empty-diff
+                            // Noop never reaches the candidate
+                            // convergence.
+                            if let Err(err) = engine.reconverage_runtime() {
                                 eprintln!("link monitor: re-convergence failed: {err}");
                             }
                         }
@@ -922,12 +956,14 @@ mod tests {
             r#"[{"dst":"default","gateway":"203.0.113.1","dev":"wan1-host","protocol":"dhcp","metric":100}]"#,
             DefaultRouteFamily::Ipv4,
         );
+        let sys = tempfile::tempdir().unwrap();
         let (runtime, notes) = observe_runtime(
             &plan,
             &states,
             &main,
             &|host| host == "wan1-host",
             &|host| (host == "wan1-host").then_some(true),
+            sys.path(),
         );
         // Bindable IPv4 verdict actuates; unbindable
         // IPv6 verdict is noted, never recorded.
@@ -935,13 +971,76 @@ mod tests {
         assert!(!runtime
             .monitor
             .contains_key(&monitor_key("wan1", DefaultRouteFamily::Ipv6)));
-        assert_eq!(notes.len(), 1);
-        assert!(notes[0].contains("does not actuate"));
+        // The unbindable-verdict note, plus the F61
+        // carrier fallback note: dev_id "wan1" names no
+        // netdev under the empty sysfs, so carrier
+        // falls back to the host interface by name.
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(notes.iter().any(|note| note.contains("does not actuate")));
+        assert!(notes
+            .iter()
+            .any(|note| note.contains("wan1") && note.contains("wan1-host")));
         assert_eq!(runtime.learned.len(), 1);
         assert_eq!(
             runtime.learned.values().next().unwrap().nexthop,
             "203.0.113.1"
         );
         assert_eq!(runtime.carrier.len(), 1);
+        assert!(runtime.carrier.values().next().unwrap());
+    }
+
+    #[test]
+    fn carrier_is_read_from_the_physical_netdev_not_the_tap() {
+        // F61: on VPP planes host_interface is the
+        // linux-cp tap, whose carrier stays up while
+        // the physical link is down. The observer must
+        // resolve the candidate's pci: dev_id through
+        // sysfs and read the physical netdev's carrier;
+        // the learned gateway still comes from the tap.
+        use crate::defaultroute::{DefaultRouteCandidate, DefaultRouteOrigin};
+        let sys = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(sys.path().join("bus/pci/devices/0000:00:08.0/net/wan-phys"))
+            .unwrap();
+        std::fs::create_dir_all(sys.path().join("class/net/wan-phys")).unwrap();
+        let mut plan = plan(vec![], vec![]);
+        plan.default_routes = vec![DefaultRouteCandidate {
+            family: DefaultRouteFamily::Ipv4,
+            origin: DefaultRouteOrigin::Dhcp,
+            dev_id: "pci:0000:00:08.0".to_string(),
+            nexthop: None,
+            interface: "GigabitEthernet0/8/0".to_string(),
+            host_interface: Some("vpp0".to_string()),
+            metric: 100,
+            monitor_id: None,
+            monitored: false,
+        }];
+        let main = parse_kernel_routes(
+            r#"[{"dst":"default","gateway":"203.0.113.1","dev":"vpp0","protocol":"dhcp","metric":100}]"#,
+            DefaultRouteFamily::Ipv4,
+        );
+        let (runtime, notes) = observe_runtime(
+            &plan,
+            &BTreeMap::new(),
+            &main,
+            &|_| true,
+            // The tap reads up, the physical link down.
+            &|dev| match dev {
+                "vpp0" => Some(true),
+                "wan-phys" => Some(false),
+                _ => None,
+            },
+            sys.path(),
+        );
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(runtime.carrier.len(), 1);
+        assert!(
+            !runtime.carrier.values().next().unwrap(),
+            "physical carrier down must exclude the candidate (F61)"
+        );
+        assert_eq!(
+            runtime.learned.values().next().unwrap().nexthop,
+            "203.0.113.1",
+            "learned gateway observation stays on the tap"
+        );
     }
 }
