@@ -437,7 +437,7 @@ protocol / translation / application seams:
   lock; failure or cross-plane state escalates to the
   ordinary full sync) instead of the request-set diff,
   whose empty-diff Noop absorbed overlay changes in
-  tranche 25 (F61), and candidate carrier is resolved Tranche 26 PASSed F62, F61 kernel/monitor and cradle rendering, FAILed F65-F67 (fixed in code patches 195-197; cradle forwarding now in the `fwd` VRF), re-validation pending tranche 27; 21 parents unchanged.
+  tranche 25 (F61), and candidate carrier is resolved Tranche 27 PASSed F65/F67 and plane-switch residue, left F66 cradle `fwd` VRF PARTIAL (IPv4 PASS, IPv6 FAIL F68; punt filters in code patch 199), re-validation pending tranche 28; 21 parents unchanged.
   from the physical netdev through sysfs, not the
   linux-cp tap. The kernel table-199 read treats the
   absent table as empty through the classifier shared

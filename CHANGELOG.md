@@ -191,6 +191,20 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Changed
 
+- **Phase 6 tranche 27 results reflected** (open
+  item ED-02): recorded exactly as judged, no
+  upgrades. PASS: F65 AF-XDP carrier exclusion
+  (1 lost, about 0.41 s, failback), F67 DHCP
+  learned candidate (real lease, uncovered shape
+  withheld by name, dhcp+gateway6), plane-switch
+  residue. PARTIAL: F66 cradle `fwd` VRF (IPv4 all
+  shapes PASS, iperf about 489 Mbit/s, management
+  default unchanged; IPv6 all shapes 0/5, new
+  finding F68). Direct-.deb fallback not run.
+  F68 punt filters are in code in patch 199, live
+  re-validation pending tranche 28. ED-02b.1/b.2
+  and ML-01a not closed; no parent closes, 21
+  parents unchanged.
 - **Phase 6 tranche 26 results reflected** (open
   item ED-02): recorded exactly as judged, no
   upgrades. PASS: F62, F61 kernel carrier/monitor,

@@ -166,10 +166,11 @@ fallback and hold); operator/Tunnel/learned PARTIAL
 and DHCP onlink missing, plus an unverified area
 behind F61; no product fix; tunnel non-recursion
 not run); plane switch PARTIAL. Live re-validation
-of F61-F64 is pending tranche 27 (tranche 26: F62/F61-kernel/F61-monitor/cradle-render/RA/Tunnel PASS; F65-F67 FAIL, fixed in code); ED-02b.1/b.2 and
+of F68 is pending tranche 28 (tranche 27: F65/F67/plane-switch PASS; F66 PARTIAL -- IPv4 PASS, IPv6 FAIL F68, punt filters in code patch 199); ED-02b.1/b.2 and
 ML-01a are not closed, no parent closes, count
 stays 21 parents.
-The DPDK traffic legs and cradle remain unverified, and
+The DPDK traffic legs and cradle IPv6 remain
+unverified (cradle IPv4 PASSed tranche 27), and
 multilink under traffic PASSed its AF-XDP core
 re-verify in tranche 21 (F52 fixed live), its
 carrier timed leg in tranche 22 and quality
@@ -177,9 +178,8 @@ re-selection, load-balancing and override in
 tranche 23, kernel multilink with carrier timed
 failover and kernel IPv6 steering in tranche 24, with
 AF-XDP static-candidate core PASSing in tranche 25
-with carrier/monitor (F61), kernel absent-table
-(F62), cradle readback (F63) and learned-gateway
-(F64) re-validation pending tranche 27 (tranche 26: F62/F61-kernel/F61-monitor/cradle-render/RA/Tunnel PASS; F65-F67 FAIL, fixed in code) (open item
+with cradle cold-state IPv6 (F68)
+re-validation pending tranche 28 (tranche 27: F65/F67/plane-switch PASS; F66 PARTIAL -- IPv4 PASS, IPv6 FAIL F68, punt filters in code patch 199) (open item
 ED-02), so no
 data plane is production-verified. The full list of what is open
 is [open-items.md](open-items.md); this document is the
@@ -430,9 +430,9 @@ Three levels, kept separate everywhere in this project:
   (F61), kernel PARTIAL (F62), cradle FAIL (F63),
   operator/Tunnel/learned PARTIAL (F64 candidate,
   tunnel non-recursion not run) and plane switch
-  PARTIAL; F61-F63 are fixed in code in patches
-  191-193, F64 needs no product fix, live
-  re-validation pending tranche 27 (tranche 26: F62/F61-kernel/F61-monitor/cradle-render/RA/Tunnel PASS; F65-F67 FAIL, fixed in code); ED-02b.2/ML-01a
+  PARTIAL; tranche 26 confirmed F61-F63, tranche 27
+  PASSed F65/F67 and left F66 PARTIAL (F68), live
+  re-validation pending tranche 28 (tranche 27: F65/F67/plane-switch PASS; F66 PARTIAL -- IPv4 PASS, IPv6 FAIL F68, punt filters in code patch 199); ED-02b.2/ML-01a
   and ED-02b.1 not closed, 21 parents unchanged,
   plus DPDK vfio binding and reboot persistence on virtio NICs
   (link criterion unmet in the lab). This is a VM/veth medium:
@@ -448,10 +448,8 @@ Three levels, kept separate everywhere in this project:
   and override PASSed tranche 23; kernel multilink
   and kernel IPv6 steering PASSed tranche 24; AF-XDP
   IPv6 steering static-candidate core PASSed
-  tranche 25 (F60), with carrier/monitor (F61),
-  kernel absent table 199 (F62), cradle (F63) and
-  learned-gateway/tunnel-non-recursion (F64)
-  re-validation pending tranche 27 (tranche 26: F62/F61-kernel/F61-monitor/cradle-render/RA/Tunnel PASS; F65-F67 FAIL, fixed in code));
+  tranche 25 (F60), with cradle cold-state IPv6 (F68)
+  re-validation pending tranche 28 (tranche 27: F65/F67/plane-switch PASS; F66 PARTIAL -- IPv4 PASS, IPv6 FAIL F68, punt filters in code patch 199));
   VPP-to-VPP
   certificate negotiation and full certificate
   redistribution proof (the ED-02a.1 multi-VM remainder;
@@ -485,13 +483,14 @@ listed here but open there is process or proposal bookkeeping.
   strongSwan IKEv2 PSK and certificate legs, AF-XDP QoS
   marking/policing
   and the VPP ikev2 ESP leg are verified only in the
-  single-VM netns variant (tranches 9-25);
-  DPDK traffic and cradle are unverified. See the
+  single-VM netns variant (tranches 9-27);
+  DPDK traffic and cradle IPv6 are unverified
+  (cradle IPv4 PASSed tranche 27). See the
   verification boundary above. This is the limitation that
   matters most.
 - **WAN default-route candidates: static core
   live-verified, actuation remainder pending**
-  (F60/F61-F64, tranches 25-26): gateway/
+  (F60/F61-F68, tranches 25-27): gateway/
   gateway6, DHCP/RA/NetworkManager-learned and operator
   defaults compete by metric in the forwarding FIB only;
   the host management default is never taken. Cradle
@@ -503,14 +502,16 @@ listed here but open there is process or proposal bookkeeping.
   main table and re-renders it); a link-monitor verdict
   actuates only where the probe can bind to the WAN host
   netdev; PPPoE derives no candidate (no subsystem).
-  Tranche 25 PASSed the AF-XDP static-candidate core;
-  carrier/monitor actuation (F61), the kernel absent
-  table 199 first apply (F62), cradle candidates
-  (F63) and learned-gateway uptake with tunnel
-  non-recursion (F64) are fixed or shaped in code
-  and the runbook, live re-validation pending
-  tranche 26. On zebra-rs, BGP redistribution
-  renders `connected`, so kernel routes are not
+  Tranches 25-27 PASSed the AF-XDP static-candidate
+  core, carrier/monitor actuation, kernel absent-table
+  first apply, RA/DHCP learned uptake, Tunnel default
+  and plane-switch residue; cradle IPv4 traffic PASSed
+  in the `fwd` VRF (tranche 27, about 489 Mbit/s) but
+  cold-state IPv6 FAILed as F68, punt filters in code
+  patch 199, live re-validation pending tranche 28.
+  The direct-.deb fallback was not run. On zebra-rs,
+  BGP redistribution renders `connected`, so kernel
+  routes are not
   redistributed as in the FRR form (F63).
 - **Distribution is tarballs only**: tagged releases publish
   management (backend + frontend bundle) and edge (agent)

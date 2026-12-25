@@ -1111,9 +1111,12 @@ rollback` は前の設定スナップショットを復元します。
   候補中核が実機検証済みです（Phase 6 第25弾：metric
   順序／swap、ECMP、link-local gateway6、ホスト main
   既定経路不変）。carrier／monitor 作動、kernel 未存在
-  テーブルの初回 apply、cradle 候補、学習 gateway
-  取り込み、Tunnel 非再帰はコード修正・再現形状固定
-  済みで、実機再検証は第27弾待ち（第26弾：F62・F61 kernel／monitor・cradle描画・RA・Tunnel PASS、F65〜F67 FAILでコード修正済み）です。cradle では同一
+  テーブルの初回 apply、学習 gateway 取り込み、
+  Tunnel 非再帰、プレーン切替残留は第26〜第27弾で
+  PASSし、cradle IPv4 も `fwd` VRF で PASSしましたが、
+  冷状態 IPv6 は F68 で FAILしました（punt フィルタは
+  パッチ199でコード実装済み、直接 deb フォールバック
+  は未実施）。実機再検証は第28弾待ち（第27弾：F65・F67・プレーン切替 PASS、F66 PARTIAL——IPv4 PASS、IPv6 は F68 で FAIL、punt フィルタはパッチ199でコード実装済み）です。cradle では同一
   link-local nexthop が畳まれ、候補デフォルトは
   OSPF／BGP へ再配布されず、link-monitor 判定は probe
   が WAN ホスト netdev に束縛できる場合のみ作動し、

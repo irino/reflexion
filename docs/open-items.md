@@ -3042,6 +3042,34 @@ closes, count stays 21 parents.
   withheld until connected coverage). Real-lease
   adjacency resolution is unproven; live
   re-validation pending tranche 27.
+- Tranche 27 (2026-12-25) ran the F65-F67 legs
+  exactly as judged, no upgrades: F65 AF-XDP
+  carrier PASS (1 lost, about 0.41 s, failback),
+  F67 DHCP learned PASS (real lease, uncovered
+  shape withheld by name, dhcp+gateway6),
+  plane-switch residue PASS; F66 cradle `fwd` VRF
+  PARTIAL (IPv4 all shapes PASS, iperf about
+  489 Mbit/s, management default unchanged; IPv6
+  all shapes 0/5). Direct-.deb fallback not run.
+  ED-02b.1/b.2 and ML-01a are not closed; 21
+  parents unchanged.
+- Finding F68 (tranche 27): cradle cold-state IPv6
+  never starts. The cradle eBPF datapath has no
+  ND/multicast punt, so with `::/0` in the
+  forwarding FIB a solicited-node multicast NS is
+  forwarded toward the WAN nexthop instead of
+  reaching the kernel stack; host-initiated ping6
+  works and IPv4 ARP is unaffected. Not
+  VRF-specific -- cradle-general, exposed when the
+  `fwd` VRF put `::/0` in the FIB. Pinned zebra-rs
+  26.12.4 / cradle-rs 1.1.10 has no config knob
+  (pinned probe). Patch 199 renders tc flower punt
+  filters (ff00::/8, 224.0.0.0/4, broadcast) ahead
+  of the cradle program, but ordering against the
+  cradle program is live-unproven and the upstream
+  datapath punt remains the proper fix. Live
+  re-validation pending tranche 28 (legs fixed in
+  the runbook).
 - Carrier-down failover implemented in code
   (patches 172-173, maintainer decision 2026-12-23
   option (a), the host-carrier feed): the agent

@@ -188,6 +188,19 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Changed
 
+- **Phase 6 第27弾結果の反映**（未決事項 ED-02）：
+  判定どおり、格上げなしで記録しました。PASS：
+  F65 AF-XDP carrier 除外（欠落1発、約0.41秒、
+  failback）、F67 DHCP 学習候補（実リース、被覆
+  なし形状の名指し保留、dhcp＋gateway6）、
+  プレーン切替残留。PARTIAL：F66 cradle `fwd`
+  VRF（IPv4 全形状 PASS、iperf 約489 Mbit/s、
+  管理デフォルト不変。IPv6 は全形状0/5、新規
+  F68）。直接 deb フォールバックは未実施です。
+  F68 punt フィルタはパッチ199でコード実装済み、
+  実機再検証は第28弾待ちです。ED-02b.1／b.2・
+  ML-01a は閉じず、閉じた親はなく未決親21件
+  不変です。
 - **Phase 6 第26弾結果の反映**（未決事項 ED-02）：
   判定どおり、格上げなしで記録しました。PASS：
   F62、F61 kernel carrier／monitor、F61 AF-XDP

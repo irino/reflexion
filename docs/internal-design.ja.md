@@ -387,7 +387,7 @@ Dioxus アプリケーションで、最初の仕事は **基準クライアン�
   `converge_runtime` へ渡す。失敗・プレーン跨ぎ状態は
   通常の full sync へ格上げ）で走ります。第25弾では
   diff の空 Noop が overlay 変化を吸収していました
-  （F61）。候補 carrier は linux-cp tap ではなく 第26弾で F62・F61 kernel／monitor・cradle 描画は PASS、F65〜F67 は FAIL（パッチ195〜197でコード修正済み。cradle 転送は `fwd` VRF へ）。再検証は第27弾待ち、未決親21件不変です。
+  （F61）。候補 carrier は linux-cp tap ではなく 第27弾で F65・F67・プレーン切替残留は PASS、F66 cradle `fwd` VRF は PARTIAL（IPv4 PASS、IPv6 は新規 F68 で FAIL。punt フィルタはパッチ199でコード実装済み）。再検証は第28弾待ち、未決親21件不変です。
   sysfs 経由で物理 netdev から解決します。kernel
   table 199 の読みは、multilink 帯域テーブルと共有する
   分類器で未存在を空として扱い（F62、パッチ192）、

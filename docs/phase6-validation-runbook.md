@@ -653,18 +653,48 @@ Recording rules:
   contract), live re-validation pending tranche 27.
   ED-02b.1/b.2 and ML-01a are not closed; no parent
   closes, 21 parents unchanged.
-- **Tranche 27 planned (F65-F67 re-validation, not
-  run):** AF-XDP carrier exclusion with the
-  interface-map shape (overlay false in the down
-  window, preference flip, failback); cradle traffic
-  in the `fwd` VRF (show vrf, enslavement, VRF-table
-  routes, traffic both families, management default
-  unchanged, retract/plane-switch residue incl. XDP
-  detach); DHCP learned candidate in a real lease
-  shape (address + connected + proto dhcp default,
-  `show interface addr`, `show ip neighbor`, ARP
-  counters) plus the uncovered shape withheld with
-  its named note, and dhcp+gateway6 ping6.
+- **Tranche 27 result (2026-12-25):** exactly as
+  judged, no upgrades. PASS: F65 AF-XDP carrier
+  exclusion in the interface-map shape (1 lost,
+  about 0.41 s, overlay false in the down window,
+  failback), F67 DHCP learned candidate in a real
+  lease shape (uncovered shape withheld by name,
+  dhcp+gateway6), plane-switch residue (no manual
+  XDP detach either way). PARTIAL: F66 cradle
+  traffic in the `fwd` VRF -- IPv4 all shapes PASS
+  (iperf about 489 Mbit/s, management default
+  unchanged, retract clean) but IPv6 all shapes 0/5
+  (new F68: no ND/multicast punt in the cradle eBPF
+  datapath, so with `::/0` in the forwarding FIB
+  the solicited-node multicast NS is forwarded
+  toward the WAN nexthop and cold IPv6 never
+  starts; cradle-general, not VRF-specific; no
+  config knob in pinned zebra-rs 26.12.4 /
+  cradle-rs 1.1.10). Direct-.deb fallback not run
+  (apt pin path only). Patch 199 renders tc flower
+  punt filters (ff00::/8, 224.0.0.0/4, broadcast)
+  ahead of the cradle program; ordering is
+  live-unproven and the upstream datapath punt
+  remains the proper fix. ED-02b.1/b.2 and ML-01a
+  are not closed; no parent closes, 21 parents
+  unchanged.
+- **Tranche 28 planned (F68 re-validation, not
+  run):** cradle cold-state ND -- flush the client
+  neighbor table, then client-initiated ping6 to
+  the gateway addr6 and beyond, in every shape
+  that FAILed 0/5 in tranche 27. Captures:
+  `tc filter show` order and counters on every
+  cradle port and bridge SVI (punt filters ahead
+  of the cradle program, hit counts rising),
+  WAN-side capture proving no NS escapes toward
+  the WAN nexthop, the non-VRF + `::/0` control
+  shape, RA/MLD and IPv4 broadcast/DHCP punt, the
+  bridge SVI shape, cold start again after restart
+  and after plane switch, and retract residue
+  (filters, VRF, XDP). The direct-.deb fallback
+  was not run in tranche 27; run it in tranche 28
+  or record it again as not run -- do not claim
+  it.
 
 ### P6-09 — Multilink failover and quality re-selection
 

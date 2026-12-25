@@ -102,10 +102,8 @@ DPDK トラフィック脚と cradle は未検証で、multilink
 再選択・load-balancing・override も第23弾で PASS、
 kernel multilink＋carrier timed と kernel IPv6
 steering も第24弾で PASSしたものの、AF-XDP IPv6
-steering 静的候補中核は第25弾で PASSし、carrier／
-monitor（F61）・kernel 未存在 table（F62）・cradle
-読み戻し（F63）・学習 gateway（F64）の再検証が
-第27弾待ち（第26弾：F62・F61 kernel／monitor・cradle描画・RA・Tunnel PASS、F65〜F67 FAILでコード修正済み）として残ります（未決事項 ED-02）。第24弾
+steering 静的候補中核は第25弾で PASSし、cradle
+冷状態 IPv6（F68）の再検証が第28弾待ち（第27弾：F65・F67・プレーン切替 PASS、F66 PARTIAL——IPv4 PASS、IPv6 は F68 で FAIL、punt フィルタはパッチ199でコード実装済み）として残ります（未決事項 ED-02）。第24弾
 （2026-12-24）では VPP 再起動直後初回 apply 脚も
 PASSしました（F56 実機解消確認、パッチ177：
 5.1秒で200、configVersion 773→774、保険不発、
@@ -415,11 +413,11 @@ VPP+AF-XDP の合格（単一 VM 版の veth 上を含む）は VPP+DPDK を
   LAN-NAT 1:1、kernel tc HTB QoS（逆向き policer 含む）、
   strongSwan IKEv2 PSK・証明書脚、AF-XDP QoS マーキング／
   policing、VPP ikev2 ESP 脚は単一 VM netns 版でのみ
-  検証済みで（第9〜第25弾）、DPDK トラフィックと cradle
-  は未検証です。上記の検証境界を参照。これが最も重い
+  検証済みで（第9〜第27弾）、DPDK トラフィックと cradle IPv6 は未検証です
+  （cradle IPv4 は第27弾で PASS）。上記の検証境界を参照。これが最も重い
   制限です。
 - **WAN デフォルト経路候補は静的中核が実機検証済み、
-  作動の残件は未検証**（F60／F61〜F64、第25〜第26弾）：
+  作動の残件は未検証**（F60／F61〜F68、第25〜第27弾）：
   gateway／gateway6、DHCP／RA／
   NetworkManager 学習、運用者デフォルトが metric で
   転送 FIB 内のみで競合し、ホスト管理デフォルト経路は
@@ -431,12 +429,15 @@ VPP+AF-XDP の合格（単一 VM 版の veth 上を含む）は VPP+DPDK を
   main table から学習して再描画します）。link-monitor
   判定は probe が WAN ホスト netdev に束縛できる場合
   のみ作動します。PPPoE は候補を導出しません
-  （サブシステム無し）。第25弾で AF-XDP 静的候補
-  中核は PASSし、carrier／monitor 作動（F61）、
-  kernel 未存在 table 199 の初回 apply（F62）、
-  cradle 候補（F63）、学習 gateway 取り込みと
-  Tunnel 非再帰（F64）はコード修正・再現形状固定
-  済みで実機再検証は第27弾待ち（第26弾：F62・F61 kernel／monitor・cradle描画・RA・Tunnel PASS、F65〜F67 FAILでコード修正済み）です。zebra-rs では
+  （サブシステム無し）。第25〜第27弾で AF-XDP
+  静的候補中核、carrier／monitor 作動、kernel
+  未存在 table 初回 apply、RA／DHCP 学習、
+  Tunnel デフォルト、プレーン切替残留は PASSし、
+  cradle IPv4 交通も `fwd` VRF で PASSしました
+  （第27弾、約489 Mbit/s）が、冷状態 IPv6 は F68
+  で FAILし、punt フィルタはパッチ199でコード
+  実装済み、直接 deb フォールバックは未実施、
+  実機再検証は第28弾待ち（第27弾：F65・F67・プレーン切替 PASS、F66 PARTIAL——IPv4 PASS、IPv6 は F68 で FAIL、punt フィルタはパッチ199でコード実装済み）です。zebra-rs では
   BGP 再配布は `connected` 描画のため、FRR 形式と
   違い kernel 経路は再配布されません（F63）。
 - **配布は tarball のみ**：タグ付きリリースは管理

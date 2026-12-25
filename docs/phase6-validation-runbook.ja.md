@@ -536,18 +536,44 @@ Docker の状態を採取し、`SHA256SUMS` で封をして tar 化します。
   で不採用）、実機再検証は第27弾待ちです。
   ED-02b.1／b.2・ML-01a は閉じず、閉じた親は
   なく未決親21件不変です。
-- **第27弾予定（F65〜F67 再検証、未実施）：**
-  interface-map 形状での AF-XDP carrier 除外
-  （down 窓で overlay false、preference 反転、
-  failback）、`fwd` VRF での cradle 交通
-  （show vrf、enslavement、VRF table 経路、両
-  family 交通、管理デフォルト不変、撤回・
-  プレーン切替残留と XDP detach）、実リース
-  形状での DHCP 学習候補（アドレス＋connected
-  ＋proto dhcp デフォルト、`show interface
-  addr`、`show ip neighbor`、ARP カウンタ）と
-  被覆なし形状の名指し保留、dhcp＋gateway6 の
-  ping6。
+- **第27弾結果（2026-12-25）：**判定どおり、
+  格上げなし。PASS：F65 interface-map 形状での
+  AF-XDP carrier 除外（欠落1発、約0.41秒、down
+  窓で overlay false、failback）、F67 実リース
+  形状での DHCP 学習候補（被覆なし形状の名指し
+  保留、dhcp＋gateway6）、プレーン切替残留
+  （手動 XDP detach なし）。PARTIAL：F66 `fwd`
+  VRF での cradle 交通——IPv4 全形状 PASS
+  （iperf 約489 Mbit/s、管理デフォルト不変、
+  撤回クリーン）だが IPv6 は全形状0/5（新規
+  F68：cradle eBPF datapath に ND／multicast
+  punt が無く、転送 FIB に `::/0` があると
+  solicited-node multicast 宛 NS が WAN
+  nexthop へ転送され冷状態 IPv6 が開始できない。
+  VRF 特有ではなく cradle 一般。ピン留め
+  zebra-rs 26.12.4／cradle-rs 1.1.10 に設定
+  knob なし）。直接 deb フォールバックは未実施
+  （apt ピン経路のみ）。パッチ199で tc flower
+  punt フィルタ（ff00::/8、224.0.0.0/4、
+  broadcast）を cradle プログラムの前段に描画
+  しますが、順序は実機未証明で、上流 datapath
+  の punt が本筋です。ED-02b.1／b.2・ML-01a は
+  閉じず、閉じた親はなく未決親21件不変です。
+- **第28弾予定（F68 再検証、未実施）：**cradle
+  冷状態 ND——client の neighbor 表を flush し、
+  第27弾で0/5だった全形状で client 発 ping6
+  （gateway addr6 宛とその先）を実施します。
+  キャプチャ：全 cradle ポートと bridge SVI の
+  `tc filter show` 順序とカウンタ（punt フィルタ
+  が cradle プログラムの前段にあり、hit 数が
+  増加）、NS が WAN nexthop へ放出されないこと
+  の WAN 側キャプチャ、非 VRF＋`::/0` 対照
+  形状、RA／MLD と IPv4 broadcast／DHCP の
+  punt、bridge SVI 形状、再起動後とプレーン
+  切替後の冷状態再開、撤回残留（フィルタ・
+  VRF・XDP）。直接 deb フォールバックは第27弾
+  で未実施のため、第28弾で実走するか、未実施
+  と再度記録すること——実施したと主張しない。
 
 ### P6-09 — multilink フェイルオーバと品質再選択
 
