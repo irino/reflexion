@@ -1246,6 +1246,17 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Fixed
 
+- **AF-XDP の carrier 除外が interface-map 経由で
+  解決するようになりました**（agent、未決事項
+  ED-02、発見事項 F65）：デフォルト経路 observer は
+  carrier を sysfs だけで解決していたため、明示
+  interface-map で橋渡しされた候補は linux-cp tap
+  へフォールバックし、carrier down でも除外され
+  ませんでした（第26弾、約33秒ブラックホール）。
+  multilink carrier feed と同じ解決記録
+  （interface-map と AF-XDP 一覧形式）を共有します。
+  実機再検証待ちで、閉じる項目はなく未決親は21件
+  のままです。
 - **carrier 除外と link-monitor 降格が作動する**
   （agent、未決事項 ED-02。発見事項 F61）：第25弾
   では overlay の変化（carrier down、monitor 判定、

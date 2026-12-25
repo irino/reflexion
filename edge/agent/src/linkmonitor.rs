@@ -538,17 +538,22 @@ fn main_table_routes(family: DefaultRouteFamily) -> Vec<crate::defaultroute::Ker
 /// WAN. The probe bind and the learned-gateway
 /// observation stay on the host interface — the tap
 /// is where DHCP/RA routes and probe egress live.
-/// A dev_id that resolves to no physical netdev
-/// (lab veth shapes, tunnel operator defaults) falls
-/// back to the host interface, with a note naming
-/// both; the thread reports each distinct note once.
+/// Resolution goes through the carrier feed's records
+/// (interface map and AF-XDP list forms, finding F65):
+/// a candidate bridged by the explicit map names no
+/// real PCI device, so sysfs alone falls back to the
+/// tap and exclusion never actuates. Only a candidate
+/// that resolves through none of them (tunnel operator
+/// defaults) falls back to the host interface, with a
+/// note naming both; the thread reports each distinct
+/// note once.
 pub fn observe_runtime(
     plan: &EdgePlan,
     family_states: &BTreeMap<String, bool>,
     main_routes: &[crate::defaultroute::KernelRoute],
     bindable: &dyn Fn(&str) -> bool,
     carrier: &dyn Fn(&str) -> Option<bool>,
-    sys_root: &Path,
+    carrier_config: &crate::carrier::CarrierFeedConfig,
 ) -> (RuntimeState, Vec<String>) {
     let mut runtime = RuntimeState::default();
     let mut notes = Vec::new();
@@ -569,7 +574,9 @@ pub fn observe_runtime(
                 (None, _) => {}
             }
         }
-        let carrier_dev = match crate::carrier::netdev_for_dev_id(sys_root, &candidate.dev_id) {
+        let carrier_dev = match carrier_config
+            .host_netdev_for_candidate(&candidate.dev_id, &candidate.interface)
+        {
             Some(netdev) => Some(netdev),
             None => {
                 if let Some(host) = host {
@@ -610,6 +617,7 @@ pub fn observe_runtime(
 pub fn spawn_link_monitor(
     engine: std::sync::Arc<SyncEngine>,
     state_dir: PathBuf,
+    carrier_config: crate::carrier::CarrierFeedConfig,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let applier = match Applier::new(&state_dir) {
@@ -644,7 +652,7 @@ pub fn spawn_link_monitor(
                             &main_routes,
                             &host_netdev_exists,
                             &read_carrier,
-                            Path::new("/sys"),
+                            &carrier_config,
                         );
                         for note in &notes {
                             if !noted.contains(note) {
@@ -957,13 +965,18 @@ mod tests {
             DefaultRouteFamily::Ipv4,
         );
         let sys = tempfile::tempdir().unwrap();
+        let config = crate::carrier::CarrierFeedConfig {
+            af_xdp_interfaces: Vec::new(),
+            interface_map: Vec::new(),
+            sys_root: sys.path().to_path_buf(),
+        };
         let (runtime, notes) = observe_runtime(
             &plan,
             &states,
             &main,
             &|host| host == "wan1-host",
             &|host| (host == "wan1-host").then_some(true),
-            sys.path(),
+            &config,
         );
         // Bindable IPv4 verdict actuates; unbindable
         // IPv6 verdict is noted, never recorded.
@@ -1029,7 +1042,11 @@ mod tests {
                 "wan-phys" => Some(false),
                 _ => None,
             },
-            sys.path(),
+            &crate::carrier::CarrierFeedConfig {
+                af_xdp_interfaces: Vec::new(),
+                interface_map: Vec::new(),
+                sys_root: sys.path().to_path_buf(),
+            },
         );
         assert!(notes.is_empty(), "{notes:?}");
         assert_eq!(runtime.carrier.len(), 1);
@@ -1041,6 +1058,55 @@ mod tests {
             runtime.learned.values().next().unwrap().nexthop,
             "203.0.113.1",
             "learned gateway observation stays on the tap"
+        );
+    }
+
+    #[test]
+    fn carrier_resolves_through_the_interface_map_bridge() {
+        // F65: the lab shape — dev_id names no real PCI
+        // device and the explicit interface map bridges
+        // it to the VPP name. The observer must read the
+        // bridged netdev's carrier, not the tap's.
+        use crate::defaultroute::{DefaultRouteCandidate, DefaultRouteOrigin};
+        let sys = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(sys.path().join("class/net/p6-wan-a")).unwrap();
+        let mut plan = plan(vec![], vec![]);
+        plan.default_routes = [DefaultRouteFamily::Ipv4, DefaultRouteFamily::Ipv6]
+            .into_iter()
+            .map(|family| DefaultRouteCandidate {
+                family,
+                origin: DefaultRouteOrigin::StaticWan,
+                dev_id: "pci:0000:00:08.00".to_string(),
+                nexthop: Some("10.10.1.2".to_string()),
+                interface: "p6-wan-a/0".to_string(),
+                host_interface: Some("vpp0".to_string()),
+                metric: 100,
+                monitor_id: None,
+                monitored: false,
+            })
+            .collect();
+        let config = crate::carrier::CarrierFeedConfig {
+            af_xdp_interfaces: vec!["p6-wan-a".to_string()],
+            interface_map: vec![("pci:0000:00:08.00".to_string(), "p6-wan-a/0".to_string())],
+            sys_root: sys.path().to_path_buf(),
+        };
+        let (runtime, notes) = observe_runtime(
+            &plan,
+            &BTreeMap::new(),
+            &[],
+            &|_| true,
+            &|dev| match dev {
+                "vpp0" => Some(true),
+                "p6-wan-a" => Some(false),
+                _ => None,
+            },
+            &config,
+        );
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(runtime.carrier.len(), 2);
+        assert!(
+            runtime.carrier.values().all(|up| !up),
+            "bridged physical carrier down must exclude both families (F65)"
         );
     }
 }

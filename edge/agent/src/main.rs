@@ -525,6 +525,23 @@ async fn run_channel(config: &AgentConfig, args: &ParsedArgs) -> ExitCode {
     // uses). The kernel/cradle steering loops run their
     // own monitor instances; the file target and
     // `simulate` never start any of them.
+    // F65: the carrier resolution records (interface
+    // map and AF-XDP list) are shared by the multilink
+    // carrier feed and the default-route observer; a
+    // malformed value already refused engine
+    // construction, so an error here only empties the
+    // records, loudly.
+    let carrier_config = match reflexion_agent::carrier::CarrierFeedConfig::from_env() {
+        Ok(config) => config,
+        Err(err) => {
+            eprintln!("carrier resolution records unavailable: {err}");
+            reflexion_agent::carrier::CarrierFeedConfig {
+                af_xdp_interfaces: Vec::new(),
+                interface_map: Vec::new(),
+                sys_root: std::path::PathBuf::from("/sys"),
+            }
+        }
+    };
     let _quality_monitor = if real_target && dataplane.uses_vpp() {
         // Carrier-down failover: only the AF-XDP plane
         // feeds host carrier to the plugin (DPDK's
@@ -533,13 +550,7 @@ async fn run_channel(config: &AgentConfig, args: &ParsedArgs) -> ExitCode {
         // list already refused engine construction, so
         // an error here only disables the feeder, loudly.
         let carrier = if dataplane == reflexion_agent::edge::DataPlane::VppAfXdp {
-            match reflexion_agent::carrier::CarrierFeedConfig::from_env() {
-                Ok(config) => Some(config),
-                Err(err) => {
-                    eprintln!("carrier feed disabled: {err}");
-                    None
-                }
-            }
+            Some(carrier_config.clone())
         } else {
             None
         };
@@ -617,6 +628,7 @@ async fn run_channel(config: &AgentConfig, args: &ParsedArgs) -> ExitCode {
         Some(reflexion_agent::linkmonitor::spawn_link_monitor(
             engine.clone(),
             config.state_dir.clone(),
+            carrier_config,
         ))
     } else {
         None

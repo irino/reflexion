@@ -187,8 +187,12 @@ impl CarrierFeedConfig {
                 }
             }
         }
-        // The AF-XDP list forms: the VPP name is the
-        // netdev name, or `<netdev>/<instance>`.
+        self.list_form_netdev(vpp_name)
+    }
+
+    /// The AF-XDP list forms: the VPP name is the
+    /// netdev name, or `<netdev>/<instance>`.
+    fn list_form_netdev(&self, vpp_name: &str) -> Option<String> {
         if self.af_xdp_interfaces.iter().any(|name| name == vpp_name) {
             return Some(vpp_name.to_string());
         }
@@ -200,6 +204,32 @@ impl CarrierFeedConfig {
             }
         }
         None
+    }
+
+    /// The physical host netdev behind one default-route
+    /// candidate (finding F65). The observer must resolve
+    /// carrier through the same records the multilink
+    /// carrier feed uses: a candidate bridged by the
+    /// explicit interface map (the lab veth shape, where
+    /// the dev_id names no real PCI device) otherwise
+    /// falls back to the linux-cp tap, whose carrier
+    /// never follows the physical link, and carrier
+    /// exclusion silently never actuates. Resolution
+    /// order matches the feed: sysfs for the dev_id,
+    /// then the interface map's name for the dev_id,
+    /// then the candidate interface's own list form.
+    pub fn host_netdev_for_candidate(&self, dev_id: &str, interface: &str) -> Option<String> {
+        if let Some(netdev) = self.netdev_for_dev_id(dev_id) {
+            return Some(netdev);
+        }
+        for (mapped_dev, mapped_name) in &self.interface_map {
+            if mapped_dev == dev_id {
+                if let Some(netdev) = self.list_form_netdev(mapped_name) {
+                    return Some(netdev);
+                }
+            }
+        }
+        self.list_form_netdev(interface)
     }
 
     /// One netdev's carrier: `Some(true)` up,
@@ -661,5 +691,32 @@ mod tests {
         feed.interfaces.push((4, "wan-b/2".to_string()));
         let summary = feeder.cycle(&state, &mut feed);
         assert_eq!(summary.fed, 2);
+    }
+
+    #[test]
+    fn candidate_resolution_uses_map_and_list_forms() {
+        // F65: the lab shape — dev_id names no real PCI
+        // device, the map bridges it to the VPP name, and
+        // the netdev is the name's prefix.
+        let (_dir, mut config) = fake_sys();
+        config.interface_map = vec![("pci:0000:00:09.00".to_string(), "wan-b/0".to_string())];
+        assert_eq!(
+            config.host_netdev_for_candidate("pci:0000:00:09.00", "wan-b/0"),
+            Some("wan-b".to_string())
+        );
+        // Sysfs PCI resolution still wins over the list
+        // form.
+        assert_eq!(
+            config.host_netdev_for_candidate("pci:0000:00:08.00", "wan-b/0"),
+            Some("wan-a".to_string())
+        );
+        // Kernel plain-name form resolves as itself.
+        assert_eq!(
+            config.host_netdev_for_candidate("wan-a", "wan-a"),
+            Some("wan-a".to_string())
+        );
+        // Unresolvable stays unresolvable (the observer
+        // falls back to the tap with a note).
+        assert_eq!(config.host_netdev_for_candidate("tunnel-1", "loop0"), None);
     }
 }

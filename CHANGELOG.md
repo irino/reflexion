@@ -1353,6 +1353,17 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **AF-XDP carrier exclusion resolves through the
+  interface map** (agent, open item ED-02; finding
+  F65): the default-route observer resolved carrier
+  only through sysfs, so a candidate bridged by the
+  explicit interface map fell back to the linux-cp
+  tap and was never excluded on carrier down
+  (tranche 26, about 33 s blackhole). It now shares
+  the multilink carrier feed's resolution records
+  (interface map and AF-XDP list forms). Live
+  re-validation pending; no item closes (open
+  parents stay 21).
 - **Carrier exclusion and link-monitor demotion now
   actuate** (agent, open item ED-02; finding F61):
   in tranche 25 overlay changes (carrier down,
