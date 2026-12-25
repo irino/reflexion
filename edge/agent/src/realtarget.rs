@@ -5291,12 +5291,29 @@ pub fn is_tc_line(line: &str) -> bool {
 /// - nft flush/delete of an absent table and tc
 ///   teardown of an absent qdisc: `No such file or
 ///   directory`, `... does not exist`, `Cannot find
-///   specified qdisc ...` (absent ingress), and
+///   specified qdisc ...` (absent ingress, and absent
+///   clsact probed on iproute2 6.1.0), and
 ///   `Cannot delete qdisc with handle of zero` — the
 ///   root delete on an interface carrying only the
 ///   default noqueue qdisc, whose handle is zero
 ///   (F31, Phase 6 tranche 8: the first kernel QoS
-///   apply failed 502 on exactly this).
+///   apply failed 502 on exactly this);
+/// - tc teardown of the ingress hook under the other
+///   kind's name: `Invalid qdisc name: must match
+///   existing qdisc.` — the QoS ingress qdisc and the
+///   cradle clsact qdisc (F68) occupy the same
+///   `ffff:` hook mutually exclusively, and a delete
+///   names the kind it expects, so deleting
+///   `ingress` while clsact is installed is refused
+///   by name (F69, Phase 6 tranche 28: every apply
+///   after the first cradle apply failed 502 on
+///   exactly this, restore included). Only a
+///   `tc qdisc del` naming `ingress` or `clsact`
+///   classifies, and only because teardown always
+///   attempts both names: the mismatch means the
+///   other kind occupies the hook and its own delete
+///   in the same teardown removes it, so a real
+///   failure of that delete still fails the apply.
 ///
 /// The intent gate is what keeps this safe: a delete
 /// told `File exists` and an add told `address not
@@ -5317,6 +5334,17 @@ pub(crate) fn host_command_idempotent(argv: &[&str], output: &str) -> bool {
         return false;
     }
     let lower = output.to_ascii_lowercase();
+    // F69: the ingress/clsact kind mismatch (see the
+    // classification list above), gated to the exact
+    // teardown shape so no other delete — a root
+    // delete included — can borrow it.
+    if deleting
+        && argv.starts_with(&["tc", "qdisc", "del"])
+        && matches!(argv.last(), Some(&"ingress" | &"clsact"))
+        && lower.contains("invalid qdisc name: must match existing qdisc")
+    {
+        return true;
+    }
     let markers: &[&str] = if deleting {
         &[
             "cannot find",
@@ -7713,14 +7741,37 @@ impl RealTarget {
 
     /// Tears down the tc state this target manages on
     /// the given interfaces: the root qdisc (the HTB
-    /// tree) and the ingress qdisc (the policer), the
-    /// two roots the kernel-family QoS rendering
-    /// (ED-07) creates. A root that is not there is
-    /// success (the rebuild that follows installs the
-    /// resulting plan's trees from a clean slate, which
-    /// is also what makes a full re-apply converge
-    /// changed rates instead of tolerating them as
-    /// "File exists").
+    /// tree), the ingress qdisc (the policer) — the
+    /// roots the kernel-family QoS rendering (ED-07)
+    /// creates — and the clsact qdisc carrying the
+    /// cradle multicast/ND punt filters (F68), on the
+    /// physical ports and bridge SVIs alike, since
+    /// both name themselves in tc lines and so join
+    /// the teardown set the same way. A root that is
+    /// not there is success (the rebuild that follows
+    /// installs the resulting plan's trees from a
+    /// clean slate, which is also what makes a full
+    /// re-apply converge changed rates instead of
+    /// tolerating them as "File exists").
+    ///
+    /// The ingress and clsact qdiscs occupy the same
+    /// `ffff:` hook mutually exclusively and a delete
+    /// names the kind it expects, so both names are
+    /// always attempted, ingress first (F69): with
+    /// the QoS ingress qdisc installed its delete
+    /// succeeds and the clsact delete then finds
+    /// nothing (`Cannot find specified qdisc ...`);
+    /// with clsact installed the ingress delete is
+    /// refused by name (`Invalid qdisc name: must
+    /// match existing qdisc.`, classified idempotent
+    /// for exactly this shape) and the clsact delete
+    /// removes the occupant, filters included. Either
+    /// order alone would wedge one plane's second
+    /// apply; attempting both, with the mismatch
+    /// tolerated only here, converges both, and a
+    /// real failure of the occupying kind's delete
+    /// still propagates — including on the restore
+    /// path, which re-runs this same teardown.
     fn teardown_tc(
         &mut self,
         interfaces: &std::collections::BTreeSet<String>,
@@ -7729,6 +7780,7 @@ impl RealTarget {
             for argv in [
                 vec!["tc", "qdisc", "del", "dev", interface.as_str(), "root"],
                 vec!["tc", "qdisc", "del", "dev", interface.as_str(), "ingress"],
+                vec!["tc", "qdisc", "del", "dev", interface.as_str(), "clsact"],
             ] {
                 let output = self.run(&argv)?;
                 let combined = format!("{}{}", output.stdout, output.stderr);
@@ -12878,7 +12930,7 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
         target.apply_delta(&apply, &retract, &resulting).unwrap();
         let calls = runner.calls();
         let joined: Vec<String> = calls.iter().map(|(argv, _)| argv.join(" ")).collect();
-        // Teardown of both roots precedes the rebuild,
+        // Teardown of the roots precedes the rebuild,
         // and every resulting tc line ran exactly once
         // (the apply set's class line was not run a
         // second time).
@@ -12896,6 +12948,16 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
         assert!(
             pos("tc qdisc del dev eth1 ingress")
                 < pos("tc qdisc add dev eth1 handle ffff: ingress"),
+            "{joined:?}"
+        );
+        // F69: the clsact delete is attempted after
+        // the ingress delete (so a QoS tree's ingress
+        // delete succeeds first) and before the
+        // rebuild.
+        assert!(
+            pos("tc qdisc del dev eth1 ingress") < pos("tc qdisc del dev eth1 clsact")
+                && pos("tc qdisc del dev eth1 clsact")
+                    < pos("tc qdisc add dev eth1 handle ffff: ingress"),
             "{joined:?}"
         );
         assert_eq!(
@@ -12951,6 +13013,10 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
             vec![
                 "tc qdisc del dev eth1 root".to_string(),
                 "tc qdisc del dev eth1 ingress".to_string(),
+                // F69: clsact is always attempted too;
+                // absent here, its cannot-find answer
+                // is the idempotent success.
+                "tc qdisc del dev eth1 clsact".to_string(),
             ]
         );
     }
@@ -12994,12 +13060,13 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
         // carries tc lines for: the addressing line's
         // interface is the same one here, so no second
         // teardown appears.
+        // Root, ingress and clsact (F69).
         assert_eq!(
             joined
                 .iter()
                 .filter(|call| call.starts_with("tc qdisc del"))
                 .count(),
-            2,
+            3,
             "{joined:?}"
         );
     }
@@ -13023,6 +13090,13 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
             .respond(
                 "tc qdisc del dev eth1 ingress",
                 CmdOutput::failed("Error: Cannot find specified qdisc on specified device."),
+            )
+            // F69: the clsact delete teardown now
+            // also attempts answers the same absent
+            // shape on a QoS-only interface.
+            .respond(
+                "tc qdisc del dev eth1 clsact",
+                CmdOutput::failed("Error: Cannot find specified qdisc on specified device."),
             );
         let mut target = make_target(
             dir.path(),
@@ -13042,6 +13116,176 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
         // A second apply (teardown now deleting a real
         // tree, answered success) also converges.
         target.apply_full(&plan).unwrap();
+    }
+
+    /// The cradle punt shape (F68) on a physical port
+    /// and a bridge SVI, as edge.rs renders it.
+    fn clsact_plan() -> EdgePlan {
+        EdgePlan {
+            dataplane: DataPlane::Kernel,
+            host_commands: vec![
+                "tc qdisc add dev eth1 clsact".to_string(),
+                "tc filter add dev eth1 ingress protocol ipv6 pref 1 flower dst_ip ff00::/8 action pass"
+                    .to_string(),
+                "tc qdisc add dev br1 clsact".to_string(),
+                "tc filter add dev br1 ingress protocol ipv6 pref 1 flower dst_ip ff00::/8 action pass"
+                    .to_string(),
+            ],
+            ..Default::default()
+        }
+    }
+
+    /// A runner answering teardown the way tranche 28's
+    /// VM did with clsact installed (F69): the root
+    /// delete meets the default noqueue qdisc, the
+    /// ingress delete is refused by name, and the
+    /// clsact delete succeeds (the fake's default).
+    fn clsact_installed_runner() -> SharedRunner {
+        SharedRunner(Arc::new(Mutex::new(
+            FakeRunner::new()
+                .respond(
+                    "tc qdisc del dev eth1 root",
+                    CmdOutput::failed("Error: Cannot delete qdisc with handle of zero."),
+                )
+                .respond(
+                    "tc qdisc del dev br1 root",
+                    CmdOutput::failed("Error: Cannot delete qdisc with handle of zero."),
+                )
+                .respond(
+                    "tc qdisc del dev eth1 ingress",
+                    CmdOutput::failed("Error: Invalid qdisc name: must match existing qdisc."),
+                )
+                .respond(
+                    "tc qdisc del dev br1 ingress",
+                    CmdOutput::failed("Error: Invalid qdisc name: must match existing qdisc."),
+                ),
+        )))
+    }
+
+    #[test]
+    fn clsact_reapply_and_retract_converge() {
+        // F69 (Phase 6 tranche 28, live): teardown
+        // deleted only root+ingress, so with the F68
+        // clsact qdisc installed the ingress delete
+        // was refused by name and every apply after
+        // the first failed 502, restore included, the
+        // version never advancing and retraction
+        // never landing. Teardown now attempts clsact
+        // too: re-apply converges, and retracting the
+        // punt shape tears both interfaces down with
+        // no rebuild.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = clsact_installed_runner();
+        let mut target = make_target(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::Kernel,
+        );
+        let plan = clsact_plan();
+        target.apply_full(&plan).unwrap();
+        target.apply_full(&plan).unwrap();
+        // Order per interface: root, ingress (refused
+        // by name, tolerated), clsact, then the
+        // rebuild's clsact add.
+        let joined: Vec<String> = runner
+            .calls()
+            .iter()
+            .map(|(argv, _)| argv.join(" "))
+            .collect();
+        let pos = |needle: &str| {
+            joined
+                .iter()
+                .position(|call| call == needle)
+                .unwrap_or_else(|| panic!("{needle} missing in {joined:?}"))
+        };
+        assert!(
+            pos("tc qdisc del dev eth1 root") < pos("tc qdisc del dev eth1 ingress")
+                && pos("tc qdisc del dev eth1 ingress") < pos("tc qdisc del dev eth1 clsact")
+                && pos("tc qdisc del dev eth1 clsact") < pos("tc qdisc add dev eth1 clsact"),
+            "{joined:?}"
+        );
+        assert_eq!(runner.calls_matching("tc qdisc del dev eth1 clsact"), 2);
+        assert_eq!(runner.calls_matching("tc qdisc del dev br1 clsact"), 2);
+        // Retraction: the empty plan over the clsact
+        // plan tears down and rebuilds nothing.
+        target
+            .apply_full_replacing(&EdgePlan::default(), &plan)
+            .unwrap();
+        assert_eq!(runner.calls_matching("tc qdisc del dev eth1 clsact"), 3);
+        assert_eq!(runner.calls_matching("tc qdisc del dev br1 clsact"), 3);
+        assert_eq!(runner.calls_matching("tc qdisc add dev eth1 clsact"), 2);
+        assert_eq!(runner.calls_matching("tc qdisc add dev br1 clsact"), 2);
+    }
+
+    #[test]
+    fn clsact_partial_rebuild_failure_restores_the_previous_tree() {
+        // The restore path re-runs the same teardown
+        // (tranche 28's restore failed on the same
+        // ingress delete): a rebuild that fails
+        // part-way must restore the previous clsact
+        // tree, not wedge on the kind mismatch a
+        // second time.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = clsact_installed_runner();
+        runner.fail_on("dst_ip 10.0.0.255/32");
+        let mut target = make_target(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::Kernel,
+        );
+        let mut changed = clsact_plan();
+        changed.host_commands.push(
+            "tc filter add dev eth1 ingress protocol ip pref 4 flower dst_ip 10.0.0.255/32 action pass"
+                .to_string(),
+        );
+        let err = target
+            .apply_full_replacing(&changed, &clsact_plan())
+            .unwrap_err();
+        assert!(err.contains("previous tc tree restored"), "{err}");
+        // Teardown + rebuild attempt, then teardown +
+        // previous-tree restore.
+        assert_eq!(runner.calls_matching("tc qdisc del dev eth1 clsact"), 2);
+        assert_eq!(runner.calls_matching("tc qdisc add dev eth1 clsact"), 2);
+        assert_eq!(runner.calls_matching("tc qdisc add dev br1 clsact"), 2);
+    }
+
+    #[test]
+    fn clsact_delete_real_failure_is_not_masked_by_the_mismatch() {
+        // The tolerated mismatch must not swallow a
+        // real failure of the occupying kind's own
+        // delete: clsact refusing deletion fails the
+        // apply, and the restore teardown failing the
+        // same way is reported, not hidden.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner(Arc::new(Mutex::new(
+            FakeRunner::new()
+                .respond(
+                    "tc qdisc del dev eth1 ingress",
+                    CmdOutput::failed("Error: Invalid qdisc name: must match existing qdisc."),
+                )
+                .respond(
+                    "tc qdisc del dev eth1 clsact",
+                    CmdOutput::failed("RTNETLINK answers: Operation not permitted"),
+                ),
+        )));
+        let mut target = make_target(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::Kernel,
+        );
+        let err = target.apply_full(&clsact_plan()).unwrap_err();
+        assert!(err.contains("tc teardown on eth1 failed"), "{err}");
+        assert!(
+            err.contains("restoring the previous tc tree also failed"),
+            "{err}"
+        );
+        assert!(err.contains("Operation not permitted"), "{err}");
+        // Both the rebuild teardown and the restore
+        // teardown attempted the clsact delete.
+        assert_eq!(runner.calls_matching("tc qdisc del dev eth1 clsact"), 2);
     }
 
     #[test]
@@ -16504,8 +16748,9 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
         // Step 4 convergence: apply, re-apply the same
         // plan, remove the QoS policy (the tree goes),
         // remove again (already-absent is success), and
-        // re-apply. Every full apply tears root+ingress
-        // down before rebuilding; the management
+        // re-apply. Every full apply tears
+        // root+ingress+clsact down before rebuilding;
+        // the management
         // interface is never a tc target.
         let dir = tempfile::tempdir().unwrap();
         let runner = SharedRunner(Arc::new(Mutex::new(af_packet_runner())));
@@ -16525,10 +16770,13 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
         target.apply_full_replacing(&no_qos, &tree).unwrap();
         target.apply_full_replacing(&no_qos, &no_qos).unwrap();
         target.apply_full_replacing(&tree, &no_qos).unwrap();
-        // Five full applies, five teardowns of both
-        // roots; three of them rebuild the tree.
+        // Five full applies, five teardowns of all
+        // three roots (F69: clsact included, so an
+        // orphaned punt qdisc converges away too);
+        // three of them rebuild the tree.
         assert_eq!(runner.calls_matching("tc qdisc del dev eth1 root"), 5);
         assert_eq!(runner.calls_matching("tc qdisc del dev eth1 ingress"), 5);
+        assert_eq!(runner.calls_matching("tc qdisc del dev eth1 clsact"), 5);
         assert_eq!(
             runner.calls_matching("tc qdisc add dev eth1 root handle 1: htb default 14"),
             3
@@ -17687,6 +17935,33 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
                 "Error: Cannot find specified qdisc on specified device.",
                 true,
             ),
+            // F69: absent clsact answers the same
+            // cannot-find shape (probed on iproute2
+            // 6.1.0), and the ingress delete against
+            // an installed clsact qdisc is refused by
+            // name (tranche 28, live) — idempotent
+            // only because teardown also attempts the
+            // clsact delete that removes the occupant.
+            // The clsact-named mirror classifies the
+            // same way; teardown's ingress-first order
+            // means it is not the shape a QoS tree
+            // produces (its ingress delete succeeds
+            // first, leaving the absent shape above).
+            (
+                &["tc", "qdisc", "del", "dev", "eth1", "clsact"],
+                "Error: Cannot find specified qdisc on specified device.",
+                true,
+            ),
+            (
+                &["tc", "qdisc", "del", "dev", "p6-lan1", "ingress"],
+                "Error: Invalid qdisc name: must match existing qdisc.",
+                true,
+            ),
+            (
+                &["tc", "qdisc", "del", "dev", "p6-lan1", "clsact"],
+                "Error: Invalid qdisc name: must match existing qdisc.",
+                true,
+            ),
             (
                 &["ip", "link", "set", "dev", "fwvx1", "down"],
                 "Cannot find device",
@@ -17723,6 +17998,27 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
                     "tc", "qdisc", "add", "dev", "eth1", "root", "handle", "1:", "htb",
                 ],
                 "Error: Cannot delete qdisc with handle of zero.",
+                false,
+            ),
+            // F69 negatives: the kind-mismatch shape
+            // tolerates nothing outside the exact
+            // ingress/clsact teardown delete — not an
+            // add, not a root delete (which names no
+            // kind and must not leave an HTB tree
+            // behind), not another family's delete.
+            (
+                &["tc", "qdisc", "add", "dev", "eth1", "clsact"],
+                "Error: Invalid qdisc name: must match existing qdisc.",
+                false,
+            ),
+            (
+                &["tc", "qdisc", "del", "dev", "eth1", "root"],
+                "Error: Invalid qdisc name: must match existing qdisc.",
+                false,
+            ),
+            (
+                &["ip", "link", "del", "eth1"],
+                "Error: Invalid qdisc name: must match existing qdisc.",
                 false,
             ),
             (
