@@ -1193,6 +1193,115 @@ mod render_tests {
     }
 
     #[test]
+    fn kernel_route_and_rule_argv_are_exact() {
+        // F62: the forwarding-table argv is pinned
+        // whole — verb, prefix, via/onlink, dev,
+        // table, metric, and the family flag's place —
+        // because a fake accepting any order masks a
+        // misplaced argument iproute2 rejects (the
+        // F59 shape).
+        let desired = vec![
+            KernelRoute {
+                family: DefaultRouteFamily::Ipv4,
+                prefix: "0.0.0.0/0".to_string(),
+                nexthop: Some("192.0.2.1".to_string()),
+                dev: "wan0".to_string(),
+                metric: 100,
+                protocol: String::new(),
+            },
+            KernelRoute {
+                family: DefaultRouteFamily::Ipv6,
+                prefix: "::/0".to_string(),
+                nexthop: Some("fe80::1".to_string()),
+                dev: "wan0".to_string(),
+                metric: 200,
+                protocol: String::new(),
+            },
+            KernelRoute {
+                family: DefaultRouteFamily::Ipv4,
+                prefix: "192.0.2.0/24".to_string(),
+                nexthop: None,
+                dev: "wan0".to_string(),
+                metric: 0,
+                protocol: String::new(),
+            },
+        ];
+        let stale = vec![KernelRoute {
+            family: DefaultRouteFamily::Ipv6,
+            prefix: "2001:db8::/32".to_string(),
+            nexthop: Some("fe80::9".to_string()),
+            dev: "wan9".to_string(),
+            metric: 50,
+            protocol: String::new(),
+        }];
+        assert_eq!(
+            kernel_route_commands(&desired, &stale),
+            vec![
+                vec![
+                    "ip",
+                    "-6",
+                    "route",
+                    "del",
+                    "2001:db8::/32",
+                    "via",
+                    "fe80::9",
+                    "onlink",
+                    "dev",
+                    "wan9",
+                    "table",
+                    "199",
+                    "metric",
+                    "50",
+                ],
+                vec![
+                    "ip",
+                    "route",
+                    "replace",
+                    "0.0.0.0/0",
+                    "via",
+                    "192.0.2.1",
+                    "onlink",
+                    "dev",
+                    "wan0",
+                    "table",
+                    "199",
+                    "metric",
+                    "100",
+                ],
+                vec![
+                    "ip", "-6", "route", "replace", "::/0", "via", "fe80::1", "onlink", "dev",
+                    "wan0", "table", "199", "metric", "200",
+                ],
+                vec![
+                    "ip",
+                    "route",
+                    "replace",
+                    "192.0.2.0/24",
+                    "dev",
+                    "wan0",
+                    "table",
+                    "199",
+                    "metric",
+                    "0",
+                ],
+            ]
+        );
+        assert_eq!(
+            kernel_rule_commands(&["lan0".to_string()], &[]),
+            vec![
+                vec!["ip", "rule", "add", "pref", "21000", "iif", "lan0", "lookup", "199",],
+                vec!["ip", "-6", "rule", "add", "pref", "21000", "iif", "lan0", "lookup", "199",],
+            ]
+        );
+        assert_eq!(
+            kernel_rule_commands(&[], &[(DefaultRouteFamily::Ipv4, "lan0".to_string())]),
+            vec![vec![
+                "ip", "rule", "del", "pref", "21000", "iif", "lan0", "lookup", "199",
+            ]]
+        );
+    }
+
+    #[test]
     fn forwarding_rules_parse_and_converge() {
         let current = parse_forwarding_rules(
             "0:\tfrom all lookup local\n21000:\tfrom all iif lan0 lookup 199\n20000:\tfrom all iif lan0 lookup 200\n",

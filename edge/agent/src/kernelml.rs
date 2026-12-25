@@ -121,7 +121,9 @@ use crate::applier::Applier;
 use crate::edge::{DataPlane, EdgePlan};
 use crate::monitor::{IcmpProbe, ProbeTransport, QualityFeed, QualityMonitor};
 use crate::multilink::{parse_desired, AppliedLink, AppliedPolicy, MultilinkState};
-use crate::realtarget::{host_command_idempotent, CmdOutput, CommandRunner, SystemRunner};
+use crate::realtarget::{
+    absent_table, host_command_idempotent, CmdOutput, CommandRunner, SystemRunner,
+};
 use ml_core::{
     Decision, Engine, Fallback, FibInfo, Group, GroupOrder, Link, Metric, Policy, Quality,
     RequirementOverride, Rng,
@@ -933,31 +935,6 @@ fn run_checked(
         output.stderr.trim()
     };
     Err(format!("{what} failed: {detail}"))
-}
-
-/// Whether a failed `ip route show table <n>` means
-/// the table does not exist yet, as opposed to a real
-/// read failure. Probed against iproute2 6.1.0:
-/// `ip route show table 200` on an absent table exits
-/// 2 with `Error: ipv4: FIB table does not exist.`
-/// (plus `Dump terminated`) on stderr; the IPv6 form
-/// says `ipv6:`. Phase 6 tranche 23 (F58) saw the same
-/// message on the VM. The classification is by intent,
-/// not by broadening the shared idempotence rule
-/// (which deliberately tolerates nothing for `show`):
-/// this read is the agent checking its own band table
-/// before the `replace` that creates it, so an absent
-/// table is exactly the empty state, while any other
-/// failure still fails the apply. Sibling reads need
-/// no such case: `route show default` and the
-/// `table all` dump are best-effort, and `route flush`
-/// of an absent table is already tolerated by the
-/// deleting intent in `host_command_idempotent`.
-fn absent_table(output: &CmdOutput) -> bool {
-    !output.success
-        && format!("{}{}", output.stdout, output.stderr)
-            .to_ascii_lowercase()
-            .contains("fib table does not exist")
 }
 
 /// The `ip route replace` argv installing `route` in

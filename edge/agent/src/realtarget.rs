@@ -394,6 +394,17 @@ pub struct FakeRunner {
     fib_missing_until_reassert: Vec<String>,
     /// Prefixes already re-asserted through the fake.
     fib_reasserted: Vec<String>,
+    /// Kernel forwarding table 199 state (finding
+    /// F62), per family: whether the table exists yet
+    /// (a `replace` creates it; it then persists even
+    /// empty, probed on iproute2 6.1.0) and its rows
+    /// as `(prefix, gateway, dev, metric)`. A read of
+    /// a not-yet-created table answers the probed
+    /// failure shape (exit 2, lone `[` on stdout,
+    /// `FIB table does not exist` on stderr) instead
+    /// of an empty dump.
+    forwarding_table_exists: [bool; 2],
+    forwarding_table_rows: Vec<(bool, String, Option<String>, String, u32)>,
 }
 
 impl FakeRunner {
@@ -517,6 +528,75 @@ impl CommandRunner for FakeRunner {
                 stderr: String::new(),
                 success: true,
             });
+        }
+        // F62 table-199 simulation: track the kernel
+        // forwarding table's existence and rows from
+        // the converge argv, and answer its reads from
+        // that state (absent until the first replace,
+        // per family). A `respond` override above wins,
+        // for the other-failure shape.
+        {
+            let v6 = argv.get(1) == Some(&"-6");
+            let body: &[&str] = if v6 { &argv[2..] } else { &argv[1..] };
+            match body {
+                ["-json", "route", "show", "table", "199"] => {
+                    if !self.forwarding_table_exists[v6 as usize] {
+                        return Ok(CmdOutput {
+                            stdout: "[".to_string(),
+                            stderr: format!(
+                                "Error: {}: FIB table does not exist.\nDump terminated",
+                                if v6 { "ipv6" } else { "ipv4" }
+                            ),
+                            success: false,
+                        });
+                    }
+                    let rows: Vec<String> = self
+                        .forwarding_table_rows
+                        .iter()
+                        .filter(|(row_v6, ..)| *row_v6 == v6)
+                        .map(|(_, prefix, gateway, dev, metric)| {
+                            let dst = if prefix == "0.0.0.0/0" || prefix == "::/0" {
+                                "default"
+                            } else {
+                                prefix.as_str()
+                            };
+                            match gateway {
+                                Some(gateway) => format!(
+                                    "{{\"dst\":\"{dst}\",\"gateway\":\"{gateway}\",\"dev\":\"{dev}\",\"metric\":{metric},\"flags\":[]}}"
+                                ),
+                                None => format!(
+                                    "{{\"dst\":\"{dst}\",\"dev\":\"{dev}\",\"metric\":{metric},\"flags\":[]}}"
+                                ),
+                            }
+                        })
+                        .collect();
+                    return Ok(CmdOutput::ok(format!("[{}]", rows.join(","))));
+                }
+                ["route", verb @ ("replace" | "del"), prefix, rest @ ..]
+                    if rest.windows(2).any(|pair| pair == ["table", "199"]) =>
+                {
+                    let field = |key: &str| {
+                        rest.windows(2)
+                            .find(|pair| pair[0] == key)
+                            .map(|pair| pair[1].to_string())
+                    };
+                    let row = (
+                        v6,
+                        prefix.to_string(),
+                        field("via"),
+                        field("dev").unwrap_or_default(),
+                        field("metric").and_then(|m| m.parse().ok()).unwrap_or(0),
+                    );
+                    if *verb == "replace" {
+                        self.forwarding_table_exists[v6 as usize] = true;
+                        self.forwarding_table_rows.retain(|seen| seen != &row);
+                        self.forwarding_table_rows.push(row);
+                    } else {
+                        self.forwarding_table_rows.retain(|seen| seen != &row);
+                    }
+                }
+                _ => {}
+            }
         }
         // F47 MTU simulation: record the set calls and
         // answer the readbacks from them.
@@ -5258,6 +5338,34 @@ pub(crate) fn host_command_idempotent(argv: &[&str], output: &str) -> bool {
     markers.iter().any(|marker| lower.contains(marker))
 }
 
+/// Whether a failed `ip route show table <n>` means
+/// the table does not exist yet, as opposed to a real
+/// read failure. Probed against iproute2 6.1.0:
+/// `ip route show table 200` on an absent table exits
+/// 2 with `Error: ipv4: FIB table does not exist.`
+/// (plus `Dump terminated`) on stderr; the IPv6 form
+/// says `ipv6:`, and the `-json` form additionally
+/// leaves a lone `[` on stdout. Phase 6 tranche 23
+/// (F58) saw the same message on the VM for the
+/// kernel multilink band tables, and tranche 25
+/// (F62) for the kernel forwarding table 199. The
+/// classification is by intent, not by broadening
+/// the shared idempotence rule (which deliberately
+/// tolerates nothing for `show`): these reads are
+/// the agent checking its own table before the
+/// `replace` that creates it, so an absent table is
+/// exactly the empty state, while any other failure
+/// still fails the apply. Only the one probed marker
+/// classifies, case-folded; a generic `does not
+/// exist` from some other failure must not read as
+/// an empty table.
+pub(crate) fn absent_table(output: &CmdOutput) -> bool {
+    !output.success
+        && format!("{}{}", output.stdout, output.stderr)
+            .to_ascii_lowercase()
+            .contains("fib table does not exist")
+}
+
 /// The interface a tc line addresses (the token after
 /// `dev`), for teardown bookkeeping.
 fn tc_interface_name(line: &str) -> Option<String> {
@@ -7179,11 +7287,26 @@ impl RealTarget {
             }
             argv.extend(["-json", "route", "show", "table", &table]);
             let output = self.run(&argv)?;
-            Self::check(&output, "ip route show forwarding table")?;
-            current.extend(crate::defaultroute::parse_kernel_routes(
-                &output.stdout,
-                family,
-            ));
+            // F62: on the first kernel apply (and on a
+            // retract-only apply after a reboot) table
+            // 199 does not exist yet, and iproute2
+            // answers the read with exit 2 and a lone
+            // `[` on stdout instead of an empty dump.
+            // That one failure is the empty state — the
+            // `replace` below creates the table — and
+            // its truncated stdout must never reach the
+            // parser. Every other failure still fails
+            // the apply. The main-table and rule reads
+            // keep the strict check: those tables
+            // always exist.
+            if output.success {
+                current.extend(crate::defaultroute::parse_kernel_routes(
+                    &output.stdout,
+                    family,
+                ));
+            } else if !absent_table(&output) {
+                Self::check(&output, "ip route show forwarding table")?;
+            }
         }
         for argv in crate::defaultroute::kernel_route_commands(&desired, &current) {
             let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
@@ -16970,6 +17093,143 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
         // The applied record never moved.
         let applied = engine.applier().applied_state().unwrap().unwrap();
         assert_eq!(applied.requests, set);
+    }
+
+    // -- kernel forwarding table 199 (F62) ------------
+
+    fn kernel_candidate_plan() -> EdgePlan {
+        use crate::defaultroute::{DefaultRouteCandidate, DefaultRouteFamily, DefaultRouteOrigin};
+        let candidate = |family, nexthop: &str, metric| DefaultRouteCandidate {
+            family,
+            origin: DefaultRouteOrigin::StaticWan,
+            dev_id: "pci:0000:00:08.0".to_string(),
+            nexthop: Some(nexthop.to_string()),
+            interface: "wan0".to_string(),
+            host_interface: Some("wan0".to_string()),
+            metric,
+            monitor_id: None,
+            monitored: false,
+        };
+        EdgePlan {
+            plane: ControlPlane::Frr,
+            dataplane: DataPlane::Kernel,
+            default_routes: vec![
+                candidate(DefaultRouteFamily::Ipv4, "192.0.2.1", 100),
+                candidate(DefaultRouteFamily::Ipv6, "fe80::1", 200),
+            ],
+            forwarding_interfaces: vec!["lan0".to_string()],
+            ..Default::default()
+        }
+    }
+
+    fn kernel_target(dir: &Path, runner: SharedRunner) -> RealTarget {
+        let mut cfg = cfg_for(dir);
+        cfg.management_interface = Some("mgmt0".to_string());
+        RealTarget::new(
+            Box::new(runner),
+            Box::new(FakeVppApiOps::default()),
+            dir,
+            cfg,
+            ControlPlane::Frr,
+            DataPlane::Kernel,
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn absent_table_classifies_only_the_probed_marker() {
+        // F62: both families' probed strings classify,
+        // including the -json form's lone `[` stdout;
+        // a success, and a generic does-not-exist from
+        // another failure, do not.
+        for family in ["ipv4", "ipv6"] {
+            let output = CmdOutput {
+                stdout: "[".to_string(),
+                stderr: format!("Error: {family}: FIB table does not exist.\nDump terminated"),
+                success: false,
+            };
+            assert!(absent_table(&output), "{family}");
+        }
+        assert!(!absent_table(&CmdOutput::ok("[]")));
+        assert!(!absent_table(&CmdOutput::failed(
+            "Error: ipv4: route does not exist."
+        )));
+        assert!(!absent_table(&CmdOutput::failed(
+            "RTNETLINK answers: No such file or directory"
+        )));
+    }
+
+    #[test]
+    fn first_kernel_apply_creates_forwarding_table_199() {
+        // F62 (tranche 25): table 199 does not exist
+        // on the first kernel apply, in either family;
+        // the read failure is the empty state and the
+        // replaces/rules still land. The fake models
+        // the probed absent shape until a replace
+        // creates the table.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner::default();
+        let mut target = kernel_target(dir.path(), runner.clone());
+        target.apply_full(&kernel_candidate_plan()).unwrap();
+        let calls: Vec<String> = runner
+            .calls()
+            .iter()
+            .map(|(argv, _)| argv.join(" "))
+            .collect();
+        for want in [
+            "ip -json route show table 199",
+            "ip -6 -json route show table 199",
+            "ip route replace 0.0.0.0/0 via 192.0.2.1 onlink dev wan0 table 199 metric 100",
+            "ip -6 route replace ::/0 via fe80::1 onlink dev wan0 table 199 metric 200",
+            "ip rule add pref 21000 iif lan0 lookup 199",
+            "ip -6 rule add pref 21000 iif lan0 lookup 199",
+        ] {
+            assert!(calls.iter().any(|call| call == want), "{want} in {calls:?}");
+        }
+        // Second apply over the now-existing table
+        // reads the modeled rows back and succeeds.
+        target.apply_full(&kernel_candidate_plan()).unwrap();
+    }
+
+    #[test]
+    fn other_forwarding_table_read_failure_fails_without_installing() {
+        // F62: the absent tolerance is narrow — any
+        // other failure of the same read fails the
+        // apply by name, and no route or rule is
+        // installed behind it.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner(Arc::new(Mutex::new(FakeRunner::new().respond(
+            "route show table 199",
+            CmdOutput::failed("Error: ipv4: permission denied"),
+        ))));
+        let mut target = kernel_target(dir.path(), runner.clone());
+        let err = target.apply_full(&kernel_candidate_plan()).unwrap_err();
+        assert!(err.contains("ip route show forwarding table"), "{err}");
+        assert_eq!(runner.calls_matching("route replace"), 0);
+        assert_eq!(runner.calls_matching("rule add"), 0);
+    }
+
+    #[test]
+    fn retract_only_apply_on_absent_forwarding_table_succeeds() {
+        // F62: removing the last candidate after a
+        // reboot (table 199 absent again) converges:
+        // the absent read is the empty state, nothing
+        // installs, and the ingress rules retract.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner::default();
+        let mut target = kernel_target(dir.path(), runner.clone());
+        let empty = EdgePlan {
+            plane: ControlPlane::Frr,
+            dataplane: DataPlane::Kernel,
+            ..Default::default()
+        };
+        target
+            .apply_full_replacing(&empty, &kernel_candidate_plan())
+            .unwrap();
+        assert_eq!(runner.calls_matching("route show table 199"), 2);
+        assert_eq!(runner.calls_matching("route replace"), 0);
+        assert_eq!(runner.calls_matching("rule add"), 0);
     }
 
     #[test]
