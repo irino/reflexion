@@ -188,6 +188,30 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Changed
 
+- **Phase 6 第28弾結果の反映**（未決事項 ED-02）：
+  判定どおり、格上げなしで記録しました。脚1
+  冷状態 ND 中核は FAIL（F68 継続。IPv4 PASS、
+  管理デフォルト不変）。脚2 フィルタ順序・
+  WAN 放出は FAIL（flower は描画済みだが
+  pref1 カウンタは冷状態 NS 12発で不増、
+  WAN 放出・NA なし）。脚3（非 VRF 対照・
+  同型面）と脚4（bridge SVI・再起動／
+  プレーン切替後の冷状態再開・撤回残留）は
+  停止条件で未実施、直接 deb フォールバックも
+  未実施です。新規 F69（2回目以降の apply が
+  全て tc teardown の ingress／clsact 名前
+  不一致で502、撤回含み cleanup 留保）は
+  パッチ201でコード修正済み、実機再検証は
+  第29弾待ちです。F68 の順序切り分けでは、
+  cradle TC は tcx link attach（aya 0.14 が
+  kernel >= 6.6 で tcx を自動選択）で clsact
+  filter より前に走るため flower pref1 は NS に
+  届きません——一致条件ではなく順序の問題で、
+  確定度は高いが bpftool による確定は未取得
+  です。自前 tcx prepend が本命の回避策ですが
+  実装しておらず、上流 datapath の punt が
+  本筋です。ED-02b.1／b.2・ML-01a は閉じず、
+  閉じた親はなく未決親21件不変です。
 - **Phase 6 第27弾結果の反映**（未決事項 ED-02）：
   判定どおり、格上げなしで記録しました。PASS：
   F65 AF-XDP carrier 除外（欠落1発、約0.41秒、
@@ -1269,19 +1293,36 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Fixed
 
+- **tc teardown が ingress と並んで clsact も
+  削除します**（agent、未決事項 ED-02、発見
+  事項 F69）：cradle の punt フィルタは clsact
+  qdisc を入れますが、teardown は root と
+  ingress しか削除しておらず、clsact が
+  `ffff:` hook を占めると ingress 削除が名前
+  不一致で拒否され、初回 cradle apply 以降の
+  全 apply が502になりました（復旧・撤回含む、
+  第28弾）。teardown は root・ingress・clsact
+  を試行し、種類不一致は ingress／clsact
+  削除の正確な形状の場合のみ冪等として
+  分類します。実機再検証は第29弾待ちです。
+  閉じる項目はなく未決親は21件のままです。
 - **cradle の multicast／broadcast punt フィルタ**
   （agent、未決事項 ED-02、発見事項 F68）：cradle
   の eBPF datapath には ND／multicast punt が無く、
   転送 FIB に `::/0` があると solicited-node
   multicast 宛の neighbor solicitation が WAN
   nexthop へ転送され、冷状態 IPv6 が開始できません
-  でした（第27弾）。plan は cradle TC プログラムの
-  前段に tc flower フィルタを描画し、IPv6
-  multicast、IPv4 multicast と broadcast を kernel
-  stack へ punt します。フィルタ順序は第28弾まで
-  実機未証明で、上流 datapath の punt が本筋である
-  ことを plan 注記で開示します。閉じる項目はなく
-  未決親は21件のままです。
+  でした（第27弾）。plan は tc flower フィルタを
+  描画して IPv6 multicast、IPv4 multicast と
+  broadcast を kernel stack へ punt しますが、
+  第28弾でこの形状では実効しないことが判明
+  しました。cradle TC は clsact filter より前に
+  走る tcx link attach のため flower は NS に
+  届きません（一致条件ではなく順序の問題。
+  bpftool による確定は第29弾待ち）。F68 は
+  未解消のままで、上流 datapath の punt が
+  本筋です。閉じる項目はなく未決親は21件の
+  ままです。
 - **cradle 転送が `fwd` VRF へ移りました**
   （agent、未決事項 ED-02、発見事項 F66）：cradle
   候補は default VRF で管理 DHCP／RA デフォルトに

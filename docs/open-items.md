@@ -3065,11 +3065,64 @@ closes, count stays 21 parents.
   26.12.4 / cradle-rs 1.1.10 has no config knob
   (pinned probe). Patch 199 renders tc flower punt
   filters (ff00::/8, 224.0.0.0/4, broadcast) ahead
-  of the cradle program, but ordering against the
-  cradle program is live-unproven and the upstream
-  datapath punt remains the proper fix. Live
-  re-validation pending tranche 28 (legs fixed in
-  the runbook).
+  of the cradle program, but tranche 28 proved the
+  workaround ineffective in this shape (see the
+  tranche 28 entry below): the ordering analysis
+  is that cradle TC is a tcx link attach, not a
+  clsact filter (aya 0.14 auto-selects tcx on
+  kernel >= 6.6), tcx ingress runs before clsact
+  filters, XDP passes the NS and the tcx
+  `l3_forward_v6` program consumes it, so the
+  flower pref 1 sits behind it in order and is
+  never reached -- this is an ordering problem,
+  not a match-condition problem. Confidence is
+  high but not confirmed: no `bpftool` measurement
+  was taken in tranche 28, so tranche 29 starts by
+  confirming tcx placement and order with
+  `bpftool net show`. Alternatives evaluated: an
+  own tcx prepend is the leading workaround but
+  needs embedded eBPF and link lifecycle handling,
+  is locally unproven and is not implemented this
+  time; a FIB `ff02::/16` LOCAL entry rests on an
+  unproven contract; an AF_PACKET ND responder is
+  the next-best option; nft, bridge, proxy ND and
+  flower match-condition changes do not work. The
+  upstream datapath punt remains the proper fix.
+  Live re-validation pending tranche 29 (legs
+  fixed in the runbook).
+- Tranche 28 (2026-12-25) ran the F68 legs exactly
+  as judged, no upgrades. Leg 1 cold-state ND core
+  FAIL (F68 continued; IPv4 PASS, management
+  default unchanged). Leg 2 filter order / WAN
+  escape FAIL: the flower filters were rendered,
+  but over 12 cold-state NS the pref-1 counter did
+  not rise, no NS escaped toward the WAN and no NA
+  came back. Leg 3 non-VRF control / same-shape
+  surfaces not run and leg 4 bridge SVI /
+  restart and plane-switch cold start / retract
+  residue not run, both by the stop condition; the
+  direct-.deb fallback was not run either.
+  ED-02b.1/b.2 and ML-01a are not closed; no parent
+  closes, 21 parents unchanged.
+- Finding F69 (tranche 28): every apply after the
+  first cradle apply failed 502. The patch-199 punt
+  filters install a clsact qdisc, but tc teardown
+  deleted only root and ingress; ingress and clsact
+  occupy the same `ffff:` hook mutually
+  exclusively and a delete names the kind it
+  expects, so with clsact installed the ingress
+  delete was refused by name (`Invalid qdisc name:
+  must match existing qdisc`). Retract and restore
+  applies failed the same way, so the retract apply
+  never took effect and cleanup carries that caveat
+  (saved configuration unassigned, applied cradle
+  state not retracted by apply). Fixed in code in
+  patch 201: teardown now attempts root, ingress
+  and clsact, classifying the kind mismatch as
+  idempotent only for the exact ingress/clsact
+  delete shape, so the occupying kind's delete in
+  the same teardown still has to succeed. Live
+  re-validation pending tranche 29.
 - Carrier-down failover implemented in code
   (patches 172-173, maintainer decision 2026-12-23
   option (a), the host-carrier feed): the agent

@@ -387,7 +387,7 @@ Dioxus アプリケーションで、最初の仕事は **基準クライアン�
   `converge_runtime` へ渡す。失敗・プレーン跨ぎ状態は
   通常の full sync へ格上げ）で走ります。第25弾では
   diff の空 Noop が overlay 変化を吸収していました
-  （F61）。候補 carrier は linux-cp tap ではなく 第27弾で F65・F67・プレーン切替残留は PASS、F66 cradle `fwd` VRF は PARTIAL（IPv4 PASS、IPv6 は新規 F68 で FAIL。punt フィルタはパッチ199でコード実装済み）。再検証は第28弾待ち、未決親21件不変です。
+  （F61）。候補 carrier は linux-cp tap ではなく 第27弾で F65・F67・プレーン切替残留は PASS、F66 cradle `fwd` VRF は PARTIAL（IPv4 PASS、IPv6 は新規 F68 で FAIL）。第28弾では冷状態 ND が再び FAIL（F68 継続、IPv4 PASS、管理デフォルト不変。flower は描画済みだが pref1 カウンタは冷状態 NS 12発で不増、WAN 放出・NA なし。脚3・4は停止条件で未実施）し、新規 F69（2回目以降の apply が全て ingress／clsact の tc teardown 名前不一致で502、撤回含む。パッチ201でコード修正済み）が出ました。順序切り分けでは、cradle TC は clsact filter ではなく tcx link attach（aya 0.14 が kernel >= 6.6 で tcx を自動選択）で、tcx ingress は clsact filter より前に走り、XDP は NS を PASS し tcx `l3_forward_v6` が消費するため、flower pref1 は順序上後ろで到達しません——一致条件の問題ではありません（確定度は高いが bpftool 実測は未取得で、第29弾で確定します）。自前 tcx prepend が本命の回避策ですが eBPF 埋め込みと link ライフサイクルが要り、ローカル未証明のため実装していません。上流 datapath の punt が本筋です。再検証は第29弾待ち、未決親21件不変です。
   sysfs 経由で物理 netdev から解決します。kernel
   table 199 の読みは、multilink 帯域テーブルと共有する
   分類器で未存在を空として扱い（F62、パッチ192）、

@@ -1130,9 +1130,17 @@ rollback` restores the previous configuration snapshot.
   first apply, learned-gateway uptake, tunnel
   non-recursion and plane-switch residue PASSed in
   tranches 26-27; cradle IPv4 PASSed in the `fwd` VRF
-  but cold-state IPv6 FAILed as F68 (punt filters in
-  code patch 199; direct-.deb fallback not run),
-  live re-validation pending tranche 28 (tranche 27: F65/F67/plane-switch PASS; F66 PARTIAL -- IPv4 PASS, IPv6 FAIL F68, punt filters in code patch 199). On cradle, identical link-local
+  but cold-state IPv6 FAILed as F68 in tranche 27
+  and again in tranche 28: the patch-199 tc flower
+  punt filters are rendered but sit behind cradle's
+  tcx ingress attach, so they never see the neighbor
+  solicitation (ordering, not match condition;
+  bpftool confirmation pending). Tranche 28 also
+  exposed F69 (every apply after the first 502,
+  retract included; fixed in code patch 201, live
+  re-validation pending); legs 3-4 and the
+  direct-.deb fallback were not run. Live
+  re-validation is pending tranche 29 (tranche 28: cold-state ND FAIL, F68 continued, IPv4 PASS; flower pref-1 counter flat over 12 NS, no WAN escape, no NA; legs 3-4 not run; F69 fixed in code patch 201, pending tranche 29). On cradle, identical link-local
   nexthops collapse to one; candidate defaults are
   not redistributed into OSPF/BGP; a link-monitor
   verdict actuates only where the probe can bind to

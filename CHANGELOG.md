@@ -191,6 +191,32 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Changed
 
+- **Phase 6 tranche 28 results reflected** (open
+  item ED-02): recorded exactly as judged, no
+  upgrades. Leg 1 cold-state ND core FAIL (F68
+  continued; IPv4 PASS, management default
+  unchanged). Leg 2 filter order / WAN escape FAIL
+  (flower rendered, but pref-1 counter flat over
+  12 cold-state NS, no WAN escape, no NA). Legs 3
+  (non-VRF control / same-shape surfaces) and 4
+  (bridge SVI / restart and plane-switch cold
+  start / retract residue) not run by the stop
+  condition; direct-.deb fallback not run. New
+  finding F69 (every apply after the first 502 on
+  the tc teardown ingress/clsact name mismatch,
+  retract included, cleanup caveat) is fixed in
+  code in patch 201, live re-validation pending
+  tranche 29. The F68 ordering analysis is that
+  cradle TC is a tcx link attach (aya 0.14
+  auto-selects tcx on kernel >= 6.6) running before
+  clsact filters, so the flower pref 1 never sees
+  the NS -- ordering, not match condition; high
+  confidence, `bpftool` confirmation still pending.
+  An own tcx prepend is the leading workaround but
+  is not implemented; the upstream datapath punt
+  remains the proper fix. ED-02b.1/b.2 and ML-01a
+  not closed; no parent closes, 21 parents
+  unchanged.
 - **Phase 6 tranche 27 results reflected** (open
   item ED-02): recorded exactly as judged, no
   upgrades. PASS: F65 AF-XDP carrier exclusion
@@ -1377,18 +1403,34 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **tc teardown removes clsact alongside ingress**
+  (agent, open item ED-02; finding F69): the cradle
+  punt filters install a clsact qdisc, but teardown
+  deleted only root and ingress, and with clsact
+  occupying the `ffff:` hook the ingress delete was
+  refused by name, so every apply after the first
+  cradle apply failed 502, restore and retract
+  included (tranche 28). Teardown now attempts
+  root, ingress and clsact, classifying the kind
+  mismatch as idempotent only for the exact
+  ingress/clsact delete shape. Live re-validation
+  pending tranche 29. No item closes (open parents
+  stay 21).
 - **Cradle multicast/broadcast punt filters**
   (agent, open item ED-02; finding F68): cradle's
   eBPF datapath has no ND/multicast punt, so with a
   `::/0` in the forwarding FIB a neighbor
   solicitation to a solicited-node multicast address
   was forwarded toward the WAN nexthop and cold IPv6
-  never started (tranche 27). The plan now renders
-  tc flower filters ahead of the cradle TC program
-  punting IPv6 multicast, IPv4 multicast and
-  broadcast to the kernel stack, with a plan note
-  disclosing that filter ordering is live-unproven
-  until tranche 28 and the upstream datapath punt
+  never started (tranche 27). The plan renders tc
+  flower filters punting IPv6 multicast, IPv4
+  multicast and broadcast to the kernel stack, but
+  tranche 28 proved them ineffective in this shape:
+  cradle TC is a tcx link attach running before
+  clsact filters, so the flower never sees the NS
+  (ordering, not match condition; `bpftool`
+  confirmation pending tranche 29). F68 therefore
+  remains open and the upstream datapath punt
   remains the proper fix. No item closes (open
   parents stay 21).
 - **Cradle forwarding moves into the `fwd` VRF**

@@ -213,8 +213,11 @@ smart sync + full sync フォールバック — は
   なく、ターゲットロック下の専用 runtime 再収束経路で
   反映し、carrier は linux-cp tap ではなく物理
   netdev から読みます（F61／F65、第26〜第27弾で
-  PASS。cradle 冷状態 IPv6 F68 の再検証は
-  第28弾待ち（第27弾：F65・F67・プレーン切替 PASS、F66 PARTIAL——IPv4 PASS、IPv6 は F68 で FAIL、punt フィルタはパッチ199でコード実装済み））。
+  PASS。cradle 冷状態 IPv6 は第28弾でも F68
+  継続で FAILしました。tc flower punt は cradle
+  の tcx ingress attach の後ろにあり NS に届き
+  ません——一致条件ではなく順序の問題で、
+  bpftool による確定は第29弾待ちです（第28弾：冷状態ND FAIL、F68継続、IPv4 PASS。flower pref1カウンタはNS12発で不増、WAN放出・NAなし。脚3・4未実施。F69はパッチ201でコード修正済み、第29弾待ち））。
 - **未知の動詞は変換全体を失敗させる。** 設定の半分を黙って
   適用する方が、何も適用しないより悪い。
 

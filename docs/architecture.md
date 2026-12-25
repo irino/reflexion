@@ -216,8 +216,11 @@ Two rules define the model:
   the target lock, not the request-set diff, and
   carrier is read from the physical netdev, not the
   linux-cp tap (F61/F65, PASSed tranches 26-27;
-  cradle cold-state IPv6 F68 re-validation pending
-  tranche 28 (tranche 27: F65/F67/plane-switch PASS; F66 PARTIAL -- IPv4 PASS, IPv6 FAIL F68, punt filters in code patch 199)).
+  cradle cold-state IPv6 FAILed again in tranche 28
+  as F68 continued: the tc flower punt sits behind
+  cradle's tcx ingress attach and never sees the NS
+  -- ordering, not match condition; bpftool
+  confirmation pending tranche 29 (tranche 28: cold-state ND FAIL, F68 continued, IPv4 PASS; flower pref-1 counter flat over 12 NS, no WAN escape, no NA; legs 3-4 not run; F69 fixed in code patch 201, pending tranche 29)).
 - **An unknown verb fails the whole translation.** Silently
   applying half a configuration is worse than applying none.
 

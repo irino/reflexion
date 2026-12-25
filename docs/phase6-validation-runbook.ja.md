@@ -559,21 +559,84 @@ Docker の状態を採取し、`SHA256SUMS` で封をして tar 化します。
   しますが、順序は実機未証明で、上流 datapath
   の punt が本筋です。ED-02b.1／b.2・ML-01a は
   閉じず、閉じた親はなく未決親21件不変です。
-- **第28弾予定（F68 再検証、未実施）：**cradle
-  冷状態 ND——client の neighbor 表を flush し、
-  第27弾で0/5だった全形状で client 発 ping6
-  （gateway addr6 宛とその先）を実施します。
-  キャプチャ：全 cradle ポートと bridge SVI の
-  `tc filter show` 順序とカウンタ（punt フィルタ
-  が cradle プログラムの前段にあり、hit 数が
-  増加）、NS が WAN nexthop へ放出されないこと
-  の WAN 側キャプチャ、非 VRF＋`::/0` 対照
-  形状、RA／MLD と IPv4 broadcast／DHCP の
-  punt、bridge SVI 形状、再起動後とプレーン
-  切替後の冷状態再開、撤回残留（フィルタ・
-  VRF・XDP）。直接 deb フォールバックは第27弾
-  で未実施のため、第28弾で実走するか、未実施
-  と再度記録すること——実施したと主張しない。
+- **第28弾結果（2026-12-25）：**判定どおり、
+  格上げなし。脚1 冷状態 ND 中核は FAIL
+  （F68 継続。IPv4 PASS、管理デフォルト不変）。
+  脚2 フィルタ順序・WAN 放出は FAIL（flower
+  フィルタは全 cradle ポートに描画済みだが、
+  冷状態 NS 12発で pref1 カウンタが増えず、
+  NS の WAN 放出も NA もありませんでした——
+  TC ingress flower は NS に当たっていません）。
+  脚3 非 VRF 対照・同型面と脚4 bridge SVI・
+  再起動／プレーン切替後の冷状態再開・撤回
+  残留は停止条件で未実施、直接 deb
+  フォールバックも未実施です。新規 F69：
+  2回目以降の apply が全て tc teardown の
+  ingress／clsact 名前不一致（`Invalid qdisc
+  name: must match existing qdisc`）で502に
+  なり、撤回・復旧 apply も同エラーで撤回
+  apply は未成立、cleanup に留保が残りました。
+  パッチ201でコード修正済み（teardown は
+  root・ingress・clsact を試行）、実機再検証
+  待ちです。F68 の順序切り分け：cradle TC は
+  clsact filter ではなく tcx link attach
+  （aya 0.14 が kernel >= 6.6 で tcx を自動
+  選択）で、tcx ingress は clsact filter より
+  前に走り、XDP は NS を PASS し tcx
+  `l3_forward_v6` が消費するため、flower
+  pref1 は順序上後ろで到達しません——一致
+  条件の問題ではありません。確定度は高いが
+  未確定で、bpftool 実測は未取得です。自前
+  tcx prepend が本命の回避策ですが eBPF
+  埋め込みと link ライフサイクルが要り
+  ローカル未証明のため今回実装せず、FIB
+  `ff02::/16` LOCAL は契約未証明、AF_PACKET
+  ND 応答は次善、nft／bridge／proxy ND／
+  flower 条件変更は不成立で、上流 datapath
+  の punt が本筋です。ED-02b.1／b.2・ML-01a
+  は閉じず、閉じた親はなく未決親21件不変です。
+- **第29弾予定（F68／F69 再検証、未実施）：**
+  脚を次のとおり固定します。
+  1. **順序確定を冒頭に：**交通脚の前に、全
+     cradle ポートと bridge SVI で
+     `bpftool net show`（と kernel 版数）を
+     採取し、cradle TC が tcx link attach か
+     clsact filter か、flower フィルタとの
+     attach 順序、プログラム名
+     （`l3_forward_v6` 含む）を記録して tcx
+     配置・順序を確定します。配置が切り分けと
+     異なれば、その旨を記録し、F68 について
+     主張する前に再判定すること。
+  2. **F69 再 apply／撤回／復旧：**初回
+     cradle apply の後、2回目以降の apply
+     （形状変更含む）、撤回 apply、復旧／
+     restore apply が全て200で
+     `configVersion` が進み、`Invalid qdisc
+     name` エラーが出ないこと。事後に撤回
+     残留（flower フィルタ・clsact qdisc・
+     VRF・XDP）が無いことを確認します。
+  3. **冷状態 ND は実装で分けて判定：**現行
+     flower フィルタのままでは FAIL 見込み
+     （pref1 カウンタ不増、NA なし）であり、
+     その場合は F68 継続と記録して合格と
+     主張しない。自前 tcx prepend（または
+     上流 punt）を実装した場合に限り合格
+     条件を適用します：client の neighbor 表
+     を flush し、第27〜第28弾で0/5だった
+     全形状で client 発 ping6（gateway addr6
+     宛とその先）が PASS、NA が返り、punt の
+     hit が増加し、NS が WAN nexthop へ
+     放出されず、IPv4 に影響が無く、管理
+     デフォルトが不変であること。
+  4. **第28弾の脚3・4未実施分：**非 VRF＋
+     `::/0` 対照形状、RA／MLD と IPv4
+     broadcast／DHCP の punt、bridge SVI
+     形状、再起動後とプレーン切替後の冷状態
+     再開、撤回残留（フィルタ・clsact・
+     VRF・XDP）。
+  直接 deb フォールバックは第27弾・第28弾とも
+  未実施のため、第29弾で実走するか、未実施と
+  再度記録すること——実施したと主張しない。
 
 ### P6-09 — multilink フェイルオーバと品質再選択
 

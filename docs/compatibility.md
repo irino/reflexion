@@ -165,8 +165,9 @@ fallback and hold); operator/Tunnel/learned PARTIAL
 (F64 candidate: lab injection failure, RA collision
 and DHCP onlink missing, plus an unverified area
 behind F61; no product fix; tunnel non-recursion
-not run); plane switch PARTIAL. Live re-validation
-of F68 is pending tranche 28 (tranche 27: F65/F67/plane-switch PASS; F66 PARTIAL -- IPv4 PASS, IPv6 FAIL F68, punt filters in code patch 199); ED-02b.1/b.2 and
+not run); plane switch PARTIAL. Tranche 28
+re-ran F68 and FAILed again; live re-validation
+is pending tranche 29 (tranche 28: cold-state ND FAIL, F68 continued, IPv4 PASS; flower pref-1 counter flat over 12 NS, no WAN escape, no NA; legs 3-4 not run; F69 fixed in code patch 201, pending tranche 29); ED-02b.1/b.2 and
 ML-01a are not closed, no parent closes, count
 stays 21 parents.
 The DPDK traffic legs and cradle IPv6 remain
@@ -178,8 +179,8 @@ re-selection, load-balancing and override in
 tranche 23, kernel multilink with carrier timed
 failover and kernel IPv6 steering in tranche 24, with
 AF-XDP static-candidate core PASSing in tranche 25
-with cradle cold-state IPv6 (F68)
-re-validation pending tranche 28 (tranche 27: F65/F67/plane-switch PASS; F66 PARTIAL -- IPv4 PASS, IPv6 FAIL F68, punt filters in code patch 199) (open item
+with cradle cold-state IPv6 (F68) FAILing again
+in tranche 28, re-validation pending tranche 29 (tranche 28: cold-state ND FAIL, F68 continued, IPv4 PASS; flower pref-1 counter flat over 12 NS, no WAN escape, no NA; legs 3-4 not run; F69 fixed in code patch 201, pending tranche 29) (open item
 ED-02), so no
 data plane is production-verified. The full list of what is open
 is [open-items.md](open-items.md); this document is the
@@ -431,8 +432,10 @@ Three levels, kept separate everywhere in this project:
   operator/Tunnel/learned PARTIAL (F64 candidate,
   tunnel non-recursion not run) and plane switch
   PARTIAL; tranche 26 confirmed F61-F63, tranche 27
-  PASSed F65/F67 and left F66 PARTIAL (F68), live
-  re-validation pending tranche 28 (tranche 27: F65/F67/plane-switch PASS; F66 PARTIAL -- IPv4 PASS, IPv6 FAIL F68, punt filters in code patch 199); ED-02b.2/ML-01a
+  PASSed F65/F67 and left F66 PARTIAL (F68), and
+  tranche 28 FAILed cold-state ND again (F68
+  continued) and exposed F69, live re-validation
+  pending tranche 29 (tranche 28: cold-state ND FAIL, F68 continued, IPv4 PASS; flower pref-1 counter flat over 12 NS, no WAN escape, no NA; legs 3-4 not run; F69 fixed in code patch 201, pending tranche 29); ED-02b.2/ML-01a
   and ED-02b.1 not closed, 21 parents unchanged,
   plus DPDK vfio binding and reboot persistence on virtio NICs
   (link criterion unmet in the lab). This is a VM/veth medium:
@@ -449,7 +452,8 @@ Three levels, kept separate everywhere in this project:
   and kernel IPv6 steering PASSed tranche 24; AF-XDP
   IPv6 steering static-candidate core PASSed
   tranche 25 (F60), with cradle cold-state IPv6 (F68)
-  re-validation pending tranche 28 (tranche 27: F65/F67/plane-switch PASS; F66 PARTIAL -- IPv4 PASS, IPv6 FAIL F68, punt filters in code patch 199));
+  FAILing again in tranche 28, re-validation
+  pending tranche 29 (tranche 28: cold-state ND FAIL, F68 continued, IPv4 PASS; flower pref-1 counter flat over 12 NS, no WAN escape, no NA; legs 3-4 not run; F69 fixed in code patch 201, pending tranche 29));
   VPP-to-VPP
   certificate negotiation and full certificate
   redistribution proof (the ED-02a.1 multi-VM remainder;
@@ -490,7 +494,7 @@ listed here but open there is process or proposal bookkeeping.
   matters most.
 - **WAN default-route candidates: static core
   live-verified, actuation remainder pending**
-  (F60/F61-F68, tranches 25-27): gateway/
+  (F60/F61-F69, tranches 25-28): gateway/
   gateway6, DHCP/RA/NetworkManager-learned and operator
   defaults compete by metric in the forwarding FIB only;
   the host management default is never taken. Cradle
@@ -507,8 +511,18 @@ listed here but open there is process or proposal bookkeeping.
   first apply, RA/DHCP learned uptake, Tunnel default
   and plane-switch residue; cradle IPv4 traffic PASSed
   in the `fwd` VRF (tranche 27, about 489 Mbit/s) but
-  cold-state IPv6 FAILed as F68, punt filters in code
-  patch 199, live re-validation pending tranche 28.
+  cold-state IPv6 FAILed as F68 in tranche 27 and
+  again in tranche 28 (IPv4 PASS, management default
+  unchanged): the patch-199 tc flower punt filters
+  are rendered but sit behind cradle's tcx ingress
+  attach and never see the NS (pref-1 counter flat
+  over 12 NS, no WAN escape, no NA; ordering, not
+  match condition; bpftool confirmation pending).
+  Tranche 28 legs 3-4 were not run (stop condition)
+  and it exposed F69 (every apply after the first
+  502 on the ingress/clsact teardown name mismatch,
+  retract included; fixed in code patch 201).
+  Live re-validation is pending tranche 29.
   The direct-.deb fallback was not run. On zebra-rs,
   BGP redistribution renders `connected`, so kernel
   routes are not

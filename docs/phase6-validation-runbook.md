@@ -678,23 +678,88 @@ Recording rules:
   remains the proper fix. ED-02b.1/b.2 and ML-01a
   are not closed; no parent closes, 21 parents
   unchanged.
-- **Tranche 28 planned (F68 re-validation, not
-  run):** cradle cold-state ND -- flush the client
-  neighbor table, then client-initiated ping6 to
-  the gateway addr6 and beyond, in every shape
-  that FAILed 0/5 in tranche 27. Captures:
-  `tc filter show` order and counters on every
-  cradle port and bridge SVI (punt filters ahead
-  of the cradle program, hit counts rising),
-  WAN-side capture proving no NS escapes toward
-  the WAN nexthop, the non-VRF + `::/0` control
-  shape, RA/MLD and IPv4 broadcast/DHCP punt, the
-  bridge SVI shape, cold start again after restart
-  and after plane switch, and retract residue
-  (filters, VRF, XDP). The direct-.deb fallback
-  was not run in tranche 27; run it in tranche 28
-  or record it again as not run -- do not claim
-  it.
+- **Tranche 28 result (2026-12-25):** exactly as
+  judged, no upgrades. Leg 1 cold-state ND core
+  FAIL (F68 continued; IPv4 PASS, management
+  default unchanged). Leg 2 filter order / WAN
+  escape FAIL: the flower filters were rendered on
+  every cradle port, but over 12 cold-state NS the
+  pref-1 counter did not rise, no NS escaped toward
+  the WAN and no NA came back -- the TC ingress
+  flower never sees the NS. Leg 3 non-VRF control /
+  same-shape surfaces and leg 4 bridge SVI /
+  restart and plane-switch cold start / retract
+  residue were not run (stop condition); the
+  direct-.deb fallback was not run. New finding
+  F69: every apply after the first failed 502 on
+  the tc teardown ingress/clsact name mismatch
+  (`Invalid qdisc name: must match existing
+  qdisc`), retract and restore included, so the
+  retract apply never took effect and cleanup
+  carries that caveat; fixed in code in patch 201
+  (teardown attempts root, ingress and clsact),
+  live re-validation pending. Ordering analysis
+  for F68: cradle TC is a tcx link attach, not a
+  clsact filter (aya 0.14 auto-selects tcx on
+  kernel >= 6.6), tcx ingress runs before clsact
+  filters, XDP passes the NS and tcx
+  `l3_forward_v6` consumes it, so the flower pref 1
+  is behind it in order and unreachable -- ordering,
+  not match condition. Confidence is high but
+  unconfirmed: no `bpftool` measurement was taken.
+  An own tcx prepend is the leading workaround but
+  needs embedded eBPF and link lifecycle handling,
+  is locally unproven and is not implemented; a FIB
+  `ff02::/16` LOCAL entry rests on an unproven
+  contract, an AF_PACKET ND responder is next-best,
+  and nft / bridge / proxy ND / flower
+  match-condition changes do not work; the upstream
+  datapath punt remains the proper fix.
+  ED-02b.1/b.2 and ML-01a are not closed; no parent
+  closes, 21 parents unchanged.
+- **Tranche 29 planned (F68/F69 re-validation, not
+  run):** legs fixed as follows.
+  1. **Ordering confirmation first:** before any
+     traffic leg, capture `bpftool net show` (and
+     the kernel version) on every cradle port and
+     bridge SVI and record whether cradle TC is a
+     tcx link attach or a clsact filter, the attach
+     order against the flower filters and the
+     program names (incl. `l3_forward_v6`). This
+     confirms or refutes the tcx ordering analysis;
+     if the placement differs from the analysis,
+     record it and re-judge before claiming
+     anything about F68.
+  2. **F69 re-apply / retract / recovery:** first
+     cradle apply, then second and further applies
+     (shape changes included), the retract apply
+     and a recovery/restore apply must all return
+     200 with `configVersion` advancing and no
+     `Invalid qdisc name` error; afterwards check
+     retract residue (flower filters, clsact qdisc,
+     VRF, XDP) is clean.
+  3. **Cold-state ND, split by implementation:**
+     with the current flower filters the leg is
+     expected to FAIL (pref-1 counter flat, no NA)
+     -- record that as F68 continued, do not claim
+     it. Only if an own tcx prepend (or an upstream
+     punt) has been implemented do the pass criteria
+     apply: flush the client neighbor table, then
+     client-initiated ping6 to the gateway addr6
+     and beyond PASSes in every shape that FAILed
+     0/5 in tranches 27-28, NA returns, the punt
+     hits rise, no NS escapes toward the WAN
+     nexthop, IPv4 is unaffected and the management
+     default is unchanged.
+  4. **Legs 3-4 remainder from tranche 28:** the
+     non-VRF + `::/0` control shape, RA/MLD and
+     IPv4 broadcast/DHCP punt, the bridge SVI
+     shape, cold start again after restart and
+     after plane switch, and retract residue
+     (filters, clsact, VRF, XDP).
+  The direct-.deb fallback was not run in tranches
+  27 or 28; run it in tranche 29 or record it again
+  as not run -- do not claim it.
 
 ### P6-09 — Multilink failover and quality re-selection
 

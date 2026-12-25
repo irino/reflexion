@@ -1114,9 +1114,16 @@ rollback` は前の設定スナップショットを復元します。
   テーブルの初回 apply、学習 gateway 取り込み、
   Tunnel 非再帰、プレーン切替残留は第26〜第27弾で
   PASSし、cradle IPv4 も `fwd` VRF で PASSしましたが、
-  冷状態 IPv6 は F68 で FAILしました（punt フィルタは
-  パッチ199でコード実装済み、直接 deb フォールバック
-  は未実施）。実機再検証は第28弾待ち（第27弾：F65・F67・プレーン切替 PASS、F66 PARTIAL——IPv4 PASS、IPv6 は F68 で FAIL、punt フィルタはパッチ199でコード実装済み）です。cradle では同一
+  冷状態 IPv6 は第27弾に続き第28弾でも F68 継続で
+  FAILしました。パッチ199の tc flower punt
+  フィルタは描画されますが cradle の tcx ingress
+  attach の後ろにあり、neighbor solicitation に
+  届きません（一致条件ではなく順序の問題。
+  bpftool による確定は未取得）。第28弾では新規
+  F69（2回目以降の apply が全て502、撤回含む。
+  パッチ201でコード修正済み、実機再検証待ち）も
+  出て、脚3・4と直接 deb フォールバックは
+  未実施です。実機再検証は第29弾待ち（第28弾：冷状態ND FAIL、F68継続、IPv4 PASS。flower pref1カウンタはNS12発で不増、WAN放出・NAなし。脚3・4未実施。F69はパッチ201でコード修正済み、第29弾待ち）です。cradle では同一
   link-local nexthop が畳まれ、候補デフォルトは
   OSPF／BGP へ再配布されず、link-monitor 判定は probe
   が WAN ホスト netdev に束縛できる場合のみ作動し、

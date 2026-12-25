@@ -103,7 +103,7 @@ DPDK トラフィック脚と cradle は未検証で、multilink
 kernel multilink＋carrier timed と kernel IPv6
 steering も第24弾で PASSしたものの、AF-XDP IPv6
 steering 静的候補中核は第25弾で PASSし、cradle
-冷状態 IPv6（F68）の再検証が第28弾待ち（第27弾：F65・F67・プレーン切替 PASS、F66 PARTIAL——IPv4 PASS、IPv6 は F68 で FAIL、punt フィルタはパッチ199でコード実装済み）として残ります（未決事項 ED-02）。第24弾
+冷状態 IPv6（F68）は第28弾でも FAILし、再検証が第29弾待ち（第28弾：冷状態ND FAIL、F68継続、IPv4 PASS。flower pref1カウンタはNS12発で不増、WAN放出・NAなし。脚3・4未実施。F69はパッチ201でコード修正済み、第29弾待ち）として残ります（未決事項 ED-02）。第24弾
 （2026-12-24）では VPP 再起動直後初回 apply 脚も
 PASSしました（F56 実機解消確認、パッチ177：
 5.1秒で200、configVersion 773→774、保険不発、
@@ -417,7 +417,7 @@ VPP+AF-XDP の合格（単一 VM 版の veth 上を含む）は VPP+DPDK を
   （cradle IPv4 は第27弾で PASS）。上記の検証境界を参照。これが最も重い
   制限です。
 - **WAN デフォルト経路候補は静的中核が実機検証済み、
-  作動の残件は未検証**（F60／F61〜F68、第25〜第27弾）：
+  作動の残件は未検証**（F60／F61〜F69、第25〜第28弾）：
   gateway／gateway6、DHCP／RA／
   NetworkManager 学習、運用者デフォルトが metric で
   転送 FIB 内のみで競合し、ホスト管理デフォルト経路は
@@ -434,10 +434,20 @@ VPP+AF-XDP の合格（単一 VM 版の veth 上を含む）は VPP+DPDK を
   未存在 table 初回 apply、RA／DHCP 学習、
   Tunnel デフォルト、プレーン切替残留は PASSし、
   cradle IPv4 交通も `fwd` VRF で PASSしました
-  （第27弾、約489 Mbit/s）が、冷状態 IPv6 は F68
-  で FAILし、punt フィルタはパッチ199でコード
-  実装済み、直接 deb フォールバックは未実施、
-  実機再検証は第28弾待ち（第27弾：F65・F67・プレーン切替 PASS、F66 PARTIAL——IPv4 PASS、IPv6 は F68 で FAIL、punt フィルタはパッチ199でコード実装済み）です。zebra-rs では
+  （第27弾、約489 Mbit/s）が、冷状態 IPv6 は
+  第27弾に続き第28弾でも F68 継続で FAILしました
+  （IPv4 PASS、管理デフォルト不変）。パッチ199の
+  tc flower punt フィルタは描画されますが
+  cradle の tcx ingress attach の後ろにあり NS に
+  届きません（pref1 カウンタは NS 12発で不増、
+  WAN 放出・NA なし。一致条件ではなく順序の
+  問題で、bpftool による確定は未取得）。第28弾の
+  脚3・4は停止条件で未実施で、新規 F69
+  （2回目以降の apply が全て ingress／clsact の
+  tc teardown 名前不一致で502、撤回含む。
+  パッチ201でコード修正済み）も出ました。
+  直接 deb フォールバックは未実施、実機再検証は
+  第29弾待ち（第28弾：冷状態ND FAIL、F68継続、IPv4 PASS。flower pref1カウンタはNS12発で不増、WAN放出・NAなし。脚3・4未実施。F69はパッチ201でコード修正済み、第29弾待ち）です。zebra-rs では
   BGP 再配布は `connected` 描画のため、FRR 形式と
   違い kernel 経路は再配布されません（F63）。
 - **配布は tarball のみ**：タグ付きリリースは管理

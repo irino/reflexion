@@ -437,7 +437,7 @@ protocol / translation / application seams:
   lock; failure or cross-plane state escalates to the
   ordinary full sync) instead of the request-set diff,
   whose empty-diff Noop absorbed overlay changes in
-  tranche 25 (F61), and candidate carrier is resolved Tranche 27 PASSed F65/F67 and plane-switch residue, left F66 cradle `fwd` VRF PARTIAL (IPv4 PASS, IPv6 FAIL F68; punt filters in code patch 199), re-validation pending tranche 28; 21 parents unchanged.
+  tranche 25 (F61), and candidate carrier is resolved Tranche 27 PASSed F65/F67 and plane-switch residue and left F66 cradle `fwd` VRF PARTIAL (IPv4 PASS, IPv6 FAIL F68); tranche 28 FAILed cold-state ND again (F68 continued, IPv4 PASS, management default unchanged; flower rendered but pref-1 counter flat over 12 NS, no WAN escape, no NA; legs 3-4 not run by the stop condition) and exposed F69 (every apply after the first 502 on the ingress/clsact teardown name mismatch, retract included; fixed in code patch 201). Ordering analysis: cradle TC is a tcx link attach, not a clsact filter (aya 0.14 auto-selects tcx on kernel >= 6.6), tcx ingress runs before clsact filters, XDP passes the NS and tcx `l3_forward_v6` consumes it, so the flower pref 1 is behind it and unreachable -- not a match-condition problem (high confidence; bpftool measurement not yet taken, confirmation pending tranche 29). An own tcx prepend is the leading workaround but needs embedded eBPF and link lifecycle work, is locally unproven and is not implemented; the upstream datapath punt remains the proper fix. Live re-validation pending tranche 29; 21 parents unchanged.
   from the physical netdev through sysfs, not the
   linux-cp tap. The kernel table-199 read treats the
   absent table as empty through the classifier shared
