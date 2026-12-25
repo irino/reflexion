@@ -102,8 +102,10 @@ DPDK トラフィック脚と cradle は未検証で、multilink
 再選択・load-balancing・override も第23弾で PASS、
 kernel multilink＋carrier timed と kernel IPv6
 steering も第24弾で PASSしたものの、AF-XDP IPv6
-steering（F60、コード修正済み・実機再検証は第25弾
-待ち）が残ります（未決事項 ED-02）。第24弾
+steering 静的候補中核は第25弾で PASSし、carrier／
+monitor（F61）・kernel 未存在 table（F62）・cradle
+読み戻し（F63）・学習 gateway（F64）の再検証が
+第26弾待ちとして残ります（未決事項 ED-02）。第24弾
 （2026-12-24）では VPP 再起動直後初回 apply 脚も
 PASSしました（F56 実機解消確認、パッチ177：
 5.1秒で200、configVersion 773→774、保険不発、
@@ -121,9 +123,30 @@ ED-02b.1 は閉じず、閉じた親はなく未決親21件不変
 gateway6、DHCP／RA／NetworkManager 学習、運用者
 デフォルトが metric で転送 FIB 内のみで競合し、
 ホスト管理デフォルト経路は奪いません）。実機
-再検証は第25弾待ちで、合格は記録せず
-ED-02b.2／ML-01a と ED-02b.1 は開いたまま未決親
-21件不変です。本番検証済みのデータプレーンは
+再検証は第25弾（2026-12-25、単一VM netns版）で
+判定どおり、格上げなしに実施しました。AF-XDP
+静的候補中核は PASS（metric 順序／swap、同 metric
+ECMP、link-local gateway6、ホスト main 既定経路
+不変、F60 の502解消）、carrier／monitor／再起動／
+撤回は PARTIAL（F61：overlay 変化が sync の Noop
+に吸収され再収束が走らず、VPP 系 carrier の読み先
+も tap だった。パッチ191で runtime 再収束経路を
+新設し carrier は物理 netdev 解決に修正）、kernel
+は PARTIAL（F62：table 199 未存在読みで初回 apply
+が502、補足では交通成立。パッチ192で未存在を空
+扱いとし分類器を一元化）、cradle は FAIL（F63：
+版差ではなく読み戻しコマンド形式の誤り、vtysh
+brace 形式対 native yaml 形式、両版実物プローブで
+一致確認。パッチ193で native YAML 読み戻し、error
+reply 拒否検査、bgp redistribute kernel→connected
+（kernel 経路再配布なし制限）、ピン 26.12.4＋直接
+deb フォールバック＋hold に修正）、運用者／Tunnel／
+学習は PARTIAL（F64 候補：ラボ注入失敗、RA 衝突・
+DHCP onlink 不足＋F61 に隠れた未検証。製品修正
+なし。Tunnel 非再帰は未実施）、プレーン切替は
+PARTIAL でした。F61〜F64 の実機再検証は第26弾
+待ちで、ED-02b.1／b.2・ML-01a は閉じず、閉じた
+親はなく未決親21件不変です。本番検証済みのデータプレーンは
 ありません。未決の全リストは
 [open-items.ja.md](open-items.ja.md) で、本書はその
 利用者向け要約です。
@@ -231,7 +254,7 @@ api-client は Northbound 契約を共有）、コンポーネント毎の
 |---|---|---|---|
 | VPP | `27.02-rc0~975-g84d995637` | FD.io `master` packagecloud リポジトリ、apt pin＋hold | 安定版 FD.io リポジトリに Ubuntu 26.04 ビルドが無いため daily ビルドです。VPP 27.02 正式リリース後は `fdio/2702` リポジトリへ切り替えて再 pin します（OP-05）。DPDK は別ピンではなく VPP 同梱の `vpp-plugin-dpdk` から。multilink と LAN-NAT のプラグインは VPP 26.06 ツリーでもビルド＋ロード確認済みですが、26.06 は検証ツリーであって配備ピンではありません。 |
 | FRR | 10.5.x（VM 実測 `10.5.1-1ubuntu4.1`） | Ubuntu 26.04 アーカイブ | ディストリビューション版数以上のピンはなし。agent は vtysh テキストで駆動します。 |
-| zebra-rs | `26.12.1` | zebra-rs プロジェクト自身の apt リポジトリ、ピン留め | 実 VM での `apt` 導入の通しは未確認（ED-05）。サンドボックス検証は .deb の直接ダウンロードでした。 |
+| zebra-rs | `26.12.4` | zebra-rs プロジェクト自身の apt リポジトリ、ピン留め | 実 VM での `apt` 導入の通しは未確認（ED-05）。サンドボックス検証は .deb の直接ダウンロードでした。 |
 | cradle-rs | `1.1.10` | 同リポジトリ、ピン留め | zebra-rs が起動・監督します。 |
 | PostgreSQL | ディストリビューションのパッケージ、下限未宣言 | Ubuntu アーカイブ（管理 Ansible）または外部 | JSONB ドキュメントストア。プラットフォーム表を参照。 |
 | SQLite | 同梱 libsqlite3（`libsqlite3-sys` の `bundled`） | backend バイナリにコンパイル | 単一バイナリ形態はホストの libsqlite3 に依存しません。 |
@@ -392,11 +415,12 @@ VPP+AF-XDP の合格（単一 VM 版の veth 上を含む）は VPP+DPDK を
   LAN-NAT 1:1、kernel tc HTB QoS（逆向き policer 含む）、
   strongSwan IKEv2 PSK・証明書脚、AF-XDP QoS マーキング／
   policing、VPP ikev2 ESP 脚は単一 VM netns 版でのみ
-  検証済みで（第9〜第24弾）、DPDK トラフィックと cradle
+  検証済みで（第9〜第25弾）、DPDK トラフィックと cradle
   は未検証です。上記の検証境界を参照。これが最も重い
   制限です。
-- **WAN デフォルト経路候補は実装済みだが実機未検証**
-  （F60、第25弾）：gateway／gateway6、DHCP／RA／
+- **WAN デフォルト経路候補は静的中核が実機検証済み、
+  作動の残件は未検証**（F60／F61〜F64、第25〜第26弾）：
+  gateway／gateway6、DHCP／RA／
   NetworkManager 学習、運用者デフォルトが metric で
   転送 FIB 内のみで競合し、ホスト管理デフォルト経路は
   奪いません。cradle は勝利グループのみ描画し、同一
@@ -407,7 +431,14 @@ VPP+AF-XDP の合格（単一 VM 版の veth 上を含む）は VPP+DPDK を
   main table から学習して再描画します）。link-monitor
   判定は probe が WAN ホスト netdev に束縛できる場合
   のみ作動します。PPPoE は候補を導出しません
-  （サブシステム無し）。
+  （サブシステム無し）。第25弾で AF-XDP 静的候補
+  中核は PASSし、carrier／monitor 作動（F61）、
+  kernel 未存在 table 199 の初回 apply（F62）、
+  cradle 候補（F63）、学習 gateway 取り込みと
+  Tunnel 非再帰（F64）はコード修正・再現形状固定
+  済みで実機再検証は第26弾待ちです。zebra-rs では
+  BGP 再配布は `connected` 描画のため、FRR 形式と
+  違い kernel 経路は再配布されません（F63）。
 - **配布は tarball のみ**：タグ付きリリースは管理
   （backend＋frontend バンドル）とエッジ（agent）の tarball
   （`x86_64-unknown-linux-gnu`、glibc 下限 2.39）を

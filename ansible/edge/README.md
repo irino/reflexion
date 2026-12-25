@@ -148,9 +148,12 @@ edge_control_plane=zebrars`) selects the routing daemon:
   `zebra`, `bgpd`, `ospfd`, `staticd`, and one integrated
   `/etc/frr/frr.conf`. The agent configures it with vtysh text.
 - `zebrars` -- **zebra-rs**, a single daemon installed pinned
-  (`zebrars_version`, currently 26.12.1) from the project's own
+  (`zebrars_version`, currently 26.12.4) from the project's own
   apt repository -- the flat, per-codename repository its
-  install.sh sets up; there are no release `.deb` assets. The
+  install.sh sets up; there are no release `.deb` assets.
+  When the pin has left the apt index the playbook falls back
+  to the direct `.deb` under the same URI with SHA256
+  verification, and holds the installed package (F63). The
   cradle eBPF engine (`cradle` data plane) comes from the same
   repository. The agent is started with `--plane zebrars` and
   configures it with zebra-rs's YAML (`vtyctl apply` form);

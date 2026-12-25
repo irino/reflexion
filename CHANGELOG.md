@@ -70,9 +70,12 @@ this state and `docs/open-items.md` for everything still open.
   sync-engine re-convergence. The host management
   default is never taken. Metric is validated
   `0 <= metric < 2,000,000,000` at save and apply
-  and editable in the frontend. Live re-validation
-  pending tranche 25; no item closes (open parents
-  stay 21).
+  and editable in the frontend. Tranche 25
+  (2026-12-25) PASSed the AF-XDP static-candidate
+  core; carrier/monitor, kernel, cradle and learned
+  remainders are findings F61-F64 below, live
+  re-validation pending tranche 26; no item closes
+  (open parents stay 21).
 - **`gateway6` interface field, stage 1** (finding F57,
   open item ED-02; maintainer decision 2026-12-24,
   option A): a WAN interface may now carry an optional
@@ -188,6 +191,23 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Changed
 
+- **Phase 6 tranche 25 results reflected** (open
+  item ED-02): the register, compatibility matrix
+  and Phase 6 runbook (EN+JA) record tranche 25
+  (2026-12-25, single-VM netns variant) exactly as
+  judged, with no upgrades. The AF-XDP
+  static-candidate core PASSed (metric order and
+  swap, equal-metric ECMP, link-local gateway6,
+  host main default unchanged, the F60 502 gone);
+  carrier/monitor/restart/retract PARTIAL (F61),
+  kernel PARTIAL (F62, traffic established in the
+  supplement), cradle FAIL (F63),
+  operator/Tunnel/learned PARTIAL (F64 candidate,
+  tunnel non-recursion not run) and plane switch
+  PARTIAL. ED-02b.1/b.2 and ML-01a are not closed;
+  no parent closes, count stays 21 parents. The
+  tranche-26 legs and the F64 reproduction shape
+  and capture list are fixed in the runbook.
 - **Phase 6 tranche 24 results reflected** (open
   item ED-02): the register, compatibility matrix
   and Phase 6 runbook (EN+JA) record tranche 24
@@ -1333,6 +1353,52 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **Carrier exclusion and link-monitor demotion now
+  actuate** (agent, open item ED-02; finding F61):
+  in tranche 25 overlay changes (carrier down,
+  monitor verdict, learned gateway) were recorded
+  but never re-converged -- the sync engine's
+  empty-diff Noop absorbed the re-convergence
+  request, and the VPP-family carrier was read from
+  the linux-cp tap, whose carrier does not follow
+  the link, so a carrier-down WAN blackholed
+  traffic for about 19-21 s. A dedicated runtime
+  re-convergence path now converges the candidates
+  from the applied plan under the target lock
+  (single writer; failure escalates to the ordinary
+  full sync), and carrier is read from the physical
+  netdev. Live re-validation pending tranche 26;
+  no item closes (open parents stay 21).
+- **First kernel apply no longer fails on the
+  not-yet-created forwarding table 199** (agent,
+  open item ED-02; finding F62): the absent-table
+  read that failed tranche 25's first kernel apply
+  with 502 is now the empty state, through the
+  classifier shared with the multilink band table;
+  other read failures still fail by name. Live
+  re-validation pending tranche 26, from the absent
+  state (a flush does not remove the table; reboot
+  or explicit deletion recreates the condition).
+- **zebra-rs readback uses the native YAML form,
+  rejected documents fail by name, pin moves to
+  26.12.4** (agent, ansible, open item ED-02;
+  finding F63): the tranche-25 cradle failure was
+  not a version difference -- `vtyctl vtysh -c show
+  running-config` answers CLI brace syntax in both
+  zebra-rs 26.12.1 and 26.12.4 (probed on both), so
+  the YAML line verification could never pass; both
+  zebra writers now read back `show running-config
+  yaml`. An `error reply:` apply result now fails
+  the apply by name instead of passing on vtyctl's
+  exit code 0. BGP redistribution renders
+  `connected` in place of the rejected `kernel`
+  source, so kernel routes are not redistributed
+  as in the FRR form (stated limitation). The
+  Ansible pin moves to zebra-rs 26.12.4 (26.12.1
+  left the apt index) with a direct-.deb fallback
+  under the same URI, SHA256 verification and an
+  apt hold. Live re-validation pending tranche 26;
+  no item closes (open parents stay 21).
 - **First kernel multilink apply no longer fails on
   the not-yet-created steering table, and kernel
   load-balancing renders a valid ECMP route** (agent,

@@ -210,7 +210,13 @@ Two rules define the model:
   directly into the forwarding FIB under the agent's own
   FIB source (kernel: forwarding table 199; cradle:
   zebra-rs winning-group metric), while the host
-  management default is never taken.
+  management default is never taken. Overlay changes
+  (carrier, monitor verdict, learned gateway)
+  re-converge through a dedicated runtime path under
+  the target lock, not the request-set diff, and
+  carrier is read from the physical netdev, not the
+  linux-cp tap (F61, tranche 25; live re-validation
+  pending tranche 26).
 - **An unknown verb fails the whole translation.** Silently
   applying half a configuration is worse than applying none.
 

@@ -381,6 +381,20 @@ Dioxus アプリケーションで、最初の仕事は **基準クライアン�
   kernel は table／rule、cradle は `cradleml.rs` の
   文書マージ）。観測者は `linkmonitor.rs` で overlay
   のみを書き、sync engine へ再収束を要求します。
+  パッチ191以降、その要求はリクエストセット diff では
+  なく専用の runtime 再収束（`reconverage_runtime` が
+  適用済みプランをターゲットロック下で
+  `converge_runtime` へ渡す。失敗・プレーン跨ぎ状態は
+  通常の full sync へ格上げ）で走ります。第25弾では
+  diff の空 Noop が overlay 変化を吸収していました
+  （F61）。候補 carrier は linux-cp tap ではなく
+  sysfs 経由で物理 netdev から解決します。kernel
+  table 199 の読みは、multilink 帯域テーブルと共有する
+  分類器で未存在を空として扱い（F62、パッチ192）、
+  zebra-rs の両書き手は native YAML 読み戻し
+  （`show running-config yaml`。vtysh 形式は brace
+  形式を返す）を検証し、`error reply:` の apply
+  結果を名指しで拒否します（F63、パッチ193）。
   backend の metric 検証は `syncgen.rs` にあります
   （保存時・apply 時、`0 <= metric < 2,000,000,000`）。
 - `sync.rs` — **sync エンジン** と `PlanTarget` トレイト

@@ -67,8 +67,11 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
   再収束で反映し、ホスト管理デフォルト経路は奪い
   ません。metric は保存時・apply 時に
   `0 <= metric < 2,000,000,000` を検証し、frontend
-  で編集できます。実機再検証は第25弾待ちで、閉じる
-  項目はなく未決親21件不変です。
+  で編集できます。第25弾（2026-12-25）で AF-XDP
+  静的候補中核は PASSし、carrier／monitor・kernel・
+  cradle・学習の残件は下記 F61〜F64 として、実機
+  再検証は第26弾待ちです。閉じる項目はなく未決親
+  21件不変です。
 - **`gateway6` インタフェースフィールド、第1段階**
   （発見事項 F57、未決事項 ED-02。2026-12-24 本人
   決定、選択肢A）：WAN インタフェースに任意の
@@ -185,6 +188,20 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Changed
 
+- **Phase 6 第25弾結果の反映**（未決事項 ED-02）：
+  登録簿・互換マトリクス・Phase 6 ランブック
+  （日英）に第25弾（2026-12-25、単一VM netns版）を
+  判定どおり、格上げなしで記録しました。AF-XDP
+  静的候補中核は PASS（metric 順序／swap、同 metric
+  ECMP、link-local gateway6、ホスト main 既定経路
+  不変、F60 の502解消）、carrier／monitor／再起動／
+  撤回は PARTIAL（F61）、kernel は PARTIAL（F62、
+  補足では交通成立）、cradle は FAIL（F63）、
+  運用者／Tunnel／学習は PARTIAL（F64 候補、Tunnel
+  非再帰は未実施）、プレーン切替は PARTIAL でした。
+  ED-02b.1／b.2・ML-01a は閉じず、閉じた親はなく
+  未決親21件不変です。第26弾の脚と F64 の再現形状・
+  キャプチャ一覧はランブックに固定しました。
 - **Phase 6 第24弾結果の反映**（未決事項 ED-02）：
   登録簿・互換マトリクス・Phase 6 ランブック
   （日英）に第24弾（2026-12-24、単一VM netns版）を
@@ -1229,6 +1246,47 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Fixed
 
+- **carrier 除外と link-monitor 降格が作動する**
+  （agent、未決事項 ED-02。発見事項 F61）：第25弾
+  では overlay の変化（carrier down、monitor 判定、
+  学習 gateway）が記録されても再収束しませんでした
+  ——sync engine の空 diff Noop が再収束要求を吸収し、
+  VPP 系 carrier の読み先もリンクに追随しない
+  linux-cp tap だったため、carrier down の WAN が
+  約19〜21秒交通をブラックホールしました。専用の
+  runtime 再収束経路がターゲットロック下で適用済み
+  プランから候補を収束させ（単一書き手。失敗時は
+  通常の full sync へ格上げ）、carrier は物理
+  netdev から読みます。実機再検証は第26弾待ちで、
+  閉じる項目はなく未決親21件不変です。
+- **kernel 初回 apply が未作成の転送用 table 199 で
+  落ちない**（agent、未決事項 ED-02。発見事項
+  F62）：第25弾の kernel 初回 apply を502にした
+  未存在テーブルの読みを、multilink 帯域テーブルと
+  共有する分類器で空状態として扱います。その他の
+  読み失敗は従来どおり名指しで失敗します。実機
+  再検証は第26弾で未存在状態から行います（flush
+  では table は消えないため、再起動か明示消去で
+  条件を再現します）。
+- **zebra-rs 読み戻しが native YAML 形式になり、
+  拒否文書は名指しで失敗し、ピンは 26.12.4 へ**
+  （agent、ansible、未決事項 ED-02。発見事項
+  F63）：第25弾の cradle 失敗は版差ではありません
+  でした——`vtyctl vtysh -c show running-config`
+  は zebra-rs 26.12.1・26.12.4 とも CLI brace 形式
+  を返す（両版実物プローブ）ため YAML 行検証は
+  通るはずがありませんでした。zebra の両書き手は
+  `show running-config yaml` を読み戻します。
+  `error reply:` の apply 結果は vtyctl の終了
+  コード0で素通りせず名指しで失敗します。BGP
+  再配布は拒否される `kernel` の代わりに
+  `connected` を描画するため、FRR 形式と違い
+  kernel 経路は再配布されません（明示した制限）。
+  Ansible のピンは zebra-rs 26.12.4 へ移り
+  （26.12.1 は apt インデックスから消失）、同一
+  URI の直接 deb フォールバック、SHA256 検証、
+  apt hold を備えます。実機再検証は第26弾待ちで、
+  閉じる項目はなく未決親21件不変です。
 - **kernel multilink の初回 apply が未作成の
   steering テーブルで落ちず、kernel
   load-balancing が正しい ECMP 経路を描画する**

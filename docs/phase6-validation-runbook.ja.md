@@ -131,7 +131,7 @@ P6-01 前と、変化のたびに記録します。
 - ピン版数（[compatibility.ja.md](compatibility.ja.md)）：
   VPP `27.02-rc0~975-g84d995637`（fdio/master daily、apt pin＋hold）、
   FRR 10.5.x（Ubuntu 26.04 アーカイブ、`10.5.1-1ubuntu4.1` を実測）、
-  zebra-rs `26.12.1`、cradle-rs `1.1.10`、strongSwan/Docker/ntopng は
+  zebra-rs `26.12.4`、cradle-rs `1.1.10`、strongSwan/Docker/ntopng は
   opt-in のホストパッケージ。
 - テスト毎のプレーン選択（`edge_control_plane`、`edge_dataplane`、
   `dpdk_mode` と agent の対応フラグ `--plane`/`--dataplane`。
@@ -465,17 +465,58 @@ Docker の状態を採取し、`SHA256SUMS` で封をして tar 化します。
   ホスト RA 既定経路に負けて VPP FIB に載らない）
   でした。ED-02b.2／ML-01a と ED-02b.1 は閉じて
   いません。
-- **第25弾予定（F60 再検証、未実施）：** kernel・
-  AF-XDP・cradle で WAN デフォルト経路候補を
-  検証します。metric 順序と同 metric ECMP、carrier
-  除外、link-local gateway6、運用者 metric 0 対
-  WAN metric 300、トンネルデフォルトの非再帰
-  （endpoint ホスト経路）、DHCP／RA 学習、
-  link-monitor ウォーターマーク降格と復旧、撤回／
-  再 apply／VPP 再起動／プレーン切替の残留、ホスト
-  main 既定経路が不変であることです。証拠は FIB
-  path／preference dump、kernel table 199 と rule、
-  zebra 文書、plan 注記です。DPDK 形式は別です。
+- **第25弾結果（2026-12-25）：** WAN デフォルト
+  経路候補を判定どおり、格上げなしで実施しました。
+  AF-XDP 静的候補中核は PASS（metric 順序／swap、
+  同 metric ECMP、link-local gateway6、ホスト main
+  既定経路不変、F60 の502解消）。carrier／monitor／
+  再起動／撤回は新規 F61 で PARTIAL（carrier 除外
+  と monitor ウォーターマークが実効せず。パッチ191
+  でコード修正済み——runtime 再収束経路新設、carrier
+  は物理 netdev 解決）。kernel は F62 で PARTIAL
+  （table 199 未存在読みで初回 apply が502。補足では
+  事前作成後に交通成立。パッチ192でコード修正済み
+  ——未存在を空扱い、分類器一元化）。cradle は F63
+  で FAIL（ピン留め zebra-rs 26.12.1 が apt から消え、
+  26.12.4 では読み戻し502。機構訂正：版差ではなく
+  読み戻しコマンド形式の誤り、vtysh brace 形式対
+  native yaml 形式、両版実物プローブで一致確認。
+  パッチ193でコード修正済み——native YAML 読み戻し、
+  error reply 拒否検査、bgp redistribute
+  kernel→connected、ピン 26.12.4＋直接 deb
+  フォールバック＋hold）。運用者／Tunnel／学習は
+  F64 候補で PARTIAL（学習 overlay 空。ラボ注入
+  失敗——RA 衝突・DHCP onlink 不足——＋F61 に隠れた
+  未検証。製品修正なし。Tunnel 非再帰は未実施）。
+  プレーン切替は PARTIAL。ED-02b.1／b.2・ML-01a は
+  閉じず、未決親21件不変です。
+- **第26弾予定（F61〜F64 再検証、未実施）：**
+  (a) F61 carrier／monitor 実効（AF-XDP・kernel）：
+  carrier down 除外と failback を計時 ping で、
+  monitor ウォーターマーク降格と復旧を確認し、
+  monitor 窓*中*に状態ファイルと両 netdev の sysfs
+  carrier を `cat` で採取します（窓の後だけでは
+  不可）。(b) F62 未存在 table 199 状態からの kernel
+  初回 apply：flush では table は消えないため、
+  再起動か明示消去で未存在状態を作ってから apply
+  し、table 199・入口 rule・交通を確認します。
+  (c) cradle 候補一式：metric 順序／swap、同 metric
+  ECMP、link-local gateway6、carrier 除外、運用者
+  metric 0 対 WAN metric 300、撤回残留、zebra 文書
+  と native YAML 読み戻し。(d) 学習候補（F64 再現
+  形状）：RA は metric 変更か gateway fe80::3 で
+  ホスト RA 既定経路と衝突しない形にし、注入
+  デフォルトが無ければ脚の準備自体を名指しで失敗
+  させる注入 assert を置き、DHCP 経路には onlink
+  を付けます。キャプチャ一覧：注入前後の default
+  表示（終了コード含む）、`ip -json` main table
+  両 family、runtime overlay、plan 候補、FIB／
+  table 199、journal、monitor 窓中の状態ファイル
+  と両 netdev の sysfs carrier。(e) Tunnel
+  デフォルト非再帰：endpoint ホスト経路の存在、
+  トンネルデフォルトの実効、再帰形状の名指し失敗。
+  全期間ホスト main 既定経路不変。DPDK 形式は別
+  です。
 
 ### P6-09 — multilink フェイルオーバと品質再選択
 
@@ -735,9 +776,13 @@ agent `--dataplane kernel`、プレーン変更時の full sync（ユーザー
 - **手順：** 新規エッジ VM（または zebra 導入前スナップショットに
   戻した `edge2`）で `edge_control_plane: zebrars` の Edge
   Ansible を実行。playbook の keyring＋deb822＋pin の流れが、
-  手作業ダウンロードの `.deb` 無しに、apt 自身でプロジェクトの
-  apt リポジトリから zebra-rs `26.12.1` と cradle-rs `1.1.10`
-  （両方必須サブ項目、パッチ83）を取得すること。後に
+  apt 自身でプロジェクトの apt リポジトリから zebra-rs
+  `26.12.4` と cradle-rs `1.1.10`（両方必須サブ項目、
+  パッチ83）を取得すること。パッチ193以降、pin が apt
+  インデックスから消えた場合は同一 URI の直接 `.deb` へ
+  SHA256 検証付きでフォールバックし（F63）、導入済み
+  パッケージを hold します。どちらの経路を取ったか記録
+  すること。後に
   `apt-cache policy zebra-rs cradle-rs`。pin が
   `apt-get upgrade --dry-run` に対して保持されること。
 - **合格：** apt がピン版数を単独で導入し、pin がアップグレード
@@ -753,8 +798,10 @@ agent `--dataplane kernel`、プレーン変更時の full sync（ユーザー
   1. agent を `--plane zebrars` に。管理ワークフローで順に適用：
      静的経路（既知良好ベースライン）、OSPF、ピアへの BGP
      セッション、prefix-set／ポリシー構成。各適用後に
-     `vtyctl vtysh -c 'show running-config'` 読み戻しが文書の
-     正規化行を含むこと（agent 自身がこれを検証し、無ければ
+     `vtyctl show "show running-config yaml"` 読み戻しが文書の
+     正規化行を含むこと（native YAML 形式。vtysh 形式は
+     zebra-rs 26.12.1・26.12.4 とも CLI brace 形式を返す
+     ——発見事項 F63。agent 自身がこれを検証し、無ければ
      適用を失敗させます。テストは agent の判定が実態と一致する
      ことを確認）、加えてデーモン状態（隣接／セッション）と
      カーネル FIB。
@@ -769,7 +816,7 @@ agent `--dataplane kernel`、プレーン変更時の full sync（ユーザー
      表示されることを確認。記録用に生の表面
      `vtyctl vtysh -c 'show bgp summary json'` と
      `vtyctl vtysh -c 'show bgp summary'` も採取し、
-     zebra-rs 26.12.1 が実際にどちらに答えるかを記録。
+     zebra-rs 26.12.4 が実際にどちらに答えるかを記録。
      どちらも agent の解析と合わなければ AG-09b に対する
      欠陥であり、合格ではありません。
 - **合格：** OSPF/BGP/ポリシー YAML がライブ適用・読み戻しでき、

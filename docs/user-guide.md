@@ -326,7 +326,7 @@ overrides) choose the stack:
 | Value | Routing daemon | How the agent configures it |
 |---|---|---|
 | `frr` (default) | FRR 10.5.x from the Ubuntu 26.04 archive (zebra, bgpd, ospfd, staticd; one integrated `/etc/frr/frr.conf`) | vtysh text |
-| `zebrars` | zebra-rs 26.12.1, pinned, from the project's own apt repository | YANG-shaped YAML (`vtyctl apply`) |
+| `zebrars` | zebra-rs 26.12.4, pinned, from the project's own apt repository | YANG-shaped YAML (`vtyctl apply`) |
 
 `edge_dataplane`:
 
@@ -352,7 +352,7 @@ listing the LAN devices only (section 2.1.1).
 `27.02-rc0~975-g84d995637` from the FD.io `master` packagecloud
 repository — the stable FD.io repositories publish no Ubuntu
 26.04 build — with DPDK taken from the VPP-bundled
-`vpp-plugin-dpdk`. zebra-rs `26.12.1` and cradle-rs `1.1.10`
+`vpp-plugin-dpdk`. zebra-rs `26.12.4` and cradle-rs `1.1.10`
 from the zebra-rs apt repository. FRR comes from the Ubuntu
 26.04 archive (10.5.x).
 
@@ -1122,13 +1122,22 @@ rollback` restores the previous configuration snapshot.
   failover) is Phase 6, single-VM netns scope so far -- see
   the project status in `README.md` and the compatibility
   matrix for the exact tranche boundary.
-- WAN default-route candidates (section 4.1.1) are
-  implemented but not yet live-verified (Phase 6
-  tranche 25). On cradle, identical link-local nexthops
-  collapse to one; candidate defaults are not
-  redistributed into OSPF/BGP; a link-monitor verdict
-  actuates only where the probe can bind to the WAN
-  host netdev; PPPoE derives no candidate.
+- WAN default-route candidates (section 4.1.1): the
+  AF-XDP static-candidate core is live-verified
+  (Phase 6 tranche 25: metric order/swap, ECMP,
+  link-local gateway6, host main default unchanged);
+  carrier/monitor actuation, the kernel absent-table
+  first apply, cradle candidates, learned-gateway
+  uptake and tunnel non-recursion are fixed or
+  shaped in code and the runbook, live re-validation
+  pending tranche 26. On cradle, identical link-local
+  nexthops collapse to one; candidate defaults are
+  not redistributed into OSPF/BGP; a link-monitor
+  verdict actuates only where the probe can bind to
+  the WAN host netdev; PPPoE derives no candidate.
+  On zebra-rs, BGP redistribution renders
+  `connected`, so kernel routes are not
+  redistributed as in the FRR form.
 - The hybrid `vpp-dpdk-afpacket-wan` plane (section 2.1.1) is
   implemented but not live-verified: whether its HTB tree
   actually schedules under traffic (including tunnel

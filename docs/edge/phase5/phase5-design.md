@@ -1190,7 +1190,7 @@ ED-08 の残件（cradle の multilink 操舵）を、sync
   置かない（通常の RIB が決める）、fallback drop は
   nexthop キー `blackhole` の破棄形式（上流
   `config-static.yang` で確認。ピン留め zebra-rs
-  26.12.1 の受理は Phase 6 実機脚）。
+  26.12.4 の受理は Phase 6 実機脚）。
 - 単一 FIB の意味差: kernel 形式のルール毎テーブルと違い
   cradle は FIB が1つなので、重なるプレフィックスは
   最長一致が勝ち、同一プレフィックスの複数ルールは
@@ -1281,3 +1281,42 @@ FRR 非デフォルト静的経路の metric は同一 prefix
 `::/0` は導出候補を抑制しなくなる。実機再検証は
 第25弾待ちで、合格は記録せず、ED-02b.2／ML-01a
 と ED-02b.1 は開いたまま未決親21件不変である。
+
+第25弾（2026-12-25、単一VM netns版）は判定どおり、
+格上げなしで実施した。AF-XDP 静的候補中核は PASS
+（metric 順序／swap、同 metric ECMP、link-local
+gateway6、ホスト main 既定経路不変、F60 の502
+解消）。carrier／monitor／再起動／撤回は PARTIAL
+（F61：overlay 変化が sync の空 diff Noop に吸収
+され再収束が走らず、VPP 系 carrier の読み先も
+linux-cp tap だった。パッチ191で runtime 再収束
+経路を新設——適用済みプランをターゲットロック下で
+候補のみ再収束させ、失敗・プレーン跨ぎは通常の
+full sync へ格上げ——し、carrier は物理 netdev
+解決に修正）。kernel は PARTIAL（F62：転送用
+table 199 未存在時の読みが失敗し初回 apply が502、
+補足では事前作成後に交通成立。パッチ192で未存在
+読みを空扱いとし、multilink 帯域テーブルと分類器
+を一元化。第26弾では flush で消えない table を
+再起動か明示消去で未存在に戻して初回 apply を
+確認する）。cradle は FAIL（F63：ピン留め
+zebra-rs 26.12.1 が apt インデックスから消え、
+26.12.4 では読み戻しで全 apply 502。機構訂正：
+版差ではなく読み戻しコマンド形式の誤りで、
+`vtyctl vtysh -c show running-config` は両版とも
+CLI brace 形式、native の `show running-config
+yaml` が期待する YAML を返すことを両版実物
+プローブで確認。パッチ193で native YAML 読み戻し
+へ切替え、`error reply:` を名指しで拒否し（vtyctl
+は拒否文書でも終了コード0）、bgp redistribute は
+拒否される `kernel` の代わりに `connected` を
+描画し（kernel 経路は再配布されない制限）、ピン
+26.12.4＋直接 deb フォールバック＋hold とした）。
+運用者／Tunnel／学習は PARTIAL（F64 候補：学習
+overlay 空はラボ注入失敗——RA 衝突と DHCP onlink
+不足——と F61 に隠れた未検証であり、製品修正は
+ない。第26弾の再現形状とキャプチャ一覧は
+ランブックに固定した。Tunnel 非再帰は未実施）。
+プレーン切替は PARTIAL。ED-02b.1／b.2・ML-01a は
+閉じず、閉じた親はなく未決親21件不変である。
+F61〜F64 の実機再検証は第26弾待ちである。

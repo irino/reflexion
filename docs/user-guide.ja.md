@@ -325,7 +325,7 @@ Edge Ansible（`ansible/edge/`）の対象は **Ubuntu 26.04**
 | 値 | ルーティングデーモン | エージェントの設定方法 |
 |---|---|---|
 | `frr`（既定） | Ubuntu 26.04 アーカイブの FRR 10.5.x（zebra、bgpd、ospfd、staticd。統合された `/etc/frr/frr.conf` 1つ） | vtysh テキスト |
-| `zebrars` | zebra-rs 26.12.1、プロジェクト自身の apt リポジトリからピン留め | YANG 形状 YAML（`vtyctl apply`） |
+| `zebrars` | zebra-rs 26.12.4、プロジェクト自身の apt リポジトリからピン留め | YANG 形状 YAML（`vtyctl apply`） |
 
 `edge_dataplane`:
 
@@ -351,7 +351,7 @@ flexiEdge の 1024 × 2MB（`vpp_nr_hugepages`）が既定です。
 FD.io `master` packagecloud リポジトリの
 `27.02-rc0~975-g84d995637` — 安定版 FD.io リポジトリには
 Ubuntu 26.04 向けビルドがないため — で、DPDK は VPP 同梱の
-`vpp-plugin-dpdk` を使います。zebra-rs `26.12.1` と
+`vpp-plugin-dpdk` を使います。zebra-rs `26.12.4` と
 cradle-rs `1.1.10` は zebra-rs の apt リポジトリから。FRR は
 Ubuntu 26.04 アーカイブ（10.5.x）です。
 
@@ -1107,12 +1107,19 @@ rollback` は前の設定スナップショットを復元します。
   フェイルオーバー）は Phase 6 で、現時点では単一VM netns
   範囲です。正確な弾の境界は `README.md` のプロジェクト
   状態と互換マトリクスを参照してください。
-- WAN デフォルト経路候補（4.1.1節）は実装済みですが
-  実機未検証です（Phase 6 第25弾）。cradle では同一
+- WAN デフォルト経路候補（4.1.1節）は、AF-XDP 静的
+  候補中核が実機検証済みです（Phase 6 第25弾：metric
+  順序／swap、ECMP、link-local gateway6、ホスト main
+  既定経路不変）。carrier／monitor 作動、kernel 未存在
+  テーブルの初回 apply、cradle 候補、学習 gateway
+  取り込み、Tunnel 非再帰はコード修正・再現形状固定
+  済みで、実機再検証は第26弾待ちです。cradle では同一
   link-local nexthop が畳まれ、候補デフォルトは
   OSPF／BGP へ再配布されず、link-monitor 判定は probe
   が WAN ホスト netdev に束縛できる場合のみ作動し、
-  PPPoE は候補を導出しません。
+  PPPoE は候補を導出しません。zebra-rs では BGP
+  再配布は `connected` 描画のため、FRR 形式と違い
+  kernel 経路は再配布されません。
 - ハイブリッド `vpp-dpdk-afpacket-wan` プレーン（2.1.1節）は
   実装済みですが実機未検証です。HTB ツリーが実トラフィック下
   で実際にスケジュールするか（トンネル形式毎の外側ヘッダ

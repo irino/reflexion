@@ -141,10 +141,34 @@ forwarding table 199, zebra-rs winning-group metric on
 cradle), with carrier exclusion and the original
 2,000,000,000 link-monitor watermark folded in through
 a runtime overlay and sync-engine re-convergence; the
-host management default is never taken. Live
-re-validation is pending tranche 25; no pass is
-recorded and ED-02b.2/ML-01a and ED-02b.1 stay open
-(21 parents unchanged).
+host management default is never taken. Tranche 25 (2026-12-25, single-VM netns) then ran
+the candidate legs exactly as judged, with no
+upgrades: the AF-XDP static-candidate core PASSed
+(metric order and swap, equal-metric ECMP,
+link-local gateway6, host main default unchanged,
+the F60 502 gone); carrier/monitor/restart/retract
+PARTIAL (F61: overlay changes absorbed by the sync
+Noop so re-convergence never ran, and VPP-family
+carrier read from the tap -- fixed in code in patch
+191 with a runtime re-convergence path and carrier
+from the physical netdev); kernel PARTIAL (F62:
+absent forwarding table 199 read failed the first
+apply; traffic established in the supplement --
+fixed in code in patch 192, absent reads as empty);
+cradle FAIL (F63: not a version difference but the
+readback command form, vtysh brace syntax vs native
+YAML, probed on both zebra-rs versions -- fixed in
+code in patch 193 with native-YAML readback, error
+reply rejection, BGP redistribute connected in
+place of kernel, pin 26.12.4 with direct-.deb
+fallback and hold); operator/Tunnel/learned PARTIAL
+(F64 candidate: lab injection failure, RA collision
+and DHCP onlink missing, plus an unverified area
+behind F61; no product fix; tunnel non-recursion
+not run); plane switch PARTIAL. Live re-validation
+of F61-F64 is pending tranche 26; ED-02b.1/b.2 and
+ML-01a are not closed, no parent closes, count
+stays 21 parents.
 The DPDK traffic legs and cradle remain unverified, and
 multilink under traffic PASSed its AF-XDP core
 re-verify in tranche 21 (F52 fixed live), its
@@ -152,9 +176,11 @@ carrier timed leg in tranche 22 and quality
 re-selection, load-balancing and override in
 tranche 23, kernel multilink with carrier timed
 failover and kernel IPv6 steering in tranche 24, with
-AF-XDP IPv6 steering (F60, fixed in code, live
-re-validation pending tranche 25) still outstanding
-(open item ED-02), so no
+AF-XDP static-candidate core PASSing in tranche 25
+with carrier/monitor (F61), kernel absent-table
+(F62), cradle readback (F63) and learned-gateway
+(F64) re-validation pending tranche 26 (open item
+ED-02), so no
 data plane is production-verified. The full list of what is open
 is [open-items.md](open-items.md); this document is the
 user-facing summary of it.
@@ -262,7 +288,7 @@ not to drift them. A release entry restates this table.
 |---|---|---|---|
 | VPP | `27.02-rc0~975-g84d995637` | FD.io `master` packagecloud repository, apt pin + hold | A daily build, because the stable FD.io repositories publish no Ubuntu 26.04 build. When VPP 27.02 is released, the pin switches to the `fdio/2702` repository and is re-pinned (OP-05). DPDK comes from the VPP-bundled `vpp-plugin-dpdk`, not a separate pin. The multilink and LAN-NAT plugins are additionally build- and load-verified against the VPP 26.06 tree; 26.06 is a verification tree, not a deployment pin. |
 | FRR | 10.5.x (`10.5.1-1ubuntu4.1` observed on the VM) | Ubuntu 26.04 archive | Not pinned beyond the distribution's version; the agent drives it through vtysh text. |
-| zebra-rs | `26.12.1` | The zebra-rs project's own apt repository, pinned | The end-to-end `apt` install on a real VM is not yet confirmed (ED-05); sandbox verification used directly downloaded `.deb`s. |
+| zebra-rs | `26.12.4` | The zebra-rs project's own apt repository, pinned | The end-to-end `apt` install on a real VM is not yet confirmed (ED-05); sandbox verification used directly downloaded `.deb`s. |
 | cradle-rs | `1.1.10` | Same repository, pinned | Spawned and supervised by zebra-rs. |
 | PostgreSQL | distribution package, no declared floor | Ubuntu archive (management Ansible) or external | JSONB document store. See the platform table. |
 | SQLite | bundled libsqlite3 (`libsqlite3-sys` `bundled`) | Compiled into the backend binary | The single-binary form has no host libsqlite3 dependency. |
@@ -397,9 +423,17 @@ Three levels, kept separate everywhere in this project:
   AF-XDP IPv6 FAILed as F60 (every gateway6 apply
   502; derived `::/0` loses to the host RA default);
   F60 is fixed in code by the WAN default-route
-  candidate model, live re-validation pending
-  tranche 25; ED-02b.2/ML-01a and ED-02b.1 not
-  closed, 21 parents unchanged,
+  candidate model; tranche 25 PASSed the AF-XDP
+  static-candidate core (metric order/swap, ECMP,
+  link-local gateway6, host main default unchanged)
+  and left carrier/monitor/restart/retract PARTIAL
+  (F61), kernel PARTIAL (F62), cradle FAIL (F63),
+  operator/Tunnel/learned PARTIAL (F64 candidate,
+  tunnel non-recursion not run) and plane switch
+  PARTIAL; F61-F63 are fixed in code in patches
+  191-193, F64 needs no product fix, live
+  re-validation pending tranche 26; ED-02b.2/ML-01a
+  and ED-02b.1 not closed, 21 parents unchanged,
   plus DPDK vfio binding and reboot persistence on virtio NICs
   (link criterion unmet in the lab). This is a VM/veth medium:
   it proves the management workflow and the forwarding paths,
@@ -413,9 +447,11 @@ Three levels, kept separate everywhere in this project:
   tranche 22 and quality re-selection, load-balancing
   and override PASSed tranche 23; kernel multilink
   and kernel IPv6 steering PASSed tranche 24; AF-XDP
-  IPv6 steering (F60, fixed in code by the WAN
-  default-route candidate model) remains, live
-  re-validation pending tranche 25);
+  IPv6 steering static-candidate core PASSed
+  tranche 25 (F60), with carrier/monitor (F61),
+  kernel absent table 199 (F62), cradle (F63) and
+  learned-gateway/tunnel-non-recursion (F64)
+  re-validation pending tranche 26);
   VPP-to-VPP
   certificate negotiation and full certificate
   redistribution proof (the ED-02a.1 multi-VM remainder;
@@ -449,12 +485,13 @@ listed here but open there is process or proposal bookkeeping.
   strongSwan IKEv2 PSK and certificate legs, AF-XDP QoS
   marking/policing
   and the VPP ikev2 ESP leg are verified only in the
-  single-VM netns variant (tranches 9-24);
+  single-VM netns variant (tranches 9-25);
   DPDK traffic and cradle are unverified. See the
   verification boundary above. This is the limitation that
   matters most.
-- **WAN default-route candidates are implemented but
-  not yet live-verified** (F60, tranche 25): gateway/
+- **WAN default-route candidates: static core
+  live-verified, actuation remainder pending**
+  (F60/F61-F64, tranches 25-26): gateway/
   gateway6, DHCP/RA/NetworkManager-learned and operator
   defaults compete by metric in the forwarding FIB only;
   the host management default is never taken. Cradle
@@ -466,6 +503,15 @@ listed here but open there is process or proposal bookkeeping.
   main table and re-renders it); a link-monitor verdict
   actuates only where the probe can bind to the WAN host
   netdev; PPPoE derives no candidate (no subsystem).
+  Tranche 25 PASSed the AF-XDP static-candidate core;
+  carrier/monitor actuation (F61), the kernel absent
+  table 199 first apply (F62), cradle candidates
+  (F63) and learned-gateway uptake with tunnel
+  non-recursion (F64) are fixed or shaped in code
+  and the runbook, live re-validation pending
+  tranche 26. On zebra-rs, BGP redistribution
+  renders `connected`, so kernel routes are not
+  redistributed as in the FRR form (F63).
 - **Distribution is tarballs only**: tagged releases publish
   management (backend + frontend bundle) and edge (agent)
   tarballs for `x86_64-unknown-linux-gnu` (glibc 2.39 floor)

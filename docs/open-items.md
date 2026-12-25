@@ -2923,7 +2923,86 @@ closes, count stays 21 parents.
   default no longer suppresses derived candidates.
   Live re-validation pending tranche 25; no pass is
   recorded, ED-02b.2/ML-01a and ED-02b.1 stay open,
-  and the open count stays 21.
+  and the open count stays 21. Tranche 25
+  (2026-12-25, single-VM netns) then ran the
+  candidate legs exactly as judged, with no
+  upgrades: the AF-XDP static-candidate core PASSed
+  (metric order and swap, equal-metric ECMP,
+  link-local gateway6, host main default unchanged,
+  the F60 502 gone); carrier/monitor/restart/retract
+  PARTIAL (F61); kernel PARTIAL (F62; traffic
+  established in the supplement once table 199 was
+  pre-created); cradle FAIL (F63); operator/Tunnel/
+  learned PARTIAL (F64 candidate; tunnel
+  non-recursion not run); plane switch PARTIAL.
+  ED-02b.1/b.2 and ML-01a are not closed, no parent
+  closes, and the count stays 21 parents.
+- Finding F61 (Phase 6 tranche 25, 2026-12-25):
+  candidate carrier exclusion and the link-monitor
+  watermark never actuated live (AF-XDP carrier-down
+  blackholed about 19-21 s, the kernel form kept
+  selecting the linkdown candidate, monitor demotion
+  absent). Mechanism: overlay changes were absorbed
+  by the sync engine's empty-diff Noop, so
+  re-convergence never ran, and the VPP-family
+  carrier was read from the linux-cp tap, whose
+  carrier does not follow the link. Fixed in code
+  in patch 191: a runtime re-convergence path hands
+  the applied plan to the target under its lock
+  (single writer; failure or cross-plane state
+  escalates to the ordinary full sync), and carrier
+  is resolved from the physical netdev. Live
+  re-validation pending tranche 26; no item closes,
+  21 parents unchanged.
+- Finding F62 (Phase 6 tranche 25, 2026-12-25): the
+  first kernel apply answered 502 because forwarding
+  table 199 did not exist yet and its read failed
+  (`FIB table does not exist`, the F58 shape) before
+  the replace that creates it. Fixed in code in
+  patch 192: the absent-table read is the empty
+  state, with the classifier unified between the
+  multilink band table and table 199; other read
+  failures still fail by name. Tranche 26 must
+  confirm the first apply from the absent state --
+  a flush does not remove the table, so a reboot or
+  explicit deletion is needed to recreate the
+  condition. No item closes, 21 parents unchanged.
+- Finding F63 (Phase 6 tranche 25, 2026-12-25): the
+  cradle leg FAILed before candidate rendering: the
+  pinned zebra-rs 26.12.1 had left the apt index
+  (26.12.4 only) and every zebrars apply on 26.12.4
+  answered 502 on readback. Mechanism corrected in
+  patch 193: this is not a version difference -- the
+  readback command form was wrong (`vtyctl vtysh -c
+  show running-config` answers CLI brace syntax in
+  both 26.12.1 and 26.12.4, probed on both real
+  versions; the native `show running-config yaml`
+  form answers the expected YAML in both). The fix
+  reads back the native YAML form, rejects an
+  `error reply:` apply result by name (vtyctl exits
+  0 on a rejected document), renders BGP
+  `redistribute connected` instead of the rejected
+  `kernel` source (limitation: kernel routes are
+  not redistributed as in the FRR form), and pins
+  zebra-rs 26.12.4 with a direct-.deb fallback and
+  an apt hold. Live re-validation pending tranche
+  26; no item closes, 21 parents unchanged.
+- Finding F64 candidate (Phase 6 tranche 25,
+  2026-12-25): DHCP/RA learned-gateway uptake did
+  not actuate in the lab shape (learned overlay
+  empty). This is a lab injection failure -- an RA
+  collision and a DHCP route without onlink -- plus
+  an unverified area hidden behind F61, not a proven
+  product defect; no product fix. The tranche-26
+  reproduction shape and capture list are fixed in
+  the runbook (RA metric change or fe80::3,
+  injection assertions, DHCP onlink, defaults with
+  return codes before/after injection, `ip -json`
+  main table both families, overlay, plan
+  candidates, FIB/table 199, journal, and the state
+  file plus sysfs carrier of both netdevs inside
+  the monitor window). No item closes, 21 parents
+  unchanged.
 - Carrier-down failover implemented in code
   (patches 172-173, maintainer decision 2026-12-23
   option (a), the host-carrier feed): the agent
@@ -3395,7 +3474,7 @@ closes, count stays 21 parents.
   in evaluation order; a steering prefix colliding with an operator static route is
   refused by name; management-interface egress is excluded and refused (F5), and the
   merged document passes the nexthop preflight.
-- Still missing: the live leg only. Whether the pinned zebra-rs 26.12.1 accepts the
+- Still missing: the live leg only. Whether the pinned zebra-rs 26.12.4 accepts the
   merged document (including the `interface:` nexthop leaf the translator already emits
   for operator routes and the `blackhole` key), whether cradle forwards a steering route
   whose egress is a kernel tunnel device (not an eBPF port — punt or drop), and quality

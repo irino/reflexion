@@ -431,6 +431,21 @@ protocol / translation / application seams:
   `vppgen.rs`, kernel table/rules, cradle document merge
   in `cradleml.rs`); observers in `linkmonitor.rs` write
   only the overlay and ask the sync engine to re-converge.
+  Since patch 191 that request runs a dedicated runtime
+  re-convergence (`reconverage_runtime` handing the
+  applied plan to `converge_runtime` under the target
+  lock; failure or cross-plane state escalates to the
+  ordinary full sync) instead of the request-set diff,
+  whose empty-diff Noop absorbed overlay changes in
+  tranche 25 (F61), and candidate carrier is resolved
+  from the physical netdev through sysfs, not the
+  linux-cp tap. The kernel table-199 read treats the
+  absent table as empty through the classifier shared
+  with the multilink band table (F62, patch 192), and
+  both zebra-rs writers verify the native-YAML readback
+  (`show running-config yaml`; the vtysh form answers
+  brace syntax) and reject an `error reply:` apply
+  result by name (F63, patch 193).
   Backend metric validation lives in `syncgen.rs`
   (save-time and apply-time, `0 <= metric <
   2,000,000,000`).

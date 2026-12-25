@@ -208,7 +208,12 @@ smart sync + full sync フォールバック — は
   ため、候補は agent 自身の FIB source で転送 FIB へ
   直接投入します（kernel は転送用 table 199、cradle は
   zebra-rs 勝利グループ metric）。ホスト管理デフォルト
-  経路は奪いません。
+  経路は奪いません。overlay の変化（carrier、monitor
+  判定、学習 gateway）はリクエストセットの diff では
+  なく、ターゲットロック下の専用 runtime 再収束経路で
+  反映し、carrier は linux-cp tap ではなく物理
+  netdev から読みます（F61、第25弾。実機再検証は
+  第26弾待ち）。
 - **未知の動詞は変換全体を失敗させる。** 設定の半分を黙って
   適用する方が、何も適用しないより悪い。
 

@@ -149,7 +149,7 @@ Record before P6-01 and whenever it changes:
 - Pins, from [compatibility.md](compatibility.md#pinned-component-versions):
   VPP `27.02-rc0~975-g84d995637` (fdio/master daily, apt pin +
   hold), FRR 10.5.x from the Ubuntu 26.04 archive
-  (`10.5.1-1ubuntu4.1` observed), zebra-rs `26.12.1`,
+  (`10.5.1-1ubuntu4.1` observed), zebra-rs `26.12.4`,
   cradle-rs `1.1.10`, strongSwan/Docker/ntopng opt-in host
   packages.
 - Plane selection per test (`edge_control_plane`,
@@ -575,18 +575,66 @@ Recording rules:
   derived `::/0` loses to the host RA default and
   never reaches the VPP FIB). ED-02b.2 / ML-01a
   and ED-02b.1 are not closed.
-- **Tranche 25 planned (F60 re-validation, not
-  run):** WAN default-route candidates on kernel,
-  AF-XDP and cradle: metric order and equal-metric
-  ECMP, carrier exclusion, link-local gateway6,
-  operator metric 0 vs WAN metric 300, tunnel
-  default non-recursion (endpoint host route),
-  DHCP/RA learned gateways, link-monitor watermark
-  demotion and recovery, retract / re-apply / VPP
-  restart / plane switch residue, and the host main
-  default unchanged throughout. Evidence: FIB path
-  and preference dump, kernel table 199 and rules,
-  zebra document, plan notes. DPDK form separate.
+- **Tranche 25 result (2026-12-25):** WAN
+  default-route candidates, exactly as judged, no
+  upgrades. AF-XDP static-candidate core PASS
+  (metric order and swap, equal-metric ECMP,
+  link-local gateway6, host main default unchanged,
+  the F60 502 gone). Carrier/monitor/restart/retract
+  PARTIAL as new finding F61 (carrier exclusion and
+  the monitor watermark never actuated; fixed in
+  code in patch 191 -- runtime re-convergence path,
+  carrier from the physical netdev). Kernel PARTIAL
+  as F62 (absent table 199 read failed the first
+  apply; traffic established in the supplement once
+  pre-created; fixed in code in patch 192 -- absent
+  reads as empty, classifier unified). Cradle FAIL
+  as F63 (pinned zebra-rs 26.12.1 gone from the apt
+  index, readback 502 on 26.12.4; mechanism
+  corrected -- not a version difference but the
+  readback command form, vtysh brace syntax vs
+  native YAML, probed on both versions; fixed in
+  code in patch 193 -- native-YAML readback, error
+  reply rejection, BGP redistribute connected in
+  place of kernel, pin 26.12.4 with direct-.deb
+  fallback and hold). Operator/Tunnel/learned
+  PARTIAL as F64 candidate (learned overlay empty;
+  lab injection failure -- RA collision, DHCP
+  onlink missing -- plus an unverified area behind
+  F61; no product fix; tunnel non-recursion not
+  run). Plane switch PARTIAL. ED-02b.1/b.2 and
+  ML-01a are not closed; 21 parents unchanged.
+- **Tranche 26 planned (F61-F64 re-validation, not
+  run):** (a) F61 carrier/monitor actuation on
+  AF-XDP and kernel: carrier-down exclusion and
+  failback with timed ping, monitor watermark
+  demotion and recovery, capturing the state file
+  and sysfs carrier of both netdevs *inside* the
+  monitor window (`cat` during the window, not only
+  after). (b) F62 first kernel apply from the absent
+  table 199 state: a flush does not remove the
+  table, so reboot or explicitly delete it first,
+  then apply and confirm table 199, ingress rules
+  and traffic. (c) Cradle candidate set: metric
+  order/swap, equal-metric ECMP, link-local
+  gateway6, carrier exclusion, operator metric 0 vs
+  WAN metric 300, retract residue, zebra document
+  and native-YAML readback. (d) Learned candidates
+  (F64 reproduction shape): RA with a metric change
+  or gateway fe80::3 so the injected default cannot
+  collide with the host RA default, injection
+  assertions that fail the leg setup by name if the
+  injected default is absent, DHCP route with
+  onlink; captures: default-route display with
+  return codes before and after injection, `ip
+  -json` main table for both families, the runtime
+  overlay, plan candidates, FIB/table 199, journal,
+  and the state file plus sysfs carrier of both
+  netdevs inside the monitor window. (e) Tunnel
+  default non-recursion: endpoint host route
+  present, tunnel default effective, and the
+  recursive shape failing by name. Host main
+  default unchanged throughout; DPDK form separate.
 
 ### P6-09 — Multilink failover and quality re-selection
 
@@ -935,10 +983,13 @@ Snapshot point (c) first.
 - **Procedure:** On a fresh edge VM (or `edge2` reverted to a
   pre-zebra snapshot): run the Edge Ansible with
   `edge_control_plane: zebrars`. The playbook's keyring +
-  deb822 + pin flow must fetch zebra-rs `26.12.1` and
+  deb822 + pin flow must fetch zebra-rs `26.12.4` and
   cradle-rs `1.1.10` (both required sub-entries, patch 83) from the
-  project's apt repository through apt itself — no manually
-  downloaded `.deb`s. `apt-cache policy zebra-rs cradle-rs`
+  project's apt repository through apt itself. Since patch 193
+  the playbook falls back to the direct `.deb` under the same
+  URI with SHA256 verification when the pin has left the apt
+  index (F63), and holds the installed package; record which
+  path was taken. `apt-cache policy zebra-rs cradle-rs`
   afterwards; confirm the pin holds against `apt-get upgrade
   --dry-run`.
 - **Pass:** apt installs the pinned versions unaided; pin
@@ -964,8 +1015,10 @@ Snapshot point (c) first.
      the management workflow: static route (known-good
      baseline), OSPF, BGP session to the peer, prefix-set /
      policy constructs. After each apply:
-     `vtyctl vtysh -c 'show running-config'` readback must
-     contain the document's normalised lines (the agent already
+     `vtyctl show "show running-config yaml"` readback must
+     contain the document's normalised lines (the native YAML
+     form; the vtysh form answers CLI brace syntax in both
+     zebra-rs 26.12.1 and 26.12.4 -- finding F63. The agent already
      verifies this and fails the apply otherwise — the test
      confirms the agent's verdict matches reality), plus
      daemon state (adjacency/session) and kernel FIB.
@@ -980,7 +1033,7 @@ Snapshot point (c) first.
      count. Also capture the raw surface for the record —
      `vtyctl vtysh -c 'show bgp summary json'` and
      `vtyctl vtysh -c 'show bgp summary'` — and record which
-     form zebra-rs 26.12.1 actually answers; if neither
+     form zebra-rs 26.12.4 actually answers; if neither
      matches what the agent parses, that is a defect against
      AG-09b, not a pass.
 - **Pass:** OSPF/BGP/policy YAML live-applies and reads back;
