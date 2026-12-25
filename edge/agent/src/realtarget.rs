@@ -5392,7 +5392,10 @@ fn tc_line_rank(line: &str) -> u8 {
         ["tc", "class", "add", ..] if toks.windows(2).any(|w| w == ["parent", "1:"]) => 1,
         ["tc", "class", "add", ..] => 2,
         ["tc", "filter", "add", ..] if toks.windows(2).any(|w| w == ["parent", "1:"]) => 3,
-        ["tc", "qdisc", "add", ..] if toks.contains(&"ingress") => 4,
+        // The clsact qdisc (F68 punt filters) is the
+        // ingress root cradle attaches to; it ranks with
+        // the ingress qdisc, before its filters.
+        ["tc", "qdisc", "add", ..] if toks.contains(&"ingress") || toks.contains(&"clsact") => 4,
         ["tc", "filter", "add", ..] => 5,
         _ => 6,
     }

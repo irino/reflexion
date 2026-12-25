@@ -1256,6 +1256,19 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Fixed
 
+- **cradle の multicast／broadcast punt フィルタ**
+  （agent、未決事項 ED-02、発見事項 F68）：cradle
+  の eBPF datapath には ND／multicast punt が無く、
+  転送 FIB に `::/0` があると solicited-node
+  multicast 宛の neighbor solicitation が WAN
+  nexthop へ転送され、冷状態 IPv6 が開始できません
+  でした（第27弾）。plan は cradle TC プログラムの
+  前段に tc flower フィルタを描画し、IPv6
+  multicast、IPv4 multicast と broadcast を kernel
+  stack へ punt します。フィルタ順序は第28弾まで
+  実機未証明で、上流 datapath の punt が本筋である
+  ことを plan 注記で開示します。閉じる項目はなく
+  未決親は21件のままです。
 - **cradle 転送が `fwd` VRF へ移りました**
   （agent、未決事項 ED-02、発見事項 F66）：cradle
   候補は default VRF で管理 DHCP／RA デフォルトに

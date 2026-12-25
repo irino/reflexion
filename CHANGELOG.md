@@ -1363,6 +1363,20 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **Cradle multicast/broadcast punt filters**
+  (agent, open item ED-02; finding F68): cradle's
+  eBPF datapath has no ND/multicast punt, so with a
+  `::/0` in the forwarding FIB a neighbor
+  solicitation to a solicited-node multicast address
+  was forwarded toward the WAN nexthop and cold IPv6
+  never started (tranche 27). The plan now renders
+  tc flower filters ahead of the cradle TC program
+  punting IPv6 multicast, IPv4 multicast and
+  broadcast to the kernel stack, with a plan note
+  disclosing that filter ordering is live-unproven
+  until tranche 28 and the upstream datapath punt
+  remains the proper fix. No item closes (open
+  parents stay 21).
 - **Cradle forwarding moves into the `fwd` VRF**
   (agent, open item ED-02; finding F66): cradle
   candidates lost to the management DHCP/RA default
