@@ -179,12 +179,28 @@ edge_control_plane: frr
 # zebra-rs, when selected: installed pinned from the project's
 # own apt repository -- the layout its install.sh sets up (a
 # flat repository hosted on the zebra-rs.github.io GitHub
-# releases, one tag per Ubuntu codename). There are no release
-# .deb assets on the zebra-rs repository itself. Confirm the
-# version the repository carries when bumping zebrars_version.
-zebrars_version: "26.12.1"
-zebrars_apt_uri: "https://github.com/zebra-rs/zebra-rs.github.io/releases/download/apt-resolute"
+# releases, one tag per Ubuntu codename). The repository
+# carries only the newest build: tranche 25 (finding F63)
+# found the pinned 26.12.1 gone from the index (26.12.4
+# only), so every apply on the zebrars plane failed at
+# install. The playbook therefore checks the apt candidate
+# by name and, when the pin is absent, falls back to the
+# direct .deb asset under the same URI
+# (zebra-rs_<version>-<codename>_<arch>.deb, which stays
+# downloadable after it leaves the index), verified against
+# the SHA256 below; the installed package is then held.
+# Confirm the version and hashes against the repository's
+# Packages index when bumping zebrars_version.
+zebrars_version: "26.12.4"
+zebrars_codename: "resolute"
+zebrars_apt_uri: "https://github.com/zebra-rs/zebra-rs.github.io/releases/download/apt-{{ zebrars_codename }}"
 zebrars_keyring_url: "https://zebra.rs/apt/zebra-rs-archive-keyring.asc"
+# SHA256 of zebra-rs_{{ zebrars_version }}-{{ zebrars_codename }}_<arch>.deb
+# per architecture, from the repository Packages index
+# (2026-12-25 probe).
+zebrars_sha256:
+  amd64: "4a12a45e9c7cc728bc8cf136d3e0615c29babec09b8e625fff88491a27b96c78"
+  arm64: "6f0fc6cf701e28225266b6c26b3e8e8ad68b10c3b38ff281fa6a43fcf62f6c3d"
 
 # Data plane: "vpp-dpdk" (default), "vpp-af-xdp",
 # "vpp-dpdk-afpacket-wan", "kernel" or "cradle". With the
@@ -274,9 +290,17 @@ reflexion_sysfs_root: /sys
 # zebra-rs manages, published in the same apt repository as
 # zebra-rs and installed pinned from there (zebra-rs finds the
 # engine at /usr/bin/cradle and spawns it; there is no service
-# to enable). Confirm cradle_version against the repository
-# when bumping, as with zebrars_version above.
+# to enable). Same candidate check, direct-.deb fallback and
+# hold as zebra-rs above (finding F63). Confirm
+# cradle_version and the hashes against the repository when
+# bumping, as with zebrars_version above.
 cradle_version: "1.1.10"
+# SHA256 of cradle-rs_{{ cradle_version }}-{{ zebrars_codename }}_<arch>.deb
+# per architecture, from the repository Packages index
+# (2026-12-25 probe).
+cradle_sha256:
+  amd64: "8434d3a0e63c4befec87df0426dac104aabde759033c076932049cdede8e2e6a"
+  arm64: "d883e421477d53583cdc7269893a474fbc94c3a7dd5006fa05b96d4879c4e676"
 
 # Applications (AG-06): the two runtimes the agent's
 # application lifecycle drives. Both are opt-in host

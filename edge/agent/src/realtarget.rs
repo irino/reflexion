@@ -71,9 +71,12 @@
 //! - `system_config` + `routing_yaml` (zebra-rs) assembled
 //!   into ONE document, staged with fsync+rename, applied
 //!   with `vtyctl apply --filename`, and verified by a
-//!   `show running-config` readback of the document's
-//!   top-level lines — the apply exit code alone cannot
-//!   decide the result (design 12.2);
+//!   native YAML readback (`vtyctl show "show
+//!   running-config yaml"`) of the document's top-level
+//!   lines — the apply exit code alone cannot decide the
+//!   result (a rejection exits 0 with `error reply: ...`,
+//!   and the vtysh readback form is brace syntax, never
+//!   YAML; design 12.2, finding F63);
 //! - `nm_connections` (AG-11) converged through
 //!   `nmcli` after the host commands: only connections
 //!   the agent itself created (named `reflexion-…` and
@@ -7621,29 +7624,18 @@ impl RealTarget {
         let vtyctl = self.cfg.vtyctl.display().to_string();
         let file = path.display().to_string();
         let output = self.run(&[&vtyctl, "apply", "--filename", &file])?;
-        Self::check(&output, "vtyctl apply")?;
-        // Readback: the apply exit code alone cannot decide
-        // the result (design 12.2), so the running config
-        // must contain the document's top-level lines.
-        let output = self.run(&[&vtyctl, "vtysh", "-c", "show running-config"])?;
+        // F63: a rejected document still exits 0 with
+        // `error reply: ...` on stdout, and the vtysh
+        // readback form returns brace syntax, never
+        // the YAML lines. The shared helpers judge the
+        // apply output and verify the native YAML
+        // readback (`vtyctl show "show running-config
+        // yaml"`) against the document's top-level
+        // lines (design 12.2).
+        crate::cradleml::check_apply_output(&output)?;
+        let output = self.run(&[&vtyctl, "show", "show running-config yaml"])?;
         Self::check(&output, "vtyctl readback")?;
-        let present: Vec<String> = output
-            .stdout
-            .lines()
-            .map(|line| line.trim().to_string())
-            .collect();
-        for line in &doc {
-            let key = line.trim();
-            if key.is_empty() || line.starts_with([' ', '\t']) {
-                continue; // only top-level lines are key lines
-            }
-            if !present.iter().any(|seen| seen == key) {
-                return Err(format!(
-                    "zebra-rs readback does not contain the applied line `{key}`"
-                ));
-            }
-        }
-        Ok(())
+        crate::cradleml::verify_readback(&doc, &output.stdout)
     }
 
     fn exec_host_config(&mut self, lines: &[String]) -> Result<(), String> {
@@ -17230,6 +17222,127 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
         assert_eq!(runner.calls_matching("route show table 199"), 2);
         assert_eq!(runner.calls_matching("route replace"), 0);
         assert_eq!(runner.calls_matching("rule add"), 0);
+    }
+
+    // -- zebra-rs apply/readback (F63) ----------------
+
+    fn zebra_doc_plan() -> EdgePlan {
+        EdgePlan {
+            plane: ControlPlane::ZebraRs,
+            dataplane: DataPlane::Kernel,
+            system_config: vec![
+                "system:".to_string(),
+                "  ebpf:".to_string(),
+                "    enabled: true".to_string(),
+            ],
+            routing_yaml: vec!["router:".to_string()],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn zebra_apply_verifies_the_native_yaml_readback() {
+        // F63: the readback is `vtyctl show "show
+        // running-config yaml"` (the vtysh form is
+        // brace syntax on 26.12.1 and 26.12.4 alike),
+        // and the measured YAML section order
+        // (router before system) verifies.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner(Arc::new(Mutex::new(FakeRunner::new().respond(
+            "show running-config yaml",
+            CmdOutput::ok("router:\n  static:\n    ipv4:\n      route:\n      - prefix: 0.0.0.0/0\n        nexthop:\n        - address: 127.0.0.1\n          metric: 100\nsystem:\n  ebpf:\n    enabled: true\n"),
+        ))));
+        let mut cfg = cfg_for(dir.path());
+        cfg.management_interface = Some("mgmt0".to_string());
+        let mut target = RealTarget::new(
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            dir.path(),
+            cfg,
+            ControlPlane::ZebraRs,
+            DataPlane::Kernel,
+            None,
+        )
+        .unwrap();
+        target.apply_full(&zebra_doc_plan()).unwrap();
+        let vtyctl_calls: Vec<String> = runner
+            .calls()
+            .iter()
+            .map(|(argv, _)| argv.join(" "))
+            .filter(|call| call.contains("vtyctl"))
+            .collect();
+        assert_eq!(vtyctl_calls.len(), 2, "{vtyctl_calls:?}");
+        assert!(
+            vtyctl_calls[0].contains("apply --filename"),
+            "{vtyctl_calls:?}"
+        );
+        assert!(
+            vtyctl_calls[1].ends_with("show show running-config yaml"),
+            "{vtyctl_calls:?}"
+        );
+    }
+
+    #[test]
+    fn zebra_error_reply_fails_even_with_a_complete_readback() {
+        // F63: apply exits 0 with `error reply: ...`
+        // on a rejected document; the rejection fails
+        // the apply by name even though the readback
+        // (the previous document) contains every
+        // top-level line.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner(Arc::new(Mutex::new(
+            FakeRunner::new()
+                .respond(
+                    "apply --filename",
+                    CmdOutput::ok(
+                        "error reply: line 19: router bgp afi-safi ipv4 redistribute: unknown key `kernel`\n",
+                    ),
+                )
+                .respond(
+                    "show running-config yaml",
+                    CmdOutput::ok("system:\nrouter:\n"),
+                ),
+        )));
+        let mut cfg = cfg_for(dir.path());
+        cfg.management_interface = Some("mgmt0".to_string());
+        let mut target = RealTarget::new(
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            dir.path(),
+            cfg,
+            ControlPlane::ZebraRs,
+            DataPlane::Kernel,
+            None,
+        )
+        .unwrap();
+        let err = target.apply_full(&zebra_doc_plan()).unwrap_err();
+        assert!(err.contains("error reply:"), "{err}");
+        assert!(err.contains("unknown key `kernel`"), "{err}");
+    }
+
+    #[test]
+    fn zebra_brace_form_readback_fails() {
+        // F63: a brace-form readback contains none of
+        // the YAML top-level lines and fails by name.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner(Arc::new(Mutex::new(FakeRunner::new().respond(
+            "show running-config yaml",
+            CmdOutput::ok("system {\n  ebpf {\n    enabled true;\n  }\n}\nrouter {\n}\n"),
+        ))));
+        let mut cfg = cfg_for(dir.path());
+        cfg.management_interface = Some("mgmt0".to_string());
+        let mut target = RealTarget::new(
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            dir.path(),
+            cfg,
+            ControlPlane::ZebraRs,
+            DataPlane::Kernel,
+            None,
+        )
+        .unwrap();
+        let err = target.apply_full(&zebra_doc_plan()).unwrap_err();
+        assert!(err.contains("does not contain the applied line"), "{err}");
     }
 
     #[test]

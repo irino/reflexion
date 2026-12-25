@@ -496,6 +496,58 @@ impl CradleMultilinkTarget {
     }
 }
 
+/// Judges one `vtyctl apply` outcome (finding F63).
+/// The exit code alone cannot decide the result: a
+/// rejected document (unknown key, YAML parse error)
+/// still exits 0, printing `error reply: ...` on
+/// stdout while the previous document stays running;
+/// success prints `applied`. Measured on zebra-rs
+/// 26.12.1 and 26.12.4 alike. The rejection is named
+/// in the error (secret-redacted: a parse error may
+/// echo a document line, and the document can carry
+/// a BGP password).
+pub(crate) fn check_apply_output(output: &CmdOutput) -> Result<(), String> {
+    check(output, "vtyctl apply")?;
+    for line in output.stdout.lines().chain(output.stderr.lines()) {
+        let line = line.trim();
+        if line.starts_with("error reply:") {
+            return Err(format!(
+                "vtyctl apply rejected the document: {}",
+                crate::vppgen::redact_secrets(line)
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Verifies a zebra-rs readback against the applied
+/// document: every top-level line of the document
+/// must be present in the running config. The
+/// readback is the native YAML form (`vtyctl show
+/// "show running-config yaml"`); the vtysh form
+/// returns CLI brace syntax in both pinned versions
+/// and never contains the YAML lines (finding F63).
+/// Section order in the readback is zebra-rs's own,
+/// so presence is checked per line, not by position.
+pub(crate) fn verify_readback(doc: &[&str], readback: &str) -> Result<(), String> {
+    let present: Vec<String> = readback
+        .lines()
+        .map(|line| line.trim().to_string())
+        .collect();
+    for line in doc {
+        let key = line.trim();
+        if key.is_empty() || line.starts_with([' ', '\t']) {
+            continue; // only top-level lines are key lines
+        }
+        if !present.iter().any(|seen| seen == key) {
+            return Err(format!(
+                "zebra-rs readback does not contain the applied line `{key}`"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Applies one zebra-rs document (system config +
 /// routing YAML) through `vtyctl`, with the real
 /// target's readback discipline: the running config
@@ -533,26 +585,10 @@ fn apply_document(
     let vtyctl = vtyctl.display().to_string();
     let file = path.display().to_string();
     let output = runner.run(&[&vtyctl, "apply", "--filename", &file], None)?;
-    check(&output, "vtyctl apply")?;
-    let output = runner.run(&[&vtyctl, "vtysh", "-c", "show running-config"], None)?;
+    check_apply_output(&output)?;
+    let output = runner.run(&[&vtyctl, "show", "show running-config yaml"], None)?;
     check(&output, "vtyctl readback")?;
-    let present: Vec<String> = output
-        .stdout
-        .lines()
-        .map(|line| line.trim().to_string())
-        .collect();
-    for line in &doc {
-        let key = line.trim();
-        if key.is_empty() || line.starts_with([' ', '\t']) {
-            continue;
-        }
-        if !present.iter().any(|seen| seen == key) {
-            return Err(format!(
-                "zebra-rs readback does not contain the applied line `{key}`"
-            ));
-        }
-    }
-    Ok(())
+    verify_readback(&doc, &output.stdout)
 }
 
 fn check(output: &CmdOutput, what: &str) -> Result<(), String> {
@@ -1092,13 +1128,29 @@ mod tests {
     #[derive(Default)]
     struct FakeRunner {
         calls: Vec<Vec<String>>,
+        /// Scripted `vtyctl apply` stdout (default the
+        /// measured success shape, `applied`).
+        apply_stdout: Option<String>,
+        /// Scripted readback stdout.
+        readback_stdout: Option<String>,
     }
     impl CommandRunner for FakeRunner {
         fn run(&mut self, argv: &[&str], _stdin: Option<&str>) -> Result<CmdOutput, String> {
             self.calls
                 .push(argv.iter().map(|s| s.to_string()).collect());
+            if argv.get(1) == Some(&"apply") {
+                return Ok(CmdOutput::ok(
+                    self.apply_stdout
+                        .clone()
+                        .unwrap_or_else(|| "applied\n".to_string()),
+                ));
+            }
             if argv.contains(&"show") {
-                return Ok(CmdOutput::ok("system:\nrouter:\n"));
+                return Ok(CmdOutput::ok(
+                    self.readback_stdout
+                        .clone()
+                        .unwrap_or_else(|| "system:\nrouter:\n".to_string()),
+                ));
             }
             Ok(CmdOutput::ok(""))
         }
@@ -1142,5 +1194,125 @@ mod tests {
             .merged_routing_yaml(&empty, &mut runner, Some("mgmt0"))
             .unwrap();
         assert!(merged.is_empty(), "{merged:?}");
+    }
+
+    /// The measured native-YAML readback (zebra-rs
+    /// 26.12.4 probe, byte-identical on 26.12.1):
+    /// sections in zebra-rs's own order — bridge,
+    /// interface, prefix-set, policy, router, system —
+    /// not the document's.
+    const MEASURED_YAML_READBACK: &str = "bridge:\n- name: br1\ninterface:\n- if-name: lo\n  ebpf:\n    enabled: true\nprefix-set:\n- name: ps1\n  prefixes:\n  - prefix: 10.0.0.0/8\npolicy:\n- name: pol1\n  entry:\n  - number: 10\n    match:\n      prefix-set: ps1\n    action: permit\nrouter:\n  ospf:\n    area:\n    - area-id: 0.0.0.0\n      interface:\n      - if-name: lo\n        enabled: true\n    router-id: 1.2.3.4\n  static:\n    ipv4:\n      route:\n      - prefix: 0.0.0.0/0\n        nexthop:\n        - address: 127.0.0.1\n          metric: 100\n        - address: 127.0.0.2\n          metric: 200\nsystem:\n  ebpf:\n    enabled: true\n";
+
+    fn zebra_doc() -> (Vec<String>, Vec<String>) {
+        (
+            vec![
+                "system:".to_string(),
+                "  ebpf:".to_string(),
+                "    enabled: true".to_string(),
+            ],
+            vec![
+                "interface:".to_string(),
+                "- if-name: lo".to_string(),
+                "bridge:".to_string(),
+                "- name: br1".to_string(),
+                "prefix-set:".to_string(),
+                "- name: ps1".to_string(),
+                "policy:".to_string(),
+                "- name: pol1".to_string(),
+                "router:".to_string(),
+            ],
+        )
+    }
+
+    #[test]
+    fn apply_document_verifies_the_native_yaml_readback() {
+        // F63: the readback argv is the native form
+        // and the measured YAML (sections reordered)
+        // verifies against the document.
+        let dir = tempfile::tempdir().unwrap();
+        let (system, routing) = zebra_doc();
+        let mut runner = FakeRunner {
+            readback_stdout: Some(MEASURED_YAML_READBACK.to_string()),
+            ..Default::default()
+        };
+        apply_document(
+            &mut runner,
+            Path::new("/usr/bin/vtyctl"),
+            &dir.path().join("zebra-config.yaml"),
+            &system,
+            &routing,
+        )
+        .unwrap();
+        assert_eq!(
+            runner.calls,
+            vec![
+                vec![
+                    "/usr/bin/vtyctl".to_string(),
+                    "apply".to_string(),
+                    "--filename".to_string(),
+                    dir.path().join("zebra-config.yaml").display().to_string(),
+                ],
+                vec![
+                    "/usr/bin/vtyctl".to_string(),
+                    "show".to_string(),
+                    "show running-config yaml".to_string(),
+                ],
+            ]
+        );
+    }
+
+    #[test]
+    fn brace_form_readback_fails_verification() {
+        // F63: the vtysh brace form (what the old
+        // readback argv returned on both versions)
+        // contains none of the YAML top-level lines.
+        let dir = tempfile::tempdir().unwrap();
+        let (system, routing) = zebra_doc();
+        let mut runner = FakeRunner {
+            readback_stdout: Some(
+                "bridge br1;\ninterface lo {\n  ebpf {\n    enabled true;\n  }\n}\nsystem {\n  ebpf {\n    enabled true;\n  }\n}\n"
+                    .to_string(),
+            ),
+            ..Default::default()
+        };
+        let err = apply_document(
+            &mut runner,
+            Path::new("/usr/bin/vtyctl"),
+            &dir.path().join("zebra-config.yaml"),
+            &system,
+            &routing,
+        )
+        .unwrap_err();
+        assert!(err.contains("does not contain the applied line"), "{err}");
+    }
+
+    #[test]
+    fn error_reply_apply_fails_even_with_a_complete_readback() {
+        // F63: `vtyctl apply` exits 0 on a rejected
+        // document, printing `error reply: ...`; the
+        // previous document stays running, so even a
+        // readback containing every line must not
+        // pass — the rejection itself fails the apply,
+        // named.
+        let dir = tempfile::tempdir().unwrap();
+        let (system, routing) = zebra_doc();
+        let mut runner = FakeRunner {
+            apply_stdout: Some(
+                "error reply: line 19: router bgp afi-safi ipv4 redistribute: unknown key `kernel`\n"
+                    .to_string(),
+            ),
+            readback_stdout: Some(MEASURED_YAML_READBACK.to_string()),
+            ..Default::default()
+        };
+        let err = apply_document(
+            &mut runner,
+            Path::new("/usr/bin/vtyctl"),
+            &dir.path().join("zebra-config.yaml"),
+            &system,
+            &routing,
+        )
+        .unwrap_err();
+        assert!(err.contains("error reply:"), "{err}");
+        assert!(err.contains("unknown key `kernel`"), "{err}");
     }
 }

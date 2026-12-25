@@ -881,11 +881,94 @@
           Signed-By: /etc/apt/keyrings/zebra-rs.asc
       when: edge_control_plane == 'zebrars'
 
-    - name: Install zebra-rs (pinned)
+    # F63: the flat repository carries only the newest
+    # build, so a pin leaves the apt index while its
+    # direct .deb asset stays downloadable. Check the
+    # candidate by name; when the pin is absent, fall
+    # back to the direct .deb under the same URI,
+    # SHA256-verified, and hold the result either way
+    # so an unattended apt run cannot move it. A
+    # deliberate pin change through this playbook
+    # unholds first.
+    - name: Resolve the zebra-rs package architecture
+      ansible.builtin.set_fact:
+        zebrars_arch: "{{ {'x86_64': 'amd64', 'aarch64': 'arm64'}.get(ansible_architecture, ansible_architecture) }}"
+      when: edge_control_plane == 'zebrars'
+
+    - name: Require a pinned zebra-rs build for this architecture
+      ansible.builtin.assert:
+        that:
+          - zebrars_arch in zebrars_sha256
+          - zebrars_arch in cradle_sha256
+        fail_msg: "No pinned zebra-rs/cradle-rs SHA256 for architecture {{ zebrars_arch }} (ansible_architecture {{ ansible_architecture }}); add it to group_vars/all.yml."
+      when: edge_control_plane == 'zebrars'
+
+    - name: Refresh the apt cache for the zebra-rs repository
+      ansible.builtin.apt:
+        update_cache: true
+      when: edge_control_plane == 'zebrars'
+
+    - name: Check the zebra-rs apt candidate
+      ansible.builtin.command: apt-cache policy zebra-rs
+      register: zebrars_policy
+      changed_when: false
+      when: edge_control_plane == 'zebrars'
+
+    - name: Record the zebra-rs apt candidate
+      ansible.builtin.set_fact:
+        zebrars_candidate: "{{ zebrars_policy.stdout | regex_search('Candidate:\\s*(\\S+)', '\\1') | first | default('') }}"
+      when: edge_control_plane == 'zebrars'
+
+    - name: Note a pinned zebra-rs absent from the apt index
+      ansible.builtin.debug:
+        msg: "zebra-rs {{ zebrars_version }} is not the apt candidate (candidate: {{ zebrars_candidate | default('none', true) }}); falling back to the direct .deb {{ zebrars_apt_uri }}/zebra-rs_{{ zebrars_version }}-{{ zebrars_codename }}_{{ zebrars_arch }}.deb (F63)."
+      when: edge_control_plane == 'zebrars' and zebrars_candidate != zebrars_version
+
+    - name: Check the installed zebra-rs version
+      ansible.builtin.command: dpkg-query -W -f='${Version}' zebra-rs
+      register: zebrars_installed
+      changed_when: false
+      failed_when: false
+      when: edge_control_plane == 'zebrars'
+
+    - name: Unhold zebra-rs for a deliberate pin change
+      ansible.builtin.dpkg_selections:
+        name: zebra-rs
+        selection: install
+      when: >-
+        edge_control_plane == 'zebrars'
+        and zebrars_installed.stdout != ''
+        and zebrars_installed.stdout != zebrars_version
+
+    - name: Install zebra-rs (pinned, from the apt index)
       ansible.builtin.apt:
         name: "zebra-rs={{ zebrars_version }}"
         state: present
-        update_cache: true
+      when: edge_control_plane == 'zebrars' and zebrars_candidate == zebrars_version
+
+    - name: Install zebra-rs (pinned, direct .deb fallback)
+      when: edge_control_plane == 'zebrars' and zebrars_candidate != zebrars_version
+      block:
+        - name: Download the pinned zebra-rs .deb
+          ansible.builtin.get_url:
+            url: "{{ zebrars_apt_uri }}/zebra-rs_{{ zebrars_version }}-{{ zebrars_codename }}_{{ zebrars_arch }}.deb"
+            dest: "/var/cache/apt/archives/zebra-rs_{{ zebrars_version }}-{{ zebrars_codename }}_{{ zebrars_arch }}.deb"
+            checksum: "sha256:{{ zebrars_sha256[zebrars_arch] }}"
+            mode: "0644"
+
+        - name: Install the pinned zebra-rs .deb
+          ansible.builtin.apt:
+            deb: "/var/cache/apt/archives/zebra-rs_{{ zebrars_version }}-{{ zebrars_codename }}_{{ zebrars_arch }}.deb"
+            state: present
+      rescue:
+        - name: Fail naming the zebra-rs fallback
+          ansible.builtin.fail:
+            msg: "zebra-rs {{ zebrars_version }} ({{ zebrars_codename }}/{{ zebrars_arch }}) could not be installed from the direct .deb {{ zebrars_apt_uri }}/zebra-rs_{{ zebrars_version }}-{{ zebrars_codename }}_{{ zebrars_arch }}.deb; the pin is absent from the apt index (candidate: {{ zebrars_candidate | default('none', true) }}). Confirm zebrars_version/zebrars_sha256 against the repository Packages index."
+
+    - name: Hold zebra-rs at the pinned version
+      ansible.builtin.dpkg_selections:
+        name: zebra-rs
+        selection: hold
       when: edge_control_plane == 'zebrars'
 
     - name: Ensure the zebra-rs configuration file exists
@@ -905,12 +988,70 @@
 
     # ------------------------------------------------------- cradle
     # cradle-rs is published in the same apt repository as
-    # zebra-rs (which the cradle data plane always runs with).
-    - name: Install cradle-rs (the eBPF engine zebra-rs manages)
+    # zebra-rs (which the cradle data plane always runs with),
+    # with the same candidate check, direct-.deb fallback and
+    # hold as zebra-rs above (F63).
+    - name: Check the cradle-rs apt candidate
+      ansible.builtin.command: apt-cache policy cradle-rs
+      register: cradle_policy
+      changed_when: false
+      when: edge_dataplane == 'cradle'
+
+    - name: Record the cradle-rs apt candidate
+      ansible.builtin.set_fact:
+        cradle_candidate: "{{ cradle_policy.stdout | regex_search('Candidate:\\s*(\\S+)', '\\1') | first | default('') }}"
+      when: edge_dataplane == 'cradle'
+
+    - name: Note a pinned cradle-rs absent from the apt index
+      ansible.builtin.debug:
+        msg: "cradle-rs {{ cradle_version }} is not the apt candidate (candidate: {{ cradle_candidate | default('none', true) }}); falling back to the direct .deb {{ zebrars_apt_uri }}/cradle-rs_{{ cradle_version }}-{{ zebrars_codename }}_{{ zebrars_arch }}.deb (F63)."
+      when: edge_dataplane == 'cradle' and cradle_candidate != cradle_version
+
+    - name: Check the installed cradle-rs version
+      ansible.builtin.command: dpkg-query -W -f='${Version}' cradle-rs
+      register: cradle_installed
+      changed_when: false
+      failed_when: false
+      when: edge_dataplane == 'cradle'
+
+    - name: Unhold cradle-rs for a deliberate pin change
+      ansible.builtin.dpkg_selections:
+        name: cradle-rs
+        selection: install
+      when: >-
+        edge_dataplane == 'cradle'
+        and cradle_installed.stdout != ''
+        and cradle_installed.stdout != cradle_version
+
+    - name: Install cradle-rs (pinned, from the apt index)
       ansible.builtin.apt:
         name: "cradle-rs={{ cradle_version }}"
         state: present
-        update_cache: true
+      when: edge_dataplane == 'cradle' and cradle_candidate == cradle_version
+
+    - name: Install cradle-rs (pinned, direct .deb fallback)
+      when: edge_dataplane == 'cradle' and cradle_candidate != cradle_version
+      block:
+        - name: Download the pinned cradle-rs .deb
+          ansible.builtin.get_url:
+            url: "{{ zebrars_apt_uri }}/cradle-rs_{{ cradle_version }}-{{ zebrars_codename }}_{{ zebrars_arch }}.deb"
+            dest: "/var/cache/apt/archives/cradle-rs_{{ cradle_version }}-{{ zebrars_codename }}_{{ zebrars_arch }}.deb"
+            checksum: "sha256:{{ cradle_sha256[zebrars_arch] }}"
+            mode: "0644"
+
+        - name: Install the pinned cradle-rs .deb
+          ansible.builtin.apt:
+            deb: "/var/cache/apt/archives/cradle-rs_{{ cradle_version }}-{{ zebrars_codename }}_{{ zebrars_arch }}.deb"
+            state: present
+      rescue:
+        - name: Fail naming the cradle-rs fallback
+          ansible.builtin.fail:
+            msg: "cradle-rs {{ cradle_version }} ({{ zebrars_codename }}/{{ zebrars_arch }}) could not be installed from the direct .deb {{ zebrars_apt_uri }}/cradle-rs_{{ cradle_version }}-{{ zebrars_codename }}_{{ zebrars_arch }}.deb; the pin is absent from the apt index (candidate: {{ cradle_candidate | default('none', true) }}). Confirm cradle_version/cradle_sha256 against the repository Packages index."
+
+    - name: Hold cradle-rs at the pinned version
+      ansible.builtin.dpkg_selections:
+        name: cradle-rs
+        selection: hold
       when: edge_dataplane == 'cradle'
 
     # --------------------------------------------- applications (AG-06)

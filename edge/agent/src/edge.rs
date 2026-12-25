@@ -4609,8 +4609,14 @@ impl Translator {
 
     /// The zebra-rs form of `add-routing-bgp`: the BGP
     /// section of the YAML document. Differences from the
-    /// FRR form, all noted in the plan: kernel and static
-    /// redistribution is direct (no route-map indirection),
+    /// FRR form, all noted in the plan: connected and
+    /// static redistribution is direct (no route-map
+    /// indirection; the zebra-rs model has no `kernel`
+    /// redistribute source — measured unknown-key
+    /// rejection on 26.12.1 and 26.12.4, finding F63 —
+    /// so `connected` is the closest form and kernel
+    /// routes from other sources are not redistributed,
+    /// a recorded limitation),
     /// and send-community, keepalive timers, custom lines
     /// and multipath-relax have no confirmed zebra-rs leaf
     /// yet (the hold timer maps to `timers.hold-time`).
@@ -4670,7 +4676,7 @@ impl Translator {
         let redistribute_ospf =
             bool_field(params, "redistributeOspf", "add-routing-bgp")?.unwrap_or(false);
         self.notes.push(
-            "add-routing-bgp: zebra-rs redistributes kernel and static routes directly; the FRR route-map indirection is not reproduced"
+            "add-routing-bgp: zebra-rs redistributes connected and static routes directly (its model has no kernel redistribute source, so kernel routes are not redistributed as in the FRR form); the FRR route-map indirection is not reproduced"
                 .to_string(),
         );
         match &mut self.zebra_bgp {
@@ -7535,7 +7541,13 @@ impl Translator {
                 }
             }
             out.push("      redistribute:".to_string());
-            out.push("        kernel: {}".to_string());
+            // F63: the zebra-rs redistribute model
+            // has no `kernel` source (connected /
+            // static / isis / ospf only, measured on
+            // 26.12.1 and 26.12.4); connected is the
+            // closest form, with the semantic
+            // difference noted at translation time.
+            out.push("        connected: {}".to_string());
             out.push("        static: {}".to_string());
             if bgp.redistribute_ospf {
                 out.push("        ospf: {}".to_string());
@@ -12192,7 +12204,7 @@ mod tests {
                 "      network:",
                 "      - prefix: 192.168.0.0/24",
                 "      redistribute:",
-                "        kernel: {}",
+                "        connected: {}",
                 "        static: {}",
                 "        ospf: {}",
             ]
@@ -12207,6 +12219,17 @@ mod tests {
             .iter()
             .any(|note| note.contains("send-community")));
         assert!(plan.notes.iter().any(|note| note.contains("keepalive")));
+        // F63: no `kernel` redistribute source exists
+        // in the zebra-rs model; the semantic
+        // difference is noted, not silent.
+        assert!(!plan
+            .routing_yaml
+            .iter()
+            .any(|line| line.trim() == "kernel: {}"));
+        assert!(plan
+            .notes
+            .iter()
+            .any(|note| note.contains("no kernel redistribute source")));
     }
 
     #[test]
