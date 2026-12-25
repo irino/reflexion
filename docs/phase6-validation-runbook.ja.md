@@ -518,6 +518,37 @@ Docker の状態を採取し、`SHA256SUMS` で封をして tar 化します。
   全期間ホスト main 既定経路不変。DPDK 形式は別
   です。
 
+- **第26弾結果（2026-12-25）：**判定どおり、
+  格上げなし。PASS：F62 kernel 未存在 table 199
+  初回 apply、F61 kernel carrier／monitor、F61
+  AF-XDP monitor watermark、cradle 描画・native
+  YAML 読み戻し（F63）、RA 学習候補、Tunnel
+  デフォルト非再帰と再帰形状の名指し失敗。FAIL：
+  AF-XDP carrier 除外（F65、interface-map 橋渡し
+  候補が tap へフォールバック）、cradle 交通
+  （F66、候補が管理デフォルトに admin distance
+  で敗北）、DHCP 学習候補（F67、取り込み・FIB
+  勝利も adjacency 未解決）。プレーン切替は
+  PARTIAL（残留 XDP が cradle attach を阻害）。
+  F65〜F67 はパッチ195〜197でコード修正済み
+  （F66 は `fwd` 転送 VRF。cradle FIB 直接投入は
+  所有権・preference・replay 契約が無くプローブ
+  で不採用）、実機再検証は第27弾待ちです。
+  ED-02b.1／b.2・ML-01a は閉じず、閉じた親は
+  なく未決親21件不変です。
+- **第27弾予定（F65〜F67 再検証、未実施）：**
+  interface-map 形状での AF-XDP carrier 除外
+  （down 窓で overlay false、preference 反転、
+  failback）、`fwd` VRF での cradle 交通
+  （show vrf、enslavement、VRF table 経路、両
+  family 交通、管理デフォルト不変、撤回・
+  プレーン切替残留と XDP detach）、実リース
+  形状での DHCP 学習候補（アドレス＋connected
+  ＋proto dhcp デフォルト、`show interface
+  addr`、`show ip neighbor`、ARP カウンタ）と
+  被覆なし形状の名指し保留、dhcp＋gateway6 の
+  ping6。
+
 ### P6-09 — multilink フェイルオーバと品質再選択
 
 - **項目：** ML-01（フェイルオーバ／品質）、ED-02b、ML-04

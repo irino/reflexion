@@ -166,7 +166,7 @@ fallback and hold); operator/Tunnel/learned PARTIAL
 and DHCP onlink missing, plus an unverified area
 behind F61; no product fix; tunnel non-recursion
 not run); plane switch PARTIAL. Live re-validation
-of F61-F64 is pending tranche 26; ED-02b.1/b.2 and
+of F61-F64 is pending tranche 27 (tranche 26: F62/F61-kernel/F61-monitor/cradle-render/RA/Tunnel PASS; F65-F67 FAIL, fixed in code); ED-02b.1/b.2 and
 ML-01a are not closed, no parent closes, count
 stays 21 parents.
 The DPDK traffic legs and cradle remain unverified, and
@@ -179,7 +179,7 @@ failover and kernel IPv6 steering in tranche 24, with
 AF-XDP static-candidate core PASSing in tranche 25
 with carrier/monitor (F61), kernel absent-table
 (F62), cradle readback (F63) and learned-gateway
-(F64) re-validation pending tranche 26 (open item
+(F64) re-validation pending tranche 27 (tranche 26: F62/F61-kernel/F61-monitor/cradle-render/RA/Tunnel PASS; F65-F67 FAIL, fixed in code) (open item
 ED-02), so no
 data plane is production-verified. The full list of what is open
 is [open-items.md](open-items.md); this document is the
@@ -432,7 +432,7 @@ Three levels, kept separate everywhere in this project:
   tunnel non-recursion not run) and plane switch
   PARTIAL; F61-F63 are fixed in code in patches
   191-193, F64 needs no product fix, live
-  re-validation pending tranche 26; ED-02b.2/ML-01a
+  re-validation pending tranche 27 (tranche 26: F62/F61-kernel/F61-monitor/cradle-render/RA/Tunnel PASS; F65-F67 FAIL, fixed in code); ED-02b.2/ML-01a
   and ED-02b.1 not closed, 21 parents unchanged,
   plus DPDK vfio binding and reboot persistence on virtio NICs
   (link criterion unmet in the lab). This is a VM/veth medium:
@@ -451,7 +451,7 @@ Three levels, kept separate everywhere in this project:
   tranche 25 (F60), with carrier/monitor (F61),
   kernel absent table 199 (F62), cradle (F63) and
   learned-gateway/tunnel-non-recursion (F64)
-  re-validation pending tranche 26);
+  re-validation pending tranche 27 (tranche 26: F62/F61-kernel/F61-monitor/cradle-render/RA/Tunnel PASS; F65-F67 FAIL, fixed in code));
   VPP-to-VPP
   certificate negotiation and full certificate
   redistribution proof (the ED-02a.1 multi-VM remainder;

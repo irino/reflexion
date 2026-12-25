@@ -191,6 +191,16 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Changed
 
+- **Phase 6 tranche 26 results reflected** (open
+  item ED-02): recorded exactly as judged, no
+  upgrades. PASS: F62, F61 kernel carrier/monitor,
+  F61 AF-XDP monitor, cradle rendering/readback
+  (F63), RA learned, Tunnel default. FAIL: AF-XDP
+  carrier (F65), cradle traffic (F66), DHCP learned
+  (F67); plane switch PARTIAL. F65-F67 fixed in
+  code in patches 195-197, live re-validation
+  pending tranche 27. ED-02b.1/b.2 and ML-01a not
+  closed; no parent closes, 21 parents unchanged.
 - **Phase 6 tranche 25 results reflected** (open
   item ED-02): the register, compatibility matrix
   and Phase 6 runbook (EN+JA) record tranche 25

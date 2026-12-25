@@ -216,7 +216,7 @@ Two rules define the model:
   the target lock, not the request-set diff, and
   carrier is read from the physical netdev, not the
   linux-cp tap (F61, tranche 25; live re-validation
-  pending tranche 26).
+  pending tranche 27 (tranche 26: F62/F61-kernel/F61-monitor/cradle-render/RA/Tunnel PASS; F65-F67 FAIL, fixed in code)).
 - **An unknown verb fails the whole translation.** Silently
   applying half a configuration is worse than applying none.
 

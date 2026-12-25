@@ -105,7 +105,7 @@ steering も第24弾で PASSしたものの、AF-XDP IPv6
 steering 静的候補中核は第25弾で PASSし、carrier／
 monitor（F61）・kernel 未存在 table（F62）・cradle
 読み戻し（F63）・学習 gateway（F64）の再検証が
-第26弾待ちとして残ります（未決事項 ED-02）。第24弾
+第27弾待ち（第26弾：F62・F61 kernel／monitor・cradle描画・RA・Tunnel PASS、F65〜F67 FAILでコード修正済み）として残ります（未決事項 ED-02）。第24弾
 （2026-12-24）では VPP 再起動直後初回 apply 脚も
 PASSしました（F56 実機解消確認、パッチ177：
 5.1秒で200、configVersion 773→774、保険不発、
@@ -436,7 +436,7 @@ VPP+AF-XDP の合格（単一 VM 版の veth 上を含む）は VPP+DPDK を
   kernel 未存在 table 199 の初回 apply（F62）、
   cradle 候補（F63）、学習 gateway 取り込みと
   Tunnel 非再帰（F64）はコード修正・再現形状固定
-  済みで実機再検証は第26弾待ちです。zebra-rs では
+  済みで実機再検証は第27弾待ち（第26弾：F62・F61 kernel／monitor・cradle描画・RA・Tunnel PASS、F65〜F67 FAILでコード修正済み）です。zebra-rs では
   BGP 再配布は `connected` 描画のため、FRR 形式と
   違い kernel 経路は再配布されません（F63）。
 - **配布は tarball のみ**：タグ付きリリースは管理

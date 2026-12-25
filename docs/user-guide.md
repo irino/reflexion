@@ -1130,7 +1130,7 @@ rollback` restores the previous configuration snapshot.
   first apply, cradle candidates, learned-gateway
   uptake and tunnel non-recursion are fixed or
   shaped in code and the runbook, live re-validation
-  pending tranche 26. On cradle, identical link-local
+  pending tranche 27 (tranche 26: F62/F61-kernel/F61-monitor/cradle-render/RA/Tunnel PASS; F65-F67 FAIL, fixed in code). On cradle, identical link-local
   nexthops collapse to one; candidate defaults are
   not redistributed into OSPF/BGP; a link-monitor
   verdict actuates only where the probe can bind to

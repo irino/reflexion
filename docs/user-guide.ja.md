@@ -1113,7 +1113,7 @@ rollback` は前の設定スナップショットを復元します。
   既定経路不変）。carrier／monitor 作動、kernel 未存在
   テーブルの初回 apply、cradle 候補、学習 gateway
   取り込み、Tunnel 非再帰はコード修正・再現形状固定
-  済みで、実機再検証は第26弾待ちです。cradle では同一
+  済みで、実機再検証は第27弾待ち（第26弾：F62・F61 kernel／monitor・cradle描画・RA・Tunnel PASS、F65〜F67 FAILでコード修正済み）です。cradle では同一
   link-local nexthop が畳まれ、候補デフォルトは
   OSPF／BGP へ再配布されず、link-monitor 判定は probe
   が WAN ホスト netdev に束縛できる場合のみ作動し、

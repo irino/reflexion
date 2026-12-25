@@ -604,8 +604,7 @@ Recording rules:
   F61; no product fix; tunnel non-recursion not
   run). Plane switch PARTIAL. ED-02b.1/b.2 and
   ML-01a are not closed; 21 parents unchanged.
-- **Tranche 26 planned (F61-F64 re-validation, not
-  run):** (a) F61 carrier/monitor actuation on
+- **Tranche 26 legs (F61-F64 re-validation):** (a) F61 carrier/monitor actuation on
   AF-XDP and kernel: carrier-down exclusion and
   failback with timed ping, monitor watermark
   demotion and recovery, capturing the state file
@@ -635,6 +634,37 @@ Recording rules:
   present, tunnel default effective, and the
   recursive shape failing by name. Host main
   default unchanged throughout; DPDK form separate.
+- **Tranche 26 result (2026-12-25):** exactly as
+  judged, no upgrades. PASS: F62 kernel absent
+  table 199 first apply, F61 kernel carrier/monitor,
+  F61 AF-XDP monitor watermark, cradle rendering and
+  native-YAML readback (F63), RA learned candidate,
+  Tunnel default non-recursion and recursive-shape
+  named failure. FAIL: AF-XDP carrier exclusion
+  (F65, interface-map bridged candidate fell back to
+  the tap), cradle traffic (F66, candidates lost to
+  the management default on admin distance),
+  DHCP learned candidate (F67, uptake and FIB win
+  but unresolved adjacency). Plane switch PARTIAL
+  (leftover XDP blocked cradle attach). F65-F67 are
+  fixed in code in patches 195-197 (F66 by the `fwd`
+  forwarding VRF; direct cradle FIB was probed and
+  rejected for lack of owner/preference/replay
+  contract), live re-validation pending tranche 27.
+  ED-02b.1/b.2 and ML-01a are not closed; no parent
+  closes, 21 parents unchanged.
+- **Tranche 27 planned (F65-F67 re-validation, not
+  run):** AF-XDP carrier exclusion with the
+  interface-map shape (overlay false in the down
+  window, preference flip, failback); cradle traffic
+  in the `fwd` VRF (show vrf, enslavement, VRF-table
+  routes, traffic both families, management default
+  unchanged, retract/plane-switch residue incl. XDP
+  detach); DHCP learned candidate in a real lease
+  shape (address + connected + proto dhcp default,
+  `show interface addr`, `show ip neighbor`, ARP
+  counters) plus the uncovered shape withheld with
+  its named note, and dhcp+gateway6 ping6.
 
 ### P6-09 — Multilink failover and quality re-selection
 

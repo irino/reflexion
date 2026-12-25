@@ -213,7 +213,7 @@ smart sync + full sync フォールバック — は
   なく、ターゲットロック下の専用 runtime 再収束経路で
   反映し、carrier は linux-cp tap ではなく物理
   netdev から読みます（F61、第25弾。実機再検証は
-  第26弾待ち）。
+  第27弾待ち（第26弾：F62・F61 kernel／monitor・cradle描画・RA・Tunnel PASS、F65〜F67 FAILでコード修正済み））。
 - **未知の動詞は変換全体を失敗させる。** 設定の半分を黙って
   適用する方が、何も適用しないより悪い。
 

@@ -3003,6 +3003,45 @@ closes, count stays 21 parents.
   file plus sysfs carrier of both netdevs inside
   the monitor window). No item closes, 21 parents
   unchanged.
+- Tranche 26 (2026-12-25) ran the F61-F64 legs
+  exactly as judged, no upgrades: F62 PASS, F61
+  kernel carrier/monitor PASS, F61 AF-XDP monitor
+  PASS, cradle rendering/readback PASS (F63), RA
+  learned PASS, Tunnel default PASS; AF-XDP carrier
+  FAIL (F65), cradle traffic FAIL (F66), DHCP
+  learned FAIL (F67), plane switch PARTIAL.
+  ED-02b.1/b.2 and ML-01a are not closed; 21
+  parents unchanged.
+- Finding F65 (tranche 26): AF-XDP carrier exclusion
+  never actuated for an interface-map bridged
+  candidate (about 33 s blackhole); the observer
+  resolved carrier only via sysfs and fell back to
+  the tap. Fixed in code in patch 195 (shared
+  carrier-feed resolution records). Live
+  re-validation pending tranche 27.
+- Finding F66 (tranche 26): cradle candidates were
+  unselected in the zebra RIB, losing to the
+  management DHCP/RA default on admin distance, so
+  no traffic. Direct cradle FIB injection was
+  probed (zebra-rs 26.12.4 / cradle-rs 1.1.10) and
+  rejected: no owner, preference/metric or replay
+  contract. Fixed in code in patch 197 by the `fwd`
+  forwarding VRF (interfaces, bridge SVIs,
+  static/OSPF/BGP, candidate/steering merges;
+  show-vrf verification; observer reads the VRF
+  table; AF-XDP-to-cradle XDP detach). Per-VRF OSPF
+  redistribute/cost and BGP RD/RT limits are noted.
+  Kernel VRF FIB and cradle eBPF traffic are
+  unproven locally; live re-validation pending
+  tranche 27.
+- Finding F67 (tranche 26): the DHCP learned
+  candidate was taken up and won the FIB but its
+  adjacency stayed unresolved; DHCP also suppressed
+  the static addr6. Fixed in code in patch 196
+  (DHCP suppresses only IPv4; learned gateway
+  withheld until connected coverage). Real-lease
+  adjacency resolution is unproven; live
+  re-validation pending tranche 27.
 - Carrier-down failover implemented in code
   (patches 172-173, maintainer decision 2026-12-23
   option (a), the host-carrier feed): the agent

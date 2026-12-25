@@ -188,6 +188,16 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Changed
 
+- **Phase 6 第26弾結果の反映**（未決事項 ED-02）：
+  判定どおり、格上げなしで記録しました。PASS：
+  F62、F61 kernel carrier／monitor、F61 AF-XDP
+  monitor、cradle 描画・読み戻し（F63）、RA 学習、
+  Tunnel デフォルト。FAIL：AF-XDP carrier（F65）、
+  cradle 交通（F66）、DHCP 学習（F67）。プレーン
+  切替は PARTIAL。F65〜F67 はパッチ195〜197で
+  コード修正済み、実機再検証は第27弾待ちです。
+  ED-02b.1／b.2・ML-01a は閉じず、閉じた親はなく
+  未決親21件不変です。
 - **Phase 6 第25弾結果の反映**（未決事項 ED-02）：
   登録簿・互換マトリクス・Phase 6 ランブック
   （日英）に第25弾（2026-12-25、単一VM netns版）を
