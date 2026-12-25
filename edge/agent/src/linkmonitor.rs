@@ -506,19 +506,30 @@ fn read_carrier(device: &str) -> Option<bool> {
 /// them (`ip -json route show table main`); empty on
 /// any failure (nothing observed, never desired state).
 fn main_table_routes(family: DefaultRouteFamily) -> Vec<crate::defaultroute::KernelRoute> {
-    let mut command = std::process::Command::new("ip");
-    if family.is_ipv6() {
-        command.arg("-6");
-    }
-    let output = command
-        .args(["-json", "route", "show", "table", "main"])
-        .output();
-    match output {
-        Ok(output) if output.status.success() => {
-            parse_kernel_routes(&String::from_utf8_lossy(&output.stdout), family)
+    // Main table plus the forwarding VRF table
+    // (F66): an enslaved cradle WAN's DHCP/RA
+    // defaults land in the VRF table, not main.
+    let mut routes = Vec::new();
+    for table in ["main", crate::defaultroute::FORWARDING_VRF] {
+        let mut command = std::process::Command::new("ip");
+        if family.is_ipv6() {
+            command.arg("-6");
         }
-        _ => Vec::new(),
+        let args: Vec<&str> = if table == "main" {
+            vec!["-json", "route", "show", "table", "main"]
+        } else {
+            vec!["-json", "route", "show", "vrf", table]
+        };
+        if let Ok(output) = command.args(&args).output() {
+            if output.status.success() {
+                routes.extend(parse_kernel_routes(
+                    &String::from_utf8_lossy(&output.stdout),
+                    family,
+                ));
+            }
+        }
     }
+    routes
 }
 
 /// Folds one observer tick into the runtime overlay:

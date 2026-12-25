@@ -1353,6 +1353,21 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **Cradle forwarding moves into the `fwd` VRF**
+  (agent, open item ED-02; finding F66): cradle
+  candidates lost to the management DHCP/RA default
+  on admin distance in the default VRF and never
+  reached the FIB (tranche 26). Forwarding
+  interfaces, bridge SVIs, static/OSPF/BGP and the
+  candidate/steering merges now render in the
+  forwarding VRF; management stays in the default
+  VRF. Apply verifies the VRF actually came up
+  (`show vrf`), the learned-gateway observer also
+  reads the VRF table, and AF-XDP-to-cradle switches
+  detach leftover XDP programs. Per-VRF OSPF
+  redistribute/cost and BGP RD/RT limits are noted,
+  not silent. Live re-validation pending; no item
+  closes (open parents stay 21).
 - **DHCP suppresses only the IPv4 address, and a
   learned gateway needs connected coverage** (agent,
   open item ED-02; finding F67): a DHCP WAN lost its

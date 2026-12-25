@@ -1038,8 +1038,18 @@ pub fn zebra_candidate_entries(
     (entries, notes)
 }
 
+/// The forwarding VRF name on the cradle plane
+/// (finding F66): forwarding interfaces and routes
+/// live in this VRF so the management default route
+/// in the default VRF never competes with the
+/// candidates. Shared by the translator, the merges
+/// and the observer's learned-gateway table read.
+pub const FORWARDING_VRF: &str = "fwd";
+
 /// Merges candidate entries into a zebra-rs document's
-/// `router/static/{ipv4,ipv6}/route` lists, replacing an
+/// `router/static/{ipv4,ipv6}/route` lists (or the
+/// per-VRF lists when the document declares the
+/// forwarding VRF, finding F66), replacing an
 /// existing default entry in the same family (the
 /// candidate set is the default's owner on cradle; a
 /// steering selection merges after this and may replace
@@ -1051,7 +1061,17 @@ pub fn merge_zebra_candidates(
 ) -> (Vec<String>, Vec<String>) {
     let (entries, notes) = zebra_candidate_entries(candidates, runtime);
     let mut lines: Vec<String> = base.to_vec();
+    // F66: a document declaring the forwarding VRF
+    // takes candidates under
+    // `router/static/vrf[name=fwd]/{ipv4,ipv6}/route`,
+    // two indent levels deeper.
+    let vrf_form = lines.iter().any(|line| line.trim() == "vrf:");
+    let shift = if vrf_form { 2 } else { 0 };
     for (family, entry) in entries {
+        let entry: Vec<String> = entry
+            .into_iter()
+            .map(|line| format!("{}{line}", " ".repeat(shift)))
+            .collect();
         let family_key = if family.is_ipv6() { "ipv6:" } else { "ipv4:" };
         let router = match find_yaml_line(&lines, 0, lines.len(), 0, "router:") {
             Some(idx) => idx,
@@ -1069,34 +1089,72 @@ pub fn merge_zebra_candidates(
             }
         };
         let static_end = yaml_block_end(&lines, static_idx, 2);
-        let family_idx = match find_yaml_line(&lines, static_idx + 1, static_end, 4, family_key) {
+        // The family list's parent: `static:` itself, or
+        // the forwarding VRF's entry under `static/vrf:`.
+        let (parent_idx, parent_indent) = if vrf_form {
+            let vrf_idx = match find_yaml_line(&lines, static_idx + 1, static_end, 4, "vrf:") {
+                Some(idx) => idx,
+                None => {
+                    lines.insert(static_end, "    vrf:".to_string());
+                    static_end
+                }
+            };
+            let vrf_end = yaml_block_end(&lines, vrf_idx, 3);
+            let name_line = format!("- name: {FORWARDING_VRF}");
+            let entry_idx = match find_yaml_line(&lines, vrf_idx + 1, vrf_end, 4, &name_line) {
+                Some(idx) => idx,
+                None => {
+                    lines.insert(vrf_end, format!("    {name_line}"));
+                    vrf_end
+                }
+            };
+            (entry_idx, 4)
+        } else {
+            (static_idx, 2)
+        };
+        let parent_end = yaml_block_end(&lines, parent_idx, parent_indent - 1);
+        let family_indent = parent_indent + 2;
+        let family_idx = match find_yaml_line(
+            &lines,
+            parent_idx + 1,
+            parent_end,
+            family_indent,
+            family_key,
+        ) {
             Some(idx) => idx,
             None => {
-                lines.insert(static_end, format!("    {family_key}"));
-                static_end
+                lines.insert(
+                    parent_end,
+                    format!("{}{family_key}", " ".repeat(family_indent)),
+                );
+                parent_end
             }
         };
-        let family_end = yaml_block_end(&lines, family_idx, 4);
-        let route_idx = match find_yaml_line(&lines, family_idx + 1, family_end, 6, "route:") {
-            Some(idx) => idx,
-            None => {
-                lines.insert(family_end, "      route:".to_string());
-                family_end
-            }
-        };
-        let route_end = yaml_block_end(&lines, route_idx, 5);
+        let family_end = yaml_block_end(&lines, family_idx, family_indent);
+        let route_indent = family_indent + 2;
+        let route_idx =
+            match find_yaml_line(&lines, family_idx + 1, family_end, route_indent, "route:") {
+                Some(idx) => idx,
+                None => {
+                    lines.insert(family_end, format!("{}route:", " ".repeat(route_indent)));
+                    family_end
+                }
+            };
+        let route_end = yaml_block_end(&lines, route_idx, route_indent - 1);
         let prefix_line = format!("- prefix: {}", family.prefix());
-        if let Some(existing) = find_yaml_line(&lines, route_idx + 1, route_end, 6, &prefix_line) {
+        if let Some(existing) =
+            find_yaml_line(&lines, route_idx + 1, route_end, route_indent, &prefix_line)
+        {
             let entry_end = (existing + 1..route_end)
                 .find(|&idx| {
                     let line = &lines[idx];
-                    line.len() - line.trim_start().len() == 6
+                    line.len() - line.trim_start().len() == route_indent
                         && line.trim_start().starts_with("- prefix:")
                 })
                 .unwrap_or(route_end);
             lines.drain(existing..entry_end);
         }
-        let insert_at = yaml_block_end(&lines, route_idx, 5);
+        let insert_at = yaml_block_end(&lines, route_idx, route_indent - 1);
         for (offset, line) in entry.into_iter().enumerate() {
             lines.insert(insert_at + offset, line);
         }
@@ -1403,6 +1461,30 @@ mod render_tests {
         );
         let text = merged.join("\n");
         assert!(text.contains("  static:\n    ipv6:\n      route:\n      - prefix: ::/0"));
+    }
+
+    #[test]
+    fn zebra_merge_targets_the_forwarding_vrf() {
+        // F66: a document declaring the forwarding VRF
+        // takes candidates under static/vrf[fwd].
+        let candidates = vec![wan(
+            DefaultRouteFamily::Ipv4,
+            "wan1",
+            Some("203.0.113.1"),
+            100,
+        )];
+        let base: Vec<String> = ["router:", "  static:", "    vrf:", "    - name: fwd"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let (merged, _) = merge_zebra_candidates(&base, &candidates, &RuntimeState::default());
+        let text = merged.join("\n");
+        assert!(
+            text.contains(
+                "    - name: fwd\n      ipv4:\n        route:\n        - prefix: 0.0.0.0/0\n          nexthop:\n          - address: 203.0.113.1"
+            ),
+            "{text}"
+        );
     }
 
     #[test]

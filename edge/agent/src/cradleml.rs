@@ -257,6 +257,12 @@ pub fn merge_steering_yaml(
     routes: &[SteeringRoute],
 ) -> Result<Vec<String>, String> {
     let mut lines: Vec<String> = base.to_vec();
+    // F66: a document declaring the forwarding VRF
+    // takes steering routes under
+    // `router/static/vrf[name=fwd]/{ipv4,ipv6}/route`,
+    // two indent levels deeper, beside the candidates.
+    let vrf_form = lines.iter().any(|line| line.trim() == "vrf:");
+    let shift = if vrf_form { 2 } else { 0 };
     for route in routes {
         let family = if route.v6 { "ipv6:" } else { "ipv4:" };
         // Locate (or create) router/static/<family>/route.
@@ -276,18 +282,44 @@ pub fn merge_steering_yaml(
             }
         };
         let static_end = block_end(&lines, static_idx, 2);
-        let family_idx = match find_line(&lines, static_idx + 1, static_end, 4, family) {
+        let (parent_idx, parent_indent) = if vrf_form {
+            let vrf_idx = match find_line(&lines, static_idx + 1, static_end, 4, "vrf:") {
+                Some(idx) => idx,
+                None => {
+                    lines.insert(static_end, "    vrf:".to_string());
+                    static_end
+                }
+            };
+            let vrf_end = block_end(&lines, vrf_idx, 3);
+            let name_line = format!("- name: {}", crate::defaultroute::FORWARDING_VRF);
+            let entry_idx = match find_line(&lines, vrf_idx + 1, vrf_end, 4, &name_line) {
+                Some(idx) => idx,
+                None => {
+                    lines.insert(vrf_end, format!("    {name_line}"));
+                    vrf_end
+                }
+            };
+            (entry_idx, 4)
+        } else {
+            (static_idx, 2)
+        };
+        let parent_end = block_end(&lines, parent_idx, parent_indent - 1);
+        let family_indent = parent_indent + 2;
+        let family_idx = match find_line(&lines, parent_idx + 1, parent_end, family_indent, family)
+        {
             Some(idx) => idx,
             None => {
-                lines.insert(static_end, format!("    {family}"));
-                static_end
+                lines.insert(parent_end, format!("{}{family}", " ".repeat(family_indent)));
+                parent_end
             }
         };
-        let family_end = block_end(&lines, family_idx, 4);
-        let route_idx = match find_line(&lines, family_idx + 1, family_end, 6, "route:") {
+        let family_end = block_end(&lines, family_idx, family_indent);
+        let route_indent = family_indent + 2;
+        let route_idx = match find_line(&lines, family_idx + 1, family_end, route_indent, "route:")
+        {
             Some(idx) => idx,
             None => {
-                lines.insert(family_end, "      route:".to_string());
+                lines.insert(family_end, format!("{}route:", " ".repeat(route_indent)));
                 family_end
             }
         };
@@ -295,16 +327,18 @@ pub fn merge_steering_yaml(
         // `route:` key itself (YAML list style), so the
         // block ends at the first line shallower than
         // the entries, not at the first entry.
-        let route_end = block_end(&lines, route_idx, 5);
+        let route_end = block_end(&lines, route_idx, route_indent - 1);
         // Conflict: an existing route entry for the
         // same prefix in this family.
         let prefix_line = format!("- prefix: {}", route.prefix);
         let mut insert_at = route_end;
-        if let Some(existing) = find_line(&lines, route_idx + 1, route_end, 6, &prefix_line) {
+        if let Some(existing) =
+            find_line(&lines, route_idx + 1, route_end, route_indent, &prefix_line)
+        {
             let entry_end = (existing + 1..route_end)
                 .find(|&idx| {
                     let line = &lines[idx];
-                    line.len() - line.trim_start().len() == 6
+                    line.len() - line.trim_start().len() == route_indent
                         && line.trim_start().starts_with("- prefix:")
                 })
                 .unwrap_or(route_end);
@@ -343,10 +377,10 @@ pub fn merge_steering_yaml(
                 ));
             }
             lines.drain(existing..entry_end);
-            insert_at = block_end(&lines, route_idx, 5);
+            insert_at = block_end(&lines, route_idx, route_indent - 1);
         }
         for (offset, line) in render_route(route).into_iter().enumerate() {
-            lines.insert(insert_at + offset, line);
+            lines.insert(insert_at + offset, format!("{}{line}", " ".repeat(shift)));
         }
     }
     Ok(lines)
@@ -857,6 +891,41 @@ mod tests {
         assert_eq!(
             merged.join("\n"),
             "system:\n  ebpf:\nrouter:\n  static:\n    ipv4:\n      route:\n      - prefix: 10.50.0.0/16\n        nexthop:\n        - address: 203.0.113.1"
+        );
+    }
+
+    #[test]
+    fn merge_targets_the_forwarding_vrf() {
+        // F66 steering beside candidates in static/vrf[fwd].
+        let base: Vec<String> = [
+            "router:",
+            "  static:",
+            "    vrf:",
+            "    - name: fwd",
+            "      ipv4:",
+            "        route:",
+            "        - prefix: 0.0.0.0/0",
+            "          nexthop:",
+            "          - address: 203.0.113.1",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let merged = merge_steering_yaml(
+            &base,
+            &[route(
+                "10.50.0.0/16",
+                false,
+                vec![hop("eth1", "203.0.113.1")],
+            )],
+        )
+        .unwrap();
+        let text = merged.join("\n");
+        assert!(
+            text.contains(
+                "        - prefix: 10.50.0.0/16\n          nexthop:\n          - address: 203.0.113.1"
+            ),
+            "{text}"
         );
     }
 

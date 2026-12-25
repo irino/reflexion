@@ -7411,7 +7411,13 @@ impl Translator {
     /// accumulated routing state, in the shape `vtyctl
     /// apply` accepts (prefix sets and policies first, then
     /// the router sections).
-    fn zebra_yaml(&self) -> Vec<String> {
+    fn zebra_yaml(&mut self) -> Vec<String> {
+        // F66: on the cradle plane forwarding lives in
+        // the `fwd` VRF so candidates never compete
+        // with the management default in the default
+        // VRF (admin distance made them unselected).
+        let vrf_form = self.dataplane == DataPlane::Cradle;
+        let vrf = crate::defaultroute::FORWARDING_VRF;
         let mut out: Vec<String> = Vec::new();
         if !self.zebra_prefix_sets.is_empty() {
             out.push("prefix-set:".to_string());
@@ -7441,11 +7447,11 @@ impl Translator {
         let has_ospf = self.zebra_ospf_router_id.is_some()
             || !self.zebra_ospf_redistribute.is_empty()
             || !self.zebra_ospf_areas.is_empty();
-        if self.zebra_static.is_empty() && !has_ospf && self.zebra_bgp.is_none() {
+        if self.zebra_static.is_empty() && !has_ospf && self.zebra_bgp.is_none() && !vrf_form {
             return out;
         }
         out.push("router:".to_string());
-        if !self.zebra_static.is_empty() {
+        if vrf_form || !self.zebra_static.is_empty() {
             // Per family (the zebra-rs model keys statics
             // under `router/static/{ipv4,ipv6}/route`):
             // an IPv6 prefix under the ipv4 list is not a
@@ -7455,6 +7461,11 @@ impl Translator {
             // two gateway6 defaults (or operator ECMP
             // statics) as separate entries would collide.
             out.push("  static:".to_string());
+            let pad = if vrf_form { "  " } else { "" };
+            if vrf_form {
+                out.push("    vrf:".to_string());
+                out.push(format!("    - name: {vrf}"));
+            }
             for (family, v6) in [("ipv4", false), ("ipv6", true)] {
                 let routes: Vec<&StaticRoute> = self
                     .zebra_static
@@ -7464,8 +7475,8 @@ impl Translator {
                 if routes.is_empty() {
                     continue;
                 }
-                out.push(format!("    {family}:"));
-                out.push("      route:".to_string());
+                out.push(format!("{pad}    {family}:"));
+                out.push(format!("{pad}      route:"));
                 let mut prefixes: Vec<&str> = Vec::new();
                 for route in &routes {
                     if !prefixes.contains(&route.prefix.as_str()) {
@@ -7473,10 +7484,10 @@ impl Translator {
                     }
                 }
                 for prefix in prefixes {
-                    out.push(format!("      - prefix: {prefix}"));
-                    out.push("        nexthop:".to_string());
+                    out.push(format!("{pad}      - prefix: {prefix}"));
+                    out.push(format!("{pad}        nexthop:"));
                     for route in routes.iter().filter(|route| route.prefix == prefix) {
-                        out.push(format!("        - address: {}", route.via));
+                        out.push(format!("{pad}        - address: {}", route.via));
                         // No interface leaf: the pinned
                         // zebra-rs static model rejects it
                         // (`unknown key interface`, F60
@@ -7487,7 +7498,7 @@ impl Translator {
                         // measured to install as the
                         // kernel route metric).
                         if route.metric != 0 {
-                            out.push(format!("          metric: {}", route.metric));
+                            out.push(format!("{pad}          metric: {}", route.metric));
                         }
                     }
                 }
@@ -7495,93 +7506,135 @@ impl Translator {
         }
         if has_ospf {
             out.push("  ospf:".to_string());
+            let pad = if vrf_form { "  " } else { "" };
+            if vrf_form {
+                out.push("    vrf:".to_string());
+                out.push(format!("    - name: {vrf}"));
+            }
             if let Some(router_id) = &self.zebra_ospf_router_id {
-                out.push(format!("    router-id: {router_id}"));
+                out.push(format!("{pad}    router-id: {router_id}"));
             }
             if !self.zebra_ospf_redistribute.is_empty() {
-                out.push("    redistribute:".to_string());
+                let mut protos: Vec<&String> = Vec::new();
                 for proto in &self.zebra_ospf_redistribute {
-                    out.push(format!("      {proto}: {{}}"));
+                    // Per-VRF OSPF redistribute accepts
+                    // connected/bgp only (F66 probe).
+                    if vrf_form && proto != "connected" && proto != "bgp" {
+                        self.notes.push(format!(
+                            "ospf redistribute {proto}: no per-VRF form in zebra-rs; dropped on the cradle plane (F66)"
+                        ));
+                    } else {
+                        protos.push(proto);
+                    }
+                }
+                if !protos.is_empty() {
+                    out.push(format!("{pad}    redistribute:"));
+                    for proto in protos {
+                        out.push(format!("{pad}      {proto}: {{}}"));
+                    }
                 }
             }
             if !self.zebra_ospf_areas.is_empty() {
-                out.push("    area:".to_string());
+                out.push(format!("{pad}    area:"));
                 for (area, ifaces) in &self.zebra_ospf_areas {
-                    out.push(format!("    - area-id: {area}"));
-                    out.push("      interface:".to_string());
+                    out.push(format!("{pad}    - area-id: {area}"));
+                    out.push(format!("{pad}      interface:"));
                     for iface in ifaces {
-                        out.push(format!("      - if-name: {}", iface.if_name));
-                        out.push("        enabled: true".to_string());
+                        out.push(format!("{pad}      - if-name: {}", iface.if_name));
+                        out.push(format!("{pad}        enabled: true"));
                         if let Some(network_type) = &iface.network_type {
-                            out.push(format!("        network-type: {network_type}"));
+                            out.push(format!("{pad}        network-type: {network_type}"));
                         }
                         if let Some(cost) = iface.cost {
-                            out.push(format!("        cost: {cost}"));
+                            if vrf_form {
+                                self.notes.push(format!(
+                                    "ospf interface {} cost {cost}: no per-VRF form in zebra-rs; dropped on the cradle plane (F66)",
+                                    iface.if_name
+                                ));
+                            } else {
+                                out.push(format!("        cost: {cost}"));
+                            }
                         }
                     }
                 }
             }
         }
         if let Some(bgp) = &self.zebra_bgp {
+            if vrf_form {
+                self.notes.push(
+                    "bgp: per-VRF form on the cradle plane has no RD/RT configured; originated/redistributed export may drop and received-route installation is unverified (F66)".to_string(),
+                );
+            }
             out.push("  bgp:".to_string());
             out.push("    global:".to_string());
             out.push(format!("      as: {}", bgp.asn));
             if let Some(router_id) = &bgp.router_id {
                 out.push(format!("      router-id: {router_id}"));
             }
+            let pad = if vrf_form { "  " } else { "" };
+            if vrf_form {
+                out.push("    vrf:".to_string());
+                out.push(format!("    - name: {vrf}"));
+            }
             if !bgp.neighbors.is_empty() {
-                out.push("    neighbor:".to_string());
+                out.push(format!("{pad}    neighbor:"));
                 for neighbor in &bgp.neighbors {
-                    out.push(format!("    - remote-address: {}", neighbor.ip));
-                    out.push("      afi-safi:".to_string());
-                    out.push("      - name: ipv4".to_string());
-                    out.push("        enabled: true".to_string());
+                    out.push(format!("{pad}    - remote-address: {}", neighbor.ip));
+                    out.push(format!("{pad}      afi-safi:"));
+                    out.push(format!("{pad}      - name: ipv4"));
+                    out.push(format!("{pad}        enabled: true"));
                     if !neighbor.inbound_filter.is_empty() || !neighbor.outbound_filter.is_empty() {
-                        out.push("        policy:".to_string());
+                        out.push(format!("{pad}        policy:"));
                         if !neighbor.inbound_filter.is_empty() {
-                            out.push(format!("          in: {}", neighbor.inbound_filter));
+                            out.push(format!("{pad}          in: {}", neighbor.inbound_filter));
                         }
                         if !neighbor.outbound_filter.is_empty() {
-                            out.push(format!("          out: {}", neighbor.outbound_filter));
+                            out.push(format!("{pad}          out: {}", neighbor.outbound_filter));
                         }
                     }
-                    out.push("      enabled: true".to_string());
-                    out.push(format!("      remote-as: {}", neighbor.remote_asn));
-                    out.push("      disable-connected-check: {}".to_string());
+                    if !vrf_form {
+                        out.push("      enabled: true".to_string());
+                    }
+                    out.push(format!("{pad}      remote-as: {}", neighbor.remote_asn));
+                    out.push(format!("{pad}      disable-connected-check: {{}}"));
                     if neighbor.multi_hop > 1 {
-                        out.push(format!("      ebgp-multihop: {}", neighbor.multi_hop));
+                        out.push(format!("{pad}      ebgp-multihop: {}", neighbor.multi_hop));
                     }
                     if let Some(secret) = &neighbor.secret {
                         out.push(format!(
-                            "      password: {}",
+                            "{pad}      password: {}",
                             serde_json::to_string(secret).unwrap_or_default()
                         ));
                     }
                     if let Some(hold) = neighbor.hold {
-                        out.push("      timers:".to_string());
-                        out.push(format!("        hold-time: {hold}"));
+                        out.push(format!("{pad}      timers:"));
+                        out.push(format!("{pad}        hold-time: {hold}"));
                     }
                 }
             }
-            out.push("    afi-safi:".to_string());
-            out.push("    - name: ipv4".to_string());
+            out.push(format!("{pad}    afi-safi:"));
+            if vrf_form {
+                out.push("        ipv4:".to_string());
+            } else {
+                out.push("    - name: ipv4".to_string());
+            }
             if !bgp.networks.is_empty() {
-                out.push("      network:".to_string());
+                out.push(format!("{pad}      network:"));
                 for prefix in &bgp.networks {
-                    out.push(format!("      - prefix: {prefix}"));
+                    out.push(format!("{pad}      - prefix: {prefix}"));
                 }
             }
-            out.push("      redistribute:".to_string());
+            out.push(format!("{pad}      redistribute:"));
             // F63: the zebra-rs redistribute model
             // has no `kernel` source (connected /
             // static / isis / ospf only, measured on
             // 26.12.1 and 26.12.4); connected is the
             // closest form, with the semantic
             // difference noted at translation time.
-            out.push("        connected: {}".to_string());
-            out.push("        static: {}".to_string());
+            out.push(format!("{pad}        connected: {{}}"));
+            out.push(format!("{pad}        static: {{}}"));
             if bgp.redistribute_ospf {
-                out.push("        ospf: {}".to_string());
+                out.push(format!("{pad}        ospf: {{}}"));
             }
         }
         out
@@ -8728,6 +8781,10 @@ impl Translator {
                 system_config.push("system:".to_string());
                 system_config.push("  ebpf:".to_string());
                 system_config.push("    enabled: true".to_string());
+                // F66 forwarding VRF; management stays
+                // in the default VRF (never listed).
+                system_config.push("vrf:".to_string());
+                system_config.push(format!("- name: {}", crate::defaultroute::FORWARDING_VRF));
                 // Bridge membership of the switch domains
                 // (ED-08): dev_id -> bridge-domain id,
                 // rendered as the port entries' `bridge:`
@@ -8755,7 +8812,19 @@ impl Translator {
                         system_config.push(format!("- if-name: {name}"));
                         if let Some(bridge) = membership.get(dev_id) {
                             system_config.push(format!("  bridge: br{bridge}"));
+                        } else {
+                            system_config
+                                .push(format!("  vrf: {}", crate::defaultroute::FORWARDING_VRF));
                         }
+                        system_config.push("  ebpf:".to_string());
+                        system_config.push("    enabled: true".to_string());
+                    }
+                    // Bridge SVIs carry the VRF binding
+                    // for their members (F66 probe shape).
+                    for switch in &self.switches {
+                        system_config.push(format!("- if-name: br{}", switch.bridge));
+                        system_config
+                            .push(format!("  vrf: {}", crate::defaultroute::FORWARDING_VRF));
                         system_config.push("  ebpf:".to_string());
                         system_config.push("    enabled: true".to_string());
                     }
@@ -14413,7 +14482,10 @@ mod tests {
             doc.contains("- if-name: eth2\n  bridge: br1\n  ebpf:"),
             "{doc}"
         );
-        assert!(doc.contains("- if-name: eth0\n  ebpf:"), "{doc}");
+        assert!(
+            doc.contains("- if-name: eth0\n  vrf: fwd\n  ebpf:"),
+            "{doc}"
+        );
         // The bridge device and its address are host
         // commands, in creation order.
         let bridge_lines: Vec<&String> = plan
@@ -15334,8 +15406,11 @@ mod tests {
                 "system:",
                 "  ebpf:",
                 "    enabled: true",
+                "vrf:",
+                "- name: fwd",
                 "interface:",
                 "- if-name: GigabitEthernet0/8/0",
+                "  vrf: fwd",
                 "  ebpf:",
                 "    enabled: true",
             ]

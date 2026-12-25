@@ -7635,7 +7635,26 @@ impl RealTarget {
         crate::cradleml::check_apply_output(&output)?;
         let output = self.run(&[&vtyctl, "show", "show running-config yaml"])?;
         Self::check(&output, "vtyctl readback")?;
-        crate::cradleml::verify_readback(&doc, &output.stdout)
+        crate::cradleml::verify_readback(&doc, &output.stdout)?;
+        // F66: apply+readback succeed even when the
+        // kernel VRF never came up (module missing);
+        // assert the VRF exists in zebra's view.
+        if doc.iter().any(|line| line.trim() == "vrf:") {
+            let output = self.run(&[&vtyctl, "show", "show vrf"])?;
+            Self::check(&output, "vtyctl show vrf")?;
+            if !output
+                .stdout
+                .split_whitespace()
+                .any(|tok| tok == crate::defaultroute::FORWARDING_VRF)
+            {
+                return Err(format!(
+                    "forwarding VRF {} did not come up (show vrf: {}); kernel vrf module missing?",
+                    crate::defaultroute::FORWARDING_VRF,
+                    output.stdout.trim()
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn exec_host_config(&mut self, lines: &[String]) -> Result<(), String> {
@@ -9568,6 +9587,22 @@ impl RealTarget {
         let mut effective = plan.clone();
         effective.routing_yaml = merged_routing_yaml.clone();
         self.route_preflight(&effective, &retract)?;
+        // AF-XDP -> cradle: a leftover XDP program
+        // blocks cradle's native attach (tranche 26);
+        // detach on the plan's ports first.
+        if displaced_dataplane == DataPlane::VppAfXdp && plan.dataplane == DataPlane::Cradle {
+            for line in &plan.system_config {
+                if let Some(name) = line.strip_prefix("- if-name: ") {
+                    let output = self.run(&["ip", "link", "set", "dev", name, "xdp", "off"])?;
+                    if !output.success {
+                        eprintln!(
+                            "reflexion-agent: XDP detach on {name} failed: {}",
+                            output.stderr.trim()
+                        );
+                    }
+                }
+            }
+        }
         if plan.plane == ControlPlane::ZebraRs {
             self.exec_zebra(plan, &merged_routing_yaml, had_previous_zebra)?;
         } else {
@@ -12503,10 +12538,12 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
     #[test]
     fn zebra_assembles_one_document_and_verifies_readback() {
         let dir = tempfile::tempdir().unwrap();
-        let runner = FakeRunner::new().respond(
-            "show running-config",
-            CmdOutput::ok("system:\n  ebpf:\n    enabled: true\nrouter:\n  static:\n"),
-        );
+        let runner = FakeRunner::new()
+            .respond("show vrf", CmdOutput::ok("fwd 1\n"))
+            .respond(
+                "show running-config",
+                CmdOutput::ok("system:\n  ebpf:\n    enabled: true\nrouter:\n  static:\n"),
+            );
         let shared = SharedRunner(Arc::new(Mutex::new(runner)));
         let mut target = make_target(
             dir.path(),
@@ -12531,10 +12568,12 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
     #[test]
     fn zebra_readback_mismatch_fails() {
         let dir = tempfile::tempdir().unwrap();
-        let runner = FakeRunner::new().respond(
-            "show running-config",
-            CmdOutput::ok("system:\n  ebpf:\n    enabled: true\n"),
-        );
+        let runner = FakeRunner::new()
+            .respond("show vrf", CmdOutput::ok("fwd 1\n"))
+            .respond(
+                "show running-config",
+                CmdOutput::ok("system:\n  ebpf:\n    enabled: true\n"),
+            );
         let mut target = make_target(
             dir.path(),
             boxed(runner),
@@ -14781,10 +14820,14 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
         // dead daemon, and the zebra-rs document
         // applies.
         let dir = tempfile::tempdir().unwrap();
-        let runner = SharedRunner(Arc::new(Mutex::new(FakeRunner::new().respond(
-            "show running-config",
-            CmdOutput::ok("router-id: 10.0.0.1\n"),
-        ))));
+        let runner = SharedRunner(Arc::new(Mutex::new(
+            FakeRunner::new()
+                .respond("show vrf", CmdOutput::ok("fwd 1\n"))
+                .respond(
+                    "show running-config",
+                    CmdOutput::ok("router-id: 10.0.0.1\n"),
+                ),
+        )));
         let mut target = RealTarget::new(
             Box::new(runner.clone()),
             Box::new(FakeVppApiOps::default()),
@@ -16929,9 +16972,9 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
     #[test]
     fn engine_cradle_plane_merges_steering_routes_into_the_document() {
         let dir = tempfile::tempdir().unwrap();
-        let runner = SharedRunner(Arc::new(Mutex::new(FakeRunner::new().respond(
+        let runner = SharedRunner(Arc::new(Mutex::new(FakeRunner::new().respond("show vrf", CmdOutput::ok("fwd 1\n")).respond(
             "show running-config",
-            CmdOutput::ok("system:\ninterface:\n- if-name: pci-1\n- if-name: pci-2\nrouter:\n"),
+            CmdOutput::ok("system:\nvrf:\n- name: fwd\ninterface:\n- if-name: pci-1\n- if-name: pci-2\nrouter:\n"),
         ))));
         let mut cfg = cfg_for(dir.path());
         cfg.management_interface = Some("mgmt0".to_string());
@@ -17011,9 +17054,9 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
         // re-convergence; a second re-convergence with
         // the same overlay applies nothing again.
         let dir = tempfile::tempdir().unwrap();
-        let runner = SharedRunner(Arc::new(Mutex::new(FakeRunner::new().respond(
+        let runner = SharedRunner(Arc::new(Mutex::new(FakeRunner::new().respond("show vrf", CmdOutput::ok("fwd 1\n")).respond(
             "show running-config",
-            CmdOutput::ok("system:\ninterface:\n- if-name: pci-1\n- if-name: pci-2\nrouter:\n"),
+            CmdOutput::ok("system:\nvrf:\n- name: fwd\ninterface:\n- if-name: pci-1\n- if-name: pci-2\nrouter:\n"),
         ))));
         let mut cfg = cfg_for(dir.path());
         cfg.management_interface = Some("mgmt0".to_string());

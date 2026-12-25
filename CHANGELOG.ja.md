@@ -1246,6 +1246,20 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Fixed
 
+- **cradle 転送が `fwd` VRF へ移りました**
+  （agent、未決事項 ED-02、発見事項 F66）：cradle
+  候補は default VRF で管理 DHCP／RA デフォルトに
+  admin distance で負けて FIB に載りませんでした
+  （第26弾）。転送インタフェース、bridge SVI、
+  static／OSPF／BGP、候補・steering merge は転送
+  VRF へ描画し、管理は default VRF に残ります。
+  apply は VRF が実際に上がったことを `show vrf`
+  で検証し、学習 gateway observer は VRF table も
+  読み、AF-XDP から cradle への切替では残留 XDP
+  プログラムを detach します。per-VRF OSPF の
+  redistribute／cost と BGP RD／RT の制限は無言
+  ではなく注記します。実機再検証待ちで、閉じる
+  項目はなく未決親は21件のままです。
 - **DHCP は IPv4 アドレスだけを抑制し、学習
   gateway には connected 被覆が必要になりました**
   （agent、未決事項 ED-02、発見事項 F67）：DHCP WAN
