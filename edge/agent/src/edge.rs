@@ -608,10 +608,16 @@ struct Iface {
     addr_cidr: Option<String>,
     /// The static IPv6 address in CIDR form, when present.
     addr6_cidr: Option<String>,
-    /// Whether the address was programmed on the
+    /// Whether the IPv4 address was programmed on the
     /// interface itself (false for switch members, whose
-    /// address lives on the bridge BVI).
+    /// address lives on the bridge BVI, and for DHCP
+    /// interfaces, whose lease owns it).
     addr_programmed: bool,
+    /// Whether the IPv6 address was programmed on the
+    /// interface itself. DHCP suppresses only the IPv4
+    /// address (finding F67): the static addr6 stays,
+    /// or a DHCPv4 WAN loses its IPv6 side entirely.
+    addr6_programmed: bool,
     /// The interface name the applier resolved for this
     /// device (the port name in the cradle system config,
     /// and the device host `ip` commands target on the
@@ -1450,17 +1456,32 @@ impl Translator {
             .filter(|value| !value.is_empty())
             .and_then(|addr| self.switches.iter().position(|switch| switch.addr == addr));
         if dhcp {
-            // The address is acquired on the Linux side and
-            // linux-nl syncs it into VPP — the reverse of the
-            // static case. No address command is emitted.
+            // The IPv4 address is acquired on the Linux
+            // side and linux-nl syncs it into VPP — the
+            // reverse of the static case. DHCP is an IPv4
+            // lease: it suppresses only the IPv4 address.
+            // The static addr6 still renders (finding
+            // F67: suppressing both families withdrew the
+            // IPv6 address on the static-to-DHCP switch
+            // and blackholed the gateway6 candidate).
             if self.dataplane.uses_vpp() {
                 self.notes.push(format!(
-                    "add-interface {dev_id}: DHCP interface; address is learned on {host_name} and synced into VPP by linux-nl"
+                    "add-interface {dev_id}: DHCP interface; IPv4 address is learned on {host_name} and synced into VPP by linux-nl"
                 ));
             } else {
                 self.notes.push(format!(
-                    "add-interface {dev_id}: DHCP interface; address is acquired on {vpp_name} directly (no VPP on this data plane)"
+                    "add-interface {dev_id}: DHCP interface; IPv4 address is acquired on {vpp_name} directly (no VPP on this data plane)"
                 ));
+            }
+            if member_of.is_none() {
+                if let Some(addr6) = params
+                    .get("addr6")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                {
+                    self.vpp_cli
+                        .push(format!("set interface ip address {vpp_name} {addr6}"));
+                }
             }
         } else if member_of.is_none() {
             for key in ["addr", "addr6"] {
@@ -1595,8 +1616,8 @@ impl Translator {
         let addr = addr_cidr
             .as_deref()
             .map(|value| strip_prefix(value).to_string());
-        let addr_programmed =
-            !dhcp && member_of.is_none() && (addr.is_some() || addr6_cidr.is_some());
+        let addr_programmed = !dhcp && member_of.is_none() && addr.is_some();
+        let addr6_programmed = member_of.is_none() && addr6_cidr.is_some();
         let ospf_host = host_name.clone();
         let ospf_addr = if dhcp { None } else { addr_cidr.clone() };
         self.ifaces.push(Iface {
@@ -1607,6 +1628,7 @@ impl Translator {
             addr_cidr,
             addr6_cidr,
             addr_programmed,
+            addr6_programmed,
             resolved_name: vpp_name.clone(),
             ml_labels,
             ml_link_v4,
@@ -1767,6 +1789,7 @@ impl Translator {
             addr_cidr: Some(addr_cidr.clone()),
             addr6_cidr: addr6_cidr.clone(),
             addr_programmed,
+            addr6_programmed: addr6_cidr.is_some(),
             resolved_name: name,
             ml_labels: Vec::new(),
             ml_link_v4: false,
@@ -1921,12 +1944,18 @@ impl Translator {
                 "add-interface {dev_id}: deviceType {device_type} is kernel-owned; configured as a plain host interface (modem/WiFi control is delegated to the kernel by design)"
             ));
             if dhcp {
-                // The address is acquired on the device
-                // itself, by whatever the kernel runs on
-                // it; the agent only raises the link.
+                // The IPv4 address is acquired on the
+                // device itself, by whatever the kernel
+                // runs on it; the static addr6 still
+                // renders (finding F67, as on the VPP
+                // form).
                 self.notes.push(format!(
-                    "add-interface {dev_id}: DHCP interface; address is acquired on {name} itself (kernel-owned device)"
+                    "add-interface {dev_id}: DHCP interface; IPv4 address is acquired on {name} itself (kernel-owned device)"
                 ));
+                if let Some(addr6) = &addr6_cidr {
+                    self.host_commands
+                        .push(format!("ip address add {addr6} dev {name}"));
+                }
             } else {
                 for key in ["addr", "addr6"] {
                     if let Some(addr) = params.get(key).and_then(Value::as_str) {
@@ -1951,6 +1980,7 @@ impl Translator {
             addr_cidr,
             addr6_cidr,
             addr_programmed: false,
+            addr6_programmed: false,
             resolved_name: name.clone(),
             ml_labels: Vec::new(),
             ml_link_v4: false,
@@ -2822,6 +2852,7 @@ impl Translator {
             addr_cidr: addr.map(str::to_string),
             addr6_cidr: None,
             addr_programmed: addr.is_some(),
+            addr6_programmed: false,
             resolved_name,
             ml_labels: Vec::new(),
             ml_link_v4: false,
@@ -8302,9 +8333,14 @@ impl Translator {
                     if let Some(cidr) = &iface.addr_cidr {
                         ip_cmds.push(format!("ip address add {cidr} dev {}", iface.resolved_name));
                     }
-                    // F3: addr6 was parsed and stored but
-                    // never programmed on kernel-family
-                    // planes (only the IPv4 line rendered).
+                }
+                // F3: addr6 was parsed and stored but
+                // never programmed on kernel-family
+                // planes (only the IPv4 line rendered).
+                // F67: it renders independently of the
+                // IPv4 side, so a DHCP WAN keeps its
+                // static IPv6 address.
+                if iface.addr6_programmed {
                     if let Some(cidr) = &iface.addr6_cidr {
                         ip_cmds.push(format!("ip address add {cidr} dev {}", iface.resolved_name));
                     }
@@ -14990,7 +15026,7 @@ mod tests {
         assert!(plan
             .notes
             .iter()
-            .any(|note| note.contains("DHCP interface; address is acquired on wwan0 itself")));
+            .any(|note| note.contains("DHCP interface; IPv4 address is acquired on wwan0 itself")));
     }
 
     #[test]
@@ -17334,5 +17370,35 @@ mod tests {
         assert!(plan
             .host_commands
             .contains(&"ip link del loop16290".to_string()));
+    }
+
+    #[test]
+    fn dhcp_suppresses_only_the_ipv4_address() {
+        // F67: DHCP is an IPv4 lease; the static addr6
+        // (and its gateway6 candidate) must survive the
+        // static-to-DHCP switch on every plane form.
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": "pci:0000:00:08.0", "deviceType": "dpdk", "type": "WAN",
+                "dhcp": "yes", "addr": "10.10.1.1/30", "addr6": "fd00:a::1/64",
+                "gateway6": "fd00:a::2"
+            }}),
+        ];
+        let plan = translate(&requests, &names()).unwrap();
+        assert!(
+            plan.vpp_cli
+                .iter()
+                .any(|line| line == "set interface ip address GigabitEthernet0/8/0 fd00:a::1/64"),
+            "{:?}",
+            plan.vpp_cli
+        );
+        assert!(
+            !plan
+                .vpp_cli
+                .iter()
+                .any(|line| line.contains("10.10.1.1/30")),
+            "{:?}",
+            plan.vpp_cli
+        );
     }
 }

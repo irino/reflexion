@@ -1353,6 +1353,17 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **DHCP suppresses only the IPv4 address, and a
+  learned gateway needs connected coverage** (agent,
+  open item ED-02; finding F67): a DHCP WAN lost its
+  static addr6 on the static-to-DHCP switch, and a
+  learned DHCP default with no connected route behind
+  it won and blackholed on an unresolved adjacency
+  (tranche 26). The static IPv6 address now renders
+  on DHCP interfaces, and a learned gateway is
+  withheld, with a named note, until a connected
+  route covers its nexthop. Live re-validation
+  pending; no item closes (open parents stay 21).
 - **AF-XDP carrier exclusion resolves through the
   interface map** (agent, open item ED-02; finding
   F65): the default-route observer resolved carrier

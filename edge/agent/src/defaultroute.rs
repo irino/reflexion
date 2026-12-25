@@ -675,11 +675,61 @@ pub fn parse_kernel_routes(text: &str, family: DefaultRouteFamily) -> Vec<Kernel
     routes
 }
 
+/// Whether `prefix` (CIDR or bare host address) covers
+/// `nexthop`. Unparseable input covers nothing.
+fn prefix_covers(prefix: &str, nexthop: &str) -> bool {
+    use std::net::IpAddr;
+    let Ok(nexthop) = nexthop.parse::<IpAddr>() else {
+        return false;
+    };
+    let (network, len) = match prefix.split_once('/') {
+        Some((network, len)) => match len.parse::<u32>() {
+            Ok(len) => (network, len),
+            Err(_) => return false,
+        },
+        None => (prefix, if nexthop.is_ipv4() { 32 } else { 128 }),
+    };
+    let Ok(network) = network.parse::<IpAddr>() else {
+        return false;
+    };
+    match (network, nexthop) {
+        (IpAddr::V4(network), IpAddr::V4(nexthop)) => {
+            len <= 32 && {
+                let mask = if len == 0 { 0 } else { u32::MAX << (32 - len) };
+                u32::from(network) & mask == u32::from(nexthop) & mask
+            }
+        }
+        (IpAddr::V6(network), IpAddr::V6(nexthop)) => {
+            len <= 128 && {
+                let mask = if len == 0 {
+                    0
+                } else {
+                    u128::MAX << (128 - len)
+                };
+                u128::from(network) & mask == u128::from(nexthop) & mask
+            }
+        }
+        _ => false,
+    }
+}
+
 /// The learned gateway for one candidate from observed
 /// main-table routes: the lowest-metric DHCP/RA default
-/// route on the candidate's host interface. Operator and
+/// route on the candidate's host interface whose
+/// nexthop is covered by a connected (gateway-less,
+/// non-default) route on the same device. Operator and
 /// routing-daemon defaults (`static`, `zebra`, `bgp`,
 /// `ospf`) are never learned candidates.
+///
+/// The coverage condition is finding F67's guard: a
+/// learned default with no connected route behind it
+/// means the lease's address has not landed (or the
+/// shape was injected without one), so the egress
+/// interface has no source address for ARP/ND and the
+/// candidate would win and blackhole. Withholding it
+/// keeps the standby candidate winning until the
+/// address appears, when the overlay change
+/// re-converges and the learned candidate actuates.
 pub fn learned_gateway(
     candidate: &DefaultRouteCandidate,
     main_routes: &[KernelRoute],
@@ -692,6 +742,17 @@ pub fn learned_gateway(
                 && route.prefix == candidate.family.prefix()
                 && route.dev == host
                 && matches!(route.protocol.as_str(), "dhcp" | "ra")
+        })
+        .filter(|route| {
+            route.nexthop.as_deref().is_some_and(|nexthop| {
+                main_routes.iter().any(|connected| {
+                    connected.family == candidate.family
+                        && connected.dev == host
+                        && connected.nexthop.is_none()
+                        && connected.prefix != candidate.family.prefix()
+                        && prefix_covers(&connected.prefix, nexthop)
+                })
+            })
         })
         .min_by_key(|route| route.metric)
         .and_then(|route| {
@@ -1164,7 +1225,7 @@ mod render_tests {
             "192.0.2.1"
         );
         let main6 = parse_kernel_routes(
-            r#"[{"dst":"default","nhid":43,"gateway":"fe80::1","dev":"wan0","protocol":"ra","metric":100,"flags":[],"pref":"medium"}]"#,
+            r#"[{"dst":"default","nhid":43,"gateway":"fe80::1","dev":"wan0","protocol":"ra","metric":100,"flags":[],"pref":"medium"},{"dst":"fe80::/64","dev":"wan0","protocol":"kernel","scope":"link","flags":[]}]"#,
             DefaultRouteFamily::Ipv6,
         );
         let candidate6 = DefaultRouteCandidate {
@@ -1184,7 +1245,8 @@ mod render_tests {
             r#"[
               {"dst":"default","gateway":"2001:db8::1","dev":"wan1-host","protocol":"static","metric":10},
               {"dst":"default","gateway":"fe80::1","dev":"wan1-host","protocol":"ra","metric":100},
-              {"dst":"default","gateway":"fe80::2","dev":"wan2-host","protocol":"ra","metric":50}
+              {"dst":"default","gateway":"fe80::2","dev":"wan2-host","protocol":"ra","metric":50},
+              {"dst":"fe80::/64","dev":"wan1-host","protocol":"kernel","scope":"link"}
             ]"#,
             DefaultRouteFamily::Ipv6,
         );
@@ -1341,5 +1403,36 @@ mod render_tests {
         );
         let text = merged.join("\n");
         assert!(text.contains("  static:\n    ipv6:\n      route:\n      - prefix: ::/0"));
+    }
+
+    #[test]
+    fn learned_gateway_requires_connected_coverage() {
+        // F67: a learned default with no connected
+        // route behind it (lease address not landed)
+        // is withheld, so the candidate cannot win and
+        // blackhole on an unresolved adjacency.
+        let candidate = wan(DefaultRouteFamily::Ipv4, "wan1", None, 100);
+        let uncovered = parse_kernel_routes(
+            r#"[{"dst":"default","gateway":"10.10.1.2","dev":"wan1-host","protocol":"dhcp","metric":200}]"#,
+            DefaultRouteFamily::Ipv4,
+        );
+        assert!(learned_gateway(&candidate, &uncovered).is_none());
+        let covered = parse_kernel_routes(
+            r#"[{"dst":"default","gateway":"10.10.1.2","dev":"wan1-host","protocol":"dhcp","metric":200},{"dst":"10.10.1.0/30","dev":"wan1-host","protocol":"kernel","scope":"link"}]"#,
+            DefaultRouteFamily::Ipv4,
+        );
+        assert_eq!(
+            learned_gateway(&candidate, &covered).unwrap().nexthop,
+            "10.10.1.2"
+        );
+        // A DHCP /32 host route covers its gateway too.
+        let host_route = parse_kernel_routes(
+            r#"[{"dst":"default","gateway":"10.0.2.2","dev":"wan1-host","protocol":"dhcp","metric":100},{"dst":"10.0.2.2","dev":"wan1-host","protocol":"dhcp","scope":"link"}]"#,
+            DefaultRouteFamily::Ipv4,
+        );
+        assert_eq!(
+            learned_gateway(&candidate, &host_route).unwrap().nexthop,
+            "10.0.2.2"
+        );
     }
 }

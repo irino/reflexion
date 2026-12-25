@@ -595,8 +595,30 @@ pub fn observe_runtime(
             }
         }
         if candidate.origin.learned() {
-            if let Some(learned) = learned_gateway(candidate, main_routes) {
-                runtime.learned.insert(candidate.key(), learned);
+            match learned_gateway(candidate, main_routes) {
+                Some(learned) => {
+                    runtime.learned.insert(candidate.key(), learned);
+                }
+                None => {
+                    // F67: a DHCP/RA default exists but
+                    // no connected route covers its
+                    // nexthop yet; name the withholding
+                    // instead of silently not actuating.
+                    if let Some(host) = host {
+                        if let Some(route) = main_routes.iter().find(|route| {
+                            route.family == candidate.family
+                                && route.prefix == candidate.family.prefix()
+                                && route.dev == host
+                                && matches!(route.protocol.as_str(), "dhcp" | "ra")
+                        }) {
+                            notes.push(format!(
+                                "default-route candidate {}: learned gateway {} on {host} withheld — no connected route covers it yet (lease address not landed)",
+                                candidate.key(),
+                                route.nexthop.as_deref().unwrap_or("?")
+                            ));
+                        }
+                    }
+                }
             }
         }
     }
@@ -961,7 +983,7 @@ mod tests {
         states.insert(monitor_key("wan1", DefaultRouteFamily::Ipv4), false);
         states.insert(monitor_key("wan1", DefaultRouteFamily::Ipv6), false);
         let main = parse_kernel_routes(
-            r#"[{"dst":"default","gateway":"203.0.113.1","dev":"wan1-host","protocol":"dhcp","metric":100}]"#,
+            r#"[{"dst":"default","gateway":"203.0.113.1","dev":"wan1-host","protocol":"dhcp","metric":100},{"dst":"203.0.113.0/24","dev":"wan1-host","protocol":"kernel","scope":"link"}]"#,
             DefaultRouteFamily::Ipv4,
         );
         let sys = tempfile::tempdir().unwrap();
@@ -1028,7 +1050,7 @@ mod tests {
             monitored: false,
         }];
         let main = parse_kernel_routes(
-            r#"[{"dst":"default","gateway":"203.0.113.1","dev":"vpp0","protocol":"dhcp","metric":100}]"#,
+            r#"[{"dst":"default","gateway":"203.0.113.1","dev":"vpp0","protocol":"dhcp","metric":100},{"dst":"203.0.113.0/24","dev":"vpp0","protocol":"kernel","scope":"link"}]"#,
             DefaultRouteFamily::Ipv4,
         );
         let (runtime, notes) = observe_runtime(

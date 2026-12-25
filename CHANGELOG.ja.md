@@ -1246,6 +1246,17 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Fixed
 
+- **DHCP は IPv4 アドレスだけを抑制し、学習
+  gateway には connected 被覆が必要になりました**
+  （agent、未決事項 ED-02、発見事項 F67）：DHCP WAN
+  は静的から DHCP への切替で静的 addr6 を失い、
+  connected 経路の裏付けが無い学習 DHCP デフォルト
+  が勝利して未解決 adjacency でブラックホールして
+  いました（第26弾）。静的 IPv6 アドレスは DHCP
+  インタフェースでも描画され、学習 gateway は
+  connected 経路が nexthop を覆うまで名指し注記
+  付きで保留されます。実機再検証待ちで、閉じる
+  項目はなく未決親は21件のままです。
 - **AF-XDP の carrier 除外が interface-map 経由で
   解決するようになりました**（agent、未決事項
   ED-02、発見事項 F65）：デフォルト経路 observer は
