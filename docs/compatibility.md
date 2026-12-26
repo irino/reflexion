@@ -167,7 +167,7 @@ and DHCP onlink missing, plus an unverified area
 behind F61; no product fix; tunnel non-recursion
 not run); plane switch PARTIAL. Tranche 28
 re-ran F68 and FAILed again; live re-validation
-(tranche 30: leg 1 F70 PARTIAL, Invalid handle resolved and recovery applies 200 in both cycles but retract cand-off 502 four times on new F71; kernel QoS same-shape PASS; leg 2 A tcx-prepend PARTIAL, core proven -- order, cold-state ND, no WAN escape, unicast unregressed -- but pin adopt and SVI unproven, strict criteria unmet, no B switch; leg 3 cold-state ND / same-shape PARTIAL, all shapes 5/5, retract 502 F71, MLD unproven; direct-.deb not run; F71/F72/F73 fixed in code patches 206/207/208, live re-validation pending tranche 31); ED-02b.1/b.2 and
+(tranche 31: leg 1 F71 PASS, cand-off 200 three times, empty shape no fwd VRF residue, routing-only OSPF declaration plus nested reference rendered and applied 200; leg 2 F72 PASS, zebra-rs restart recovered with no manual apply, post-restart running-config measured empty {}, agent-restart tick path also recovered, no loop on the empty shape; leg 3 F73 PARTIAL, br1 addr6 rendered and cold-state ND NA proven but SVI echo and bridge traffic all 0/5 on new F74; leg 4 A prerequisites PARTIAL, predicate contrast re-confirmed (punt4 gateway ping6 5/5 but client2/reverse 0/5, punt5 all 5/5), bpffs prog pin succeeded so the tranche-30 uniform EPERM was not reproduced, cause undetermined and the fd-hold premise unchanged, MLD unproven, VLAN-local-destination unicast unmeasured; direct-.deb not run; VM cleanup done, configVersion 1070; patches 210-212 then implemented the SVI-address document rendering and the A tcx punt component and wiring in code, live-unproven, pending tranche 32); ED-02b.1/b.2 and
 ML-01a are not closed, no parent closes, count
 stays 21 parents.
 The DPDK traffic legs and cradle IPv6 remain
@@ -180,7 +180,7 @@ tranche 23, kernel multilink with carrier timed
 failover and kernel IPv6 steering in tranche 24, with
 AF-XDP static-candidate core PASSing in tranche 25
 with cradle cold-state IPv6 (F68) probed
-in tranche 30 (tranche 30: leg 1 F70 PARTIAL, Invalid handle resolved and recovery applies 200 in both cycles but retract cand-off 502 four times on new F71; kernel QoS same-shape PASS; leg 2 A tcx-prepend PARTIAL, core proven -- order, cold-state ND, no WAN escape, unicast unregressed -- but pin adopt and SVI unproven, strict criteria unmet, no B switch; leg 3 cold-state ND / same-shape PARTIAL, all shapes 5/5, retract 502 F71, MLD unproven; direct-.deb not run; F71/F72/F73 fixed in code patches 206/207/208, live re-validation pending tranche 31) (open item
+in tranche 30 (tranche 31: leg 1 F71 PASS, cand-off 200 three times, empty shape no fwd VRF residue, routing-only OSPF declaration plus nested reference rendered and applied 200; leg 2 F72 PASS, zebra-rs restart recovered with no manual apply, post-restart running-config measured empty {}, agent-restart tick path also recovered, no loop on the empty shape; leg 3 F73 PARTIAL, br1 addr6 rendered and cold-state ND NA proven but SVI echo and bridge traffic all 0/5 on new F74; leg 4 A prerequisites PARTIAL, predicate contrast re-confirmed (punt4 gateway ping6 5/5 but client2/reverse 0/5, punt5 all 5/5), bpffs prog pin succeeded so the tranche-30 uniform EPERM was not reproduced, cause undetermined and the fd-hold premise unchanged, MLD unproven, VLAN-local-destination unicast unmeasured; direct-.deb not run; VM cleanup done, configVersion 1070; patches 210-212 then implemented the SVI-address document rendering and the A tcx punt component and wiring in code, live-unproven, pending tranche 32) (open item
 ED-02), so no
 data plane is production-verified. The full list of what is open
 is [open-items.md](open-items.md); this document is the
@@ -435,7 +435,7 @@ Three levels, kept separate everywhere in this project:
   PASSed F65/F67 and left F66 PARTIAL (F68), and
   tranche 28 FAILed cold-state ND again (F68
   continued) and exposed F69, live re-validation
-  (tranche 30: leg 1 F70 PARTIAL, Invalid handle resolved and recovery applies 200 in both cycles but retract cand-off 502 four times on new F71; kernel QoS same-shape PASS; leg 2 A tcx-prepend PARTIAL, core proven -- order, cold-state ND, no WAN escape, unicast unregressed -- but pin adopt and SVI unproven, strict criteria unmet, no B switch; leg 3 cold-state ND / same-shape PARTIAL, all shapes 5/5, retract 502 F71, MLD unproven; direct-.deb not run; F71/F72/F73 fixed in code patches 206/207/208, live re-validation pending tranche 31); ED-02b.2/ML-01a
+  (tranche 31: leg 1 F71 PASS, cand-off 200 three times, empty shape no fwd VRF residue, routing-only OSPF declaration plus nested reference rendered and applied 200; leg 2 F72 PASS, zebra-rs restart recovered with no manual apply, post-restart running-config measured empty {}, agent-restart tick path also recovered, no loop on the empty shape; leg 3 F73 PARTIAL, br1 addr6 rendered and cold-state ND NA proven but SVI echo and bridge traffic all 0/5 on new F74; leg 4 A prerequisites PARTIAL, predicate contrast re-confirmed (punt4 gateway ping6 5/5 but client2/reverse 0/5, punt5 all 5/5), bpffs prog pin succeeded so the tranche-30 uniform EPERM was not reproduced, cause undetermined and the fd-hold premise unchanged, MLD unproven, VLAN-local-destination unicast unmeasured; direct-.deb not run; VM cleanup done, configVersion 1070; patches 210-212 then implemented the SVI-address document rendering and the A tcx punt component and wiring in code, live-unproven, pending tranche 32); ED-02b.2/ML-01a
   and ED-02b.1 not closed, 21 parents unchanged,
   plus DPDK vfio binding and reboot persistence on virtio NICs
   (link criterion unmet in the lab). This is a VM/veth medium:
@@ -453,7 +453,7 @@ Three levels, kept separate everywhere in this project:
   IPv6 steering static-candidate core PASSed
   tranche 25 (F60), with cradle cold-state IPv6 (F68)
   FAILing again in tranche 28, re-validation
-  (tranche 30: leg 1 F70 PARTIAL, Invalid handle resolved and recovery applies 200 in both cycles but retract cand-off 502 four times on new F71; kernel QoS same-shape PASS; leg 2 A tcx-prepend PARTIAL, core proven -- order, cold-state ND, no WAN escape, unicast unregressed -- but pin adopt and SVI unproven, strict criteria unmet, no B switch; leg 3 cold-state ND / same-shape PARTIAL, all shapes 5/5, retract 502 F71, MLD unproven; direct-.deb not run; F71/F72/F73 fixed in code patches 206/207/208, live re-validation pending tranche 31));
+  (tranche 31: leg 1 F71 PASS, cand-off 200 three times, empty shape no fwd VRF residue, routing-only OSPF declaration plus nested reference rendered and applied 200; leg 2 F72 PASS, zebra-rs restart recovered with no manual apply, post-restart running-config measured empty {}, agent-restart tick path also recovered, no loop on the empty shape; leg 3 F73 PARTIAL, br1 addr6 rendered and cold-state ND NA proven but SVI echo and bridge traffic all 0/5 on new F74; leg 4 A prerequisites PARTIAL, predicate contrast re-confirmed (punt4 gateway ping6 5/5 but client2/reverse 0/5, punt5 all 5/5), bpffs prog pin succeeded so the tranche-30 uniform EPERM was not reproduced, cause undetermined and the fd-hold premise unchanged, MLD unproven, VLAN-local-destination unicast unmeasured; direct-.deb not run; VM cleanup done, configVersion 1070; patches 210-212 then implemented the SVI-address document rendering and the A tcx punt component and wiring in code, live-unproven, pending tranche 32));
   VPP-to-VPP
   certificate negotiation and full certificate
   redistribution proof (the ED-02a.1 multi-VM remainder;
@@ -494,7 +494,7 @@ listed here but open there is process or proposal bookkeeping.
   matters most.
 - **WAN default-route candidates: static core
   live-verified, actuation remainder pending**
-  (F60/F61-F73, tranches 25-30): gateway/
+  (F60/F61-F74, tranches 25-31): gateway/
   gateway6, DHCP/RA/NetworkManager-learned and operator
   defaults compete by metric in the forwarding FIB only;
   the host management default is never taken. Cradle
@@ -544,8 +544,34 @@ listed here but open there is process or proposal bookkeeping.
   the engine full sync, and F73 (bridge addr6
   never crossed add-switch) in patch 208; the
   kernel bridge rendering gap stays a named
-  parity residue. Live re-validation is pending
+  parity residue. Live re-validation was pending
   tranche 31.
+  Tranche 31 (all legs, exactly as judged): leg 1
+  F71 PASS (cand-off 200 three times, empty shape
+  no fwd VRF residue, routing-only OSPF
+  declaration plus nested reference rendered and
+  applied 200), leg 2 F72 PASS (zebra-rs restart
+  recovered with no manual apply, post-restart
+  running-config measured empty {}, agent-restart
+  tick path recovered, empty shape no loop), leg 3
+  F73 PARTIAL (br1 addr6 rendered and cold-state
+  ND NA proven, but SVI echo and bridge traffic
+  all 0/5 on new F74), leg 4 A prerequisites
+  PARTIAL (predicate contrast re-confirmed, bpffs
+  prog pin succeeded so the tranche-30 uniform
+  EPERM was not reproduced, cause undetermined
+  and the fd-hold premise unchanged, MLD
+  unproven, VLAN-local-destination unicast
+  unmeasured); direct-.deb fallback not run; VM
+  cleanup done, configVersion 1070. F74's
+  mechanism is established by the evidence --
+  member ingress L2 consumes SVI-destination
+  unicast/ARP before local delivery -- and
+  patches 210-212 implement the SVI-address
+  document rendering and the A tcx punt in code,
+  live-unproven, pending tranche 32. ED-02b.1/b.2,
+  ML-01a and ED-02a.4/b.4 closure is not claimed;
+  21 parents unchanged.
   The direct-.deb fallback was not run. On zebra-rs,
   BGP redistribution renders `connected`, so kernel
   routes are not

@@ -103,7 +103,7 @@ DPDK トラフィック脚と cradle は未検証で、multilink
 kernel multilink＋carrier timed と kernel IPv6
 steering も第24弾で PASSしたものの、AF-XDP IPv6
 steering 静的候補中核は第25弾で PASSし、cradle
-冷状態 IPv6（F68）は第30弾でA tcx prepend中核が成立したものの厳密条件未達で、再検証が第31弾待ち（第30弾：脚1 F70 PARTIAL、Invalid handle解消・復旧apply2周全て200も撤回cand-offが新規F71で4回502。kernel QoS同型面PASS。脚2 A tcx prepend PARTIAL中核成立——順序・冷状態ND・WAN放出なし・unicast退行なし実測、pin adopt・SVI不成立で厳密条件未達、B切替不要。脚3冷状態ND・同型面PARTIAL、全形状5/5、撤回502 F71、MLD未証明。直接deb未実施。F71／F72／F73はパッチ206／207／208でコード修正済み、実機再検証は第31弾待ち）として残ります（未決事項 ED-02）。第24弾
+冷状態 IPv6（F68）は第30弾でA tcx prepend中核が成立したものの厳密条件未達で、再検証が第32弾待ち（第31弾：脚1 F71 PASS、cand-off 3回とも200、空形状でfwd VRF残留なし、routing単独OSPFで宣言＋ネスト参照描画・apply200。脚2 F72 PASS、zebra-rs再起動が手動applyなしで復旧、再起動後running-config空{}を実測確定、agent再起動tick経路も復旧、空形状でループなし。脚3 F73 PARTIAL、br1 addr6描画・冷状態ND NA成立もSVI echo・bridge交通は全て0/5で新規F74。脚4 A前提PARTIAL、predicate対照再確認（punt4はgateway宛ping6 5/5もclient2宛・逆向き0/5、punt5は全て5/5）、bpffs prog pin成功で第30弾の一律EPERM再現せず原因未確定・fd保持前提不変、MLD未証明、VLANローカル宛unicast未実測。直接deb未実施、VM cleanup完了configVersion 1070。その後パッチ210〜212でSVIアドレスdoc描画とA tcx punt部品・配線をコード実装済み、実機未証明で第32弾待ち）として残ります（未決事項 ED-02）。第24弾
 （2026-12-24）では VPP 再起動直後初回 apply 脚も
 PASSしました（F56 実機解消確認、パッチ177：
 5.1秒で200、configVersion 773→774、保険不発、
@@ -417,7 +417,7 @@ VPP+AF-XDP の合格（単一 VM 版の veth 上を含む）は VPP+DPDK を
   （cradle IPv4 は第27弾で PASS）。上記の検証境界を参照。これが最も重い
   制限です。
 - **WAN デフォルト経路候補は静的中核が実機検証済み、
-  作動の残件は未検証**（F60／F61〜F69、第25〜第28弾）：
+  作動の残件は未検証**（F60／F61〜F74、第25〜第31弾）：
   gateway／gateway6、DHCP／RA／
   NetworkManager 学習、運用者デフォルトが metric で
   転送 FIB 内のみで競合し、ホスト管理デフォルト経路は
@@ -447,7 +447,7 @@ VPP+AF-XDP の合格（単一 VM 版の veth 上を含む）は VPP+DPDK を
   tc teardown 名前不一致で502、撤回含む。
   パッチ201でコード修正済み）も出ました。
   直接 deb フォールバックは未実施、実機再検証は
-  第31弾待ち（第30弾：脚1 F70 PARTIAL、Invalid handle解消・復旧apply2周全て200も撤回cand-offが新規F71で4回502。kernel QoS同型面PASS。脚2 A tcx prepend PARTIAL中核成立——順序・冷状態ND・WAN放出なし・unicast退行なし実測、pin adopt・SVI不成立で厳密条件未達、B切替不要。脚3冷状態ND・同型面PARTIAL、全形状5/5、撤回502 F71、MLD未証明。直接deb未実施。F71／F72／F73はパッチ206／207／208でコード修正済み、実機再検証は第31弾待ち）です。zebra-rs では
+  第32弾待ち（第31弾：脚1 F71 PASS、cand-off 3回とも200、空形状でfwd VRF残留なし、routing単独OSPFで宣言＋ネスト参照描画・apply200。脚2 F72 PASS、zebra-rs再起動が手動applyなしで復旧、再起動後running-config空{}を実測確定、agent再起動tick経路も復旧、空形状でループなし。脚3 F73 PARTIAL、br1 addr6描画・冷状態ND NA成立もSVI echo・bridge交通は全て0/5で新規F74。脚4 A前提PARTIAL、predicate対照再確認（punt4はgateway宛ping6 5/5もclient2宛・逆向き0/5、punt5は全て5/5）、bpffs prog pin成功で第30弾の一律EPERM再現せず原因未確定・fd保持前提不変、MLD未証明、VLANローカル宛unicast未実測。直接deb未実施、VM cleanup完了configVersion 1070。その後パッチ210〜212でSVIアドレスdoc描画とA tcx punt部品・配線をコード実装済み、実機未証明で第32弾待ち）です。zebra-rs では
   BGP 再配布は `connected` 描画のため、FRR 形式と
   違い kernel 経路は再配布されません（F63）。
 - **配布は tarball のみ**：タグ付きリリースは管理

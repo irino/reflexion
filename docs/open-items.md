@@ -3193,8 +3193,11 @@ closes, count stays 21 parents.
   routing-only shapes render both; the show-vrf
   assertion is gated on the declaration pair,
   and the merge/readback same-shape surfaces use
-  the same distinction. Live re-validation
-  pending tranche 31.
+  the same distinction. Tranche 31 PASSed it:
+  cand-off returned 200 three times, the empty
+  shape left no fwd VRF residue, and a
+  routing-only OSPF shape rendered declaration
+  plus nested reference and applied 200.
 - Finding F72 (tranche 30): a zebra-rs restart
   under a running agent evaporated the applied
   document, the forwarding VRF and the tcx
@@ -3207,13 +3210,14 @@ closes, count stays 21 parents.
   counterpart of the VPP watchdog) probes
   `show running-config yaml` and restores the
   saved plan through the engine full sync,
-  keeping the single applier. Reservation: an
-  empty running-config after restart is inferred
-  from the simultaneous document/VRF/bridge/tcx
-  loss, not measured; tranche 31 capture must
-  confirm it, and the down-to-up trigger does
-  not depend on the inference. Live
-  re-validation pending tranche 31.
+  keeping the single applier. Tranche 31
+  PASSed it and measured the reservation:
+  immediately after restart the running-config
+  was empty {} (show vrf header-only, no VRF,
+  bpftool net show empty), the watchdog
+  recovered with no manual apply, the
+  agent-restart tick path also recovered, and
+  the empty shape fired once with no loop.
 - Finding F73 (tranche 30): the bridge addr6
   never crossed the add-switch boundary --
   syncgen grouped LAN members by their shared
@@ -3229,24 +3233,71 @@ closes, count stays 21 parents.
   residue, not fixed: the kernel data plane
   renders no switch bridge at all, so bridge
   addresses (IPv4 and addr6) have nowhere to
-  land there. Live re-validation pending
-  tranche 31.
+  land there. Tranche 31 proved the rendering
+  half: br1 carried both inet and inet6, cold-
+  state NS drew an NA and the neighbor reached
+  REACHABLE, and retract/re-apply returned 200
+  with the addr6 restored; SVI echo and bridge
+  traffic were all 0/5 and are split off as
+  finding F74 below, so F73 stays PARTIAL.
 - A tcx-prepend production prerequisites
-  (tranche 30 probe): the predicate must extend
-  beyond multicast -- multicast-only punt lets
-  the unicast NA be consumed by cradle;
-  link-local-destination plus NS/NA made cold
-  state pass end to end. bpffs pins uniformly
-  answered EPERM (cause undetermined), so the
-  implementation must hold the link fd and
-  re-attach in order on restart rather than
-  adopt a pin. VLAN-local-destination unicast
-  is an open design decision. The embedded eBPF
-  program's license is an open decision, to be
-  kept consistent with the agent's
-  AGPL-3.0-or-later layout. MLD remains
-  unproven. Live legs are fixed in the runbook
-  for tranche 31.
+  (tranche 30 probe, tranche 31 material): the
+  predicate must extend beyond multicast --
+  multicast-only punt lets the unicast NA be
+  consumed by cradle; link-local-destination
+  plus NS/NA made cold state pass end to end,
+  and tranche 31 re-confirmed the contrast
+  (punt4: gateway ping6 5/5 but client2/reverse
+  0/5; punt5: all 5/5; ff02::1/ff02::2 answered
+  with no WAN escape). bpffs pins uniformly
+  answered EPERM in tranche 30, but tranche 31
+  `bpftool prog pin` succeeded, so the uniform
+  EPERM was not reproduced and its cause stays
+  undetermined (possibly specific to the harness
+  link-pin/adopt path); the fd-hold plus ordered
+  re-attach premise is unchanged. MLD remains
+  unproven (join ran, zero captures) and
+  VLAN-local-destination unicast is unmeasured
+  (no VLAN link in the shape). A is now
+  implemented in code in patches 210-212 (SVI-
+  address document rendering; the eBPF punt
+  component with aya loader and licensing
+  recorded; wiring with flower rendering
+  removed), live-unproven, pending tranche 32.
+- Tranche 31 (2026-12-26) ran all legs exactly
+  as judged, no upgrades: leg 1 F71 PASS
+  (cand-off 200 three times, empty shape no fwd
+  VRF residue, routing-only OSPF declaration
+  plus nested reference rendered and applied
+  200, re-apply 200); leg 2 F72 PASS (zebra-rs
+  restart recovered with no manual apply,
+  post-restart running-config measured empty {},
+  agent-restart tick path recovered, empty shape
+  no loop); leg 3 F73 PARTIAL (br1 addr6
+  rendered, cold-state ND NA proven, retract/
+  re-apply 200, but SVI echo and bridge traffic
+  all 0/5 on new F74); leg 4 A prerequisites
+  PARTIAL (predicate contrast re-confirmed,
+  bpffs prog pin succeeded with the EPERM cause
+  undetermined and the fd-hold premise
+  unchanged, MLD unproven, VLAN-local-destination
+  unicast unmeasured); direct-.deb fallback not
+  run; VM cleanup done, configVersion 1070.
+  ED-02b.1/b.2, ML-01a and ED-02a.4/b.4 closure
+  is not claimed; no parent closes, 21 parents
+  unchanged.
+- Finding F74 (tranche 31): the bridge SVI
+  answers ND but SVI-destination echo (IPv4 and
+  IPv6) and bridge-crossing traffic are all 0/5,
+  with or without the punt5 probe. The mechanism
+  is established by the evidence: at member
+  ingress the L2 stage consumes SVI-destination
+  unicast/ARP before local delivery. Patch 210
+  renders the SVI addresses into the zebra-rs
+  document and the A local-address punt in
+  patches 211-212 addresses the consumption, but
+  the datapath effect is live-unproven and
+  pending tranche 32; no traffic pass is claimed.
 - Carrier-down failover implemented in code
   (patches 172-173, maintainer decision 2026-12-23
   option (a), the host-carrier feed): the agent

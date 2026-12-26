@@ -645,37 +645,55 @@ Docker の状態を採取し、`SHA256SUMS` で封をして tar 化します。
   設計判断、agentのAGPL-3.0-or-later配置と
   整合させるeBPF license判断。ED-02b.1／b.2・
   ML-01a未閉鎖、閉じた親はなく未決親21件不変。
-- **第31弾予定（F71〜F73再検証＋A本実装前提
-  残り、未実施）：**
-  1. **F71撤回：** cand-dia→cand-offが200。
-     空形状でfwd VRF無し（宣言もネスト参照も
-     無く、`ip vrf show` 残留なし）。routing
-     単独形状は宣言とネスト参照の両方を描画し
-     apply200。撤回後の再applyも200で
-     configVersion進行。
-  2. **F72 zebra再起動収束：** cradle形状
-     適用中にzebra-rsを再起動し、手動applyなしで
-     復旧すること（watchdogがengine経由full sync
-     で復旧）。Down→Upトリガーとagent再起動
-     tick1の両方を捕捉。撤回済み空形状では
-     復旧ループが発火しないこと。再起動直後に
-     `vtyctl show running-config` と `show vrf`
-     を捕捉し、running-config空の推定を確定
-     または反証すること。
-  3. **F73 SVI ND：** bridge SVIにinet6が
-     載ること（`ip -6 addr show dev br1`）。
-     冷状態ping6がgateway宛・client2宛・逆向き
-     とも成立。撤回・再applyが200でaddr6復旧。
-     kernelプレーンのbridge parity残件noteを
-     名指しで確認（switch bridge未描画）。
-  4. **A本実装前提残り：** predicate拡張の
-     実測（multicastのみ対link-local宛＋NS／NA）、
-     bpffs pin EPERM原因の特定またはfd保持＋
-     順序付き再attachの証明、VLANローカル宛
-     unicast判断の記録、MLDの証明または未証明の
-     記録。直接debフォールバックは実走するか
-     未実施と再度記録すること——実施したと
-     主張しない。
+- **第31弾結果（2026-12-26、全脚）：**
+  判定どおり格上げなしで記録します。脚1 F71
+  PASS（cand-off 3回とも200、空形状でfwd VRF
+  残留なし、routing単独OSPFで宣言＋ネスト参照
+  描画・apply200、再apply200）、脚2 F72 PASS
+  （zebra-rs再起動が手動applyなしで復旧、
+  再起動後running-config空{}を実測確定、agent
+  再起動tick経路も復旧、空形状でループなし）、
+  脚3 F73 PARTIAL（br1 addr6描画・冷状態ND NA
+  成立・撤回／再apply200も、SVI echo・bridge
+  交通は全て0/5で新規F74）、脚4 A前提PARTIAL
+  （predicate対照再確認——punt4はgateway宛
+  ping6 5/5もclient2宛・逆向き0/5、punt5は
+  全て5/5。bpffs prog pin成功で第30弾の一律
+  EPERM再現せず原因未確定・fd保持前提不変、
+  MLD未証明、VLANローカル宛unicast未実測）。
+  直接deb未実施、VM cleanup完了configVersion
+  1070。F74の機構はmember ingress L2段でSVI宛
+  unicast／ARPがlocal delivery前に消費される
+  ことを証拠で確定しました。その後パッチ
+  210〜212でSVIアドレスdoc描画とA tcx punt
+  部品・配線をコード実装済み、実機未証明です。
+  ED-02b.1／b.2・ML-01a・ED-02a.4／b.4閉鎖
+  主張なし、閉じた親はなく未決親21件不変。
+- **第32弾予定（F74／A実機証明、未実施）：**
+  1. **F74 SVI交通：** 冷状態echoがSVI宛IPv4・
+     IPv6とも成立し、client1⇔client2双方向と
+     iperfも成立すること。wan-b含む同時
+     キャプチャで放出なしを確認し、cradle dump
+     l2／bridge fdbを記録。撤回・再applyが200で
+     交通復旧すること。
+  2. **A冷状態ND全形状：** 冷状態ping6が
+     gateway宛・client2宛・逆向きとも成立し、
+     WAN放出なし。
+  3. **同型面：** ARP／DHCP／RA／MLD／plain DIA
+     が成立し、kernel QoS同型面もPASS維持。
+  4. **MLD捕捉：** MLD reportを捕捉すること
+     （できなければ未証明と再度記録）。
+  5. **VLANローカル宛unicast：** VLAN形状で
+     実測すること（できなければ未実測と記録）。
+  6. **再起動順序：** zebra-rs／agent再起動を
+     両順序で手動applyなし復旧し、各再起動後に
+     bpftoolでpuntがcradle_tcより前のtcx順序で
+     あること。
+  7. **撤回残留・直接deb：** 撤回後にpunt link・
+     VRF・bridge残留なし。直接debフォール
+     バックは実走するか未実施と再度記録する
+     こと。合格条件は上記番号項目のとおりで、
+     実施していない脚を実施したと主張しない。
 
 ### P6-09 — multilink フェイルオーバと品質再選択
 

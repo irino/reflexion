@@ -234,6 +234,42 @@ this state and `docs/open-items.md` for everything still open.
   proof is the next tranche's and no item closes
   (open parents stay 21).
 
+- **Phase 6 tranche 31 results reflected; F74
+  recorded, A implemented in code** (open item
+  ED-02): recorded exactly as judged, no
+  upgrades. All legs ran: leg 1 F71 PASS
+  (cand-off 200 three times, empty shape no fwd
+  VRF residue, routing-only OSPF declaration
+  plus nested reference rendered and applied
+  200); leg 2 F72 PASS (zebra-rs restart
+  recovered with no manual apply, post-restart
+  running-config measured empty {}, agent-restart
+  tick path also recovered, no loop on the empty
+  shape); leg 3 F73 PARTIAL (br1 addr6 rendered
+  and cold-state ND NA proven, but SVI echo and
+  bridge traffic all 0/5 on new F74); leg 4 A
+  prerequisites PARTIAL (predicate contrast
+  re-confirmed -- punt4 gateway ping6 5/5 but
+  client2/reverse 0/5, punt5 all 5/5 -- bpffs
+  prog pin succeeded so the tranche-30 uniform
+  EPERM was not reproduced, cause undetermined
+  and the fd-hold premise unchanged, MLD
+  unproven, VLAN-local-destination unicast
+  unmeasured); direct-.deb fallback not run;
+  VM cleanup done, configVersion 1070. F74 is
+  separate from the F73 rendering fix: member
+  ingress L2 consumes SVI-destination unicast/ARP
+  before local delivery, proven by the captured
+  evidence; patch 210 renders the SVI addresses
+  into the zebra-rs document and patches 211-212
+  implement and wire the A tcx punt (eBPF punt,
+  aya loader, flower rendering removed) with a
+  local-address punt, but the datapath effect is
+  live-unproven and pending tranche 32, so the
+  210-212 bullets above claim no live proof.
+  ED-02b.1/b.2, ML-01a and ED-02a.4/b.4 closure
+  is not claimed; no parent closes, 21 parents
+  unchanged.
 - **Phase 6 tranche 30 results reflected; F71-F73
   fixed in code** (open item ED-02): recorded
   exactly as judged, no upgrades. All legs ran

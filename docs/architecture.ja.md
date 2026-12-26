@@ -217,7 +217,7 @@ smart sync + full sync フォールバック — は
   継続で FAILしました。tc flower punt は cradle
   の tcx ingress attach の後ろにあり NS に届き
   ません——一致条件ではなく順序の問題で、
-  bpftool により第29弾で確定しました（第30弾：脚1 F70 PARTIAL、Invalid handle解消・復旧apply2周全て200も撤回cand-offが新規F71で4回502。kernel QoS同型面PASS。脚2 A tcx prepend PARTIAL中核成立——順序・冷状態ND・WAN放出なし・unicast退行なし実測、pin adopt・SVI不成立で厳密条件未達、B切替不要。脚3冷状態ND・同型面PARTIAL、全形状5/5、撤回502 F71、MLD未証明。直接deb未実施。F71／F72／F73はパッチ206／207／208でコード修正済み、実機再検証は第31弾待ち））。
+  bpftool により第29弾で確定しました（第31弾：脚1 F71 PASS、cand-off 3回とも200、空形状でfwd VRF残留なし、routing単独OSPFで宣言＋ネスト参照描画・apply200。脚2 F72 PASS、zebra-rs再起動が手動applyなしで復旧、再起動後running-config空{}を実測確定、agent再起動tick経路も復旧、空形状でループなし。脚3 F73 PARTIAL、br1 addr6描画・冷状態ND NA成立もSVI echo・bridge交通は全て0/5で新規F74。脚4 A前提PARTIAL、predicate対照再確認（punt4はgateway宛ping6 5/5もclient2宛・逆向き0/5、punt5は全て5/5）、bpffs prog pin成功で第30弾の一律EPERM再現せず原因未確定・fd保持前提不変、MLD未証明、VLANローカル宛unicast未実測。直接deb未実施、VM cleanup完了configVersion 1070。その後パッチ210〜212でSVIアドレスdoc描画とA tcx punt部品・配線をコード実装済み、実機未証明で第32弾待ち））。
 - **未知の動詞は変換全体を失敗させる。** 設定の半分を黙って
   適用する方が、何も適用しないより悪い。
 

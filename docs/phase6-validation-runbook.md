@@ -782,44 +782,63 @@ Recording rules:
   with the agent AGPL-3.0-or-later layout.
   ED-02b.1/b.2 and ML-01a not closed; no parent
   closes, 21 parents unchanged.
-- **Tranche 31 planned (F71-F73 re-validation +
-  A prerequisites remainder, not run):**
-  1. **F71 retract:** cand-dia -> cand-off
-     returns 200; the empty shape renders no
-     `fwd` VRF (neither declaration nor nested
-     reference, `ip vrf show` clean); a
-     routing-only shape renders both declaration
-     and nested references and applies 200;
-     re-apply after retract 200 with
-     configVersion advancing.
-  2. **F72 zebra restart convergence:** with a
-     cradle shape applied, restart zebra-rs and
-     confirm recovery with no manual apply (the
-     watchdog restores via engine full sync);
-     capture both the down-to-up trigger and the
-     agent-restart first-tick path; with a
-     retracted empty shape, confirm no restore
-     loop fires; immediately after restart,
-     capture `vtyctl show running-config` and
-     `show vrf` to confirm or refute the empty
-     running-config inference.
-  3. **F73 SVI ND:** bridge SVI carries inet6
-     (`ip -6 addr show dev br1`); cold-state
+- **Tranche 31 results (2026-12-26, all legs):**
+  exactly as judged, no upgrades. Leg 1 F71 PASS
+  (cand-off 200 three times, empty shape no fwd
+  VRF residue, routing-only OSPF declaration plus
+  nested reference rendered and applied 200,
+  re-apply 200); leg 2 F72 PASS (zebra-rs restart
+  recovered with no manual apply, post-restart
+  running-config measured empty {}, agent-restart
+  tick path recovered, empty shape no loop); leg 3
+  F73 PARTIAL (br1 addr6 rendered, cold-state ND
+  NA proven, retract/re-apply 200, but SVI echo
+  and bridge traffic all 0/5 on new F74); leg 4 A
+  prerequisites PARTIAL (predicate contrast
+  re-confirmed -- punt4 gateway ping6 5/5 but
+  client2/reverse 0/5, punt5 all 5/5 -- bpffs
+  prog pin succeeded so the tranche-30 uniform
+  EPERM was not reproduced, cause undetermined
+  and the fd-hold premise unchanged, MLD
+  unproven, VLAN-local-destination unicast
+  unmeasured); direct-.deb fallback not run; VM
+  cleanup done, configVersion 1070. F74's
+  mechanism is established by the evidence:
+  member ingress L2 consumes SVI-destination
+  unicast/ARP before local delivery. Patches
+  210-212 then implemented the SVI-address
+  document rendering and the A tcx punt component
+  and wiring in code, live-unproven. ED-02b.1/b.2,
+  ML-01a and ED-02a.4/b.4 closure is not claimed;
+  no parent closes, 21 parents unchanged.
+- **Tranche 32 planned (F74/A live proof, not
+  run):**
+  1. **F74 SVI traffic:** cold-state echo to the
+     SVI over IPv4 and IPv6, client1 to client2
+     and reverse, and iperf, all passing; capture
+     simultaneously including wan-b (no escape);
+     record cradle dump l2 / bridge fdb; retract
+     and re-apply return 200 with traffic restored.
+  2. **A cold-state ND, all shapes:** cold-state
      ping6 to the gateway, to client2 and in the
-     reverse direction all pass; retract and
-     re-apply return 200 with the addr6 restored;
-     confirm the kernel-plane bridge parity
-     residue note by name (no switch bridge
-     rendered there).
-  4. **A prerequisites remainder:** predicate
-     extension measured (multicast-only vs
-     link-local-destination plus NS/NA), bpffs
-     pin EPERM cause identified or fd-hold +
-     ordered re-attach proven, VLAN-local-
-     destination unicast decision recorded, MLD
-     proven or recorded unproven. Direct-.deb
-     fallback: run it or record it not run
-     again; never claim it ran.
+     reverse direction all pass with no WAN escape.
+  3. **Same-shape surfaces:** ARP, DHCP, RA, MLD
+     and plain DIA behave, and the kernel QoS
+     same-shape surface still passes.
+  4. **MLD capture:** an MLD report is captured
+     (or recorded unproven again).
+  5. **VLAN-local-destination unicast:** measured
+     on a VLAN shape, or recorded unmeasured.
+  6. **Restart order:** zebra-rs and agent
+     restarts in both orders recover with no
+     manual apply; bpftool shows the punt ahead of
+     cradle_tc in tcx order after each restart.
+  7. **Retract residue and direct-.deb:** retract
+     leaves no punt link, VRF or bridge residue;
+     run the direct-.deb fallback or record it not
+     run again. Pass criteria are the numbered
+     items above as written; never claim a leg ran
+     that did not run.
 
 ### P6-09 — Multilink failover and quality re-selection
 

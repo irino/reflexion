@@ -230,6 +230,33 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
   検証のみで、実機の順序／交通証明は次弾です。
   閉じる項目はなく未決親21件不変です。
 
+- **Phase 6 第31弾結果の反映、F74記録、Aコード
+  実装**（未決事項 ED-02）：判定どおり記録し
+  格上げなし。全脚実行：脚1 F71 PASS（cand-off
+  3回とも200、空形状でfwd VRF残留なし、routing
+  単独OSPFで宣言＋ネスト参照描画・apply200）、
+  脚2 F72 PASS（zebra-rs再起動が手動applyなしで
+  復旧、再起動後running-config空{}を実測確定、
+  agent再起動tick経路も復旧、空形状でループ
+  なし）、脚3 F73 PARTIAL（br1 addr6描画・冷状態
+  ND NA成立も、SVI echo・bridge交通は全て0/5で
+  新規F74）、脚4 A前提PARTIAL（predicate対照
+  再確認——punt4はgateway宛ping6 5/5もclient2宛・
+  逆向き0/5、punt5は全て5/5。bpffs prog pin
+  成功で第30弾の一律EPERM再現せず原因未確定・
+  fd保持前提不変、MLD未証明、VLANローカル宛
+  unicast未実測）。直接deb未実施、VM cleanup
+  完了configVersion 1070。F74はF73描画修正とは
+  別で、member ingress L2段でSVI宛unicast／ARPが
+  local delivery前に消費されることを証拠で確定
+  しました。パッチ210でSVIアドレスをzebra-rs
+  文書へ描画し、211〜212でA tcx punt（eBPF punt、
+  aya loader、flower描画撤去）をlocal-address
+  punt付きで実装・配線しましたが、datapath実効は
+  実機未証明で第32弾待ちであり、上記210〜212の
+  bulletは実機証明を主張しません。ED-02b.1／b.2・
+  ML-01a・ED-02a.4／b.4閉鎖主張なし、閉じた親は
+  なく未決親21件不変。
 - **Phase 6 第30弾結果の反映、F71〜F73コード
   修正**（未決事項 ED-02）：判定どおり記録し
   格上げなし。全脚実行（配備scp承認タイムアウト
