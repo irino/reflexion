@@ -103,7 +103,7 @@ DPDK トラフィック脚と cradle は未検証で、multilink
 kernel multilink＋carrier timed と kernel IPv6
 steering も第24弾で PASSしたものの、AF-XDP IPv6
 steering 静的候補中核は第25弾で PASSし、cradle
-冷状態 IPv6（F68）は第30弾でA tcx prepend中核が成立したものの厳密条件未達で、再検証が第33弾待ち（第32弾：脚1 F74 PARTIAL、SVI echo IPv4／IPv6とも2周5/5でSVI部は解消も、bridge transit client1⇔client2双方向・iperfは全て0/5で、LANフレームがWAN経由L3転送でなく別bridgeメンバーへL2 flooding。脚2 A冷状態ND PASS、gateway／client2／逆向きping6・IPv4双方向・WAN gateway全て5/5、WAN-B放出なし、iperf IPv4約373／IPv6約395 Mbit/s（sender SUM、単一VM veth）でF68冷状態ND解消確認。脚3同型面PARTIAL、ARP・ff02::1／::2応答、broadcast／DHCP／multicastのWAN放出なし、plain DIA全5/5、kernel QoS HTB・撤回後再apply・全5/5、RSはLAN捕捉まででRA応答未証明。脚4 MLD未証明、join／query窓でreport捕捉できず、脚5捕捉で遅延MLDv2 report 1件観測も製品欠陥と判定しない。脚5 VLAN FAIL制限F75、tagged ARP／NSはpunt成立・応答も、taggedローカル宛unicast echoはpuntされずWAN-Aへ転送され0/5。脚6再起動順序PASS、zebra-rs／agent両順序とも手動applyなし復旧、iperf約456／426 Mbit/s。脚7撤回残留PASS、VRF・br1・punt／cradle tc・bpffs残留なし。直接deb未実施、VM cleanup完了configVersion 1106。その後パッチ214でF74 transit修正をコード実装済み——SVI MAC宛punt（local_macs map、SVI MACのみruntime収集、routed MAC除外）、VRRP仮想MAC transit未対応——実機未証明で第33弾待ち。F75は制限明記のみで修正未着手、VLAN本実装時判断）として残ります（未決事項 ED-02）。第24弾
+冷状態 IPv6（F68）は第30弾でA tcx prepend中核が成立したものの厳密条件未達で、再検証は第33弾で実施し、残件は第34弾の本人決定ゲート待ち（第33弾：脚1 F74 PARTIAL、transit中核は実機成立——SVI echo・client1⇔client2 transit IPv4／IPv6双方向全て5/5（撤回・再apply後も）、iperf約338／296 Mbit/s sender SUM、WAN-A L3 hopでTTL／hlim減衰、パッチ214 datapath実効はtransit中核について証明済み——も、LAN ARP request 1件・NS 1件がもう一方のbridgeメンバー（wan-b）へfloodし「LAN ARP／NS漏れなし」条件未達。脚2 MLD PARTIAL／未証明、広窓（join・query注入・遅延待ち）でもkernel生成report捕捉なし、crafted reportはLAN捕捉・WAN放出なしの補充のみ。脚3 RA PARTIAL／未証明、形状内にRA daemon不在、RSはLAN捕捉・RA応答なし・WAN放出なし。脚4直接deb未実施、apt候補がピンと一致しフォールバック経路を通っていない。脚5 F75 VLANは制限記録のみで再検証脚なし。VM cleanup完了configVersion 1129。漏れコピーはpunt後kernel bridge floodingと判定（確定に近い。cradle XDPはplain bridge BUMをfloodせずピン留め逆アセンブルで確定、TC l2_switchへはpuntのTCX_PASSがtcx chainを終了させるため到達しない）。BUMを全メンバーへfloodするのはVPP bridge domain・cradle L2_MEMBERS・kernel bridge三面共通のswitch意味論であり、漏れなし条件はswitch意味論では原理的に満たせず、メンバー隔離は原典・VPP形からの意味論変更で本人決定待ち（datapath変更なし）。ホスト発BUM非漏れ1件は反証候補として未説明。F75は制限明記のみで修正未着手、VLAN本実装時判断）として残ります（未決事項 ED-02）。第24弾
 （2026-12-24）では VPP 再起動直後初回 apply 脚も
 PASSしました（F56 実機解消確認、パッチ177：
 5.1秒で200、configVersion 773→774、保険不発、
@@ -417,7 +417,7 @@ VPP+AF-XDP の合格（単一 VM 版の veth 上を含む）は VPP+DPDK を
   （cradle IPv4 は第27弾で PASS）。上記の検証境界を参照。これが最も重い
   制限です。
 - **WAN デフォルト経路候補は静的中核が実機検証済み、
-  作動の残件は未検証**（F60／F61〜F75、第25〜第32弾）：
+  作動の残件は未検証**（F60／F61〜F75、第25〜第33弾）：
   gateway／gateway6、DHCP／RA／
   NetworkManager 学習、運用者デフォルトが metric で
   転送 FIB 内のみで競合し、ホスト管理デフォルト経路は
@@ -446,8 +446,8 @@ VPP+AF-XDP の合格（単一 VM 版の veth 上を含む）は VPP+DPDK を
   （2回目以降の apply が全て ingress／clsact の
   tc teardown 名前不一致で502、撤回含む。
   パッチ201でコード修正済み）も出ました。
-  直接 deb フォールバックは未実施、実機再検証は
-  第33弾待ち（第32弾：脚1 F74 PARTIAL、SVI echo IPv4／IPv6とも2周5/5でSVI部は解消も、bridge transit client1⇔client2双方向・iperfは全て0/5で、LANフレームがWAN経由L3転送でなく別bridgeメンバーへL2 flooding。脚2 A冷状態ND PASS、gateway／client2／逆向きping6・IPv4双方向・WAN gateway全て5/5、WAN-B放出なし、iperf IPv4約373／IPv6約395 Mbit/s（sender SUM、単一VM veth）でF68冷状態ND解消確認。脚3同型面PARTIAL、ARP・ff02::1／::2応答、broadcast／DHCP／multicastのWAN放出なし、plain DIA全5/5、kernel QoS HTB・撤回後再apply・全5/5、RSはLAN捕捉まででRA応答未証明。脚4 MLD未証明、join／query窓でreport捕捉できず、脚5捕捉で遅延MLDv2 report 1件観測も製品欠陥と判定しない。脚5 VLAN FAIL制限F75、tagged ARP／NSはpunt成立・応答も、taggedローカル宛unicast echoはpuntされずWAN-Aへ転送され0/5。脚6再起動順序PASS、zebra-rs／agent両順序とも手動applyなし復旧、iperf約456／426 Mbit/s。脚7撤回残留PASS、VRF・br1・punt／cradle tc・bpffs残留なし。直接deb未実施、VM cleanup完了configVersion 1106。その後パッチ214でF74 transit修正をコード実装済み——SVI MAC宛punt（local_macs map、SVI MACのみruntime収集、routed MAC除外）、VRRP仮想MAC transit未対応——実機未証明で第33弾待ち。F75は制限明記のみで修正未着手、VLAN本実装時判断）です。zebra-rs では
+  直接 deb フォールバックは未実施、実機再検証は第33弾で実施し、残件は
+  第34弾の本人決定ゲート待ち（第33弾：脚1 F74 PARTIAL、transit中核は実機成立——SVI echo・client1⇔client2 transit IPv4／IPv6双方向全て5/5（撤回・再apply後も）、iperf約338／296 Mbit/s sender SUM、WAN-A L3 hopでTTL／hlim減衰、パッチ214 datapath実効はtransit中核について証明済み——も、LAN ARP request 1件・NS 1件がもう一方のbridgeメンバー（wan-b）へfloodし「LAN ARP／NS漏れなし」条件未達。脚2 MLD PARTIAL／未証明、広窓（join・query注入・遅延待ち）でもkernel生成report捕捉なし、crafted reportはLAN捕捉・WAN放出なしの補充のみ。脚3 RA PARTIAL／未証明、形状内にRA daemon不在、RSはLAN捕捉・RA応答なし・WAN放出なし。脚4直接deb未実施、apt候補がピンと一致しフォールバック経路を通っていない。脚5 F75 VLANは制限記録のみで再検証脚なし。VM cleanup完了configVersion 1129。漏れコピーはpunt後kernel bridge floodingと判定（確定に近い。cradle XDPはplain bridge BUMをfloodせずピン留め逆アセンブルで確定、TC l2_switchへはpuntのTCX_PASSがtcx chainを終了させるため到達しない）。BUMを全メンバーへfloodするのはVPP bridge domain・cradle L2_MEMBERS・kernel bridge三面共通のswitch意味論であり、漏れなし条件はswitch意味論では原理的に満たせず、メンバー隔離は原典・VPP形からの意味論変更で本人決定待ち（datapath変更なし）。ホスト発BUM非漏れ1件は反証候補として未説明。F75は制限明記のみで修正未着手、VLAN本実装時判断）です。zebra-rs では
   BGP 再配布は `connected` 描画のため、FRR 形式と
   違い kernel 経路は再配布されません（F63）。
 - **配布は tarball のみ**：タグ付きリリースは管理

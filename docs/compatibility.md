@@ -167,7 +167,7 @@ and DHCP onlink missing, plus an unverified area
 behind F61; no product fix; tunnel non-recursion
 not run); plane switch PARTIAL. Tranche 28
 re-ran F68 and FAILed again; live re-validation
-(tranche 32: leg 1 F74 PARTIAL, SVI echo IPv4/IPv6 5/5 in both rounds so the SVI half is resolved, but bridge transit client1 to client2 and reverse and iperf all 0/5, LAN frames L2-flooded to another bridge member instead of L3-forwarded via the WAN; leg 2 A cold-state ND PASS, gateway/client2/reverse ping6, IPv4 both directions and the WAN gateway all 5/5, no WAN-B escape, iperf about 373 Mbit/s IPv4 / 395 Mbit/s IPv6 (sender SUM, single-VM veth), so F68 cold-state ND is resolved; leg 3 same-shape PARTIAL, ARP and ff02::1/ff02::2 answered, no broadcast/DHCP/multicast WAN escape, plain DIA all 5/5, kernel QoS HTB with retract/re-apply all 5/5, RS captured on the LAN but RA response unproven; leg 4 MLD unproven, no report captured in the join/query windows, one delayed MLDv2 report observed during the leg 5 capture, not judged a product defect; leg 5 VLAN FAIL as recorded limitation F75, tagged ARP/NS punted and answered but tagged local-destination unicast echo not punted and forwarded out WAN-A, 0/5; leg 6 restart order PASS, zebra-rs/agent restarts in both orders recovered with no manual apply, iperf about 456/426 Mbit/s; leg 7 retract residue PASS, no VRF/br1/punt-or-cradle tc/bpffs residue; direct-.deb not run; VM cleanup done, configVersion 1106; patch 214 then implemented the F74 transit fix in code -- SVI-MAC destination punt via a local_macs map, SVI MACs only collected at runtime, routed-port MACs excluded, VRRP virtual-MAC transit not covered -- live-unproven, pending tranche 33; F75 is a recorded limitation only, fix not started, decision at VLAN implementation time); ED-02b.1/b.2 and
+(tranche 33: leg 1 F74 PARTIAL, transit core established live -- SVI echo and client1/client2 transit IPv4/IPv6 both directions all 5/5, also after retract/re-apply, iperf about 338 Mbit/s IPv4 / 296 Mbit/s IPv6 sender SUM, TTL/hop-limit decrement across the WAN-A L3 hop, patch 214 datapath effect proven for the transit core -- but one LAN ARP request and one NS flooded to the other bridge member (wan-b), so the 'no LAN ARP/NS leak' criterion is unmet; leg 2 MLD PARTIAL/unproven, no kernel-generated report captured in the widened join/query/delayed window, crafted report LAN-only as supplement only; leg 3 RA PARTIAL/unproven, no RA daemon present in the shape, RS captured on the LAN with no RA response and no WAN escape; leg 4 direct-.deb fallback not run, apt candidate matched the pin so the fallback path was not exercised; leg 5 F75 VLAN recorded limitation only, no re-validation leg; VM cleanup done, configVersion 1129; the flood copy is assessed, near-conclusively, as post-punt kernel-bridge flooding -- cradle XDP does not flood plain-bridge BUM (pinned disassembly) and TC l2_switch is not reached because the punt TCX_PASS ends the tcx chain -- and BUM flooding to all members is the switch semantics shared by the VPP bridge domain, cradle L2_MEMBERS and the kernel bridge, so the no-leak criterion cannot be met under switch semantics and member isolation would be a semantics change from the original/VPP form requiring a maintainer decision, still pending, with no datapath change made; one host-originated BUM non-leak remains unexplained as a possible counter-example; F75 remains a recorded limitation only, fix not started, decision at VLAN implementation time); ED-02b.1/b.2 and
 ML-01a are not closed, no parent closes, count
 stays 21 parents.
 The DPDK traffic legs and cradle IPv6 remain
@@ -180,7 +180,7 @@ tranche 23, kernel multilink with carrier timed
 failover and kernel IPv6 steering in tranche 24, with
 AF-XDP static-candidate core PASSing in tranche 25
 with cradle cold-state IPv6 (F68) probed
-in tranche 30 (tranche 32: leg 1 F74 PARTIAL, SVI echo IPv4/IPv6 5/5 in both rounds so the SVI half is resolved, but bridge transit client1 to client2 and reverse and iperf all 0/5, LAN frames L2-flooded to another bridge member instead of L3-forwarded via the WAN; leg 2 A cold-state ND PASS, gateway/client2/reverse ping6, IPv4 both directions and the WAN gateway all 5/5, no WAN-B escape, iperf about 373 Mbit/s IPv4 / 395 Mbit/s IPv6 (sender SUM, single-VM veth), so F68 cold-state ND is resolved; leg 3 same-shape PARTIAL, ARP and ff02::1/ff02::2 answered, no broadcast/DHCP/multicast WAN escape, plain DIA all 5/5, kernel QoS HTB with retract/re-apply all 5/5, RS captured on the LAN but RA response unproven; leg 4 MLD unproven, no report captured in the join/query windows, one delayed MLDv2 report observed during the leg 5 capture, not judged a product defect; leg 5 VLAN FAIL as recorded limitation F75, tagged ARP/NS punted and answered but tagged local-destination unicast echo not punted and forwarded out WAN-A, 0/5; leg 6 restart order PASS, zebra-rs/agent restarts in both orders recovered with no manual apply, iperf about 456/426 Mbit/s; leg 7 retract residue PASS, no VRF/br1/punt-or-cradle tc/bpffs residue; direct-.deb not run; VM cleanup done, configVersion 1106; patch 214 then implemented the F74 transit fix in code -- SVI-MAC destination punt via a local_macs map, SVI MACs only collected at runtime, routed-port MACs excluded, VRRP virtual-MAC transit not covered -- live-unproven, pending tranche 33; F75 is a recorded limitation only, fix not started, decision at VLAN implementation time) (open item
+in tranche 30 (tranche 33: leg 1 F74 PARTIAL, transit core established live -- SVI echo and client1/client2 transit IPv4/IPv6 both directions all 5/5, also after retract/re-apply, iperf about 338 Mbit/s IPv4 / 296 Mbit/s IPv6 sender SUM, TTL/hop-limit decrement across the WAN-A L3 hop, patch 214 datapath effect proven for the transit core -- but one LAN ARP request and one NS flooded to the other bridge member (wan-b), so the 'no LAN ARP/NS leak' criterion is unmet; leg 2 MLD PARTIAL/unproven, no kernel-generated report captured in the widened join/query/delayed window, crafted report LAN-only as supplement only; leg 3 RA PARTIAL/unproven, no RA daemon present in the shape, RS captured on the LAN with no RA response and no WAN escape; leg 4 direct-.deb fallback not run, apt candidate matched the pin so the fallback path was not exercised; leg 5 F75 VLAN recorded limitation only, no re-validation leg; VM cleanup done, configVersion 1129; the flood copy is assessed, near-conclusively, as post-punt kernel-bridge flooding -- cradle XDP does not flood plain-bridge BUM (pinned disassembly) and TC l2_switch is not reached because the punt TCX_PASS ends the tcx chain -- and BUM flooding to all members is the switch semantics shared by the VPP bridge domain, cradle L2_MEMBERS and the kernel bridge, so the no-leak criterion cannot be met under switch semantics and member isolation would be a semantics change from the original/VPP form requiring a maintainer decision, still pending, with no datapath change made; one host-originated BUM non-leak remains unexplained as a possible counter-example; F75 remains a recorded limitation only, fix not started, decision at VLAN implementation time) (open item
 ED-02), so no
 data plane is production-verified. The full list of what is open
 is [open-items.md](open-items.md); this document is the
@@ -435,7 +435,7 @@ Three levels, kept separate everywhere in this project:
   PASSed F65/F67 and left F66 PARTIAL (F68), and
   tranche 28 FAILed cold-state ND again (F68
   continued) and exposed F69, live re-validation
-  (tranche 32: leg 1 F74 PARTIAL, SVI echo IPv4/IPv6 5/5 in both rounds so the SVI half is resolved, but bridge transit client1 to client2 and reverse and iperf all 0/5, LAN frames L2-flooded to another bridge member instead of L3-forwarded via the WAN; leg 2 A cold-state ND PASS, gateway/client2/reverse ping6, IPv4 both directions and the WAN gateway all 5/5, no WAN-B escape, iperf about 373 Mbit/s IPv4 / 395 Mbit/s IPv6 (sender SUM, single-VM veth), so F68 cold-state ND is resolved; leg 3 same-shape PARTIAL, ARP and ff02::1/ff02::2 answered, no broadcast/DHCP/multicast WAN escape, plain DIA all 5/5, kernel QoS HTB with retract/re-apply all 5/5, RS captured on the LAN but RA response unproven; leg 4 MLD unproven, no report captured in the join/query windows, one delayed MLDv2 report observed during the leg 5 capture, not judged a product defect; leg 5 VLAN FAIL as recorded limitation F75, tagged ARP/NS punted and answered but tagged local-destination unicast echo not punted and forwarded out WAN-A, 0/5; leg 6 restart order PASS, zebra-rs/agent restarts in both orders recovered with no manual apply, iperf about 456/426 Mbit/s; leg 7 retract residue PASS, no VRF/br1/punt-or-cradle tc/bpffs residue; direct-.deb not run; VM cleanup done, configVersion 1106; patch 214 then implemented the F74 transit fix in code -- SVI-MAC destination punt via a local_macs map, SVI MACs only collected at runtime, routed-port MACs excluded, VRRP virtual-MAC transit not covered -- live-unproven, pending tranche 33; F75 is a recorded limitation only, fix not started, decision at VLAN implementation time); ED-02b.2/ML-01a
+  (tranche 33: leg 1 F74 PARTIAL, transit core established live -- SVI echo and client1/client2 transit IPv4/IPv6 both directions all 5/5, also after retract/re-apply, iperf about 338 Mbit/s IPv4 / 296 Mbit/s IPv6 sender SUM, TTL/hop-limit decrement across the WAN-A L3 hop, patch 214 datapath effect proven for the transit core -- but one LAN ARP request and one NS flooded to the other bridge member (wan-b), so the 'no LAN ARP/NS leak' criterion is unmet; leg 2 MLD PARTIAL/unproven, no kernel-generated report captured in the widened join/query/delayed window, crafted report LAN-only as supplement only; leg 3 RA PARTIAL/unproven, no RA daemon present in the shape, RS captured on the LAN with no RA response and no WAN escape; leg 4 direct-.deb fallback not run, apt candidate matched the pin so the fallback path was not exercised; leg 5 F75 VLAN recorded limitation only, no re-validation leg; VM cleanup done, configVersion 1129; the flood copy is assessed, near-conclusively, as post-punt kernel-bridge flooding -- cradle XDP does not flood plain-bridge BUM (pinned disassembly) and TC l2_switch is not reached because the punt TCX_PASS ends the tcx chain -- and BUM flooding to all members is the switch semantics shared by the VPP bridge domain, cradle L2_MEMBERS and the kernel bridge, so the no-leak criterion cannot be met under switch semantics and member isolation would be a semantics change from the original/VPP form requiring a maintainer decision, still pending, with no datapath change made; one host-originated BUM non-leak remains unexplained as a possible counter-example; F75 remains a recorded limitation only, fix not started, decision at VLAN implementation time); ED-02b.2/ML-01a
   and ED-02b.1 not closed, 21 parents unchanged,
   plus DPDK vfio binding and reboot persistence on virtio NICs
   (link criterion unmet in the lab). This is a VM/veth medium:
@@ -453,7 +453,7 @@ Three levels, kept separate everywhere in this project:
   IPv6 steering static-candidate core PASSed
   tranche 25 (F60), with cradle cold-state IPv6 (F68)
   FAILing again in tranche 28, re-validation
-  (tranche 32: leg 1 F74 PARTIAL, SVI echo IPv4/IPv6 5/5 in both rounds so the SVI half is resolved, but bridge transit client1 to client2 and reverse and iperf all 0/5, LAN frames L2-flooded to another bridge member instead of L3-forwarded via the WAN; leg 2 A cold-state ND PASS, gateway/client2/reverse ping6, IPv4 both directions and the WAN gateway all 5/5, no WAN-B escape, iperf about 373 Mbit/s IPv4 / 395 Mbit/s IPv6 (sender SUM, single-VM veth), so F68 cold-state ND is resolved; leg 3 same-shape PARTIAL, ARP and ff02::1/ff02::2 answered, no broadcast/DHCP/multicast WAN escape, plain DIA all 5/5, kernel QoS HTB with retract/re-apply all 5/5, RS captured on the LAN but RA response unproven; leg 4 MLD unproven, no report captured in the join/query windows, one delayed MLDv2 report observed during the leg 5 capture, not judged a product defect; leg 5 VLAN FAIL as recorded limitation F75, tagged ARP/NS punted and answered but tagged local-destination unicast echo not punted and forwarded out WAN-A, 0/5; leg 6 restart order PASS, zebra-rs/agent restarts in both orders recovered with no manual apply, iperf about 456/426 Mbit/s; leg 7 retract residue PASS, no VRF/br1/punt-or-cradle tc/bpffs residue; direct-.deb not run; VM cleanup done, configVersion 1106; patch 214 then implemented the F74 transit fix in code -- SVI-MAC destination punt via a local_macs map, SVI MACs only collected at runtime, routed-port MACs excluded, VRRP virtual-MAC transit not covered -- live-unproven, pending tranche 33; F75 is a recorded limitation only, fix not started, decision at VLAN implementation time));
+  (tranche 33: leg 1 F74 PARTIAL, transit core established live -- SVI echo and client1/client2 transit IPv4/IPv6 both directions all 5/5, also after retract/re-apply, iperf about 338 Mbit/s IPv4 / 296 Mbit/s IPv6 sender SUM, TTL/hop-limit decrement across the WAN-A L3 hop, patch 214 datapath effect proven for the transit core -- but one LAN ARP request and one NS flooded to the other bridge member (wan-b), so the 'no LAN ARP/NS leak' criterion is unmet; leg 2 MLD PARTIAL/unproven, no kernel-generated report captured in the widened join/query/delayed window, crafted report LAN-only as supplement only; leg 3 RA PARTIAL/unproven, no RA daemon present in the shape, RS captured on the LAN with no RA response and no WAN escape; leg 4 direct-.deb fallback not run, apt candidate matched the pin so the fallback path was not exercised; leg 5 F75 VLAN recorded limitation only, no re-validation leg; VM cleanup done, configVersion 1129; the flood copy is assessed, near-conclusively, as post-punt kernel-bridge flooding -- cradle XDP does not flood plain-bridge BUM (pinned disassembly) and TC l2_switch is not reached because the punt TCX_PASS ends the tcx chain -- and BUM flooding to all members is the switch semantics shared by the VPP bridge domain, cradle L2_MEMBERS and the kernel bridge, so the no-leak criterion cannot be met under switch semantics and member isolation would be a semantics change from the original/VPP form requiring a maintainer decision, still pending, with no datapath change made; one host-originated BUM non-leak remains unexplained as a possible counter-example; F75 remains a recorded limitation only, fix not started, decision at VLAN implementation time));
   VPP-to-VPP
   certificate negotiation and full certificate
   redistribution proof (the ED-02a.1 multi-VM remainder;
@@ -494,7 +494,7 @@ listed here but open there is process or proposal bookkeeping.
   matters most.
 - **WAN default-route candidates: static core
   live-verified, actuation remainder pending**
-  (F60/F61-F75, tranches 25-32): gateway/
+  (F60/F61-F75, tranches 25-33): gateway/
   gateway6, DHCP/RA/NetworkManager-learned and operator
   defaults compete by metric in the forwarding FIB only;
   the host management default is never taken. Cradle
@@ -610,7 +610,8 @@ listed here but open there is process or proposal bookkeeping.
   SVI MACs only collected at runtime, routed-port
   MACs excluded so WAN transit keeps cradle's L3
   stage; VRRP virtual-MAC transit is not covered.
-  Live-unproven, pending tranche 33. F75 is a
+  Tranche 33 then proved the transit core live
+  (next paragraph). F75 is a
   recorded limitation only: the manually addressed
   subinterface is absent from the plan local_addrs
   map so the predicate does not pick up its
@@ -619,6 +620,42 @@ listed here but open there is process or proposal bookkeeping.
   belongs to VLAN implementation time. ED-02b.1/
   b.2, ML-01a and ED-02a.4/b.4 closure is not
   claimed; no parent closes, 21 parents unchanged.
+  Tranche 33 (all legs, exactly as judged): leg 1
+  F74 PARTIAL (transit core established live --
+  SVI echo and client1/client2 transit IPv4/IPv6
+  both directions all 5/5, also after
+  retract/re-apply, iperf about 338 Mbit/s IPv4 /
+  296 Mbit/s IPv6 sender SUM, TTL/hop-limit
+  decrement across the WAN-A L3 hop, patch 214
+  datapath effect proven for the transit core --
+  but one LAN ARP request and one NS flooded to
+  the other bridge member, so the 'no LAN ARP/NS
+  leak' criterion is unmet), leg 2 MLD
+  PARTIAL/unproven (no kernel-generated report in
+  the widened join/query/delayed window; crafted
+  report LAN-only, supplement only), leg 3 RA
+  PARTIAL/unproven (no RA daemon present; RS
+  LAN-captured, no RA response, no WAN escape),
+  leg 4 direct-.deb fallback not run (apt
+  candidate matched the pin; fallback path not
+  exercised), leg 5 F75 VLAN recorded limitation
+  only; VM cleanup done, configVersion 1129. The
+  flood copy is assessed, near-conclusively, as
+  post-punt kernel-bridge flooding (cradle XDP
+  does not flood plain-bridge BUM, pinned
+  disassembly; TC l2_switch not reached because
+  the punt TCX_PASS ends the tcx chain; one
+  host-originated BUM non-leak unexplained), and
+  BUM flooding to all members is the switch
+  semantics shared by the VPP bridge domain,
+  cradle L2_MEMBERS and the kernel bridge, so the
+  no-leak criterion cannot be met under switch
+  semantics; member isolation would be a
+  semantics change from the original/VPP form,
+  maintainer decision still pending, no datapath
+  change made, F74 not closed. ED-02b.1/b.2,
+  ML-01a and ED-02a.4/b.4 closure is not claimed;
+  no parent closes, 21 parents unchanged.
   The direct-.deb fallback was not run. On zebra-rs,
   BGP redistribution renders `connected`, so kernel
   routes are not

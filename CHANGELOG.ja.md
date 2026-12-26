@@ -208,6 +208,22 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Changed
 
+- **Phase 6 第33弾結果の反映、F74 flood機構記録、
+  本人決定待ち**（未決事項 ED-02）：判定どおり
+  記録し格上げなし、datapath変更なし。脚1 F74
+  PARTIAL（transit中核は実機成立、双方向5/5・
+  撤回再apply後も成立、iperf約338／296 Mbit/s、
+  TTL／hlim減衰、パッチ214はtransit中核について
+  証明済み。LAN ARP 1件・NS 1件が他bridge
+  メンバーへfloodし漏れなし条件未達）、脚2 MLD・
+  脚3 RAはPARTIAL／未証明（kernel report捕捉
+  なし、RA daemon不在）、脚4直接deb未実施、
+  脚5 F75制限のみ、configVersion 1129。floodは
+  punt後kernel bridge floodingで、VPP BD・
+  cradle L2_MEMBERS・kernel bridge三面共通の
+  switch意味論。メンバー隔離は意味論変更で
+  本人決定待ちです。ED-02b.1／b.2・ML-01a
+  閉鎖主張なし、閉じた親はなく未決親21件不変。
 - **cradle punt配線、clsact flower描画撤去**
   （finding F68／F74、未決事項 ED-02）：cradle
   プランは`tc flower` host command（tcxがclsact

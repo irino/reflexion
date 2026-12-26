@@ -3271,7 +3271,8 @@ closes, count stays 21 parents.
   veth), so F68 cold-state ND is resolved. That
   pass is the F68 leg only, not a cradle-plane or
   multilink (ED-02b.4) pass. MLD capture and RA
-  response stay unproven (tranche 32 legs 3-4),
+  response stay unproven (tranche 33 legs 2-3;
+  no RA daemon present in the shape),
   and VLAN-local-destination unicast is split off
   as finding F75 below.
 - Tranche 31 (2026-12-26) ran all legs exactly
@@ -3338,7 +3339,47 @@ closes, count stays 21 parents.
   ED-02b.1/b.2, ML-01a and ED-02a.4/b.4 closure
   is not claimed; no parent closes, 21 parents
   unchanged.
-- Finding F74 (tranche 31, narrowed tranche 32):
+- Tranche 33 (2026-12-26) ran all legs exactly
+  as judged, no upgrades: leg 1 F74 PARTIAL
+  (transit core established live: cold-state SVI
+  echo IPv4/IPv6 5/5, transit client1 to client2
+  and reverse IPv4/IPv6 all 5/5 and again after
+  retract/re-apply, iperf sender SUM about
+  338 Mbit/s IPv4 / 296 Mbit/s IPv6, about
+  318/276 after re-apply, transit echo
+  L3-forwarded via WAN-A with TTL 64 to 63 and
+  hop-limit 64 to 63, WAN-A ARP/NS only the WAN
+  segment's own, no transit-unicast leak to
+  wan-b; but the wan-b capture held one LAN ARP
+  request and one NS, so the 'no LAN ARP/NS leak
+  to the other member' criterion is unmet and
+  the leg stays PARTIAL, no new finding number);
+  leg 2 MLD PARTIAL/unproven (widened window:
+  90 s join hold, two general-query injections
+  captured on the LAN, 15 s delayed wait, still
+  no kernel-generated MLD report captured and no
+  WAN escape; a crafted MLDv2 report was
+  LAN-captured with no WAN escape as supplement
+  only, not a pass); leg 3 RA PARTIAL/unproven
+  (precondition recorded: no radvd binary, no
+  advert lines, no RA daemon process; crafted
+  and kernel RS captured on the LAN, no RA
+  response in the whole window, no WAN escape);
+  leg 4 direct-.deb fallback not run (apt
+  candidate matched the pin, installed at the
+  pinned version and held, the fallback
+  download/install steps skipped; the fallback
+  path was not exercised and is not counted);
+  leg 5 F75 VLAN recorded limitation only, no
+  re-validation leg; VM cleanup done,
+  configVersion 1129. Patch 214's datapath
+  effect is proven for the transit core. The
+  remaining flood mechanism is recorded under
+  finding F74 below; no datapath change was
+  made. ED-02b.1/b.2, ML-01a and ED-02a.4/b.4
+  closure is not claimed; no parent closes, 21
+  parents unchanged.
+- Finding F74 (tranche 31, narrowed tranches 32-33):
   the bridge SVI answered ND but SVI-destination
   echo and bridge-crossing traffic were all 0/5;
   member ingress L2 consumed SVI-destination
@@ -3364,9 +3405,52 @@ closes, count stays 21 parents.
   cradle's L3 stage, and kernel bridge local
   delivery plus fwd-VRF forwarding then carry
   transit. VRRP virtual-MAC transit is not
-  covered. The datapath effect is live-unproven
-  and pending tranche 33; no transit pass is
-  claimed.
+  covered. Tranche 33 proved the datapath effect
+  for the transit core live (both directions
+  5/5, iperf about 338/296 Mbit/s, TTL/hop-limit
+  decrement, retract/re-apply clean), so the
+  transit half is established; F74 still stays
+  PARTIAL and is not closed, because one LAN ARP
+  request and one NS flooded to the other bridge
+  member and the 'no LAN ARP/NS leak' criterion
+  is unmet. Mechanism investigation (read-only,
+  pinned cradle 1.1.10 disassembly): the leaked
+  copy is assessed, near-conclusively, as
+  post-punt kernel-bridge flooding -- cradle XDP
+  does not flood plain-bridge BUM (disassembly-
+  confirmed), TC l2_switch/flood() is not reached
+  because the punt TCX_PASS ends the tcx chain,
+  and the kernel bridge then does local delivery
+  and flooding to the other member together (one
+  copy each, FDB learning observed). One
+  host-originated broadcast ARP that did not leak
+  remains unexplained as a possible
+  counter-example, so direct mechanism proof
+  captures are fixed for tranche 34. Semantically
+  the flooding is correct switch behaviour:
+  bridge members share one LAN subnet as a switch
+  group, and BUM flooding to all members is the
+  design shared by the VPP bridge domain, cradle
+  L2_MEMBERS and the kernel bridge, and is
+  required for member-to-member L2 reachability;
+  the no-leak criterion therefore cannot be met
+  under switch semantics. Member isolation would
+  be a semantics change from the original/VPP
+  form and needs a maintainer decision, still
+  pending; no datapath change has been made and
+  no speculative fix is recorded as implemented.
+  If isolation is decided, the recorded option
+  needs both halves together -- target-aware punt
+  (ARP/NS punted only when the target is a local
+  address, otherwise left to cradle flood) plus
+  kernel bridge port flood suppression -- with
+  same-shape surfaces (RS/RA, MLD, DHCP, IPv4
+  multicast, unknown unicast via cradle flood,
+  VRRP virtual MAC, tagged BUM) and risks
+  (payload parsing, flood-flag ownership versus
+  zebra-rs enslavement, DHCP server behind a
+  member) to be designed then; it is decision-
+  pending material only.
 - Finding F75 (tranche 32, recorded limitation):
   VLAN-tagged local-destination unicast is not
   punted. On a manual VLAN 100 shape, tagged

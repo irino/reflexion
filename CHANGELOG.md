@@ -210,6 +210,26 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Changed
 
+- **Phase 6 tranche 33 results reflected; F74
+  flood mechanism recorded, decision pending**
+  (open item ED-02): recorded exactly as judged,
+  no upgrades, no datapath change. Leg 1 F74
+  PARTIAL (transit core established live, both
+  directions 5/5 and after retract/re-apply,
+  iperf about 338/296 Mbit/s, TTL/hop-limit
+  decrement, patch 214 proven for the transit
+  core; one LAN ARP request and one NS flooded
+  to the other bridge member, no-leak criterion
+  unmet); leg 2 MLD and leg 3 RA PARTIAL/unproven
+  (no kernel report captured; no RA daemon
+  present); leg 4 direct-.deb not run; leg 5 F75
+  limitation only; configVersion 1129. The flood
+  is post-punt kernel-bridge flooding under
+  switch semantics shared by VPP BD, cradle
+  L2_MEMBERS and kernel bridge; member isolation
+  is a semantics change awaiting a maintainer
+  decision. ED-02b.1/b.2 and ML-01a not closed;
+  21 parents unchanged.
 - **Cradle punt wired; clsact flower rendering
   removed** (findings F68/F74, open item ED-02):
   cradle plans now carry the typed `cradle_punt`

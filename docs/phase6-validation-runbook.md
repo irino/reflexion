@@ -852,46 +852,119 @@ Recording rules:
   only, fix not started. ED-02b.1/b.2, ML-01a and
   ED-02a.4/b.4 closure is not claimed; no parent
   closes, 21 parents unchanged.
-- **Tranche 33 planned (F74 transit live proof,
-  not run):**
-  1. **F74 bridge transit re-validation:** with
-     patch 214 deployed, client1 to client2 and
-     reverse over IPv4 and IPv6 and iperf all
-     passing via the WAN (L3-forwarded, not
-     L2-flooded to another bridge member); capture
-     simultaneously including wan-b (no escape, no
-     LAN ARP/NS leak to the other member); record
-     `show ebpf l2`, `ip route show table 1`,
-     forwarding sysctls and observed TTL decrement
-     across the transit hop; SVI echo stays 5/5;
-     retract and re-apply return 200 with traffic
-     restored. VRRP virtual-MAC transit is not
-     covered by patch 214 and is not a pass
-     criterion unless separately decided.
-  2. **MLD report capture retry:** widen the
-     capture window (join, query injection and a
-     delayed-report wait) so an MLD report is
-     captured on the LAN with no WAN escape, or
-     record MLD unproven again; a single delayed
-     report outside the window is not a pass.
-  3. **RA response:** first confirm whether an RA
-     daemon is present in the shape; with that
-     precondition recorded, RS draws an RA response
-     captured on the LAN with no WAN escape, or RA
-     response is recorded unproven again with the
-     precondition stated.
-  4. **Direct-.deb fallback:** run it, or record
-     it not run again; the apt pin route alone does
-     not count as this leg.
-  5. **F75 VLAN:** decision pending -- no
-     re-validation leg until the VLAN implementation
-     decision is taken; record the limitation as-is
-     (tagged local-destination unicast forwarded out
-     the WAN, saved VLAN deviceType deferred) and
-     never claim VLAN support from tagged ARP/NS
-     punt alone. Pass criteria are the numbered
-     items above as written; never claim a leg ran
-     that did not run.
+- **Tranche 33 results (2026-12-26, all legs):**
+  exactly as judged, no upgrades. Leg 1 F74
+  PARTIAL (transit core established live: SVI
+  echo and client1/client2 transit IPv4/IPv6
+  both directions all 5/5, also after
+  retract/re-apply, iperf about 338 Mbit/s IPv4
+  / 296 Mbit/s IPv6 sender SUM, transit
+  L3-forwarded via WAN-A with TTL/hop-limit
+  decrement, no transit-unicast leak to wan-b;
+  but one LAN ARP request and one NS flooded to
+  the other bridge member, so the 'no LAN ARP/NS
+  leak' criterion is unmet; patch 214 datapath
+  effect proven for the transit core); leg 2 MLD
+  PARTIAL/unproven (widened join/query/delayed
+  window, no kernel-generated report captured,
+  crafted report LAN-only as supplement only);
+  leg 3 RA PARTIAL/unproven (no RA daemon
+  present in the shape, RS LAN-captured, no RA
+  response, no WAN escape); leg 4 direct-.deb
+  fallback not run (apt candidate matched the
+  pin, fallback path not exercised, not counted
+  in any pass); leg 5 F75 VLAN recorded
+  limitation only, no re-validation leg; VM
+  cleanup done, configVersion 1129. Mechanism
+  investigation (read-only): the flood copy is
+  assessed, near-conclusively, as post-punt
+  kernel-bridge flooding -- cradle XDP does not
+  flood plain-bridge BUM (pinned disassembly)
+  and TC l2_switch is not reached because the
+  punt TCX_PASS ends the tcx chain; one
+  host-originated BUM non-leak remains
+  unexplained as a possible counter-example.
+  BUM flooding to all members is the switch
+  semantics shared by the VPP bridge domain,
+  cradle L2_MEMBERS and the kernel bridge, so
+  the no-leak criterion cannot be met under
+  switch semantics; member isolation would be a
+  semantics change from the original/VPP form
+  requiring a maintainer decision, still
+  pending. No datapath change was made, F74 is
+  not closed, and ED-02b.1/b.2, ML-01a and
+  ED-02a.4/b.4 closure is not claimed; no parent
+  closes, 21 parents unchanged.
+- **Tranche 34 planned (decision gate first, not
+  run):** pass criteria below are conditional on
+  the maintainer decision in item 1; until it is
+  taken, no leg is claimed passed and the
+  tranche-33 no-leak criterion is neither met
+  nor waived.
+  1. **Maintainer decision gate:** choose (i)
+     accept switch semantics and replace the
+     no-leak criterion with the member-to-member
+     L2 leg in item 2, or (ii) implement member
+     isolation as a semantics change (recorded
+     option: target-aware punt plus kernel
+     bridge port flood suppression, both halves
+     required, with same-shape surfaces and
+     risks designed first). Record the decision
+     before running the legs; do not run an
+     isolation leg against an unimplemented
+     design or claim F74 closed on the decision
+     alone.
+  2. **Member-to-member L2 leg:** place a client
+     in the same LAN subnet behind the wan-b-side
+     member; client1 to that client and reverse:
+     ARP and NS resolution, echo both directions,
+     and unknown-unicast delivery (static ARP to
+     an unknown MAC), captured simultaneously on
+     LAN/br1/wan-b. Under decision (i) this leg,
+     with the tranche-33 transit core, is the F74
+     pass material; under decision (ii) the same
+     shape instead proves isolation (no BUM or
+     unknown-unicast crossing, local delivery and
+     transit unregressed) once implemented.
+  3. **Direct mechanism-proof captures:**
+     `bridge -d link show` (flood/bcast_flood/
+     mcast_flood/isolated/learning values),
+     `bridge fdb show` before/after and
+     `ip -d link br1`; `vtyctl show ebpf stats`
+     before/after BUM injection (cradle flood
+     stat must not rise for punted BUM);
+     `bpftool prog show` run_cnt deltas for the
+     punt and cradle_tc programs (chain-end
+     proof by numbers); host-originated BUM
+     contrast (broadcast ping/arping and ff02::1
+     ping6 from br1, LAN/wan-b simultaneous
+     capture, reproducing or explaining the
+     tranche-33 non-leak); tcpdump on both the
+     host-side p6-wan-b and the peer wan-b;
+     crafted BUM set (DHCP discover, MLD report,
+     RA, IPv4 multicast, tagged ARP/NS) one each,
+     tabulated for wan-b arrival.
+  4. **MLD/RA retry:** MLD report captured on
+     the LAN with no WAN escape in a join/query/
+     delayed window, or recorded unproven again
+     (crafted reports are supplement only); RA
+     only with the daemon precondition stated --
+     if no RA daemon is present, record that and
+     leave RA response unproven, never pass it
+     from RS capture alone.
+  5. **Direct-.deb fallback:** run it, or record
+     it not run again; the apt pin route alone
+     does not count as this leg.
+  6. **F75 VLAN:** decision pending -- no
+     re-validation leg until the VLAN
+     implementation decision is taken; record the
+     limitation as-is (tagged local-destination
+     unicast forwarded out the WAN, saved VLAN
+     deviceType deferred) and never claim VLAN
+     support from tagged ARP/NS punt alone. Pass
+     criteria are the numbered items above as
+     written, conditional on item 1; never claim
+     a leg ran that did not run.
 
 ### P6-09 — Multilink failover and quality re-selection
 
