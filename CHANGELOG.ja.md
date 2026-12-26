@@ -230,6 +230,41 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
   検証のみで、実機の順序／交通証明は次弾です。
   閉じる項目はなく未決親21件不変です。
 
+- **Phase 6 第32弾結果の反映、F75記録、F74
+  transit修正コード実装**（未決事項 ED-02）：
+  判定どおり記録し格上げなし。全脚実行：脚1 F74
+  PARTIAL（SVI echo IPv4／IPv6とも2周5/5でSVI部
+  解消も、bridge transit双方向・iperf全て0/5、
+  LANフレームがWAN経由L3転送でなく別bridge
+  メンバーへL2 flooding）、脚2 A冷状態ND PASS
+  （gateway／client2／逆向きping6・IPv4双方向・
+  WAN gateway全て5/5、WAN-B放出なし、iperf約
+  373／395 Mbit/s sender SUM・単一VM veth、F68
+  冷状態ND解消確認。F68脚のみでcradleプレーン
+  全体・multilink合格ではない）、脚3同型面
+  PARTIAL（ARP・ff02::1／::2応答、broadcast／
+  DHCP／multicastのWAN放出なし、plain DIA全5/5、
+  kernel QoS HTB・撤回後再apply・全5/5、RSはLAN
+  捕捉まででRA応答未証明）、脚4 MLD未証明
+  （join／query窓でreport捕捉できず、脚5で遅延
+  MLDv2 report 1件観測も製品欠陥と判定しない）、
+  脚5 VLAN FAIL制限F75（tagged ARP／NSはpunt
+  成立・応答も、taggedローカル宛unicast echoは
+  puntされずWAN-Aへ転送され0/5）、脚6再起動順序
+  PASS（両順序とも手動applyなし復旧、iperf約
+  456／426 Mbit/s）、脚7撤回残留PASS（VRF・br1・
+  punt／cradle tc・bpffs残留なし）。直接deb
+  未実施、VM cleanup完了configVersion 1106。
+  その後パッチ214でF74 transit修正をコード
+  実装済みです：local_macs mapでSVI MAC宛のみ
+  punt（SVI MACのみruntime収集、routed MAC除外）、
+  VRRP仮想MAC transit未対応、実機未証明で第33弾
+  待ちでありtransit合格は主張しません。F75は
+  制限明記のみ（手動subifアドレスがplanの
+  local_addrs mapに無く、保存VLAN deviceType
+  deferred）で修正未着手、VLAN本実装時判断です。
+  ED-02b.1／b.2・ML-01a・ED-02a.4／b.4閉鎖主張
+  なし、閉じた親はなく未決親21件不変。
 - **Phase 6 第31弾結果の反映、F74記録、Aコード
   実装**（未決事項 ED-02）：判定どおり記録し
   格上げなし。全脚実行：脚1 F71 PASS（cand-off

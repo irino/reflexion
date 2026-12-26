@@ -167,7 +167,7 @@ and DHCP onlink missing, plus an unverified area
 behind F61; no product fix; tunnel non-recursion
 not run); plane switch PARTIAL. Tranche 28
 re-ran F68 and FAILed again; live re-validation
-(tranche 31: leg 1 F71 PASS, cand-off 200 three times, empty shape no fwd VRF residue, routing-only OSPF declaration plus nested reference rendered and applied 200; leg 2 F72 PASS, zebra-rs restart recovered with no manual apply, post-restart running-config measured empty {}, agent-restart tick path also recovered, no loop on the empty shape; leg 3 F73 PARTIAL, br1 addr6 rendered and cold-state ND NA proven but SVI echo and bridge traffic all 0/5 on new F74; leg 4 A prerequisites PARTIAL, predicate contrast re-confirmed (punt4 gateway ping6 5/5 but client2/reverse 0/5, punt5 all 5/5), bpffs prog pin succeeded so the tranche-30 uniform EPERM was not reproduced, cause undetermined and the fd-hold premise unchanged, MLD unproven, VLAN-local-destination unicast unmeasured; direct-.deb not run; VM cleanup done, configVersion 1070; patches 210-212 then implemented the SVI-address document rendering and the A tcx punt component and wiring in code, live-unproven, pending tranche 32); ED-02b.1/b.2 and
+(tranche 32: leg 1 F74 PARTIAL, SVI echo IPv4/IPv6 5/5 in both rounds so the SVI half is resolved, but bridge transit client1 to client2 and reverse and iperf all 0/5, LAN frames L2-flooded to another bridge member instead of L3-forwarded via the WAN; leg 2 A cold-state ND PASS, gateway/client2/reverse ping6, IPv4 both directions and the WAN gateway all 5/5, no WAN-B escape, iperf about 373 Mbit/s IPv4 / 395 Mbit/s IPv6 (sender SUM, single-VM veth), so F68 cold-state ND is resolved; leg 3 same-shape PARTIAL, ARP and ff02::1/ff02::2 answered, no broadcast/DHCP/multicast WAN escape, plain DIA all 5/5, kernel QoS HTB with retract/re-apply all 5/5, RS captured on the LAN but RA response unproven; leg 4 MLD unproven, no report captured in the join/query windows, one delayed MLDv2 report observed during the leg 5 capture, not judged a product defect; leg 5 VLAN FAIL as recorded limitation F75, tagged ARP/NS punted and answered but tagged local-destination unicast echo not punted and forwarded out WAN-A, 0/5; leg 6 restart order PASS, zebra-rs/agent restarts in both orders recovered with no manual apply, iperf about 456/426 Mbit/s; leg 7 retract residue PASS, no VRF/br1/punt-or-cradle tc/bpffs residue; direct-.deb not run; VM cleanup done, configVersion 1106; patch 214 then implemented the F74 transit fix in code -- SVI-MAC destination punt via a local_macs map, SVI MACs only collected at runtime, routed-port MACs excluded, VRRP virtual-MAC transit not covered -- live-unproven, pending tranche 33; F75 is a recorded limitation only, fix not started, decision at VLAN implementation time); ED-02b.1/b.2 and
 ML-01a are not closed, no parent closes, count
 stays 21 parents.
 The DPDK traffic legs and cradle IPv6 remain
@@ -180,7 +180,7 @@ tranche 23, kernel multilink with carrier timed
 failover and kernel IPv6 steering in tranche 24, with
 AF-XDP static-candidate core PASSing in tranche 25
 with cradle cold-state IPv6 (F68) probed
-in tranche 30 (tranche 31: leg 1 F71 PASS, cand-off 200 three times, empty shape no fwd VRF residue, routing-only OSPF declaration plus nested reference rendered and applied 200; leg 2 F72 PASS, zebra-rs restart recovered with no manual apply, post-restart running-config measured empty {}, agent-restart tick path also recovered, no loop on the empty shape; leg 3 F73 PARTIAL, br1 addr6 rendered and cold-state ND NA proven but SVI echo and bridge traffic all 0/5 on new F74; leg 4 A prerequisites PARTIAL, predicate contrast re-confirmed (punt4 gateway ping6 5/5 but client2/reverse 0/5, punt5 all 5/5), bpffs prog pin succeeded so the tranche-30 uniform EPERM was not reproduced, cause undetermined and the fd-hold premise unchanged, MLD unproven, VLAN-local-destination unicast unmeasured; direct-.deb not run; VM cleanup done, configVersion 1070; patches 210-212 then implemented the SVI-address document rendering and the A tcx punt component and wiring in code, live-unproven, pending tranche 32) (open item
+in tranche 30 (tranche 32: leg 1 F74 PARTIAL, SVI echo IPv4/IPv6 5/5 in both rounds so the SVI half is resolved, but bridge transit client1 to client2 and reverse and iperf all 0/5, LAN frames L2-flooded to another bridge member instead of L3-forwarded via the WAN; leg 2 A cold-state ND PASS, gateway/client2/reverse ping6, IPv4 both directions and the WAN gateway all 5/5, no WAN-B escape, iperf about 373 Mbit/s IPv4 / 395 Mbit/s IPv6 (sender SUM, single-VM veth), so F68 cold-state ND is resolved; leg 3 same-shape PARTIAL, ARP and ff02::1/ff02::2 answered, no broadcast/DHCP/multicast WAN escape, plain DIA all 5/5, kernel QoS HTB with retract/re-apply all 5/5, RS captured on the LAN but RA response unproven; leg 4 MLD unproven, no report captured in the join/query windows, one delayed MLDv2 report observed during the leg 5 capture, not judged a product defect; leg 5 VLAN FAIL as recorded limitation F75, tagged ARP/NS punted and answered but tagged local-destination unicast echo not punted and forwarded out WAN-A, 0/5; leg 6 restart order PASS, zebra-rs/agent restarts in both orders recovered with no manual apply, iperf about 456/426 Mbit/s; leg 7 retract residue PASS, no VRF/br1/punt-or-cradle tc/bpffs residue; direct-.deb not run; VM cleanup done, configVersion 1106; patch 214 then implemented the F74 transit fix in code -- SVI-MAC destination punt via a local_macs map, SVI MACs only collected at runtime, routed-port MACs excluded, VRRP virtual-MAC transit not covered -- live-unproven, pending tranche 33; F75 is a recorded limitation only, fix not started, decision at VLAN implementation time) (open item
 ED-02), so no
 data plane is production-verified. The full list of what is open
 is [open-items.md](open-items.md); this document is the
@@ -435,7 +435,7 @@ Three levels, kept separate everywhere in this project:
   PASSed F65/F67 and left F66 PARTIAL (F68), and
   tranche 28 FAILed cold-state ND again (F68
   continued) and exposed F69, live re-validation
-  (tranche 31: leg 1 F71 PASS, cand-off 200 three times, empty shape no fwd VRF residue, routing-only OSPF declaration plus nested reference rendered and applied 200; leg 2 F72 PASS, zebra-rs restart recovered with no manual apply, post-restart running-config measured empty {}, agent-restart tick path also recovered, no loop on the empty shape; leg 3 F73 PARTIAL, br1 addr6 rendered and cold-state ND NA proven but SVI echo and bridge traffic all 0/5 on new F74; leg 4 A prerequisites PARTIAL, predicate contrast re-confirmed (punt4 gateway ping6 5/5 but client2/reverse 0/5, punt5 all 5/5), bpffs prog pin succeeded so the tranche-30 uniform EPERM was not reproduced, cause undetermined and the fd-hold premise unchanged, MLD unproven, VLAN-local-destination unicast unmeasured; direct-.deb not run; VM cleanup done, configVersion 1070; patches 210-212 then implemented the SVI-address document rendering and the A tcx punt component and wiring in code, live-unproven, pending tranche 32); ED-02b.2/ML-01a
+  (tranche 32: leg 1 F74 PARTIAL, SVI echo IPv4/IPv6 5/5 in both rounds so the SVI half is resolved, but bridge transit client1 to client2 and reverse and iperf all 0/5, LAN frames L2-flooded to another bridge member instead of L3-forwarded via the WAN; leg 2 A cold-state ND PASS, gateway/client2/reverse ping6, IPv4 both directions and the WAN gateway all 5/5, no WAN-B escape, iperf about 373 Mbit/s IPv4 / 395 Mbit/s IPv6 (sender SUM, single-VM veth), so F68 cold-state ND is resolved; leg 3 same-shape PARTIAL, ARP and ff02::1/ff02::2 answered, no broadcast/DHCP/multicast WAN escape, plain DIA all 5/5, kernel QoS HTB with retract/re-apply all 5/5, RS captured on the LAN but RA response unproven; leg 4 MLD unproven, no report captured in the join/query windows, one delayed MLDv2 report observed during the leg 5 capture, not judged a product defect; leg 5 VLAN FAIL as recorded limitation F75, tagged ARP/NS punted and answered but tagged local-destination unicast echo not punted and forwarded out WAN-A, 0/5; leg 6 restart order PASS, zebra-rs/agent restarts in both orders recovered with no manual apply, iperf about 456/426 Mbit/s; leg 7 retract residue PASS, no VRF/br1/punt-or-cradle tc/bpffs residue; direct-.deb not run; VM cleanup done, configVersion 1106; patch 214 then implemented the F74 transit fix in code -- SVI-MAC destination punt via a local_macs map, SVI MACs only collected at runtime, routed-port MACs excluded, VRRP virtual-MAC transit not covered -- live-unproven, pending tranche 33; F75 is a recorded limitation only, fix not started, decision at VLAN implementation time); ED-02b.2/ML-01a
   and ED-02b.1 not closed, 21 parents unchanged,
   plus DPDK vfio binding and reboot persistence on virtio NICs
   (link criterion unmet in the lab). This is a VM/veth medium:
@@ -453,7 +453,7 @@ Three levels, kept separate everywhere in this project:
   IPv6 steering static-candidate core PASSed
   tranche 25 (F60), with cradle cold-state IPv6 (F68)
   FAILing again in tranche 28, re-validation
-  (tranche 31: leg 1 F71 PASS, cand-off 200 three times, empty shape no fwd VRF residue, routing-only OSPF declaration plus nested reference rendered and applied 200; leg 2 F72 PASS, zebra-rs restart recovered with no manual apply, post-restart running-config measured empty {}, agent-restart tick path also recovered, no loop on the empty shape; leg 3 F73 PARTIAL, br1 addr6 rendered and cold-state ND NA proven but SVI echo and bridge traffic all 0/5 on new F74; leg 4 A prerequisites PARTIAL, predicate contrast re-confirmed (punt4 gateway ping6 5/5 but client2/reverse 0/5, punt5 all 5/5), bpffs prog pin succeeded so the tranche-30 uniform EPERM was not reproduced, cause undetermined and the fd-hold premise unchanged, MLD unproven, VLAN-local-destination unicast unmeasured; direct-.deb not run; VM cleanup done, configVersion 1070; patches 210-212 then implemented the SVI-address document rendering and the A tcx punt component and wiring in code, live-unproven, pending tranche 32));
+  (tranche 32: leg 1 F74 PARTIAL, SVI echo IPv4/IPv6 5/5 in both rounds so the SVI half is resolved, but bridge transit client1 to client2 and reverse and iperf all 0/5, LAN frames L2-flooded to another bridge member instead of L3-forwarded via the WAN; leg 2 A cold-state ND PASS, gateway/client2/reverse ping6, IPv4 both directions and the WAN gateway all 5/5, no WAN-B escape, iperf about 373 Mbit/s IPv4 / 395 Mbit/s IPv6 (sender SUM, single-VM veth), so F68 cold-state ND is resolved; leg 3 same-shape PARTIAL, ARP and ff02::1/ff02::2 answered, no broadcast/DHCP/multicast WAN escape, plain DIA all 5/5, kernel QoS HTB with retract/re-apply all 5/5, RS captured on the LAN but RA response unproven; leg 4 MLD unproven, no report captured in the join/query windows, one delayed MLDv2 report observed during the leg 5 capture, not judged a product defect; leg 5 VLAN FAIL as recorded limitation F75, tagged ARP/NS punted and answered but tagged local-destination unicast echo not punted and forwarded out WAN-A, 0/5; leg 6 restart order PASS, zebra-rs/agent restarts in both orders recovered with no manual apply, iperf about 456/426 Mbit/s; leg 7 retract residue PASS, no VRF/br1/punt-or-cradle tc/bpffs residue; direct-.deb not run; VM cleanup done, configVersion 1106; patch 214 then implemented the F74 transit fix in code -- SVI-MAC destination punt via a local_macs map, SVI MACs only collected at runtime, routed-port MACs excluded, VRRP virtual-MAC transit not covered -- live-unproven, pending tranche 33; F75 is a recorded limitation only, fix not started, decision at VLAN implementation time));
   VPP-to-VPP
   certificate negotiation and full certificate
   redistribution proof (the ED-02a.1 multi-VM remainder;
@@ -494,7 +494,7 @@ listed here but open there is process or proposal bookkeeping.
   matters most.
 - **WAN default-route candidates: static core
   live-verified, actuation remainder pending**
-  (F60/F61-F74, tranches 25-31): gateway/
+  (F60/F61-F75, tranches 25-32): gateway/
   gateway6, DHCP/RA/NetworkManager-learned and operator
   defaults compete by metric in the forwarding FIB only;
   the host management default is never taken. Cradle
@@ -572,6 +572,53 @@ listed here but open there is process or proposal bookkeeping.
   live-unproven, pending tranche 32. ED-02b.1/b.2,
   ML-01a and ED-02a.4/b.4 closure is not claimed;
   21 parents unchanged.
+  Tranche 32 (all legs, exactly as judged): leg 1
+  F74 PARTIAL (SVI echo IPv4/IPv6 5/5 in both
+  rounds, SVI half resolved; bridge transit
+  client1 to client2 and reverse and iperf all
+  0/5, LAN frames L2-flooded to another bridge
+  member instead of L3-forwarded via the WAN, LAN
+  ARP/NS also leaking to that member), leg 2 A
+  cold-state ND PASS (gateway/client2/reverse
+  ping6, IPv4 both directions and the WAN gateway
+  all 5/5, no WAN-B escape, iperf about 373 Mbit/s
+  IPv4 / 395 Mbit/s IPv6 sender SUM on single-VM
+  veth; F68 cold-state ND resolved -- this is the
+  F68 leg only, not a cradle-plane or multilink
+  pass), leg 3 same-shape PARTIAL (ARP and
+  ff02::1/ff02::2 answered, no broadcast/DHCP/
+  multicast WAN escape, plain DIA all 5/5, kernel
+  QoS HTB with retract/re-apply all 5/5, RS
+  captured on the LAN but RA response unproven;
+  broadcast ping and 224.0.0.1 drew no answer with
+  no responder present, outside the judgement),
+  leg 4 MLD unproven (no report captured in the
+  join/query windows; one delayed MLDv2 report
+  observed during the leg 5 capture, not judged a
+  product defect and not an MLD pass), leg 5 VLAN
+  FAIL as recorded limitation F75 (tagged ARP/NS
+  punted and answered, tagged local-destination
+  unicast echo not punted and forwarded out WAN-A,
+  0/5), leg 6 restart order PASS (zebra-rs/agent
+  restarts in both orders recovered with no manual
+  apply, iperf about 456/426 Mbit/s), leg 7
+  retract residue PASS (no VRF/br1/punt-or-cradle
+  tc/bpffs residue); direct-.deb fallback not run;
+  VM cleanup done, configVersion 1106. Patch 214
+  then implemented the F74 transit fix in code:
+  SVI-MAC destination punt via a local_macs map,
+  SVI MACs only collected at runtime, routed-port
+  MACs excluded so WAN transit keeps cradle's L3
+  stage; VRRP virtual-MAC transit is not covered.
+  Live-unproven, pending tranche 33. F75 is a
+  recorded limitation only: the manually addressed
+  subinterface is absent from the plan local_addrs
+  map so the predicate does not pick up its
+  unicast, the saved VLAN deviceType stays
+  deferred, the fix is not started and the decision
+  belongs to VLAN implementation time. ED-02b.1/
+  b.2, ML-01a and ED-02a.4/b.4 closure is not
+  claimed; no parent closes, 21 parents unchanged.
   The direct-.deb fallback was not run. On zebra-rs,
   BGP redistribution renders `connected`, so kernel
   routes are not

@@ -669,31 +669,70 @@ Docker の状態を採取し、`SHA256SUMS` で封をして tar 化します。
   部品・配線をコード実装済み、実機未証明です。
   ED-02b.1／b.2・ML-01a・ED-02a.4／b.4閉鎖
   主張なし、閉じた親はなく未決親21件不変。
-- **第32弾予定（F74／A実機証明、未実施）：**
-  1. **F74 SVI交通：** 冷状態echoがSVI宛IPv4・
-     IPv6とも成立し、client1⇔client2双方向と
-     iperfも成立すること。wan-b含む同時
-     キャプチャで放出なしを確認し、cradle dump
-     l2／bridge fdbを記録。撤回・再applyが200で
-     交通復旧すること。
-  2. **A冷状態ND全形状：** 冷状態ping6が
-     gateway宛・client2宛・逆向きとも成立し、
-     WAN放出なし。
-  3. **同型面：** ARP／DHCP／RA／MLD／plain DIA
-     が成立し、kernel QoS同型面もPASS維持。
-  4. **MLD捕捉：** MLD reportを捕捉すること
-     （できなければ未証明と再度記録）。
-  5. **VLANローカル宛unicast：** VLAN形状で
-     実測すること（できなければ未実測と記録）。
-  6. **再起動順序：** zebra-rs／agent再起動を
-     両順序で手動applyなし復旧し、各再起動後に
-     bpftoolでpuntがcradle_tcより前のtcx順序で
-     あること。
-  7. **撤回残留・直接deb：** 撤回後にpunt link・
-     VRF・bridge残留なし。直接debフォール
-     バックは実走するか未実施と再度記録する
-     こと。合格条件は上記番号項目のとおりで、
-     実施していない脚を実施したと主張しない。
+- **第32弾結果（2026-12-26、全脚）：**
+  判定どおり格上げなしで記録します。脚1 F74
+  PARTIAL（SVI echo IPv4／IPv6とも2周5/5でSVI部
+  解消も、bridge transit client1⇔client2双方向・
+  iperfは全て0/5、LANフレームがWAN経由L3転送で
+  なく別bridgeメンバーへL2 flooding、LAN ARP／NS
+  も同メンバーへ漏れ）、脚2 A冷状態ND PASS
+  （gateway／client2／逆向きping6・IPv4双方向・
+  WAN gateway全て5/5、WAN-B放出なし、iperf IPv4
+  約373／IPv6約395 Mbit/s sender SUM・単一VM
+  veth、F68冷状態ND解消確認。F68脚のみ）、脚3
+  同型面PARTIAL（ARP・ff02::1／::2応答、
+  broadcast／DHCP／multicastのWAN放出なし、plain
+  DIA全5/5、kernel QoS HTB・撤回後再apply・全5/5、
+  RSはLAN捕捉まででRA応答未証明。broadcast ping・
+  224.0.0.1応答なしは応答者不在で判定材料外）、
+  脚4 MLD未証明（join／query窓でreport捕捉できず、
+  脚5捕捉で遅延MLDv2 report 1件観測も製品欠陥と
+  判定しない）、脚5 VLAN FAIL制限F75（tagged
+  ARP／NSはpunt成立・応答も、taggedローカル宛
+  unicast echoはpuntされずWAN-Aへ転送され0/5）、
+  脚6再起動順序PASS（zebra-rs／agent両順序とも
+  手動applyなし復旧、iperf約456／426 Mbit/s）、
+  脚7撤回残留PASS（VRF・br1・punt／cradle tc・
+  bpffs残留なし）。直接deb未実施、VM cleanup完了
+  configVersion 1106。その後パッチ214でF74
+  transit修正をコード実装済みです（SVI MAC宛punt、
+  local_macs map、SVI MACのみruntime収集、routed
+  MAC除外、VRRP仮想MAC transit未対応）、実機
+  未証明。F75は制限明記のみで修正未着手です。
+  ED-02b.1／b.2・ML-01a・ED-02a.4／b.4閉鎖主張
+  なし、閉じた親はなく未決親21件不変。
+- **第33弾予定（F74 transit実機証明、未実施）：**
+  1. **F74 bridge transit再検証：** パッチ214配備
+     後、client1⇔client2双方向がIPv4・IPv6とも
+     WAN経由L3転送で成立し（別bridgeメンバーへの
+     L2 floodingでないこと）、iperfも成立すること。
+     wan-b含む同時キャプチャで放出なし・LAN ARP／
+     NSの他メンバー漏れなしを確認し、`show ebpf
+     l2`、`ip route show table 1`、転送sysctl、
+     transit hopでのTTL減算を記録。SVI echoは5/5
+     維持、撤回・再applyが200で交通復旧すること。
+     VRRP仮想MAC transitはパッチ214未対応で、別途
+     判断がない限り合格条件に含めない。
+  2. **MLD report捕捉再試行：** 捕捉窓を広げ
+     （join・query注入・遅延report待ち）、MLD
+     reportをLANで捕捉しWAN放出なしを確認する
+     こと（できなければ未証明と再度記録。窓外の
+     遅延report 1件は合格にしない）。
+  3. **RA応答：** まず形状内にRA daemonが存在
+     するか前提確認し、その前提を記録したうえで
+     RSに対してRA応答がLANで捕捉されWAN放出なし
+     であること（できなければ前提を明示して未証明
+     と再度記録）。
+  4. **直接debフォールバック：** 実走するか未実施
+     と再度記録すること。aptピン経路のみではこの脚
+     に数えない。
+  5. **F75 VLAN：** 判断待ち——VLAN本実装判断が
+     決まるまで再検証脚に置かず、制限をそのまま
+     記録する（taggedローカル宛unicastのWAN転送、
+     保存VLAN deviceType deferred）。tagged ARP／
+     NSのpunt成立をもってVLAN対応済みにしない。
+     合格条件は上記番号項目のとおりで、実施して
+     いない脚を実施したと主張しない。
 
 ### P6-09 — multilink フェイルオーバと品質再選択
 

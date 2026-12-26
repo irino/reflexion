@@ -811,32 +811,85 @@ Recording rules:
   and wiring in code, live-unproven. ED-02b.1/b.2,
   ML-01a and ED-02a.4/b.4 closure is not claimed;
   no parent closes, 21 parents unchanged.
-- **Tranche 32 planned (F74/A live proof, not
-  run):**
-  1. **F74 SVI traffic:** cold-state echo to the
-     SVI over IPv4 and IPv6, client1 to client2
-     and reverse, and iperf, all passing; capture
-     simultaneously including wan-b (no escape);
-     record cradle dump l2 / bridge fdb; retract
-     and re-apply return 200 with traffic restored.
-  2. **A cold-state ND, all shapes:** cold-state
-     ping6 to the gateway, to client2 and in the
-     reverse direction all pass with no WAN escape.
-  3. **Same-shape surfaces:** ARP, DHCP, RA, MLD
-     and plain DIA behave, and the kernel QoS
-     same-shape surface still passes.
-  4. **MLD capture:** an MLD report is captured
-     (or recorded unproven again).
-  5. **VLAN-local-destination unicast:** measured
-     on a VLAN shape, or recorded unmeasured.
-  6. **Restart order:** zebra-rs and agent
-     restarts in both orders recover with no
-     manual apply; bpftool shows the punt ahead of
-     cradle_tc in tcx order after each restart.
-  7. **Retract residue and direct-.deb:** retract
-     leaves no punt link, VRF or bridge residue;
-     run the direct-.deb fallback or record it not
-     run again. Pass criteria are the numbered
+- **Tranche 32 results (2026-12-26, all legs):**
+  exactly as judged, no upgrades. Leg 1 F74
+  PARTIAL (SVI echo IPv4/IPv6 5/5 in both rounds,
+  SVI half resolved; bridge transit client1 to
+  client2 and reverse and iperf all 0/5, LAN
+  frames L2-flooded to another bridge member
+  instead of L3-forwarded via the WAN, LAN ARP/NS
+  also leaking to that member); leg 2 A cold-state
+  ND PASS (gateway/client2/reverse ping6, IPv4
+  both directions and the WAN gateway all 5/5, no
+  WAN-B escape, iperf about 373 Mbit/s IPv4 / 395
+  Mbit/s IPv6 sender SUM on single-VM veth; F68
+  cold-state ND resolved, the F68 leg only); leg 3
+  same-shape PARTIAL (ARP and ff02::1/ff02::2
+  answered, no broadcast/DHCP/multicast WAN
+  escape, plain DIA all 5/5, kernel QoS HTB with
+  retract/re-apply all 5/5, RS captured on the LAN
+  but RA response unproven; broadcast ping and
+  224.0.0.1 no answer with no responder present,
+  outside the judgement); leg 4 MLD unproven (no
+  report captured in the join/query windows; one
+  delayed MLDv2 report observed during the leg 5
+  capture, not judged a product defect); leg 5
+  VLAN FAIL as recorded limitation F75 (tagged
+  ARP/NS punted and answered, tagged
+  local-destination unicast echo not punted and
+  forwarded out WAN-A, 0/5); leg 6 restart order
+  PASS (zebra-rs/agent restarts in both orders
+  recovered with no manual apply, iperf about
+  456/426 Mbit/s); leg 7 retract residue PASS (no
+  VRF/br1/punt-or-cradle tc/bpffs residue);
+  direct-.deb fallback not run; VM cleanup done,
+  configVersion 1106. Patch 214 then implemented
+  the F74 transit fix in code (SVI-MAC destination
+  punt via a local_macs map, SVI MACs only
+  collected at runtime, routed-port MACs excluded,
+  VRRP virtual-MAC transit not covered),
+  live-unproven. F75 is a recorded limitation
+  only, fix not started. ED-02b.1/b.2, ML-01a and
+  ED-02a.4/b.4 closure is not claimed; no parent
+  closes, 21 parents unchanged.
+- **Tranche 33 planned (F74 transit live proof,
+  not run):**
+  1. **F74 bridge transit re-validation:** with
+     patch 214 deployed, client1 to client2 and
+     reverse over IPv4 and IPv6 and iperf all
+     passing via the WAN (L3-forwarded, not
+     L2-flooded to another bridge member); capture
+     simultaneously including wan-b (no escape, no
+     LAN ARP/NS leak to the other member); record
+     `show ebpf l2`, `ip route show table 1`,
+     forwarding sysctls and observed TTL decrement
+     across the transit hop; SVI echo stays 5/5;
+     retract and re-apply return 200 with traffic
+     restored. VRRP virtual-MAC transit is not
+     covered by patch 214 and is not a pass
+     criterion unless separately decided.
+  2. **MLD report capture retry:** widen the
+     capture window (join, query injection and a
+     delayed-report wait) so an MLD report is
+     captured on the LAN with no WAN escape, or
+     record MLD unproven again; a single delayed
+     report outside the window is not a pass.
+  3. **RA response:** first confirm whether an RA
+     daemon is present in the shape; with that
+     precondition recorded, RS draws an RA response
+     captured on the LAN with no WAN escape, or RA
+     response is recorded unproven again with the
+     precondition stated.
+  4. **Direct-.deb fallback:** run it, or record
+     it not run again; the apt pin route alone does
+     not count as this leg.
+  5. **F75 VLAN:** decision pending -- no
+     re-validation leg until the VLAN implementation
+     decision is taken; record the limitation as-is
+     (tagged local-destination unicast forwarded out
+     the WAN, saved VLAN deviceType deferred) and
+     never claim VLAN support from tagged ARP/NS
+     punt alone. Pass criteria are the numbered
      items above as written; never claim a leg ran
      that did not run.
 

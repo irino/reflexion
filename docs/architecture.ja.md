@@ -217,7 +217,7 @@ smart sync + full sync フォールバック — は
   継続で FAILしました。tc flower punt は cradle
   の tcx ingress attach の後ろにあり NS に届き
   ません——一致条件ではなく順序の問題で、
-  bpftool により第29弾で確定しました（第31弾：脚1 F71 PASS、cand-off 3回とも200、空形状でfwd VRF残留なし、routing単独OSPFで宣言＋ネスト参照描画・apply200。脚2 F72 PASS、zebra-rs再起動が手動applyなしで復旧、再起動後running-config空{}を実測確定、agent再起動tick経路も復旧、空形状でループなし。脚3 F73 PARTIAL、br1 addr6描画・冷状態ND NA成立もSVI echo・bridge交通は全て0/5で新規F74。脚4 A前提PARTIAL、predicate対照再確認（punt4はgateway宛ping6 5/5もclient2宛・逆向き0/5、punt5は全て5/5）、bpffs prog pin成功で第30弾の一律EPERM再現せず原因未確定・fd保持前提不変、MLD未証明、VLANローカル宛unicast未実測。直接deb未実施、VM cleanup完了configVersion 1070。その後パッチ210〜212でSVIアドレスdoc描画とA tcx punt部品・配線をコード実装済み、実機未証明で第32弾待ち））。
+  bpftool により第29弾で確定しました（第32弾：脚1 F74 PARTIAL、SVI echo IPv4／IPv6とも2周5/5でSVI部は解消も、bridge transit client1⇔client2双方向・iperfは全て0/5で、LANフレームがWAN経由L3転送でなく別bridgeメンバーへL2 flooding。脚2 A冷状態ND PASS、gateway／client2／逆向きping6・IPv4双方向・WAN gateway全て5/5、WAN-B放出なし、iperf IPv4約373／IPv6約395 Mbit/s（sender SUM、単一VM veth）でF68冷状態ND解消確認。脚3同型面PARTIAL、ARP・ff02::1／::2応答、broadcast／DHCP／multicastのWAN放出なし、plain DIA全5/5、kernel QoS HTB・撤回後再apply・全5/5、RSはLAN捕捉まででRA応答未証明。脚4 MLD未証明、join／query窓でreport捕捉できず、脚5捕捉で遅延MLDv2 report 1件観測も製品欠陥と判定しない。脚5 VLAN FAIL制限F75、tagged ARP／NSはpunt成立・応答も、taggedローカル宛unicast echoはpuntされずWAN-Aへ転送され0/5。脚6再起動順序PASS、zebra-rs／agent両順序とも手動applyなし復旧、iperf約456／426 Mbit/s。脚7撤回残留PASS、VRF・br1・punt／cradle tc・bpffs残留なし。直接deb未実施、VM cleanup完了configVersion 1106。その後パッチ214でF74 transit修正をコード実装済み——SVI MAC宛punt（local_macs map、SVI MACのみruntime収集、routed MAC除外）、VRRP仮想MAC transit未対応——実機未証明で第33弾待ち。F75は制限明記のみで修正未着手、VLAN本実装時判断））。
 - **未知の動詞は変換全体を失敗させる。** 設定の半分を黙って
   適用する方が、何も適用しないより悪い。
 

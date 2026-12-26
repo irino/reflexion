@@ -3257,13 +3257,23 @@ closes, count stays 21 parents.
   link-pin/adopt path); the fd-hold plus ordered
   re-attach premise is unchanged. MLD remains
   unproven (join ran, zero captures) and
-  VLAN-local-destination unicast is unmeasured
-  (no VLAN link in the shape). A is now
+  VLAN-local-destination unicast was then
+  unmeasured (no VLAN link in the shape). A was
   implemented in code in patches 210-212 (SVI-
   address document rendering; the eBPF punt
   component with aya loader and licensing
   recorded; wiring with flower rendering
-  removed), live-unproven, pending tranche 32.
+  removed), and tranche 32 leg 2 PASSed its
+  cold-state ND core live: gateway/client2/reverse
+  ping6, IPv4 both directions and the WAN gateway
+  all 5/5, no WAN-B escape, iperf about 373 Mbit/s
+  IPv4 / 395 Mbit/s IPv6 (sender SUM, single-VM
+  veth), so F68 cold-state ND is resolved. That
+  pass is the F68 leg only, not a cradle-plane or
+  multilink (ED-02b.4) pass. MLD capture and RA
+  response stay unproven (tranche 32 legs 3-4),
+  and VLAN-local-destination unicast is split off
+  as finding F75 below.
 - Tranche 31 (2026-12-26) ran all legs exactly
   as judged, no upgrades: leg 1 F71 PASS
   (cand-off 200 three times, empty shape no fwd
@@ -3286,18 +3296,94 @@ closes, count stays 21 parents.
   ED-02b.1/b.2, ML-01a and ED-02a.4/b.4 closure
   is not claimed; no parent closes, 21 parents
   unchanged.
-- Finding F74 (tranche 31): the bridge SVI
-  answers ND but SVI-destination echo (IPv4 and
-  IPv6) and bridge-crossing traffic are all 0/5,
-  with or without the punt5 probe. The mechanism
-  is established by the evidence: at member
-  ingress the L2 stage consumes SVI-destination
+- Tranche 32 (2026-12-26) ran all legs exactly
+  as judged, no upgrades: leg 1 F74 PARTIAL (SVI
+  echo IPv4/IPv6 5/5 in both rounds, the SVI half
+  resolved; bridge transit client1 to client2 and
+  reverse and iperf all 0/5, LAN frames L2-flooded
+  to another bridge member instead of L3-forwarded
+  via the WAN, LAN ARP/NS also leaking to that
+  member); leg 2 A cold-state ND PASS (gateway/
+  client2/reverse ping6, IPv4 both directions and
+  the WAN gateway all 5/5, no WAN-B escape, iperf
+  about 373 Mbit/s IPv4 / 395 Mbit/s IPv6 sender
+  SUM on single-VM veth; F68 cold-state ND
+  resolved, the F68 leg only); leg 3 same-shape
+  PARTIAL (ARP and ff02::1/ff02::2 answered, no
+  broadcast/DHCP/multicast WAN escape, plain DIA
+  all 5/5, kernel QoS HTB with retract/re-apply
+  all 5/5 and no tc teardown recurrence, RS
+  captured on the LAN but RA response unproven --
+  no RA daemon appears present; broadcast ping
+  and 224.0.0.1 drew no answer with no responder
+  present, outside the judgement); leg 4 MLD
+  unproven (join and query injection captured no
+  report, the client itself emitted no unsolicited
+  report in the window; one delayed MLDv2 report
+  was observed during the leg 5 capture -- a
+  capture-window mismatch, not judged a product
+  defect and not an MLD pass); leg 5 VLAN FAIL as
+  recorded limitation F75 (tagged ARP/NS punted
+  and answered, tagged local-destination unicast
+  echo not punted and forwarded out WAN-A, 0/5);
+  leg 6 restart order PASS (zebra-rs/agent
+  restarts in both orders recovered with no manual
+  apply, watchdog full sync, all ping 5/5, iperf
+  about 456 Mbit/s IPv4 / 426 Mbit/s IPv6); leg 7
+  retract residue PASS (bridge/DIA retract left no
+  VRF, br1, punt-or-cradle tc or bpffs residue,
+  re-apply traffic passed); direct-.deb fallback
+  not run (apt pin route only, not counted in any
+  pass); VM cleanup done, configVersion 1106.
+  ED-02b.1/b.2, ML-01a and ED-02a.4/b.4 closure
+  is not claimed; no parent closes, 21 parents
+  unchanged.
+- Finding F74 (tranche 31, narrowed tranche 32):
+  the bridge SVI answered ND but SVI-destination
+  echo and bridge-crossing traffic were all 0/5;
+  member ingress L2 consumed SVI-destination
   unicast/ARP before local delivery. Patch 210
-  renders the SVI addresses into the zebra-rs
-  document and the A local-address punt in
-  patches 211-212 addresses the consumption, but
-  the datapath effect is live-unproven and
-  pending tranche 32; no traffic pass is claimed.
+  (SVI addresses into the zebra-rs document) and
+  the A local-address punt in patches 211-212
+  resolved the SVI half live in tranche 32 (echo
+  IPv4/IPv6 5/5), but bridge transit stayed 0/5 in
+  both directions with iperf 0: LAN frames were
+  L2-flooded to another bridge member instead of
+  L3-forwarded via the WAN. The transit mechanism
+  is narrowed to bridge-port ingress L3 transit
+  being absorbed by cradle L2 forwarding and never
+  rising to the SVI/FIB path; F74 stays PARTIAL
+  and is not closed (the F73 rendering half stays
+  PARTIAL as recorded, the transit half is counted
+  here only, no double count). Patch 214 then
+  implemented the transit fix in code: a local_macs
+  map in reflexion_punt punts destination-MAC
+  frames for bridge SVI MACs only, collected at
+  converge time from the plan's svi_interfaces;
+  routed-port MACs stay out so WAN transit keeps
+  cradle's L3 stage, and kernel bridge local
+  delivery plus fwd-VRF forwarding then carry
+  transit. VRRP virtual-MAC transit is not
+  covered. The datapath effect is live-unproven
+  and pending tranche 33; no transit pass is
+  claimed.
+- Finding F75 (tranche 32, recorded limitation):
+  VLAN-tagged local-destination unicast is not
+  punted. On a manual VLAN 100 shape, tagged
+  ARP/NS were punted and answered (the broadcast/
+  multicast predicate holds tagged), but tagged
+  unicast echo to the subinterface addresses was
+  0/5: the echo request was forwarded out WAN-A
+  still tagged. The mechanism is that the manually
+  addressed subinterface is absent from the plan
+  local_addrs map, so the predicate does not pick
+  up its unicast. The saved VLAN deviceType stays
+  deferred, so this is a limitation of the current
+  shape recorded as-is: the fix is not started, no
+  VLAN support is claimed, and the decision belongs
+  to VLAN implementation time. This is distinct
+  from the older VLAN-tagged-interface QoS
+  classify-window limitation (F34 family).
 - Carrier-down failover implemented in code
   (patches 172-173, maintainer decision 2026-12-23
   option (a), the host-carrier feed): the agent

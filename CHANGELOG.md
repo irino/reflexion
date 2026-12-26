@@ -234,6 +234,48 @@ this state and `docs/open-items.md` for everything still open.
   proof is the next tranche's and no item closes
   (open parents stay 21).
 
+- **Phase 6 tranche 32 results reflected; F75
+  recorded, F74 transit fix in code** (open item
+  ED-02): recorded exactly as judged, no
+  upgrades. All legs ran: leg 1 F74 PARTIAL (SVI
+  echo IPv4/IPv6 5/5 in both rounds, SVI half
+  resolved; bridge transit both directions and
+  iperf all 0/5, LAN frames L2-flooded to another
+  bridge member instead of L3-forwarded via the
+  WAN); leg 2 A cold-state ND PASS (gateway/
+  client2/reverse ping6, IPv4 both directions and
+  the WAN gateway all 5/5, no WAN-B escape, iperf
+  about 373/395 Mbit/s sender SUM on single-VM
+  veth; F68 cold-state ND resolved, the F68 leg
+  only, not a cradle-plane or multilink pass);
+  leg 3 same-shape PARTIAL (ARP and ff02::1/ff02::2
+  answered, no broadcast/DHCP/multicast WAN
+  escape, plain DIA all 5/5, kernel QoS HTB with
+  retract/re-apply all 5/5, RS captured on the LAN
+  but RA response unproven); leg 4 MLD unproven
+  (no report in the join/query capture windows;
+  one delayed MLDv2 report observed during leg 5,
+  not judged a product defect); leg 5 VLAN FAIL as
+  recorded limitation F75 (tagged ARP/NS punted
+  and answered, tagged local-destination unicast
+  echo not punted and forwarded out WAN-A, 0/5);
+  leg 6 restart order PASS (both orders, no manual
+  apply, iperf about 456/426 Mbit/s); leg 7 retract
+  residue PASS (no VRF/br1/punt-or-cradle tc/bpffs
+  residue); direct-.deb fallback not run; VM
+  cleanup done, configVersion 1106. Patch 214 then
+  implemented the F74 transit fix in code: SVI-MAC
+  destination punt via a local_macs map, SVI MACs
+  only collected at runtime, routed-port MACs
+  excluded, VRRP virtual-MAC transit not covered;
+  live-unproven, pending tranche 33, so no transit
+  pass is claimed. F75 is a recorded limitation
+  only (manually addressed subinterface absent from
+  the plan local_addrs map, saved VLAN deviceType
+  deferred), fix not started, decision at VLAN
+  implementation time. ED-02b.1/b.2, ML-01a and
+  ED-02a.4/b.4 closure is not claimed; no parent
+  closes, 21 parents unchanged.
 - **Phase 6 tranche 31 results reflected; F74
   recorded, A implemented in code** (open item
   ED-02): recorded exactly as judged, no
