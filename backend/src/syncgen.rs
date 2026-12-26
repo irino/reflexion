@@ -387,6 +387,21 @@ fn valid_cidr(c: &str) -> bool {
     }
 }
 
+/// The canonical form of an IPv6 CIDR (`addr/prefix` with
+/// the address in compressed spelling), or `None` when the
+/// text is not a valid IPv6 CIDR. Bridge-group addr6
+/// comparison and emission go through this so two stored
+/// spellings of one address are one bridge address (F73).
+fn canonical_ipv6_cidr(text: &str) -> Option<String> {
+    let (addr, prefix) = text.split_once('/')?;
+    let addr: std::net::Ipv6Addr = addr.parse().ok()?;
+    let prefix: u8 = prefix.parse().ok()?;
+    if prefix > 128 {
+        return None;
+    }
+    Some(format!("{addr}/{prefix}"))
+}
+
 /// The stored `gateway6` extension (F57, maintainer decision
 /// 2026-12-24, option A): an optional IPv6 next hop on a WAN
 /// interface, beside the original's single `gateway`. The
@@ -665,26 +680,83 @@ impl Ctx {
             .collect();
 
         // add-switch: assigned LAN interfaces sharing one IPv4
-        // CIDR form a bridge group (fork getBridges).
+        // CIDR form a bridge group (fork getBridges). The
+        // bridge identity is dual-stack (finding F73): the
+        // members' shared IPv6 CIDR crosses the boundary as
+        // the add-switch `addr6`, so the agent can program it
+        // on the bridge (BVI / br<N>) instead of dropping it
+        // at the member ports. A group whose members disagree
+        // on addr6, or where only some carry one, has no
+        // single bridge address to render and fails
+        // generation by name; a group with no addr6 at all
+        // generates exactly the pre-F73 request.
         let mut bridge_addr: BTreeMap<String, String> = BTreeMap::new();
         {
-            let mut by_addr: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            let mut by_addr: BTreeMap<String, Vec<(String, Option<String>)>> = BTreeMap::new();
             for iface in &assigned {
                 if s(iface, "type").as_deref() == Some("LAN") {
                     if let (Some(dev), Some(addr)) = (
                         s(iface, "devId"),
                         cidr_of(iface, "addr", "IPv4", "IPv4Mask"),
                     ) {
-                        by_addr.entry(addr).or_default().push(dev);
+                        let addr6 = match cidr_of(iface, "addr6", "IPv6", "IPv6Mask") {
+                            Some(raw) => Some(canonical_ipv6_cidr(&raw).ok_or_else(|| {
+                                format!("apply: interface {dev} addr6 {raw} is not a valid CIDR")
+                            })?),
+                            None => None,
+                        };
+                        by_addr.entry(addr).or_default().push((dev, addr6));
                     }
                 }
             }
-            for (addr, devs) in by_addr {
-                if devs.len() > 1 {
-                    for dev in devs {
+            for (addr, members) in by_addr {
+                if members.len() > 1 {
+                    let mut distinct: Vec<&str> = Vec::new();
+                    for (_, addr6) in &members {
+                        if let Some(addr6) = addr6 {
+                            if !distinct.contains(&addr6.as_str()) {
+                                distinct.push(addr6.as_str());
+                            }
+                        }
+                    }
+                    if distinct.len() > 1 {
+                        let named: Vec<String> = members
+                            .iter()
+                            .map(|(dev, addr6)| {
+                                format!("{dev}={}", addr6.as_deref().unwrap_or("none"))
+                            })
+                            .collect();
+                        return Err(format!(
+                            "apply: bridge group {addr} members disagree on addr6 ({}); \
+                             a bridge carries one IPv6 address",
+                            named.join(", ")
+                        ));
+                    }
+                    let addr6 = match (distinct.first(), members.iter().all(|(_, a)| a.is_some())) {
+                        (Some(addr6), true) => Some((*addr6).to_string()),
+                        (Some(_), false) => {
+                            let named: Vec<String> = members
+                                .iter()
+                                .map(|(dev, addr6)| {
+                                    format!("{dev}={}", addr6.as_deref().unwrap_or("none"))
+                                })
+                                .collect();
+                            return Err(format!(
+                                "apply: bridge group {addr} members carry addr6 only \
+                                 in part ({}); a bridge carries one IPv6 address or none",
+                                named.join(", ")
+                            ));
+                        }
+                        _ => None,
+                    };
+                    for (dev, _) in members {
                         bridge_addr.insert(dev, addr.clone());
                     }
-                    requests.push(request("add-switch", json!({"addr": addr})));
+                    let params = match addr6 {
+                        Some(addr6) => json!({"addr": addr, "addr6": addr6}),
+                        None => json!({"addr": addr}),
+                    };
+                    requests.push(request("add-switch", params));
                 }
             }
         }
@@ -2716,6 +2788,79 @@ mod tests {
         let err = generate(&store, &device).await.err().unwrap();
         assert!(err.contains("gateway6"), "{err}");
         assert!(err.contains("addr6"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn bridge_group_addr6_crosses_the_add_switch_boundary() {
+        // F73: the seeded LAN (192.168.50.1/24,
+        // fd00:50::1/64) plus a second LAN sharing the
+        // IPv4 CIDR forms a bridge group; the shared
+        // addr6 rides add-switch so the agent programs
+        // it on the bridge. Disagreement or a partial
+        // addr6 fails generation by name; no addr6
+        // generates the pre-F73 request unchanged.
+        let second_lan = |addr6: Option<&str>| {
+            let mut iface = json!({
+                "_id": "if-lan-b", "devId": "pci:0000:00:0a.00", "name": "enp0s10",
+                "type": "LAN", "isAssigned": true, "IPv4": "192.168.50.1",
+                "IPv4Mask": "24", "deviceType": "dpdk", "mtu": 1500,
+            });
+            if let Some(addr6) = addr6 {
+                iface["addr6"] = json!(addr6);
+            }
+            iface
+        };
+
+        // Shared addr6 (the second member in expanded
+        // spelling): one canonical bridge addr6.
+        let (store, mut device) = seeded_store().await;
+        device.payload["interfaces"]
+            .as_array_mut()
+            .unwrap()
+            .push(second_lan(Some(
+                "fd00:0050:0000:0000:0000:0000:0000:0001/64",
+            )));
+        let generated = generate(&store, &device).await.unwrap();
+        let switch = verb(&generated.requests, "add-switch").expect("bridge group");
+        assert_eq!(switch["addr"], "192.168.50.1/24");
+        assert_eq!(switch["addr6"], "fd00:50::1/64");
+
+        // Mismatched addr6: named failure, no request set.
+        let (store, mut device) = seeded_store().await;
+        device.payload["interfaces"]
+            .as_array_mut()
+            .unwrap()
+            .push(second_lan(Some("fd00:50::2/64")));
+        let err = generate(&store, &device).await.err().unwrap();
+        assert!(err.contains("bridge group 192.168.50.1/24"), "{err}");
+        assert!(err.contains("disagree on addr6"), "{err}");
+        assert!(err.contains("pci:0000:00:09.00=fd00:50::1/64"), "{err}");
+        assert!(err.contains("pci:0000:00:0a.00=fd00:50::2/64"), "{err}");
+
+        // Partial addr6 (only the seeded member carries
+        // one): named failure.
+        let (store, mut device) = seeded_store().await;
+        device.payload["interfaces"]
+            .as_array_mut()
+            .unwrap()
+            .push(second_lan(None));
+        let err = generate(&store, &device).await.err().unwrap();
+        assert!(err.contains("only in part"), "{err}");
+        assert!(err.contains("pci:0000:00:0a.00=none"), "{err}");
+
+        // No addr6 anywhere: the pre-F73 request shape.
+        let (store, mut device) = seeded_store().await;
+        device.payload["interfaces"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("addr6");
+        device.payload["interfaces"]
+            .as_array_mut()
+            .unwrap()
+            .push(second_lan(None));
+        let generated = generate(&store, &device).await.unwrap();
+        let switch = verb(&generated.requests, "add-switch").expect("bridge group");
+        assert_eq!(*switch, json!({"addr": "192.168.50.1/24"}));
     }
 
     #[tokio::test]

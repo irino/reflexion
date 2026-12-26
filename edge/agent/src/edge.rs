@@ -810,6 +810,12 @@ struct AppRule {
 struct Switch {
     /// Bridge address (CIDR).
     addr: String,
+    /// Bridge IPv6 address (canonical CIDR), when the
+    /// `add-switch` request carried the members' shared
+    /// addr6 (finding F73). The bridge identity is
+    /// dual-stack: without this the members' addr6 had
+    /// nowhere to land and was dropped at the ports.
+    addr6: Option<String>,
     /// VPP bridge-domain id.
     bridge: u64,
     /// Member dev_ids already joined to the bridge.
@@ -1518,13 +1524,49 @@ impl Translator {
         // labels cannot steer).
         let gateway6 = match gateway6_of(params, dev_id)? {
             Some(gateway6) if member_of.is_some() => {
-                self.notes.push(format!(
-                    "add-interface {dev_id}: gateway6 {gateway6} is not rendered — the interface is a switch member and the bridge rendering carries no IPv6 address"
-                ));
+                // F73: when the bridge carries the
+                // members' shared addr6 the disclosure
+                // changes shape — the address renders on
+                // the bridge, but a switch member still
+                // renders no gateway6 candidate.
+                let bridge_addr6 = member_of.and_then(|idx| self.switches[idx].addr6.clone());
+                self.notes.push(match bridge_addr6 {
+                    Some(addr6) => format!(
+                        "add-interface {dev_id}: gateway6 {gateway6} is not rendered — the interface is a switch member (the bridge carries addr6 {addr6}, but no default-route candidate renders for a member)"
+                    ),
+                    None => format!(
+                        "add-interface {dev_id}: gateway6 {gateway6} is not rendered — the interface is a switch member and the bridge rendering carries no IPv6 address"
+                    ),
+                });
                 None
             }
             other => other,
         };
+        // F73: a member translated after its switch
+        // whose addr6 the bridge does not carry loses
+        // the address at the port; on VPP planes nothing
+        // else discloses that (the kernel-family finish
+        // note covers the other planes), so name it here
+        // instead of dropping it silently. When the
+        // bridge carries the same addr6 it renders on
+        // the BVI and there is nothing to disclose.
+        if let Some(switch_idx) = member_of {
+            if self.dataplane.uses_vpp() {
+                if let Some(addr6) = params
+                    .get("addr6")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                {
+                    let carried = self.switches[switch_idx].addr6.as_deref()
+                        == canonical_ipv6_cidr(addr6).as_deref();
+                    if !carried {
+                        self.notes.push(format!(
+                            "add-interface {dev_id}: addr6 {addr6} is not programmed — the interface is a switch member and the bridge carries no matching IPv6 address (F73)"
+                        ));
+                    }
+                }
+            }
+        }
         let gateway = params
             .get("gateway")
             .and_then(Value::as_str)
@@ -6779,7 +6821,42 @@ impl Translator {
         names: &HashMap<String, String>,
     ) -> Result<(), EdgeError> {
         let addr = str_field(params, "addr")?;
-        if self.switches.iter().any(|switch| switch.addr == addr) {
+        // F73: the members' shared addr6, when the
+        // request carries it. Absent/null/empty is the
+        // pre-F73 shape; a present value must be a valid
+        // IPv6 CIDR and is held canonicalised, so the
+        // bridge identity compares equal across stored
+        // spellings. Anything else fails by name — a
+        // present-but-unparseable boundary field must
+        // never fall back silently.
+        let addr6 = match params.get("addr6") {
+            None => None,
+            Some(raw) if raw.is_null() => None,
+            Some(raw) => {
+                let Some(text) = raw.as_str() else {
+                    return Err(EdgeError::Invalid(format!(
+                        "add-switch {addr}: addr6 must be an IPv6 CIDR string"
+                    )));
+                };
+                if text.is_empty() {
+                    None
+                } else {
+                    Some(canonical_ipv6_cidr(text).ok_or_else(|| {
+                        EdgeError::Invalid(format!(
+                            "add-switch {addr}: addr6 {text} is not a valid IPv6 CIDR"
+                        ))
+                    })?)
+                }
+            }
+        };
+        if let Some(existing) = self.switches.iter().find(|switch| switch.addr == addr) {
+            if existing.addr6 != addr6 {
+                return Err(EdgeError::Invalid(format!(
+                    "add-switch {addr}: bridge already built in this set with addr6 {},                      this request carries {} (F73)",
+                    existing.addr6.as_deref().unwrap_or("none"),
+                    addr6.as_deref().unwrap_or("none")
+                )));
+            }
             self.notes.push(format!(
                 "add-switch {addr}: bridge already built in this set"
             ));
@@ -6788,7 +6865,7 @@ impl Translator {
         if self.dataplane == DataPlane::Cradle && self.plane == ControlPlane::ZebraRs {
             // Cradle's native form of the bridge is the
             // zebra-rs bridge domain (ED-08, design 12.4).
-            return self.add_switch_cradle(addr);
+            return self.add_switch_cradle(addr, addr6);
         }
         let bridge = self.alloc_bridge();
         let host = self.alloc_host();
@@ -6799,6 +6876,13 @@ impl Translator {
             .push(format!("create loopback interface instance {idx}"));
         self.vpp_cli
             .push(format!("set interface ip address {name} {addr}"));
+        if let Some(addr6) = &addr6 {
+            // F73: the bridge's IPv6 address on the BVI,
+            // beside the IPv4 one; without it the
+            // members' addr6 was dropped at the ports.
+            self.vpp_cli
+                .push(format!("set interface ip address {name} {addr6}"));
+        }
         self.vpp_cli
             .push(format!("set interface mtu packet 1500 {name}"));
         self.vpp_cli
@@ -6821,12 +6905,39 @@ impl Translator {
                 self.vpp_cli
                     .push(format!("set interface ip address del {vpp_name} {addr}"));
             }
+            if member.addr6_programmed {
+                // F73: the member's addr6 moves to the
+                // BVI with its IPv4 address. When the
+                // bridge carries no matching addr6 the
+                // address still leaves the port (an L2
+                // member holds no L3 address) — named,
+                // never silent.
+                if let Some(member_addr6) = &member.addr6_cidr {
+                    self.vpp_cli.push(format!(
+                        "set interface ip address del {vpp_name} {member_addr6}"
+                    ));
+                    if addr6.as_deref() != canonical_ipv6_cidr(member_addr6).as_deref() {
+                        self.notes.push(format!(
+                            "add-interface {}: addr6 {member_addr6} is not programmed — the interface is a switch member and the bridge carries no matching IPv6 address (F73)",
+                            member.dev_id
+                        ));
+                    }
+                }
+            }
             self.vpp_cli
                 .push(format!("set interface l2 bridge {vpp_name} {bridge}"));
             joined.push(member.dev_id.clone());
         }
+        for iface in &mut self.ifaces {
+            if iface.addr_cidr.as_deref() == Some(addr) {
+                iface.addr_programmed = false;
+                iface.addr6_programmed = false;
+                iface.switch_member = true;
+            }
+        }
         self.switches.push(Switch {
             addr: addr.to_string(),
+            addr6,
             bridge,
             joined,
         });
@@ -6851,22 +6962,33 @@ impl Translator {
     /// over EVPN is not rendered: no flexiWAN verb
     /// carries a VNI or a fabric peer, so there is
     /// nothing to map it from.
-    fn add_switch_cradle(&mut self, addr: &str) -> Result<(), EdgeError> {
+    fn add_switch_cradle(&mut self, addr: &str, addr6: Option<String>) -> Result<(), EdgeError> {
         let bridge = self.alloc_bridge();
         let name = format!("br{bridge}");
         self.host_commands
             .push(format!("ip link add {name} type bridge"));
         self.host_commands
             .push(format!("ip address add {addr} dev {name}"));
+        if let Some(addr6) = &addr6 {
+            // F73: the bridge's IPv6 address beside the
+            // IPv4 one, before the device is raised;
+            // without it the members' addr6 was dropped
+            // at the ports and cold ND on the LAN had no
+            // bridge address to answer from.
+            self.host_commands
+                .push(format!("ip address add {addr6} dev {name}"));
+        }
         self.host_commands
             .push(format!("ip link set dev {name} up"));
         // Members translated before the switch: their
-        // address moves to the bridge (it is not
+        // addresses move to the bridge (they are not
         // programmed on the port), as in the VPP form.
         let mut joined = Vec::new();
         for iface in &mut self.ifaces {
             if iface.addr_cidr.as_deref() == Some(addr) {
                 iface.addr_programmed = false;
+                iface.addr6_programmed = false;
+                iface.switch_member = true;
                 joined.push(iface.dev_id.clone());
             }
         }
@@ -6875,6 +6997,7 @@ impl Translator {
         ));
         self.switches.push(Switch {
             addr: addr.to_string(),
+            addr6,
             bridge,
             joined,
         });
@@ -8034,10 +8157,26 @@ impl Translator {
             }
             if iface.switch_member {
                 if iface.gateway.is_some() || iface.gateway6.is_some() || iface.dhcp {
-                    notes.push(format!(
-                        "add-interface {}: WAN gateway on a switch member renders no default-route candidate — the bridge rendering carries the address on the BVI (F60)",
-                        iface.dev_id
-                    ));
+                    // F73: with the bridge carrying the
+                    // members' addr6 the disclosure names
+                    // it; the candidate still does not
+                    // render for a member.
+                    let bridge_addr6 = iface.addr_cidr.as_deref().and_then(|addr| {
+                        self.switches
+                            .iter()
+                            .find(|switch| switch.addr == addr)
+                            .and_then(|switch| switch.addr6.clone())
+                    });
+                    notes.push(match bridge_addr6 {
+                        Some(addr6) => format!(
+                            "add-interface {}: WAN gateway on a switch member renders no default-route candidate — the bridge carries the address and addr6 {addr6} on the BVI (F60/F73)",
+                            iface.dev_id
+                        ),
+                        None => format!(
+                            "add-interface {}: WAN gateway on a switch member renders no default-route candidate — the bridge rendering carries the address on the BVI (F60)",
+                            iface.dev_id
+                        ),
+                    });
                 }
                 continue;
             }
@@ -8448,14 +8587,36 @@ impl Translator {
                     }
                 } else if let Some(cidr) = &iface.addr6_cidr {
                     // A switch member's addresses live on
-                    // the bridge BVI, which carries no
-                    // IPv6 form in this rendering; disclose
-                    // instead of dropping silently.
-                    if iface.addr_cidr.is_some() {
-                        notes.push(format!(
-                            "add-interface {}: addr6 {cidr} is not programmed — the interface is a switch member and the bridge rendering carries no IPv6 address",
-                            iface.dev_id
-                        ));
+                    // the bridge. When the bridge carries
+                    // the same addr6 (F73) it is
+                    // programmed there and there is
+                    // nothing to disclose; otherwise
+                    // disclose instead of dropping
+                    // silently. The kernel plane renders
+                    // no bridge at all (the per-switch
+                    // note below names that residue), so
+                    // its disclosure says so.
+                    let carried = self.dataplane == DataPlane::Cradle
+                        && self.plane == ControlPlane::ZebraRs
+                        && iface.addr_cidr.as_deref().is_some_and(|addr| {
+                            self.switches.iter().any(|switch| {
+                                switch.addr == addr
+                                    && switch.addr6.as_deref()
+                                        == canonical_ipv6_cidr(cidr).as_deref()
+                            })
+                        });
+                    if iface.addr_cidr.is_some() && !carried {
+                        notes.push(if self.dataplane == DataPlane::Kernel {
+                            format!(
+                                "add-interface {}: addr6 {cidr} is not programmed — the interface is a switch member and the kernel data plane renders no bridge to carry it (F73 parity residue)",
+                                iface.dev_id
+                            )
+                        } else {
+                            format!(
+                                "add-interface {}: addr6 {cidr} is not programmed — the interface is a switch member and the bridge rendering carries no IPv6 address",
+                                iface.dev_id
+                            )
+                        });
                     }
                 }
                 // F47: the saved MTU on the kernel device
@@ -8466,6 +8627,29 @@ impl Translator {
                     iface.resolved_name, iface.mtu
                 ));
                 ip_cmds.push(format!("ip link set dev {} up", iface.resolved_name));
+            }
+            if self.dataplane == DataPlane::Kernel {
+                // F73 parity residue, named: the kernel
+                // plane renders no switch bridge at all
+                // (the VPP bridge-domain lines are counted
+                // below, not generated), so a bridge
+                // group's addresses — IPv4 and the F73
+                // addr6 alike — have nowhere to land on
+                // this plane. Implementing the kernel
+                // bridge (br<N> + enslavement + addresses)
+                // is a separate residue, not this patch.
+                for switch in &self.switches {
+                    notes.push(match &switch.addr6 {
+                        Some(addr6) => format!(
+                            "add-switch {}: kernel data plane: the switch bridge is not rendered on this data plane, so the bridge address and addr6 {addr6} are not programmed (F73 parity residue)",
+                            switch.addr
+                        ),
+                        None => format!(
+                            "add-switch {}: kernel data plane: the switch bridge is not rendered on this data plane, so the bridge address is not programmed (F73 parity residue)",
+                            switch.addr
+                        ),
+                    });
+                }
             }
             // On the kernel-family data planes the
             // multilink lines are not VPP operations:
@@ -10031,6 +10215,22 @@ fn ml_groups(action: &Value) -> Vec<(&'static str, Vec<String>)> {
 /// field must never fall back silently (the backend
 /// pairing validation is the first gate; this is the
 /// agent-side belt for a hand-built or stale set).
+/// The canonical form of an IPv6 CIDR, or `None` when
+/// the text is not one. The bridge addr6 identity
+/// (finding F73) compares and renders through this, so
+/// two spellings of one address are one bridge
+/// address — the same canonicalisation syncgen
+/// applies at the boundary.
+fn canonical_ipv6_cidr(text: &str) -> Option<String> {
+    let (addr, prefix) = text.split_once('/')?;
+    let addr: std::net::Ipv6Addr = addr.parse().ok()?;
+    let prefix: u8 = prefix.parse().ok()?;
+    if prefix > 128 {
+        return None;
+    }
+    Some(format!("{addr}/{prefix}"))
+}
+
 fn gateway6_of(params: &Value, dev_id: &str) -> Result<Option<String>, EdgeError> {
     let Some(raw) = params.get("gateway6") else {
         return Ok(None);
@@ -14685,6 +14885,275 @@ mod tests {
                 .any(|note| note.contains("bridge domain br1 is declared in the zebra-rs config")),
             "{:?}",
             plan.notes
+        );
+    }
+
+    #[test]
+    fn switch_addr6_renders_on_the_cradle_bridge_in_both_orders() {
+        // F73: the members' shared addr6 crosses in
+        // add-switch and lands on br1 between the IPv4
+        // address and the link-up, whichever side of the
+        // switch the members translate on; no member
+        // port carries it, and no disclosure note fires
+        // for an address that did render.
+        let names = HashMap::from([
+            ("pci:0000:00:09.0".to_string(), "eth1".to_string()),
+            ("pci:0000:00:0a.0".to_string(), "eth2".to_string()),
+        ]);
+        let lan = |dev_id: &str| {
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": dev_id, "deviceType": "dpdk", "type": "LAN",
+                "dhcp": "no", "addr": "192.168.2.1/24", "addr6": "fd00:2::1/64"
+            }})
+        };
+        let switch = json!({"entity": "agent", "message": "add-switch", "params": {
+            "addr": "192.168.2.1/24", "addr6": "fd00:2::1/64"
+        }});
+        for requests in [
+            vec![
+                lan("pci:0000:00:09.0"),
+                lan("pci:0000:00:0a.0"),
+                switch.clone(),
+            ],
+            vec![
+                switch.clone(),
+                lan("pci:0000:00:09.0"),
+                lan("pci:0000:00:0a.0"),
+            ],
+        ] {
+            let plan =
+                translate_with_options(&requests, &names, ControlPlane::ZebraRs, DataPlane::Cradle)
+                    .unwrap();
+            let bridge_lines: Vec<&String> = plan
+                .host_commands
+                .iter()
+                .filter(|line| {
+                    line.contains("br1")
+                        && (line.contains("type bridge")
+                            || line.contains("ip address add")
+                            || line.contains("link set dev br1 up"))
+                })
+                .collect();
+            assert_eq!(
+                bridge_lines,
+                [
+                    "ip link add br1 type bridge",
+                    "ip address add 192.168.2.1/24 dev br1",
+                    "ip address add fd00:2::1/64 dev br1",
+                    "ip link set dev br1 up",
+                ]
+            );
+            // No member port carries either address.
+            for dev in ["eth1", "eth2"] {
+                assert!(
+                    !plan.host_commands.iter().any(|line| {
+                        line.contains("ip address add") && line.ends_with(&format!("dev {dev}"))
+                    }),
+                    "{:?}",
+                    plan.host_commands
+                );
+            }
+            assert!(
+                !plan
+                    .notes
+                    .iter()
+                    .any(|note| note.contains("addr6 fd00:2::1/64 is not programmed")),
+                "{:?}",
+                plan.notes
+            );
+            // Retraction derives the matching delete.
+            assert_eq!(
+                crate::realtarget::invert_host_command("ip address add fd00:2::1/64 dev br1")
+                    .unwrap(),
+                Some(vec![
+                    "ip".to_string(),
+                    "address".to_string(),
+                    "del".to_string(),
+                    "fd00:2::1/64".to_string(),
+                    "dev".to_string(),
+                    "br1".to_string(),
+                ])
+            );
+        }
+    }
+
+    #[test]
+    fn switch_addr6_renders_on_the_vpp_bvi_in_both_orders() {
+        // F73: the BVI loopback carries addr6 beside
+        // the IPv4 address; a member translated first
+        // has its addr6 deleted from the port, a member
+        // after the switch never programs it, and no
+        // silent-drop note fires either way.
+        let lan = |dev_id: &str| {
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": dev_id, "deviceType": "dpdk", "type": "LAN",
+                "dhcp": "no", "addr": "192.168.2.1/24", "addr6": "fd00:2::1/64"
+            }})
+        };
+        let switch = json!({"entity": "agent", "message": "add-switch", "params": {
+            "addr": "192.168.2.1/24", "addr6": "fd00:2::1/64"
+        }});
+        // Members first: programmed, then deleted.
+        let plan = translate(
+            &[
+                lan("pci:0000:00:09.0"),
+                lan("pci:0000:00:08.0"),
+                switch.clone(),
+            ],
+            &names(),
+        )
+        .unwrap();
+        let bvi = plan
+            .vpp_cli
+            .iter()
+            .position(|line| line == "set interface ip address loop0 192.168.2.1/24")
+            .expect("BVI IPv4");
+        assert_eq!(
+            plan.vpp_cli[bvi + 1],
+            "set interface ip address loop0 fd00:2::1/64"
+        );
+        for name in ["GigabitEthernet0/9/0", "GigabitEthernet0/8/0"] {
+            assert!(
+                plan.vpp_cli
+                    .contains(&format!("set interface ip address del {name} fd00:2::1/64")),
+                "{:?}",
+                plan.vpp_cli
+            );
+        }
+        assert!(
+            !plan
+                .notes
+                .iter()
+                .any(|note| note.contains("is not programmed")),
+            "{:?}",
+            plan.notes
+        );
+        // Switch first: members never program addr6.
+        let plan = translate(
+            &[switch, lan("pci:0000:00:09.0"), lan("pci:0000:00:08.0")],
+            &names(),
+        )
+        .unwrap();
+        assert!(
+            plan.vpp_cli
+                .contains(&"set interface ip address loop0 fd00:2::1/64".to_string()),
+            "{:?}",
+            plan.vpp_cli
+        );
+        for name in ["GigabitEthernet0/9/0", "GigabitEthernet0/8/0"] {
+            assert!(
+                !plan
+                    .vpp_cli
+                    .contains(&format!("set interface ip address {name} fd00:2::1/64")),
+                "{:?}",
+                plan.vpp_cli
+            );
+        }
+        assert!(
+            !plan
+                .notes
+                .iter()
+                .any(|note| note.contains("is not programmed")),
+            "{:?}",
+            plan.notes
+        );
+    }
+
+    #[test]
+    fn switch_addr6_mismatch_and_duplicate_disagreement_fail_by_name() {
+        // A member addr6 the bridge does not carry is
+        // named, not silently dropped (both orders);
+        // a duplicate add-switch disagreeing on addr6
+        // is an error; an unparseable addr6 is an error.
+        let lan = json!({"entity": "agent", "message": "add-interface", "params": {
+            "dev_id": "pci:0000:00:09.0", "deviceType": "dpdk", "type": "LAN",
+            "dhcp": "no", "addr": "192.168.2.1/24", "addr6": "fd00:2::1/64"
+        }});
+        let bare_switch = json!({"entity": "agent", "message": "add-switch", "params": {
+            "addr": "192.168.2.1/24"
+        }});
+        for requests in [
+            vec![lan.clone(), bare_switch.clone()],
+            vec![bare_switch.clone(), lan.clone()],
+        ] {
+            let plan = translate(&requests, &names()).unwrap();
+            assert!(
+                plan.notes.iter().any(|note| {
+                    note.contains("addr6 fd00:2::1/64 is not programmed")
+                        && note.contains("pci:0000:00:09.0")
+                }),
+                "{:?}",
+                plan.notes
+            );
+        }
+        let err = translate(
+            &[
+                bare_switch,
+                json!({"entity": "agent", "message": "add-switch", "params": {
+                    "addr": "192.168.2.1/24", "addr6": "fd00:2::1/64"
+                }}),
+            ],
+            &names(),
+        )
+        .unwrap_err();
+        assert!(format!("{err:?}").contains("addr6"), "{err:?}");
+        let err = translate(
+            &[
+                json!({"entity": "agent", "message": "add-switch", "params": {
+                    "addr": "192.168.2.1/24", "addr6": "192.168.2.1/24"
+                }}),
+            ],
+            &names(),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:?}").contains("not a valid IPv6 CIDR"),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn kernel_plane_names_the_unrendered_switch_bridge() {
+        // F73 parity residue: the kernel plane renders
+        // no bridge, so the group addresses have nowhere
+        // to land — named in the notes, addr6 included,
+        // instead of the counted-VPP-lines line alone.
+        let names = HashMap::from([("pci:0000:00:09.0".to_string(), "eth1".to_string())]);
+        let requests = vec![
+            json!({"entity": "agent", "message": "add-switch", "params": {
+                "addr": "192.168.2.1/24", "addr6": "fd00:2::1/64"
+            }}),
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": "pci:0000:00:09.0", "deviceType": "dpdk", "type": "LAN",
+                "dhcp": "no", "addr": "192.168.2.1/24", "addr6": "fd00:2::1/64"
+            }}),
+        ];
+        let plan = translate_with_options(&requests, &names, ControlPlane::Frr, DataPlane::Kernel)
+            .unwrap();
+        assert!(
+            plan.notes.iter().any(|note| {
+                note.contains("add-switch 192.168.2.1/24: kernel data plane")
+                    && note.contains("addr6 fd00:2::1/64")
+                    && note.contains("parity residue")
+            }),
+            "{:?}",
+            plan.notes
+        );
+        assert!(
+            plan.notes.iter().any(|note| {
+                note.contains("addr6 fd00:2::1/64 is not programmed")
+                    && note.contains("kernel data plane renders no bridge")
+            }),
+            "{:?}",
+            plan.notes
+        );
+        assert!(
+            !plan
+                .host_commands
+                .iter()
+                .any(|line| line.contains("fd00:2::1/64")),
+            "{:?}",
+            plan.host_commands
         );
     }
 
