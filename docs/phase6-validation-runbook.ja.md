@@ -612,32 +612,70 @@ Docker の状態を採取し、`SHA256SUMS` で封をして tar 化します。
   読み戻しでフック空を証明した場合のみ受理）、
   パッチ204で空cradle形状はfwd VRFを描画しない。
   ED-02b.1/b.2・ML-01a未閉鎖、未決親21件不変。
-- **第30弾予定（F70再検証＋A tcx prepend
-  プローブ、未実施）：**
-  1. **F70再apply／撤回／復旧：**
-     cand-dia→cand-off→cand-diaを2周、全て200で
-     configVersion進行。各段で `tc qdisc show` と
-     `ip vrf show`（空形状でfwd無し）を確認。
-     cradle撤回→kernel QoS、bridge SVI撤回→
-     再適用も同型面として確認。
-  2. **A tcx prependプローブ：**最小punt
-     プログラムを全cradleポート＋bridge SVIの
-     tcx/ingress先頭へattachし、`bpftool net show`
-     全文で順序（自前→cradle_tc）を証明。冷状態
-     NSでNA返却・punt hit増加・WAN放出なし
-     （tcpdump）、unicast ping/iperf退行なし、
-     zebra再起動後の順序維持、agent再起動後の
-     bpffs pin adopt／再attach、capability、
-     VLANタグ付き・bridge SVI形状、撤回・切替で
-     link残留なし。順序維持・adopt・SVIのいずれか
-     不成立ならA不成立として記録し、B（AF_PACKET
-     ND応答者、ND限定、同型面は制限明記）へ
-     切り替える判断材料を持ち帰る。
-  3. **冷状態ND・同型面**（脚2成立時のみ）：
-     ND全形状、RA/MLD、IPv4 broadcast/DHCP、
-     非VRF対照、再起動後・切替後冷状態、撤回残留。
-  直接debフォールバックは実走するか未実施と
-  再度記録すること——実施したと主張しない。
+- **第30弾結果（2026-12-26、全脚）：**
+  配備scp承認タイムアウトで一度停止後再開し、
+  判定どおり格上げなしで記録します。脚1 F70
+  PARTIAL（Invalid handle解消・復旧apply2周
+  全て200も撤回cand-offが新規F71で4回502）、
+  kernel QoS同型面PASS（全apply200）、脚2 A
+  tcx prepend PARTIAL中核成立（順序・冷状態ND・
+  WAN放出なし・unicast退行なし実測。pin adopt
+  不成立・SVI不成立で厳密条件未達、B切替不要）、
+  脚3冷状態ND・同型面PARTIAL（全形状5/5、
+  同型面成立、撤回502 F71、MLD未証明）、直接deb
+  未実施、VM cleanup完了configVersion 1031・
+  br1残留解消。F71（宣言とネスト参照の混同。
+  trim一致検証、routing_yaml無条件参照）は
+  パッチ206でコード修正済み（共有述語が宣言と
+  参照の両半分を駆動、宣言組ゲート、merge／
+  readback同型面にも適用）。F72（zebra再起動で
+  文書・VRF・tcx揮発、再収束経路なし）は
+  パッチ207でzebra watchdogを追加しengine経由
+  full syncで復旧（単一適用者維持）。留保：
+  再起動後running-config空は未実測で第31弾
+  捕捉で確定します。F73（bridge addr6が
+  add-switch境界を渡らない）はパッチ208で
+  syncgen→add-switch→cradle／VPP SVI描画まで
+  運びます。kernel bridge未描画はparity残件
+  として名指しnoteに残します。A本実装前提：
+  predicate拡張（multicastのみではNA unicastが
+  消費され、link-local宛＋NS／NAで冷状態全通）、
+  bpffs pin一律EPERM（原因未確定、fd保持＋
+  再起動時再attach要）、VLANローカル宛unicast
+  設計判断、agentのAGPL-3.0-or-later配置と
+  整合させるeBPF license判断。ED-02b.1／b.2・
+  ML-01a未閉鎖、閉じた親はなく未決親21件不変。
+- **第31弾予定（F71〜F73再検証＋A本実装前提
+  残り、未実施）：**
+  1. **F71撤回：** cand-dia→cand-offが200。
+     空形状でfwd VRF無し（宣言もネスト参照も
+     無く、`ip vrf show` 残留なし）。routing
+     単独形状は宣言とネスト参照の両方を描画し
+     apply200。撤回後の再applyも200で
+     configVersion進行。
+  2. **F72 zebra再起動収束：** cradle形状
+     適用中にzebra-rsを再起動し、手動applyなしで
+     復旧すること（watchdogがengine経由full sync
+     で復旧）。Down→Upトリガーとagent再起動
+     tick1の両方を捕捉。撤回済み空形状では
+     復旧ループが発火しないこと。再起動直後に
+     `vtyctl show running-config` と `show vrf`
+     を捕捉し、running-config空の推定を確定
+     または反証すること。
+  3. **F73 SVI ND：** bridge SVIにinet6が
+     載ること（`ip -6 addr show dev br1`）。
+     冷状態ping6がgateway宛・client2宛・逆向き
+     とも成立。撤回・再applyが200でaddr6復旧。
+     kernelプレーンのbridge parity残件noteを
+     名指しで確認（switch bridge未描画）。
+  4. **A本実装前提残り：** predicate拡張の
+     実測（multicastのみ対link-local宛＋NS／NA）、
+     bpffs pin EPERM原因の特定またはfd保持＋
+     順序付き再attachの証明、VLANローカル宛
+     unicast判断の記録、MLDの証明または未証明の
+     記録。直接debフォールバックは実走するか
+     未実施と再度記録すること——実施したと
+     主張しない。
 
 ### P6-09 — multilink フェイルオーバと品質再選択
 

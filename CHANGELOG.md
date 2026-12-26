@@ -191,6 +191,39 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Changed
 
+- **Phase 6 tranche 30 results reflected; F71-F73
+  fixed in code** (open item ED-02): recorded
+  exactly as judged, no upgrades. All legs ran
+  (after one deployment-scp approval-timeout stop
+  and resume): leg 1 F70 PARTIAL (Invalid handle
+  resolved, recovery applies 200 in both cycles,
+  retract cand-off 502 four times on new F71),
+  kernel QoS same-shape PASS (every apply 200),
+  leg 2 A tcx-prepend PARTIAL with the core
+  proven (order, cold-state ND, no WAN escape,
+  unicast unregressed; pin adopt and SVI
+  unproven, strict criteria unmet, no B switch),
+  leg 3 cold-state ND / same-shape PARTIAL (all
+  shapes 5/5, retract 502 F71, MLD unproven);
+  direct-.deb fallback not run; VM cleanup done,
+  configVersion 1031, br1 residue resolved.
+  Observable fixes: patch 206 keeps the
+  forwarding VRF declaration and its nested
+  references together (empty shapes render
+  neither, routing-only shapes both), so retract
+  no longer asserts against itself; patch 207
+  restores the saved plan automatically when
+  zebra-rs restarts (watchdog, engine full sync,
+  single applier; empty running-config after
+  restart still unmeasured, tranche 31 capture
+  confirms); patch 208 carries the bridge addr6
+  across add-switch to the cradle/VPP SVI (kernel
+  bridge non-rendering stays a named parity
+  residue). A production prerequisites remain:
+  predicate extension, bpffs pin EPERM cause,
+  VLAN-local-destination unicast and eBPF
+  license decisions. ED-02b.1/b.2 and ML-01a not
+  closed; no parent closes, 21 parents unchanged.
 - **Phase 6 tranche 29 results reflected** (open
   item ED-02): recorded exactly as judged, no
   upgrades. Leg 1 ordering PASS (bpftool measured

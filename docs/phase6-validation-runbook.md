@@ -737,36 +737,89 @@ Recording rules:
   and patch 204 omits the fwd VRF from empty cradle
   shapes. ED-02b.1/b.2 and ML-01a not closed; 21
   parents unchanged.
-- **Tranche 30 planned (F70 re-validation + A
-  tcx-prepend probe, not run):**
-  1. **F70 re-apply / retract / recovery:**
-     cand-dia -> cand-off -> cand-dia twice, all
-     200 with configVersion advancing; `tc qdisc
-     show` and `ip vrf show` (no fwd on the empty
-     shape) each stage; cradle retract -> kernel
-     QoS and bridge SVI retract -> re-apply as the
-     same-shape surfaces.
-  2. **A tcx-prepend probe:** attach the minimal
-     punt program at tcx/ingress first on every
-     cradle port and bridge SVI; `bpftool net show`
-     full output proves order (own program before
-     cradle_tc); cold NS returns NA with punt hits
-     rising and no WAN escape (tcpdump); unicast
-     ping/iperf unregressed; order survives zebra
-     restart; agent restart adopts the bpffs pin or
-     re-attaches in order; capability, VLAN-tagged
-     and bridge-SVI shapes measured; retract and
-     plane switch leave no link residue. Any of
-     order maintenance, adopt or SVI failing makes
-     A unproven and switches the decision to B
-     (AF_PACKET ND responder, ND-only, same-shape
-     surfaces recorded as limitations).
-  3. **Cold-state ND / same-shape surfaces** (only
-     if leg 2 passes): ND all shapes, RA/MLD, IPv4
-     broadcast/DHCP, non-VRF control, restart and
-     plane-switch cold start, retract residue.
-  Direct-.deb fallback: run it or record it not
-  run again; never claim it ran.
+- **Tranche 30 results (2026-12-26, all legs):**
+  run after one deployment-scp approval-timeout
+  stop and resume, exactly as judged, no
+  upgrades. Leg 1 F70 PARTIAL (Invalid handle
+  resolved, recovery applies 200 in both cycles,
+  but retract cand-off 502 four times on new
+  F71); kernel QoS same-shape surface PASS
+  (every apply 200); leg 2 A tcx-prepend PARTIAL
+  with the core proven (attach order, cold-state
+  ND, no WAN escape, unicast unregressed, all
+  measured; pin adopt unproven and bridge SVI
+  unproven, so the strict criteria are unmet;
+  no B switch needed); leg 3 cold-state ND /
+  same-shape surfaces PARTIAL (all shapes 5/5,
+  same-shape surfaces proven, retract 502 on
+  F71, MLD unproven); direct-.deb fallback not
+  run; VM cleanup done, configVersion 1031, br1
+  residue resolved. F71 (declaration vs nested
+  reference confusion: trimmed `vrf:` match,
+  `routing_yaml` unconditional nested references)
+  is fixed in code in patch 206 (one shared
+  predicate drives declaration and references,
+  declaration-pair gate, merge/readback
+  same-shape surfaces). F72 (zebra-rs restart
+  evaporates document/VRF/tcx, no re-convergence
+  path) is fixed in patch 207 by a zebra
+  watchdog restoring through the engine full
+  sync, single applier kept; reservation: empty
+  running-config after restart is unmeasured,
+  tranche 31 capture confirms it. F73 (bridge
+  addr6 never crossed add-switch) is fixed in
+  patch 208 (syncgen -> add-switch -> cradle/VPP
+  SVI rendering); kernel bridge non-rendering
+  stays a named parity residue. A production
+  prerequisites: predicate extension
+  (multicast-only lets the unicast NA be
+  consumed; link-local-destination plus NS/NA
+  passed cold state end to end), bpffs pins
+  uniformly EPERM (cause undetermined; hold the
+  link fd, re-attach in order on restart),
+  VLAN-local-destination unicast design
+  decision, eBPF license decision consistent
+  with the agent AGPL-3.0-or-later layout.
+  ED-02b.1/b.2 and ML-01a not closed; no parent
+  closes, 21 parents unchanged.
+- **Tranche 31 planned (F71-F73 re-validation +
+  A prerequisites remainder, not run):**
+  1. **F71 retract:** cand-dia -> cand-off
+     returns 200; the empty shape renders no
+     `fwd` VRF (neither declaration nor nested
+     reference, `ip vrf show` clean); a
+     routing-only shape renders both declaration
+     and nested references and applies 200;
+     re-apply after retract 200 with
+     configVersion advancing.
+  2. **F72 zebra restart convergence:** with a
+     cradle shape applied, restart zebra-rs and
+     confirm recovery with no manual apply (the
+     watchdog restores via engine full sync);
+     capture both the down-to-up trigger and the
+     agent-restart first-tick path; with a
+     retracted empty shape, confirm no restore
+     loop fires; immediately after restart,
+     capture `vtyctl show running-config` and
+     `show vrf` to confirm or refute the empty
+     running-config inference.
+  3. **F73 SVI ND:** bridge SVI carries inet6
+     (`ip -6 addr show dev br1`); cold-state
+     ping6 to the gateway, to client2 and in the
+     reverse direction all pass; retract and
+     re-apply return 200 with the addr6 restored;
+     confirm the kernel-plane bridge parity
+     residue note by name (no switch bridge
+     rendered there).
+  4. **A prerequisites remainder:** predicate
+     extension measured (multicast-only vs
+     link-local-destination plus NS/NA), bpffs
+     pin EPERM cause identified or fd-hold +
+     ordered re-attach proven, VLAN-local-
+     destination unicast decision recorded, MLD
+     proven or recorded unproven. Direct-.deb
+     fallback: run it or record it not run
+     again; never claim it ran.
 
 ### P6-09 — Multilink failover and quality re-selection
 

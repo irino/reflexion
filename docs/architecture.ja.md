@@ -217,7 +217,7 @@ smart sync + full sync フォールバック — は
   継続で FAILしました。tc flower punt は cradle
   の tcx ingress attach の後ろにあり NS に届き
   ません——一致条件ではなく順序の問題で、
-  bpftool により第29弾で確定しました（第29弾：順序確定PASS（bpftool実測）、F69再apply・撤回PASSも復旧は新規F70でPARTIAL、冷状態ND FAIL F68継続、脚4 FAIL・未証明。F70はパッチ203でコード修正済み、A tcx prependプローブは第30弾待ち））。
+  bpftool により第29弾で確定しました（第30弾：脚1 F70 PARTIAL、Invalid handle解消・復旧apply2周全て200も撤回cand-offが新規F71で4回502。kernel QoS同型面PASS。脚2 A tcx prepend PARTIAL中核成立——順序・冷状態ND・WAN放出なし・unicast退行なし実測、pin adopt・SVI不成立で厳密条件未達、B切替不要。脚3冷状態ND・同型面PARTIAL、全形状5/5、撤回502 F71、MLD未証明。直接deb未実施。F71／F72／F73はパッチ206／207／208でコード修正済み、実機再検証は第31弾待ち））。
 - **未知の動詞は変換全体を失敗させる。** 設定の半分を黙って
   適用する方が、何も適用しないより悪い。
 

@@ -3090,9 +3090,15 @@ closes, count stays 21 parents.
   upstream datapath punt remains the proper fix.
   Tranche 29 confirmed the tcx placement by
   bpftool measurement (cradle_tc/cradle_egress
-  link attach, kernel 7.0.0-48-generic); the A
-  tcx-prepend probe is pending tranche 30, with
-  B (AF_PACKET ND) as fallback.
+  link attach, kernel 7.0.0-48-generic). The A
+  tcx-prepend probe in tranche 30 proved the
+  core (order, cold-state ND, no WAN escape,
+  unicast unregressed) but pin adopt and the
+  bridge SVI shape were unproven, so the strict
+  criteria are unmet and A is PARTIAL; no switch
+  to B (AF_PACKET ND) is needed. Production
+  prerequisites are recorded with tranche 30
+  below.
 - Tranche 28 (2026-12-25) ran the F68 legs exactly
   as judged, no upgrades. Leg 1 cold-state ND core
   FAIL (F68 continued; IPv4 PASS, management
@@ -3147,9 +3153,100 @@ closes, count stays 21 parents.
   when a tc qdisc show readback proves the hook
   empty; root Invalid handle stays a failure.
   Patch 204 omits the fwd VRF from empty cradle
-  shapes (tranche-29 retract residue). Live
-  re-validation and the A tcx-prepend probe are
-  pending tranche 30 (legs fixed in the runbook).
+  shapes (tranche-29 retract residue). Tranche
+  30: Invalid handle resolved and recovery
+  applies returned 200 in both cycles; the
+  retract then failed on F71 below.
+- Tranche 30 (2026-12-26) ran all legs, after
+  one deployment-scp approval-timeout stop and
+  resume, exactly as judged, no upgrades: leg 1
+  F70 PARTIAL (Invalid handle resolved, recovery
+  applies 200 in both cycles, retract cand-off
+  502 four times on new F71); kernel QoS
+  same-shape surface PASS (every apply 200);
+  leg 2 A tcx-prepend PARTIAL with the core
+  proven (attach order, cold-state ND, no WAN
+  escape, unicast unregressed, all measured;
+  pin adopt unproven and bridge SVI unproven,
+  so the strict criteria are unmet; no B switch
+  needed); leg 3 cold-state ND / same-shape
+  surfaces PARTIAL (all shapes 5/5, same-shape
+  surfaces proven, retract 502 on F71, MLD
+  unproven); direct-.deb fallback not run. VM
+  cleanup done, configVersion 1031, br1 residue
+  resolved. ED-02b.1/b.2 and ML-01a not closed;
+  no parent closes, 21 parents unchanged.
+- Finding F71 (tranche 30): declaration and
+  nested reference were confused. Patch 204
+  gated the top-level `vrf:` declaration on
+  ports/switches alone while `routing_yaml`
+  rendered the nested router/static|ospf|bgp
+  `vrf:` references unconditionally, and the
+  trimmed `vrf:` match let a nested reference
+  satisfy the declaration check, so the retract
+  that correctly withdrew `fwd` asserted against
+  itself and cand-off failed 502 four times.
+  Fixed in code in patch 206: one shared
+  predicate (ports, switches, zebra statics,
+  OSPF, BGP, default-route candidates) drives
+  both halves -- empty shapes render neither,
+  routing-only shapes render both; the show-vrf
+  assertion is gated on the declaration pair,
+  and the merge/readback same-shape surfaces use
+  the same distinction. Live re-validation
+  pending tranche 31.
+- Finding F72 (tranche 30): a zebra-rs restart
+  under a running agent evaporated the applied
+  document, the forwarding VRF and the tcx
+  attachments, and the agent had no detection
+  and no re-convergence path (the runtime
+  re-convergence early-returns on the unchanged
+  saved document), so forwarding stayed down
+  until an unrelated sync landed. Fixed in code
+  in patch 207: a zebra watchdog (the zebra-rs
+  counterpart of the VPP watchdog) probes
+  `show running-config yaml` and restores the
+  saved plan through the engine full sync,
+  keeping the single applier. Reservation: an
+  empty running-config after restart is inferred
+  from the simultaneous document/VRF/bridge/tcx
+  loss, not measured; tranche 31 capture must
+  confirm it, and the down-to-up trigger does
+  not depend on the inference. Live
+  re-validation pending tranche 31.
+- Finding F73 (tranche 30): the bridge addr6
+  never crossed the add-switch boundary --
+  syncgen grouped LAN members by their shared
+  IPv4 CIDR and emitted `add-switch {addr}`, so
+  the members' shared addr6 was dropped at the
+  member ports and the SVI had no inet6. Fixed
+  in code in patch 208: syncgen collects each
+  bridge group's member addr6 (all members
+  agreeing emits `add-switch {addr, addr6}`,
+  disagreement or a partial addr6 fails by name)
+  and the agent programs it on the cradle bridge
+  device and the VPP BVI loopback. Named parity
+  residue, not fixed: the kernel data plane
+  renders no switch bridge at all, so bridge
+  addresses (IPv4 and addr6) have nowhere to
+  land there. Live re-validation pending
+  tranche 31.
+- A tcx-prepend production prerequisites
+  (tranche 30 probe): the predicate must extend
+  beyond multicast -- multicast-only punt lets
+  the unicast NA be consumed by cradle;
+  link-local-destination plus NS/NA made cold
+  state pass end to end. bpffs pins uniformly
+  answered EPERM (cause undetermined), so the
+  implementation must hold the link fd and
+  re-attach in order on restart rather than
+  adopt a pin. VLAN-local-destination unicast
+  is an open design decision. The embedded eBPF
+  program's license is an open decision, to be
+  kept consistent with the agent's
+  AGPL-3.0-or-later layout. MLD remains
+  unproven. Live legs are fixed in the runbook
+  for tranche 31.
 - Carrier-down failover implemented in code
   (patches 172-173, maintainer decision 2026-12-23
   option (a), the host-carrier feed): the agent

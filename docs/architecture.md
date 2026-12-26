@@ -220,7 +220,7 @@ Two rules define the model:
   as F68 continued: the tc flower punt sits behind
   cradle's tcx ingress attach and never sees the NS
   -- ordering, not match condition; bpftool
-  confirmed in tranche 29 (tranche 29: ordering PASS by bpftool measurement, F69 re-apply/retract PASS but recovery PARTIAL on new F70, cold-state ND FAIL F68 continued, leg 4 FAIL/unproven; F70 fixed in code patch 203, A tcx-prepend probe pending tranche 30)).
+  confirmed in tranche 29 (tranche 30: leg 1 F70 PARTIAL, Invalid handle resolved and recovery applies 200 in both cycles but retract cand-off 502 four times on new F71; kernel QoS same-shape PASS; leg 2 A tcx-prepend PARTIAL, core proven -- order, cold-state ND, no WAN escape, unicast unregressed -- but pin adopt and SVI unproven, strict criteria unmet, no B switch; leg 3 cold-state ND / same-shape PARTIAL, all shapes 5/5, retract 502 F71, MLD unproven; direct-.deb not run; F71/F72/F73 fixed in code patches 206/207/208, live re-validation pending tranche 31)).
 - **An unknown verb fails the whole translation.** Silently
   applying half a configuration is worse than applying none.
 

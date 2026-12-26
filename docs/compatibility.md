@@ -167,7 +167,7 @@ and DHCP onlink missing, plus an unverified area
 behind F61; no product fix; tunnel non-recursion
 not run); plane switch PARTIAL. Tranche 28
 re-ran F68 and FAILed again; live re-validation
-(tranche 29: ordering PASS by bpftool measurement, F69 re-apply/retract PASS but recovery PARTIAL on new F70, cold-state ND FAIL F68 continued, leg 4 FAIL/unproven; F70 fixed in code patch 203, A tcx-prepend probe pending tranche 30); ED-02b.1/b.2 and
+(tranche 30: leg 1 F70 PARTIAL, Invalid handle resolved and recovery applies 200 in both cycles but retract cand-off 502 four times on new F71; kernel QoS same-shape PASS; leg 2 A tcx-prepend PARTIAL, core proven -- order, cold-state ND, no WAN escape, unicast unregressed -- but pin adopt and SVI unproven, strict criteria unmet, no B switch; leg 3 cold-state ND / same-shape PARTIAL, all shapes 5/5, retract 502 F71, MLD unproven; direct-.deb not run; F71/F72/F73 fixed in code patches 206/207/208, live re-validation pending tranche 31); ED-02b.1/b.2 and
 ML-01a are not closed, no parent closes, count
 stays 21 parents.
 The DPDK traffic legs and cradle IPv6 remain
@@ -179,8 +179,8 @@ re-selection, load-balancing and override in
 tranche 23, kernel multilink with carrier timed
 failover and kernel IPv6 steering in tranche 24, with
 AF-XDP static-candidate core PASSing in tranche 25
-with cradle cold-state IPv6 (F68) FAILing again
-in tranche 29 (tranche 29: ordering PASS by bpftool measurement, F69 re-apply/retract PASS but recovery PARTIAL on new F70, cold-state ND FAIL F68 continued, leg 4 FAIL/unproven; F70 fixed in code patch 203, A tcx-prepend probe pending tranche 30) (open item
+with cradle cold-state IPv6 (F68) probed
+in tranche 30 (tranche 30: leg 1 F70 PARTIAL, Invalid handle resolved and recovery applies 200 in both cycles but retract cand-off 502 four times on new F71; kernel QoS same-shape PASS; leg 2 A tcx-prepend PARTIAL, core proven -- order, cold-state ND, no WAN escape, unicast unregressed -- but pin adopt and SVI unproven, strict criteria unmet, no B switch; leg 3 cold-state ND / same-shape PARTIAL, all shapes 5/5, retract 502 F71, MLD unproven; direct-.deb not run; F71/F72/F73 fixed in code patches 206/207/208, live re-validation pending tranche 31) (open item
 ED-02), so no
 data plane is production-verified. The full list of what is open
 is [open-items.md](open-items.md); this document is the
@@ -435,7 +435,7 @@ Three levels, kept separate everywhere in this project:
   PASSed F65/F67 and left F66 PARTIAL (F68), and
   tranche 28 FAILed cold-state ND again (F68
   continued) and exposed F69, live re-validation
-  (tranche 29: ordering PASS by bpftool measurement, F69 re-apply/retract PASS but recovery PARTIAL on new F70, cold-state ND FAIL F68 continued, leg 4 FAIL/unproven; F70 fixed in code patch 203, A tcx-prepend probe pending tranche 30); ED-02b.2/ML-01a
+  (tranche 30: leg 1 F70 PARTIAL, Invalid handle resolved and recovery applies 200 in both cycles but retract cand-off 502 four times on new F71; kernel QoS same-shape PASS; leg 2 A tcx-prepend PARTIAL, core proven -- order, cold-state ND, no WAN escape, unicast unregressed -- but pin adopt and SVI unproven, strict criteria unmet, no B switch; leg 3 cold-state ND / same-shape PARTIAL, all shapes 5/5, retract 502 F71, MLD unproven; direct-.deb not run; F71/F72/F73 fixed in code patches 206/207/208, live re-validation pending tranche 31); ED-02b.2/ML-01a
   and ED-02b.1 not closed, 21 parents unchanged,
   plus DPDK vfio binding and reboot persistence on virtio NICs
   (link criterion unmet in the lab). This is a VM/veth medium:
@@ -453,7 +453,7 @@ Three levels, kept separate everywhere in this project:
   IPv6 steering static-candidate core PASSed
   tranche 25 (F60), with cradle cold-state IPv6 (F68)
   FAILing again in tranche 28, re-validation
-  (tranche 29: ordering PASS by bpftool measurement, F69 re-apply/retract PASS but recovery PARTIAL on new F70, cold-state ND FAIL F68 continued, leg 4 FAIL/unproven; F70 fixed in code patch 203, A tcx-prepend probe pending tranche 30));
+  (tranche 30: leg 1 F70 PARTIAL, Invalid handle resolved and recovery applies 200 in both cycles but retract cand-off 502 four times on new F71; kernel QoS same-shape PASS; leg 2 A tcx-prepend PARTIAL, core proven -- order, cold-state ND, no WAN escape, unicast unregressed -- but pin adopt and SVI unproven, strict criteria unmet, no B switch; leg 3 cold-state ND / same-shape PARTIAL, all shapes 5/5, retract 502 F71, MLD unproven; direct-.deb not run; F71/F72/F73 fixed in code patches 206/207/208, live re-validation pending tranche 31));
   VPP-to-VPP
   certificate negotiation and full certificate
   redistribution proof (the ED-02a.1 multi-VM remainder;
@@ -494,7 +494,7 @@ listed here but open there is process or proposal bookkeeping.
   matters most.
 - **WAN default-route candidates: static core
   live-verified, actuation remainder pending**
-  (F60/F61-F69, tranches 25-28): gateway/
+  (F60/F61-F73, tranches 25-30): gateway/
   gateway6, DHCP/RA/NetworkManager-learned and operator
   defaults compete by metric in the forwarding FIB only;
   the host management default is never taken. Cradle
@@ -522,7 +522,30 @@ listed here but open there is process or proposal bookkeeping.
   and it exposed F69 (every apply after the first
   502 on the ingress/clsact teardown name mismatch,
   retract included; fixed in code patch 201).
-  Live re-validation is pending tranche 30.
+  Tranche 30 (all legs, after one deployment-scp
+  approval-timeout stop and resume): leg 1 F70
+  PARTIAL (Invalid handle resolved, recovery
+  applies 200 in both cycles, retract cand-off
+  502 four times on new F71), kernel QoS
+  same-shape PASS (every apply 200), leg 2 A
+  tcx-prepend PARTIAL with the core proven
+  (order, cold-state ND, no WAN escape, unicast
+  unregressed; pin adopt and SVI unproven, strict
+  criteria unmet, no B switch), leg 3 cold-state
+  ND / same-shape PARTIAL (all shapes 5/5,
+  same-shape surfaces proven, retract 502 F71,
+  MLD unproven); direct-.deb fallback not run;
+  VM cleanup done, configVersion 1031, br1
+  residue resolved. F71 (declaration vs nested
+  reference confusion) is fixed in code patch
+  206, F72 (zebra-rs restart evaporates the
+  document/VRF/tcx with no re-convergence path)
+  in patch 207 by a zebra watchdog restoring via
+  the engine full sync, and F73 (bridge addr6
+  never crossed add-switch) in patch 208; the
+  kernel bridge rendering gap stays a named
+  parity residue. Live re-validation is pending
+  tranche 31.
   The direct-.deb fallback was not run. On zebra-rs,
   BGP redistribution renders `connected`, so kernel
   routes are not

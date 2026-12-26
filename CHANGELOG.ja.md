@@ -188,6 +188,33 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Changed
 
+- **Phase 6 第30弾結果の反映、F71〜F73コード
+  修正**（未決事項 ED-02）：判定どおり記録し
+  格上げなし。全脚実行（配備scp承認タイムアウト
+  で一度停止後再開）：脚1 F70 PARTIAL（Invalid
+  handle解消・復旧apply2周全て200も撤回
+  cand-offが新規F71で4回502）、kernel QoS
+  同型面PASS（全apply200）、脚2 A tcx prepend
+  PARTIAL中核成立（順序・冷状態ND・WAN放出
+  なし・unicast退行なし実測。pin adopt・SVI
+  不成立で厳密条件未達、B切替不要）、脚3冷状態
+  ND・同型面PARTIAL（全形状5/5、撤回502 F71、
+  MLD未証明）。直接deb未実施、VM cleanup完了
+  configVersion 1031・br1残留解消。観測可能な
+  修正：パッチ206で転送VRFの宣言とネスト参照を
+  一体化（空形状はどちらも描画せず、routing
+  単独形状は両方描画）し撤回が自己矛盾で失敗
+  しなくなり、パッチ207でzebra-rs再起動時に
+  保存プランを自動復旧（watchdog、engine経由
+  full sync、単一適用者維持。再起動後
+  running-config空は未実測で第31弾捕捉で確定）、
+  パッチ208でbridge addr6をadd-switch経由で
+  cradle／VPP SVIへ運びます（kernel bridge
+  未描画はparity残件として名指し）。A本実装
+  前提としてpredicate拡張、bpffs pin EPERM
+  原因、VLANローカル宛unicast・eBPF license
+  判断が残ります。ED-02b.1／b.2・ML-01a未閉鎖、
+  閉じた親はなく未決親21件不変。
 - **Phase 6 第29弾結果の反映**（未決事項 ED-02）：
   判定どおり記録し格上げなし。脚1順序確定PASS
   （bpftoolでtcx/ingress cradle_tc link attachが
