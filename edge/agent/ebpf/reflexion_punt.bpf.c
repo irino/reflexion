@@ -38,6 +38,18 @@
  *     addresses stay on the datapath;
  *   - IPv4 multicast destination (224.0.0.0/4) and
  *     limited broadcast (255.255.255.255);
+ *   - destination MAC in the local_macs map: bridge
+ *     SVI MACs only. cradle's datapath is per-port
+ *     L2/L3 exclusive (PORT_F_L2 wins in both the TC
+ *     and XDP dispatch, pinned-object disassembly,
+ *     tranche 32): a bridge member frame addressed
+ *     to the SVI MAC with a remote destination IP
+ *     (IRB transit) is L2-switched/flooded and never
+ *     reaches the L3 FIB, so it must punt to the
+ *     kernel bridge for local delivery and VRF
+ *     forwarding. Routed-port MACs are deliberately
+ *     NOT in this map: WAN transit addressed to a
+ *     routed port must stay on cradle's L3 stage;
  *   - destination in the local_addrs map: this host's
  *     own addresses (plan-static plus runtime-collected
  *     at converge time), keyed as 16 bytes — IPv6 as
@@ -93,6 +105,17 @@ struct {
 	__type(value, __u8);
 } local_addrs SEC(".maps");
 
+/* Bridge SVI MAC set: 6-byte key, value unused. */
+struct mac_key {
+	__u8 mac[6];
+};
+struct {
+	__uint(type, 1); /* BPF_MAP_TYPE_HASH */
+	__uint(max_entries, 256);
+	__type(key, struct mac_key);
+	__type(value, __u8);
+} local_macs SEC(".maps");
+
 static long (*bpf_map_lookup_elem)(void *map, const void *key) = (void *)1;
 static long (*bpf_skb_load_bytes)(void *skb, __u32 off, void *to, __u32 len) =
 	(void *)26;
@@ -118,10 +141,18 @@ int reflexion_punt(struct __sk_buff *skb)
 	/* L2 broadcast destination punts before any
 	 * ethertype/VLAN parse. */
 	__u8 mac[6];
-	if (!bpf_skb_load_bytes(skb, 0, mac, 6) &&
-	    mac[0] == 0xff && mac[1] == 0xff && mac[2] == 0xff &&
-	    mac[3] == 0xff && mac[4] == 0xff && mac[5] == 0xff)
-		return TCX_PASS;
+	if (!bpf_skb_load_bytes(skb, 0, mac, 6)) {
+		if (mac[0] == 0xff && mac[1] == 0xff && mac[2] == 0xff &&
+		    mac[3] == 0xff && mac[4] == 0xff && mac[5] == 0xff)
+			return TCX_PASS;
+		/* SVI MAC destination (IRB transit and SVI
+		 * unicast alike): before any VLAN parse, so
+		 * tagged SVI traffic punts too. */
+		struct mac_key mkey = {};
+		__builtin_memcpy(mkey.mac, mac, 6);
+		if (bpf_map_lookup_elem(&local_macs, &mkey))
+			return TCX_PASS;
+	}
 
 	int ok = 1;
 	__u16 ethertype = load_be16(skb, 12, &ok);

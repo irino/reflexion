@@ -9216,13 +9216,20 @@ impl Translator {
                             push_addr(&broadcast);
                         }
                     }
+                    let svi_interfaces: Vec<String> = self
+                        .switches
+                        .iter()
+                        .map(|switch| format!("br{}", switch.bridge))
+                        .collect();
                     cradle_punt = crate::cradlepunt::CradlePunt {
                         interfaces: punt_ports,
                         local_addresses,
+                        svi_interfaces,
+                        local_macs: Vec::new(),
                     }
                     .normalised();
                     notes.push(
-                        "dataplane cradle: multicast/ND/RA/MLD, ARP, broadcast, link-local and local-address unicast are punted to the kernel stack by the reflexion_punt tcx program ahead of cradle_tc (F68/F74: the cradle datapath FIB-forwards solicited-node multicast toward the default route, consumes SVI unicast, and has no punt knob; the clsact flower form never ran because tcx precedes clsact); the punt5 core is tranche-30 live-proved, the local-address map and lifecycle are live-unproven until the next tranche, and the upstream datapath punt remains the proper fix"
+                        "dataplane cradle: multicast/ND/RA/MLD, ARP, broadcast, link-local and local-address unicast are punted to the kernel stack by the reflexion_punt tcx program ahead of cradle_tc (F68/F74: the cradle datapath FIB-forwards solicited-node multicast toward the default route, consumes SVI unicast, and has no punt knob; the clsact flower form never ran because tcx precedes clsact); the punt5 core is tranche-30 live-proved and cold ND tranche-32 live-proved, bridge transit addressed to the SVI MAC punts by SVI MAC (cradle L2/L3 dispatch is per-port exclusive, tranche-32) and is live-unproven until the next tranche, VRRP virtual-MAC transit is not covered, and the upstream datapath punt remains the proper fix"
                             .to_string(),
                     );
                 }
@@ -14948,6 +14955,8 @@ mod tests {
             plan.host_commands
         );
         assert_eq!(plan.cradle_punt.interfaces, ["br1", "eth0", "eth1", "eth2"]);
+        assert_eq!(plan.cradle_punt.svi_interfaces, ["br1"]);
+        assert!(plan.cradle_punt.local_macs.is_empty());
         assert!(
             plan.cradle_punt
                 .local_addresses

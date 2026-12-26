@@ -6040,6 +6040,25 @@ impl RealTarget {
             Ok(output) if output.success => {
                 match serde_json::from_str::<serde_json::Value>(&output.stdout) {
                     Ok(value) => {
+                        if let Some(items) = value.as_array() {
+                            for item in items {
+                                let Some(name) =
+                                    item.get("ifname").and_then(serde_json::Value::as_str)
+                                else {
+                                    continue;
+                                };
+                                if !desired.svi_interfaces.iter().any(|svi| svi == name) {
+                                    continue;
+                                }
+                                if let Some(mac) = item
+                                    .get("address")
+                                    .and_then(serde_json::Value::as_str)
+                                    .and_then(crate::cradlepunt::parse_mac)
+                                {
+                                    desired.local_macs.push(mac);
+                                }
+                            }
+                        }
                         for (name, addresses) in crate::sysinfo::parse_ip_addr_json(&value) {
                             if !desired.interfaces.contains(&name) {
                                 continue;
@@ -13604,6 +13623,9 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
                 .expect("punt lock")
                 .set_local_addresses(addresses)
         }
+        fn set_local_macs(&mut self, macs: &[[u8; 6]]) -> Result<(), String> {
+            self.0.lock().expect("punt lock").set_local_macs(macs)
+        }
         fn query_tcx(
             &mut self,
             interface: &str,
@@ -13634,7 +13656,7 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
                 .respond(
                     "ip -json addr",
                     CmdOutput::ok(
-                        "[{\"ifname\":\"eth1\",\"addr_info\":[{\"family\":\"inet\",\"local\":\"192.168.50.1\",\"prefixlen\":24},{\"family\":\"inet6\",\"local\":\"fe80::1\",\"prefixlen\":64}]},{\"ifname\":\"enp0s17\",\"addr_info\":[{\"family\":\"inet\",\"local\":\"10.99.0.5\",\"prefixlen\":24}]}]",
+                        "[{\"ifname\":\"br1\",\"address\":\"02:00:00:00:50:01\",\"addr_info\":[]},{\"ifname\":\"eth1\",\"address\":\"02:00:00:00:99:99\",\"addr_info\":[{\"family\":\"inet\",\"local\":\"192.168.50.1\",\"prefixlen\":24},{\"family\":\"inet6\",\"local\":\"fe80::1\",\"prefixlen\":64}]},{\"ifname\":\"enp0s17\",\"addr_info\":[{\"family\":\"inet\",\"local\":\"10.99.0.5\",\"prefixlen\":24}]}]",
                     ),
                 )
                 .respond(
@@ -13661,6 +13683,8 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
             cradle_punt: crate::cradlepunt::CradlePunt {
                 interfaces: vec!["br1".to_string(), "eth1".to_string()],
                 local_addresses: vec!["192.168.50.1".parse().unwrap()],
+                svi_interfaces: vec!["br1".to_string()],
+                local_macs: vec![],
             },
             ..Default::default()
         };
@@ -13672,6 +13696,10 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
                 // fe80::1 folded from runtime; the
                 // management address stays out.
                 "map 192.168.50.1,fe80::1",
+                // SVI MAC only; the routed eth1 MAC
+                // stays out so WAN transit keeps the
+                // cradle L3 stage.
+                "macmap 02:00:00:00:50:01",
                 "attach br1",
                 "attach eth1",
                 "query br1",
