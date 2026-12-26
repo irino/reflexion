@@ -28,6 +28,7 @@ pub mod client;
 pub mod config;
 pub mod control;
 pub mod cradleml;
+pub mod cradlepunt;
 pub mod daemonconf;
 pub mod defaultroute;
 pub mod dump;

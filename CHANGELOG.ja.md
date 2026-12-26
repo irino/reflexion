@@ -54,6 +54,26 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Added
 
+- **cradle tcx punt部品（未配線）**（finding
+  F68／F74、未決事項 ED-02）：小型SCHED_CLS eBPF
+  プログラム`reflexion_punt`（事前コンパイル済み
+  オブジェクトをコミット・埋め込み、
+  `scripts/build-cradle-punt.sh`で再生成／
+  `--check`、MIT OR GPL-2.0-or-later）とaya 0.16
+  loader／lifecycleモジュール（`cradlepunt`：
+  `PuntOps` seam、link fd保持、bpffs pin不使用、
+  kernel >= 6.6ゲート、`query_tcx`順序検証と
+  再attach修復、外国punt拒否）を追加しました。
+  predicateは第30弾で実機証明済みのpunt5（IPv6
+  multicast／link-local／NS・NA、IPv4 multicast／
+  limited broadcast）にL2 broadcast、ARP、単一／
+  QinQ VLAN parse、SVI／port／VLAN unicast向け
+  ローカルアドレスmapを加えたものです。まだ
+  何もattachしません（配線は次パッチ）。map／
+  QinQ／lifecycle部はunit／object parse検証のみで
+  実機未証明です。閉じる項目はなく未決親21件
+  不変です。
+
 - **WAN デフォルト経路候補モデル**（発見事項 F60、
   未決事項 ED-02。2026-12-25 本人方針：IPv4 は原典
   互換、IPv6 も同じポリシー）：gateway／gateway6、

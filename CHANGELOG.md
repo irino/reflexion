@@ -55,6 +55,25 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Added
 
+- **Cradle tcx punt component, unwired** (findings
+  F68/F74, open item ED-02): `reflexion_punt`, a
+  small SCHED_CLS eBPF program (precompiled object
+  committed and embedded, `scripts/build-cradle-punt.sh`
+  regenerates/`--check`s it; MIT OR GPL-2.0-or-later)
+  plus its aya 0.16 loader/lifecycle module
+  (`cradlepunt`: `PuntOps` seam, fd-held links, no
+  bpffs pin, kernel >= 6.6 gate, `query_tcx` order
+  verification with re-attach repair, foreign-punt
+  refusal). The predicate is tranche 30's live-proved
+  punt5 (IPv6 multicast/link-local/NS-NA, IPv4
+  multicast/limited broadcast) plus L2 broadcast, ARP,
+  single/QinQ VLAN parsing and a local-address map
+  for SVI/port/VLAN unicast. Nothing attaches yet —
+  plan wiring is the next patch — and the map/QinQ/
+  lifecycle parts are unit/object-parse verified
+  only, live-unproven; no item closes (open parents
+  stay 21).
+
 - **WAN default-route candidate model** (finding
   F60, open item ED-02; maintainer policy
   2026-12-25: IPv4 original parity, IPv6 the same
