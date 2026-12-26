@@ -54,3 +54,4 @@ pub mod upgrade;
 pub mod vppapi;
 pub mod vppgen;
 pub mod watchdog;
+pub mod zebrawatchdog;

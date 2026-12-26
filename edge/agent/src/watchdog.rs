@@ -607,6 +607,33 @@ impl EngineRestorer {
     }
 }
 
+/// One full-sync restore of the saved request set
+/// through the shared sync engine: `Ok(true)` = a
+/// plan was restored, `Ok(false)` = there is no saved
+/// plan (or its request set is empty), a successful
+/// no-op. Shared by the VPP watchdog's
+/// [`EngineRestorer`] and the zebra-rs watchdog
+/// (finding F72): both restore through the engine —
+/// the single writer — never through a second apply
+/// path of their own. The full sync is what makes
+/// the restore re-apply even a document identical to
+/// the saved one: the runtime re-convergence entry
+/// (`converge_runtime`) early-returns on an unchanged
+/// document, which is exactly the state a daemon
+/// restart leaves behind (the saved document file is
+/// unchanged; the daemon's running state is gone).
+pub(crate) fn restore_saved_plan(engine: &SyncEngine, applier: &Applier) -> Result<bool, String> {
+    let state = applier.applied_state().map_err(|err| err.to_string())?;
+    let Some(state) = state else {
+        return Ok(false);
+    };
+    if state.requests.is_empty() {
+        return Ok(false);
+    }
+    engine.sync(&state.requests, true)?;
+    Ok(true)
+}
+
 impl PlanRestorer for EngineRestorer {
     fn expectations(&mut self) -> Expectations {
         match self.applier.applied_state() {
@@ -630,18 +657,7 @@ impl PlanRestorer for EngineRestorer {
     }
 
     fn restore(&mut self) -> Result<bool, String> {
-        let state = self
-            .applier
-            .applied_state()
-            .map_err(|err| err.to_string())?;
-        let Some(state) = state else {
-            return Ok(false);
-        };
-        if state.requests.is_empty() {
-            return Ok(false);
-        }
-        self.engine.sync(&state.requests, true)?;
-        Ok(true)
+        restore_saved_plan(&self.engine, &self.applier)
     }
 }
 

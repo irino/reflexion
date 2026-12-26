@@ -615,6 +615,26 @@ async fn run_channel(config: &AgentConfig, args: &ParsedArgs) -> ExitCode {
     } else {
         None
     };
+    // F72: the zebra-rs counterpart — a zebra-rs
+    // restart evaporates the applied document, the
+    // forwarding VRF, bridges and tcx attachments,
+    // and nothing re-applied them until an unrelated
+    // sync landed (tranche 30). The watchdog probes
+    // the running config and restores the saved plan
+    // as a full sync through the shared engine. It
+    // gates on the control plane, not the data plane:
+    // the document exists on kernel and VPP planes
+    // too, not only cradle. Process supervision stays
+    // systemd's; no restart chain is adopted.
+    let _zebra_watchdog = if reflexion_agent::zebrawatchdog::should_spawn(real_target, plane) {
+        Some(reflexion_agent::zebrawatchdog::spawn_zebra_watchdog(
+            engine.clone(),
+            config.state_dir.clone(),
+            reflexion_agent::realtarget::TargetConfig::default().vtyctl,
+        ))
+    } else {
+        None
+    };
     // ED-15 / F60: the link-monitor thread probes the
     // applied configuration's monitored WAN links,
     // publishes their state, and folds monitor/carrier/
