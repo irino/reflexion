@@ -8783,8 +8783,18 @@ impl Translator {
                 system_config.push("    enabled: true".to_string());
                 // F66 forwarding VRF; management stays
                 // in the default VRF (never listed).
-                system_config.push("vrf:".to_string());
-                system_config.push(format!("- name: {}", crate::defaultroute::FORWARDING_VRF));
+                // Rendered only when a port or switch
+                // actually joins it: an empty cradle
+                // shape (tranche 29's cand-off retract)
+                // otherwise keeps the fwd VRF, its table
+                // and unreachable default alive with no
+                // members, a retract residue. The zebra
+                // document is declarative, so omitting
+                // the section withdraws it.
+                if !self.ifaces.is_empty() || !self.switches.is_empty() {
+                    system_config.push("vrf:".to_string());
+                    system_config.push(format!("- name: {}", crate::defaultroute::FORWARDING_VRF));
+                }
                 // Bridge membership of the switch domains
                 // (ED-08): dev_id -> bridge-domain id,
                 // rendered as the port entries' `bridge:`
@@ -15591,6 +15601,22 @@ mod tests {
             ]
         );
         assert!(plan.vpp_cli.is_empty());
+    }
+
+    #[test]
+    fn empty_cradle_shape_renders_no_forwarding_vrf() {
+        // Tranche 29: cand-off retracted every port
+        // but the fwd VRF (table 1, unreachable
+        // default) stayed, because the vrf section
+        // rendered unconditionally. An empty shape
+        // must not declare it.
+        let plan = translate_with_options(&[], &names(), ControlPlane::ZebraRs, DataPlane::Cradle)
+            .unwrap();
+        assert!(
+            !plan.system_config.iter().any(|line| line.trim() == "vrf:"),
+            "{:?}",
+            plan.system_config
+        );
     }
 
     #[test]
