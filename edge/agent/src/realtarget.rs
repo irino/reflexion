@@ -5314,6 +5314,11 @@ pub fn is_tc_line(line: &str) -> bool {
 ///   other kind occupies the hook and its own delete
 ///   in the same teardown removes it, so a real
 ///   failure of that delete still fails the apply.
+///   The post-retract absent shape `Error: Invalid
+///   handle.` (F70, tranche 29) is deliberately not
+///   classified here: it is judged in `teardown_tc`
+///   only, gated on a `tc qdisc show` readback
+///   proving the hook empty.
 ///
 /// The intent gate is what keeps this safe: a delete
 /// told `File exists` and an add told `address not
@@ -7777,18 +7782,88 @@ impl RealTarget {
         interfaces: &std::collections::BTreeSet<String>,
     ) -> Result<(), String> {
         for interface in interfaces {
-            for argv in [
-                vec!["tc", "qdisc", "del", "dev", interface.as_str(), "root"],
-                vec!["tc", "qdisc", "del", "dev", interface.as_str(), "ingress"],
-                vec!["tc", "qdisc", "del", "dev", interface.as_str(), "clsact"],
-            ] {
+            // Root first, exactly as before: its absent
+            // shapes (handle-zero noqueue, cannot-find)
+            // are classified, and an `Invalid handle`
+            // here is a real failure (an HTB tree may
+            // still be installed), never borrowed by
+            // the F70 gate below.
+            let argv = ["tc", "qdisc", "del", "dev", interface.as_str(), "root"];
+            let output = self.run(&argv)?;
+            let combined = format!("{}{}", output.stdout, output.stderr);
+            if !output.success && !host_command_idempotent(&argv, &combined) {
+                return Err(format!(
+                    "tc teardown on {interface} failed: {}: {}",
+                    argv.join(" "),
+                    output.stderr.trim()
+                ));
+            }
+            // Ingress and clsact share the `ffff:` hook
+            // (F69): attempt both names and collect the
+            // outcomes instead of aborting on the first
+            // failure, because F70's absent shape needs
+            // both results before it can be judged.
+            let mut removed = false;
+            let mut invalid_handle: Option<Vec<String>> = None;
+            for kind in ["ingress", "clsact"] {
+                let argv = ["tc", "qdisc", "del", "dev", interface.as_str(), kind];
                 let output = self.run(&argv)?;
+                if output.success {
+                    removed = true;
+                    continue;
+                }
                 let combined = format!("{}{}", output.stdout, output.stderr);
-                if !output.success && !host_command_idempotent(&argv, &combined) {
-                    return Err(format!(
-                        "tc teardown on {interface} failed: {}",
-                        output.stderr.trim()
-                    ));
+                if host_command_idempotent(&argv, &combined) {
+                    continue;
+                }
+                // F70 (Phase 6 tranche 29, live): after
+                // a retract removed the clsact qdisc and
+                // zebra detached the tcx links, the
+                // empty hook answers the absent delete
+                // with exactly `Error: Invalid handle.`
+                // instead of the never-touched device's
+                // `Cannot find specified qdisc ...`.
+                // That exact shape, on exactly these two
+                // argv, is held for the readback gate
+                // below; it is not a generic idempotence
+                // marker, and no other delete (root
+                // included) can borrow it.
+                if output.stderr.trim() == "Error: Invalid handle." {
+                    invalid_handle = Some(argv.iter().map(|arg| arg.to_string()).collect());
+                    continue;
+                }
+                return Err(format!(
+                    "tc teardown on {interface} failed: {}: {}",
+                    argv.join(" "),
+                    output.stderr.trim()
+                ));
+            }
+            // The readback gate: an Invalid handle is
+            // the absent shape only when the hook is
+            // proven empty. If either delete succeeded
+            // the occupant is already gone. Otherwise
+            // `tc qdisc show` must succeed and name no
+            // ingress/clsact occupant; a show failure
+            // or a remaining occupant propagates the
+            // original failure with its argv, so a
+            // still-installed clsact tree (whose flower
+            // filters would otherwise survive a rebuild
+            // tolerated as "File exists") is never
+            // masked.
+            if let Some(argv) = invalid_handle {
+                if !removed {
+                    let show = self.run(&["tc", "qdisc", "show", "dev", interface.as_str()])?;
+                    let occupied = show.stdout.lines().any(|line| {
+                        let mut toks = line.split_whitespace();
+                        toks.next() == Some("qdisc")
+                            && matches!(toks.next(), Some("ingress" | "clsact"))
+                    });
+                    if !show.success || occupied {
+                        return Err(format!(
+                            "tc teardown on {interface} failed: {}: Error: Invalid handle.",
+                            argv.join(" ")
+                        ));
+                    }
                 }
             }
         }
@@ -13286,6 +13361,129 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
         // Both the rebuild teardown and the restore
         // teardown attempted the clsact delete.
         assert_eq!(runner.calls_matching("tc qdisc del dev eth1 clsact"), 2);
+    }
+
+    /// A runner answering teardown the way tranche
+    /// 29's VM did after a retract (F70): root meets
+    /// noqueue, both hook deletes answer the exact
+    /// Invalid handle absent shape, and the readback
+    /// shows only noqueue (or, when `occupied`, a
+    /// still-installed clsact).
+    fn post_retract_runner(occupied: bool) -> SharedRunner {
+        let show = if occupied {
+            "qdisc noqueue 0: root refcnt 2\nqdisc clsact ffff: parent ffff:fff1\n"
+        } else {
+            "qdisc noqueue 0: root refcnt 2\n"
+        };
+        SharedRunner(Arc::new(Mutex::new(
+            FakeRunner::new()
+                .respond(
+                    "tc qdisc del dev eth1 root",
+                    CmdOutput::failed("Error: Cannot delete qdisc with handle of zero."),
+                )
+                .respond(
+                    "tc qdisc del dev eth1 ingress",
+                    CmdOutput::failed("Error: Invalid handle."),
+                )
+                .respond(
+                    "tc qdisc del dev eth1 clsact",
+                    CmdOutput::failed("Error: Invalid handle."),
+                )
+                .respond("tc qdisc show dev eth1", CmdOutput::ok(show)),
+        )))
+    }
+
+    #[test]
+    fn post_retract_invalid_handle_reapply_converges() {
+        // F70 (Phase 6 tranche 29, live): retract
+        // landed, then every re-apply failed 502 on
+        // the empty hook's Invalid handle absent
+        // shape, restore included; only an apply with
+        // no tc lines on either side succeeded,
+        // because teardown never ran. The readback
+        // gate proves the hook empty and the rebuild
+        // proceeds.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = post_retract_runner(false);
+        let mut target = make_target(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::Kernel,
+        );
+        let plan = EdgePlan {
+            dataplane: DataPlane::Kernel,
+            host_commands: vec![
+                "tc qdisc add dev eth1 clsact".to_string(),
+                "tc filter add dev eth1 ingress protocol ipv6 pref 1 flower dst_ip ff00::/8 action pass"
+                    .to_string(),
+            ],
+            ..Default::default()
+        };
+        target.apply_full(&plan).unwrap();
+        target.apply_full(&plan).unwrap();
+        assert!(runner.calls_matching("tc qdisc show dev eth1") >= 1);
+        assert_eq!(runner.calls_matching("tc qdisc add dev eth1 clsact"), 2);
+    }
+
+    #[test]
+    fn invalid_handle_with_occupant_still_fails() {
+        // The gate must not mask a still-installed
+        // clsact tree: Invalid handle plus a readback
+        // naming the occupant fails, with the argv.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = post_retract_runner(true);
+        let mut target = make_target(
+            dir.path(),
+            Box::new(runner),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::Kernel,
+        );
+        let plan = EdgePlan {
+            dataplane: DataPlane::Kernel,
+            host_commands: vec!["tc qdisc add dev eth1 clsact".to_string()],
+            ..Default::default()
+        };
+        let err = target.apply_full(&plan).unwrap_err();
+        assert!(err.contains("tc qdisc del dev eth1 clsact"), "{err}");
+        assert!(err.contains("Invalid handle"), "{err}");
+    }
+
+    #[test]
+    fn root_invalid_handle_is_not_borrowed() {
+        // Root Invalid handle stays a real failure
+        // even when the hook readback is empty: the
+        // F70 shape belongs to ingress/clsact only.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner(Arc::new(Mutex::new(FakeRunner::new().respond(
+            "tc qdisc del dev eth1 root",
+            CmdOutput::failed("Error: Invalid handle."),
+        ))));
+        let mut target = make_target(
+            dir.path(),
+            Box::new(runner),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::Kernel,
+        );
+        let plan = EdgePlan {
+            dataplane: DataPlane::Kernel,
+            host_commands: vec!["tc qdisc add dev eth1 clsact".to_string()],
+            ..Default::default()
+        };
+        let err = target.apply_full(&plan).unwrap_err();
+        assert!(err.contains("tc qdisc del dev eth1 root"), "{err}");
+        assert!(!host_command_idempotent(
+            &["tc", "qdisc", "del", "dev", "eth1", "root"],
+            "Error: Invalid handle."
+        ));
+        assert!(!host_command_idempotent(
+            &["tc", "qdisc", "add", "dev", "eth1", "clsact"],
+            "Error: Invalid handle."
+        ));
+        assert!(!host_command_idempotent(
+            &["tc", "qdisc", "del", "dev", "eth1", "ingress"],
+            "Error: Invalid handle."
+        ));
     }
 
     #[test]
