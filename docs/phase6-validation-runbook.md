@@ -888,45 +888,56 @@ Recording rules:
   semantics shared by the VPP bridge domain,
   cradle L2_MEMBERS and the kernel bridge, so
   the no-leak criterion cannot be met under
-  switch semantics; member isolation would be a
-  semantics change from the original/VPP form
-  requiring a maintainer decision, still
-  pending. No datapath change was made, F74 is
+  switch semantics; member isolation would be a semantics change from the original/VPP form; by maintainer decision (2026-12-26) switch semantics are accepted and member isolation is not implemented, so the F74 remainder is awaiting proof by the tranche-34 member-to-member L2 leg, with no datapath change made. F74 is
   not closed, and ED-02b.1/b.2, ML-01a and
   ED-02a.4/b.4 closure is not claimed; no parent
   closes, 21 parents unchanged.
-- **Tranche 34 planned (decision gate first, not
-  run):** pass criteria below are conditional on
-  the maintainer decision in item 1; until it is
-  taken, no leg is claimed passed and the
-  tranche-33 no-leak criterion is neither met
-  nor waived.
-  1. **Maintainer decision gate:** choose (i)
-     accept switch semantics and replace the
-     no-leak criterion with the member-to-member
-     L2 leg in item 2, or (ii) implement member
-     isolation as a semantics change (recorded
-     option: target-aware punt plus kernel
-     bridge port flood suppression, both halves
-     required, with same-shape surfaces and
-     risks designed first). Record the decision
-     before running the legs; do not run an
-     isolation leg against an unimplemented
-     design or claim F74 closed on the decision
-     alone.
-  2. **Member-to-member L2 leg:** place a client
-     in the same LAN subnet behind the wan-b-side
-     member; client1 to that client and reverse:
-     ARP and NS resolution, echo both directions,
-     and unknown-unicast delivery (static ARP to
-     an unknown MAC), captured simultaneously on
-     LAN/br1/wan-b. Under decision (i) this leg,
-     with the tranche-33 transit core, is the F74
-     pass material; under decision (ii) the same
-     shape instead proves isolation (no BUM or
-     unknown-unicast crossing, local delivery and
-     transit unregressed) once implemented.
-  3. **Direct mechanism-proof captures:**
+- **Tranche 34 planned (maintainer decision
+  recorded 2026-12-26, not run):** switch
+  semantics are accepted and member isolation is
+  not implemented. The tranche-33 "no LAN ARP/NS
+  leak" criterion is replaced -- not waived as
+  met -- by the member-to-member L2 leg in item
+  1: BUM flooding to other bridge members is the
+  expected switch behaviour, and what remains to
+  prove is that members actually communicate at
+  L2. The decision alone does not close F74; no
+  leg is claimed passed until it runs.
+  1. **Member-to-member L2 leg (F74 pass
+     material, with the tranche-33 transit
+     core):** place a client in the same LAN
+     subnet behind the wan-b-side member and
+     prove, captured simultaneously on
+     LAN/br1/wan-b (host-side p6-wan-b and peer
+     wan-b): (a) ARP and NS resolution in both
+     directions (client1 to that client and
+     reverse), with the request BUM arriving at
+     the other member and the unicast reply
+     returning only to the requester; (b) IPv4
+     and IPv6 unicast echo both directions, all
+     5/5; (c) broadcast and multicast delivery
+     across members (at least one broadcast and
+     one multicast frame each direction, or the
+     crafted BUM set in item 2 tabulated per
+     direction); (d) FDB learning for both
+     client MACs on the correct member ports
+     (`bridge fdb show` and cradle L2 state),
+     before/after; (e) no needless flooding of
+     known unicast: once learned, member-to-
+     member unicast and ARP/NA replies appear
+     only on the destination member, not on
+     other members or the routed WAN; (f) SVI
+     echo and bridge transit unregressed (the
+     tranche-33 leg-1 checks: SVI v4/v6 5/5,
+     transit both directions 5/5, iperf, TTL/
+     hop-limit decrement); (g) withdrawal leaves
+     no residue (bridge, VRF, punt/cradle tc,
+     FDB entries) and re-apply restores traffic.
+     Unknown-unicast delivery (static ARP to an
+     unknown MAC) is recorded as observed
+     behaviour; it is not a pass condition for
+     isolation, since switch semantics flood it.
+  2. **Direct mechanism-proof captures:**
      `bridge -d link show` (flood/bcast_flood/
      mcast_flood/isolated/learning values),
      `bridge fdb show` before/after and
@@ -943,19 +954,25 @@ Recording rules:
      host-side p6-wan-b and the peer wan-b;
      crafted BUM set (DHCP discover, MLD report,
      RA, IPv4 multicast, tagged ARP/NS) one each,
-     tabulated for wan-b arrival.
-  4. **MLD/RA retry:** MLD report captured on
+     tabulated for wan-b arrival. These captures
+     prove the flooding subject; they do not
+     re-open the accepted switch semantics.
+  3. **MLD/RA retry:** MLD report captured on
      the LAN with no WAN escape in a join/query/
      delayed window, or recorded unproven again
      (crafted reports are supplement only); RA
      only with the daemon precondition stated --
      if no RA daemon is present, record that and
      leave RA response unproven, never pass it
-     from RS capture alone.
-  5. **Direct-.deb fallback:** run it, or record
+     from RS capture alone. Member-to-member
+     arrival of MLD/RA BUM is switch behaviour
+     and is tabulated in item 2, not counted as
+     a leak.
+  4. **Direct-.deb fallback:** run it, or record
      it not run again; the apt pin route alone
-     does not count as this leg.
-  6. **F75 VLAN:** decision pending -- no
+     does not count as this leg, and a not-run
+     leg is never counted in any pass.
+  5. **F75 VLAN:** decision pending -- no
      re-validation leg until the VLAN
      implementation decision is taken; record the
      limitation as-is (tagged local-destination
@@ -963,9 +980,10 @@ Recording rules:
      deviceType deferred) and never claim VLAN
      support from tagged ARP/NS punt alone. Pass
      criteria are the numbered items above as
-     written, conditional on item 1; never claim
-     a leg ran that did not run.
-
+     written; never claim a leg ran that did not
+     run, and never close F74, ED-02b.1/b.2,
+     ML-01a or ED-02a.4/b.4 on the decision or on
+     a partial leg.
 ### P6-09 — Multilink failover and quality re-selection
 
 - **Items:** ML-01 (failover/quality), ED-02b, ML-04

@@ -730,71 +730,92 @@ Docker の状態を採取し、`SHA256SUMS` で封をして tar 化します。
   メンバーへfloodするのはVPP bridge domain・
   cradle L2_MEMBERS・kernel bridge三面共通の
   switch意味論であり、漏れなし条件はswitch
-  意味論では原理的に満たせません。メンバー
-  隔離は原典・VPP形からの意味論変更で本人
-  決定待ち。datapath変更は行っておらず、F74は
+  意味論では原理的に満たせません。メンバー隔離は原典・VPP形からの意味論変更であり、本人決定（2026-12-26）でswitch意味論として受容しメンバー隔離は実装せず、F74残件は第34弾メンバー間L2脚での証明待ちです。datapath変更は行っておらず、F74は
   閉じていません。ED-02b.1／b.2・ML-01a・
   ED-02a.4／b.4閉鎖主張なし、閉じた親はなく
   未決親21件不変。
-- **第34弾予定（本人決定ゲート先行、未実施）：**
-  下記合格条件は項目1の本人決定を前提とする
-  条件付きです。決定前はどの脚も合格と主張
-  せず、第33弾の漏れなし条件は満たされた
-  ことにも免除されたことにもしません。
-  1. **本人決定ゲート：** (i) switch意味論を
-     受容し、漏れなし条件を項目2のメンバー間
-     L2脚へ置換するか、(ii) 意味論変更として
-     メンバー隔離を実装するか（記録案：
-     target-aware punt＋kernel bridge port
-     flood抑制の両方必須、同型面・リスクを
-     先に設計）を選ぶ。脚の実行前に決定を
-     記録し、未実装の設計に対して隔離脚を
-     走らせたり、決定のみでF74閉鎖を主張
-     したりしない。
-  2. **メンバー間L2脚：** wan-b側メンバーの
-     配下に同一LANサブネットのclientを置き、
-     client1⇔そのclient双方向でARP／NS解決・
-     echo双方向・unknown unicast到達（未知MAC
-     宛静的ARP）をLAN／br1／wan-b同時捕捉で
-     確認する。決定(i)では本脚と第33弾transit
-     中核がF74合格材料になり、決定(ii)では
-     実装後に同じ形状で隔離（BUM・unknown
-     unicastが越えないこと、local deliveryと
-     transitの退行なし）を証明する。
-  3. **機構直接証明キャプチャ：**
+- **第34弾予定（本人決定2026-12-26記録済み、
+  未実施）：** switch意味論として受容し、
+  メンバー隔離は実装しません。第33弾の
+  「LAN ARP／NS漏れなし」条件は、満たされた
+  ことにするのではなく、項目1のメンバー間
+  L2脚へ置換します。他bridgeメンバーへの
+  BUM floodはswitch動作として期待どおりで、
+  証明すべき残件はメンバー同士が実際にL2で
+  通信できることです。決定のみでF74は
+  閉じず、実施していない脚を合格と主張
+  しません。
+  1. **メンバー間L2脚（第33弾transit中核と
+     合わせてF74合格材料）：** wan-b側
+     メンバーの配下に同一LANサブネットの
+     clientを置き、LAN／br1／wan-b同時捕捉
+     （host側p6-wan-bとpeer wan-bの両方）で
+     次を証明する。(a) ARP／NS解決が双方向
+     （client1→そのclientと逆向き）で成立し、
+     要求BUMが他メンバーへ到達し、unicast
+     応答は要求元へだけ戻る。(b) IPv4／IPv6
+     unicast echo双方向、全て5/5。
+     (c) broadcast／multicastがメンバー間を
+     到達する（各方向少なくともbroadcast
+     1件・multicast 1件、または項目2の
+     crafted BUM一式を方向別に表化）。
+     (d) 両client MACのFDB学習が正しい
+     メンバーportに付く（`bridge fdb show`と
+     cradle L2状態、前後）。(e) 既知unicastの
+     不要floodなし：学習後はメンバー間
+     unicastとARP／NA応答が宛先メンバーに
+     だけ現れ、他メンバーやrouted WANへ
+     出ない。(f) SVI／transit退行なし
+     （第33弾脚1の確認：SVI v4／v6 5/5、
+     transit双方向5/5、iperf、TTL／hlim
+     減衰）。(g) 撤回残留なし（bridge・VRF・
+     punt／cradle tc・FDB）で、再applyで
+     交通が復旧する。unknown unicast到達
+     （未知MAC宛静的ARP）は観測動作として
+     記録し、switch意味論ではfloodするため
+     隔離の合格条件にはしない。
+  2. **機構直接証明キャプチャ：**
      `bridge -d link show`（flood／bcast_flood／
      mcast_flood／isolated／learning実値）、
      `bridge fdb show` 前後、`ip -d link br1`。
      BUM注入前後の `vtyctl show ebpf stats`
-     （punt対象BUMでcradle flood statが増えない
-     こと）。puntとcradle_tcの `bpftool prog
-     show` run_cnt差分（chain終了の数値証明）。
-     ホスト発BUM対照（br1からbroadcast
-     ping／arping、ff02::1宛ping6、LAN／wan-b
-     同時捕捉、第33弾非漏れの再現または説明）。
+     （punt対象BUMでcradle flood statが
+     増えないこと）。puntとcradle_tcの
+     `bpftool prog show` run_cnt差分（chain
+     終了の数値証明）。ホスト発BUM対照
+     （br1からbroadcast ping／arping、
+     ff02::1宛ping6、LAN／wan-b同時捕捉、
+     第33弾非漏れの再現または説明）。
      tcpdumpはhost側p6-wan-bとpeer wan-bの
      両方。crafted BUM一式（DHCP discover、
      MLD report、RA、IPv4 multicast、tagged
      ARP／NS）を各1発注入しwan-b到達を表化。
-  4. **MLD／RA再試行：** MLD reportをjoin・
+     これらはflooding主体の証明であり、
+     受容済みswitch意味論を蒸し返さない。
+  3. **MLD／RA再試行：** MLD reportをjoin・
      query・遅延窓でLAN捕捉しWAN放出なしを
      確認するか、未証明と再度記録する
-     （crafted reportは補充のみ）。RAはdaemon
-     前提を明示した場合のみで、RA daemon不在
-     ならその旨記録してRA応答は未証明のまま
-     とし、RS捕捉のみで合格にしない。
-  5. **直接debフォールバック：** 実走するか
+     （crafted reportは補充のみ）。RAは
+     daemon前提を明示した場合のみで、RA
+     daemon不在ならその旨記録してRA応答は
+     未証明のままとし、RS捕捉のみで合格に
+     しない。MLD／RA BUMのメンバー間到達は
+     switch動作として項目2で表化し、漏れと
+     数えない。
+  4. **直接debフォールバック：** 実走するか
      未実施と再度記録すること。aptピン経路
-     のみではこの脚に数えない。
-  6. **F75 VLAN：** 判断待ち——VLAN本実装判断
-     が決まるまで再検証脚に置かず、制限を
+     のみではこの脚に数えず、未実施脚を
+     合格に含めない。
+  5. **F75 VLAN：** 判断待ち——VLAN本実装
+     判断が決まるまで再検証脚に置かず、制限を
      そのまま記録する（taggedローカル宛
      unicastのWAN転送、保存VLAN deviceType
      deferred）。tagged ARP／NSのpunt成立を
      もってVLAN対応済みにしない。合格条件は
-     項目1を前提とする上記番号項目のとおりで、
-     実施していない脚を実施したと主張しない。
-
+     上記番号項目のとおりで、実施していない
+     脚を実施したと主張せず、決定のみや
+     部分脚でF74・ED-02b.1／b.2・ML-01a・
+     ED-02a.4／b.4を閉じない。
 ### P6-09 — multilink フェイルオーバと品質再選択
 
 - **項目：** ML-01（フェイルオーバ／品質）、ED-02b、ML-04

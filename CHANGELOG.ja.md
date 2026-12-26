@@ -208,6 +208,25 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Changed
 
+- **F74 floodをswitch意味論として受容、
+  第34弾合格条件を置換**（未決事項 ED-02、
+  本人決定2026-12-26）：文書のみ、
+  datapath変更なし。他bridgeメンバーへの
+  BUM floodはVPP bridge domain・cradle
+  L2_MEMBERS・kernel bridge三面共通の
+  switch意味論として受容し、メンバー隔離は
+  実装しません。第33弾の「LAN ARP／NS
+  漏れなし」条件は第34弾メンバー間L2脚
+  （ARP／NS解決とunicast双方向、
+  broadcast／multicast到達、FDB学習、
+  既知unicastの不要floodなし、SVI／transit
+  退行なし、撤回残留なし）へ置換し、
+  機構直接証明キャプチャ、MLD／RA再試行、
+  直接deb（実走しない限り未実施）、F75制限を
+  併記しました。第33弾transit中核は維持し、
+  F74は閉じず、ED-02b.1／b.2・ML-01a・
+  ED-02a.4／b.4閉鎖主張なし、未決親21件不変。
+
 - **Phase 6 第33弾結果の反映、F74 flood機構記録、
   本人決定待ち**（未決事項 ED-02）：判定どおり
   記録し格上げなし、datapath変更なし。脚1 F74

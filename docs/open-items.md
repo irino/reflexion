@@ -3434,23 +3434,7 @@ closes, count stays 21 parents.
   L2_MEMBERS and the kernel bridge, and is
   required for member-to-member L2 reachability;
   the no-leak criterion therefore cannot be met
-  under switch semantics. Member isolation would
-  be a semantics change from the original/VPP
-  form and needs a maintainer decision, still
-  pending; no datapath change has been made and
-  no speculative fix is recorded as implemented.
-  If isolation is decided, the recorded option
-  needs both halves together -- target-aware punt
-  (ARP/NS punted only when the target is a local
-  address, otherwise left to cradle flood) plus
-  kernel bridge port flood suppression -- with
-  same-shape surfaces (RS/RA, MLD, DHCP, IPv4
-  multicast, unknown unicast via cradle flood,
-  VRRP virtual MAC, tagged BUM) and risks
-  (payload parsing, flood-flag ownership versus
-  zebra-rs enslavement, DHCP server behind a
-  member) to be designed then; it is decision-
-  pending material only.
+  under switch semantics. Member isolation would be a semantics change from the original/VPP form; by maintainer decision (2026-12-26) switch semantics are accepted, member isolation is not implemented, and the F74 remainder is awaiting proof by the tranche-34 member-to-member L2 leg. No datapath change has been made and no speculative fix is recorded as implemented. The isolation alternative considered -- target-aware punt (ARP/NS punted only when the target is a local address, otherwise left to cradle flood) plus kernel bridge port flood suppression, both halves together -- is recorded as not adopted, with its same-shape surfaces (RS/RA, MLD, DHCP, IPv4 multicast, unknown unicast via cradle flood, VRRP virtual MAC, tagged BUM) and risks (payload parsing, flood-flag ownership versus zebra-rs enslavement, DHCP server behind a member) retained only as the reason it was not chosen.
 - Finding F75 (tranche 32, recorded limitation):
   VLAN-tagged local-destination unicast is not
   punted. On a manual VLAN 100 shape, tagged

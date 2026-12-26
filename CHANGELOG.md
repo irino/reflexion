@@ -210,6 +210,27 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Changed
 
+- **F74 flood accepted as switch semantics;
+  tranche-34 criterion replaced** (open item
+  ED-02, maintainer decision 2026-12-26):
+  documentation only, no datapath change. Bridge
+  BUM flooding to other members is accepted as
+  the switch semantics shared by the VPP bridge
+  domain, cradle L2_MEMBERS and the kernel
+  bridge; member isolation is not implemented.
+  The tranche-33 "no LAN ARP/NS leak" criterion
+  is replaced by a tranche-34 member-to-member
+  L2 leg (ARP/NS resolution and unicast both
+  directions, broadcast/multicast delivery, FDB
+  learning, no needless known-unicast flooding,
+  SVI/transit unregressed, clean withdrawal),
+  plus direct mechanism-proof captures, MLD/RA
+  retry, direct-.deb (not run unless actually
+  run) and the F75 limitation. The tranche-33
+  transit core stands; F74 is not closed and
+  ED-02b.1/b.2, ML-01a and ED-02a.4/b.4 closure
+  is not claimed; 21 parents unchanged.
+
 - **Phase 6 tranche 33 results reflected; F74
   flood mechanism recorded, decision pending**
   (open item ED-02): recorded exactly as judged,
