@@ -1333,6 +1333,22 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Fixed
 
+- **cradle bridge SVIアドレスをzebra-rs文書へ
+  描画**（finding F74、未決事項 ED-02）：第31弾で
+  NDはbridgeアドレスから応答する一方、SVI宛
+  echo／ARPが両ファミリとも0/5でした。SVI
+  アドレスはhost commandのみでzebra-rsの視界に
+  無く、cradle L2段がlocal entryを導出せずSVI
+  unicastをkernel local delivery前に消費した
+  ためです。bridge interface entryに
+  `ipv4/address`と（ある場合）`ipv6/address`を
+  追加しました。ピン留めzebra-rs 26.12.4が
+  ローカルプローブで受理・読み戻し一致した形
+  です。host address commandは、文書アドレス
+  単独でSVI交通が実機証明されるまで第二の
+  所有者として残します。datapath配送は実機
+  未証明で、閉じる項目はなく未決親21件不変です。
+
 - **tc teardown が ingress と並んで clsact も
   削除します**（agent、未決事項 ED-02、発見
   事項 F69）：cradle の punt フィルタは clsact

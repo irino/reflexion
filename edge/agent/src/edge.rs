@@ -6956,9 +6956,30 @@ impl Translator {
     /// zebra-rs drops `interface` addresses for a device
     /// created in the same commit (its YANG documents the
     /// limitation), so the address cannot ride the
-    /// document; the host creates the device first and
+    /// document alone; the host creates the device first and
     /// zebra-rs's bridge create (NLM_F_CREATE |
-    /// NLM_F_REPLACE) adopts it. Extending the domain
+    /// NLM_F_REPLACE) adopts it. Since F74 the SVI
+    /// addresses are *also* rendered into the document
+    /// (in `finish`): tranche 31 showed ND answering from
+    /// the host-command address while SVI unicast/ARP
+    /// traffic was consumed by cradle's L2 stage before
+    /// kernel local delivery, and the SVI address was
+    /// absent from zebra-rs's own view — the datapath
+    /// derived no local entry for it. The pinned
+    /// zebra-rs 26.12.4 accepts `ipv4/address` and
+    /// `ipv6/address` on the bridge interface entry and
+    /// reads them back exactly (local probe, config
+    /// acceptance only; datapath delivery is live-
+    /// unproven until the next tranche). The host
+    /// commands stay until that live proof exists: they
+    /// create the device the document adopts and carry
+    /// the address if the document form is dropped for
+    /// a same-commit-created device, so the two owners
+    /// converge on the same address instead of either
+    /// being load-bearing alone. Unify on the document
+    /// (and drop the host address commands) only after
+    /// a live tranche proves SVI echo/ARP with the
+    /// document address alone. Extending the domain
     /// over EVPN is not rendered: no flexiWAN verb
     /// carries a VNI or a fabric peer, so there is
     /// nothing to map it from.
@@ -6993,7 +7014,7 @@ impl Translator {
             }
         }
         self.notes.push(format!(
-            "add-switch {addr}: cradle data plane: bridge domain {name} is declared in the zebra-rs config and its member ports are enslaved there (forwarding in the eBPF engine); the bridge device and its address are host commands — zebra-rs drops interface addresses for a device created in the same commit, so the address cannot ride the config document"
+            "add-switch {addr}: cradle data plane: bridge domain {name} is declared in the zebra-rs config and its member ports are enslaved there (forwarding in the eBPF engine); the bridge device and its address are host commands and the SVI addresses are also rendered into the zebra-rs document (F74: absent from zebra-rs's view, the SVI had no datapath local entry and SVI unicast/ARP never reached kernel local delivery; the document form is config-acceptance-probed against the pinned zebra-rs, datapath delivery live-unproven, so both owners stay until a live tranche proves the document address alone)"
         ));
         self.switches.push(Switch {
             addr: addr.to_string(),
@@ -9056,7 +9077,7 @@ impl Translator {
                     .collect();
                 ports.sort_by(|a, b| a.1.cmp(b.1));
                 ports.dedup_by(|a, b| a.1 == b.1);
-                if !ports.is_empty() {
+                if !ports.is_empty() || !self.switches.is_empty() {
                     system_config.push("interface:".to_string());
                     for (dev_id, name) in ports {
                         system_config.push(format!("- if-name: {name}"));
@@ -9070,13 +9091,34 @@ impl Translator {
                         system_config.push("    enabled: true".to_string());
                     }
                     // Bridge SVIs carry the VRF binding
-                    // for their members (F66 probe shape).
+                    // for their members (F66 probe shape)
+                    // and, since F74, their addresses in
+                    // the document: without them zebra-rs
+                    // derived no local entry for the SVI
+                    // and cradle's L2 stage consumed SVI
+                    // unicast/ARP before kernel local
+                    // delivery (tranche 31: ND answered,
+                    // echo 0/5 both families). The shape
+                    // is the pinned zebra-rs 26.12.4
+                    // probe's accepted/read-back-exact
+                    // form; datapath delivery is live-
+                    // unproven. The host address commands
+                    // stay as the second owner until then
+                    // (see `add_switch_cradle`).
                     for switch in &self.switches {
                         system_config.push(format!("- if-name: br{}", switch.bridge));
                         system_config
                             .push(format!("  vrf: {}", crate::defaultroute::FORWARDING_VRF));
                         system_config.push("  ebpf:".to_string());
                         system_config.push("    enabled: true".to_string());
+                        system_config.push("  ipv4:".to_string());
+                        system_config.push("    address:".to_string());
+                        system_config.push(format!("    - address: {}", switch.addr));
+                        if let Some(addr6) = &switch.addr6 {
+                            system_config.push("  ipv6:".to_string());
+                            system_config.push("    address:".to_string());
+                            system_config.push(format!("    - address: {addr6}"));
+                        }
                     }
                 }
                 if !self.switches.is_empty() {
@@ -14840,6 +14882,16 @@ mod tests {
             doc.contains("- if-name: eth0\n  vrf: fwd\n  ebpf:"),
             "{doc}"
         );
+        // F74: the SVI entry carries its IPv4 address
+        // in the document (the pinned zebra-rs probe
+        // shape), beside the host commands below.
+        assert!(
+            doc.contains(
+                "- if-name: br1\n  vrf: fwd\n  ebpf:\n    enabled: true\n  ipv4:\n    address:\n    - address: 192.168.2.1/24"
+            ),
+            "{doc}"
+        );
+        assert!(!doc.contains("ipv6:"), "{doc}");
         // The bridge device and its address are host
         // commands, in creation order.
         let bridge_lines: Vec<&String> = plan
@@ -14942,6 +14994,23 @@ mod tests {
                     "ip address add fd00:2::1/64 dev br1",
                     "ip link set dev br1 up",
                 ]
+            );
+            // F74: both SVI addresses ride the document
+            // in the pinned probe's shape, whichever
+            // order the members translated in.
+            let doc = plan.system_config.join("\n");
+            assert!(
+                doc.contains(
+                    "- if-name: br1\n  vrf: fwd\n  ebpf:\n    enabled: true\n  ipv4:\n    address:\n    - address: 192.168.2.1/24\n  ipv6:\n    address:\n    - address: fd00:2::1/64"
+                ),
+                "{doc}"
+            );
+            assert!(
+                plan.notes
+                    .iter()
+                    .any(|note| note.contains("F74") && note.contains("live-unproven")),
+                "{:?}",
+                plan.notes
             );
             // No member port carries either address.
             for dev in ["eth1", "eth2"] {

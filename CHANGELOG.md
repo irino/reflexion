@@ -1451,6 +1451,23 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **Cradle bridge SVI addresses render into the
+  zebra-rs document** (finding F74, open item ED-02):
+  tranche 31 showed ND answering from the bridge
+  address while SVI echo/ARP was 0/5 in both
+  families — the SVI address existed only as a host
+  command, absent from zebra-rs's view, so cradle's
+  L2 stage derived no local entry and consumed SVI
+  unicast before kernel local delivery. The bridge
+  interface entry now also carries `ipv4/address`
+  and (when present) `ipv6/address`, the shape the
+  pinned zebra-rs 26.12.4 accepts and reads back
+  exactly in a local probe. The host address
+  commands stay as a second owner until a live
+  tranche proves SVI traffic with the document
+  address alone; datapath delivery is live-unproven
+  and no item closes (open parents stay 21).
+
 - **tc teardown removes clsact alongside ingress**
   (agent, open item ED-02; finding F69): the cradle
   punt filters install a clsact qdisc, but teardown
