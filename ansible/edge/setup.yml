@@ -58,6 +58,19 @@
         fail_msg: "edge_dataplane cradle requires edge_control_plane: zebrars."
       when: edge_dataplane == "cradle"
 
+    # F68/F74: the agent's cradle tcx punt
+    # (reflexion_punt, attached ahead of cradle_tc)
+    # needs tcx link attach, kernel >= 6.6. The agent
+    # also gates at apply time by name; asserting here
+    # fails the deployment before anything is
+    # installed instead of the first cradle apply.
+    - name: Require kernel >= 6.6 for the cradle data plane (tcx punt)
+      ansible.builtin.assert:
+        that:
+          - ansible_kernel is version('6.6', '>=')
+        fail_msg: "edge_dataplane cradle requires kernel >= 6.6 for the reflexion_punt tcx attach (running {{ ansible_kernel }})."
+      when: edge_dataplane == "cradle"
+
     # Plane exclusivity convergence (ED-09b): re-running
     # this playbook with a different plane selection must
     # not leave the previous plane programming the edge.

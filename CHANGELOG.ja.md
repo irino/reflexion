@@ -208,6 +208,28 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Changed
 
+- **cradle punt配線、clsact flower描画撤去**
+  （finding F68／F74、未決事項 ED-02）：cradle
+  プランは`tc flower` host command（tcxがclsact
+  より前で走るため一度も実行されなかった、第29弾
+  実測）の代わりにtyped `cradle_punt` section
+  （port＋bridge SVI、subnet broadcast含む
+  plan静的ローカルアドレス）を持ちます。real
+  targetは変更前にkernel >= 6.6＋object loadを
+  preflightし、host command後・zebra-rs文書直前に
+  runtime収集ローカルアドレスを畳んで
+  `reflexion_punt`を`LinkOrder::first()`でattach、
+  文書後に陳腐化link detachとtcx順序検証／修復を
+  行います（外国puntは名指し拒否）。runtime
+  再収束と起動時1回の再収束でagent／zebra-rs
+  再起動後も再attachします。Ansibleはcradleに
+  kernel >= 6.6をassertし、agent unitに
+  CAP_BPF／CAP_NET_ADMIN（root実行）要件を記録
+  しました。tc teardown機構はflower時代プラン
+  からの移行契約として残します。unit／fake seam
+  検証のみで、実機の順序／交通証明は次弾です。
+  閉じる項目はなく未決親21件不変です。
+
 - **Phase 6 第30弾結果の反映、F71〜F73コード
   修正**（未決事項 ED-02）：判定どおり記録し
   格上げなし。全脚実行（配備scp承認タイムアウト

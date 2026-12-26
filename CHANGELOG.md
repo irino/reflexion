@@ -210,6 +210,30 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Changed
 
+- **Cradle punt wired; clsact flower rendering
+  removed** (findings F68/F74, open item ED-02):
+  cradle plans now carry the typed `cradle_punt`
+  section (ports + bridge SVIs, plan-static local
+  addresses including subnet broadcasts) instead of
+  `tc flower` host commands, which never ran (tcx
+  precedes clsact, tranche 29). The real target
+  preflights kernel >= 6.6 + object load before any
+  mutation, attaches `reflexion_punt` at
+  `LinkOrder::first()` with runtime-collected local
+  addresses folded in after the host commands and
+  before the zebra-rs document, then detaches stale
+  links and verifies/repairs tcx order after it
+  (foreign punt refused by name); runtime
+  re-convergence and one startup re-convergence
+  re-attach after agent/zebra-rs restarts. Ansible
+  asserts kernel >= 6.6 for cradle and the agent
+  unit records the CAP_BPF/CAP_NET_ADMIN root
+  requirement. The tc teardown machinery stays as
+  the migration contract for flower-era plans.
+  Unit/fake-seam verified only; live order/traffic
+  proof is the next tranche's and no item closes
+  (open parents stay 21).
+
 - **Phase 6 tranche 30 results reflected; F71-F73
   fixed in code** (open item ED-02): recorded
   exactly as judged, no upgrades. All legs ran

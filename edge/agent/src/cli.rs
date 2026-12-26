@@ -486,6 +486,13 @@ pub fn plan_text(plan: &EdgePlan) -> String {
             out.push('\n');
         }
     }
+    out.push_str("# cradle punt\n");
+    for iface in &plan.cradle_punt.interfaces {
+        out.push_str(&format!("cradle-punt attach {iface}\n"));
+    }
+    for addr in &plan.cradle_punt.local_addresses {
+        out.push_str(&format!("cradle-punt local {addr}\n"));
+    }
     out.push_str("# host files\n");
     for file in &plan.host_files {
         out.push_str(&format!("{} mode {:04o}\n", file.path, file.mode));
@@ -649,6 +656,11 @@ pub fn build_engine(
         let steering = crate::cradleml::CradleMultilinkTarget::load(&config.state_dir)
             .map_err(crate::applier::ApplyError::Invalid)?;
         target.set_cradle_multilink(steering);
+        // F68/F74: the tcx punt component, cradle +
+        // real target only (the file target programs
+        // nothing; other planes' stacks already
+        // receive this traffic).
+        target.set_cradle_punt(Box::new(crate::cradlepunt::ProdPuntOps::new()));
     }
     crate::sync::SyncEngine::with_options_and_target(
         &config.state_dir,

@@ -5919,6 +5919,13 @@ pub struct RealTarget {
     multilink: Option<MultilinkTarget>,
     kernel_ml: Option<crate::kernelml::KernelMultilinkTarget>,
     cradle_ml: Option<crate::cradleml::CradleMultilinkTarget>,
+    /// The cradle tcx punt component (F68/F74),
+    /// composed only on the cradle data plane with
+    /// the real target. A plan carrying a punt
+    /// section without this composed fails by name:
+    /// applying cradle without the punt is the F68
+    /// blackhole behind a green apply.
+    punt: Option<Box<dyn crate::cradlepunt::PuntOps>>,
     cfg: TargetConfig,
     names: NameBook,
     /// Detected management interface, persisted in the
@@ -5971,6 +5978,7 @@ impl RealTarget {
             multilink,
             kernel_ml: None,
             cradle_ml: None,
+            punt: None,
             cfg,
             names,
             detected_management,
@@ -5997,6 +6005,98 @@ impl RealTarget {
     /// channel; the document stays single-writer).
     pub fn set_cradle_multilink(&mut self, target: crate::cradleml::CradleMultilinkTarget) {
         self.cradle_ml = Some(target);
+    }
+
+    /// Composes the cradle tcx punt component
+    /// (F68/F74): on the cradle data plane the plan's
+    /// punt section is converged around the zebra-rs
+    /// document apply (preflight before anything
+    /// moves, attach+map after the host commands and
+    /// before the document, detach+order-verify after
+    /// it).
+    pub fn set_cradle_punt(&mut self, ops: Box<dyn crate::cradlepunt::PuntOps>) {
+        self.punt = Some(ops);
+    }
+
+    /// The punt desired state for `plan`, with the
+    /// runtime-collected local addresses folded in:
+    /// the plan record carries the static half, and
+    /// DHCP/RA/SLAAC addresses only exist on the host,
+    /// so `ip -json addr` (through the runner seam)
+    /// contributes every address on the desired
+    /// interfaces at converge time. A collection
+    /// failure is journaled by name and convergence
+    /// proceeds on the static half — the runtime
+    /// re-convergence tick retries, and failing the
+    /// whole apply over an inventory hiccup would
+    /// wedge configuration behind it; the static set
+    /// still covers every address the plan programs.
+    fn punt_desired(&mut self, plan: &EdgePlan) -> crate::cradlepunt::CradlePunt {
+        let mut desired = plan.cradle_punt.clone();
+        if desired.is_empty() {
+            return desired;
+        }
+        match self.run(&["ip", "-json", "addr"]) {
+            Ok(output) if output.success => {
+                match serde_json::from_str::<serde_json::Value>(&output.stdout) {
+                    Ok(value) => {
+                        for (name, addresses) in crate::sysinfo::parse_ip_addr_json(&value) {
+                            if !desired.interfaces.contains(&name) {
+                                continue;
+                            }
+                            for cidr in addresses {
+                                let bare = cidr.split('/').next().unwrap_or(&cidr);
+                                if let Ok(addr) = bare.parse::<std::net::IpAddr>() {
+                                    desired.local_addresses.push(addr);
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => eprintln!(
+                        "reflexion-agent: cradle punt runtime address collection:                          cannot parse ip -json addr output ({err}); converging on the                          plan-static local set only (F68/F74)"
+                    ),
+                }
+            }
+            Ok(output) => eprintln!(
+                "reflexion-agent: cradle punt runtime address collection:                  ip -json addr failed ({}); converging on the plan-static local                  set only (F68/F74)",
+                output.stderr.trim()
+            ),
+            Err(err) => eprintln!(
+                "reflexion-agent: cradle punt runtime address collection: {err};                  converging on the plan-static local set only (F68/F74)"
+            ),
+        }
+        desired.normalised()
+    }
+
+    /// The composed punt ops, or the named refusal
+    /// when a plan wants a punt this target cannot
+    /// actuate (composition bug — never a silent
+    /// skip). An empty desired set needs no ops:
+    /// links die with the process that held them, so
+    /// a plane switch's new process has nothing to
+    /// detach.
+    fn punt_ops(
+        &mut self,
+        desired: &crate::cradlepunt::CradlePunt,
+    ) -> Result<Option<&mut (dyn crate::cradlepunt::PuntOps + 'static)>, String> {
+        match &mut self.punt {
+            Some(ops) => Ok(Some(&mut **ops)),
+            None if desired.is_empty() => Ok(None),
+            None => Err(format!(
+                "plan carries a cradle punt section for {} but no punt component is                  composed on this target; refusing to apply cradle without the                  multicast/ND/local punt (F68/F74)",
+                desired.interfaces.join(", ")
+            )),
+        }
+    }
+
+    /// Whole punt convergence for the runtime/startup
+    /// path (see `converge_runtime`).
+    fn converge_punt(&mut self, plan: &EdgePlan) -> Result<(), String> {
+        let desired = self.punt_desired(plan);
+        match self.punt_ops(&desired)? {
+            Some(ops) => crate::cradlepunt::converge_punt(ops, &desired),
+            None => Ok(()),
+        }
     }
 
     /// The control plane this target was built for
@@ -9481,6 +9581,14 @@ impl RealTarget {
         // a plan needing a reflexion plugin the VPP does
         // not load fails here, with no partial state.
         let (lan_nat_needed, local_control_needed) = self.plugin_preflight(plan, &retract)?;
+        // Cradle punt preflight (F68/F74) before
+        // anything moves: kernel >= 6.6 and the
+        // embedded object loads, or the apply fails by
+        // name with no partial state. Only a non-empty
+        // desired set gates; retraction never does.
+        if let Some(ops) = self.punt_ops(&plan.cradle_punt)? {
+            crate::cradlepunt::preflight_punt(ops, &plan.cradle_punt)?;
+        }
         // SRv6 conversion guard (ED-09a): warn loudly
         // about kernel seg6-encap routes linux-cp cannot
         // convert into VPP; never a silent drop.
@@ -9738,6 +9846,17 @@ impl RealTarget {
                 }
             }
         }
+        // Cradle punt attach+map (F68/F74): after the
+        // host commands created the devices (bridge
+        // SVIs) and immediately before the zebra-rs
+        // document, so cradle_tc attaches behind an
+        // already-first punt and the map already
+        // judges local unicast. The runtime-collected
+        // local addresses fold in here.
+        let punt_desired = self.punt_desired(plan);
+        if let Some(ops) = self.punt_ops(&punt_desired)? {
+            crate::cradlepunt::attach_punt(ops, &punt_desired)?;
+        }
         if plan.plane == ControlPlane::ZebraRs {
             self.exec_zebra(plan, &merged_routing_yaml, had_previous_zebra)?;
         } else {
@@ -9757,6 +9876,15 @@ impl RealTarget {
                 );
             }
             self.exec_frr_apply(&apply_frr)?;
+        }
+        // Cradle punt finish (F68/F74): detach links
+        // the desired set dropped, verify tcx order
+        // by query_tcx now that cradle_tc has
+        // (re)attached, repair drift by re-attach, and
+        // fail by name on a foreign punt or an
+        // unrepairable chain.
+        if let Some(ops) = self.punt_ops(&punt_desired)? {
+            crate::cradlepunt::finish_punt(ops, &punt_desired)?;
         }
         // F44 readback: the plan's static routes must
         // actually reach the VPP FIB through linux-cp;
@@ -10004,6 +10132,15 @@ impl PlanTarget for RealTarget {
     /// overlay-only changes converge here, under the
     /// sync engine's target lock.
     fn converge_runtime(&mut self, plan: &EdgePlan) -> Result<(), String> {
+        // Cradle punt re-convergence (F68/F74) before
+        // any early return: an agent restart dropped
+        // the fd-held links, a zebra-rs restart
+        // re-attached cradle_tc, and runtime local
+        // addresses (DHCP/RA) move without a plan
+        // change — none of which the document-diff
+        // early return below can see. Startup runs
+        // this once via reconverage_runtime.
+        self.converge_punt(plan)?;
         if plan.dataplane != DataPlane::Cradle {
             return self.converge_default_routes(plan, &EdgePlan::default());
         }
@@ -13264,8 +13401,14 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
         target.apply_full(&plan).unwrap();
     }
 
-    /// The cradle punt shape (F68) on a physical port
-    /// and a bridge SVI, as edge.rs renders it.
+    /// The legacy pre-tcx cradle punt shape (patch
+    /// 199's clsact flower filters) on a physical port
+    /// and a bridge SVI. edge.rs no longer renders it
+    /// (the typed cradle_punt section replaced it,
+    /// F68/F74); these tests keep the shape as the
+    /// migration teardown contract: an edge upgrading
+    /// from a flower plan must still tear the clsact
+    /// tree down cleanly (F69/F70), restore included.
     fn clsact_plan() -> EdgePlan {
         EdgePlan {
             dataplane: DataPlane::Kernel,
@@ -13432,6 +13575,145 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
         // Both the rebuild teardown and the restore
         // teardown attempted the clsact delete.
         assert_eq!(runner.calls_matching("tc qdisc del dev eth1 clsact"), 2);
+    }
+
+    /// Shared fake punt ops, so a test can read the
+    /// recorded calls after the target owns the box.
+    #[derive(Clone, Default)]
+    struct SharedPunt(Arc<Mutex<crate::cradlepunt::FakePuntOps>>);
+
+    impl SharedPunt {
+        fn calls(&self) -> Vec<String> {
+            self.0.lock().expect("punt lock").calls.clone()
+        }
+    }
+
+    impl crate::cradlepunt::PuntOps for SharedPunt {
+        fn preflight(&mut self, desired: &crate::cradlepunt::CradlePunt) -> Result<(), String> {
+            self.0.lock().expect("punt lock").preflight(desired)
+        }
+        fn attach(&mut self, interface: &str) -> Result<(), String> {
+            self.0.lock().expect("punt lock").attach(interface)
+        }
+        fn detach(&mut self, interface: &str) -> Result<(), String> {
+            self.0.lock().expect("punt lock").detach(interface)
+        }
+        fn set_local_addresses(&mut self, addresses: &[std::net::IpAddr]) -> Result<(), String> {
+            self.0
+                .lock()
+                .expect("punt lock")
+                .set_local_addresses(addresses)
+        }
+        fn query_tcx(
+            &mut self,
+            interface: &str,
+        ) -> Result<Vec<crate::cradlepunt::TcxProgram>, String> {
+            self.0.lock().expect("punt lock").query_tcx(interface)
+        }
+        fn attached(&self) -> Vec<String> {
+            self.0.lock().expect("punt lock").attached()
+        }
+        fn own_program_id(&self) -> Option<u32> {
+            self.0.lock().expect("punt lock").own_program_id()
+        }
+    }
+
+    #[test]
+    fn cradle_punt_converges_around_the_zebra_document() {
+        // F68/F74 wiring: preflight before anything
+        // moves, attach+map (runtime addresses folded
+        // in, management interface excluded) before
+        // the zebra-rs document, order verify after
+        // it; retraction detaches; a punt plan without
+        // the component composed fails by name; and
+        // runtime re-convergence re-attaches ahead of
+        // the document-diff early return.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner(Arc::new(Mutex::new(
+            FakeRunner::new()
+                .respond(
+                    "ip -json addr",
+                    CmdOutput::ok(
+                        "[{\"ifname\":\"eth1\",\"addr_info\":[{\"family\":\"inet\",\"local\":\"192.168.50.1\",\"prefixlen\":24},{\"family\":\"inet6\",\"local\":\"fe80::1\",\"prefixlen\":64}]},{\"ifname\":\"enp0s17\",\"addr_info\":[{\"family\":\"inet\",\"local\":\"10.99.0.5\",\"prefixlen\":24}]}]",
+                    ),
+                )
+                .respond(
+                    "show running-config",
+                    CmdOutput::ok("system:\ninterface:\n"),
+                ),
+        )));
+        let punt = SharedPunt::default();
+        let mut target = RealTarget::new(
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            dir.path(),
+            cfg_for(dir.path()),
+            ControlPlane::ZebraRs,
+            DataPlane::Cradle,
+            None,
+        )
+        .unwrap();
+        target.set_cradle_punt(Box::new(punt.clone()));
+        let plan = EdgePlan {
+            plane: ControlPlane::ZebraRs,
+            dataplane: DataPlane::Cradle,
+            system_config: vec!["system:".to_string(), "interface:".to_string()],
+            cradle_punt: crate::cradlepunt::CradlePunt {
+                interfaces: vec!["br1".to_string(), "eth1".to_string()],
+                local_addresses: vec!["192.168.50.1".parse().unwrap()],
+            },
+            ..Default::default()
+        };
+        target.apply_full(&plan).unwrap();
+        assert_eq!(
+            punt.calls(),
+            [
+                "preflight br1,eth1",
+                // fe80::1 folded from runtime; the
+                // management address stays out.
+                "map 192.168.50.1,fe80::1",
+                "attach br1",
+                "attach eth1",
+                "query br1",
+                "query eth1",
+            ]
+        );
+        // Runtime re-convergence (agent restart: links
+        // gone with the old process) re-attaches even
+        // though the document is unchanged.
+        let punt2 = SharedPunt::default();
+        target.set_cradle_punt(Box::new(punt2.clone()));
+        target.converge_runtime(&plan).unwrap();
+        assert!(
+            punt2.calls().contains(&"attach eth1".to_string()),
+            "{:?}",
+            punt2.calls()
+        );
+        // Retraction detaches everything.
+        target
+            .apply_full_replacing(&EdgePlan::default(), &plan)
+            .unwrap();
+        assert!(
+            punt2.calls().contains(&"detach br1".to_string())
+                && punt2.calls().contains(&"detach eth1".to_string()),
+            "{:?}",
+            punt2.calls()
+        );
+        // No component composed: named refusal, never
+        // a silent cradle apply without the punt.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut bare = RealTarget::new(
+            Box::new(SharedRunner::default()),
+            Box::new(FakeVppApiOps::default()),
+            dir2.path(),
+            cfg_for(dir2.path()),
+            ControlPlane::ZebraRs,
+            DataPlane::Cradle,
+            None,
+        )
+        .unwrap();
+        let err = bare.apply_full(&plan).unwrap_err();
+        assert!(err.contains("no punt component"), "{err}");
     }
 
     /// A runner answering teardown the way tranche
@@ -17514,6 +17796,7 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
         )
         .unwrap();
         target.set_cradle_multilink(steering);
+        target.set_cradle_punt(Box::new(crate::cradlepunt::FakePuntOps::new()));
         let engine = SyncEngine::with_options_and_target(
             dir.path(),
             ControlPlane::ZebraRs,
@@ -17596,6 +17879,7 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
         )
         .unwrap();
         target.set_cradle_multilink(steering);
+        target.set_cradle_punt(Box::new(crate::cradlepunt::FakePuntOps::new()));
         let engine = SyncEngine::with_options_and_target(
             dir.path(),
             ControlPlane::ZebraRs,

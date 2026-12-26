@@ -505,6 +505,17 @@ pub struct EdgePlan {
     /// rule.
     #[serde(default)]
     pub forwarding_interfaces: Vec<String>,
+    /// The cradle tcx punt desired state (findings
+    /// F68/F74): interfaces to attach `reflexion_punt`
+    /// on ahead of `cradle_tc`, and the plan-static
+    /// local addresses its map punts unicast for.
+    /// Empty unless the data plane is cradle with the
+    /// zebra-rs control plane. Converged by the real
+    /// target around the zebra-rs document apply; the
+    /// runtime-collected local addresses fold in there,
+    /// never into this record.
+    #[serde(default)]
+    pub cradle_punt: crate::cradlepunt::CradlePunt,
     /// Notes for the operator / applier.
     pub notes: Vec<String>,
 }
@@ -8534,6 +8545,7 @@ impl Translator {
             );
         }
         let mut system_config = Vec::new();
+        let mut cradle_punt = crate::cradlepunt::CradlePunt::default();
         if !self.dataplane.uses_vpp() {
             // Kernel-family data planes forward without
             // VPP: interface addressing moves to host `ip`
@@ -9127,33 +9139,46 @@ impl Translator {
                         system_config.push(format!("- name: br{}", switch.bridge));
                     }
                 }
-                // F68: cradle's eBPF datapath has no
-                // multicast/ND punt. Its TC L3 stage FIB-
-                // looks-up every IPv6 packet, so a neighbor
-                // solicitation to a solicited-node multicast
-                // address matches the forwarding ::/0 and is
-                // forwarded toward the WAN nexthop instead
-                // of reaching kernel ND — cold IPv6 on a LAN
-                // never starts (tranche 27; ARP punts only
-                // because it is non-IP). No zebra-rs/cradle
-                // config knob enables the punt (probed
-                // against the pinned 26.12.4/1.1.10: the
-                // embedded eBPF object has no ND/multicast
-                // test, and the YANG/CLI surface has no ND
-                // leaf). The XDP stage passes plain IPv6 to
-                // TC, so a flower filter ahead of cradle's
-                // TC program can punt link-local control
-                // traffic to the kernel stack: IPv6
-                // multicast (ND, RA, MLD), IPv4 multicast
-                // and broadcast (DHCP discovery, subnet
-                // broadcast) — the same surface, audited
-                // together. The filter ordering against
-                // cradle's program is live-unproven until
-                // tranche 28 captures `tc filter show` and
-                // cold-NS traffic; the upstream datapath
-                // punt remains the proper fix, and the plan
-                // note says so instead of claiming the
-                // workaround is proven.
+                // F68/F74: cradle's eBPF datapath has
+                // no multicast/ND/local punt. Its TC L3
+                // stage FIB-looks-up every IP packet, so
+                // a neighbor solicitation to a
+                // solicited-node multicast address
+                // matches the forwarding ::/0 and is
+                // forwarded toward the WAN nexthop
+                // instead of reaching kernel ND — cold
+                // IPv6 on a LAN never starts (tranche
+                // 27; ARP punts only because it is
+                // non-IP) — and bridge-SVI unicast/ARP
+                // is consumed by the L2 stage before
+                // kernel local delivery (tranche 31,
+                // F74). No zebra-rs/cradle config knob
+                // enables the punt (probed against the
+                // pinned 26.12.4/1.1.10). The clsact
+                // flower filters this replaces (patch
+                // 199) never ran: tcx ingress executes
+                // before clsact (tranche 29,
+                // bpftool-measured), so tranche 28's
+                // cold NS still missed. The plan now
+                // carries the typed punt section: the
+                // real target attaches reflexion_punt
+                // at LinkOrder::first() on every cradle
+                // port and bridge SVI (tranche 30
+                // proved the punt5 core live: order,
+                // cold ND, no WAN emission, unicast
+                // unregressed) with the local-address
+                // map for SVI/port/VLAN unicast. The
+                // map's plan-static half is every
+                // address this set programs (ports,
+                // SVIs, subnet broadcasts — a routed
+                // directed broadcast arrives unicast-
+                // MAC, so the L2-broadcast predicate
+                // alone would miss it); the real target
+                // folds runtime-collected addresses
+                // (DHCP/RA/SLAAC) in at converge time.
+                // Map/QinQ/lifecycle live proof is the
+                // next tranche's; the upstream datapath
+                // punt remains the proper fix.
                 let mut punt_ports: Vec<String> = self
                     .ifaces
                     .iter()
@@ -9165,37 +9190,39 @@ impl Translator {
                 punt_ports.sort();
                 punt_ports.dedup();
                 if !punt_ports.is_empty() {
-                    for name in &punt_ports {
-                        host_commands.push(format!("tc qdisc add dev {name} clsact"));
-                        host_commands.push(format!(
-                            "tc filter add dev {name} ingress protocol ipv6 pref 1 flower dst_ip ff00::/8 action pass"
-                        ));
-                        host_commands.push(format!(
-                            "tc filter add dev {name} ingress protocol ip pref 2 flower dst_ip 224.0.0.0/4 action pass"
-                        ));
-                        host_commands.push(format!(
-                            "tc filter add dev {name} ingress protocol ip pref 3 flower dst_ip 255.255.255.255/32 action pass"
-                        ));
-                        // Subnet-directed broadcast for each
-                        // IPv4 address programmed on the port.
-                        let mut broadcasts: Vec<String> = self
-                            .ifaces
-                            .iter()
-                            .filter(|iface| &iface.resolved_name == name)
-                            .filter_map(|iface| iface.addr_cidr.as_deref())
-                            .filter_map(broadcast_of)
-                            .collect();
-                        broadcasts.sort();
-                        broadcasts.dedup();
-                        for (index, broadcast) in broadcasts.iter().enumerate() {
-                            host_commands.push(format!(
-                                "tc filter add dev {name} ingress protocol ip pref {} flower dst_ip {broadcast}/32 action pass",
-                                4 + index
-                            ));
+                    let mut local_addresses: Vec<std::net::IpAddr> = Vec::new();
+                    let mut push_addr = |text: &str| {
+                        if let Ok(addr) = text.parse::<std::net::IpAddr>() {
+                            local_addresses.push(addr);
+                        }
+                    };
+                    for iface in &self.ifaces {
+                        if let Some(addr) = &iface.addr {
+                            push_addr(addr);
+                        }
+                        if let Some(addr6) = &iface.addr6_cidr {
+                            push_addr(addr6.split('/').next().unwrap_or(addr6));
+                        }
+                        if let Some(broadcast) = iface.addr_cidr.as_deref().and_then(broadcast_of) {
+                            push_addr(&broadcast);
                         }
                     }
+                    for switch in &self.switches {
+                        push_addr(switch.addr.split('/').next().unwrap_or(&switch.addr));
+                        if let Some(addr6) = &switch.addr6 {
+                            push_addr(addr6.split('/').next().unwrap_or(addr6));
+                        }
+                        if let Some(broadcast) = broadcast_of(&switch.addr) {
+                            push_addr(&broadcast);
+                        }
+                    }
+                    cradle_punt = crate::cradlepunt::CradlePunt {
+                        interfaces: punt_ports,
+                        local_addresses,
+                    }
+                    .normalised();
                     notes.push(
-                        "dataplane cradle: IPv6 multicast/ND, IPv4 multicast and broadcast are punted to the kernel stack by tc flower filters ahead of the cradle TC program (F68 workaround: the cradle datapath FIB-forwards solicited-node multicast toward the default route and has no ND punt knob); filter ordering against the cradle program is live-unproven until tranche 28, and the upstream datapath punt remains the proper fix"
+                        "dataplane cradle: multicast/ND/RA/MLD, ARP, broadcast, link-local and local-address unicast are punted to the kernel stack by the reflexion_punt tcx program ahead of cradle_tc (F68/F74: the cradle datapath FIB-forwards solicited-node multicast toward the default route, consumes SVI unicast, and has no punt knob; the clsact flower form never ran because tcx precedes clsact); the punt5 core is tranche-30 live-proved, the local-address map and lifecycle are live-unproven until the next tranche, and the upstream datapath punt remains the proper fix"
                             .to_string(),
                     );
                 }
@@ -9249,6 +9276,7 @@ impl Translator {
                 physical_interfaces,
                 default_routes: default_routes.clone(),
                 forwarding_interfaces: forwarding_interfaces.clone(),
+                cradle_punt,
                 notes,
             });
         }
@@ -9410,6 +9438,7 @@ impl Translator {
             physical_interfaces,
             default_routes,
             forwarding_interfaces,
+            cradle_punt,
             notes,
         })
     }
@@ -14905,12 +14934,26 @@ mod tests {
                 "ip link add br1 type bridge",
                 "ip address add 192.168.2.1/24 dev br1",
                 "ip link set dev br1 up",
-                // F68 punt filters ride the SVI too.
-                "tc qdisc add dev br1 clsact",
-                "tc filter add dev br1 ingress protocol ipv6 pref 1 flower dst_ip ff00::/8 action pass",
-                "tc filter add dev br1 ingress protocol ip pref 2 flower dst_ip 224.0.0.0/4 action pass",
-                "tc filter add dev br1 ingress protocol ip pref 3 flower dst_ip 255.255.255.255/32 action pass",
             ]
+        );
+        // F68/F74: no flower/clsact host commands; the
+        // typed punt section names every port and the
+        // SVI, with the SVI address in the local set.
+        assert!(
+            !plan
+                .host_commands
+                .iter()
+                .any(|line| line.contains("flower") || line.contains("clsact")),
+            "{:?}",
+            plan.host_commands
+        );
+        assert_eq!(plan.cradle_punt.interfaces, ["br1", "eth0", "eth1", "eth2"]);
+        assert!(
+            plan.cradle_punt
+                .local_addresses
+                .contains(&"192.168.2.1".parse().unwrap()),
+            "{:?}",
+            plan.cradle_punt
         );
         // The bridge address is not programmed on a
         // member port; the WAN address still is.
@@ -15228,15 +15271,18 @@ mod tests {
 
     #[test]
     fn cradle_punts_multicast_and_broadcast_to_the_kernel_stack() {
-        // F68: cradle's datapath FIB-forwards solicited-
-        // node multicast toward the default route, so
-        // cold ND never reaches kernel ND. The plan
-        // renders tc flower punt filters (IPv6
-        // multicast, IPv4 multicast/broadcast, subnet
-        // broadcast) on every cradle port and bridge SVI,
-        // with the unproven-ordering disclosure. The
-        // kernel plane renders none (its stack already
-        // receives this traffic).
+        // F68/F74: cradle's datapath FIB-forwards
+        // solicited-node multicast toward the default
+        // route, so cold ND never reaches kernel ND,
+        // and SVI unicast is consumed before local
+        // delivery. The plan carries the typed punt
+        // section (every cradle port; local addresses
+        // including subnet broadcasts for the routed
+        // directed-broadcast form) and no flower/clsact
+        // host commands — tcx precedes clsact, so the
+        // flower form never ran. The kernel plane
+        // carries no punt (its stack already receives
+        // this traffic).
         let names = HashMap::from([
             ("pci:0000:00:08.0".to_string(), "eth0".to_string()),
             ("pci:0000:00:09.0".to_string(), "eth1".to_string()),
@@ -15255,57 +15301,43 @@ mod tests {
         let plan =
             translate_with_options(&requests, &names, ControlPlane::ZebraRs, DataPlane::Cradle)
                 .unwrap();
-        for name in ["eth0", "eth1"] {
-            for line in [
-                format!("tc qdisc add dev {name} clsact"),
-                format!(
-                    "tc filter add dev {name} ingress protocol ipv6 pref 1 flower dst_ip ff00::/8 action pass"
-                ),
-                format!(
-                    "tc filter add dev {name} ingress protocol ip pref 2 flower dst_ip 224.0.0.0/4 action pass"
-                ),
-                format!(
-                    "tc filter add dev {name} ingress protocol ip pref 3 flower dst_ip 255.255.255.255/32 action pass"
-                ),
-            ] {
-                assert!(plan.host_commands.contains(&line), "{line}: {:?}", plan.host_commands);
-            }
+        assert_eq!(plan.cradle_punt.interfaces, ["eth0", "eth1"]);
+        for addr in [
+            "192.168.50.1",
+            "fd00:50::1",
+            "192.168.50.255",
+            "10.10.1.1",
+            "fd00:a::1",
+            // A /30 WAN still has a subnet broadcast.
+            "10.10.1.3",
+        ] {
+            assert!(
+                plan.cradle_punt
+                    .local_addresses
+                    .contains(&addr.parse().unwrap()),
+                "{addr}: {:?}",
+                plan.cradle_punt
+            );
         }
         assert!(
-            plan.host_commands.contains(
-                &"tc filter add dev eth1 ingress protocol ip pref 4 flower dst_ip 192.168.50.255/32 action pass"
-                    .to_string()
-            ),
-            "{:?}",
-            plan.host_commands
-        );
-        // A /30 WAN still has a subnet broadcast.
-        assert!(
-            plan.host_commands.contains(
-                &"tc filter add dev eth0 ingress protocol ip pref 4 flower dst_ip 10.10.1.3/32 action pass"
-                    .to_string()
-            ),
+            !plan
+                .host_commands
+                .iter()
+                .any(|line| line.contains("flower") || line.contains("clsact")),
             "{:?}",
             plan.host_commands
         );
         assert!(
             plan.notes
                 .iter()
-                .any(|note| note.contains("F68 workaround")),
+                .any(|note| note.contains("reflexion_punt tcx") && note.contains("live-unproven")),
             "{:?}",
             plan.notes
         );
         let kernel =
             translate_with_options(&requests, &names, ControlPlane::ZebraRs, DataPlane::Kernel)
                 .unwrap();
-        assert!(
-            !kernel
-                .host_commands
-                .iter()
-                .any(|line| line.contains("flower")),
-            "{:?}",
-            kernel.host_commands
-        );
+        assert!(kernel.cradle_punt.is_empty(), "{:?}", kernel.cradle_punt);
     }
 
     #[test]

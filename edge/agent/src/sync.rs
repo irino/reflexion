@@ -322,6 +322,13 @@ pub fn render_plan(plan: &EdgePlan) -> String {
     for iface in &plan.forwarding_interfaces {
         out.push_str(&format!("forwarding-interface {iface}\n"));
     }
+    out.push_str("# cradle punt\n");
+    for iface in &plan.cradle_punt.interfaces {
+        out.push_str(&format!("cradle-punt attach {iface}\n"));
+    }
+    for addr in &plan.cradle_punt.local_addresses {
+        out.push_str(&format!("cradle-punt local {addr}\n"));
+    }
     out.push_str("# notes\n");
     for line in &plan.notes {
         out.push_str(line);
@@ -866,6 +873,7 @@ fn plan_is_empty(plan: &EdgePlan) -> bool {
         && plan.nm_connections.is_empty()
         && plan.default_routes.is_empty()
         && plan.forwarding_interfaces.is_empty()
+        && plan.cradle_punt.is_empty()
 }
 
 /// The identity of the configuration entity a request speaks
@@ -1220,6 +1228,20 @@ pub fn diff_plans(old: &EdgePlan, new: &EdgePlan) -> (EdgePlan, EdgePlan) {
         diff_records(&old.default_routes, &new.default_routes);
     let (forwarding_interfaces, retract_forwarding) =
         diff_records(&old.forwarding_interfaces, &new.forwarding_interfaces);
+    // The cradle punt section is one typed record
+    // (F68/F74): any change re-converges the whole
+    // desired state (the target's convergence is
+    // attach/detach/map-replace, not line inversion),
+    // and the retract half carries the displaced
+    // record so a plane switch detaches by name.
+    let (cradle_punt, retract_punt) = if old.cradle_punt == new.cradle_punt {
+        (
+            crate::cradlepunt::CradlePunt::default(),
+            crate::cradlepunt::CradlePunt::default(),
+        )
+    } else {
+        (new.cradle_punt.clone(), old.cradle_punt.clone())
+    };
     (
         EdgePlan {
             vpp_cli,
@@ -1237,6 +1259,7 @@ pub fn diff_plans(old: &EdgePlan, new: &EdgePlan) -> (EdgePlan, EdgePlan) {
             physical_interfaces,
             default_routes,
             forwarding_interfaces,
+            cradle_punt,
             notes: Vec::new(),
             ..Default::default()
         },
@@ -1256,6 +1279,7 @@ pub fn diff_plans(old: &EdgePlan, new: &EdgePlan) -> (EdgePlan, EdgePlan) {
             physical_interfaces: retract_physical,
             default_routes: retract_default_routes,
             forwarding_interfaces: retract_forwarding,
+            cradle_punt: retract_punt,
             notes: Vec::new(),
             ..Default::default()
         },
@@ -1347,6 +1371,41 @@ mod tests {
         assert!(apply.nm_connections.is_empty());
         assert_eq!(retract.nm_connections, vec![conn]);
         assert!(!plan_is_empty(&plan));
+    }
+
+    #[test]
+    fn cradle_punt_diffs_as_one_record_and_renders() {
+        // F68/F74: the punt section is one typed
+        // record — a change re-converges the whole
+        // desired state, the retract half carries the
+        // displaced record, an unchanged section diffs
+        // empty, and a punt-only plan is not empty.
+        let punt = crate::cradlepunt::CradlePunt {
+            interfaces: vec!["br1".to_string(), "eth1".to_string()],
+            local_addresses: vec!["192.168.50.1".parse().unwrap()],
+        };
+        let plan = EdgePlan {
+            cradle_punt: punt.clone(),
+            ..Default::default()
+        };
+        let rendered = render_plan(&plan);
+        assert!(
+            rendered.contains("# cradle punt\ncradle-punt attach br1\n"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("cradle-punt local 192.168.50.1\n"),
+            "{rendered}"
+        );
+        assert!(!plan_is_empty(&plan));
+        let (apply, retract) = diff_plans(&EdgePlan::default(), &plan);
+        assert_eq!(apply.cradle_punt, punt);
+        assert!(retract.cradle_punt.is_empty());
+        let (apply, retract) = diff_plans(&plan, &plan);
+        assert!(apply.cradle_punt.is_empty() && retract.cradle_punt.is_empty());
+        let (apply, retract) = diff_plans(&plan, &EdgePlan::default());
+        assert!(apply.cradle_punt.is_empty());
+        assert_eq!(retract.cradle_punt, punt);
     }
 
     #[test]

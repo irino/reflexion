@@ -264,6 +264,15 @@ pub fn attach_punt(ops: &mut dyn PuntOps, desired: &CradlePunt) -> Result<(), St
     if desired.is_empty() {
         return Ok(());
     }
+    // Re-checked here: the runtime-folded set can
+    // exceed what the plan-static preflight judged.
+    if desired.local_addresses.len() > PUNT_MAP_CAPACITY {
+        return Err(format!(
+            "cradle punt local-address set has {} entries, over the map capacity {PUNT_MAP_CAPACITY}; \
+             refusing to truncate local delivery silently (F68/F74)",
+            desired.local_addresses.len()
+        ));
+    }
     ops.set_local_addresses(&desired.local_addresses)?;
     for interface in &desired.interfaces {
         ops.attach(interface)?;
@@ -701,7 +710,7 @@ mod tests {
             OrderVerdict::Ok
         );
         assert_eq!(
-            judge_order(&[cradle.clone()], Some(1)),
+            judge_order(std::slice::from_ref(&cradle), Some(1)),
             OrderVerdict::Missing
         );
         assert_eq!(judge_order(&[], Some(1)), OrderVerdict::Missing);

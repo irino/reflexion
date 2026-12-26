@@ -494,6 +494,25 @@ async fn run_channel(config: &AgentConfig, args: &ParsedArgs) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // F68/F74: one runtime re-convergence at startup.
+    // The punt's link fds died with the previous agent
+    // process (no bpffs pin), so a cradle edge that
+    // restarts the agent alone would run without the
+    // multicast/ND/local punt until the next apply;
+    // reconverage_runtime re-attaches it (and folds
+    // fresh runtime local addresses) under the target
+    // lock. Failure is journaled and the daemon
+    // continues: the next sync/runtime tick retries,
+    // and refusing to start would take management down
+    // with the datapath punt.
+    if real_target {
+        if let Err(err) = engine.reconverage_runtime() {
+            eprintln!(
+                "reflexion-agent: startup runtime re-convergence failed: {err} \
+                 (continuing; the next sync retries)"
+            );
+        }
+    }
     // AG-10: the connection-recovery watchdog's
     // configuration-change record. Every successful sync
     // through the daemon's engine that changes the
