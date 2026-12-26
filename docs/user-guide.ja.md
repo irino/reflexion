@@ -1123,7 +1123,7 @@ rollback` は前の設定スナップショットを復元します。
   F69（2回目以降の apply が全て502、撤回含む。
   パッチ201でコード修正済み、実機再検証待ち）も
   出て、脚3・4と直接 deb フォールバックは
-  未実施です。実機再検証は第29弾待ち（第28弾：冷状態ND FAIL、F68継続、IPv4 PASS。flower pref1カウンタはNS12発で不増、WAN放出・NAなし。脚3・4未実施。F69はパッチ201でコード修正済み、第29弾待ち）です。cradle では同一
+  未実施です。実機再検証は第30弾待ち（第29弾：順序確定PASS（bpftool実測）、F69再apply・撤回PASSも復旧は新規F70でPARTIAL、冷状態ND FAIL F68継続、脚4 FAIL・未証明。F70はパッチ203でコード修正済み、A tcx prependプローブは第30弾待ち）です。cradle では同一
   link-local nexthop が畳まれ、候補デフォルトは
   OSPF／BGP へ再配布されず、link-monitor 判定は probe
   が WAN ホスト netdev に束縛できる場合のみ作動し、

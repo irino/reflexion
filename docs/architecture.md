@@ -220,7 +220,7 @@ Two rules define the model:
   as F68 continued: the tc flower punt sits behind
   cradle's tcx ingress attach and never sees the NS
   -- ordering, not match condition; bpftool
-  confirmation pending tranche 29 (tranche 28: cold-state ND FAIL, F68 continued, IPv4 PASS; flower pref-1 counter flat over 12 NS, no WAN escape, no NA; legs 3-4 not run; F69 fixed in code patch 201, pending tranche 29)).
+  confirmed in tranche 29 (tranche 29: ordering PASS by bpftool measurement, F69 re-apply/retract PASS but recovery PARTIAL on new F70, cold-state ND FAIL F68 continued, leg 4 FAIL/unproven; F70 fixed in code patch 203, A tcx-prepend probe pending tranche 30)).
 - **An unknown verb fails the whole translation.** Silently
   applying half a configuration is worse than applying none.
 

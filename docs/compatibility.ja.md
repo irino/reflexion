@@ -103,7 +103,7 @@ DPDK トラフィック脚と cradle は未検証で、multilink
 kernel multilink＋carrier timed と kernel IPv6
 steering も第24弾で PASSしたものの、AF-XDP IPv6
 steering 静的候補中核は第25弾で PASSし、cradle
-冷状態 IPv6（F68）は第28弾でも FAILし、再検証が第29弾待ち（第28弾：冷状態ND FAIL、F68継続、IPv4 PASS。flower pref1カウンタはNS12発で不増、WAN放出・NAなし。脚3・4未実施。F69はパッチ201でコード修正済み、第29弾待ち）として残ります（未決事項 ED-02）。第24弾
+冷状態 IPv6（F68）は第29弾でも FAILし、再検証が第30弾待ち（第29弾：順序確定PASS（bpftool実測）、F69再apply・撤回PASSも復旧は新規F70でPARTIAL、冷状態ND FAIL F68継続、脚4 FAIL・未証明。F70はパッチ203でコード修正済み、A tcx prependプローブは第30弾待ち）として残ります（未決事項 ED-02）。第24弾
 （2026-12-24）では VPP 再起動直後初回 apply 脚も
 PASSしました（F56 実機解消確認、パッチ177：
 5.1秒で200、configVersion 773→774、保険不発、
@@ -447,7 +447,7 @@ VPP+AF-XDP の合格（単一 VM 版の veth 上を含む）は VPP+DPDK を
   tc teardown 名前不一致で502、撤回含む。
   パッチ201でコード修正済み）も出ました。
   直接 deb フォールバックは未実施、実機再検証は
-  第29弾待ち（第28弾：冷状態ND FAIL、F68継続、IPv4 PASS。flower pref1カウンタはNS12発で不増、WAN放出・NAなし。脚3・4未実施。F69はパッチ201でコード修正済み、第29弾待ち）です。zebra-rs では
+  第30弾待ち（第29弾：順序確定PASS（bpftool実測）、F69再apply・撤回PASSも復旧は新規F70でPARTIAL、冷状態ND FAIL F68継続、脚4 FAIL・未証明。F70はパッチ203でコード修正済み、A tcx prependプローブは第30弾待ち）です。zebra-rs では
   BGP 再配布は `connected` 描画のため、FRR 形式と
   違い kernel 経路は再配布されません（F63）。
 - **配布は tarball のみ**：タグ付きリリースは管理

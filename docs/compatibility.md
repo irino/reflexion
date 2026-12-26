@@ -167,7 +167,7 @@ and DHCP onlink missing, plus an unverified area
 behind F61; no product fix; tunnel non-recursion
 not run); plane switch PARTIAL. Tranche 28
 re-ran F68 and FAILed again; live re-validation
-is pending tranche 29 (tranche 28: cold-state ND FAIL, F68 continued, IPv4 PASS; flower pref-1 counter flat over 12 NS, no WAN escape, no NA; legs 3-4 not run; F69 fixed in code patch 201, pending tranche 29); ED-02b.1/b.2 and
+(tranche 29: ordering PASS by bpftool measurement, F69 re-apply/retract PASS but recovery PARTIAL on new F70, cold-state ND FAIL F68 continued, leg 4 FAIL/unproven; F70 fixed in code patch 203, A tcx-prepend probe pending tranche 30); ED-02b.1/b.2 and
 ML-01a are not closed, no parent closes, count
 stays 21 parents.
 The DPDK traffic legs and cradle IPv6 remain
@@ -180,7 +180,7 @@ tranche 23, kernel multilink with carrier timed
 failover and kernel IPv6 steering in tranche 24, with
 AF-XDP static-candidate core PASSing in tranche 25
 with cradle cold-state IPv6 (F68) FAILing again
-in tranche 28, re-validation pending tranche 29 (tranche 28: cold-state ND FAIL, F68 continued, IPv4 PASS; flower pref-1 counter flat over 12 NS, no WAN escape, no NA; legs 3-4 not run; F69 fixed in code patch 201, pending tranche 29) (open item
+in tranche 29 (tranche 29: ordering PASS by bpftool measurement, F69 re-apply/retract PASS but recovery PARTIAL on new F70, cold-state ND FAIL F68 continued, leg 4 FAIL/unproven; F70 fixed in code patch 203, A tcx-prepend probe pending tranche 30) (open item
 ED-02), so no
 data plane is production-verified. The full list of what is open
 is [open-items.md](open-items.md); this document is the
@@ -435,7 +435,7 @@ Three levels, kept separate everywhere in this project:
   PASSed F65/F67 and left F66 PARTIAL (F68), and
   tranche 28 FAILed cold-state ND again (F68
   continued) and exposed F69, live re-validation
-  pending tranche 29 (tranche 28: cold-state ND FAIL, F68 continued, IPv4 PASS; flower pref-1 counter flat over 12 NS, no WAN escape, no NA; legs 3-4 not run; F69 fixed in code patch 201, pending tranche 29); ED-02b.2/ML-01a
+  (tranche 29: ordering PASS by bpftool measurement, F69 re-apply/retract PASS but recovery PARTIAL on new F70, cold-state ND FAIL F68 continued, leg 4 FAIL/unproven; F70 fixed in code patch 203, A tcx-prepend probe pending tranche 30); ED-02b.2/ML-01a
   and ED-02b.1 not closed, 21 parents unchanged,
   plus DPDK vfio binding and reboot persistence on virtio NICs
   (link criterion unmet in the lab). This is a VM/veth medium:
@@ -453,7 +453,7 @@ Three levels, kept separate everywhere in this project:
   IPv6 steering static-candidate core PASSed
   tranche 25 (F60), with cradle cold-state IPv6 (F68)
   FAILing again in tranche 28, re-validation
-  pending tranche 29 (tranche 28: cold-state ND FAIL, F68 continued, IPv4 PASS; flower pref-1 counter flat over 12 NS, no WAN escape, no NA; legs 3-4 not run; F69 fixed in code patch 201, pending tranche 29));
+  (tranche 29: ordering PASS by bpftool measurement, F69 re-apply/retract PASS but recovery PARTIAL on new F70, cold-state ND FAIL F68 continued, leg 4 FAIL/unproven; F70 fixed in code patch 203, A tcx-prepend probe pending tranche 30));
   VPP-to-VPP
   certificate negotiation and full certificate
   redistribution proof (the ED-02a.1 multi-VM remainder;
@@ -522,7 +522,7 @@ listed here but open there is process or proposal bookkeeping.
   and it exposed F69 (every apply after the first
   502 on the ingress/clsact teardown name mismatch,
   retract included; fixed in code patch 201).
-  Live re-validation is pending tranche 29.
+  Live re-validation is pending tranche 30.
   The direct-.deb fallback was not run. On zebra-rs,
   BGP redistribution renders `connected`, so kernel
   routes are not

@@ -1140,7 +1140,7 @@ rollback` restores the previous configuration snapshot.
   retract included; fixed in code patch 201, live
   re-validation pending); legs 3-4 and the
   direct-.deb fallback were not run. Live
-  re-validation is pending tranche 29 (tranche 28: cold-state ND FAIL, F68 continued, IPv4 PASS; flower pref-1 counter flat over 12 NS, no WAN escape, no NA; legs 3-4 not run; F69 fixed in code patch 201, pending tranche 29). On cradle, identical link-local
+  re-validation is pending tranche 30 (tranche 29: ordering PASS by bpftool measurement, F69 re-apply/retract PASS but recovery PARTIAL on new F70, cold-state ND FAIL F68 continued, leg 4 FAIL/unproven; F70 fixed in code patch 203, A tcx-prepend probe pending tranche 30). On cradle, identical link-local
   nexthops collapse to one; candidate defaults are
   not redistributed into OSPF/BGP; a link-monitor
   verdict actuates only where the probe can bind to

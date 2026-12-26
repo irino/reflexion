@@ -188,6 +188,19 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Changed
 
+- **Phase 6 第29弾結果の反映**（未決事項 ED-02）：
+  判定どおり記録し格上げなし。脚1順序確定PASS
+  （bpftoolでtcx/ingress cradle_tc link attachが
+  clsact flowerより前であることを実測）、脚2
+  PARTIAL（F69再apply・撤回PASS、復旧は新規F70で
+  502）、脚3冷状態ND FAIL（F68継続）、脚4 FAIL・
+  未証明。直接deb未実施、br1残留。F70（撤回後
+  空フックのInvalid handle不在形）はパッチ203で
+  qdisc読み戻しゲートによりコード修正済み、
+  パッチ204で空cradle形状はfwd VRFを描画せず、
+  A tcx prependプローブは第30弾待ち（不成立なら
+  Bへ切替）。ED-02b.1/b.2・ML-01a未閉鎖、未決親
+  21件不変。
 - **Phase 6 第28弾結果の反映**（未決事項 ED-02）：
   判定どおり、格上げなしで記録しました。脚1
   冷状態 ND 中核は FAIL（F68 継続。IPv4 PASS、

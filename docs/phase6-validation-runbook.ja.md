@@ -595,47 +595,48 @@ Docker の状態を採取し、`SHA256SUMS` で封をして tar 化します。
   flower 条件変更は不成立で、上流 datapath
   の punt が本筋です。ED-02b.1／b.2・ML-01a
   は閉じず、閉じた親はなく未決親21件不変です。
-- **第29弾予定（F68／F69 再検証、未実施）：**
-  脚を次のとおり固定します。
-  1. **順序確定を冒頭に：**交通脚の前に、全
-     cradle ポートと bridge SVI で
-     `bpftool net show`（と kernel 版数）を
-     採取し、cradle TC が tcx link attach か
-     clsact filter か、flower フィルタとの
-     attach 順序、プログラム名
-     （`l3_forward_v6` 含む）を記録して tcx
-     配置・順序を確定します。配置が切り分けと
-     異なれば、その旨を記録し、F68 について
-     主張する前に再判定すること。
-  2. **F69 再 apply／撤回／復旧：**初回
-     cradle apply の後、2回目以降の apply
-     （形状変更含む）、撤回 apply、復旧／
-     restore apply が全て200で
-     `configVersion` が進み、`Invalid qdisc
-     name` エラーが出ないこと。事後に撤回
-     残留（flower フィルタ・clsact qdisc・
-     VRF・XDP）が無いことを確認します。
-  3. **冷状態 ND は実装で分けて判定：**現行
-     flower フィルタのままでは FAIL 見込み
-     （pref1 カウンタ不増、NA なし）であり、
-     その場合は F68 継続と記録して合格と
-     主張しない。自前 tcx prepend（または
-     上流 punt）を実装した場合に限り合格
-     条件を適用します：client の neighbor 表
-     を flush し、第27〜第28弾で0/5だった
-     全形状で client 発 ping6（gateway addr6
-     宛とその先）が PASS、NA が返り、punt の
-     hit が増加し、NS が WAN nexthop へ
-     放出されず、IPv4 に影響が無く、管理
-     デフォルトが不変であること。
-  4. **第28弾の脚3・4未実施分：**非 VRF＋
-     `::/0` 対照形状、RA／MLD と IPv4
-     broadcast／DHCP の punt、bridge SVI
-     形状、再起動後とプレーン切替後の冷状態
-     再開、撤回残留（フィルタ・clsact・
-     VRF・XDP）。
-  直接 deb フォールバックは第27弾・第28弾とも
-  未実施のため、第29弾で実走するか、未実施と
+- **第29弾結果（2026-12-26、全脚）：**
+  脚1順序確定PASS（`bpftool net show` で全cradle
+  ポートに `tcx/ingress cradle_tc` / `tcx/egress
+  cradle_egress` link attachを実測、kernel
+  7.0.0-48-generic、tcxがclsact flowerより前に
+  走ることを確定）、脚2 PARTIAL（再apply7回・
+  撤回全て200でF69再apply詰まり解消、復旧は
+  新規F70で502）、脚3冷状態ND FAIL（F68継続、
+  ping6 0/5、pref1カウンタ0）、脚4 FAIL・未証明
+  （F70で形状成立せず）、直接deb未実施、br1
+  （DOWN）残留、VM cleanup完了configVersion 985。
+  F70は撤回後空フックの `Error: Invalid handle.`
+  不在形で、パッチ203でコード修正済み（両フック
+  deleteを試行し、正確な形状を `tc qdisc show`
+  読み戻しでフック空を証明した場合のみ受理）、
+  パッチ204で空cradle形状はfwd VRFを描画しない。
+  ED-02b.1/b.2・ML-01a未閉鎖、未決親21件不変。
+- **第30弾予定（F70再検証＋A tcx prepend
+  プローブ、未実施）：**
+  1. **F70再apply／撤回／復旧：**
+     cand-dia→cand-off→cand-diaを2周、全て200で
+     configVersion進行。各段で `tc qdisc show` と
+     `ip vrf show`（空形状でfwd無し）を確認。
+     cradle撤回→kernel QoS、bridge SVI撤回→
+     再適用も同型面として確認。
+  2. **A tcx prependプローブ：**最小punt
+     プログラムを全cradleポート＋bridge SVIの
+     tcx/ingress先頭へattachし、`bpftool net show`
+     全文で順序（自前→cradle_tc）を証明。冷状態
+     NSでNA返却・punt hit増加・WAN放出なし
+     （tcpdump）、unicast ping/iperf退行なし、
+     zebra再起動後の順序維持、agent再起動後の
+     bpffs pin adopt／再attach、capability、
+     VLANタグ付き・bridge SVI形状、撤回・切替で
+     link残留なし。順序維持・adopt・SVIのいずれか
+     不成立ならA不成立として記録し、B（AF_PACKET
+     ND応答者、ND限定、同型面は制限明記）へ
+     切り替える判断材料を持ち帰る。
+  3. **冷状態ND・同型面**（脚2成立時のみ）：
+     ND全形状、RA/MLD、IPv4 broadcast/DHCP、
+     非VRF対照、再起動後・切替後冷状態、撤回残留。
+  直接debフォールバックは実走するか未実施と
   再度記録すること——実施したと主張しない。
 
 ### P6-09 — multilink フェイルオーバと品質再選択

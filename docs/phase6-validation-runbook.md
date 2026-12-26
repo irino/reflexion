@@ -717,49 +717,56 @@ Recording rules:
   datapath punt remains the proper fix.
   ED-02b.1/b.2 and ML-01a are not closed; no parent
   closes, 21 parents unchanged.
-- **Tranche 29 planned (F68/F69 re-validation, not
-  run):** legs fixed as follows.
-  1. **Ordering confirmation first:** before any
-     traffic leg, capture `bpftool net show` (and
-     the kernel version) on every cradle port and
-     bridge SVI and record whether cradle TC is a
-     tcx link attach or a clsact filter, the attach
-     order against the flower filters and the
-     program names (incl. `l3_forward_v6`). This
-     confirms or refutes the tcx ordering analysis;
-     if the placement differs from the analysis,
-     record it and re-judge before claiming
-     anything about F68.
-  2. **F69 re-apply / retract / recovery:** first
-     cradle apply, then second and further applies
-     (shape changes included), the retract apply
-     and a recovery/restore apply must all return
-     200 with `configVersion` advancing and no
-     `Invalid qdisc name` error; afterwards check
-     retract residue (flower filters, clsact qdisc,
-     VRF, XDP) is clean.
-  3. **Cold-state ND, split by implementation:**
-     with the current flower filters the leg is
-     expected to FAIL (pref-1 counter flat, no NA)
-     -- record that as F68 continued, do not claim
-     it. Only if an own tcx prepend (or an upstream
-     punt) has been implemented do the pass criteria
-     apply: flush the client neighbor table, then
-     client-initiated ping6 to the gateway addr6
-     and beyond PASSes in every shape that FAILed
-     0/5 in tranches 27-28, NA returns, the punt
-     hits rise, no NS escapes toward the WAN
-     nexthop, IPv4 is unaffected and the management
-     default is unchanged.
-  4. **Legs 3-4 remainder from tranche 28:** the
-     non-VRF + `::/0` control shape, RA/MLD and
-     IPv4 broadcast/DHCP punt, the bridge SVI
-     shape, cold start again after restart and
-     after plane switch, and retract residue
-     (filters, clsact, VRF, XDP).
-  The direct-.deb fallback was not run in tranches
-  27 or 28; run it in tranche 29 or record it again
-  as not run -- do not claim it.
+- **Tranche 29 results (2026-12-26, all legs):**
+  leg 1 ordering PASS (`bpftool net show` measured
+  `tcx/ingress cradle_tc` / `tcx/egress
+  cradle_egress` link attach on every cradle port,
+  kernel 7.0.0-48-generic, confirming tcx runs
+  before clsact flower); leg 2 PARTIAL (seven
+  re-applies and the retract all 200, F69
+  re-apply wedge resolved, but recovery 502 on new
+  F70); leg 3 cold-state ND FAIL (F68 continued,
+  ping6 0/5, pref-1 counter 0); leg 4 FAIL /
+  unproven (F70 blocked the shapes); direct-.deb
+  fallback not run; br1 (DOWN) residue; VM cleanup
+  done, configVersion 985. F70 is the post-retract
+  empty-hook `Error: Invalid handle.` absent shape;
+  fixed in code in patch 203 (both hook deletes
+  attempted, exact shape accepted only on a
+  `tc qdisc show` readback proving the hook empty),
+  and patch 204 omits the fwd VRF from empty cradle
+  shapes. ED-02b.1/b.2 and ML-01a not closed; 21
+  parents unchanged.
+- **Tranche 30 planned (F70 re-validation + A
+  tcx-prepend probe, not run):**
+  1. **F70 re-apply / retract / recovery:**
+     cand-dia -> cand-off -> cand-dia twice, all
+     200 with configVersion advancing; `tc qdisc
+     show` and `ip vrf show` (no fwd on the empty
+     shape) each stage; cradle retract -> kernel
+     QoS and bridge SVI retract -> re-apply as the
+     same-shape surfaces.
+  2. **A tcx-prepend probe:** attach the minimal
+     punt program at tcx/ingress first on every
+     cradle port and bridge SVI; `bpftool net show`
+     full output proves order (own program before
+     cradle_tc); cold NS returns NA with punt hits
+     rising and no WAN escape (tcpdump); unicast
+     ping/iperf unregressed; order survives zebra
+     restart; agent restart adopts the bpffs pin or
+     re-attaches in order; capability, VLAN-tagged
+     and bridge-SVI shapes measured; retract and
+     plane switch leave no link residue. Any of
+     order maintenance, adopt or SVI failing makes
+     A unproven and switches the decision to B
+     (AF_PACKET ND responder, ND-only, same-shape
+     surfaces recorded as limitations).
+  3. **Cold-state ND / same-shape surfaces** (only
+     if leg 2 passes): ND all shapes, RA/MLD, IPv4
+     broadcast/DHCP, non-VRF control, restart and
+     plane-switch cold start, retract residue.
+  Direct-.deb fallback: run it or record it not
+  run again; never claim it ran.
 
 ### P6-09 — Multilink failover and quality re-selection
 

@@ -3088,8 +3088,11 @@ closes, count stays 21 parents.
   the next-best option; nft, bridge, proxy ND and
   flower match-condition changes do not work. The
   upstream datapath punt remains the proper fix.
-  Live re-validation pending tranche 29 (legs
-  fixed in the runbook).
+  Tranche 29 confirmed the tcx placement by
+  bpftool measurement (cradle_tc/cradle_egress
+  link attach, kernel 7.0.0-48-generic); the A
+  tcx-prepend probe is pending tranche 30, with
+  B (AF_PACKET ND) as fallback.
 - Tranche 28 (2026-12-25) ran the F68 legs exactly
   as judged, no upgrades. Leg 1 cold-state ND core
   FAIL (F68 continued; IPv4 PASS, management
@@ -3121,8 +3124,32 @@ closes, count stays 21 parents.
   and clsact, classifying the kind mismatch as
   idempotent only for the exact ingress/clsact
   delete shape, so the occupying kind's delete in
-  the same teardown still has to succeed. Live
-  re-validation pending tranche 29.
+  the same teardown still has to succeed.
+  Tranche 29 re-apply/retract passed; recovery
+  failed on F70 below.
+- Tranche 29 (2026-12-26) ran all legs: leg 1
+  ordering PASS (bpftool measurement), leg 2
+  PARTIAL (F69 re-apply/retract PASS, recovery
+  502 on new F70), leg 3 cold-state ND FAIL
+  (F68 continued), leg 4 FAIL/unproven (F70
+  blocked the shapes), direct-.deb fallback not
+  run, br1 (DOWN) residue, VM cleanup done
+  configVersion 985. ED-02b.1/b.2 and ML-01a
+  not closed; 21 parents unchanged.
+- Finding F70 (tranche 29): re-apply after a
+  retract failed 502 on tc teardown
+  `Error: Invalid handle.` -- the empty ingress
+  hook's absent shape once clsact/tcx have cycled
+  on the device, instead of the never-touched
+  device's Cannot-find shape. Fixed in code in
+  patch 203: both hook deletes are attempted and
+  the exact Invalid handle shape is accepted only
+  when a tc qdisc show readback proves the hook
+  empty; root Invalid handle stays a failure.
+  Patch 204 omits the fwd VRF from empty cradle
+  shapes (tranche-29 retract residue). Live
+  re-validation and the A tcx-prepend probe are
+  pending tranche 30 (legs fixed in the runbook).
 - Carrier-down failover implemented in code
   (patches 172-173, maintainer decision 2026-12-23
   option (a), the host-carrier feed): the agent

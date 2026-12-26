@@ -191,6 +191,21 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Changed
 
+- **Phase 6 tranche 29 results reflected** (open
+  item ED-02): recorded exactly as judged, no
+  upgrades. Leg 1 ordering PASS (bpftool measured
+  tcx/ingress cradle_tc link attach before clsact
+  flower), leg 2 PARTIAL (F69 re-apply/retract
+  PASS, recovery 502 on new F70), leg 3 cold-state
+  ND FAIL (F68 continued), leg 4 FAIL/unproven;
+  direct-.deb fallback not run; br1 residue. F70
+  (post-retract empty-hook Invalid handle absent
+  shape) is fixed in code in patch 203 by a qdisc
+  readback gate, patch 204 omits the fwd VRF from
+  empty cradle shapes, and the A tcx-prepend probe
+  is pending tranche 30 (B fallback if unproven).
+  ED-02b.1/b.2 and ML-01a not closed; 21 parents
+  unchanged.
 - **Phase 6 tranche 28 results reflected** (open
   item ED-02): recorded exactly as judged, no
   upgrades. Leg 1 cold-state ND core FAIL (F68
