@@ -208,6 +208,28 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Changed
 
+- **Phase 6第34弾結果の反映、F74閉鎖、閉鎖監査
+  記録**（未決事項 ED-02）：文書のみ、datapath
+  変更なし、格上げなし。脚1メンバー間L2 PASS、
+  脚2機構直接証明PASS（BUM注入前後でcradle ebpf
+  stats／run_cnt不変、flood主体はpunt後kernel
+  bridgeと証明）、脚3 MLD／RA PARTIAL／未証明、
+  脚4直接deb未実施、脚5 F75制限のみ、新規欠陥
+  なし、configVersion 1171。F74は第32弾SVI・
+  第33弾transit中核・第34弾メンバー間L2＋機構
+  証明で閉鎖し、MLD／RAとF75は分離した残件です。
+  監査ではED-02b.1（修正後kernel品質合格なし）、
+  ED-02b.2／ML-01a（gateway6後IPv6 multilink合格
+  なし、tunnel-loopback／enforcement脚なし）、
+  ED-02g／ED-05とED-02h.4（正式apt／冪等
+  キャプチャなし）は閉じません。第35弾cradle
+  完成脚（ED-02a.4残り、ED-02b.4／ED-08、
+  ED-02f.4／AG-09b同乗、MLD／RA・直接debは判断
+  待ちで同乗未定）をrunbookに固定し、runbookの
+  ED-02b.4 N/A記述を登録簿（ED-08実装済みの
+  ため必須）に合わせて直しました。閉じる親は
+  なく未決親21件不変。
+
 - **F74 floodをswitch意味論として受容、
   第34弾合格条件を置換**（未決事項 ED-02、
   本人決定2026-12-26）：文書のみ、

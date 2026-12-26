@@ -2042,7 +2042,11 @@ closes, count stays 21 parents.
       ED-02f.4 zebra-rs + cradle.
   - ED-02g zebra-rs apt repository end-to-end via `apt` on a real VM (see ED-05).
     - ED-02g.1 zebra-rs package. ED-02g.2 cradle-rs package (previously conditional in the
-      runbook, so it could be skipped while ED-02g closed).
+      runbook, so it could be skipped while ED-02g closed). Apt candidates matching
+      both pins, installed at the pin and held, are on record (tranche 34), but no
+      fresh/pre-zebra apt install or upgrade dry-run is captured, so the closure
+      audit (patch 218) does not formally pass ED-02g.1/g.2 -- the formal P6-14 leg
+      is a tranche-35 precondition; the direct-.deb fallback is a separate not-run leg.
   - ED-02h Edge Ansible full run + generated-plan VPP CLI syntax check on a real 26.04 VM —
     partially overtaken by the 2026-12-05 first VM run (playbook ran, bugs 15/16 found/fixed,
     backend+agent+apply path verified), but the verify-full docs still carry the pre-run status
@@ -2056,7 +2060,10 @@ closes, count stays 21 parents.
     - ED-02h.3 VPP+AF-XDP selection. **Passed** (P6-01c, tranche 3: normal run, second run
       changed=0; re-confirmed by the normal runs of tranches 4-7).
     - ED-02h.4 zebra-rs + cradle selection (zebra-rs/cradle-rs install and convergence).
-      **Not run** in tranches 1-7.
+      **Not run** in tranches 1-7; repeated Ansible cradle convergence runs are on
+      record through tranche 34, but no changed=0 second run is captured, so the
+      closure audit (patch 218) does not formally pass it -- the P6-01d idempotence
+      capture is a tranche-35 precondition.
     Teardown convergence is OP-04a/b, not ED-02h.
   - ED-02i Applications live start (new in patch 83; runbook P6-17/P6-18 assigned these legs to
     ED-02 with no sub-item to close against).
@@ -3379,6 +3386,124 @@ closes, count stays 21 parents.
   made. ED-02b.1/b.2, ML-01a and ED-02a.4/b.4
   closure is not claimed; no parent closes, 21
   parents unchanged.
+- Tranche 34 (2026-12-26) ran all legs exactly
+  as judged, no upgrades: leg 1 member-to-member
+  L2 PASS (cold-state ARP/NS in both directions
+  with unicast replies only to the requester,
+  IPv4/IPv6 unicast echo both directions 5/5 at
+  L2 with ttl/hop-limit 64, broadcast and
+  multicast delivered across members with no
+  routed-WAN escape, FDB and cradle L2 learning
+  on the correct member ports, no needless
+  flooding of known unicast, SVI echo and bridge
+  transit unregressed at 5/5 with iperf sender SUM
+  about 349 Mbit/s IPv4 / 389 Mbit/s IPv6,
+  retract residue-free and re-apply restoring
+  traffic; unknown unicast flooded to members
+  only, recorded as switch semantics; the initial
+  IPv6 member detour via WAN-A was a lab-route
+  artifact, corrected in the supplement leg, not
+  a product finding); leg 2 direct mechanism
+  proof PASS (both members learning/flood/
+  bcast_flood/mcast_flood on, isolated off;
+  cradle ebpf stats unchanged across BUM
+  injection -- l2_forward 49, l2_flood 3 from the
+  unknown-unicast probes, l3 counters flat -- so
+  the flooding subject is the post-punt kernel
+  bridge by numbers; punt and cradle_tc run_cnt
+  unchanged across the BUM window, chain end
+  proven; host-originated broadcast/ff02::1 and
+  crafted ARP reached both members, the
+  tranche-33 non-leak not reproduced; crafted
+  DHCP discover, MLDv2 report, RA, IPv4
+  multicast and tagged ARP/NS all reached the
+  other member with tags kept and no routed-WAN
+  escape); leg 3 MLD/RA PARTIAL/unproven (75 s
+  join hold, two general-query injections and a
+  delayed window captured no kernel-generated
+  MLD report; no radvd binary, advert lines or
+  RA daemon present and no RA response to RS;
+  query/RS/crafted report reached the other
+  member as switch behaviour with no routed-WAN
+  escape; crafted reports are supplement only and
+  RS capture alone never passes RA); leg 4
+  direct-.deb fallback not run (apt candidate
+  matched the zebra-rs 26.12.4 / cradle-rs 1.1.10
+  pins, installed at the pin and held, fallback
+  download/install skipped; the fallback path was
+  not exercised and is not counted in any pass);
+  leg 5 F75 VLAN recorded limitation only, no
+  re-validation leg, and tagged ARP/NS arrival
+  does not claim VLAN support; no new finding;
+  VM cleanup done, configVersion 1171, AF-XDP
+  plane restored, management route intact.
+- Closure audit (patch 218, on the evidence
+  through tranche 34; no upgrades, one variant's
+  pass never closes a parent): **F74 is closed.**
+  The SVI half (tranche 32), the transit core
+  (tranche 33) and the member-to-member L2 plus
+  direct mechanism proof (tranche 34, the
+  accepted-switch-semantics criterion replacing
+  the tranche-33 no-leak criterion) together
+  prove the finding's whole scope. MLD/RA
+  unproven and the F75 VLAN limitation are
+  separated remainders, not part of the F74
+  closure and not closed by it. **ED-02b.1
+  (kernel multilink) is not closed:** priority/
+  swap, load-balancing ECMP, IPv6 steering and
+  carrier timed failover PASSed in tranche 24,
+  but kernel quality re-selection worked only
+  inside the tranche-23 leg that FAILed overall
+  as F58/F59 and has no post-fix formal pass, and
+  the IPv4 absent-steering-table condition was
+  not reproduced in tranche 24 (table 200 already
+  existed empty; the IPv6 absent table did pass).
+  Remainder: a post-fix kernel quality
+  re-selection leg (with the absent-table first
+  apply where recreatable). **ED-02b.2 / ML-01a
+  (AF-XDP multilink) are not closed:** core
+  (tranche 21), carrier timed (22) and quality
+  re-selection / load-balancing / per-policy
+  override (23) PASSed, but the topical set is
+  not complete in the single-VM scope -- IPv6
+  multilink steering has no post-gateway6 pass
+  (tranche 24 FAILed as F60; the tranche-25
+  static-candidate core proves the DIA default
+  candidate, not policy6 applied / label6 hits),
+  and tunnel-loopback traffic and enforcement
+  direction have no formal leg on record.
+  Remainder: an AF-XDP IPv6 multilink leg
+  (policy6 applied, label6 hits, failover) plus
+  tunnel-loopback/enforcement material; ML-01
+  in any case stays open on ML-01b (DPDK) and
+  ML-01c (both ends). **ED-02g / ED-05 (apt)
+  and ED-02h.4 (Ansible cradle selection) are
+  not formally passed on existing evidence:**
+  repeated Ansible cradle runs converged and
+  tranche 34 recorded apt candidates matching
+  both pins, installed at the pin and held, with
+  the direct-.deb steps skipping -- but P6-14
+  requires a fresh/pre-zebra VM where apt
+  installs the pinned zebra-rs and cradle-rs
+  unaided plus the pin surviving an upgrade
+  dry-run, and P6-01d requires convergence plus
+  a second run with no changes plus agent apply;
+  no fresh-install capture, upgrade dry-run or
+  changed=0 second cradle run is on record, so
+  the accumulated evidence is supporting
+  material only. Remainder: the formal P6-14
+  leg and the P6-01d idempotence capture, fixed
+  as tranche-35 preconditions in the runbook;
+  the direct-.deb fallback remains a separate
+  not-run leg. **ED-02a.4 / ED-02b.4** likewise
+  stay open: bridge/SVI/transit/ND/DIA are
+  proven, but the cradle topical set as a whole
+  (hybrid NAT/firewall/tunnel/LAN-NAT/QoS/IKEv2,
+  P6-03d-07d/12g/13c) and cradle multilink
+  (quality/failover/IPv6/ECMP/tunnel egress,
+  P6-08d/09d) are not run; tranche 35 is fixed
+  for them in the runbook. No parent closes;
+  21 parents unchanged.
 - Finding F74 (tranche 31, narrowed tranches 32-33):
   the bridge SVI answered ND but SVI-destination
   echo and bridge-crossing traffic were all 0/5;
@@ -3434,7 +3559,7 @@ closes, count stays 21 parents.
   L2_MEMBERS and the kernel bridge, and is
   required for member-to-member L2 reachability;
   the no-leak criterion therefore cannot be met
-  under switch semantics. Member isolation would be a semantics change from the original/VPP form; by maintainer decision (2026-12-26) switch semantics are accepted, member isolation is not implemented, and the F74 remainder is awaiting proof by the tranche-34 member-to-member L2 leg. No datapath change has been made and no speculative fix is recorded as implemented. The isolation alternative considered -- target-aware punt (ARP/NS punted only when the target is a local address, otherwise left to cradle flood) plus kernel bridge port flood suppression, both halves together -- is recorded as not adopted, with its same-shape surfaces (RS/RA, MLD, DHCP, IPv4 multicast, unknown unicast via cradle flood, VRRP virtual MAC, tagged BUM) and risks (payload parsing, flood-flag ownership versus zebra-rs enslavement, DHCP server behind a member) retained only as the reason it was not chosen.
+  under switch semantics. Member isolation would be a semantics change from the original/VPP form; by maintainer decision (2026-12-26) switch semantics are accepted, member isolation is not implemented, and the F74 remainder was proved by the tranche-34 member-to-member L2 leg and direct mechanism proof (above), so **F74 is closed** on the tranche-32 SVI half, tranche-33 transit core and tranche-34 member L2/mechanism proof. No datapath change has been made and no speculative fix is recorded as implemented. MLD/RA unproven and the F75 limitation remain separated remainders and are not closed by this closure. The isolation alternative considered -- target-aware punt (ARP/NS punted only when the target is a local address, otherwise left to cradle flood) plus kernel bridge port flood suppression, both halves together -- is recorded as not adopted, with its same-shape surfaces (RS/RA, MLD, DHCP, IPv4 multicast, unknown unicast via cradle flood, VRRP virtual MAC, tagged BUM) and risks (payload parsing, flood-flag ownership versus zebra-rs enslavement, DHCP server behind a member) retained only as the reason it was not chosen.
 - Finding F75 (tranche 32, recorded limitation):
   VLAN-tagged local-destination unicast is not
   punted. On a manual VLAN 100 shape, tagged
@@ -3890,6 +4015,14 @@ closes, count stays 21 parents.
   package likewise. The runbook previously made the cradle-rs
   package conditional ("if the cradle plane is selected"), so
   ED-05 could close with the cradle pin never fetched by apt.
+- Closure audit (patch 218): supporting evidence exists (Ansible
+  cradle runs through tranche 34; apt candidate = pin for both
+  packages, installed and held, direct-.deb steps skipping), but
+  the formal P6-14 leg -- fresh/pre-zebra VM, apt installs both
+  pins unaided, pin survives `apt-get upgrade --dry-run` -- is
+  not on record, so ED-05a/b do not formally pass yet. The leg
+  is fixed as a tranche-35 precondition in the runbook; the
+  direct-.deb fallback remains separate and not run.
 - Confidence: high.
 
 ### ED-08 — Cradle dataplane: verb wiring done (patch 62); multilink steering implemented (patch 98), live leg remains
@@ -4134,7 +4267,13 @@ closes, count stays 21 parents.
   unsteerable rules, no steering added); the kernel
   leg (ED-02b.1, not ML-01) FAILed as F58/F59.
   ML-01a still does not pass (IPv6 steering
-  remains).
+  remains). Closure audit (patch 218): still not
+  passed -- AF-XDP IPv6 multilink steering has no
+  post-gateway6 pass (tranche 24 F60; tranche-25
+  candidate core is DIA-default evidence, not
+  policy6/label6), and tunnel-loopback traffic
+  and enforcement direction have no formal leg;
+  ML-01 stays open on ML-01b/c in any case.
 - Evidence: PLAN D3 note ("traffic injection is blocked in this sandbox… leftovers handed to real hardware"), D4/D5 notes ("all that remains is the real-traffic verification on the user's VM, shared with the main body of D4 (including counter movement and quality-driven re-selection)"); `edge/vpp-plugin-multilink/README.md` (~108–114); multilink design status header (said "D5 open" until patch 22 corrected it).
 - Why deferred: Traffic injection is impossible in the sandbox (see ED-02b).
 - Unblocks: ED-02 VM setup with two interfaces/links and a traffic generator or peer. Runbook: [phase6-validation-runbook.md](phase6-validation-runbook.md) P6-08/P6-09. The single-VM netns variant (runbook section 12) supplies both links and the peer inside the existing VM and unblocks the quality re-selection leg via `tc netem` (no impairment VM); forwarding/counters/failover/quality can pass ML-01a there on the vpp-af-xdp plane; ML-01 itself stays open until ML-01b (DPDK) and ML-01c (managed both ends) pass, and performance remains ML-04/hardware.

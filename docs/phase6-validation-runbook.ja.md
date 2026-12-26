@@ -394,7 +394,7 @@ Docker の状態を採取し、`SHA256SUMS` で封をして tar 化します。
 ### P6-08 — multilink 転送とカウンタ
 
 - **項目：** ML-01（転送／カウンタ／強制方向）、ED-02b。
-- **サブ項目（パッチ83）：** **P6-08a** VPP+DPDK プラグイン転送／カウンタ（P6-09a と合わせて ML-01b／ED-02b.3 の話題一式）、**P6-08b** VPP+AF-XDP（ML-01a／ED-02b.2）、**P6-08c** kernel 操舵（P6-12 脚4、ED-02b.1。負荷分散は ECMP 形式でその旨記録）、**P6-08d** cradle は **N/A（理由：操舵形態が無い、ED-08／ED-02b.4）**、**P6-08e** 両端管理の方向独立性（脚4を登録済み2エッジで、ML-01c／ED-02a.5）。負荷分散脚（5）は a、b、c 各形式内で必須です。
+- **サブ項目（パッチ83）：** **P6-08a** VPP+DPDK プラグイン転送／カウンタ（P6-09a と合わせて ML-01b／ED-02b.3 の話題一式）、**P6-08b** VPP+AF-XDP（ML-01a／ED-02b.2）、**P6-08c** kernel 操舵（P6-12 脚4、ED-02b.1。負荷分散は ECMP 形式でその旨記録）、**P6-08d** cradle操舵形式（ED-08実装済み、パッチ98、zebra-rs静的経路注入。ED-02b.4、必須実機脚・第35弾）、**P6-08e** 両端管理の方向独立性（脚4を登録済み2エッジで、ML-01c／ED-02a.5）。負荷分散脚（5）は a、b、c 各形式内で必須です。
 - **手順：**
   1. 両 WAN アップ。両経路にパス ラベル、`lan2` 宛の経路選択
      ポリシー（priority グループ、WAN-A 先・WAN-B 後）を適用。
@@ -730,97 +730,98 @@ Docker の状態を採取し、`SHA256SUMS` で封をして tar 化します。
   メンバーへfloodするのはVPP bridge domain・
   cradle L2_MEMBERS・kernel bridge三面共通の
   switch意味論であり、漏れなし条件はswitch
-  意味論では原理的に満たせません。メンバー隔離は原典・VPP形からの意味論変更であり、本人決定（2026-12-26）でswitch意味論として受容しメンバー隔離は実装せず、F74残件は第34弾メンバー間L2脚での証明待ちです。datapath変更は行っておらず、F74は
-  閉じていません。ED-02b.1／b.2・ML-01a・
+  意味論では原理的に満たせません。メンバー隔離は原典・VPP形からの意味論変更であり、本人決定（2026-12-26）でswitch意味論として受容しメンバー隔離は実装せず、F74残件は第34弾メンバー間L2脚で証明済みです（脚1メンバー間L2 PASS・脚2機構直接証明PASS、脚3 MLD／RA未証明、脚4直接deb未実施、脚5 F75制限のみ、新規欠陥なし、configVersion 1171。F74は第32弾SVI・第33弾transit中核・第34弾メンバー間L2＋機構証明で閉鎖し、MLD／RA未証明とF75制限は分離して残し、閉じる親なし・未決親21件不変）。datapath変更は行っておらず、F74は
+  閉じました。ED-02b.1／b.2・ML-01a・
   ED-02a.4／b.4閉鎖主張なし、閉じた親はなく
   未決親21件不変。
-- **第34弾予定（本人決定2026-12-26記録済み、
-  未実施）：** switch意味論として受容し、
-  メンバー隔離は実装しません。第33弾の
-  「LAN ARP／NS漏れなし」条件は、満たされた
-  ことにするのではなく、項目1のメンバー間
-  L2脚へ置換します。他bridgeメンバーへの
-  BUM floodはswitch動作として期待どおりで、
-  証明すべき残件はメンバー同士が実際にL2で
-  通信できることです。決定のみでF74は
-  閉じず、実施していない脚を合格と主張
-  しません。
-  1. **メンバー間L2脚（第33弾transit中核と
-     合わせてF74合格材料）：** wan-b側
-     メンバーの配下に同一LANサブネットの
-     clientを置き、LAN／br1／wan-b同時捕捉
-     （host側p6-wan-bとpeer wan-bの両方）で
-     次を証明する。(a) ARP／NS解決が双方向
-     （client1→そのclientと逆向き）で成立し、
-     要求BUMが他メンバーへ到達し、unicast
-     応答は要求元へだけ戻る。(b) IPv4／IPv6
-     unicast echo双方向、全て5/5。
-     (c) broadcast／multicastがメンバー間を
-     到達する（各方向少なくともbroadcast
-     1件・multicast 1件、または項目2の
-     crafted BUM一式を方向別に表化）。
-     (d) 両client MACのFDB学習が正しい
-     メンバーportに付く（`bridge fdb show`と
-     cradle L2状態、前後）。(e) 既知unicastの
-     不要floodなし：学習後はメンバー間
-     unicastとARP／NA応答が宛先メンバーに
-     だけ現れ、他メンバーやrouted WANへ
-     出ない。(f) SVI／transit退行なし
-     （第33弾脚1の確認：SVI v4／v6 5/5、
-     transit双方向5/5、iperf、TTL／hlim
-     減衰）。(g) 撤回残留なし（bridge・VRF・
-     punt／cradle tc・FDB）で、再applyで
-     交通が復旧する。unknown unicast到達
-     （未知MAC宛静的ARP）は観測動作として
-     記録し、switch意味論ではfloodするため
-     隔離の合格条件にはしない。
-  2. **機構直接証明キャプチャ：**
-     `bridge -d link show`（flood／bcast_flood／
-     mcast_flood／isolated／learning実値）、
-     `bridge fdb show` 前後、`ip -d link br1`。
-     BUM注入前後の `vtyctl show ebpf stats`
-     （punt対象BUMでcradle flood statが
-     増えないこと）。puntとcradle_tcの
-     `bpftool prog show` run_cnt差分（chain
-     終了の数値証明）。ホスト発BUM対照
-     （br1からbroadcast ping／arping、
-     ff02::1宛ping6、LAN／wan-b同時捕捉、
-     第33弾非漏れの再現または説明）。
-     tcpdumpはhost側p6-wan-bとpeer wan-bの
-     両方。crafted BUM一式（DHCP discover、
-     MLD report、RA、IPv4 multicast、tagged
-     ARP／NS）を各1発注入しwan-b到達を表化。
-     これらはflooding主体の証明であり、
-     受容済みswitch意味論を蒸し返さない。
-  3. **MLD／RA再試行：** MLD reportをjoin・
-     query・遅延窓でLAN捕捉しWAN放出なしを
-     確認するか、未証明と再度記録する
-     （crafted reportは補充のみ）。RAは
-     daemon前提を明示した場合のみで、RA
-     daemon不在ならその旨記録してRA応答は
-     未証明のままとし、RS捕捉のみで合格に
-     しない。MLD／RA BUMのメンバー間到達は
-     switch動作として項目2で表化し、漏れと
-     数えない。
-  4. **直接debフォールバック：** 実走するか
-     未実施と再度記録すること。aptピン経路
-     のみではこの脚に数えず、未実施脚を
-     合格に含めない。
-  5. **F75 VLAN：** 判断待ち——VLAN本実装
-     判断が決まるまで再検証脚に置かず、制限を
-     そのまま記録する（taggedローカル宛
-     unicastのWAN転送、保存VLAN deviceType
-     deferred）。tagged ARP／NSのpunt成立を
-     もってVLAN対応済みにしない。合格条件は
-     上記番号項目のとおりで、実施していない
-     脚を実施したと主張せず、決定のみや
-     部分脚でF74・ED-02b.1／b.2・ML-01a・
-     ED-02a.4／b.4を閉じない。
+- **第34弾結果（2026-12-26、全脚実行、判定どおり
+  格上げなし）：** 脚1メンバー間L2 PASS（冷状態
+  ARP／NS双方向・応答は要求元へのunicastのみ、
+  IPv4／IPv6 unicast双方向5/5をL2で、broadcast／
+  multicastメンバー間到達・routed WAN放出なし、
+  FDB／cradle L2学習は正しいメンバーport、既知
+  unicastの不要floodなし、SVI／transit退行なし・
+  iperf sender SUM約349／389 Mbit/s、撤回残留なし・
+  再applyで交通復旧。unknown unicastはメンバー
+  のみへfloodしswitch意味論として記録）、脚2機構
+  直接証明PASS（flood系flag on・isolated off、
+  BUM注入前後でcradle ebpf statsとpunt／cradle_tc
+  run_cnt不変のためflood主体はpunt後kernel
+  bridgeと数値で証明。ホスト発・crafted BUM
+  （DHCP、MLDv2 report、RA、IPv4 multicast、
+  tagged ARP／NS）は全て他メンバーへ到達し
+  routed WAN放出なし、第33弾の非漏れは再現せず）、
+  脚3 MLD／RA PARTIAL／未証明（join／query／遅延窓で
+  kernel生成MLD report捕捉なし、RA daemon不在で
+  RA応答なし。crafted／RSは補充のみ）、脚4直接deb
+  未実施（apt候補が両ピンと一致しフォールバック
+  経路を通っておらず、合格に含めない）、脚5 F75
+  制限記録のみ、新規欠陥なし、VM cleanup完了・
+  configVersion 1171。閉鎖監査（パッチ218）：
+  **F74は閉じました**（第32弾SVI・第33弾transit
+  中核・第34弾メンバー間L2＋機構証明）。MLD／RA
+  未証明とF75は分離した残件です。ED-02b.1は
+  閉じません（修正後kernel品質再選択の正式合格
+  なし、IPv4未存在table条件未再現）、
+  ED-02b.2／ML-01aは閉じません（gateway6後
+  AF-XDP IPv6 multilink合格なし、tunnel-loopback／
+  enforcement脚なし）、ED-02g／ED-05とED-02h.4は
+  正式合格にしません（fresh apt導入・upgrade
+  dry-run・changed=0の2回目実行が記録にない）、
+  ED-02a.4／b.4は第35弾向けに開いたままです。
+  閉じる親なし、未決親21件不変。
+- **第35弾予定（cradle完成脚、未実施）：**
+  単一VMのcradle残件を1弾で扱います。MLD／RAと
+  直接debフォールバックは判断待ちで、同乗するか
+  未定です。合格条件を事前に決める判断がない
+  限り本弾の合格条件にはせず、未実施脚を合格に
+  含めません。閉鎖監査のED-02b.1 kernel品質と
+  ED-02b.2／ML-01a AF-XDP IPv6／tunnel-loopback
+  残件は別プレーンのため本弾の中核には入れず、
+  後弾か決定済み同乗で扱います。
+  0. **前提確認（閉鎖監査残件）：** 正式P6-14 apt脚
+     （fresh／pre-zebra形状でaptがピンzebra-rs
+     26.12.4とcradle-rs 1.1.10を自力導入、
+     `apt-cache policy`取得、ピンが
+     `apt-get upgrade --dry-run`を生き残ること、
+     apt経路か直接deb経路かを記録。ED-02g.1／g.2・
+     ED-05a／b）と、P6-01d冪等性（Ansible cradle
+     収束＋2回目changed=0＋agent apply。
+     ED-02h.4）。第34弾までの支持証拠では代替
+     しません。
+  1. **ED-02a.4話題一式残り**（P6-03d、P6-04d、
+     P6-05e、P6-06d、P6-07d、P6-12g、P6-13c）：
+     cradle hybrid形式を実交通で——NAT／firewall、
+     IPv6、トンネル、LAN-NAT 1:1、tc HTB QoS、
+     cradle転送経路上のstrongSwan IKEv2——各々
+     apply・双方向交通・カウンタ／捕捉・冪等
+     再apply・撤回残留なし。第34弾までに証明済みの
+     bridge／SVI／transit／冷状態ND／DIAはsanity
+     確認であり話題一式として再主張しません。
+  2. **ED-02b.4／ED-08 cradle multilink**
+     （P6-08d、P6-09d）：zebra-rs静的経路注入操舵を
+     実交通で——priority／swap egress対向捕捉、
+     劣化下の品質再選択、carrier断timed failoverと
+     failback、IPv6 steering、load-balancing ECMP
+     形式の記録、トンネルリンク出口の問題（kernel
+     トンネルデバイスはeBPF portではないためpuntか
+     dropかを観測どおり記録）。話題脚は全件必須で、
+     静的nexthop選択のみではED-08a／bは合格しません。
+  3. **ED-02f.4／AG-09b同乗**（P6-15d／e）：
+     zebra-rs＋cradle読み戻し一式（OSPF／BGP／
+     prefix／policy、脱落knob注記）と、管理
+     ワークフロー経由`get-bgp-status`がEstablished
+     対向を返すこと、生vtyctl面の取得。
+  合格条件は上記番号項目どおりです。実施していない
+  脚を実施したとは書かず、片方Passで親を閉じず、
+  結果は子項目（ED-02a.4、ED-02b.4、ED-08a／b、
+  ED-02f.4、AG-09b、ED-02g.1／g.2、ED-05a／b、
+  ED-02h.4）の範囲でのみ記録します。
 ### P6-09 — multilink フェイルオーバと品質再選択
 
 - **項目：** ML-01（フェイルオーバ／品質）、ED-02b、ML-04
   （観測脚。P6-10 参照）。
-- **サブ項目（パッチ83）：** **P6-09a** VPP+DPDK でフェイルオーバ／品質再選択／IPv6／ポリシー毎オーバーライド、**P6-09b** VPP+AF-XDP で同一一式、**P6-09c** kernel 操舵のフェイルオーバ**と品質再選択**（P6-12 脚6。従来 kernel はケーブル切断再操舵のみで品質再選択の脚が無かった）、**P6-09d** cradle は **N/A（理由は P6-08d と同じ）**。話題4脚は a 内でも b 内でも全件必須です。
+- **サブ項目（パッチ83）：** **P6-09a** VPP+DPDK でフェイルオーバ／品質再選択／IPv6／ポリシー毎オーバーライド、**P6-09b** VPP+AF-XDP で同一一式、**P6-09c** kernel 操舵のフェイルオーバ**と品質再選択**（P6-12 脚6。従来 kernel はケーブル切断再操舵のみで品質再選択の脚が無かった）、**P6-09d** cradle failover／品質／IPv6形式（P6-08dと同じ、ED-02b.4、第35弾）。話題4脚は a 内でも b 内でも全件必須です。
 - **手順：**
   1. **キャリアダウン切替（計時）。** タイムスタンプ付き連続 ping
      client1→client2（`ping -D -i 0.2`）＋長時間 iperf3。
@@ -1009,8 +1010,7 @@ agent `--dataplane kernel`、プレーン変更時の full sync（ユーザー
   7. **cradle 繰り返し（パッチ83）。** `edge_dataplane: cradle`
      （zebra-rs 制御）に切り替え、脚1〜6を cradle 形式で繰り返し：
      ネイティブブリッジ転送、ハイブリッドのトンネル/firewall/
-     LAN-NAT、tc HTB、IPv6。multilink 操舵は N/A（ED-08）と記録し、
-     試行して失敗扱いにしません。本脚は ED-02a.4 の必須証拠で、
+     LAN-NAT、tc HTB、IPv6。multilink操舵はED-08注入形式で、P6-08d／09d（ED-02b.4）で証明します（本脚では証明しません）。本脚は ED-02a.4 の必須証拠で、
      任意スモークではありません。
 - **合格：** 各脚が VPP 対応物と同様に振る舞い、開示済みの差異2件
   （ECMP フローハッシュ、wan-rx は計数のみ）が驚きでなく文書
@@ -1552,12 +1552,12 @@ CPU 採取、選択毎のバンドル。
 | P6-08a | | FRR × VPP+DPDK | | | | |
 | P6-08b | | FRR × VPP+AF-XDP | | | | |
 | P6-08c | | FRR × kernel | | | | |
-| P6-08d | | cradle — N/A (ED-08) | | | | |
+| P6-08d | | zebra-rs × cradle multilink（ED-02b.4） | | | | |
 | P6-08e | | managed both ends | | | | |
 | P6-09a | | FRR × VPP+DPDK | | | | |
 | P6-09b | | FRR × VPP+AF-XDP | | | | |
 | P6-09c | | FRR × kernel | | | | |
-| P6-09d | | cradle — N/A (ED-08) | | | | |
+| P6-09d | | zebra-rs × cradle failover／品質（ED-02b.4） | | | | |
 | P6-10a | | VPP+DPDK | | | | |
 | P6-10b | | VPP+AF-XDP — N/A (ML-04) | | | | |
 | P6-11a | | FRR × kernel | | | | |
@@ -1645,7 +1645,7 @@ CPU 採取、選択毎のバンドル。
 | ED-02b.1 kernel multilink | P6-08c、P6-09c | 操舵、フェイルオーバ、品質再選択、IPv6、ECMP 形式記録 |
 | ED-02b.2 / ML-01a AF-XDP multilink | P6-08b、P6-09b | AF-XDP 接続で話題一式 |
 | ED-02b.3 / ML-01b DPDK multilink | P6-08a、P6-09a | DPDK 接続で話題一式 |
-| ED-02b.4 cradle multilink | P6-08d、P6-09d | **N/A**——cradle 操舵形式が無い（ED-08） |
+| ED-02b.4 cradle multilink | P6-08d、P6-09d | ED-08a／b実装済み（パッチ98）のため必須：cradle上の品質／failover／IPv6／ECMP／トンネル出口の話題一式 |
 | ML-01c 両端方向 | P6-08e | ED-02a.5 と同じ |
 | ED-02c.1 DPDK バインド・VM NIC | P6-02a | バインドが再起動を生き延びる |
 | ED-02c.2 / OP-08b DPDK バインド・物理 NIC | P6-02b | ベアメタルで PMD/IOMMU/hugepages |

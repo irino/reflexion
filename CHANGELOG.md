@@ -210,6 +210,33 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Changed
 
+- **Phase 6 tranche 34 reflected; F74 closed,
+  closure audit recorded** (open item ED-02):
+  documentation only, no datapath change, no
+  upgrades. Leg 1 member-to-member L2 PASS and
+  leg 2 direct mechanism proof PASS (post-punt
+  kernel-bridge flooding proven by unchanged
+  cradle ebpf stats / run_cnt across BUM
+  injection), leg 3 MLD/RA PARTIAL/unproven, leg 4
+  direct-.deb fallback not run, leg 5 F75 recorded
+  limitation only, no new finding, configVersion
+  1171. F74 is closed on the tranche-32 SVI half,
+  tranche-33 transit core and tranche-34 member
+  L2/mechanism proof; MLD/RA and F75 remain
+  separated remainders. The audit does not close
+  ED-02b.1 (no post-fix kernel quality pass),
+  ED-02b.2/ML-01a (no post-gateway6 IPv6
+  multilink pass; tunnel-loopback/enforcement
+  legs missing) or ED-02g/ED-05 and ED-02h.4 (no
+  formal apt/idempotence capture); tranche 35
+  cradle completion legs (ED-02a.4 remainder,
+  ED-02b.4/ED-08, ED-02f.4/AG-09b ride-along,
+  MLD/RA and direct-.deb decision-pending) are
+  fixed in the runbook, whose ED-02b.4 N/A wording
+  is corrected to the register (required since
+  ED-08 is implemented). No parent closes; 21
+  parents unchanged.
+
 - **F74 flood accepted as switch semantics;
   tranche-34 criterion replaced** (open item
   ED-02, maintainer decision 2026-12-26):

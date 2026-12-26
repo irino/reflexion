@@ -492,8 +492,9 @@ Recording rules:
   set with P6-09a); **P6-08b** plugin on VPP+AF-XDP (ML-01a /
   ED-02b.2); **P6-08c** kernel steering form (P6-12 leg 4;
   ED-02b.1 — load balancing in ECMP form, recorded as such);
-  **P6-08d** cradle — **N/A, with reason**: no cradle
-  multilink steering form exists (ED-08; ED-02b.4);
+  **P6-08d** cradle steering form (ED-08 implemented,
+  patch 98, zebra-rs static-route injection;
+  ED-02b.4 -- required live leg, tranche 35);
   **P6-08e** managed-both-ends direction independence (leg 4
   with two registered edges; ML-01c / ED-02a.5). The
   load-balancing leg (5) is required within a, b and c (in
@@ -888,102 +889,112 @@ Recording rules:
   semantics shared by the VPP bridge domain,
   cradle L2_MEMBERS and the kernel bridge, so
   the no-leak criterion cannot be met under
-  switch semantics; member isolation would be a semantics change from the original/VPP form; by maintainer decision (2026-12-26) switch semantics are accepted and member isolation is not implemented, so the F74 remainder is awaiting proof by the tranche-34 member-to-member L2 leg, with no datapath change made. F74 is
-  not closed, and ED-02b.1/b.2, ML-01a and
-  ED-02a.4/b.4 closure is not claimed; no parent
-  closes, 21 parents unchanged.
-- **Tranche 34 planned (maintainer decision
-  recorded 2026-12-26, not run):** switch
-  semantics are accepted and member isolation is
-  not implemented. The tranche-33 "no LAN ARP/NS
-  leak" criterion is replaced -- not waived as
-  met -- by the member-to-member L2 leg in item
-  1: BUM flooding to other bridge members is the
-  expected switch behaviour, and what remains to
-  prove is that members actually communicate at
-  L2. The decision alone does not close F74; no
-  leg is claimed passed until it runs.
-  1. **Member-to-member L2 leg (F74 pass
-     material, with the tranche-33 transit
-     core):** place a client in the same LAN
-     subnet behind the wan-b-side member and
-     prove, captured simultaneously on
-     LAN/br1/wan-b (host-side p6-wan-b and peer
-     wan-b): (a) ARP and NS resolution in both
-     directions (client1 to that client and
-     reverse), with the request BUM arriving at
-     the other member and the unicast reply
-     returning only to the requester; (b) IPv4
-     and IPv6 unicast echo both directions, all
-     5/5; (c) broadcast and multicast delivery
-     across members (at least one broadcast and
-     one multicast frame each direction, or the
-     crafted BUM set in item 2 tabulated per
-     direction); (d) FDB learning for both
-     client MACs on the correct member ports
-     (`bridge fdb show` and cradle L2 state),
-     before/after; (e) no needless flooding of
-     known unicast: once learned, member-to-
-     member unicast and ARP/NA replies appear
-     only on the destination member, not on
-     other members or the routed WAN; (f) SVI
-     echo and bridge transit unregressed (the
-     tranche-33 leg-1 checks: SVI v4/v6 5/5,
-     transit both directions 5/5, iperf, TTL/
-     hop-limit decrement); (g) withdrawal leaves
-     no residue (bridge, VRF, punt/cradle tc,
-     FDB entries) and re-apply restores traffic.
-     Unknown-unicast delivery (static ARP to an
-     unknown MAC) is recorded as observed
-     behaviour; it is not a pass condition for
-     isolation, since switch semantics flood it.
-  2. **Direct mechanism-proof captures:**
-     `bridge -d link show` (flood/bcast_flood/
-     mcast_flood/isolated/learning values),
-     `bridge fdb show` before/after and
-     `ip -d link br1`; `vtyctl show ebpf stats`
-     before/after BUM injection (cradle flood
-     stat must not rise for punted BUM);
-     `bpftool prog show` run_cnt deltas for the
-     punt and cradle_tc programs (chain-end
-     proof by numbers); host-originated BUM
-     contrast (broadcast ping/arping and ff02::1
-     ping6 from br1, LAN/wan-b simultaneous
-     capture, reproducing or explaining the
-     tranche-33 non-leak); tcpdump on both the
-     host-side p6-wan-b and the peer wan-b;
-     crafted BUM set (DHCP discover, MLD report,
-     RA, IPv4 multicast, tagged ARP/NS) one each,
-     tabulated for wan-b arrival. These captures
-     prove the flooding subject; they do not
-     re-open the accepted switch semantics.
-  3. **MLD/RA retry:** MLD report captured on
-     the LAN with no WAN escape in a join/query/
-     delayed window, or recorded unproven again
-     (crafted reports are supplement only); RA
-     only with the daemon precondition stated --
-     if no RA daemon is present, record that and
-     leave RA response unproven, never pass it
-     from RS capture alone. Member-to-member
-     arrival of MLD/RA BUM is switch behaviour
-     and is tabulated in item 2, not counted as
-     a leak.
-  4. **Direct-.deb fallback:** run it, or record
-     it not run again; the apt pin route alone
-     does not count as this leg, and a not-run
-     leg is never counted in any pass.
-  5. **F75 VLAN:** decision pending -- no
-     re-validation leg until the VLAN
-     implementation decision is taken; record the
-     limitation as-is (tagged local-destination
-     unicast forwarded out the WAN, saved VLAN
-     deviceType deferred) and never claim VLAN
-     support from tagged ARP/NS punt alone. Pass
-     criteria are the numbered items above as
-     written; never claim a leg ran that did not
-     run, and never close F74, ED-02b.1/b.2,
-     ML-01a or ED-02a.4/b.4 on the decision or on
-     a partial leg.
+  switch semantics; member isolation would be a semantics change from the original/VPP form; by maintainer decision (2026-12-26) switch semantics are accepted and member isolation is not implemented, so the F74 remainder was proved by the tranche-34 member-to-member L2 leg (result below), with no datapath change made. F74 is
+  closed on that evidence (closure audit below);
+  ED-02b.1/b.2, ML-01a and ED-02a.4/b.4 closure
+  is not claimed; no parent closes, 21 parents
+  unchanged.
+- **Tranche 34 result (2026-12-26, all legs run,
+  exactly as judged, no upgrades):** leg 1
+  member-to-member L2 PASS (cold-state ARP/NS both
+  directions, unicast replies only to the
+  requester; IPv4/IPv6 unicast both directions 5/5
+  at L2; broadcast/multicast member delivery, no
+  routed-WAN escape; FDB/cradle L2 learning on the
+  correct member ports; no needless known-unicast
+  flooding; SVI/transit unregressed, iperf sender
+  SUM about 349/389 Mbit/s; retract residue-free,
+  re-apply restored traffic; unknown unicast to
+  members only, switch semantics); leg 2 direct
+  mechanism proof PASS (flood flags on, isolated
+  off; cradle ebpf stats and punt/cradle_tc
+  run_cnt unchanged across BUM injection, so the
+  flooding subject is the post-punt kernel bridge;
+  host-originated and crafted BUM -- DHCP, MLDv2
+  report, RA, IPv4 multicast, tagged ARP/NS --
+  all reached the other member, no routed-WAN
+  escape, tranche-33 non-leak not reproduced);
+  leg 3 MLD/RA PARTIAL/unproven (no
+  kernel-generated MLD report captured in the
+  join/query/delayed window; no RA daemon present,
+  no RA response; crafted/RS material supplement
+  only); leg 4 direct-.deb fallback not run (apt
+  candidate matched both pins, fallback path not
+  exercised, not counted); leg 5 F75 VLAN recorded
+  limitation only; no new finding; VM cleanup
+  done, configVersion 1171. Closure audit (patch
+  218): **F74 is closed** (tranche-32 SVI,
+  tranche-33 transit core, tranche-34 member L2
+  plus mechanism proof); MLD/RA unproven and F75
+  are separated remainders. ED-02b.1 is not closed
+  (no post-fix kernel quality re-selection pass;
+  IPv4 absent-table condition unreproduced),
+  ED-02b.2/ML-01a are not closed (no
+  post-gateway6 AF-XDP IPv6 multilink pass;
+  tunnel-loopback/enforcement legs missing),
+  ED-02g/ED-05 and ED-02h.4 are not formally
+  passed (no fresh apt install / upgrade dry-run
+  / changed=0 second run on record), and
+  ED-02a.4/b.4 stay open for tranche 35. No parent
+  closes; 21 parents unchanged.
+- **Tranche 35 planned (cradle completion legs;
+  not run):** the single-VM cradle remainder as
+  one tranche. MLD/RA and the direct-.deb fallback
+  are decision-pending: whether they ride along
+  is undecided, and unless a decision fixes their
+  pass criteria beforehand they are not pass
+  conditions of this tranche and a not-run leg is
+  never counted. The ED-02b.1 kernel quality and
+  ED-02b.2/ML-01a AF-XDP IPv6/tunnel-loopback
+  remainders from the closure audit are not in
+  this tranche's core (different planes); they
+  ride a later tranche or a decided ride-along.
+  0. **Preconditions (closure-audit remainders):**
+     formal P6-14 apt leg (fresh/pre-zebra shape:
+     apt installs pinned zebra-rs 26.12.4 and
+     cradle-rs 1.1.10 unaided, `apt-cache policy`
+     capture, pin survives
+     `apt-get upgrade --dry-run`, record apt vs
+     direct-.deb path) for ED-02g.1/g.2 / ED-05a/b,
+     and P6-01d idempotence (Ansible cradle
+     convergence plus a second run changed=0 plus
+     agent apply) for ED-02h.4. Supporting evidence
+     through tranche 34 does not substitute.
+  1. **ED-02a.4 topical-set remainder** (P6-03d,
+     P6-04d, P6-05e, P6-06d, P6-07d, P6-12g,
+     P6-13c): cradle hybrid forms under traffic --
+     NAT/firewall, IPv6, tunnels, LAN-NAT 1:1,
+     tc HTB QoS, strongSwan IKEv2 on the cradle
+     forwarding path -- each with apply, traffic
+     both directions, counters/captures,
+     idempotent re-apply and clean retract.
+     Bridge/SVI/transit/cold-state ND/DIA already
+     proven through tranche 34 are sanity checks,
+     not re-claimed as the topical set.
+  2. **ED-02b.4 / ED-08 cradle multilink**
+     (P6-08d, P6-09d): zebra-rs static-route
+     injection steering under traffic -- priority/
+     swap egress captured at the peer, quality
+     re-selection under impairment, carrier-down
+     timed failover and failback, IPv6 steering,
+     load-balancing ECMP form recorded as such,
+     and the tunnel-link egress question (kernel
+     tunnel device is not an eBPF port: punt or
+     drop, recorded as observed). All topical legs
+     are required; static nexthop selection alone
+     does not pass ED-08a/b.
+  3. **ED-02f.4 / AG-09b ride-along** (P6-15d/e):
+     zebra-rs + cradle readback set (OSPF/BGP/
+     prefix/policy, dropped-knob notes) and the
+     `get-bgp-status` verb returning the
+     Established peer through the management
+     workflow, raw vtyctl surface captured.
+  Pass criteria are the numbered items as written;
+  never claim a leg ran that did not run, never
+  close a parent on one variant, and record
+  sub-entry outcomes only (ED-02a.4, ED-02b.4,
+  ED-08a/b, ED-02f.4, AG-09b, ED-02g.1/g.2,
+  ED-05a/b, ED-02h.4 as their legs prove).
 ### P6-09 — Multilink failover and quality re-selection
 
 - **Items:** ML-01 (failover/quality), ED-02b, ML-04
@@ -994,7 +1005,8 @@ Recording rules:
   kernel steering failover **and quality re-selection**
   (P6-12 leg 6 — previously only cable-disconnect re-steering
   was tested on kernel, so kernel quality re-selection had no
-  leg); **P6-09d** cradle — **N/A, with reason** as P6-08d.
+  leg); **P6-09d** cradle failover/quality/IPv6 form as
+  P6-08d (ED-02b.4, tranche 35).
   All four topical legs are required within a and within b;
   e.g. carrier-down passing without the quality leg leaves
   that sub-entry open.
@@ -1209,7 +1221,8 @@ re-run, agent `--dataplane kernel`, full sync on plane change
   **P6-12f** kernel quality-driven re-selection (leg 6, new);
   **P6-12g** cradle repeat of the applicable legs (leg 7 —
   previously an optional smoke that closed nothing; now the
-  required ED-02a.4 / ED-02b.4-N/A evidence run). Passing
+  required ED-02a.4 evidence run; cradle multilink
+  steering itself is P6-08d/09d, ED-02b.4). Passing
   P6-12a–f passes the kernel sub-entries only; it says
   nothing about the VPP planes, and vice versa.
 - **Procedure:**
@@ -1246,8 +1259,8 @@ re-run, agent `--dataplane kernel`, full sync on plane change
      `edge_dataplane: cradle` (zebra-rs control) and repeat
      legs 1–6 in cradle form: native bridge forwarding,
      hybrid tunnels/firewall/LAN-NAT, tc HTB, IPv6. Multilink
-     steering is recorded N/A (ED-08), not attempted-and-
-     failed. This leg is required evidence for ED-02a.4, not
+     steering is the ED-08 injection form, proved by
+     P6-08d/09d (ED-02b.4), not by this leg. This leg is required evidence for ED-02a.4, not
      an optional smoke.
 - **Pass:** each leg behaves as its VPP counterpart did, with
   the two disclosed differences (ECMP flow hashing, wan-rx
@@ -1878,12 +1891,12 @@ Per sub-entry:
 | P6-08a | | FRR × VPP+DPDK | | | | |
 | P6-08b | | FRR × VPP+AF-XDP | | | | |
 | P6-08c | | FRR × kernel | | | | |
-| P6-08d | | cradle — N/A (ED-08) | | | | |
+| P6-08d | | zebra-rs × cradle multilink (ED-02b.4) | | | | |
 | P6-08e | | managed both ends | | | | |
 | P6-09a | | FRR × VPP+DPDK | | | | |
 | P6-09b | | FRR × VPP+AF-XDP | | | | |
 | P6-09c | | FRR × kernel | | | | |
-| P6-09d | | cradle — N/A (ED-08) | | | | |
+| P6-09d | | zebra-rs × cradle failover/quality (ED-02b.4) | | | | |
 | P6-10a | | VPP+DPDK | | | | |
 | P6-10b | | VPP+AF-XDP — N/A (ML-04) | | | | |
 | P6-11a | | FRR × kernel | | | | |
@@ -1978,7 +1991,7 @@ After a run (or a partial run — record partial runs too):
 | ED-02b.1 kernel multilink | P6-08c, P6-09c | Steering, failover, quality re-selection, IPv6, ECMP form recorded |
 | ED-02b.2 / ML-01a AF-XDP multilink | P6-08b, P6-09b | Full topical set on AF-XDP attachment |
 | ED-02b.3 / ML-01b DPDK multilink | P6-08a, P6-09a | Full topical set on DPDK attachment |
-| ED-02b.4 cradle multilink | P6-08d, P6-09d | **N/A** — no cradle steering form (ED-08) |
+| ED-02b.4 cradle multilink | P6-08d, P6-09d | Required since ED-08a/b are implemented (patch 98): quality/failover/IPv6/ECMP/tunnel-egress topical set on cradle |
 | ML-01c both-ends direction | P6-08e | As ED-02a.5 |
 | ED-02c.1 DPDK binding, VM NIC | P6-02a | Binding survives reboot |
 | ED-02c.2 / OP-08b DPDK binding, physical NIC | P6-02b | PMD/IOMMU/hugepages on baremetal |
