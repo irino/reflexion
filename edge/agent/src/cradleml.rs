@@ -257,11 +257,15 @@ pub fn merge_steering_yaml(
     routes: &[SteeringRoute],
 ) -> Result<Vec<String>, String> {
     let mut lines: Vec<String> = base.to_vec();
-    // F66: a document declaring the forwarding VRF
-    // takes steering routes under
+    // F66: a routing document referencing the
+    // forwarding VRF in the nested per-VRF form takes
+    // steering routes under
     // `router/static/vrf[name=fwd]/{ipv4,ipv6}/route`,
     // two indent levels deeper, beside the candidates.
-    let vrf_form = lines.iter().any(|line| line.trim() == "vrf:");
+    // The top-level declaration rides `system_config`,
+    // not this document (F71), so the nested reference
+    // at indent 4 is the signal.
+    let vrf_form = crate::defaultroute::has_nested_vrf_reference(&lines);
     let shift = if vrf_form { 2 } else { 0 };
     for route in routes {
         let family = if route.v6 { "ipv6:" } else { "ipv4:" };
@@ -564,16 +568,29 @@ pub(crate) fn check_apply_output(output: &CmdOutput) -> Result<(), String> {
 /// Section order in the readback is zebra-rs's own,
 /// so presence is checked per line, not by position.
 pub(crate) fn verify_readback(doc: &[&str], readback: &str) -> Result<(), String> {
-    let present: Vec<String> = readback
-        .lines()
-        .map(|line| line.trim().to_string())
-        .collect();
+    let present: Vec<&str> = readback.lines().collect();
     for line in doc {
         let key = line.trim();
         if key.is_empty() || line.starts_with([' ', '\t']) {
             continue; // only top-level lines are key lines
         }
-        if !present.iter().any(|seen| seen == key) {
+        // F71: the forwarding VRF's top-level
+        // declaration (`vrf:` / `- name: fwd` at indent
+        // 0) must not be satisfied by a nested
+        // reference in the readback (`router/static/
+        // vrf:` and its `- name: fwd` entry at indent
+        // 4): a readback carrying only the references
+        // is a document whose declaration never landed,
+        // and the trimmed match this replaces called it
+        // verified. Other top-level lines keep the
+        // trimmed match (section order and list-entry
+        // indentation are zebra-rs's own, F63).
+        let declaration_line =
+            key == "vrf:" || key == format!("- name: {}", crate::defaultroute::FORWARDING_VRF);
+        let found = present.iter().any(|seen| {
+            seen.trim() == key && (!declaration_line || !seen.starts_with([' ', '\t']))
+        });
+        if !found {
             return Err(format!(
                 "zebra-rs readback does not contain the applied line `{key}`"
             ));
@@ -927,6 +944,46 @@ mod tests {
             ),
             "{text}"
         );
+    }
+
+    #[test]
+    fn merge_ignores_a_top_level_declaration_alone() {
+        // F71: steering merges read `routing_yaml`,
+        // which never carries the top-level declaration;
+        // only the nested indent-4 reference selects
+        // the per-VRF form.
+        let base: Vec<String> = ["vrf:", "- name: fwd", "router:"]
+            .iter()
+            .map(|line| line.to_string())
+            .collect();
+        let merged = merge_steering_yaml(
+            &base,
+            &[route(
+                "10.50.0.0/16",
+                false,
+                vec![hop("eth1", "203.0.113.1")],
+            )],
+        )
+        .unwrap();
+        let text = merged.join("\n");
+        assert!(
+            text.contains("  static:\n    ipv4:\n      route:\n      - prefix: 10.50.0.0/16"),
+            "{text}"
+        );
+        assert!(!text.contains("    vrf:"), "{text}");
+    }
+
+    #[test]
+    fn readback_nested_reference_does_not_satisfy_the_declaration() {
+        // F71: a readback carrying only the nested
+        // references is a declaration that never landed;
+        // the trimmed match called it verified.
+        let doc = ["vrf:", "- name: fwd", "router:"];
+        let nested_only = "router:\n  static:\n    vrf:\n    - name: fwd\n";
+        let err = verify_readback(&doc, nested_only).unwrap_err();
+        assert!(err.contains("`vrf:`"), "{err}");
+        let declared = "vrf:\n- name: fwd\nrouter:\n  static:\n    vrf:\n    - name: fwd\n";
+        verify_readback(&doc, declared).unwrap();
     }
 
     #[test]

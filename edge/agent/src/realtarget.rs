@@ -7674,8 +7674,13 @@ impl RealTarget {
         crate::cradleml::verify_readback(&doc, &output.stdout)?;
         // F66: apply+readback succeed even when the
         // kernel VRF never came up (module missing);
-        // assert the VRF exists in zebra's view.
-        if doc.iter().any(|line| line.trim() == "vrf:") {
+        // assert the VRF exists in zebra's view. Only a
+        // top-level declaration triggers the check
+        // (F71): a document carrying nested references
+        // alone declares nothing, and asserting `fwd`
+        // against it fails a retract that correctly
+        // withdrew the VRF.
+        if crate::defaultroute::declares_forwarding_vrf(doc.iter().copied()) {
             let output = self.run(&[&vtyctl, "show", "show vrf"])?;
             Self::check(&output, "vtyctl show vrf")?;
             if !output
@@ -12713,6 +12718,72 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
         let err = target.apply_full(&zebra_plan()).unwrap_err();
         assert!(err.contains("readback"), "{err}");
         assert!(err.contains("router:"), "{err}");
+    }
+
+    #[test]
+    fn zebra_nested_vrf_reference_alone_never_asserts_show_vrf() {
+        // F71: a document carrying only nested
+        // references declares nothing; the `show vrf`
+        // assertion must not fire against it (it failed
+        // the retract that correctly withdrew `fwd`).
+        // The scripted `show vrf` answer has no `fwd`,
+        // so a firing assertion would fail the apply.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = FakeRunner::new()
+            .respond("show vrf", CmdOutput::ok("default 0\n"))
+            .respond(
+                "show running-config",
+                CmdOutput::ok("router:\n  static:\n    vrf:\n    - name: fwd\n"),
+            );
+        let shared = SharedRunner(Arc::new(Mutex::new(runner)));
+        let mut target = make_target(
+            dir.path(),
+            Box::new(shared.clone()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::Kernel,
+        );
+        let plan = EdgePlan {
+            plane: ControlPlane::ZebraRs,
+            dataplane: DataPlane::Kernel,
+            routing_yaml: vec![
+                "router:".to_string(),
+                "  static:".to_string(),
+                "    vrf:".to_string(),
+                "    - name: fwd".to_string(),
+            ],
+            ..Default::default()
+        };
+        target.apply_full(&plan).unwrap();
+        assert_eq!(shared.calls_matching("show vrf"), 0);
+    }
+
+    #[test]
+    fn zebra_declared_vrf_missing_from_show_vrf_fails_by_name() {
+        // F71/F66: the declaration pair still asserts,
+        // and a `fwd` that never came up fails naming
+        // it.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = FakeRunner::new()
+            .respond("show vrf", CmdOutput::ok("default 0\n"))
+            .respond(
+                "show running-config",
+                CmdOutput::ok("vrf:\n- name: fwd\nrouter:\n"),
+            );
+        let mut target = make_target(
+            dir.path(),
+            boxed(runner),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::Kernel,
+        );
+        let plan = EdgePlan {
+            plane: ControlPlane::ZebraRs,
+            dataplane: DataPlane::Kernel,
+            system_config: vec!["vrf:".to_string(), "- name: fwd".to_string()],
+            routing_yaml: vec!["router:".to_string()],
+            ..Default::default()
+        };
+        let err = target.apply_full(&plan).unwrap_err();
+        assert!(err.contains("forwarding VRF fwd did not come up"), "{err}");
     }
 
     // -- host_config ---------------------------------------

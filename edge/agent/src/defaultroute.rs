@@ -1046,10 +1046,62 @@ pub fn zebra_candidate_entries(
 /// and the observer's learned-gateway table read.
 pub const FORWARDING_VRF: &str = "fwd";
 
+/// Whether a zebra-rs document declares the forwarding
+/// VRF at the top level (finding F71): an indent-0
+/// `vrf:` section whose list carries `- name: fwd` at
+/// indent 0. Nested references (`router/static/vrf:`,
+/// `router/ospf/vrf:`, `router/bgp/vrf:` at indent 4,
+/// and the `vrf: fwd` port leaf) do not declare
+/// anything — a document carrying only those references
+/// a VRF that was never declared, which is exactly the
+/// retract shape that wedged tranche 30's recovery
+/// apply. The declaration lives in the plan's
+/// `system_config`; the references live in
+/// `routing_yaml`, so every consumer must say which of
+/// the two it is looking at instead of matching a
+/// trimmed `vrf:` anywhere.
+pub(crate) fn declares_forwarding_vrf<'a>(lines: impl IntoIterator<Item = &'a str>) -> bool {
+    let mut in_vrf_section = false;
+    for line in lines {
+        if line == "vrf:" {
+            in_vrf_section = true;
+            continue;
+        }
+        if in_vrf_section {
+            if line == format!("- name: {FORWARDING_VRF}") {
+                return true;
+            }
+            // The section ends at the first line that is
+            // not one of its indent-0 list entries.
+            if !line.starts_with("- name: ") {
+                in_vrf_section = false;
+            }
+        }
+    }
+    false
+}
+
+/// Whether a `routing_yaml` document references the
+/// forwarding VRF in the nested per-VRF form (finding
+/// F71): a `vrf:` key at indent 4 under
+/// `router/{static,ospf,bgp}`. This is the merge
+/// target signal for candidate and steering routes —
+/// the top-level declaration is not part of
+/// `routing_yaml` (it rides `system_config`), so
+/// matching it here would be matching a line the
+/// merges never see, and matching a trimmed `vrf:`
+/// anywhere conflates the two.
+pub(crate) fn has_nested_vrf_reference(lines: &[String]) -> bool {
+    lines
+        .iter()
+        .any(|line| line.len() - line.trim_start().len() == 4 && line.trim() == "vrf:")
+}
+
 /// Merges candidate entries into a zebra-rs document's
 /// `router/static/{ipv4,ipv6}/route` lists (or the
-/// per-VRF lists when the document declares the
-/// forwarding VRF, finding F66), replacing an
+/// per-VRF lists when the document references the
+/// forwarding VRF in the nested form, findings
+/// F66/F71), replacing an
 /// existing default entry in the same family (the
 /// candidate set is the default's owner on cradle; a
 /// steering selection merges after this and may replace
@@ -1061,11 +1113,15 @@ pub fn merge_zebra_candidates(
 ) -> (Vec<String>, Vec<String>) {
     let (entries, notes) = zebra_candidate_entries(candidates, runtime);
     let mut lines: Vec<String> = base.to_vec();
-    // F66: a document declaring the forwarding VRF
-    // takes candidates under
+    // F66: a routing document referencing the
+    // forwarding VRF in the nested per-VRF form takes
+    // candidates under
     // `router/static/vrf[name=fwd]/{ipv4,ipv6}/route`,
-    // two indent levels deeper.
-    let vrf_form = lines.iter().any(|line| line.trim() == "vrf:");
+    // two indent levels deeper. The top-level
+    // declaration rides `system_config`, not this
+    // document (F71), so the nested reference at
+    // indent 4 is the signal.
+    let vrf_form = has_nested_vrf_reference(&lines);
     let shift = if vrf_form { 2 } else { 0 };
     for (family, entry) in entries {
         let entry: Vec<String> = entry
@@ -1485,6 +1541,75 @@ mod render_tests {
             ),
             "{text}"
         );
+    }
+
+    #[test]
+    fn forwarding_vrf_declaration_is_the_top_level_pair_only() {
+        // F71: nested references and port leaves never
+        // declare; only the indent-0 `vrf:` section
+        // listing `fwd` does.
+        assert!(declares_forwarding_vrf(["vrf:", "- name: fwd"]));
+        assert!(declares_forwarding_vrf([
+            "system:",
+            "vrf:",
+            "- name: other",
+            "- name: fwd",
+            "interface:",
+        ]));
+        assert!(!declares_forwarding_vrf([
+            "router:",
+            "  static:",
+            "    vrf:",
+            "    - name: fwd",
+        ]));
+        assert!(!declares_forwarding_vrf(["- if-name: eth0", "  vrf: fwd"]));
+        assert!(!declares_forwarding_vrf(["vrf:", "- name: other"]));
+        assert!(!declares_forwarding_vrf(["- name: fwd"]));
+        assert!(!declares_forwarding_vrf([
+            "vrf:",
+            "interface:",
+            "- name: fwd",
+        ]));
+        // The nested-reference signal is the mirror:
+        // indent 4 only, never the declaration.
+        let nested: Vec<String> = ["router:", "  static:", "    vrf:", "    - name: fwd"]
+            .iter()
+            .map(|line| line.to_string())
+            .collect();
+        assert!(has_nested_vrf_reference(&nested));
+        let declared: Vec<String> = ["vrf:", "- name: fwd"]
+            .iter()
+            .map(|line| line.to_string())
+            .collect();
+        assert!(!has_nested_vrf_reference(&declared));
+    }
+
+    #[test]
+    fn zebra_merge_ignores_a_top_level_declaration_alone() {
+        // F71: the merges read `routing_yaml`, which
+        // never carries the top-level declaration; a
+        // declaration-only base is not the per-VRF form
+        // and candidates land in the plain lists (the
+        // trimmed-`vrf:` match this replaces shifted
+        // them two levels into a section that did not
+        // exist).
+        let candidates = vec![wan(
+            DefaultRouteFamily::Ipv4,
+            "wan1",
+            Some("203.0.113.1"),
+            100,
+        )];
+        let base: Vec<String> = ["vrf:", "- name: fwd", "router:"]
+            .iter()
+            .map(|line| line.to_string())
+            .collect();
+        let (merged, _) = merge_zebra_candidates(&base, &candidates, &RuntimeState::default());
+        let text = merged.join("\n");
+        assert!(
+            text.contains("  static:\n    ipv4:\n      route:\n      - prefix: 0.0.0.0/0"),
+            "{text}"
+        );
+        assert!(!text.contains("    vrf:"), "{text}");
     }
 
     #[test]

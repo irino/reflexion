@@ -7407,16 +7407,67 @@ impl Translator {
         }
     }
 
+    /// Whether this set carries any consumer of the
+    /// cradle forwarding VRF (finding F71): a port or
+    /// switch that joins it, or routing state rendered
+    /// in its per-VRF form (static routes, OSPF, BGP,
+    /// the default-route candidates the merge places
+    /// under `static/vrf[fwd]`). This single predicate
+    /// drives both halves of the document — the
+    /// top-level declaration in `system_config` and the
+    /// nested references in `routing_yaml` — because
+    /// the two drifting apart is the defect: patch 204
+    /// gated the declaration on ports/switches alone
+    /// while `zebra_yaml` rendered the references
+    /// unconditionally on the cradle plane, so an empty
+    /// shape referenced a VRF it never declared (and a
+    /// routing-only shape would have referenced one
+    /// with no declaration either). An empty shape now
+    /// renders neither half, so the declarative
+    /// document withdraws the VRF whole; a routing-only
+    /// shape renders both. `default_routes` is a
+    /// `finish` local (operator defaults are drained
+    /// out of `zebra_static` into it), so it rides in
+    /// as an argument.
+    fn forwarding_vrf_needed(
+        &self,
+        default_routes: &[crate::defaultroute::DefaultRouteCandidate],
+    ) -> bool {
+        self.dataplane == DataPlane::Cradle
+            && (!self.ifaces.is_empty()
+                || !self.switches.is_empty()
+                || !self.zebra_static.is_empty()
+                || self.has_zebra_ospf()
+                || self.zebra_bgp.is_some()
+                || !default_routes.is_empty())
+    }
+
+    /// Whether any OSPF state is accumulated for the
+    /// zebra-rs document.
+    fn has_zebra_ospf(&self) -> bool {
+        self.zebra_ospf_router_id.is_some()
+            || !self.zebra_ospf_redistribute.is_empty()
+            || !self.zebra_ospf_areas.is_empty()
+    }
+
     /// Composes the zebra-rs YAML document from the
     /// accumulated routing state, in the shape `vtyctl
     /// apply` accepts (prefix sets and policies first, then
     /// the router sections).
-    fn zebra_yaml(&mut self) -> Vec<String> {
+    fn zebra_yaml(
+        &mut self,
+        default_routes: &[crate::defaultroute::DefaultRouteCandidate],
+    ) -> Vec<String> {
         // F66: on the cradle plane forwarding lives in
         // the `fwd` VRF so candidates never compete
         // with the management default in the default
         // VRF (admin distance made them unselected).
-        let vrf_form = self.dataplane == DataPlane::Cradle;
+        // F71: the per-VRF form renders only when the
+        // set carries a forwarding-VRF consumer, the
+        // same predicate that gates the top-level
+        // declaration, so references and declaration
+        // always travel together.
+        let vrf_form = self.forwarding_vrf_needed(default_routes);
         let vrf = crate::defaultroute::FORWARDING_VRF;
         let mut out: Vec<String> = Vec::new();
         if !self.zebra_prefix_sets.is_empty() {
@@ -7444,9 +7495,7 @@ impl Translator {
                 }
             }
         }
-        let has_ospf = self.zebra_ospf_router_id.is_some()
-            || !self.zebra_ospf_redistribute.is_empty()
-            || !self.zebra_ospf_areas.is_empty();
+        let has_ospf = self.has_zebra_ospf();
         if self.zebra_static.is_empty() && !has_ospf && self.zebra_bgp.is_none() && !vrf_form {
             return out;
         }
@@ -8783,15 +8832,22 @@ impl Translator {
                 system_config.push("    enabled: true".to_string());
                 // F66 forwarding VRF; management stays
                 // in the default VRF (never listed).
-                // Rendered only when a port or switch
-                // actually joins it: an empty cradle
-                // shape (tranche 29's cand-off retract)
+                // Rendered only when the set carries a
+                // forwarding-VRF consumer (F71): a port
+                // or switch joining it, or routing state
+                // in per-VRF form. An empty cradle shape
+                // (tranche 29's cand-off retract)
                 // otherwise keeps the fwd VRF, its table
                 // and unreachable default alive with no
-                // members, a retract residue. The zebra
+                // members, a retract residue; a
+                // routing-only shape needs the declaration
+                // its nested references name. The zebra
                 // document is declarative, so omitting
-                // the section withdraws it.
-                if !self.ifaces.is_empty() || !self.switches.is_empty() {
+                // the section withdraws it. The same
+                // predicate gates the references in
+                // `zebra_yaml`, so the two halves cannot
+                // drift apart again.
+                if self.forwarding_vrf_needed(&default_routes) {
                     system_config.push("vrf:".to_string());
                     system_config.push(format!("- name: {}", crate::defaultroute::FORWARDING_VRF));
                 }
@@ -8947,7 +9003,7 @@ impl Translator {
             );
         }
         if self.plane == ControlPlane::ZebraRs {
-            let routing_yaml = self.zebra_yaml();
+            let routing_yaml = self.zebra_yaml(&default_routes);
             return Ok(EdgePlan {
                 plane: self.plane,
                 dataplane: self.dataplane,
@@ -15617,6 +15673,68 @@ mod tests {
             "{:?}",
             plan.system_config
         );
+        // F71: the routing half must not reference the
+        // undeclared VRF either — patch 204 gated only
+        // the declaration, so the empty shape still
+        // rendered `router/static/vrf[name=fwd]` and
+        // the retract apply asserted a VRF it had just
+        // withdrawn.
+        assert!(
+            !plan.routing_yaml.iter().any(|line| line.trim() == "vrf:"),
+            "{:?}",
+            plan.routing_yaml
+        );
+        assert!(plan.routing_yaml.is_empty(), "{:?}", plan.routing_yaml);
+    }
+
+    #[test]
+    fn routing_only_cradle_shape_declares_and_references_the_forwarding_vrf() {
+        // F71: routing state with no port or switch is
+        // still a forwarding-VRF consumer: the nested
+        // references render, so the top-level
+        // declaration must render with them (the old
+        // port/switch gate left them naming an
+        // undeclared VRF). A static route, an operator
+        // default (drained into the candidates, so the
+        // predicate must read those too) and BGP each
+        // carry the shape alone.
+        for requests in [
+            vec![
+                json!({"entity": "agent", "message": "add-route", "params": {
+                    "addr": "10.20.0.0/16", "via": "203.0.113.1"
+                }}),
+            ],
+            vec![
+                json!({"entity": "agent", "message": "add-route", "params": {
+                    "addr": "0.0.0.0/0", "via": "203.0.113.1"
+                }}),
+            ],
+            vec![
+                json!({"entity": "agent", "message": "add-routing-bgp", "params": {
+                    "localAsn": 65001, "neighbors": []
+                }}),
+            ],
+        ] {
+            let plan = translate_with_options(
+                &requests,
+                &names(),
+                ControlPlane::ZebraRs,
+                DataPlane::Cradle,
+            )
+            .unwrap();
+            assert!(
+                crate::defaultroute::declares_forwarding_vrf(
+                    plan.system_config.iter().map(String::as_str)
+                ),
+                "declaration missing: {:?}",
+                plan.system_config
+            );
+            assert!(
+                crate::defaultroute::has_nested_vrf_reference(&plan.routing_yaml),
+                "nested reference missing: {:?}",
+                plan.routing_yaml
+            );
+        }
     }
 
     #[test]
