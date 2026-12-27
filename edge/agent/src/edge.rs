@@ -9233,15 +9233,33 @@ impl Translator {
                         .iter()
                         .map(|switch| format!("br{}", switch.bridge))
                         .collect();
+                    // F76: routed (non-bridge-member)
+                    // ports punt their IPv4 whole to the
+                    // kernel stack, so the nftables/tc
+                    // hybrid rendering is traversed
+                    // instead of bypassed by cradle eBPF
+                    // forwarding (tranche 35 fail-open;
+                    // tranche 36 proved the punt shape).
+                    // Bridge members stay off this list:
+                    // member L2 and SVI transit are the
+                    // F74 local_macs shape.
+                    let routed_interfaces: Vec<String> = self
+                        .ifaces
+                        .iter()
+                        .filter(|iface| !membership.contains_key(iface.dev_id.as_str()))
+                        .map(|iface| iface.resolved_name.clone())
+                        .collect();
                     cradle_punt = crate::cradlepunt::CradlePunt {
                         interfaces: punt_ports,
                         local_addresses,
                         svi_interfaces,
                         local_macs: Vec::new(),
+                        routed_interfaces,
+                        routed_macs: Vec::new(),
                     }
                     .normalised();
                     notes.push(
-                        "dataplane cradle: multicast/ND/RA/MLD, ARP, broadcast, link-local and local-address unicast are punted to the kernel stack by the reflexion_punt tcx program ahead of cradle_tc (F68/F74: the cradle datapath FIB-forwards solicited-node multicast toward the default route, consumes SVI unicast, and has no punt knob; the clsact flower form never ran because tcx precedes clsact); the punt5 core is tranche-30 live-proved and cold ND tranche-32 live-proved, bridge transit addressed to the SVI MAC punts by SVI MAC (cradle L2/L3 dispatch is per-port exclusive, tranche-32) and is live-unproven until the next tranche, VRRP virtual-MAC transit is not covered, and the upstream datapath punt remains the proper fix"
+                        "dataplane cradle: multicast/ND/RA/MLD, ARP, broadcast, link-local and local-address unicast are punted to the kernel stack by the reflexion_punt tcx program ahead of cradle_tc, and so is every IPv4 frame addressed to a routed port (F76: cradle eBPF forwarding bypassed the host nftables/tc hybrid rendering — tranche 35 untranslated egress and deny passed; tranche 36 proved the routed-IPv4 punt shape live with a probe harness, and this plan carries it as product code, live-unproven until re-verification, so the fail-closed guard for deny/LAN-NAT/tunnel/IKEv2 stays; IPv6 routed transit stays on cradle; load-balancing distribution over punted IPv4 did not disperse in tranche 36 and is not claimed) (F68/F74: the cradle datapath FIB-forwards solicited-node multicast toward the default route, consumes SVI unicast, and has no punt knob; the clsact flower form never ran because tcx precedes clsact); the punt5 core is tranche-30 live-proved and cold ND tranche-32 live-proved, bridge transit addressed to the SVI MAC punts by SVI MAC (cradle L2/L3 dispatch is per-port exclusive, tranche-32) and is live-unproven until the next tranche, VRRP virtual-MAC transit is not covered, and the upstream datapath punt remains the proper fix"
                             .to_string(),
                     );
                 }
@@ -15086,6 +15104,10 @@ mod tests {
         assert_eq!(plan.cradle_punt.interfaces, ["br1", "eth0", "eth1", "eth2"]);
         assert_eq!(plan.cradle_punt.svi_interfaces, ["br1"]);
         assert!(plan.cradle_punt.local_macs.is_empty());
+        // F76: only the routed WAN port is in the
+        // routed-IPv4 punt set; bridge members eth1/eth2
+        // stay on cradle's L2 stage.
+        assert_eq!(plan.cradle_punt.routed_interfaces, ["eth0"]);
         assert!(
             plan.cradle_punt
                 .local_addresses
@@ -15440,6 +15462,10 @@ mod tests {
             translate_with_options(&requests, &names, ControlPlane::ZebraRs, DataPlane::Cradle)
                 .unwrap();
         assert_eq!(plan.cradle_punt.interfaces, ["eth0", "eth1"]);
+        // F76: both routed ports punt their IPv4 to
+        // the kernel stack; no bridge member here.
+        assert_eq!(plan.cradle_punt.routed_interfaces, ["eth0", "eth1"]);
+        assert!(plan.cradle_punt.routed_macs.is_empty());
         for addr in [
             "192.168.50.1",
             "fd00:50::1",

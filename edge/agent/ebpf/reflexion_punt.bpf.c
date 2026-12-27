@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR GPL-2.0-or-later
 /*
  * reflexion_punt: tcx/ingress punt ahead of cradle's
- * cradle_tc (findings F68/F74, open item ED-02).
+ * cradle_tc (findings F68/F74/F76, open item ED-02).
  *
  * cradle's TC L3 stage FIB-looks-up every IP packet and
  * has no multicast/ND/local-delivery punt: with a
@@ -47,9 +47,28 @@
  *     (IRB transit) is L2-switched/flooded and never
  *     reaches the L3 FIB, so it must punt to the
  *     kernel bridge for local delivery and VRF
- *     forwarding. Routed-port MACs are deliberately
- *     NOT in this map: WAN transit addressed to a
- *     routed port must stay on cradle's L3 stage;
+ *     forwarding. Routed-port MACs are not in this
+ *     map (it punts every ethertype); they live in
+ *     routed_macs below, which punts IPv4 only;
+ *   - IPv4 whose destination MAC is in the
+ *     routed_macs map (F76): a routed cradle port's
+ *     own MAC. cradle eBPF forwarding bypasses
+ *     netfilter, so NAT/firewall/LAN-NAT rendered
+ *     into the host nftables table never saw the
+ *     traffic (tranche 35: untranslated egress, deny
+ *     passed). Punting every routed-port IPv4 frame
+ *     to the kernel stack puts it through the fwd
+ *     VRF, nftables and tc exactly as the kernel
+ *     plane does; tranche 36 proved the shape live
+ *     (masquerade, LAN-NAT both ways, fragment/ICMP
+ *     error, QoS HTB and DSCP marking, steering
+ *     priority/swap, bridge regression). IPv6 routed
+ *     transit deliberately stays on cradle: its DIA,
+ *     multilink and cold-ND legs are live-proved
+ *     there and no IPv6 nft hybrid is rendered.
+ *     Load-balancing distribution over the punted
+ *     IPv4 path did not disperse in tranche 36
+ *     (single egress) and is disclosed, not claimed;
  *   - destination in the local_addrs map: this host's
  *     own addresses (plan-static plus runtime-collected
  *     at converge time), keyed as 16 bytes — IPv6 as
@@ -116,6 +135,16 @@ struct {
 	__type(value, __u8);
 } local_macs SEC(".maps");
 
+/* Routed-port MAC set (F76): 6-byte key, value
+ * unused. IPv4 addressed to one of these MACs punts
+ * to the kernel stack (see the predicate note). */
+struct {
+	__uint(type, 1); /* BPF_MAP_TYPE_HASH */
+	__uint(max_entries, 256);
+	__type(key, struct mac_key);
+	__type(value, __u8);
+} routed_macs SEC(".maps");
+
 static long (*bpf_map_lookup_elem)(void *map, const void *key) = (void *)1;
 static long (*bpf_skb_load_bytes)(void *skb, __u32 off, void *to, __u32 len) =
 	(void *)26;
@@ -141,7 +170,8 @@ int reflexion_punt(struct __sk_buff *skb)
 	/* L2 broadcast destination punts before any
 	 * ethertype/VLAN parse. */
 	__u8 mac[6];
-	if (!bpf_skb_load_bytes(skb, 0, mac, 6)) {
+	int have_mac = !bpf_skb_load_bytes(skb, 0, mac, 6);
+	if (have_mac) {
 		if (mac[0] == 0xff && mac[1] == 0xff && mac[2] == 0xff &&
 		    mac[3] == 0xff && mac[4] == 0xff && mac[5] == 0xff)
 			return TCX_PASS;
@@ -200,6 +230,18 @@ int reflexion_punt(struct __sk_buff *skb)
 	}
 
 	if (ethertype == 0x0800) { /* IPv4 */
+		/* F76: routed-port IPv4 punts whole to
+		 * the kernel stack (nftables/tc/fwd VRF),
+		 * before any destination test: forwarded
+		 * and local IPv4 alike must traverse
+		 * netfilter, and the local-address test
+		 * below would only catch the latter. */
+		if (have_mac) {
+			struct mac_key rkey = {};
+			__builtin_memcpy(rkey.mac, mac, 6);
+			if (bpf_map_lookup_elem(&routed_macs, &rkey))
+				return TCX_PASS;
+		}
 		__u8 dst[4];
 		if (bpf_skb_load_bytes(skb, off + 16, dst, 4))
 			return TCX_NEXT;

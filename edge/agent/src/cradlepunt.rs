@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The cradle tcx punt component (findings F68/F74,
+//! The cradle tcx punt component (findings F68/F74/F76,
 //! open item ED-02): a small SCHED_CLS eBPF program
 //! attached at `LinkOrder::first()` on every cradle
 //! port and bridge SVI, ahead of cradle's `cradle_tc`,
 //! returning `TCX_PASS` for the traffic the kernel
 //! stack must see (multicast/ND/RA/MLD, ARP, L2 and
 //! limited broadcast, link-local destinations, NS/NA,
-//! and unicast to this host's own addresses) and
-//! `TCX_NEXT` for everything else. The predicate and
+//! unicast to this host's own addresses, and — F76 —
+//! every IPv4 frame addressed to a routed port's MAC,
+//! so NAT/firewall/LAN-NAT/QoS rendered into the host
+//! nftables/tc actually see the traffic cradle eBPF
+//! forwarding bypassed) and `TCX_NEXT` for everything
+//! else (IPv6 routed transit stays on cradle). The predicate and
 //! its evidence live in `ebpf/reflexion_punt.bpf.c`;
 //! this module is the loader/lifecycle half.
 //!
@@ -59,6 +63,17 @@ pub const PUNT_MAP_NAME: &str = "local_addrs";
 /// ingress transit to the L3 FIB).
 pub const PUNT_MAC_MAP_NAME: &str = "local_macs";
 
+/// The routed-port MAC map's name in the object
+/// (F76: IPv4 addressed to a routed port's MAC punts
+/// whole to the kernel stack, through the fwd VRF,
+/// nftables and tc; tranche 36 proved the shape live
+/// with a probe harness — masquerade, LAN-NAT, QoS,
+/// steering priority/swap — and this component is
+/// that shape as product code, live-unproven until
+/// the re-verification tranche; the fail-closed guard
+/// stays until then).
+pub const PUNT_ROUTED_MAC_MAP_NAME: &str = "routed_macs";
+
 /// The MAC map's capacity, matching `max_entries`
 /// in the C source.
 pub const PUNT_MAC_MAP_CAPACITY: usize = 256;
@@ -102,6 +117,18 @@ pub struct CradlePunt {
     /// target folds the collected set in.
     #[serde(default)]
     pub local_macs: Vec<[u8; 6]>,
+    /// Routed (non-bridge-member) port names whose
+    /// MACs the real target collects at converge time
+    /// into `routed_macs` (F76). Plan-static; bridge
+    /// members are never listed here (their SVI MAC
+    /// punts by `local_macs`, and member L2 traffic
+    /// must stay on cradle's L2 stage).
+    #[serde(default)]
+    pub routed_interfaces: Vec<String>,
+    /// Routed-port MACs for the routed map.
+    /// Runtime-collected only, like `local_macs`.
+    #[serde(default)]
+    pub routed_macs: Vec<[u8; 6]>,
 }
 
 impl CradlePunt {
@@ -123,6 +150,10 @@ impl CradlePunt {
         self.svi_interfaces.dedup();
         self.local_macs.sort();
         self.local_macs.dedup();
+        self.routed_interfaces.sort();
+        self.routed_interfaces.dedup();
+        self.routed_macs.sort();
+        self.routed_macs.dedup();
         self
     }
 }
@@ -274,6 +305,9 @@ pub trait PuntOps: Send {
     /// Replaces the SVI MAC map's contents with
     /// exactly `macs`.
     fn set_local_macs(&mut self, macs: &[[u8; 6]]) -> Result<(), String>;
+    /// Replaces the routed-port MAC map's contents
+    /// with exactly `macs` (F76).
+    fn set_routed_macs(&mut self, macs: &[[u8; 6]]) -> Result<(), String>;
     /// The tcx ingress chain on `interface`, in order.
     fn query_tcx(&mut self, interface: &str) -> Result<Vec<TcxProgram>, String>;
     /// Interfaces this ops currently holds links on.
@@ -302,6 +336,13 @@ pub fn preflight_punt(ops: &mut dyn PuntOps, desired: &CradlePunt) -> Result<(),
             "cradle punt SVI MAC set has {} entries, over the map capacity {PUNT_MAC_MAP_CAPACITY}; \
              refusing to truncate bridge transit punt silently (F74)",
             desired.local_macs.len()
+        ));
+    }
+    if desired.routed_macs.len() > PUNT_MAC_MAP_CAPACITY {
+        return Err(format!(
+            "cradle punt routed-port MAC set has {} entries, over the map capacity {PUNT_MAC_MAP_CAPACITY}; \
+             refusing to truncate the routed IPv4 punt silently (F76)",
+            desired.routed_macs.len()
         ));
     }
     ops.preflight(desired)
@@ -333,8 +374,16 @@ pub fn attach_punt(ops: &mut dyn PuntOps, desired: &CradlePunt) -> Result<(), St
             desired.local_macs.len()
         ));
     }
+    if desired.routed_macs.len() > PUNT_MAC_MAP_CAPACITY {
+        return Err(format!(
+            "cradle punt routed-port MAC set has {} entries, over the map capacity {PUNT_MAC_MAP_CAPACITY}; \
+             refusing to truncate the routed IPv4 punt silently (F76)",
+            desired.routed_macs.len()
+        ));
+    }
     ops.set_local_addresses(&desired.local_addresses)?;
     ops.set_local_macs(&desired.local_macs)?;
+    ops.set_routed_macs(&desired.routed_macs)?;
     for interface in &desired.interfaces {
         ops.attach(interface)?;
     }
@@ -569,6 +618,33 @@ impl PuntOps for ProdPuntOps {
         Ok(())
     }
 
+    fn set_routed_macs(&mut self, macs: &[[u8; 6]]) -> Result<(), String> {
+        self.ensure_loaded()?;
+        let ebpf = self.ebpf.as_mut().expect("loaded above");
+        let map = ebpf.map_mut(PUNT_ROUTED_MAC_MAP_NAME).ok_or_else(|| {
+            format!("cradle punt object carries no {PUNT_ROUTED_MAC_MAP_NAME} map (F76)")
+        })?;
+        let mut map: aya::maps::HashMap<&mut aya::maps::MapData, [u8; 6], u8> =
+            aya::maps::HashMap::try_from(map)
+                .map_err(|err| format!("cradle punt routed MAC map shape: {err} (F76)"))?;
+        let wanted: BTreeSet<[u8; 6]> = macs.iter().copied().collect();
+        let present: Vec<[u8; 6]> = map
+            .keys()
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| format!("cradle punt routed MAC map readback: {err} (F76)"))?;
+        for key in &present {
+            if !wanted.contains(key) {
+                map.remove(key)
+                    .map_err(|err| format!("cradle punt routed MAC map remove: {err} (F76)"))?;
+            }
+        }
+        for key in &wanted {
+            map.insert(key, &1u8, 0)
+                .map_err(|err| format!("cradle punt routed MAC map insert: {err} (F76)"))?;
+        }
+        Ok(())
+    }
+
     fn query_tcx(&mut self, interface: &str) -> Result<Vec<TcxProgram>, String> {
         let name = std::ffi::CString::new(interface).map_err(|_| {
             format!("cradle punt interface name {interface:?} is not a valid C string (F68)")
@@ -715,6 +791,19 @@ impl PuntOps for FakePuntOps {
         self.record(format!("macmap {}", rendered.join(",")))
     }
 
+    fn set_routed_macs(&mut self, macs: &[[u8; 6]]) -> Result<(), String> {
+        let rendered: Vec<String> = macs
+            .iter()
+            .map(|mac| {
+                mac.iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<Vec<_>>()
+                    .join(":")
+            })
+            .collect();
+        self.record(format!("routedmacmap {}", rendered.join(",")))
+    }
+
     fn query_tcx(&mut self, interface: &str) -> Result<Vec<TcxProgram>, String> {
         self.record(format!("query {interface}"))?;
         Ok(self.chains.get(interface).cloned().unwrap_or_default())
@@ -743,6 +832,8 @@ mod tests {
             ],
             svi_interfaces: vec!["br1".to_string()],
             local_macs: vec![[0x02, 0x00, 0x00, 0x00, 0x50, 0x01]],
+            routed_interfaces: vec!["eth1".to_string()],
+            routed_macs: vec![[0x02, 0x00, 0x00, 0x00, 0x99, 0x99]],
         }
     }
 
@@ -776,6 +867,12 @@ mod tests {
             .expect("SVI MAC map present");
         assert_eq!(mac_map.key_size(), 6, "{mac_map:?}");
         assert_eq!(mac_map.max_entries(), PUNT_MAC_MAP_CAPACITY as u32);
+        let routed_map = object
+            .maps
+            .get(PUNT_ROUTED_MAC_MAP_NAME)
+            .expect("routed MAC map present (F76)");
+        assert_eq!(routed_map.key_size(), 6, "{routed_map:?}");
+        assert_eq!(routed_map.max_entries(), PUNT_MAC_MAP_CAPACITY as u32);
     }
 
     #[test]
@@ -853,6 +950,7 @@ mod tests {
                 "preflight br1,eth1",
                 "map 192.168.50.1,fd00:50::1",
                 "macmap 02:00:00:00:50:01",
+                "routedmacmap 02:00:00:00:99:99",
                 "attach br1",
                 "attach eth1",
                 "query br1",
@@ -947,12 +1045,16 @@ mod tests {
             ],
             svi_interfaces: vec!["br1".into(), "br1".into()],
             local_macs: vec![[2, 0, 0, 0, 0x50, 1], [2, 0, 0, 0, 0x50, 1]],
+            routed_interfaces: vec!["eth1".into(), "eth1".into()],
+            routed_macs: vec![[2, 0, 0, 0, 0x99, 0x99], [2, 0, 0, 0, 0x99, 0x99]],
         }
         .normalised();
         assert_eq!(punt.interfaces, ["br1", "eth1"]);
         assert_eq!(punt.local_addresses.len(), 2);
         assert_eq!(punt.svi_interfaces, ["br1"]);
         assert_eq!(punt.local_macs.len(), 1);
+        assert_eq!(punt.routed_interfaces, ["eth1"]);
+        assert_eq!(punt.routed_macs.len(), 1);
         assert_eq!(parse_mac("02:00:00:00:50:01"), Some([2, 0, 0, 0, 0x50, 1]));
         assert_eq!(parse_mac("02:00:00:00:50"), None);
         assert_eq!(parse_mac("zz:00:00:00:50:01"), None);

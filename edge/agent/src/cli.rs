@@ -493,6 +493,9 @@ pub fn plan_text(plan: &EdgePlan) -> String {
     for addr in &plan.cradle_punt.local_addresses {
         out.push_str(&format!("cradle-punt local {addr}\n"));
     }
+    for routed in &plan.cradle_punt.routed_interfaces {
+        out.push_str(&format!("cradle-punt routed {routed}\n"));
+    }
     out.push_str("# host files\n");
     for file in &plan.host_files {
         out.push_str(&format!("{} mode {:04o}\n", file.path, file.mode));

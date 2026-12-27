@@ -6031,11 +6031,18 @@ impl RealTarget {
     /// whole apply over an inventory hiccup would
     /// wedge configuration behind it; the static set
     /// still covers every address the plan programs.
-    fn punt_desired(&mut self, plan: &EdgePlan) -> crate::cradlepunt::CradlePunt {
+    /// Routed-port MACs (F76) are the exception: a
+    /// routed interface whose MAC cannot be collected
+    /// would leave its IPv4 on cradle's netfilter-
+    /// bypassing stage — the tranche-35 fail-open —
+    /// so that fails by name instead of converging
+    /// around the hole.
+    fn punt_desired(&mut self, plan: &EdgePlan) -> Result<crate::cradlepunt::CradlePunt, String> {
         let mut desired = plan.cradle_punt.clone();
         if desired.is_empty() {
-            return desired;
+            return Ok(desired);
         }
+        let mut routed_collected: Vec<String> = Vec::new();
         match self.run(&["ip", "-json", "addr"]) {
             Ok(output) if output.success => {
                 match serde_json::from_str::<serde_json::Value>(&output.stdout) {
@@ -6047,7 +6054,11 @@ impl RealTarget {
                                 else {
                                     continue;
                                 };
-                                if !desired.svi_interfaces.iter().any(|svi| svi == name) {
+                                let is_svi =
+                                    desired.svi_interfaces.iter().any(|svi| svi == name);
+                                let is_routed =
+                                    desired.routed_interfaces.iter().any(|r| r == name);
+                                if !is_svi && !is_routed {
                                     continue;
                                 }
                                 if let Some(mac) = item
@@ -6055,7 +6066,13 @@ impl RealTarget {
                                     .and_then(serde_json::Value::as_str)
                                     .and_then(crate::cradlepunt::parse_mac)
                                 {
-                                    desired.local_macs.push(mac);
+                                    if is_svi {
+                                        desired.local_macs.push(mac);
+                                    }
+                                    if is_routed {
+                                        desired.routed_macs.push(mac);
+                                        routed_collected.push(name.to_string());
+                                    }
                                 }
                             }
                         }
@@ -6084,7 +6101,19 @@ impl RealTarget {
                 "reflexion-agent: cradle punt runtime address collection: {err};                  converging on the plan-static local set only (F68/F74)"
             ),
         }
-        desired.normalised()
+        let missing: Vec<&str> = desired
+            .routed_interfaces
+            .iter()
+            .map(String::as_str)
+            .filter(|name| !routed_collected.iter().any(|got| got == name))
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "cradle punt: cannot collect the MAC of routed interface(s) {} from ip -json addr; refusing to converge with their IPv4 left on cradle's netfilter-bypassing stage (F76)",
+                missing.join(", ")
+            ));
+        }
+        Ok(desired.normalised())
     }
 
     /// The composed punt ops, or the named refusal
@@ -6111,7 +6140,7 @@ impl RealTarget {
     /// Whole punt convergence for the runtime/startup
     /// path (see `converge_runtime`).
     fn converge_punt(&mut self, plan: &EdgePlan) -> Result<(), String> {
-        let desired = self.punt_desired(plan);
+        let desired = self.punt_desired(plan)?;
         match self.punt_ops(&desired)? {
             Some(ops) => crate::cradlepunt::converge_punt(ops, &desired),
             None => Ok(()),
@@ -9872,7 +9901,7 @@ impl RealTarget {
         // already-first punt and the map already
         // judges local unicast. The runtime-collected
         // local addresses fold in here.
-        let punt_desired = self.punt_desired(plan);
+        let punt_desired = self.punt_desired(plan)?;
         if let Some(ops) = self.punt_ops(&punt_desired)? {
             crate::cradlepunt::attach_punt(ops, &punt_desired)?;
         }
@@ -13626,6 +13655,9 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
         fn set_local_macs(&mut self, macs: &[[u8; 6]]) -> Result<(), String> {
             self.0.lock().expect("punt lock").set_local_macs(macs)
         }
+        fn set_routed_macs(&mut self, macs: &[[u8; 6]]) -> Result<(), String> {
+            self.0.lock().expect("punt lock").set_routed_macs(macs)
+        }
         fn query_tcx(
             &mut self,
             interface: &str,
@@ -13685,6 +13717,8 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
                 local_addresses: vec!["192.168.50.1".parse().unwrap()],
                 svi_interfaces: vec!["br1".to_string()],
                 local_macs: vec![],
+                routed_interfaces: vec!["eth1".to_string()],
+                routed_macs: vec![],
             },
             ..Default::default()
         };
@@ -13696,10 +13730,12 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
                 // fe80::1 folded from runtime; the
                 // management address stays out.
                 "map 192.168.50.1,fe80::1",
-                // SVI MAC only; the routed eth1 MAC
-                // stays out so WAN transit keeps the
-                // cradle L3 stage.
+                // SVI MAC in the local map; the routed
+                // eth1 MAC in the routed map, so its
+                // IPv4 punts to the kernel stack (F76)
+                // while IPv6 transit keeps cradle.
                 "macmap 02:00:00:00:50:01",
+                "routedmacmap 02:00:00:00:99:99",
                 "attach br1",
                 "attach eth1",
                 "query br1",
@@ -17802,7 +17838,7 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
     #[test]
     fn engine_cradle_plane_merges_steering_routes_into_the_document() {
         let dir = tempfile::tempdir().unwrap();
-        let runner = SharedRunner(Arc::new(Mutex::new(FakeRunner::new().respond("show vrf", CmdOutput::ok("fwd 1\n")).respond(
+        let runner = SharedRunner(Arc::new(Mutex::new(FakeRunner::new().respond("show vrf", CmdOutput::ok("fwd 1\n")).respond("ip -json addr", CmdOutput::ok("[{\"ifname\":\"pci-1\",\"address\":\"02:00:00:00:00:01\",\"addr_info\":[]},{\"ifname\":\"pci-2\",\"address\":\"02:00:00:00:00:02\",\"addr_info\":[]}]")).respond(
             "show running-config",
             CmdOutput::ok("system:\nvrf:\n- name: fwd\ninterface:\n- if-name: pci-1\n- if-name: pci-2\nrouter:\n"),
         ))));
@@ -17885,7 +17921,7 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
         // re-convergence; a second re-convergence with
         // the same overlay applies nothing again.
         let dir = tempfile::tempdir().unwrap();
-        let runner = SharedRunner(Arc::new(Mutex::new(FakeRunner::new().respond("show vrf", CmdOutput::ok("fwd 1\n")).respond(
+        let runner = SharedRunner(Arc::new(Mutex::new(FakeRunner::new().respond("show vrf", CmdOutput::ok("fwd 1\n")).respond("ip -json addr", CmdOutput::ok("[{\"ifname\":\"pci-1\",\"address\":\"02:00:00:00:00:01\",\"addr_info\":[]},{\"ifname\":\"pci-2\",\"address\":\"02:00:00:00:00:02\",\"addr_info\":[]}]")).respond(
             "show running-config",
             CmdOutput::ok("system:\nvrf:\n- name: fwd\ninterface:\n- if-name: pci-1\n- if-name: pci-2\nrouter:\n"),
         ))));

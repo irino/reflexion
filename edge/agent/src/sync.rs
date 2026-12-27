@@ -332,6 +332,9 @@ pub fn render_plan(plan: &EdgePlan) -> String {
     for svi in &plan.cradle_punt.svi_interfaces {
         out.push_str(&format!("cradle-punt svi {svi}\n"));
     }
+    for routed in &plan.cradle_punt.routed_interfaces {
+        out.push_str(&format!("cradle-punt routed {routed}\n"));
+    }
     out.push_str("# notes\n");
     for line in &plan.notes {
         out.push_str(line);
@@ -1398,6 +1401,8 @@ mod tests {
             local_addresses: vec!["192.168.50.1".parse().unwrap()],
             svi_interfaces: vec!["br1".to_string()],
             local_macs: vec![],
+            routed_interfaces: vec!["eth1".to_string()],
+            routed_macs: vec![],
         };
         let plan = EdgePlan {
             cradle_punt: punt.clone(),
