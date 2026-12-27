@@ -1064,6 +1064,15 @@ thresholds have nothing to act on and are counted in the
 plan's notes instead of applied. The full mapping is designs
 12.3 and 12.6 in `docs/edge/phase5/phase5-design.md`.
 
+On the cradle plane, QoS is only partly effective: tranche 35 (A5, F79)
+measured the HTB caps working while DSCP marking did not reach the wire
+and the reverse (inbound) policer did not distinguish classes; this is
+a disclosed limitation, not kernel parity. The same tranche measured
+cradle firewall deny, LAN-NAT and masquerade rendering into host
+nftables that cradle eBPF forwarding bypasses (F76), tunnel traffic
+egressing in plaintext (F77) and IKEv2 never egressing the WAN (F78).
+Maintainer decision 2026-12-27 (recommended form, no exceptions): the F76-F78 fail-open shapes get named fail-closed refusal -- firewall deny, LAN-NAT (1:1 and port-forward), tunnel and IKEv2 (PSK and certificate) immediate; masquerade alone is disclosed and watched until the bridge-punt probe; the bridge punt is the mainline fix and a failed probe formalises the restriction; cradle stays a required variant; the upstream report is draft-only (separate owner); F79 stays in the disclosed-acceptance frame. Live re-verification is tranche 36 after push.
+
 ## 5. Operational notes
 
 ### 5.1 How configuration sync behaves

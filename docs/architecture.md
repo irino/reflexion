@@ -246,7 +246,7 @@ Control plane (who owns routing configuration) × data plane
   and tunnels become host commands (native VXLAN, GRE + xfrm
   for PSK tunnels), NAT and firewall become an nftables table.
 - On `cradle`, routes reach the engine from zebra-rs itself;
-  the agent's plan carries the system-level enablement.
+  the agent's plan carries the system-level enablement. Tranche 35 (2026-12-27, cradle completion legs) ran: A2 IPv6 PASS, B1 multilink core PASS, B2 quality PASS, B3 carrier PASS, B5 ECMP PASS; A1 NAT/firewall FAIL (F76), A4 LAN-NAT FAIL (F76), A3 tunnel FAIL (F77), A7 IKEv2 FAIL (F78), A5 QoS FAIL (F79: HTB caps effective, DSCP marking and reverse-policer distinction absent), A6 PARTIAL, B4 IPv6 multilink PARTIAL (priority leg unproven; lab peer address loss), B6 tunnel egress blocked (A3 premise), B7 PARTIAL with BGP FAIL (F80: zebra-rs document rejection), B8 blocked. Disclosure notes appeared in no apply (F81). VM cleanup done, configVersion 1270. No closure is claimed (ED-02a.4/b.4, ED-08, ED-02f.4, ED-04d and AG-09b are not all-legs-pass); 21 parents unchanged. Maintainer decision 2026-12-27 (recommended form, no exceptions): the F76-F78 fail-open shapes get named fail-closed refusal -- firewall deny, LAN-NAT (1:1 and port-forward), tunnel and IKEv2 (PSK and certificate) immediate; masquerade alone is disclosed and watched until the bridge-punt probe; the bridge punt is the mainline fix and a failed probe formalises the restriction; cradle stays a required variant; the upstream report is draft-only (separate owner); F79 stays in the disclosed-acceptance frame. Live re-verification is tranche 36 after push.
 - The two VPP planes differ only in how VPP attaches to the
   NICs (DPDK poll-mode drivers vs AF_XDP sockets); the plan
   is identical.
@@ -254,7 +254,8 @@ Control plane (who owns routing configuration) × data plane
   on the kernel plane the same policies take a route-level
   form (agent-owned `ip rule`s and tables driven by the
   same ml-core eligibility — design 12.3); on cradle,
-  multilink has no equivalent and is reported in `notes`.
+  multilink steers through zebra-rs static routes (ED-08; tranche 35
+  B1/B2/B3/B5 PASS, B4 PARTIAL, B6 blocked).
   QoS on those planes is rendered as host `tc` (HTB)
   commands (design 12.3).
 - Changing the plane or dataplane selection forces a full

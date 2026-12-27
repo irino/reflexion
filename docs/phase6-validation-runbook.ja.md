@@ -770,7 +770,9 @@ Docker の状態を採取し、`SHA256SUMS` で封をして tar 化します。
   dry-run・changed=0の2回目実行が記録にない）、
   ED-02a.4／b.4は第35弾向けに開いたままです。
   閉じる親なし、未決親21件不変。
-- **第35弾予定（cradle完成脚、未実施）：**
+- **第35弾実施済み（2026-12-27、cradle完成脚）：**第35弾（2026-12-27、cradle完成脚）は全脚実施しました：A2 IPv6 PASS、B1 multilink中核 PASS、B2 quality PASS、B3 carrier PASS、B5 ECMP PASS。A1 NAT／firewall FAIL（F76）、A4 LAN-NAT FAIL（F76）、A3 tunnel FAIL（F77）、A7 IKEv2 FAIL（F78）、A5 QoS FAIL（F79：HTB上限は実効、DSCPマーキングと逆向きpolicer区別なし）、A6 PARTIAL、B4 IPv6 multilink PARTIAL（priority脚はラボpeerアドレス喪失で未証明）、B6 tunnel egress blocked（前提A3 FAIL）、B7 PARTIAL／BGPはFAIL（F80：zebra-rs文書拒否）、B8 blocked。開示noteは全applyで不在でした（F81）。VM cleanup完了、configVersion 1270。閉鎖主張なし（ED-02a.4／b.4、ED-08、ED-02f.4、ED-04d、AG-09bはいずれも全脚合格ではありません）、未決親21件不変。本人決定（2026-12-27、推奨どおり全部・例外なし）：F76〜F78のfail-open形状は名指し拒否でfail-closed化します（firewall deny／LAN-NAT（1:1・port-forward含む）／tunnel／IKEv2（PSK・証明書含む）は即時、masquerade単独は橋渡しpuntプローブまで開示＋記録で様子見、本命は橋渡しpuntでプローブ不成立なら制限を正式化、cradleは必須バリアント維持、上流報告は文案まで（別担当）、F79は開示受容枠）。実機再検証はpush後の第36弾です。
+  以下は実施前に固定した計画の記録です。
+- **第35弾計画（実施前固定）：**
   単一VMのcradle残件を1弾で扱います。MLD／RAと
   直接debフォールバックは判断待ちで、同乗するか
   未定です。合格条件を事前に決める判断がない
@@ -817,6 +819,7 @@ Docker の状態を採取し、`SHA256SUMS` で封をして tar 化します。
   結果は子項目（ED-02a.4、ED-02b.4、ED-08a／b、
   ED-02f.4、AG-09b、ED-02g.1／g.2、ED-05a／b、
   ED-02h.4）の範囲でのみ記録します。
+- **第36弾予定（fail-closedガード・F81 note・橋渡しpuntプローブ、未実施、push後）：** (1) ガード脚——cradle applyでfirewall deny／LAN-NAT 1:1／port-forward／tunnel（none・psk）／IKEv2（PSK・証明書）形状が名指し拒否されること（masquerade同居含む）、masquerade単独は開示noteがapply応答に見えて適用されること、DIA・IPv6・multilink・bridge形状が適用できること、撤回→空→再applyが収束し、tunnel形状のままcradleからプレーン切替しても詰まらないこと。(2) F81脚——開示note（hybrid・ECMP・QoS・masquerade）が初回applyと冪等再applyの応答に原文で現れること。(3) 橋渡しpuntプローブ（設計メモ§4）——F76の手動punt-all-IPv4（masquerade・deny・LAN-NAT双方向、conntrack、egress干渉、steering併用、bridge回帰、遷移窓）とF77／F78のdecap段・enslavement・charon fwd化。共通合格条件：WAN捕捉に平文・未変換egressとdeny対象通過が1件も無いこと。プローブ不成立ならガードを外さず制限を正式化します。F79は開示受容枠で別判定、F80（BGP文書）は別修正。第36弾単独で親は閉じません。
 ### P6-09 — multilink フェイルオーバと品質再選択
 
 - **項目：** ML-01（フェイルオーバ／品質）、ED-02b、ML-04

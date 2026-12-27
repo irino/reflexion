@@ -1048,6 +1048,8 @@ HTB ツリーでバルクデータの後ろにキューイングされません�
 `docs/edge/phase5/phase5-design.md` の設計 12.3 と 12.6 に
 あります。
 
+cradleプレーンのQoSは部分実効です：第35弾（A5、F79）でHTB上限は実効、DSCPマーキングはワイヤに出ず、逆向きpolicer区別なしと測定され、kernel同等ではなく開示制限です。同弾でfirewall deny・LAN-NAT・masqueradeはhost nftablesへ描画されるがcradle eBPF転送が迂回し（F76）、tunnel交通は平文egress（F77）、IKEv2はWANへ出ない（F78）ことも測定されました。本人決定（2026-12-27、推奨どおり全部・例外なし）：F76〜F78のfail-open形状は名指し拒否でfail-closed化します（firewall deny／LAN-NAT（1:1・port-forward含む）／tunnel／IKEv2（PSK・証明書含む）は即時、masquerade単独は橋渡しpuntプローブまで開示＋記録で様子見、本命は橋渡しpuntでプローブ不成立なら制限を正式化、cradleは必須バリアント維持、上流報告は文案まで（別担当）、F79は開示受容枠）。実機再検証はpush後の第36弾です。
+
 ## 5. 運用ノート
 
 ### 5.1 設定 sync の挙動

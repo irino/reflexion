@@ -298,6 +298,9 @@ VPP+AF-XDP の合格（単一 VM 版の veth 上を含む）は VPP+DPDK を
 | LAN NAT 1:1 | 自前プラグイン `vpp-plugin-lannat` で意味論を再現。第10弾で AF-XDP 実トラフィック検証済み（P6-06b、F33 再設計確認、F26 arc 単一含む）。 | VPP 系と同じ。トラフィック未検証。 | nftables。第9弾で単一 VM netns 版・AF-XDP 脚と共有する統一保存形式の実トラフィック検証済み（P6-06c）。 | nftables（開示付きカーネルハイブリッド）。トラフィック未検証。 |
 | SRv6 | どのプレーンでも verb が SRv6 を描画しません（verb 集合に locator/SID フィールドが無い）。linux-cp 変換範囲は未検証（ED-09）。 | VPP 系と同じ。 | — | zebra-rs は SRv6 ネイティブですが、写像元の flexiWAN verb がありません。 |
 
+第35弾のcradle判定：第35弾（2026-12-27、cradle完成脚）は全脚実施しました：A2 IPv6 PASS、B1 multilink中核 PASS、B2 quality PASS、B3 carrier PASS、B5 ECMP PASS。A1 NAT／firewall FAIL（F76）、A4 LAN-NAT FAIL（F76）、A3 tunnel FAIL（F77）、A7 IKEv2 FAIL（F78）、A5 QoS FAIL（F79：HTB上限は実効、DSCPマーキングと逆向きpolicer区別なし）、A6 PARTIAL、B4 IPv6 multilink PARTIAL（priority脚はラボpeerアドレス喪失で未証明）、B6 tunnel egress blocked（前提A3 FAIL）、B7 PARTIAL／BGPはFAIL（F80：zebra-rs文書拒否）、B8 blocked。開示noteは全applyで不在でした（F81）。VM cleanup完了、configVersion 1270。閉鎖主張なし（ED-02a.4／b.4、ED-08、ED-02f.4、ED-04d、AG-09bはいずれも全脚合格ではありません）、未決親21件不変。本人決定（2026-12-27、推奨どおり全部・例外なし）：F76〜F78のfail-open形状は名指し拒否でfail-closed化します（firewall deny／LAN-NAT（1:1・port-forward含む）／tunnel／IKEv2（PSK・証明書含む）は即時、masquerade単独は橋渡しpuntプローブまで開示＋記録で様子見、本命は橋渡しpuntでプローブ不成立なら制限を正式化、cradleは必須バリアント維持、上流報告は文案まで（別担当）、F79は開示受容枠）。実機再検証はpush後の第36弾です。
+互換マトリクスのcradle列はこの判定どおりで、firewall deny／LAN-NAT／tunnel／IKEv2は「kernelと同じ」ではなく不成立（F76〜F78）、QoSは上限実効・マーキング／逆向きpolicerなしの開示受容（F79）、masquerade単独は未執行のまま開示＋様子見です。
+
 ## 検証境界
 
 3つの水準を、本プロジェクトでは常に分けて扱います。

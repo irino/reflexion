@@ -1709,7 +1709,9 @@ closes, count stays 21 parents.
     - ED-02a.4 cradle (native bridge forwarding; tunnels/firewall/LAN-NAT in the disclosed
       kernel-hybrid form; tc HTB QoS; strongSwan IKEv2). The runbook previously made the
       cradle run an optional smoke that closed nothing; it is now a required variant.
-      **Not run** in tranches 1-7.
+      Tranche 35 ran the topical set: A2 IPv6 PASS; A1 NAT/firewall FAIL (F76),
+      A3 tunnel FAIL (F77), A4 LAN-NAT FAIL (F76), A5 QoS FAIL (F79), A6 PARTIAL,
+      A7 IKEv2 FAIL (F78). ED-02a.4 does not pass and is not closed.
     - ED-02a.5 managed-both-ends shape: two registered reflexion edges applying mirrored
       configuration from one backend (tunnel both ends, per-edge policy direction). The
       single-VM variant's plain-Linux peer cannot pass this sub-entry. **Not run**.
@@ -1725,6 +1727,10 @@ closes, count stays 21 parents.
       quality re-selection, carrier-down failover, IPv6 steering, ECMP form, and the
       tunnel-link egress question (kernel tunnel device is not an eBPF port). Required
       since ED-08a/b are implemented; previously N/A while no steering form existed.
+      Tranche 35: B1 multilink core PASS, B2 quality PASS, B3 carrier PASS,
+      B5 ECMP PASS, B4 IPv6 multilink PARTIAL (priority leg unproven, lab peer
+      address loss), B6 tunnel egress blocked on the A3 FAIL. ED-02b.4 does not
+      pass as a whole and is not closed.
     - Tranche 20 (2026-12-22, single-VM netns scope) ran the AF-XDP
       multilink core legs as FAIL (finding F52 below): the policy
       installed (apply 200, fwabf policy/label present) and the
@@ -3577,6 +3583,28 @@ closes, count stays 21 parents.
   to VLAN implementation time. This is distinct
   from the older VLAN-tagged-interface QoS
   classify-window limitation (F34 family).
+- Findings F76-F81 (tranche 35, 2026-12-27): Tranche 35 (2026-12-27, cradle completion legs) ran: A2 IPv6 PASS, B1 multilink core PASS, B2 quality PASS, B3 carrier PASS, B5 ECMP PASS; A1 NAT/firewall FAIL (F76), A4 LAN-NAT FAIL (F76), A3 tunnel FAIL (F77), A7 IKEv2 FAIL (F78), A5 QoS FAIL (F79: HTB caps effective, DSCP marking and reverse-policer distinction absent), A6 PARTIAL, B4 IPv6 multilink PARTIAL (priority leg unproven; lab peer address loss), B6 tunnel egress blocked (A3 premise), B7 PARTIAL with BGP FAIL (F80: zebra-rs document rejection), B8 blocked. Disclosure notes appeared in no apply (F81). VM cleanup done, configVersion 1270. No closure is claimed (ED-02a.4/b.4, ED-08, ED-02f.4, ED-04d and AG-09b are not all-legs-pass); 21 parents unchanged. Maintainer decision 2026-12-27 (recommended form, no exceptions): the F76-F78 fail-open shapes get named fail-closed refusal -- firewall deny, LAN-NAT (1:1 and port-forward), tunnel and IKEv2 (PSK and certificate) immediate; masquerade alone is disclosed and watched until the bridge-punt probe; the bridge punt is the mainline fix and a failed probe formalises the restriction; cradle stays a required variant; the upstream report is draft-only (separate owner); F79 stays in the disclosed-acceptance frame. Live re-verification is tranche 36 after push.
+  Mechanisms, proven only: F76 -- masquerade, firewall deny and LAN-NAT
+  dnat/snat render into host nftables but cradle eBPF TC forwarding does
+  not traverse the netfilter hooks, so none is enforced for
+  cradle-forwarded traffic (deny traffic passed at 544 Mbit/s, LAN source
+  address untranslated, inbound mapped address looped); the earlier
+  "enforced by the host nftables table" note wording was factually wrong.
+  F77 -- the kernel tunnel device sits outside the cradle forwarding
+  domain: tunnel traffic egressed in plaintext and decapsulated inner
+  ARP was not delivered to the tunnel device. F78 -- charon (main table)
+  is separated from the WAN address in the cradle `fwd` VRF, so IKE never
+  egressed the WAN and plaintext egressed instead. F79 -- HTB caps are
+  effective but DSCP marking does not reach the wire and the reverse
+  policer does not distinguish; disclosed-acceptance frame by decision.
+  F80 -- syncgen's BGP afi-safi `network`/`redistribute` keys are rejected
+  as unknown by pinned zebra-rs 26.12.4 (apply 502); a rendering/document
+  mismatch, separate from F76-F78. F81 -- plan disclosure notes never
+  reached the apply response (no notes field on the sync report path), so
+  no hybrid/ECMP/QoS disclosure appeared in any tranche-35 apply; note
+  absence is recorded, not counted as disclosure. A6 member/transit IPv4
+  0/5 and the B4/B7 lab-side losses carry no finding number (mechanism
+  unproven / lab artifact).
 - Carrier-down failover implemented in code
   (patches 172-173, maintainer decision 2026-12-23
   option (a), the host-carrier feed): the agent
@@ -4060,7 +4088,10 @@ closes, count stays 21 parents.
   merged document (including the `interface:` nexthop leaf the translator already emits
   for operator routes and the `blackhole` key), whether cradle forwards a steering route
   whose egress is a kernel tunnel device (not an eBPF port — punt or drop), and quality
-  re-selection / carrier-down failover under traffic are unverified.
+  re-selection / carrier-down failover under traffic were unverified until
+  tranche 35, which PASSed B1/B2/B3/B5, left B4 PARTIAL and B6 blocked,
+  and FAILed the hybrid topical set as F76-F78 (see the findings above);
+  ED-08a/b do not close.
 - Evidence: phase5-design §12.4 + §12.10; upstream zebra-rs `config.yang` /
   `config-static.yang` (static ipv4/ipv6 route lists, nexthop keyed by address,
   `blackhole`/`unreachable` enumeration, ECMP weight); `edge/agent/src/cradleml.rs`
