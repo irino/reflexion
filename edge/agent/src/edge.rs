@@ -1153,6 +1153,18 @@ struct Translator {
     nft_nat_done: bool,
     /// The nftables filter chains have been created.
     nft_filter_done: bool,
+    /// The cradle nft ingress-tag chain has been
+    /// created (F76 sub-mechanism).
+    nft_ingress_done: bool,
+    /// Cradle nft ingress tags by interface name, in
+    /// first-seen order (F76 sub-mechanism: under the
+    /// fwd VRF the forward/input/classify hooks see
+    /// IN=fwd, not the physical ingress name — tranche
+    /// 36 counter/log-measured — so ingress identity
+    /// is tagged into the conntrack mark at prerouting,
+    /// where the physical iifname still matches, and
+    /// the later hooks match the tag).
+    nft_ingress_tags: Vec<(String, u32)>,
     /// Default VXLAN UDP port from `add-vxlan-config`.
     vxlan_port: Option<u64>,
     /// Switch bridges built so far.
@@ -1315,6 +1327,8 @@ impl Default for Translator {
             nft_table_done: false,
             nft_nat_done: false,
             nft_filter_done: false,
+            nft_ingress_done: false,
+            nft_ingress_tags: Vec::new(),
             vxlan_port: None,
             switches: Vec::new(),
             iface_rx_mbps: HashMap::new(),
@@ -4987,7 +5001,7 @@ impl Translator {
                 }
             }
             self.notes.push(format!(
-                "add-firewall-policy: cradle data plane: the policy's {rules} rule(s) are rendered into the host nftables table but are NOT enforced for cradle-forwarded traffic — cradle eBPF forwarding does not traverse netfilter (F76, tranche 35: deny traffic passed); cradle's policy stage is not used either (Kubernetes-oriented; flexiWAN equivalence unverified — phase5-dataplane-comparison.md)"
+                "add-firewall-policy: cradle data plane: the policy's {rules} rule(s) render into the host nftables table and routed IPv4 punts to the kernel stack to traverse it (F76 bridge: tranche 35 deny traffic passed cradle eBPF untouched; tranche 36 proved the punt shape and found the fwd-VRF IN=fwd iifname sub-mechanism, corrected here by conntrack ingress tags); product code is live-unproven until re-verification, so deny/inbound shapes remain fail-closed refused and this note is not an enforcement claim; cradle's policy stage is not used (Kubernetes-oriented; flexiWAN equivalence unverified — phase5-dataplane-comparison.md)"
             ));
         }
         let mut wan_names: Vec<String> = Vec::new();
@@ -5041,8 +5055,9 @@ impl Translator {
                     for dev_id in &targets {
                         let name = self.host_name_for(dev_id)?;
                         self.ensure_nft_filter();
+                        let ingress = self.nft_ingress_match(&name);
                         self.host_commands.push(format!(
-                            "nft add rule ip reflexion forward iifname \"{name}\"{matches} {}",
+                            "nft add rule ip reflexion forward {ingress}{matches} {}",
                             if permit { "accept" } else { "drop" }
                         ));
                     }
@@ -5069,13 +5084,12 @@ impl Translator {
         // forwarded or edge-bound alike.
         if !wan_names.is_empty() {
             self.ensure_nft_filter();
-            for name in &wan_names {
-                self.host_commands.push(format!(
-                    "nft add rule ip reflexion forward iifname \"{name}\" drop"
-                ));
-                self.host_commands.push(format!(
-                    "nft add rule ip reflexion input iifname \"{name}\" drop"
-                ));
+            for name in &wan_names.clone() {
+                let ingress = self.nft_ingress_match(name);
+                self.host_commands
+                    .push(format!("nft add rule ip reflexion forward {ingress} drop"));
+                self.host_commands
+                    .push(format!("nft add rule ip reflexion input {ingress} drop"));
             }
         }
         Ok(())
@@ -5174,8 +5188,9 @@ impl Translator {
                             "nft add rule ip reflexion prerouting iifname \"{wan}\" ip daddr {ext_ip} {protocol} dport {port} dnat to {internal_ip}:{internal_port}"
                         ));
                         self.ensure_nft_filter();
+                        let ingress = self.nft_ingress_match(wan);
                         self.host_commands.push(format!(
-                            "nft add rule ip reflexion forward iifname \"{wan}\" ip daddr {internal_ip} {protocol} dport {internal_port} accept"
+                            "nft add rule ip reflexion forward {ingress} ip daddr {internal_ip} {protocol} dport {internal_port} accept"
                         ));
                     }
                 }
@@ -5197,8 +5212,9 @@ impl Translator {
                     "nft add rule ip reflexion postrouting oifname \"{wan}\" ip saddr {internal_ip} snat to {ext_ip}"
                 ));
                 self.ensure_nft_filter();
+                let ingress = self.nft_ingress_match(wan);
                 self.host_commands.push(format!(
-                    "nft add rule ip reflexion forward iifname \"{wan}\" ip daddr {internal_ip} accept"
+                    "nft add rule ip reflexion forward {ingress} ip daddr {internal_ip} accept"
                 ));
                 self.host_commands.push(format!(
                     "nft add rule ip reflexion forward oifname \"{wan}\" ip saddr {internal_ip} accept"
@@ -5208,14 +5224,15 @@ impl Translator {
                 let permit = action.get("permit").and_then(bool_value).unwrap_or(false);
                 for proto in acl_protocols(&dst) {
                     let matches = nft_matches(&src, &dst, proto);
-                    for name in &resolved {
+                    for name in &resolved.clone() {
                         self.ensure_nft_filter();
+                        let ingress = self.nft_ingress_match(name);
                         let verdict = if permit { "accept" } else { "drop" };
                         self.host_commands.push(format!(
-                            "nft add rule ip reflexion forward iifname \"{name}\"{matches} {verdict}"
+                            "nft add rule ip reflexion forward {ingress}{matches} {verdict}"
                         ));
                         self.host_commands.push(format!(
-                            "nft add rule ip reflexion input iifname \"{name}\"{matches} {verdict}"
+                            "nft add rule ip reflexion input {ingress}{matches} {verdict}"
                         ));
                     }
                 }
@@ -5730,7 +5747,7 @@ impl Translator {
     fn add_lan_nat_policy_kernel(&mut self, entries: &[LanNatEntry]) -> Result<(), EdgeError> {
         if self.dataplane == DataPlane::Cradle {
             self.notes.push(format!(
-                "add-lan-nat-policy: cradle data plane: the {} 1:1 rule(s) are rendered into the host nftables table but are NOT enforced for cradle-forwarded traffic — cradle eBPF forwarding does not traverse netfilter (F76, tranche 35: no translation either direction); cradle's NAT is not used (immature for router use — phase5-dataplane-comparison.md)",
+                "add-lan-nat-policy: cradle data plane: the {} 1:1 rule(s) render into the host nftables table and routed IPv4 punts to the kernel stack to traverse it (F76 bridge: tranche 35 no translation either direction; tranche 36 proved LAN-NAT both ways under the punt); product code is live-unproven until re-verification, so LAN-NAT shapes remain fail-closed refused and this note is not a translation claim; cradle's NAT is not used (immature for router use — phase5-dataplane-comparison.md)",
                 entries.len()
             ));
         }
@@ -6031,22 +6048,28 @@ impl Translator {
             // kernel form of the original's
             // classification policer, now with its
             // consumer (this classification).
-            for (ifname, rx_kbps, _high, medium, low) in &self.qos_kernel_policies {
+            for (ifname, rx_kbps, _high, medium, low) in self.qos_kernel_policies.clone() {
+                // F76 sub-mechanism: on cradle the
+                // classify hook also sees IN=fwd, so the
+                // ladder keys on the conntrack ingress
+                // tag, not the physical iifname (the
+                // tranche-36 reverse-policer shape).
+                let ingress = self.nft_ingress_match(&ifname);
                 let low_rate = rx_kbps * 125 * low / 100;
                 let medium_rate = rx_kbps * 125 * medium / 100;
                 ladder.push(format!(
-                    "nft add rule ip reflexion classify iifname \"{ifname}\" meta mark & 0x100 == 0x100 limit rate over {low_rate} bytes/second burst {} bytes meta mark set meta mark | 0x200",
+                    "nft add rule ip reflexion classify {ingress} meta mark & 0x100 == 0x100 limit rate over {low_rate} bytes/second burst {} bytes meta mark set meta mark | 0x200",
                     crate::vppgen::policer_burst_size(low_rate)
                 ));
                 ladder.push(format!(
-                    "nft add rule ip reflexion classify iifname \"{ifname}\" meta mark & 0x100 == 0x100 limit rate over {medium_rate} bytes/second burst {} bytes meta mark set meta mark | 0x400",
+                    "nft add rule ip reflexion classify {ingress} meta mark & 0x100 == 0x100 limit rate over {medium_rate} bytes/second burst {} bytes meta mark set meta mark | 0x400",
                     crate::vppgen::policer_burst_size(medium_rate)
                 ));
                 ladder.push(format!(
-                    "nft add rule ip reflexion classify iifname \"{ifname}\" meta mark & 0x303 == 0x300 drop"
+                    "nft add rule ip reflexion classify {ingress} meta mark & 0x303 == 0x300 drop"
                 ));
                 ladder.push(format!(
-                    "nft add rule ip reflexion classify iifname \"{ifname}\" meta mark & 0x503 == 0x501 drop"
+                    "nft add rule ip reflexion classify {ingress} meta mark & 0x503 == 0x501 drop"
                 ));
             }
             self.host_commands.extend(ladder);
@@ -6077,6 +6100,51 @@ impl Translator {
     }
 
     /// Ensures the nftables classification chain
+    /// The ingress match for a forward/input/classify
+    /// nft rule naming `name`: the physical `iifname`
+    /// on the kernel plane, and on cradle a conntrack
+    /// ingress tag (F76 sub-mechanism, tranche 36:
+    /// under the fwd VRF those hooks see IN=fwd, so a
+    /// physical-iifname rule never matches — the deny
+    /// rule's counter stayed 0 while traffic passed;
+    /// prerouting still sees the physical name, as the
+    /// LAN-NAT DNAT leg proved, so the tag is set
+    /// there at mangle priority, after conntrack
+    /// creation and before NAT). The tag survives the
+    /// classify chain's meta-mark overwrite because it
+    /// lives in the conntrack mark, not the packet
+    /// mark. Each direction re-tags on ingress, so a
+    /// rule matches the direction it names; replies
+    /// ride the established accept. Prerouting and
+    /// postrouting rules keep iifname/oifname: those
+    /// hooks measured physical names in tranche 36.
+    fn nft_ingress_match(&mut self, name: &str) -> String {
+        if self.dataplane != DataPlane::Cradle {
+            return format!("iifname \"{name}\"");
+        }
+        if let Some((_, tag)) = self
+            .nft_ingress_tags
+            .iter()
+            .find(|(tagged, _)| tagged == name)
+        {
+            return format!("ct mark {tag}");
+        }
+        self.ensure_nft_table();
+        if !self.nft_ingress_done {
+            self.nft_ingress_done = true;
+            self.host_commands.push(
+                "nft add chain ip reflexion ingress { type filter hook prerouting priority -150 ; }"
+                    .to_string(),
+            );
+        }
+        let tag = 0xf000_0000u32 | (self.nft_ingress_tags.len() as u32 + 1);
+        self.nft_ingress_tags.push((name.to_string(), tag));
+        self.host_commands.push(format!(
+            "nft add rule ip reflexion ingress iifname \"{name}\" ct mark set {tag}"
+        ));
+        format!("ct mark {tag}")
+    }
+
     /// exists (once): a filter chain on the forward
     /// hook at priority -10, ahead of the filter
     /// chains (priority 0), holding only
@@ -6376,7 +6444,7 @@ impl Translator {
             // distinguish -- disclosed-acceptance frame
             // (maintainer decision 2026-12-27), not parity.
             self.notes.push(
-                "add-qos-policy: cradle data plane: tc HTB caps are effective, but DSCP marking does not reach the wire and the reverse (inbound) policer does not distinguish classes (F79, tranche 35) — a disclosed limitation, not kernel parity"
+                "add-qos-policy: cradle data plane: tc HTB caps are effective (F79, tranche 35); under the F76 routed-IPv4 punt DSCP marking reached the wire in tranche 36, but the reverse (inbound) policer still did not distinguish classes — the classify ladder now keys on the conntrack ingress tag instead of the fwd-VRF-blind iifname, live-unproven until re-verification; a disclosed limitation, not kernel parity"
                     .to_string(),
             );
         }
@@ -6739,7 +6807,12 @@ impl Translator {
                         .any(|(order, _)| *order == "load-balancing")
                 {
                     self.notes.push(format!(
-                        "add-multilink-policy rule {id}: load-balancing renders as ECMP multipath on the {plane} data plane (flows are distributed by hash, not packets, unlike the VPP form's per-packet selection)"
+                        "add-multilink-policy rule {id}: load-balancing renders as ECMP multipath on the {plane} data plane (flows are distributed by hash, not packets, unlike the VPP form's per-packet selection){}",
+                    if self.dataplane == DataPlane::Cradle {
+                        "; on cradle, IPv4 distribution over the F76 kernel punt did not disperse in tranche 36 (single egress) and is not claimed — priority/swap steering is the proved shape"
+                    } else {
+                        ""
+                    }
                     ));
                 }
             }
@@ -8787,7 +8860,7 @@ impl Translator {
             if !masquerade_rules.is_empty() {
                 if self.dataplane == DataPlane::Cradle {
                     notes.push(format!(
-                        "WAN NAT: cradle data plane: the {} masquerade rule(s) are rendered into the host nftables table but are NOT enforced for cradle-forwarded traffic — traffic cradle forwards in eBPF does not traverse netfilter (F76, tranche 35: LAN source left untranslated), and cradle's NAT is not used (immature for router use — phase5-dataplane-comparison.md); masquerade alone is disclosed-and-watched by maintainer decision 2026-12-27 until the bridge-punt probe, not a working translation",
+                        "WAN NAT: cradle data plane: the {} masquerade rule(s) render into the host nftables table and routed IPv4 punts to the kernel stack to traverse it (F76 bridge: tranche 35 LAN source left untranslated; tranche 36 proved masquerade translation under the punt); product code is live-unproven until re-verification, so masquerade alone remains disclosed-and-watched by maintainer decision 2026-12-27 and this note is not yet a working-translation claim; cradle's NAT is not used (immature for router use — phase5-dataplane-comparison.md)",
                         masquerade_rules.len()
                     ));
                 }
@@ -15695,6 +15768,88 @@ mod tests {
     }
 
     #[test]
+    fn cradle_nft_forward_rules_key_on_conntrack_ingress_tags() {
+        // F76 sub-mechanism (tranche 36): under the fwd
+        // VRF the forward hook sees IN=fwd, so a
+        // physical-iifname rule never matches. Cradle
+        // forward rules key on a conntrack ingress tag
+        // set at prerouting (physical iifname there);
+        // the kernel plane keeps iifname. Permit-only
+        // outbound is the guard-passing shape that
+        // renders today; deny rendering shares the path
+        // and stays refused until re-verification.
+        let names = HashMap::from([
+            ("pci:0000:00:08.0".to_string(), "eth0".to_string()),
+            ("pci:0000:00:09.0".to_string(), "eth1".to_string()),
+        ]);
+        let requests = vec![
+            lan_interface(),
+            wan_interface(),
+            json!({"entity": "agent", "message": "add-firewall-policy", "params": {
+                "id": "p1",
+                "outbound": {"rules": [{
+                    "id": "r1", "priority": 0,
+                    "classification": {
+                        "source": {"ipPort": {"ip": "192.168.1.0/24"}},
+                        "destination": {"ipProtoPort": {
+                            "ip": "203.0.113.0/24", "ports": "80", "protocols": ["tcp"]
+                        }}
+                    },
+                    "action": {"permit": true}
+                }]}
+            }}),
+        ];
+        let plan =
+            translate_with_options(&requests, &names, ControlPlane::ZebraRs, DataPlane::Cradle)
+                .unwrap();
+        let cmds = &plan.host_commands;
+        assert!(
+            cmds.contains(
+                &"nft add chain ip reflexion ingress { type filter hook prerouting priority -150 ; }"
+                    .to_string()
+            ),
+            "{cmds:?}"
+        );
+        assert!(
+            cmds.iter()
+                .any(|line| line.contains("ingress iifname \"eth1\" ct mark set 4026531841")),
+            "{cmds:?}"
+        );
+        assert!(
+            cmds.iter().any(|line| line
+                .starts_with("nft add rule ip reflexion forward ct mark 4026531841")
+                && line.ends_with("accept")),
+            "{cmds:?}"
+        );
+        assert!(
+            !cmds
+                .iter()
+                .any(|line| line.contains("forward iifname") || line.contains("input iifname")),
+            "{cmds:?}"
+        );
+        // Kernel plane: physical iifname, no tag chain.
+        let kernel =
+            translate_with_options(&requests, &names, ControlPlane::Frr, DataPlane::Kernel)
+                .unwrap();
+        assert!(
+            kernel
+                .host_commands
+                .iter()
+                .any(|line| line.contains("forward iifname")),
+            "{:?}",
+            kernel.host_commands
+        );
+        assert!(
+            !kernel
+                .host_commands
+                .iter()
+                .any(|line| line.contains("ct mark")),
+            "{:?}",
+            kernel.host_commands
+        );
+    }
+
+    #[test]
     fn lan_nat_policy_on_cradle_is_refused_fail_closed() {
         // ED-08/F76: cradle's NAT is not used; the 1:1
         // rules render into the host nftables table but
@@ -15794,7 +15949,9 @@ mod tests {
         );
         let plan = cradle(&permit).unwrap();
         assert!(
-            plan.notes.iter().any(|note| note.contains("NOT enforced")),
+            plan.notes
+                .iter()
+                .any(|note| note.contains("not an enforcement claim")),
             "{:?}",
             plan.notes
         );
