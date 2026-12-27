@@ -996,8 +996,16 @@ Recording rules:
   sub-entry outcomes only (ED-02a.4, ED-02b.4,
   ED-08a/b, ED-02f.4, AG-09b, ED-02g.1/g.2,
   ED-05a/b, ED-02h.4 as their legs prove).
-- **Tranche 36 planned (fail-closed guard, F81 notes, bridge-punt probe;
-  not run, after push):** (1) guard legs -- cradle apply with firewall
+- **Tranche 36 ran (2026-12-27, fail-closed guard, F81 notes,
+  bridge-punt probe):** Tranche 36 (2026-12-27, F76-F78 bridge-punt probe; a probe tranche -- manual establishment is method proof only, not a product pass) ran: leg 0 guard/F81 established (masquerade alone applies with its disclosure note matching reality; firewall deny / LAN-NAT / tunnel / IKEv2 refused by name with HTTP 502, configVersion unchanged, no partial apply, DIA kept); F76 PARTIAL -- bridge core established (manual tcx punt of routed-port-destination IPv4 ahead of cradle_tc made masquerade and LAN-NAT work in both directions, fragment/ICMP-error, priority/swap steering and bridge regression established, no plaintext or untranslated egress in the relevant captures), but firewall deny in the product rendering did not work: under the fwd VRF the nftables forward hook sees IN=fwd rather than the physical ingress name, so the iifname rendering must be corrected (F76 sub-mechanism, no new finding number); load-balancing did not distribute (single-nexthop kernel table, egress WAN-B only; disclosed, not established); with punt combined DSCP marking reached the wire (EF) while reverse-policer distinction remained absent (F79 remainder), HTB caps stayed effective; transition leak-window quantification was not run (disclosed). F77 not established: tunnel decapsulation is consumed at the XDP stage (cradle_xdp) and never reaches the TC punt, and enslavement / static-neighbour / port / GRE forms all failed to carry traffic. F78 PARTIAL: charon started in the fwd VRF established the SA and re-established after restart, but inner traffic failed (F77-dependent) and peer-origin initiate did not establish; fail-closed held (no plaintext egress). No new findings. VM cleanup done, configVersion 1388, all interfaces unassigned, AF-XDP restored, no residue. No closure is claimed; 21 parents unchanged, and the guard is not lifted. Concurrent product work (separate owner) implements the F76 punt extension A -- routed-port-destination IPv4 punted to the kernel via reflexion_punt, with the nftables forward/input/classify iifname rendering corrected to work under the fwd VRF -- but guard lifting waits for that implementation plus a passing re-verification; the tunnel/IKEv2 guards stay. F77/F78 remain a next-stage decision (D probe, disabling eBPF on routed ports, or formalising the restriction), undecided here.
+  The plan as fixed beforehand follows as the record of what was run.
+- **Next (not run):** F76 punt extension A implementation (separate
+  owner) then re-verification of deny/LAN-NAT/masquerade before any
+  guard lifting, including LB distribution or its disclosed
+  limitation and transition leak-window quantification; F77/F78
+  D-probe versus restriction-formalisation decision. No parent
+  closes on the probe alone.
+- **Tranche 36 plan (as fixed before the run; fail-closed guard, F81 notes, bridge-punt probe):** (1) guard legs -- cradle apply with firewall
   deny, LAN-NAT 1:1, port-forward, tunnel (none/psk) and IKEv2 (PSK and
   certificate) shapes is refused by name, each also combined with
   masquerade; masquerade alone applies with its disclosure note visible

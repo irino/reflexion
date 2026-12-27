@@ -1073,6 +1073,8 @@ nftables that cradle eBPF forwarding bypasses (F76), tunnel traffic
 egressing in plaintext (F77) and IKEv2 never egressing the WAN (F78).
 Maintainer decision 2026-12-27 (recommended form, no exceptions): the F76-F78 fail-open shapes get named fail-closed refusal -- firewall deny, LAN-NAT (1:1 and port-forward), tunnel and IKEv2 (PSK and certificate) immediate; masquerade alone is disclosed and watched until the bridge-punt probe; the bridge punt is the mainline fix and a failed probe formalises the restriction; cradle stays a required variant; the upstream report is draft-only (separate owner); F79 stays in the disclosed-acceptance frame. Live re-verification is tranche 36 after push. The refusal is implemented in the agent: the apply error names every guarded shape in the desired set.
 
+Tranche 36 (2026-12-27) probed the bridge-punt fix by hand: the guard and disclosure notes work as designed (firewall deny / LAN-NAT / tunnel / IKEv2 on cradle are refused by name, masquerade alone applies with its disclosure), and punting routed-port IPv4 to the kernel made masquerade and LAN-NAT work, but firewall deny still needs an nftables iifname rendering correction under the fwd VRF, load-balancing did not distribute, tunnel decapsulation never reaches the punt (F77), and IKEv2 established its SA in the fwd VRF without inner traffic (F78). This was a probe, not a product pass: the cradle guard stays in place until the F76 punt implementation lands and a re-verification passes, and the tunnel/IKEv2 guards stay pending a next-stage decision. No closure is claimed; 21 parents unchanged.
+
 ## 5. Operational notes
 
 ### 5.1 How configuration sync behaves

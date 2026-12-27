@@ -1712,6 +1712,9 @@ closes, count stays 21 parents.
       Tranche 35 ran the topical set: A2 IPv6 PASS; A1 NAT/firewall FAIL (F76),
       A3 tunnel FAIL (F77), A4 LAN-NAT FAIL (F76), A5 QoS FAIL (F79), A6 PARTIAL,
       A7 IKEv2 FAIL (F78). ED-02a.4 does not pass and is not closed.
+      Tranche 36 probe: guard/F81 established, F76 bridge core established
+      (deny iifname rendering correction required, LB not distributing),
+      F77 not established, F78 SA only; ED-02a.4 still does not pass.
     - ED-02a.5 managed-both-ends shape: two registered reflexion edges applying mirrored
       configuration from one backend (tunnel both ends, per-edge policy direction). The
       single-VM variant's plain-Linux peer cannot pass this sub-entry. **Not run**.
@@ -3609,6 +3612,7 @@ closes, count stays 21 parents.
   are implemented in code (patches 220-221); live re-verification and
   the bridge-punt probe are tranche 36, after push. F76-F78 stay open
   until a bridge fix passes live or the restriction is formalised.
+- Tranche 36 probe (2026-12-27, F76-F78): Tranche 36 (2026-12-27, F76-F78 bridge-punt probe; a probe tranche -- manual establishment is method proof only, not a product pass) ran: leg 0 guard/F81 established (masquerade alone applies with its disclosure note matching reality; firewall deny / LAN-NAT / tunnel / IKEv2 refused by name with HTTP 502, configVersion unchanged, no partial apply, DIA kept); F76 PARTIAL -- bridge core established (manual tcx punt of routed-port-destination IPv4 ahead of cradle_tc made masquerade and LAN-NAT work in both directions, fragment/ICMP-error, priority/swap steering and bridge regression established, no plaintext or untranslated egress in the relevant captures), but firewall deny in the product rendering did not work: under the fwd VRF the nftables forward hook sees IN=fwd rather than the physical ingress name, so the iifname rendering must be corrected (F76 sub-mechanism, no new finding number); load-balancing did not distribute (single-nexthop kernel table, egress WAN-B only; disclosed, not established); with punt combined DSCP marking reached the wire (EF) while reverse-policer distinction remained absent (F79 remainder), HTB caps stayed effective; transition leak-window quantification was not run (disclosed). F77 not established: tunnel decapsulation is consumed at the XDP stage (cradle_xdp) and never reaches the TC punt, and enslavement / static-neighbour / port / GRE forms all failed to carry traffic. F78 PARTIAL: charon started in the fwd VRF established the SA and re-established after restart, but inner traffic failed (F77-dependent) and peer-origin initiate did not establish; fail-closed held (no plaintext egress). No new findings. VM cleanup done, configVersion 1388, all interfaces unassigned, AF-XDP restored, no residue. No closure is claimed; 21 parents unchanged, and the guard is not lifted. Concurrent product work (separate owner) implements the F76 punt extension A -- routed-port-destination IPv4 punted to the kernel via reflexion_punt, with the nftables forward/input/classify iifname rendering corrected to work under the fwd VRF -- but guard lifting waits for that implementation plus a passing re-verification; the tunnel/IKEv2 guards stay. F77/F78 remain a next-stage decision (D probe, disabling eBPF on routed ports, or formalising the restriction), undecided here.
 - Carrier-down failover implemented in code
   (patches 172-173, maintainer decision 2026-12-23
   option (a), the host-carrier feed): the agent
