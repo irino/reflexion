@@ -164,6 +164,9 @@ fn retval_name(code: i32) -> Option<&'static str> {
         -81 => Some("VNET_API_ERROR_VALUE_EXIST"),
         -116 => Some("VNET_API_ERROR_ENTRY_ALREADY_EXISTS"),
         -126 => Some("VNET_API_ERROR_UNSUPPORTED"),
+        -142 => Some("VNET_API_ERROR_ACL_IN_USE_INBOUND"),
+        -143 => Some("VNET_API_ERROR_ACL_IN_USE_OUTBOUND"),
+        -149 => Some("VNET_API_ERROR_ACL_IN_USE_BY_LOOKUP_CONTEXT"),
         -170 => Some("VNET_API_ERROR_FEATURE_ALREADY_ENABLED"),
         _ => None,
     }
@@ -1413,7 +1416,13 @@ mod tests {
                 &[],
                 "re-clear answers 0",
             ),
-            ("acl_del", Delete, &[-6], "re-delete answers -6"),
+            (
+                "acl_del",
+                Delete,
+                &[-6],
+                "re-delete answers -6; deleting an applied ACL answers -142 \
+                 ACL_IN_USE_INBOUND (F83), never classified — detach first",
+            ),
             (
                 "cli_inband",
                 Action,

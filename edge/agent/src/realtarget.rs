@@ -2029,8 +2029,17 @@ impl VppApiOps for ProdVppApiOps {
     }
 
     fn acl_delete(&mut self, tag: &str) -> Result<(), String> {
-        match self.tags.remove(tag) {
-            Some(index) => self.transport.delete_acl(index).map_err(String::from),
+        // F83: the tag record is dropped only once the
+        // delete succeeds (an absent ACL answers -6,
+        // classified success in the transport). Dropping
+        // it first left a failed delete's object in VPP
+        // with no record to retry from.
+        match self.tags.get(tag) {
+            Some(index) => {
+                self.transport.delete_acl(*index).map_err(String::from)?;
+                self.tags.remove(tag);
+                Ok(())
+            }
             None => Ok(()),
         }
     }
@@ -7064,6 +7073,44 @@ impl RealTarget {
         let mut errors: Vec<String> = Vec::new();
         let mut deleted_tags: Vec<String> = Vec::new();
         let mut deleted_profiles: Vec<String> = Vec::new();
+        // F83 (tranche 38): ACL detaches run before any
+        // ACL delete. The plan renders definitions before
+        // their acl-apply lines, so a single pass in plan
+        // order deleted each ACL while it was still
+        // applied to its interface and VPP answered -142
+        // ACL_IN_USE_INBOUND on every withdrawal, leaving
+        // the object behind. Detach every retracted
+        // acl-apply first; a tag whose detach genuinely
+        // failed is not deleted this round (it would only
+        // answer -142 again) and stays recorded for the
+        // next apply.
+        let mut detach_failed_tags: Vec<String> = Vec::new();
+        for line in retract {
+            if is_multilink_owned(line)
+                || is_lan_nat_line(line)
+                || is_qos_line(line)
+                || is_appid_line(line)
+                || is_local_control_line(line)
+            {
+                continue;
+            }
+            if let Ok(ApiOp::AclApply { interface, tag }) = parse_api_line(line) {
+                if let Err(err) = self.vpp.acl_detach(&interface, &tag) {
+                    if vpp_absent_error(&err) {
+                        eprintln!(
+                            "reflexion-agent: VPP is unreachable ({err}); \
+                             skipping the remaining VPP API retraction — \
+                             the displaced state died with the process (F29)"
+                        );
+                        return Ok(());
+                    }
+                    if !err.contains("not in the dataplane") {
+                        detach_failed_tags.push(tag);
+                        errors.push(err);
+                    }
+                }
+            }
+        }
         for line in retract {
             if is_multilink_owned(line)
                 || is_lan_nat_line(line)
@@ -7074,7 +7121,10 @@ impl RealTarget {
                 continue;
             }
             if let Some((tag, _)) = AclRule::parse_plan_line(line) {
-                if !resulting_tags.contains(&tag) && !deleted_tags.contains(&tag) {
+                if !resulting_tags.contains(&tag)
+                    && !deleted_tags.contains(&tag)
+                    && !detach_failed_tags.contains(&tag)
+                {
                     deleted_tags.push(tag.clone());
                     if let Err(err) = self.vpp.acl_delete(&tag) {
                         errors.push(err);
@@ -7083,7 +7133,8 @@ impl RealTarget {
                 continue;
             }
             let result = match parse_api_line(line) {
-                Ok(ApiOp::AclApply { interface, tag }) => self.vpp.acl_detach(&interface, &tag),
+                // Detached in the first pass above (F83).
+                Ok(ApiOp::AclApply { .. }) => Ok(()),
                 Ok(ApiOp::NatFeature(feature)) => self.vpp.nat44_interface_feature_delete(&feature),
                 Ok(ApiOp::NatMapping(mapping)) => self.vpp.nat44_static_mapping_delete(&mapping),
                 Ok(ApiOp::NatIdentity(identity)) => {
@@ -18882,6 +18933,106 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
         // A non-nft line fails by name, never enters
         // the script.
         assert!(nft_rebuild_script(&["ip route add default dev eth0".to_string()]).is_err());
+    }
+
+    #[test]
+    fn acl_retraction_detaches_before_delete() {
+        // F83 (tranche 38): the plan renders ACL
+        // definitions before their acl-apply lines, and
+        // the single-pass retraction deleted each ACL
+        // while still applied (-142 ACL_IN_USE_INBOUND
+        // on every withdrawal). Every detach now runs
+        // before any delete, and the delete runs once.
+        struct SharedOps(Arc<Mutex<FakeVppApiOps>>);
+        impl VppApiOps for SharedOps {
+            fn acl_replace(&mut self, tag: &str, rules: &[AclRule]) -> Result<u32, String> {
+                self.0.lock().unwrap().acl_replace(tag, rules)
+            }
+            fn acl_apply(&mut self, interface: &str, tag: &str) -> Result<(), String> {
+                self.0.lock().unwrap().acl_apply(interface, tag)
+            }
+            fn acl_detach(&mut self, interface: &str, tag: &str) -> Result<(), String> {
+                self.0.lock().unwrap().acl_detach(interface, tag)
+            }
+            fn acl_delete(&mut self, tag: &str) -> Result<(), String> {
+                self.0.lock().unwrap().acl_delete(tag)
+            }
+            fn nat44_interface_feature(&mut self, feature: &Nat44Feature) -> Result<(), String> {
+                self.0.lock().unwrap().nat44_interface_feature(feature)
+            }
+            fn nat44_static_mapping(&mut self, mapping: &Nat44Mapping) -> Result<(), String> {
+                self.0.lock().unwrap().nat44_static_mapping(mapping)
+            }
+            fn ikev2(&mut self, op: &Ikev2Op) -> Result<(), String> {
+                self.0.lock().unwrap().ikev2(op)
+            }
+            fn vrrp_vr(&mut self, vr: &VrrpVr) -> Result<(), String> {
+                self.0.lock().unwrap().vrrp_vr(vr)
+            }
+            fn lan_nat_converge(
+                &mut self,
+                rules: &[LanNatRule],
+                loopback: Option<&str>,
+            ) -> Result<(), String> {
+                self.0.lock().unwrap().lan_nat_converge(rules, loopback)
+            }
+            fn qos_converge(
+                &mut self,
+                traffic_map: &[(String, String, String)],
+                policies: &[QosPolicyIface],
+            ) -> Result<(), String> {
+                self.0.lock().unwrap().qos_converge(traffic_map, policies)
+            }
+            fn appid_converge(
+                &mut self,
+                apps: &[AppIdApp],
+                attaches: &[String],
+                policies: &[QosPolicyIface],
+            ) -> Result<(), String> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .appid_converge(apps, attaches, policies)
+            }
+            fn sw_interface_dump(&mut self) -> Result<Vec<(u32, String)>, String> {
+                self.0.lock().unwrap().sw_interface_dump()
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let ops = Arc::new(Mutex::new(FakeVppApiOps::default()));
+        let mut target = make_target(
+            dir.path(),
+            boxed(FakeRunner::new()),
+            Box::new(SharedOps(ops.clone())),
+            DataPlane::VppAfXdp,
+        );
+        // Generation order: definition, then applies on
+        // two interfaces.
+        let previous = EdgePlan {
+            vpp_api: vec![
+                "acl fw-pf1 permit src any sport any dst any proto 6 dport 5201-5201".to_string(),
+                "acl-apply GigabitEthernet0/8/0 input fw-pf1".to_string(),
+                "acl-apply GigabitEthernet0/9/0 input fw-pf1".to_string(),
+            ],
+            ..Default::default()
+        };
+        target
+            .apply_full_replacing(&EdgePlan::default(), &previous)
+            .unwrap();
+        let calls = ops.lock().unwrap().calls.clone();
+        let acl_calls: Vec<&String> = calls
+            .iter()
+            .filter(|call| call.starts_with("acl_"))
+            .collect();
+        assert_eq!(
+            acl_calls,
+            [
+                "acl_detach GigabitEthernet0/8/0 fw-pf1",
+                "acl_detach GigabitEthernet0/9/0 fw-pf1",
+                "acl_delete fw-pf1",
+            ],
+            "{calls:?}"
+        );
     }
 
     #[test]
