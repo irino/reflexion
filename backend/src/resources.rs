@@ -1312,6 +1312,32 @@ pub async fn delete_device(
 /// operation as a job document (`pending` while the device
 /// is offline, `completed` once applied, `failed` when the
 /// device rejects it). Answers the job id and the device.
+/// The agent's plan disclosure notes from a sync-device
+/// job response (F81): `message.sync.notes`, an array of
+/// strings -- the producer's exact shape
+/// (`sync_report_json` in the agent). Absent (an older
+/// agent, or a response without a sync report) defaults
+/// to none; present but unparseable is a named error,
+/// never a silent drop of the disclosure.
+fn agent_sync_notes(response: &Value) -> Result<Vec<String>, String> {
+    match response
+        .get("message")
+        .and_then(|message| message.get("sync"))
+        .and_then(|sync| sync.get("notes"))
+    {
+        None => Ok(Vec::new()),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| {
+                item.as_str().map(str::to_string).ok_or_else(|| {
+                    "apply: agent sync notes are not an array of strings".to_string()
+                })
+            })
+            .collect(),
+        Some(_) => Err("apply: agent sync notes are not an array of strings".to_string()),
+    }
+}
+
 pub(crate) async fn apply_device_core(
     state: &AppState,
     user: &UserRecord,
@@ -1434,6 +1460,37 @@ pub(crate) async fn apply_device_core(
             .to_string();
         crate::generic::record_job(state, user, &device.org_id, &device.id, "sync", "failed").await;
         return Err(api_error(StatusCode::BAD_GATEWAY, &message));
+    }
+    // F81: merge the agent's plan disclosure notes
+    // (syncgen's counted degradations first, then the
+    // agent's) into `lastAppliedConfig.notes`, the
+    // surface the apply response and
+    // `GET /api/devices/{id}/configuration` already
+    // carry. A present-but-unparseable notes field
+    // fails the apply by name (see `agent_sync_notes`).
+    let agent_notes = match agent_sync_notes(&response) {
+        Ok(notes) => notes,
+        Err(message) => {
+            crate::generic::record_job(state, user, &device.org_id, &device.id, "sync", "failed")
+                .await;
+            return Err(api_error(StatusCode::BAD_GATEWAY, &message));
+        }
+    };
+    let mut config = config;
+    if let Some(obj) = config.as_object_mut() {
+        let mut merged: Vec<String> = obj
+            .get("notes")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        merged.extend(agent_notes);
+        obj.insert("notes".to_string(), json!(merged));
     }
     // Record the applied version atomically on the
     // freshest record: `device` predates the channel
@@ -1631,7 +1688,8 @@ pub async fn select_account(
 
 #[cfg(test)]
 mod summary_tests {
-    use super::month_start_ms;
+    use super::{agent_sync_notes, month_start_ms};
+    use serde_json::json;
 
     #[test]
     fn month_start_buckets_utc_months() {
@@ -1643,5 +1701,36 @@ mod summary_tests {
         assert_eq!(month_start_ms(0), 0);
         // 2027-01-01T00:00:01Z -> 2027-01-01.
         assert_eq!(month_start_ms(1_798_761_601), 1_798_761_600_000);
+    }
+
+    #[test]
+    fn agent_sync_notes_exact_shape_absent_and_unparseable() {
+        // F81 producer exact shape: message.sync.notes is
+        // an array of strings (agent sync_report_json).
+        let response = json!({"ok": 1, "message": {"version": 3, "sync": {
+            "mode": "full", "added": 1, "removed": 0, "modified": 0,
+            "recovered": false,
+            "notes": ["WAN NAT: cradle data plane: disclosed", "second note"]
+        }}});
+        assert_eq!(
+            agent_sync_notes(&response).unwrap(),
+            vec![
+                "WAN NAT: cradle data plane: disclosed".to_string(),
+                "second note".to_string()
+            ]
+        );
+        // Absent (older agent) defaults to none.
+        let old = json!({"ok": 1, "message": {"version": 3, "sync": {"mode": "noop"}}});
+        assert!(agent_sync_notes(&old).unwrap().is_empty());
+        assert!(agent_sync_notes(&json!({"ok": 1})).unwrap().is_empty());
+        // Present but unparseable fails by name.
+        for bad in [
+            json!({"message": {"sync": {"notes": "one note"}}}),
+            json!({"message": {"sync": {"notes": [42]}}}),
+            json!({"message": {"sync": {"notes": null}}}),
+        ] {
+            let err = agent_sync_notes(&bad).unwrap_err();
+            assert!(err.contains("agent sync notes"), "{err}");
+        }
     }
 }

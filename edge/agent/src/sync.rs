@@ -375,6 +375,12 @@ pub struct SyncReport {
     pub modified: usize,
     /// A smart sync failed and the full sync recovered it.
     pub recovered: bool,
+    /// The desired plan's disclosure notes (F81): counted
+    /// degradations and plane asymmetries the operator must
+    /// see in the apply response, on every convergence mode
+    /// including a no-op re-apply. Notes never carry secret
+    /// values (the translator masks them at generation).
+    pub notes: Vec<String>,
 }
 
 /// The sync engine: an [`Applier`] (state) plus a [`PlanTarget`].
@@ -632,6 +638,7 @@ impl SyncEngine {
                 removed: diff.removed,
                 modified: diff.modified,
                 recovered: false,
+                notes: new_plan.notes.clone(),
             });
         }
 
@@ -643,6 +650,7 @@ impl SyncEngine {
                 removed: 0,
                 modified: 0,
                 recovered: false,
+                notes: new_plan.notes.clone(),
             });
         }
 
@@ -661,6 +669,7 @@ impl SyncEngine {
                     removed: diff.removed,
                     modified: diff.modified,
                     recovered: false,
+                    notes: new_plan.notes.clone(),
                 })
             }
             Err(delta_err) => {
@@ -698,6 +707,7 @@ impl SyncEngine {
                             removed: diff.removed,
                             modified: diff.modified,
                             recovered: true,
+                            notes: new_plan.notes.clone(),
                         })
                     }
                     Err(full_err) => {
@@ -1908,6 +1918,47 @@ mod tests {
 
         let report = engine.sync(&changed, true).unwrap();
         assert_eq!(report.mode, SyncMode::Full);
+    }
+
+    #[test]
+    fn sync_report_carries_plan_notes_on_full_and_noop() {
+        // F81: disclosure notes reach the apply result
+        // on every convergence mode, including the
+        // idempotent re-apply (Noop) -- tranche 35 saw
+        // no note in any apply because the report had
+        // no notes field at all.
+        let (_dir, engine) = engine(MockTarget::default());
+        let set = vec![
+            iface("pci:1", "10.0.0.1/24"),
+            json!({"entity": "agent", "message": "remove-firewall-policy",
+                   "params": {"id": "p1"}}),
+        ];
+        let report = engine.sync(&set, false).unwrap();
+        assert_eq!(report.mode, SyncMode::Full);
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|note| note.contains("remove-firewall-policy")),
+            "{:?}",
+            report.notes
+        );
+        let report = engine.sync(&set, false).unwrap();
+        assert_eq!(report.mode, SyncMode::Noop);
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|note| note.contains("remove-firewall-policy")),
+            "noop re-apply still discloses: {:?}",
+            report.notes
+        );
+        // Retract to empty, then re-apply: notes follow
+        // the desired plan each time.
+        let report = engine.sync(&[], false).unwrap();
+        assert!(report.notes.is_empty(), "{:?}", report.notes);
+        let report = engine.sync(&set, false).unwrap();
+        assert!(!report.notes.is_empty(), "{:?}", report.notes);
     }
 
     #[test]

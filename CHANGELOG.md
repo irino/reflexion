@@ -1644,6 +1644,21 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Fixed
 
+- **Apply disclosure notes reach the apply response**
+  (finding F81): plan notes now ride the agent sync
+  report (`message.sync.notes`) on every convergence
+  mode including no-op re-apply, the backend merges
+  them after syncgen's counted degradations into
+  `lastAppliedConfig.notes` (absent defaults to none,
+  present-but-unparseable fails by name), and the
+  frontend and local `configure` surface show them
+  verbatim. Cradle firewall/LAN-NAT/masquerade/tunnel/
+  QoS note wording is corrected to the tranche-35
+  measurement (rendered but not enforced / fail-open /
+  F79 disclosed limitation; masquerade alone
+  disclosed-and-watched). Live re-verification is
+  tranche 36.
+
 - **Cradle bridge SVI addresses render into the
   zebra-rs document** (finding F74, open item ED-02):
   tranche 31 showed ND answering from the bridge

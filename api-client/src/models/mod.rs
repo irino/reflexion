@@ -219,6 +219,36 @@ pub struct Device {
     /// them through `PUT /api/devices/{id}/coords`.
     #[serde(default)]
     pub coords: Option<Vec<f64>>,
+    /// The last configuration the backend applied,
+    /// including its disclosure `notes` (F81: syncgen
+    /// counted degradations plus the agent's plan notes,
+    /// merged by the backend). Present on apply responses
+    /// and device reads after a successful apply.
+    #[serde(default, rename = "lastAppliedConfig")]
+    pub last_applied_config: Option<serde_json::Value>,
+}
+
+impl Device {
+    /// The apply disclosure notes from
+    /// `lastAppliedConfig.notes`, verbatim. Absent
+    /// config or notes is empty; a present non-string
+    /// entry is skipped here because the backend
+    /// validates the producer shape by name before
+    /// storing it (F81).
+    pub fn apply_notes(&self) -> Vec<String> {
+        self.last_applied_config
+            .as_ref()
+            .and_then(|config| config.get("notes"))
+            .and_then(serde_json::Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
 }
 
 #[cfg(test)]

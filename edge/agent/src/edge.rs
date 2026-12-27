@@ -3704,7 +3704,7 @@ impl Translator {
                 ));
                 if self.dataplane == DataPlane::Cradle {
                     self.notes.push(format!(
-                        "add-tunnel {tunnel_id}: cradle data plane: the tunnel is carried by the kernel VXLAN device {dev}; cradle's eBPF pipeline does not forward it (the device is not an eBPF port) and cradle has no routed-tunnel form, so the kernel hybrid is the only form (phase5-dataplane-comparison.md)"
+                        "add-tunnel {tunnel_id}: cradle data plane: the tunnel is carried by the kernel VXLAN device {dev}; cradle's eBPF pipeline does not forward it (the device is not an eBPF port) and cradle has no routed-tunnel form — measured fail-open in tranche 35 (F77: tunnel traffic egressed in plaintext, decapsulated inner ARP not delivered), so this form does not carry tunnel traffic on cradle (phase5-dataplane-comparison.md)"
                     ));
                 }
                 self.tunnels.push(Tunnel {
@@ -3795,7 +3795,7 @@ impl Translator {
                 ));
                 if self.dataplane == DataPlane::Cradle {
                     self.notes.push(format!(
-                        "add-tunnel {tunnel_id}: cradle data plane: ESP is processed by the kernel xfrm stack — cradle has no ESP form (phase5-dataplane-comparison.md); the GRE device is kernel-carried, not eBPF-forwarded"
+                        "add-tunnel {tunnel_id}: cradle data plane: ESP would be processed by the kernel xfrm stack — cradle has no ESP form (phase5-dataplane-comparison.md); the GRE device is kernel-carried, not eBPF-forwarded, and the tunnel form measured fail-open on cradle in tranche 35 (F77/F78 family: plaintext egress), so this form does not carry tunnel traffic on cradle"
                     ));
                 }
                 self.tunnels.push(Tunnel {
@@ -3849,7 +3849,7 @@ impl Translator {
                 ));
                 if self.dataplane == DataPlane::Cradle {
                     self.notes.push(format!(
-                        "add-tunnel {tunnel_id}: cradle data plane: ESP is processed by the kernel xfrm stack under strongSwan — cradle has no ESP form (phase5-dataplane-comparison.md); the GRE device is kernel-carried, not eBPF-forwarded"
+                        "add-tunnel {tunnel_id}: cradle data plane: ESP would be processed by the kernel xfrm stack under strongSwan — cradle has no ESP form (phase5-dataplane-comparison.md); the GRE device is kernel-carried, not eBPF-forwarded, and IKEv2 measured fail-open on cradle in tranche 35 (F78: IKE never egressed the WAN, plaintext egressed), so this form does not establish on cradle"
                     ));
                 }
                 self.tunnels.push(Tunnel {
@@ -4969,9 +4969,10 @@ impl Translator {
     ) -> Result<(), EdgeError> {
         if self.dataplane == DataPlane::Cradle {
             // The fallback is disclosed, with the rule
-            // count: on cradle the policy is enforced by
-            // the host nftables table, not by cradle's
-            // policy stage (ED-08, design 12.4).
+            // count: on cradle the policy renders into
+            // the host nftables table but cradle eBPF
+            // forwarding bypasses netfilter, so it is
+            // not enforced (F76; ED-08, design 12.4).
             let mut rules = params
                 .get("outbound")
                 .and_then(|outbound| outbound.get("rules"))
@@ -4986,7 +4987,7 @@ impl Translator {
                 }
             }
             self.notes.push(format!(
-                "add-firewall-policy: cradle data plane: the policy's {rules} rule(s) are enforced by the host nftables table, not by cradle's policy stage (Kubernetes-oriented; flexiWAN equivalence unverified — phase5-dataplane-comparison.md)"
+                "add-firewall-policy: cradle data plane: the policy's {rules} rule(s) are rendered into the host nftables table but are NOT enforced for cradle-forwarded traffic — cradle eBPF forwarding does not traverse netfilter (F76, tranche 35: deny traffic passed); cradle's policy stage is not used either (Kubernetes-oriented; flexiWAN equivalence unverified — phase5-dataplane-comparison.md)"
             ));
         }
         let mut wan_names: Vec<String> = Vec::new();
@@ -5729,7 +5730,7 @@ impl Translator {
     fn add_lan_nat_policy_kernel(&mut self, entries: &[LanNatEntry]) -> Result<(), EdgeError> {
         if self.dataplane == DataPlane::Cradle {
             self.notes.push(format!(
-                "add-lan-nat-policy: cradle data plane: the {} 1:1 rule(s) are enforced by the host nftables table — cradle's NAT is not used (immature for router use — phase5-dataplane-comparison.md)",
+                "add-lan-nat-policy: cradle data plane: the {} 1:1 rule(s) are rendered into the host nftables table but are NOT enforced for cradle-forwarded traffic — cradle eBPF forwarding does not traverse netfilter (F76, tranche 35: no translation either direction); cradle's NAT is not used (immature for router use — phase5-dataplane-comparison.md)",
                 entries.len()
             ));
         }
@@ -6368,6 +6369,17 @@ impl Translator {
             .get("policies")
             .and_then(Value::as_array)
             .ok_or_else(|| EdgeError::Invalid("add-qos-policy without policies".into()))?;
+        if self.dataplane == DataPlane::Cradle && !policies.is_empty() {
+            // F79 (tranche 35): the HTB caps are effective
+            // on cradle, but DSCP marking does not reach
+            // the wire and the reverse policer does not
+            // distinguish -- disclosed-acceptance frame
+            // (maintainer decision 2026-12-27), not parity.
+            self.notes.push(
+                "add-qos-policy: cradle data plane: tc HTB caps are effective, but DSCP marking does not reach the wire and the reverse (inbound) policer does not distinguish classes (F79, tranche 35) — a disclosed limitation, not kernel parity"
+                    .to_string(),
+            );
+        }
         for policy in policies {
             let name = str_field(policy, "name")?;
             let interfaces = policy
@@ -8775,7 +8787,7 @@ impl Translator {
             if !masquerade_rules.is_empty() {
                 if self.dataplane == DataPlane::Cradle {
                     notes.push(format!(
-                        "WAN NAT: cradle data plane: the {} masquerade rule(s) are enforced by the host nftables table, not by cradle's NAT (immature for router use — phase5-dataplane-comparison.md); traffic cradle forwards in eBPF does not traverse netfilter, so this is the disclosed fallback, as for the firewall policy",
+                        "WAN NAT: cradle data plane: the {} masquerade rule(s) are rendered into the host nftables table but are NOT enforced for cradle-forwarded traffic — traffic cradle forwards in eBPF does not traverse netfilter (F76, tranche 35: LAN source left untranslated), and cradle's NAT is not used (immature for router use — phase5-dataplane-comparison.md); masquerade alone is disclosed-and-watched by maintainer decision 2026-12-27 until the bridge-punt probe, not a working translation",
                         masquerade_rules.len()
                     ));
                 }
@@ -12181,7 +12193,7 @@ mod tests {
         assert!(plan
             .notes
             .iter()
-            .any(|note| note.contains("ESP is processed by the kernel xfrm stack")));
+            .any(|note| note.contains("ESP would be processed by the kernel xfrm stack")));
     }
 
     #[test]
@@ -15494,7 +15506,7 @@ mod tests {
         );
         assert!(
             plan.notes.iter().any(|note| note
-                .contains("cradle data plane: ESP is processed by the kernel xfrm stack")),
+                .contains("cradle data plane: ESP would be processed by the kernel xfrm stack")),
             "{:?}",
             plan.notes
         );
@@ -15502,9 +15514,10 @@ mod tests {
 
     #[test]
     fn firewall_policy_on_cradle_discloses_the_nftables_fallback() {
-        // ED-08: the firewall policy is enforced by the
-        // host nftables table on cradle, not by cradle's
-        // policy stage — disclosed with the rule count.
+        // ED-08/F76: the firewall policy renders into
+        // the host nftables table on cradle but is not
+        // enforced for eBPF-forwarded traffic — the
+        // disclosure says so, with the rule count.
         let names = HashMap::from([
             ("pci:0000:00:08.0".to_string(), "eth0".to_string()),
             ("pci:0000:00:09.0".to_string(), "eth1".to_string()),
@@ -15538,7 +15551,7 @@ mod tests {
         );
         assert!(
             plan.notes.iter().any(|note| note.contains(
-                "cradle data plane: the policy's 1 rule(s) are enforced by the host nftables table"
+                "cradle data plane: the policy's 1 rule(s) are rendered into the host nftables table but are NOT enforced"
             )),
             "{:?}",
             plan.notes
@@ -15558,9 +15571,10 @@ mod tests {
 
     #[test]
     fn lan_nat_policy_on_cradle_discloses_the_nftables_fallback() {
-        // ED-08: cradle's NAT is not used; the 1:1 rules
-        // are enforced by the host nftables table, and
-        // the fallback is disclosed with the rule count.
+        // ED-08/F76: cradle's NAT is not used; the 1:1
+        // rules render into the host nftables table but
+        // are not enforced for eBPF-forwarded traffic,
+        // disclosed with the rule count.
         let names = HashMap::from([("pci:0000:00:09.0".to_string(), "eth1".to_string())]);
         let requests = vec![
             lan_interface(),
@@ -15586,7 +15600,7 @@ mod tests {
         );
         assert!(
             plan.notes.iter().any(|note| note.contains(
-                "cradle data plane: the 1 1:1 rule(s) are enforced by the host nftables table"
+                "cradle data plane: the 1 1:1 rule(s) are rendered into the host nftables table but are NOT enforced"
             )),
             "{:?}",
             plan.notes
@@ -16748,7 +16762,7 @@ mod tests {
                 .to_string()
         ), "{:?}", plan.host_commands);
         assert!(plan.notes.iter().any(|note| note.contains(
-            "cradle data plane: the 1 1:1 rule(s) are enforced by the host nftables table"
+            "cradle data plane: the 1 1:1 rule(s) are rendered into the host nftables table but are NOT enforced"
         )));
         // VPP: the plugin line and the F27 advertisement,
         // no destination line.

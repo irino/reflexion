@@ -3429,7 +3429,19 @@ fn DeviceSections(session: Signal<Option<Session>>, active: Session, id: String)
                     .apply_device(&id, &DeviceCommand::default(), None)
                     .await
                 {
-                    Ok(_) => message.set(Some("Configuration apply requested.".to_string())),
+                    Ok(device) => {
+                        // F81: disclosure notes are part of
+                        // the apply result, shown verbatim.
+                        let notes = device.apply_notes();
+                        if notes.is_empty() {
+                            message.set(Some("Configuration apply requested.".to_string()))
+                        } else {
+                            message.set(Some(format!(
+                                "Configuration apply requested. Apply notes:\n{}",
+                                notes.join("\n")
+                            )))
+                        }
+                    }
                     Err(problem) => message.set(Some(problem.to_string())),
                 }
             });

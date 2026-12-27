@@ -1497,6 +1497,16 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Fixed
 
+- **開示noteがapply応答に届くよう配線**（F81）：plan noteが
+  agentのsync report（`message.sync.notes`）に乗り、noop再apply
+  含む全収束モードで返ります。backendはsyncgenの計数劣化の後に
+  合流して`lastAppliedConfig.notes`へ保存し（不在は空、存在するが
+  解釈不能は名指し失敗）、frontendとローカル`configure`面が原文
+  表示します。cradleのfirewall／LAN-NAT／masquerade／tunnel／QoS
+  note文言を第35弾測定（描画されるが未執行／fail-open／F79開示
+  制限、masquerade単独は開示＋様子見）に是正しました。実機再検証は
+  第36弾です。
+
 - **cradle bridge SVIアドレスをzebra-rs文書へ
   描画**（finding F74、未決事項 ED-02）：第31弾で
   NDはbridgeアドレスから応答する一方、SVI宛

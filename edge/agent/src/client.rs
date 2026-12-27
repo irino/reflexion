@@ -703,6 +703,10 @@ fn sync_report_json(report: &SyncReport) -> Value {
         "removed": report.removed,
         "modified": report.modified,
         "recovered": report.recovered,
+        // F81: disclosure notes ride the apply response;
+        // before this they existed only in plan text and
+        // no apply ever surfaced them.
+        "notes": report.notes,
     })
 }
 
@@ -2179,6 +2183,34 @@ mod handler_tests {
         );
         assert_eq!(response.msg.ok, 1);
         assert_eq!(applier.current_version().unwrap(), Some(1));
+    }
+
+    #[test]
+    fn sync_device_response_carries_disclosure_notes() {
+        // F81 wire shape: message.sync.notes, an array
+        // of strings, verbatim from the plan.
+        let dir = tempfile::tempdir().unwrap();
+        let engine = SyncEngine::new(dir.path()).unwrap();
+        let response = handle_request(
+            &request(json!({
+                "entity": "agent", "message": "sync-device",
+                "params": { "requests": [
+                    {"entity": "agent", "message": "remove-firewall-policy",
+                     "params": {"id": "p1"}}
+                ] }
+            })),
+            &engine,
+            0,
+        );
+        assert_eq!(response.msg.ok, 1);
+        let notes = &response.msg.message["sync"]["notes"];
+        assert!(notes.is_array(), "{notes}");
+        assert!(
+            notes.as_array().unwrap().iter().any(|note| note
+                .as_str()
+                .is_some_and(|s| s.contains("remove-firewall-policy"))),
+            "{notes}"
+        );
     }
 
     #[test]

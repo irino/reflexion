@@ -2132,15 +2132,23 @@ fn configure_converge(
 }
 
 fn configure_report(verb_line: &str, report: &crate::sync::SyncReport) -> String {
-    format!(
-        "{verb_line}\nsync: {} (added {}, removed {}, modified {})\n\
-         note: local configuration lives in the local desired state; the backend's \
-         next configuration push supersedes it.\n",
+    let mut out = format!(
+        "{verb_line}\nsync: {} (added {}, removed {}, modified {})\n",
         report.mode.as_str(),
         report.added,
         report.removed,
         report.modified
-    )
+    );
+    // F81: disclosure notes are part of the apply result
+    // on the local surface too, verbatim.
+    for note in &report.notes {
+        out.push_str(&format!("apply note: {note}\n"));
+    }
+    out.push_str(
+        "note: local configuration lives in the local desired state; the backend's \
+         next configuration push supersedes it.\n",
+    );
+    out
 }
 
 /// `configure agent connection recovery stop` (AG-10):
