@@ -4883,17 +4883,21 @@ impl Translator {
             for rule in rules {
                 let id = rule.get("id").and_then(Value::as_str).unwrap_or("?");
                 let classification = rule.get("classification").cloned().unwrap_or(Value::Null);
+                validate_firewall_classification(id, &classification)?;
                 if has_app_classification(&classification) {
                     self.notes.push(format!(
                         "add-firewall-policy rule {id}: application-classified rules are not expanded into the ACL plan — the identification machinery classifies and marks this traffic for QoS (ED-11, design 12.6), but expanding trafficId/trafficTags references into rules is not implemented"
                     ));
                     continue;
                 }
-                let permit = rule
-                    .get("action")
-                    .and_then(|action| action.get("permit"))
-                    .and_then(bool_value)
-                    .unwrap_or(false);
+                let permit = match rule.get("action").and_then(|action| action.get("permit")) {
+                    None | Some(Value::Null) => false,
+                    Some(value) => bool_value(value).ok_or_else(|| {
+                        EdgeError::Invalid(format!(
+                            "add-firewall-policy rule {id}: action.permit is not a boolean"
+                        ))
+                    })?,
+                };
                 let tag = format!("fw-{id}");
                 let src = classification.get("source").cloned().unwrap_or(Value::Null);
                 let dst = classification
@@ -4904,18 +4908,30 @@ impl Translator {
                     self.vpp_api
                         .push(acl_entry(&tag, permit, &src, &dst, proto));
                 }
-                let listed: Vec<String> = rule
+                let listed: Vec<String> = match rule
                     .get("action")
                     .and_then(|action| action.get("interfaces"))
-                    .and_then(Value::as_array)
-                    .map(|items| {
-                        items
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(Value::Array(items)) => items
+                        .iter()
+                        .map(|item| {
+                            item.as_str()
+                                .filter(|name| !name.is_empty())
+                                .map(str::to_string)
+                                .ok_or_else(|| {
+                                    EdgeError::Invalid(format!(
+                                        "add-firewall-policy rule {id}: action.interfaces carries a non-string entry"
+                                    ))
+                                })
+                        })
+                        .collect::<Result<Vec<_>, _>>()?,
+                    Some(_) => {
+                        return Err(EdgeError::Invalid(format!(
+                            "add-firewall-policy rule {id}: action.interfaces is not an array"
+                        )));
+                    }
+                };
                 let targets: Vec<String> = if listed.is_empty() {
                     self.ifaces
                         .iter()
@@ -5013,34 +5029,50 @@ impl Translator {
             for rule in rules {
                 let id = rule.get("id").and_then(Value::as_str).unwrap_or("?");
                 let classification = rule.get("classification").cloned().unwrap_or(Value::Null);
+                validate_firewall_classification(id, &classification)?;
                 if has_app_classification(&classification) {
                     self.notes.push(format!(
                         "add-firewall-policy rule {id}: application-classified rules are not expanded into the ACL plan — the identification machinery classifies and marks this traffic for QoS (ED-11, design 12.6), but expanding trafficId/trafficTags references into rules is not implemented"
                     ));
                     continue;
                 }
-                let permit = rule
-                    .get("action")
-                    .and_then(|action| action.get("permit"))
-                    .and_then(bool_value)
-                    .unwrap_or(false);
+                let permit = match rule.get("action").and_then(|action| action.get("permit")) {
+                    None | Some(Value::Null) => false,
+                    Some(value) => bool_value(value).ok_or_else(|| {
+                        EdgeError::Invalid(format!(
+                            "add-firewall-policy rule {id}: action.permit is not a boolean"
+                        ))
+                    })?,
+                };
                 let src = classification.get("source").cloned().unwrap_or(Value::Null);
                 let dst = classification
                     .get("destination")
                     .cloned()
                     .unwrap_or(Value::Null);
-                let listed: Vec<String> = rule
+                let listed: Vec<String> = match rule
                     .get("action")
                     .and_then(|action| action.get("interfaces"))
-                    .and_then(Value::as_array)
-                    .map(|items| {
-                        items
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(Value::Array(items)) => items
+                        .iter()
+                        .map(|item| {
+                            item.as_str()
+                                .filter(|name| !name.is_empty())
+                                .map(str::to_string)
+                                .ok_or_else(|| {
+                                    EdgeError::Invalid(format!(
+                                        "add-firewall-policy rule {id}: action.interfaces carries a non-string entry"
+                                    ))
+                                })
+                        })
+                        .collect::<Result<Vec<_>, _>>()?,
+                    Some(_) => {
+                        return Err(EdgeError::Invalid(format!(
+                            "add-firewall-policy rule {id}: action.interfaces is not an array"
+                        )));
+                    }
+                };
                 let targets: Vec<String> = if listed.is_empty() {
                     self.ifaces
                         .iter()
@@ -5105,7 +5137,21 @@ impl Translator {
         wan_names: &mut Vec<String>,
     ) -> Result<(), EdgeError> {
         let id = rule.get("id").and_then(Value::as_str).unwrap_or("?");
+        if !matches!(group, "edgeAccess" | "portForward" | "nat1to1") {
+            return Err(EdgeError::Invalid(format!(
+                "add-firewall-policy rule {id}: inbound group is not edgeAccess, portForward or nat1to1"
+            )));
+        }
         let classification = rule.get("classification").cloned().unwrap_or(Value::Null);
+        validate_firewall_classification(id, &classification)?;
+        if has_app_classification(&classification) {
+            // Unlike outbound (noted, not expanded),
+            // skipping an inbound rule would fail open
+            // past the deny-all tail, so refuse by name.
+            return Err(EdgeError::Invalid(format!(
+                "add-firewall-policy rule {id}: application-classified inbound rules are not expanded into the ACL plan (ED-11)"
+            )));
+        }
         let src = classification.get("source").cloned().unwrap_or(Value::Null);
         let dst = classification
             .get("destination")
@@ -5147,12 +5193,18 @@ impl Translator {
                 })?;
                 let ext_ip = self.iface_addr(dev_id, "add-firewall-policy")?;
                 let internal_ip = str_field(&action, "internalIP")?;
+                if internal_ip.parse::<std::net::IpAddr>().is_err() {
+                    return Err(EdgeError::Invalid(format!(
+                        "add-firewall-policy rule {id}: {group} internalIP is not an IP address"
+                    )));
+                }
                 let internal_start = action
                     .get("internalPortStart")
                     .and_then(u64_value)
+                    .filter(|port| (1..=65535).contains(port))
                     .ok_or_else(|| {
                         EdgeError::Invalid(format!(
-                            "add-firewall-policy rule {id}: portForward without internalPortStart"
+                            "add-firewall-policy rule {id}: portForward without a parseable internalPortStart"
                         ))
                     })?;
                 let ports = ip_proto_port
@@ -5164,18 +5216,41 @@ impl Translator {
                             "add-firewall-policy rule {id}: portForward without ports"
                         ))
                     })?;
-                let protocols = ip_proto_port
-                    .get("protocols")
-                    .and_then(Value::as_array)
-                    .map(|items| {
-                        items
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_string)
-                            .collect::<Vec<_>>()
-                    })
-                    .filter(|items| !items.is_empty())
-                    .unwrap_or_else(|| vec!["tcp".to_string(), "udp".to_string()]);
+                // Absent/empty protocols default to
+                // tcp+udp; a present list was already
+                // validated, and port forwarding carries
+                // tcp/udp only -- icmp has no ports and
+                // must not render or vanish silently.
+                let protocols = match ip_proto_port.get("protocols") {
+                    None | Some(Value::Null) => {
+                        vec!["tcp".to_string(), "udp".to_string()]
+                    }
+                    Some(Value::Array(items)) if items.is_empty() => {
+                        vec!["tcp".to_string(), "udp".to_string()]
+                    }
+                    Some(Value::Array(items)) => {
+                        let mut protocols = Vec::new();
+                        for item in items {
+                            let name = item
+                                .as_str()
+                                .map(|name| name.trim().to_ascii_lowercase())
+                                .filter(|name| matches!(name.as_str(), "tcp" | "udp"))
+                                .ok_or_else(|| {
+                                    EdgeError::Invalid(format!(
+                                        "add-firewall-policy rule {id}: portForward protocols must be tcp or udp"
+                                    ))
+                                })?;
+                            protocols.push(name);
+                        }
+                        protocols
+                    }
+                    Some(_) => unreachable!("validated classification"),
+                };
+                if internal_start + u64::from(ports.1 - ports.0) > 65535 {
+                    return Err(EdgeError::Invalid(format!(
+                        "add-firewall-policy rule {id}: portForward internal port range exceeds 65535"
+                    )));
+                }
                 let wan = &resolved[0];
                 for protocol in &protocols {
                     if proto_number(protocol).is_none() {
@@ -5203,6 +5278,11 @@ impl Translator {
                 })?;
                 let ext_ip = self.iface_addr(dev_id, "add-firewall-policy")?;
                 let internal_ip = str_field(&action, "internalIP")?;
+                if internal_ip.parse::<std::net::IpAddr>().is_err() {
+                    return Err(EdgeError::Invalid(format!(
+                        "add-firewall-policy rule {id}: {group} internalIP is not an IP address"
+                    )));
+                }
                 let wan = &resolved[0];
                 self.ensure_nft_nat();
                 self.host_commands.push(format!(
@@ -5221,7 +5301,14 @@ impl Translator {
                 ));
             }
             _ => {
-                let permit = action.get("permit").and_then(bool_value).unwrap_or(false);
+                let permit = match action.get("permit") {
+                    None | Some(Value::Null) => false,
+                    Some(value) => bool_value(value).ok_or_else(|| {
+                        EdgeError::Invalid(format!(
+                            "add-firewall-policy rule {id}: action.permit is not a boolean"
+                        ))
+                    })?,
+                };
                 for proto in acl_protocols(&dst) {
                     let matches = nft_matches(&src, &dst, proto);
                     for name in &resolved.clone() {
@@ -5250,7 +5337,21 @@ impl Translator {
         names: &HashMap<String, String>,
     ) -> Result<(), EdgeError> {
         let id = rule.get("id").and_then(Value::as_str).unwrap_or("?");
+        if !matches!(group, "edgeAccess" | "portForward" | "nat1to1") {
+            return Err(EdgeError::Invalid(format!(
+                "add-firewall-policy rule {id}: inbound group is not edgeAccess, portForward or nat1to1"
+            )));
+        }
         let classification = rule.get("classification").cloned().unwrap_or(Value::Null);
+        validate_firewall_classification(id, &classification)?;
+        if has_app_classification(&classification) {
+            // Unlike outbound (noted, not expanded),
+            // skipping an inbound rule would fail open
+            // past the deny-all tail, so refuse by name.
+            return Err(EdgeError::Invalid(format!(
+                "add-firewall-policy rule {id}: application-classified inbound rules are not expanded into the ACL plan (ED-11)"
+            )));
+        }
         let src = classification.get("source").cloned().unwrap_or(Value::Null);
         let dst = classification
             .get("destination")
@@ -5285,12 +5386,18 @@ impl Translator {
                 })?;
                 let ext_ip = self.iface_addr(dev_id, "add-firewall-policy")?;
                 let internal_ip = str_field(&action, "internalIP")?;
+                if internal_ip.parse::<std::net::IpAddr>().is_err() {
+                    return Err(EdgeError::Invalid(format!(
+                        "add-firewall-policy rule {id}: {group} internalIP is not an IP address"
+                    )));
+                }
                 let internal_start = action
                     .get("internalPortStart")
                     .and_then(u64_value)
+                    .filter(|port| (1..=65535).contains(port))
                     .ok_or_else(|| {
                         EdgeError::Invalid(format!(
-                            "add-firewall-policy rule {id}: portForward without internalPortStart"
+                            "add-firewall-policy rule {id}: portForward without a parseable internalPortStart"
                         ))
                     })?;
                 let ports = ip_proto_port
@@ -5302,18 +5409,41 @@ impl Translator {
                             "add-firewall-policy rule {id}: portForward without ports"
                         ))
                     })?;
-                let protocols = ip_proto_port
-                    .get("protocols")
-                    .and_then(Value::as_array)
-                    .map(|items| {
-                        items
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_string)
-                            .collect::<Vec<_>>()
-                    })
-                    .filter(|items| !items.is_empty())
-                    .unwrap_or_else(|| vec!["tcp".to_string(), "udp".to_string()]);
+                // Absent/empty protocols default to
+                // tcp+udp; a present list was already
+                // validated, and port forwarding carries
+                // tcp/udp only -- icmp has no ports and
+                // must not render or vanish silently.
+                let protocols = match ip_proto_port.get("protocols") {
+                    None | Some(Value::Null) => {
+                        vec!["tcp".to_string(), "udp".to_string()]
+                    }
+                    Some(Value::Array(items)) if items.is_empty() => {
+                        vec!["tcp".to_string(), "udp".to_string()]
+                    }
+                    Some(Value::Array(items)) => {
+                        let mut protocols = Vec::new();
+                        for item in items {
+                            let name = item
+                                .as_str()
+                                .map(|name| name.trim().to_ascii_lowercase())
+                                .filter(|name| matches!(name.as_str(), "tcp" | "udp"))
+                                .ok_or_else(|| {
+                                    EdgeError::Invalid(format!(
+                                        "add-firewall-policy rule {id}: portForward protocols must be tcp or udp"
+                                    ))
+                                })?;
+                            protocols.push(name);
+                        }
+                        protocols
+                    }
+                    Some(_) => unreachable!("validated classification"),
+                };
+                if internal_start + u64::from(ports.1 - ports.0) > 65535 {
+                    return Err(EdgeError::Invalid(format!(
+                        "add-firewall-policy rule {id}: portForward internal port range exceeds 65535"
+                    )));
+                }
                 for protocol in &protocols {
                     let Some(number) = proto_number(protocol) else {
                         continue;
@@ -5337,6 +5467,11 @@ impl Translator {
                 })?;
                 let ext_ip = self.iface_addr(dev_id, "add-firewall-policy")?;
                 let internal_ip = str_field(&action, "internalIP")?;
+                if internal_ip.parse::<std::net::IpAddr>().is_err() {
+                    return Err(EdgeError::Invalid(format!(
+                        "add-firewall-policy rule {id}: {group} internalIP is not an IP address"
+                    )));
+                }
                 self.vpp_api.push(format!(
                     "nat44 static-mapping local {internal_ip} external {ext_ip}"
                 ));
@@ -5346,7 +5481,14 @@ impl Translator {
                 self.nat_feature(names)?;
             }
             _ => {
-                let permit = action.get("permit").and_then(bool_value).unwrap_or(false);
+                let permit = match action.get("permit") {
+                    None | Some(Value::Null) => false,
+                    Some(value) => bool_value(value).ok_or_else(|| {
+                        EdgeError::Invalid(format!(
+                            "add-firewall-policy rule {id}: action.permit is not a boolean"
+                        ))
+                    })?,
+                };
                 for proto in acl_protocols(&dst) {
                     self.vpp_api
                         .push(acl_entry(&tag, permit, &src, &dst, proto));
@@ -10601,6 +10743,129 @@ fn tunnel_peer(addr: &str) -> Option<String> {
     }
 }
 
+/// Whether a classification value is an empty form
+/// (`""`, `[]`, `{}`), which the producer treats as
+/// absent. Only empty forms may default; a present
+/// non-empty value must parse or fail by name (F82).
+fn empty_class_form(value: &Value) -> bool {
+    value.is_null()
+        || value.as_str() == Some("")
+        || value.as_array().map(Vec::is_empty) == Some(true)
+        || value.as_object().map(serde_json::Map::is_empty) == Some(true)
+}
+
+/// Validate one firewall classification on the wire
+/// (F82 audit, both data planes, both directions):
+/// the wrapper shape is `source.ipPort` /
+/// `destination.ipProtoPort` with trafficId/trafficTags
+/// beside them, and every present non-empty field
+/// must be in the exact form the renderers read.
+/// Before this, an unparseable field fell back to
+/// `any` / every-WAN / tcp+udp, silently widening
+/// the rule; the flattened inbound destination
+/// syncgen used to emit (F82) is exactly the shape
+/// this rejects by name. Errors name the rule and
+/// field, never the value.
+fn validate_firewall_classification(id: &str, classification: &Value) -> Result<(), EdgeError> {
+    let fail = |field: &str| {
+        EdgeError::Invalid(format!(
+            "add-firewall-policy rule {id}: classification.{field} is not in a form the agent can read"
+        ))
+    };
+    if empty_class_form(classification) {
+        return Ok(());
+    }
+    let Some(classification) = classification.as_object() else {
+        return Err(fail("(root)"));
+    };
+    for key in classification.keys() {
+        if !["source", "destination"].contains(&key.as_str()) {
+            return Err(fail(key));
+        }
+    }
+    for (side, allowed) in [
+        ("source", &["trafficId", "trafficTags", "ipPort"][..]),
+        (
+            "destination",
+            &["trafficId", "trafficTags", "ipProtoPort"][..],
+        ),
+    ] {
+        let Some(side_value) = classification.get(side).filter(|v| !empty_class_form(v)) else {
+            continue;
+        };
+        let Some(side_object) = side_value.as_object() else {
+            return Err(fail(side));
+        };
+        for key in side_object.keys() {
+            if !allowed.contains(&key.as_str()) {
+                return Err(fail(&format!("{side}.{key}")));
+            }
+        }
+        if let Some(traffic_id) = side_object
+            .get("trafficId")
+            .filter(|v| !empty_class_form(v))
+        {
+            if !traffic_id.is_string() {
+                return Err(fail(&format!("{side}.trafficId")));
+            }
+        }
+        if let Some(tags) = side_object
+            .get("trafficTags")
+            .filter(|v| !empty_class_form(v))
+        {
+            let Some(tags) = tags.as_object() else {
+                return Err(fail(&format!("{side}.trafficTags")));
+            };
+            for (key, value) in tags {
+                if !["category", "serviceClass", "importance"].contains(&key.as_str())
+                    || !(value.is_string() || empty_class_form(value))
+                {
+                    return Err(fail(&format!("{side}.trafficTags.{key}")));
+                }
+            }
+        }
+        let inner_key = if side == "source" {
+            "ipPort"
+        } else {
+            "ipProtoPort"
+        };
+        if let Some(inner) = side_object.get(inner_key).filter(|v| !empty_class_form(v)) {
+            let Some(inner) = inner.as_object() else {
+                return Err(fail(&format!("{side}.{inner_key}")));
+            };
+            let inner_allowed: &[&str] = if side == "source" {
+                &["ip", "ports"]
+            } else {
+                &["ip", "ports", "protocols", "interface"]
+            };
+            for (key, value) in inner {
+                if empty_class_form(value) {
+                    continue;
+                }
+                let ok = inner_allowed.contains(&key.as_str())
+                    && match key.as_str() {
+                        "ip" | "interface" => value.is_string(),
+                        "ports" => value
+                            .as_str()
+                            .and_then(port_range)
+                            .is_some_and(|(first, last)| first <= last),
+                        "protocols" => value.as_array().is_some_and(|items| {
+                            items.iter().all(|item| {
+                                item.as_str()
+                                    .is_some_and(|name| proto_number(name).is_some())
+                            })
+                        }),
+                        _ => false,
+                    };
+                if !ok {
+                    return Err(fail(&format!("{side}.{inner_key}.{key}")));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn acl_protocols(dst: &Value) -> Vec<Option<u16>> {
     let protocols = dst
         .get("ipProtoPort")
@@ -10631,7 +10896,7 @@ fn has_app_classification(classification: &Value) -> bool {
     for side in ["source", "destination"] {
         if let Some(side) = classification.get(side) {
             for key in ["trafficId", "trafficTags"] {
-                if side.get(key).is_some_and(|value| !value.is_null()) {
+                if side.get(key).is_some_and(|value| !empty_class_form(value)) {
                     return true;
                 }
             }
@@ -13427,6 +13692,159 @@ mod tests {
                 "local-control GigabitEthernet0/8/0",
                 "nat44 identity-mapping address 203.0.113.2",
             ]
+        );
+    }
+
+    #[test]
+    fn inbound_firewall_shape_is_validated_by_name() {
+        // F82: the flattened destination syncgen used
+        // to emit (`destination.interface` beside
+        // `destination.ports`) is rejected by name on
+        // both planes instead of widening to every WAN
+        // or failing as a missing interface; the nested
+        // producer shape renders for nat1to1 and
+        // edgeAccess as well as portForward.
+        let flattened = vec![
+            wan_interface(),
+            lan_interface(),
+            json!({"entity": "agent", "message": "add-firewall-policy", "params": {
+                "id": "p1",
+                "inbound": {"portForward": {"rules": [{
+                    "id": "pf1", "priority": 0,
+                    "classification": {"destination": {
+                        "interface": "pci:0000:00:08.0",
+                        "ports": "8080", "protocols": ["tcp"]
+                    }},
+                    "action": {"internalIP": "192.168.1.10", "internalPortStart": 80}
+                }]}}
+            }}),
+        ];
+        for (plane, dataplane) in [
+            (ControlPlane::Frr, DataPlane::VppAfXdp),
+            (ControlPlane::Frr, DataPlane::Kernel),
+        ] {
+            let err = translate_with_options(&flattened, &names(), plane, dataplane)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("classification.destination.interface"),
+                "{dataplane:?}: {err}"
+            );
+        }
+        // Present-but-unparseable sibling fields fail by
+        // name; absent protocols still default tcp+udp.
+        for (classification, needle) in [
+            (
+                json!({"destination": {"ipProtoPort": {
+                    "interface": "pci:0000:00:08.0", "ports": "http"}}}),
+                "destination.ipProtoPort.ports",
+            ),
+            (
+                json!({"destination": {"ipProtoPort": {
+                    "interface": "pci:0000:00:08.0", "ports": "8080",
+                    "protocols": ["sctp"]}}}),
+                "destination.ipProtoPort.protocols",
+            ),
+            (
+                json!({"destination": {"ipProtoPort": {
+                    "interface": "pci:0000:00:08.0", "ports": "8080",
+                    "protocols": ["icmp"]}}}),
+                "portForward protocols must be tcp or udp",
+            ),
+            (
+                json!({"destination": {"trafficId": "tid-1"}}),
+                "application-classified inbound",
+            ),
+        ] {
+            let requests = vec![
+                wan_interface(),
+                lan_interface(),
+                json!({"entity": "agent", "message": "add-firewall-policy", "params": {
+                    "id": "p1",
+                    "inbound": {"portForward": {"rules": [{
+                        "id": "pf1", "priority": 0,
+                        "classification": classification,
+                        "action": {"internalIP": "192.168.1.10",
+                                   "internalPortStart": 80}
+                    }]}}
+                }}),
+            ];
+            let err = translate(&requests, &names()).unwrap_err().to_string();
+            assert!(err.contains(needle), "{err} lacks {needle}");
+        }
+        // Unknown inbound group fails by name instead of
+        // falling into the edgeAccess rendering.
+        let requests = vec![
+            wan_interface(),
+            json!({"entity": "agent", "message": "add-firewall-policy", "params": {
+                "id": "p1",
+                "inbound": {"sideways": {"rules": [{
+                    "id": "x1", "classification": {},
+                    "action": {"permit": true}
+                }]}}
+            }}),
+        ];
+        let err = translate(&requests, &names()).unwrap_err().to_string();
+        assert!(err.contains("inbound group"), "{err}");
+        // Nested nat1to1 + edgeAccess render on both
+        // planes, edgeAccess keeping its ip/port match.
+        let requests = vec![
+            wan_interface(),
+            lan_interface(),
+            json!({"entity": "agent", "message": "add-firewall-policy", "params": {
+                "id": "p1",
+                "inbound": {
+                    "nat1to1": {"rules": [{
+                        "id": "nat1", "priority": 0,
+                        "classification": {"destination": {"ipProtoPort": {
+                            "interface": "pci:0000:00:08.0"}}},
+                        "action": {"internalIP": "192.168.1.11"}
+                    }]},
+                    "edgeAccess": {"rules": [{
+                        "id": "edge1", "priority": 1,
+                        "classification": {
+                            "source": {"ipPort": {"ip": "198.51.100.0/24"}},
+                            "destination": {"ipProtoPort": {
+                                "ip": "203.0.113.2", "ports": "443",
+                                "protocols": ["tcp"],
+                                "interface": "pci:0000:00:08.0"}}
+                        },
+                        "action": {"permit": true}
+                    }]}
+                }
+            }}),
+        ];
+        let plan = translate(&requests, &names()).unwrap();
+        assert!(
+            plan.vpp_api.contains(
+                &"nat44 static-mapping local 192.168.1.11 external 203.0.113.2".to_string()
+            ),
+            "{:?}",
+            plan.vpp_api
+        );
+        assert!(
+            plan.vpp_api.iter().any(|line| line.contains(
+                "acl fw-edge1 permit src 198.51.100.0/24 sport any dst 203.0.113.2 proto 6 dport 443-443"
+            )),
+            "{:?}",
+            plan.vpp_api
+        );
+        let kernel =
+            translate_with_options(&requests, &names(), ControlPlane::Frr, DataPlane::Kernel)
+                .unwrap();
+        assert!(
+            kernel.host_commands.iter().any(|line| line
+                .contains("ip saddr 198.51.100.0/24 ip daddr 203.0.113.2 tcp dport 443 accept")),
+            "{:?}",
+            kernel.host_commands
+        );
+        assert!(
+            kernel
+                .host_commands
+                .iter()
+                .any(|line| line.contains("dnat to 192.168.1.11")),
+            "{:?}",
+            kernel.host_commands
         );
     }
 

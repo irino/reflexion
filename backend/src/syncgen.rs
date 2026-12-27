@@ -318,6 +318,201 @@ fn send_community(neighbor: &Value) -> Result<String, String> {
     }
 }
 
+/// Whether a stored classification value is an empty
+/// form (`""`, `[]`, `{}`), which the original treats
+/// as absent. Only empty forms may default; a present
+/// non-empty value must parse or fail by name (F82).
+fn empty_form(v: &Value) -> bool {
+    v.is_null()
+        || v.as_str() == Some("")
+        || v.as_array().map(Vec::is_empty) == Some(true)
+        || v.as_object().map(Map::is_empty) == Some(true)
+}
+
+/// A port or port-range in producer form (`"80"`,
+/// `"8000-8010"`); a bare JSON number is the stored
+/// numeric form and normalises to its text.
+fn firewall_ports(v: &Value) -> Option<String> {
+    let text = match v {
+        Value::String(text) => text.trim().to_string(),
+        Value::Number(number) => number.as_u64()?.to_string(),
+        _ => return None,
+    };
+    let (first, last) = match text.split_once('-') {
+        Some((first, last)) => (
+            first.trim().parse::<u16>().ok()?,
+            last.trim().parse::<u16>().ok()?,
+        ),
+        None => {
+            let port = text.parse::<u16>().ok()?;
+            (port, port)
+        }
+    };
+    (first <= last).then_some(text)
+}
+
+/// Validate one stored firewall classification before
+/// generation (F82 audit): every present non-empty
+/// field must be in a form the agent reads exactly,
+/// and no key may be dropped silently on the way to
+/// the agent. Errors name the rule and field, never
+/// the value. The agent repeats the same checks on
+/// the wire shape, so a direct request cannot widen
+/// a rule by carrying an unparseable field either.
+fn validate_firewall_classification(id: &str, classification: &Value) -> Result<(), String> {
+    let fail = |field: &str| -> String {
+        format!(
+            "apply: firewall rule {id}: classification.{field} is not in a form the agent can read"
+        )
+    };
+    if empty_form(classification) {
+        return Ok(());
+    }
+    let Some(classification) = classification.as_object() else {
+        return Err(fail("(root)"));
+    };
+    for (side, allowed) in [
+        ("source", &["trafficId", "trafficTags", "ipPort"][..]),
+        (
+            "destination",
+            &["trafficId", "trafficTags", "ipProtoPort"][..],
+        ),
+    ] {
+        let Some(side_value) = classification.get(side).filter(|v| !empty_form(v)) else {
+            continue;
+        };
+        let Some(side_object) = side_value.as_object() else {
+            return Err(fail(side));
+        };
+        for key in side_object.keys() {
+            if !allowed.contains(&key.as_str()) {
+                return Err(fail(&format!("{side}.{key}")));
+            }
+        }
+        if let Some(traffic_id) = side_object.get("trafficId").filter(|v| !empty_form(v)) {
+            if !traffic_id.is_string() {
+                return Err(fail(&format!("{side}.trafficId")));
+            }
+        }
+        if let Some(tags) = side_object.get("trafficTags").filter(|v| !empty_form(v)) {
+            let Some(tags) = tags.as_object() else {
+                return Err(fail(&format!("{side}.trafficTags")));
+            };
+            for (key, value) in tags {
+                if !["category", "serviceClass", "importance"].contains(&key.as_str())
+                    || !(value.is_string() || empty_form(value))
+                {
+                    return Err(fail(&format!("{side}.trafficTags.{key}")));
+                }
+            }
+        }
+        let inner_key = if side == "source" {
+            "ipPort"
+        } else {
+            "ipProtoPort"
+        };
+        if let Some(inner) = side_object.get(inner_key).filter(|v| !empty_form(v)) {
+            let Some(inner) = inner.as_object() else {
+                return Err(fail(&format!("{side}.{inner_key}")));
+            };
+            let inner_allowed: &[&str] = if side == "source" {
+                &["ip", "ports"]
+            } else {
+                &["ip", "ports", "protocols", "interface"]
+            };
+            for (key, value) in inner {
+                if empty_form(value) {
+                    continue;
+                }
+                let ok = inner_allowed.contains(&key.as_str())
+                    && match key.as_str() {
+                        "ip" | "interface" => value.is_string(),
+                        "ports" => firewall_ports(value).is_some(),
+                        "protocols" => match value {
+                            Value::String(name) => {
+                                matches!(
+                                    name.trim().to_ascii_lowercase().as_str(),
+                                    "tcp" | "udp" | "icmp"
+                                )
+                            }
+                            Value::Array(items) => items.iter().all(|item| {
+                                item.as_str().is_some_and(|name| {
+                                    matches!(
+                                        name.trim().to_ascii_lowercase().as_str(),
+                                        "tcp" | "udp" | "icmp"
+                                    )
+                                })
+                            }),
+                            _ => false,
+                        },
+                        _ => false,
+                    };
+                if !ok {
+                    return Err(fail(&format!("{side}.{inner_key}.{key}")));
+                }
+            }
+        }
+    }
+    for key in classification.keys() {
+        if !["source", "destination"].contains(&key.as_str()) {
+            return Err(fail(key));
+        }
+    }
+    Ok(())
+}
+
+/// Normalise the stored numeric/string producer forms
+/// inside a kept classification side to the exact
+/// wire form the agent reads: numeric ports become
+/// text, a lone protocol name becomes a one-element
+/// list. Runs after validation, so every present
+/// value is already known to parse.
+fn normalise_firewall_side(side: &mut Value) {
+    for inner_key in ["ipPort", "ipProtoPort"] {
+        let Some(inner) = side.get_mut(inner_key).and_then(Value::as_object_mut) else {
+            continue;
+        };
+        if let Some(ports) = inner.get("ports").filter(|v| v.is_number()).cloned() {
+            if let Some(text) = firewall_ports(&ports) {
+                inner.insert("ports".into(), Value::String(text));
+            }
+        }
+        if let Some(Value::String(name)) = inner.get("protocols").cloned() {
+            inner.insert(
+                "protocols".into(),
+                json!([name.trim().to_ascii_lowercase()]),
+            );
+        }
+    }
+}
+
+/// Whether a stored firewall rule is enabled, and in
+/// which direction (F82 audit): an absent `enabled`
+/// is disabled, but a present unparseable `enabled`,
+/// or an enabled rule whose direction is none of
+/// inbound/outbound/lanNat, fails by name instead of
+/// the rule vanishing from the generated policy.
+fn firewall_rule_direction(rule: &Value) -> Result<Option<String>, String> {
+    let id = s(rule, "_id").or_else(|| s(rule, "id")).unwrap_or_default();
+    match get(rule, "enabled") {
+        None => Ok(None),
+        Some(_) => match b(rule, "enabled") {
+            Some(true) => match s(rule, "direction").as_deref() {
+                Some(direction @ ("inbound" | "outbound" | "lanNat")) => {
+                    Ok(Some(direction.to_string()))
+                }
+                _ => Err(format!(
+                    "apply: firewall rule {id}: direction is not inbound, outbound or lanNat"
+                )),
+            },
+            Some(false) => Ok(None),
+            None => Err(format!(
+                "apply: firewall rule {id}: enabled is not a boolean"
+            )),
+        },
+    }
+}
+
 fn i(v: &Value, key: &str) -> Option<i64> {
     get(v, key).and_then(|x| {
         x.as_i64()
@@ -1892,12 +2087,10 @@ impl Ctx {
                 .clone();
             policy_id = Some(id);
             for rule in arr(&doc.payload, "rules") {
-                if b(rule, "enabled") == Some(true)
-                    && matches!(
-                        s(rule, "direction").as_deref(),
-                        Some("inbound" | "outbound")
-                    )
-                {
+                if matches!(
+                    firewall_rule_direction(rule)?.as_deref(),
+                    Some("inbound" | "outbound")
+                ) {
                     combined.push((
                         i(rule, "priority").unwrap_or_default() + 10000,
                         rule.clone(),
@@ -1908,12 +2101,10 @@ impl Ctx {
         }
         if b(&self.device.payload, "deviceSpecificRulesEnabled") == Some(true) {
             for rule in self.device_firewall_rules() {
-                if b(&rule, "enabled") == Some(true)
-                    && matches!(
-                        s(&rule, "direction").as_deref(),
-                        Some("inbound" | "outbound")
-                    )
-                {
+                if matches!(
+                    firewall_rule_direction(&rule)?.as_deref(),
+                    Some("inbound" | "outbound")
+                ) {
                     combined.push((i(&rule, "priority").unwrap_or_default(), rule, true));
                 }
             }
@@ -1946,24 +2137,60 @@ impl Ctx {
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             let id = s(rule, "_id").or_else(|| s(rule, "id")).unwrap_or_default();
+            // F82 audit: a present classification field
+            // the agent cannot read exactly fails
+            // generation by name instead of widening or
+            // vanishing on the way to the agent.
+            validate_firewall_classification(&id, &classification)?;
+            // Both sides keep the stored wrapper shape
+            // (`source.ipPort`, `destination.ipProtoPort`,
+            // trafficId/trafficTags beside them) in both
+            // directions. F82 was the inbound destination
+            // alone flattening `ipProtoPort`'s contents
+            // into `destination`, where the agent never
+            // looks, so port-forward / nat1to1 rules in
+            // the saved shape always failed apply and
+            // edgeAccess rules silently widened to every
+            // WAN interface with no port/protocol match.
+            let mut class = Map::new();
+            let mut source = keep(
+                get(&classification, "source"),
+                &["trafficId", "trafficTags", "ipPort"],
+            );
+            normalise_firewall_side(&mut source);
+            if !source.as_object().map(Map::is_empty).unwrap_or(true) {
+                class.insert("source".into(), source);
+            }
+            let mut dest = keep(
+                get(&classification, "destination"),
+                &["trafficId", "trafficTags", "ipProtoPort"],
+            );
+            normalise_firewall_side(&mut dest);
+            if !dest.as_object().map(Map::is_empty).unwrap_or(true) {
+                class.insert("destination".into(), dest);
+            }
+            let permit = match s(rule, "action").as_deref() {
+                Some("allow") => true,
+                Some("deny") => false,
+                _ => {
+                    return Err(format!(
+                        "apply: firewall rule {id}: action is not allow or deny"
+                    ));
+                }
+            };
             match s(rule, "direction").as_deref() {
                 Some("outbound") => {
-                    let mut class = Map::new();
-                    let source = keep(get(&classification, "source"), &["trafficId", "ipPort"]);
-                    if !source.as_object().map(Map::is_empty).unwrap_or(true) {
-                        class.insert("source".into(), source);
-                    }
-                    let dest = keep(
-                        get(&classification, "destination"),
-                        &["trafficId", "trafficTags", "ipProtoPort"],
-                    );
-                    if !dest.as_object().map(Map::is_empty).unwrap_or(true) {
-                        class.insert("destination".into(), dest);
-                    }
-                    let mut action =
-                        json!({"permit": s(rule, "action").as_deref() == Some("allow")});
+                    let mut action = json!({"permit": permit});
                     let ifaces: Vec<Value> = arr(rule, "interfaces").into_iter().cloned().collect();
                     if *device_specific && !ifaces.is_empty() {
+                        if ifaces
+                            .iter()
+                            .any(|iface| iface.as_str().map(str::is_empty).unwrap_or(true))
+                        {
+                            return Err(format!(
+                                "apply: firewall rule {id}: interfaces carries a non-string entry"
+                            ));
+                        }
                         action["interfaces"] = json!(ifaces);
                     }
                     outbound.push(json!({
@@ -1974,37 +2201,51 @@ impl Ctx {
                     }));
                 }
                 Some("inbound") => {
-                    let kind = s(rule, "inbound").unwrap_or_else(|| "edgeAccess".into());
-                    let mut class = Map::new();
-                    if kind != "nat1to1" {
-                        let source = keep(get(&classification, "source"), &["trafficId", "ipPort"]);
-                        if !source.as_object().map(Map::is_empty).unwrap_or(true) {
-                            class.insert("source".into(), source);
-                        }
-                    }
-                    let dest_src =
-                        get(&classification, "destination").and_then(|d| get(d, "ipProtoPort"));
-                    let dest_keys: &[&str] = if kind == "nat1to1" {
-                        &["interface"]
-                    } else {
-                        &["interface", "ports", "protocols"]
+                    // Absent kind is the original's
+                    // edgeAccess default; a present kind
+                    // outside the three known forms fails
+                    // by name instead of falling into the
+                    // edgeAccess bucket.
+                    let kind = match get(rule, "inbound") {
+                        None => "edgeAccess".to_string(),
+                        Some(_) => match s(rule, "inbound").as_deref() {
+                            Some(kind @ ("edgeAccess" | "portForward" | "nat1to1")) => {
+                                kind.to_string()
+                            }
+                            _ => {
+                                return Err(format!(
+                                    "apply: firewall rule {id}: inbound kind is not edgeAccess, portForward or nat1to1"
+                                ));
+                            }
+                        },
                     };
-                    let dest = keep(dest_src, dest_keys);
-                    if !dest.as_object().map(Map::is_empty).unwrap_or(true) {
-                        class.insert("destination".into(), dest);
-                    }
+                    let internal_ip = |rule: &Value| -> Result<String, String> {
+                        s(rule, "internalIP")
+                            .filter(|ip| ip.trim().parse::<IpAddr>().is_ok())
+                            .ok_or_else(|| {
+                                format!(
+                                    "apply: firewall rule {id}: {kind} without a parseable internalIP"
+                                )
+                            })
+                    };
                     let action = match kind.as_str() {
                         "nat1to1" => json!({
-                            "internalIP": s(rule, "internalIP").unwrap_or_default(),
+                            "internalIP": internal_ip(rule)?,
                         }),
-                        "portForward" => json!({
-                            "internalIP": s(rule, "internalIP").unwrap_or_default(),
-                            "internalPortStart": i(rule, "internalPortStart")
-                                .unwrap_or_default(),
-                        }),
-                        _ => json!({
-                            "permit": s(rule, "action").as_deref() == Some("allow"),
-                        }),
+                        "portForward" => {
+                            let internal_start = i(rule, "internalPortStart")
+                                .filter(|port| (1..=65535).contains(port))
+                                .ok_or_else(|| {
+                                    format!(
+                                        "apply: firewall rule {id}: portForward without a parseable internalPortStart"
+                                    )
+                                })?;
+                            json!({
+                                "internalIP": internal_ip(rule)?,
+                                "internalPortStart": internal_start,
+                            })
+                        }
+                        _ => json!({"permit": permit}),
                     };
                     let bucket = inbound.entry(kind).or_insert_with(|| json!({"rules": []}));
                     bucket["rules"]
@@ -3409,6 +3650,235 @@ mod tests {
             "{:?}",
             plan.notes
         );
+    }
+
+    /// F82 cross-boundary: inbound firewall rules in
+    /// the saved shape (`classification.destination.
+    /// ipProtoPort.{interface,ports,protocols}`) must
+    /// generate the nested wire shape the agent reads,
+    /// on every plane. Tranche 37 leg 8d failed apply
+    /// with `portForward without an interface` because
+    /// syncgen flattened the ipProtoPort contents into
+    /// `destination`; edgeAccess silently widened to
+    /// every WAN with no port/protocol match, and the
+    /// destination `ip` / source `trafficTags` were
+    /// dropped. The fixture is syncgen's exact output
+    /// fed through the real agent translator.
+    #[tokio::test]
+    async fn inbound_firewall_rules_cross_the_boundary() {
+        let (store, mut device) = seeded_store().await;
+        let rules = device.payload["firewallRules"]
+            .as_array_mut()
+            .expect("seeded firewallRules");
+        rules.push(json!({
+            "_id": "r-pf", "priority": 10, "enabled": true,
+            "direction": "inbound", "inbound": "portForward",
+            "action": "allow", "internalIP": "192.168.50.10",
+            "internalPortStart": "8080",
+            "classification": {
+                "source": {"ipPort": {"ip": "198.51.100.0/24"}},
+                "destination": {"ipProtoPort": {
+                    "interface": "pci:0000:00:08.00",
+                    "ports": 8443, "protocols": "tcp",
+                }},
+            },
+        }));
+        rules.push(json!({
+            "_id": "r-nat1", "priority": 11, "enabled": true,
+            "direction": "inbound", "inbound": "nat1to1",
+            "action": "allow", "internalIP": "192.168.50.11",
+            "classification": {
+                "destination": {"ipProtoPort": {
+                    "interface": "pci:0000:00:08.00",
+                }},
+            },
+        }));
+        rules.push(json!({
+            "_id": "r-edge", "priority": 12, "enabled": true,
+            "direction": "inbound", "inbound": "edgeAccess",
+            "action": "allow",
+            "classification": {
+                "source": {"ipPort": {"ip": "198.51.100.0/24"}},
+                "destination": {"ipProtoPort": {
+                    "ip": "192.168.1.78", "ports": "443",
+                    "protocols": ["tcp"],
+                    "interface": "pci:0000:00:08.00",
+                }},
+            },
+        }));
+        let generated = generate(&store, &device).await.unwrap();
+        let firewall = verb(&generated.requests, "add-firewall-policy")
+            .expect("firewall generated")
+            .clone();
+        // Exact producer shape: nested ipProtoPort,
+        // numeric ports and lone protocol normalised,
+        // destination ip kept, nothing flattened.
+        let pf = &firewall["inbound"]["portForward"]["rules"][0];
+        assert_eq!(
+            pf["classification"]["destination"],
+            json!({"ipProtoPort": {
+                "interface": "pci:0000:00:08.00",
+                "ports": "8443", "protocols": ["tcp"],
+            }})
+        );
+        assert_eq!(pf["action"]["internalPortStart"], 8080);
+        let nat1 = &firewall["inbound"]["nat1to1"]["rules"][0];
+        assert_eq!(
+            nat1["classification"]["destination"],
+            json!({"ipProtoPort": {"interface": "pci:0000:00:08.00"}})
+        );
+        let edge = &firewall["inbound"]["edgeAccess"]["rules"][0];
+        assert_eq!(
+            edge["classification"]["destination"]["ipProtoPort"]["ip"],
+            "192.168.1.78"
+        );
+        assert!(edge["classification"]["destination"]
+            .get("interface")
+            .is_none());
+
+        let requests: Vec<Value> = generated
+            .requests
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r["message"].as_str(),
+                    Some("add-interface" | "add-firewall-policy")
+                )
+            })
+            .cloned()
+            .collect();
+        // Kernel-family plane: DNAT/SNAT and the
+        // edgeAccess match render with ports intact.
+        let kernel_names = std::collections::HashMap::from([
+            ("pci:0000:00:08.00".to_string(), "enp0s8".to_string()),
+            ("pci:0000:00:09.00".to_string(), "enp0s9".to_string()),
+        ]);
+        let plan = reflexion_agent::edge::translate_with_options(
+            &requests,
+            &kernel_names,
+            reflexion_agent::edge::ControlPlane::Frr,
+            reflexion_agent::edge::DataPlane::Kernel,
+        )
+        .unwrap();
+        for expected in [
+            "nft add rule ip reflexion prerouting iifname \"enp0s8\" ip daddr 192.168.1.78 tcp dport 8443 dnat to 192.168.50.10:8080",
+            "nft add rule ip reflexion prerouting iifname \"enp0s8\" ip daddr 192.168.1.78 dnat to 192.168.50.11",
+            "nft add rule ip reflexion forward iifname \"enp0s8\" ip saddr 198.51.100.0/24 ip daddr 192.168.1.78 tcp dport 443 accept",
+        ] {
+            assert!(
+                plan.host_commands.contains(&expected.to_string()),
+                "{expected} in {:?}",
+                plan.host_commands
+            );
+        }
+        // VPP plane: NAT44 static mappings render.
+        let vpp_names = std::collections::HashMap::from([
+            (
+                "pci:0000:00:08.00".to_string(),
+                "GigabitEthernet0/8/0".to_string(),
+            ),
+            (
+                "pci:0000:00:09.00".to_string(),
+                "GigabitEthernet0/9/0".to_string(),
+            ),
+            ("loopback:0".to_string(), "loop0".to_string()),
+        ]);
+        let plan = reflexion_agent::edge::translate_with_options(
+            &requests,
+            &vpp_names,
+            reflexion_agent::edge::ControlPlane::Frr,
+            reflexion_agent::edge::DataPlane::VppAfXdp,
+        )
+        .unwrap();
+        for expected in [
+            "nat44 static-mapping proto 6 external 192.168.1.78:8443 local 192.168.50.10:8080",
+            "nat44 static-mapping local 192.168.50.11 external 192.168.1.78",
+        ] {
+            assert!(
+                plan.vpp_api.contains(&expected.to_string()),
+                "{expected} in {:?}",
+                plan.vpp_api
+            );
+        }
+        // Cradle guard is unchanged: the same set is
+        // still refused by name (F76), not applied.
+        let err = reflexion_agent::edge::translate_with_options(
+            &requests,
+            &kernel_names,
+            reflexion_agent::edge::ControlPlane::ZebraRs,
+            reflexion_agent::edge::DataPlane::Cradle,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("fail-closed refusal"), "{err}");
+        assert!(err.contains("port-forward rule r-pf"), "{err}");
+    }
+
+    #[test]
+    fn firewall_classification_errors_name_the_field() {
+        // F82 audit: present-but-unparseable fields and
+        // unknown keys fail generation by name; absent
+        // and empty forms stay absent.
+        for (classification, needle) in [
+            (
+                json!({"destination": {"interface": "pci:x"}}),
+                "destination.interface",
+            ),
+            (
+                json!({"destination": {"ipProtoPort": {"ports": "http"}}}),
+                "destination.ipProtoPort.ports",
+            ),
+            (
+                json!({"destination": {"ipProtoPort": {"protocols": ["sctp"]}}}),
+                "destination.ipProtoPort.protocols",
+            ),
+            (
+                json!({"destination": {"ipProtoPort": {"interface": 42}}}),
+                "destination.ipProtoPort.interface",
+            ),
+            (
+                json!({"source": {"ipPort": {"ip": 42}}}),
+                "source.ipPort.ip",
+            ),
+            (json!({"source": {"trafficId": 42}}), "source.trafficId"),
+            (json!({"bogus": {}}), "bogus"),
+        ] {
+            let err = validate_firewall_classification("r1", &classification).unwrap_err();
+            assert!(err.contains(needle), "{err} lacks {needle}");
+            assert!(err.contains("r1"), "{err} names the rule");
+        }
+        for ok in [
+            json!({}),
+            json!({"source": {"trafficId": "", "ipPort": {}},
+                   "destination": {"ipProtoPort": {"ports": "", "protocols": []}}}),
+            json!({"destination": {"ipProtoPort": {
+                "interface": "pci:x", "ports": 8443, "protocols": "tcp"}}}),
+            json!({"source": {"trafficTags": {
+                "category": "c", "serviceClass": "s", "importance": "high"}}}),
+        ] {
+            assert!(validate_firewall_classification("r1", &ok).is_ok(), "{ok}");
+        }
+        // Enabled/direction discipline.
+        assert_eq!(
+            firewall_rule_direction(&json!({"enabled": true, "direction": "inbound"}))
+                .unwrap()
+                .as_deref(),
+            Some("inbound")
+        );
+        assert!(firewall_rule_direction(&json!({"enabled": false}))
+            .unwrap()
+            .is_none());
+        assert!(firewall_rule_direction(&json!({})).unwrap().is_none());
+        let err = firewall_rule_direction(
+            &json!({"_id": "r9", "enabled": true, "direction": "sideways"}),
+        )
+        .unwrap_err();
+        assert!(err.contains("r9") && err.contains("direction"), "{err}");
+        let err = firewall_rule_direction(
+            &json!({"_id": "r9", "enabled": "maybe", "direction": "inbound"}),
+        )
+        .unwrap_err();
+        assert!(err.contains("enabled"), "{err}");
     }
 
     #[test]
