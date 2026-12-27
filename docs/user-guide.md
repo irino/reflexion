@@ -1075,6 +1075,8 @@ Maintainer decision 2026-12-27 (recommended form, no exceptions): the F76-F78 fa
 
 Tranche 36 (2026-12-27) probed the bridge-punt fix by hand: the guard and disclosure notes work as designed (firewall deny / LAN-NAT / tunnel / IKEv2 on cradle are refused by name, masquerade alone applies with its disclosure), and punting routed-port IPv4 to the kernel made masquerade and LAN-NAT work, but firewall deny still needs an nftables iifname rendering correction under the fwd VRF, load-balancing did not distribute, tunnel decapsulation never reaches the punt (F77), and IKEv2 established its SA in the fwd VRF without inner traffic (F78). This was a probe, not a product pass: the cradle guard stays in place until the F76 punt implementation lands and a re-verification passes, and the tunnel/IKEv2 guards stay pending a next-stage decision. No closure is claimed; 21 parents unchanged.
 
+Tranche 37 (2026-12-27) re-verified the implemented punt with the guard temporarily lifted only in a verification build: masquerade, punt, QoS, steering, bridge, transition/restart, deny, LAN-NAT 1:1, inbound deny-all and deny+LAN-NAT passed as judged, while port-forward failed on the new F82 shape defect (fixed in patch 225, live re-verification pending), load-balancing stayed single-egress, and a transition leak window (1,044 untranslated packets across 10 apply clusters) remains a disclosed remainder with its mechanism undetermined. The product guard is not lifted; deny/LAN-NAT/tunnel/IKEv2 stay refused on cradle until the next-stage decision. No closure is claimed; 21 parents unchanged.
+
 ## 5. Operational notes
 
 ### 5.1 How configuration sync behaves

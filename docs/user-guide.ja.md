@@ -1052,6 +1052,8 @@ cradleプレーンのQoSは部分実効です：第35弾（A5、F79）でHTB上�
 
 第36弾（2026-12-27）では橋渡しpunt修正を手作業でプローブしました：ガードと開示noteは設計どおり動作し（cradle上のfirewall deny／LAN-NAT／tunnel／IKEv2は名指し拒否、masquerade単独は開示付きでapply成功）、routed port宛IPv4をkernelへpuntするとmasqueradeとLAN-NATは成立しましたが、firewall denyにはfwd VRF下でのnftables iifname描画是正が依然必要で、load-balancingは分散せず、tunnel decapはpuntに届かず（F77）、IKEv2はfwd VRFでSA確立のみで内側交通は不成立でした（F78）。これはプローブであり製品合格ではありません。cradleガードはF76 punt本実装と再検証合格まで維持され、tunnel／IKEv2ガードも次段判断まで維持されます。閉鎖主張なし、未決親21件不変です。
 
+第37弾（2026-12-27）では、ガードを検証ビルドでのみ一時解除して本実装puntを再検証しました：masquerade、punt、QoS、steering、bridge、遷移・再起動、deny、LAN-NAT 1:1、inbound deny-all、deny＋LAN-NAT併用は判定どおりPASSでしたが、port-forwardは新規F82形状欠陥でFAIL（パッチ225で修正済み、実機再検証待ち）、load-balancingは単一egressのまま、遷移漏れ窓（apply 10クラスタで未変換1,044件）は機構未確定の開示残件です。製品ガードは解除せず、deny／LAN-NAT／tunnel／IKEv2は次段判断までcradleで名指し拒否のままです。閉鎖主張なし、未決親21件不変です。
+
 ## 5. 運用ノート
 
 ### 5.1 設定 sync の挙動
