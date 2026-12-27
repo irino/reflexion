@@ -97,8 +97,9 @@
 //! plan (the trait's licence, as the FileTarget and
 //! MultilinkTarget already do); only `host_commands` are
 //! applied/retracted line by line, through
-//! [`invert_host_command`], an nft flush-and-rebuild, and
-//! a tc teardown-and-rebuild (the kernel-family QoS
+//! [`invert_host_command`], an atomic nft table
+//! replacement (one `nft -f -` transaction), and a tc
+//! teardown-and-rebuild (the kernel-family QoS
 //! trees, ED-07 / design 12.3).
 //!
 //! Retraction discipline (F5, Phase 6 tranche 1): a full
@@ -5247,10 +5248,32 @@ pub fn split_argv(line: &str) -> Result<Vec<String>, String> {
 }
 
 /// Whether a `host_commands` line is an nftables line
-/// (retraction of any nft line is a flush-and-rebuild of
+/// (retraction of any nft line is an atomic rebuild of
 /// the `ip reflexion` table, never a line inversion).
 pub fn is_nft_line(line: &str) -> bool {
     line.split_whitespace().next() == Some("nft")
+}
+
+/// Builds the single-transaction nft script that
+/// replaces the `ip reflexion` table with `lines`
+/// (the resulting plan's nft host-command lines, each
+/// in `nft ...` argv form). The create-if-absent then
+/// delete pair makes the replacement work whether or
+/// not a table already exists, inside the same
+/// transaction as the re-creation, so no intermediate
+/// absent or partial table is ever visible to traffic
+/// (tranche 38 leak window). A line that is not an nft
+/// line fails by name rather than entering the script.
+pub fn nft_rebuild_script(lines: &[String]) -> Result<String, String> {
+    let mut script = String::from("table ip reflexion\ndelete table ip reflexion\n");
+    for line in lines {
+        let rest = line
+            .strip_prefix("nft ")
+            .ok_or_else(|| format!("nft rebuild line is not an nft command: `{line}`"))?;
+        script.push_str(rest.trim());
+        script.push('\n');
+    }
+    Ok(script)
 }
 
 /// Whether a `host_commands` line is a traffic-control
@@ -5288,8 +5311,7 @@ pub fn is_tc_line(line: &str) -> bool {
 /// - route/rule/xfrm add, present: `File exists`;
 ///   del, absent: `No such process` (route), `No such
 ///   file or directory` (xfrm state/policy, rule);
-/// - nft flush/delete of an absent table and tc
-///   teardown of an absent qdisc: `No such file or
+/// - tc teardown of an absent qdisc: `No such file or
 ///   directory`, `... does not exist`, `Cannot find
 ///   specified qdisc ...` (absent ingress, and absent
 ///   clsact probed on iproute2 6.1.0), and
@@ -8095,32 +8117,34 @@ impl RealTarget {
         self.save_forwarding_prior(&record)
     }
 
-    /// Flush-and-rebuilds the `ip reflexion` nft table
-    /// from `lines`: re-applying `nft add rule` would
-    /// duplicate rules, so any nft change rebuilds the
-    /// whole table. An absent table is success (F14
-    /// classification); an empty `lines` leaves no
-    /// table, which is both a full retraction and the
-    /// restore of a previous plan that had none.
+    /// Rebuilds the `ip reflexion` nft table from
+    /// `lines` in one atomic transaction: re-applying
+    /// `nft add rule` would duplicate rules, so any nft
+    /// change rebuilds the whole table, and tranche 38
+    /// measured the old flush, delete, then line-by-line
+    /// re-add sequence leaking deny-target traffic
+    /// untranslated for about 0.2 s per apply while the
+    /// table was absent or incomplete. The whole
+    /// replacement — create-if-absent, delete, then the
+    /// resulting plan's lines — goes to a single
+    /// `nft -f -`, which nftables applies as one
+    /// transaction: traffic sees either the previous
+    /// table or the resulting one, never a partial
+    /// table, and a rejected script leaves the previous
+    /// table untouched (the failure is named, never a
+    /// fail-open). An empty `lines` leaves no table,
+    /// which is both a full retraction and the restore
+    /// of a previous plan that had none.
     fn rebuild_nft(&mut self, lines: &[String]) -> Result<(), String> {
-        for argv in [
-            ["nft", "flush", "table", "ip", "reflexion"],
-            ["nft", "delete", "table", "ip", "reflexion"],
-        ] {
-            let output = self.run(&argv)?;
-            let combined = format!("{}{}", output.stdout, output.stderr);
-            if !output.success && !host_command_idempotent(&argv, &combined) {
-                return Err(format!(
-                    "nft table rebuild failed: {}",
-                    output.stderr.trim()
-                ));
-            }
+        let script = nft_rebuild_script(lines)?;
+        let output = self.runner.run(&["nft", "-f", "-"], Some(&script))?;
+        if output.success {
+            return Ok(());
         }
-        for line in lines {
-            let argv = split_argv(line)?;
-            self.run_host_argv(&argv, line)?;
-        }
-        Ok(())
+        Err(format!(
+            "nft table rebuild failed: {}",
+            vppgen::redact_secrets(output.stderr.trim())
+        ))
     }
 
     /// Host-command convergence for both delta and
@@ -13135,7 +13159,7 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
             inv("sysctl -w net.ipv4.ip_forward=1"),
             v(&["sysctl", "-w", "net.ipv4.ip_forward=0"])
         );
-        // nft lines are the flush-and-rebuild case.
+        // nft lines are the atomic-rebuild case.
         assert_eq!(inv("nft add table ip reflexion"), None);
         // tc lines are the teardown-and-rebuild case
         // (ED-07), likewise without a line inverse.
@@ -13153,7 +13177,7 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
     }
 
     #[test]
-    fn delta_nft_retraction_flushes_and_rebuilds_from_the_resulting_plan() {
+    fn delta_nft_retraction_atomically_rebuilds_from_the_resulting_plan() {
         let dir = tempfile::tempdir().unwrap();
         let runner = SharedRunner::default();
         let mut target = make_target(
@@ -13190,17 +13214,25 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
         target.apply_delta(&apply, &retract, &resulting).unwrap();
         let calls = runner.calls();
         let joined: Vec<String> = calls.iter().map(|(argv, _)| argv.join(" ")).collect();
-        assert!(
-            joined.iter().any(|c| c == "nft delete table ip reflexion"),
-            "{joined:?}"
-        );
-        // The resulting plan's nft lines ran exactly once
-        // (the rebuild), the apply set's nft line was not
-        // run a second time.
+        // The rebuild is one atomic `nft -f -`
+        // transaction (tranche 38 leak window): no
+        // separate flush/delete/add invocations, and the
+        // script carries the delete and the resulting
+        // plan's lines exactly once.
+        let nft_calls: Vec<&(Vec<String>, Option<String>)> = calls
+            .iter()
+            .filter(|(argv, _)| argv.first().map(String::as_str) == Some("nft"))
+            .collect();
+        assert_eq!(nft_calls.len(), 1, "{joined:?}");
+        assert_eq!(nft_calls[0].0.join(" "), "nft -f -");
+        let script = nft_calls[0].1.as_deref().unwrap_or_default();
+        assert!(script.contains("delete table ip reflexion\n"), "{script}");
         assert_eq!(
-            joined.iter().filter(|c| c.contains("nft add rule")).count(),
+            script
+                .matches("add rule ip reflexion forward accept")
+                .count(),
             1,
-            "{joined:?}"
+            "{script}"
         );
         // The non-nft retraction was inverted, the apply
         // line ran.
@@ -15582,7 +15614,7 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
             ..Default::default()
         };
         target.apply_full_replacing(&dpdk, &kernel).unwrap();
-        assert_eq!(runner.calls_matching("nft delete table ip reflexion"), 1);
+        assert_eq!(runner.calls_matching("nft -f -"), 1);
         assert_eq!(runner.calls_matching("tc qdisc del dev p6-wan-a root"), 1);
     }
 
@@ -18694,14 +18726,6 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
             .respond(
                 "ip address del",
                 CmdOutput::failed("Error: ipv4: Address not found."),
-            )
-            .respond(
-                "nft flush",
-                CmdOutput::failed("Error: table ip reflexion does not exist"),
-            )
-            .respond(
-                "nft delete",
-                CmdOutput::failed("Error: No such file or directory"),
             );
         let mut target = make_target(
             dir.path(),
@@ -18770,13 +18794,17 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
 
     #[test]
     fn failed_nft_rebuild_restores_the_previous_table() {
-        // F14: the rebuild drops the table before adding
-        // the resulting lines; a failure part-way
-        // restores the previous table (the tc
-        // discipline) instead of leaving no firewall.
+        // F14 + tranche 38: the rebuild is one atomic
+        // `nft -f -` transaction, so a rejected script
+        // leaves the previous table untouched in the
+        // kernel; the restore re-asserts the previous
+        // table in a second atomic transaction instead
+        // of leaving no firewall.
         let dir = tempfile::tempdir().unwrap();
-        let runner = SharedRunner(Arc::new(Mutex::new(FakeRunner::failing(
-            "nft add rule ip reflexion forward accept",
+        let runner = SharedRunner(Arc::new(Mutex::new(FakeRunner::new().failing_first(
+            "nft -f -",
+            1,
+            "Error: syntax error",
         ))));
         let mut target = make_target(
             dir.path(),
@@ -18804,26 +18832,56 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
             .apply_full_replacing(&resulting, &previous)
             .unwrap_err();
         assert!(err.contains("previous nft table restored"), "{err}");
-        let nft_calls: Vec<String> = runner
+        let nft_calls: Vec<(String, String)> = runner
             .calls()
             .iter()
-            .map(|(argv, _)| argv.join(" "))
-            .filter(|call| call.starts_with("nft "))
+            .filter(|(argv, _)| argv.first().map(String::as_str) == Some("nft"))
+            .map(|(argv, stdin)| (argv.join(" "), stdin.clone().unwrap_or_default()))
             .collect();
-        assert_eq!(
-            nft_calls,
-            [
-                "nft flush table ip reflexion",
-                "nft delete table ip reflexion",
-                "nft add table ip reflexion",
-                "nft add rule ip reflexion forward accept",
-                "nft flush table ip reflexion",
-                "nft delete table ip reflexion",
-                "nft add table ip reflexion",
-                "nft add rule ip reflexion forward drop",
-            ],
+        assert_eq!(nft_calls.len(), 2, "{nft_calls:?}");
+        assert!(nft_calls.iter().all(|(argv, _)| argv == "nft -f -"));
+        assert!(
+            nft_calls[0]
+                .1
+                .contains("add rule ip reflexion forward accept"),
             "{nft_calls:?}"
         );
+        assert!(
+            nft_calls[1]
+                .1
+                .contains("add rule ip reflexion forward drop"),
+            "{nft_calls:?}"
+        );
+    }
+
+    #[test]
+    fn nft_rebuild_script_is_one_atomic_replacement() {
+        // Tranche 38: create-if-absent, delete and the
+        // resulting lines in one script, so the kernel
+        // never exposes an absent or partial table.
+        let script = nft_rebuild_script(&[
+            "nft add table ip reflexion".to_string(),
+            "nft add chain ip reflexion forward { type filter hook forward priority 0 ; }"
+                .to_string(),
+            "nft add rule ip reflexion forward drop".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(
+            script,
+            "table ip reflexion\n\
+             delete table ip reflexion\n\
+             add table ip reflexion\n\
+             add chain ip reflexion forward { type filter hook forward priority 0 ; }\n\
+             add rule ip reflexion forward drop\n"
+        );
+        // Empty lines: atomic removal only.
+        assert_eq!(
+            nft_rebuild_script(&[]).unwrap(),
+            "table ip reflexion\ndelete table ip reflexion\n"
+        );
+        // A non-nft line fails by name, never enters
+        // the script.
+        assert!(nft_rebuild_script(&["ip route add default dev eth0".to_string()]).is_err());
     }
 
     #[test]
