@@ -3560,6 +3560,22 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Security
 
+- **Cradle fail-closed guard** (findings F76-F78,
+  maintainer decision 2026-12-27): a cradle apply whose
+  desired set carries firewall deny (including the
+  inbound deny-all tail), LAN-NAT 1:1 or port-forward,
+  a tunnel (none/psk) or IKEv2 (PSK or certificate) is
+  refused by name, each shape listed, instead of
+  forwarding plaintext or untranslated traffic.
+  Masquerade alone (including the `wanNatEnabled`
+  default) still applies with its disclosed-and-watched
+  note and refuses only alongside a guarded shape;
+  outbound permit-only rules, empty shapes, `remove-*`
+  retraction, DIA/IPv6/multilink/bridge shapes and
+  every other data plane are unaffected. Live
+  re-verification and the bridge-punt probe are
+  tranche 36.
+
 - **Production token-secret provisioning** (backend, OP-06): the
   backend refuses to start when `USER_SECRET_KEY` /
   `DEVICE_SECRET_KEY` (or a rotation slot) is explicitly

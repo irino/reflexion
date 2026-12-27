@@ -1071,7 +1071,7 @@ a disclosed limitation, not kernel parity. The same tranche measured
 cradle firewall deny, LAN-NAT and masquerade rendering into host
 nftables that cradle eBPF forwarding bypasses (F76), tunnel traffic
 egressing in plaintext (F77) and IKEv2 never egressing the WAN (F78).
-Maintainer decision 2026-12-27 (recommended form, no exceptions): the F76-F78 fail-open shapes get named fail-closed refusal -- firewall deny, LAN-NAT (1:1 and port-forward), tunnel and IKEv2 (PSK and certificate) immediate; masquerade alone is disclosed and watched until the bridge-punt probe; the bridge punt is the mainline fix and a failed probe formalises the restriction; cradle stays a required variant; the upstream report is draft-only (separate owner); F79 stays in the disclosed-acceptance frame. Live re-verification is tranche 36 after push.
+Maintainer decision 2026-12-27 (recommended form, no exceptions): the F76-F78 fail-open shapes get named fail-closed refusal -- firewall deny, LAN-NAT (1:1 and port-forward), tunnel and IKEv2 (PSK and certificate) immediate; masquerade alone is disclosed and watched until the bridge-punt probe; the bridge punt is the mainline fix and a failed probe formalises the restriction; cradle stays a required variant; the upstream report is draft-only (separate owner); F79 stays in the disclosed-acceptance frame. Live re-verification is tranche 36 after push. The refusal is implemented in the agent: the apply error names every guarded shape in the desired set.
 
 ## 5. Operational notes
 

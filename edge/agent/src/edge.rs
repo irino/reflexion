@@ -11395,6 +11395,106 @@ pub fn translate_with_options(
 /// list/configuration disagreement before applying.
 /// Ignored on every data plane but
 /// `VppDpdkAfPacketWan`.
+/// The fail-closed shape scan for the cradle data plane
+/// (F76-F78, maintainer decision 2026-12-27): shapes
+/// tranche 35 measured fail-open on cradle -- firewall
+/// deny (including the inbound deny-all tail), LAN-NAT
+/// 1:1 and port-forward, tunnels and IKEv2 -- are named
+/// here so the apply is refused instead of silently
+/// forwarding plaintext or untranslated traffic. The
+/// scan judges the *desired* request set only:
+/// `remove-*` verbs, empty rule sets and retraction to
+/// an empty shape pass, so teardown and plane switches
+/// away from cradle never wedge; other data planes are
+/// unaffected. Masquerade alone (including the
+/// `wanNatEnabled` default) is deliberately absent: it
+/// stays disclosed-and-watched until the bridge-punt
+/// probe, and only refuses when it coexists with a
+/// shape named here. Outbound permit-only firewall
+/// rules also pass (the original's outbound default is
+/// allow; the plan note discloses non-enforcement).
+fn cradle_fail_closed_shapes(requests: &[Value]) -> Vec<String> {
+    let mut shapes = Vec::new();
+    for request in requests {
+        let verb = request.get("message").and_then(Value::as_str).unwrap_or("");
+        let params = request.get("params").cloned().unwrap_or(Value::Null);
+        match verb {
+            "add-tunnel" | "modify-tunnel" => {
+                let mode = params
+                    .get("encryption-mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                let id = params
+                    .get("tunnel-id")
+                    .map(|value| match value {
+                        Value::String(text) => text.clone(),
+                        other => other.to_string(),
+                    })
+                    .unwrap_or_else(|| "?".to_string());
+                if mode == "ikev2" {
+                    shapes.push(format!(
+                        "IKEv2 tunnel {id} (encryption-mode ikev2, PSK and certificate forms; F78)"
+                    ));
+                } else {
+                    shapes.push(format!("tunnel {id} (encryption-mode {mode}; F77)"));
+                }
+            }
+            "add-lan-nat-policy" => {
+                if let Some(rules) = params.get("nat44-1to1").and_then(Value::as_array) {
+                    if !rules.is_empty() {
+                        shapes.push(format!("LAN-NAT 1:1 policy ({} rule(s); F76)", rules.len()));
+                    }
+                }
+            }
+            "add-firewall-policy" => {
+                if let Some(rules) = params
+                    .get("outbound")
+                    .and_then(|outbound| outbound.get("rules"))
+                    .and_then(Value::as_array)
+                {
+                    for rule in rules {
+                        let permit = rule
+                            .get("action")
+                            .and_then(|action| action.get("permit"))
+                            .and_then(bool_value);
+                        if permit != Some(true) {
+                            let id = rule.get("id").and_then(Value::as_str).unwrap_or("?");
+                            shapes.push(format!("firewall deny rule {id} (outbound; F76)"));
+                        }
+                    }
+                }
+                if let Some(inbound) = params.get("inbound").and_then(Value::as_object) {
+                    let mut groups: Vec<&String> = inbound.keys().collect();
+                    groups.sort();
+                    for group in groups {
+                        let rules = inbound[group]
+                            .get("rules")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        for rule in &rules {
+                            let id = rule.get("id").and_then(Value::as_str).unwrap_or("?");
+                            match group.as_str() {
+                                "portForward" => shapes.push(format!(
+                                    "LAN-NAT port-forward rule {id} (F76)"
+                                )),
+                                "nat1to1" => {
+                                    shapes.push(format!("LAN-NAT 1:1 rule {id} (F76)"))
+                                }
+                                _ => shapes.push(format!(
+                                    "firewall inbound rule {id} (group {group}, inbound deny-all; F76)"
+                                )),
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    shapes
+}
+
 pub fn translate_with_physical_names(
     requests: &[Value],
     names: &HashMap<String, String>,
@@ -11402,6 +11502,15 @@ pub fn translate_with_physical_names(
     plane: ControlPlane,
     dataplane: DataPlane,
 ) -> Result<EdgePlan, EdgeError> {
+    if dataplane == DataPlane::Cradle {
+        let shapes = cradle_fail_closed_shapes(requests);
+        if !shapes.is_empty() {
+            return Err(EdgeError::Invalid(format!(
+                "cradle data plane: fail-closed refusal (F76-F78, maintainer decision 2026-12-27): {} -- measured fail-open on cradle in tranche 35 (plaintext/untranslated egress, deny traffic passed, IKE never egressed); remove the shape or select another data plane. Masquerade alone remains disclosed-and-watched and does not refuse",
+                shapes.join("; ")
+            )));
+        }
+    }
     let mut translator = Translator::with_options(plane, dataplane);
     translator.af_packet_physical = physical_names.clone();
     // Pre-pass: the configured per-interface RX
@@ -12120,7 +12229,7 @@ mod tests {
     }
 
     #[test]
-    fn cradle_dataplane_renders_an_ikev2_certificate_tunnel_as_swanctl() {
+    fn ikev2_certificate_tunnel_renders_as_swanctl_and_cradle_refuses() {
         // The responder-side shape: certificate only, no
         // proposals or lifetimes in the request.
         let tunnel = ikev2_kernel_tunnel(json!({
@@ -12133,13 +12242,21 @@ mod tests {
                 "-----END CERTIFICATE-----\n"
             ]
         }));
-        let plan = translate_with_options(
-            &[tunnel],
+        // F78: cradle refuses the IKEv2 shape by name;
+        // the kernel plane renders the swanctl form.
+        let err = translate_with_options(
+            std::slice::from_ref(&tunnel),
             &names(),
             ControlPlane::ZebraRs,
             DataPlane::Cradle,
         )
-        .unwrap();
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("IKEv2 tunnel"), "{err}");
+        assert!(err.contains("F78"), "{err}");
+        let plan =
+            translate_with_options(&[tunnel], &names(), ControlPlane::Frr, DataPlane::Kernel)
+                .unwrap();
         // The remote certificate rides the plan as a
         // host file under strongSwan's certificate
         // directory, fragments joined.
@@ -12193,7 +12310,7 @@ mod tests {
         assert!(plan
             .notes
             .iter()
-            .any(|note| note.contains("ESP would be processed by the kernel xfrm stack")));
+            .any(|note| note.contains("GRE protected by strongSwan IKEv2")));
     }
 
     #[test]
@@ -15437,11 +15554,10 @@ mod tests {
     }
 
     #[test]
-    fn unencrypted_tunnel_on_cradle_is_kernel_carried_with_a_disclosure() {
-        // ED-08: cradle has no routed-tunnel form, so the
-        // unencrypted tunnel stays the kernel VXLAN
-        // device — with the cradle-specific disclosure
-        // that the eBPF pipeline does not forward it.
+    fn unencrypted_tunnel_on_cradle_is_refused_fail_closed() {
+        // F77: cradle has no routed-tunnel form and the
+        // kernel VXLAN hybrid measured fail-open in
+        // tranche 35, so the shape is refused by name.
         let requests = vec![
             json!({"entity": "agent", "message": "add-tunnel", "params": {
                 "tunnel-id": 1, "encryption-mode": "none",
@@ -15450,25 +15566,18 @@ mod tests {
                     "mtu": 1500, "routing": "ospf"}
             }}),
         ];
-        let plan = translate_with_options(
+        let err = translate_with_options(
             &requests,
             &names(),
             ControlPlane::ZebraRs,
             DataPlane::Cradle,
         )
-        .unwrap();
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("fail-closed refusal"), "{err}");
         assert!(
-            plan.host_commands.iter().any(|line| line
-                == "ip link add fwvx1 type vxlan id 1 local 203.0.113.2 remote 198.51.100.2 dstport 4789"),
-            "{:?}",
-            plan.host_commands
-        );
-        assert!(
-            plan.notes.iter().any(|note| note.contains(
-                "cradle data plane: the tunnel is carried by the kernel VXLAN device fwvx1"
-            )),
-            "{:?}",
-            plan.notes
+            err.contains("tunnel 1 (encryption-mode none; F77)"),
+            "{err}"
         );
         // The kernel plane carries no cradle disclosure.
         let plan =
@@ -15485,18 +15594,23 @@ mod tests {
     }
 
     #[test]
-    fn psk_tunnel_on_cradle_discloses_the_kernel_esp_fallback() {
-        // ED-08: cradle has no ESP form; the PSK tunnel's
-        // ESP stays in the kernel xfrm stack and the GRE
-        // device is kernel-carried.
+    fn psk_tunnel_on_cradle_is_refused_fail_closed() {
+        // F77/F78 family: the PSK tunnel shape is
+        // refused on cradle by name; the kernel plane
+        // still renders the xfrm form.
         let requests = vec![psk_tunnel()];
-        let plan = translate_with_options(
+        let err = translate_with_options(
             &requests,
             &names(),
             ControlPlane::ZebraRs,
             DataPlane::Cradle,
         )
-        .unwrap();
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("tunnel 3 (encryption-mode psk; F77)"), "{err}");
+        let plan =
+            translate_with_options(&requests, &names(), ControlPlane::Frr, DataPlane::Kernel)
+                .unwrap();
         assert!(
             plan.host_commands
                 .iter()
@@ -15504,16 +15618,10 @@ mod tests {
             "{:?}",
             plan.host_commands
         );
-        assert!(
-            plan.notes.iter().any(|note| note
-                .contains("cradle data plane: ESP would be processed by the kernel xfrm stack")),
-            "{:?}",
-            plan.notes
-        );
     }
 
     #[test]
-    fn firewall_policy_on_cradle_discloses_the_nftables_fallback() {
+    fn firewall_deny_on_cradle_is_refused_fail_closed() {
         // ED-08/F76: the firewall policy renders into
         // the host nftables table on cradle but is not
         // enforced for eBPF-forwarded traffic — the
@@ -15539,22 +15647,13 @@ mod tests {
                 }]}
             }}),
         ];
-        let plan =
+        let err =
             translate_with_options(&requests, &names, ControlPlane::ZebraRs, DataPlane::Cradle)
-                .unwrap();
+                .unwrap_err()
+                .to_string();
         assert!(
-            plan.host_commands
-                .iter()
-                .any(|line| line.starts_with("nft add rule ip reflexion")),
-            "{:?}",
-            plan.host_commands
-        );
-        assert!(
-            plan.notes.iter().any(|note| note.contains(
-                "cradle data plane: the policy's 1 rule(s) are rendered into the host nftables table but are NOT enforced"
-            )),
-            "{:?}",
-            plan.notes
+            err.contains("firewall deny rule r1 (outbound; F76)"),
+            "{err}"
         );
         // The kernel plane carries no cradle disclosure.
         let plan = translate_with_options(&requests, &names, ControlPlane::Frr, DataPlane::Kernel)
@@ -15570,7 +15669,7 @@ mod tests {
     }
 
     #[test]
-    fn lan_nat_policy_on_cradle_discloses_the_nftables_fallback() {
+    fn lan_nat_policy_on_cradle_is_refused_fail_closed() {
         // ED-08/F76: cradle's NAT is not used; the 1:1
         // rules render into the host nftables table but
         // are not enforced for eBPF-forwarded traffic,
@@ -15588,9 +15687,14 @@ mod tests {
                 }]
             }}),
         ];
-        let plan =
+        let err =
             translate_with_options(&requests, &names, ControlPlane::ZebraRs, DataPlane::Cradle)
-                .unwrap();
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("LAN-NAT 1:1 policy (1 rule(s); F76)"), "{err}");
+        // The kernel plane still renders the same shape.
+        let plan = translate_with_options(&requests, &names, ControlPlane::Frr, DataPlane::Kernel)
+            .unwrap();
         assert!(
             plan.host_commands
                 .iter()
@@ -15598,13 +15702,192 @@ mod tests {
             "{:?}",
             plan.host_commands
         );
+    }
+
+    #[test]
+    fn cradle_fail_closed_guard_matrix() {
+        // F76-F78 guard (maintainer decision
+        // 2026-12-27): every fail-open shape refuses by
+        // name on cradle, alone and combined with the
+        // masquerade DIA shape; masquerade alone,
+        // permit-only firewall, empty shapes, remove
+        // verbs and the proven DIA/IPv6/multilink/bridge
+        // surfaces pass; other planes are unaffected.
+        let names = HashMap::from([
+            ("pci:0000:00:08.0".to_string(), "eth0".to_string()),
+            ("pci:0000:00:09.0".to_string(), "eth1".to_string()),
+        ]);
+        let dia = vec![
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": "pci:0000:00:08.0", "deviceType": "dpdk", "type": "WAN",
+                "dhcp": "no", "addr": "203.0.113.2/30", "addr6": "fd00:a::1/64",
+                "gateway": "203.0.113.1", "gateway6": "fd00:a::2"
+            }}),
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": "pci:0000:00:09.0", "deviceType": "dpdk", "type": "LAN",
+                "dhcp": "no", "addr": "192.168.1.1/24", "addr6": "fd00:50::1/64"
+            }}),
+        ];
+        let cradle = |requests: &[Value]| {
+            translate_with_options(requests, &names, ControlPlane::ZebraRs, DataPlane::Cradle)
+        };
+        // Masquerade alone (wanNatEnabled default) passes
+        // with the disclosed-and-watched note.
+        let plan = cradle(&dia).unwrap();
         assert!(
-            plan.notes.iter().any(|note| note.contains(
-                "cradle data plane: the 1 1:1 rule(s) are rendered into the host nftables table but are NOT enforced"
-            )),
+            plan.notes
+                .iter()
+                .any(|note| note.contains("disclosed-and-watched")),
             "{:?}",
             plan.notes
         );
+        // Bridge and multilink proven surfaces pass.
+        let mut bridge = dia.clone();
+        bridge.push(json!({"entity": "agent", "message": "add-switch",
+                   "params": {"addr": "192.168.1.1/24"}}));
+        cradle(&bridge).unwrap();
+        let mut ml = dia.clone();
+        ml.push(json!({"entity": "agent", "message": "add-multilink-policy", "params": {
+            "id": "mlp1", "rules": [{
+                "id": "mlr1", "priority": 10,
+                "classification": {"prefix": {"ip": "10.50.0.0/16", "ports": "", "protocols": []}},
+                "apply-on-wan-rx": false, "override-default-route": true,
+                "action": {"links": ["label-a"], "fallback": "by-destination", "order": "priority"}
+            }]
+        }}));
+        cradle(&ml).unwrap();
+        // Permit-only outbound firewall passes, disclosed.
+        let mut permit = dia.clone();
+        permit.push(
+            json!({"entity": "agent", "message": "add-firewall-policy", "params": {
+                "id": "p1", "outbound": {"rules": [{
+                    "id": "r1", "classification": {},
+                    "action": {"permit": true}
+                }]}
+            }}),
+        );
+        let plan = cradle(&permit).unwrap();
+        assert!(
+            plan.notes.iter().any(|note| note.contains("NOT enforced")),
+            "{:?}",
+            plan.notes
+        );
+        // Empty shapes and remove verbs pass (retraction).
+        for empty in [
+            json!({"entity": "agent", "message": "add-lan-nat-policy",
+                   "params": {"nat44-1to1": []}}),
+            json!({"entity": "agent", "message": "add-firewall-policy",
+                   "params": {"id": "p1", "outbound": {"rules": []}, "inbound": {}}}),
+            json!({"entity": "agent", "message": "remove-tunnel",
+                   "params": {"tunnel-id": 1}}),
+            json!({"entity": "agent", "message": "remove-firewall-policy",
+                   "params": {"id": "p1"}}),
+            json!({"entity": "agent", "message": "remove-lan-nat-policy",
+                   "params": {"id": "p1"}}),
+        ] {
+            let mut set = dia.clone();
+            set.push(empty);
+            cradle(&set).unwrap();
+        }
+        cradle(&[]).unwrap();
+        // Each fail-open shape refuses by name, alone and
+        // combined with the masquerade DIA shape; the
+        // kernel plane accepts the same set.
+        let shapes: Vec<(Value, &str)> = vec![
+            (
+                json!({"entity": "agent", "message": "add-firewall-policy", "params": {
+                    "id": "p1", "outbound": {"rules": [{
+                        "id": "deny1", "classification": {},
+                        "action": {"permit": false}
+                    }]}
+                }}),
+                "firewall deny rule deny1",
+            ),
+            (
+                json!({"entity": "agent", "message": "add-firewall-policy", "params": {
+                    "id": "p1", "inbound": {"edgeAccess": {"rules": [{
+                        "id": "in1", "classification": {},
+                        "action": {"permit": true}
+                    }]}}
+                }}),
+                "firewall inbound rule in1",
+            ),
+            (
+                json!({"entity": "agent", "message": "add-firewall-policy", "params": {
+                    "id": "p1", "inbound": {"portForward": {"rules": [{
+                        "id": "pf1", "classification": {}, "action": {}
+                    }]}}
+                }}),
+                "LAN-NAT port-forward rule pf1",
+            ),
+            (
+                json!({"entity": "agent", "message": "add-firewall-policy", "params": {
+                    "id": "p1", "inbound": {"nat1to1": {"rules": [{
+                        "id": "nat1", "classification": {}, "action": {}
+                    }]}}
+                }}),
+                "LAN-NAT 1:1 rule nat1",
+            ),
+            (
+                json!({"entity": "agent", "message": "add-lan-nat-policy", "params": {
+                    "nat44-1to1": [{"source": {
+                        "interface": "pci:0000:00:09.0",
+                        "match": "192.168.1.10/32", "action": "203.0.113.10/32"
+                    }}]
+                }}),
+                "LAN-NAT 1:1 policy (1 rule(s); F76)",
+            ),
+            (
+                json!({"entity": "agent", "message": "add-tunnel", "params": {
+                    "tunnel-id": 7, "encryption-mode": "none",
+                    "src": "203.0.113.2", "dst": "198.51.100.2",
+                    "loopback-iface": {"addr": "10.100.0.2/31",
+                        "mac": "02:00:27:fd:00:02", "mtu": 1500, "routing": "ospf"}
+                }}),
+                "tunnel 7 (encryption-mode none; F77)",
+            ),
+            (
+                json!({"entity": "agent", "message": "modify-tunnel", "params": {
+                    "tunnel-id": 8, "encryption-mode": "ikev2",
+                    "src": "203.0.113.2", "dst": "198.51.100.2",
+                    "ikev2": {"psk": "not-a-real-secret"},
+                    "loopback-iface": {"addr": "10.100.0.4/31",
+                        "mac": "02:00:27:fd:00:04", "mtu": 1500, "routing": "ospf"}
+                }}),
+                "IKEv2 tunnel 8",
+            ),
+        ];
+        for (shape, needle) in shapes {
+            let mut set = dia.clone();
+            set.push(shape);
+            let err = cradle(&set).unwrap_err().to_string();
+            assert!(err.contains("fail-closed refusal"), "{err}");
+            assert!(err.contains(needle), "{err} lacks {needle}");
+            assert!(
+                !err.contains("not-a-real-secret"),
+                "guard error must not carry secrets: {err}"
+            );
+        }
+        // Combined shapes are all named in one refusal.
+        let mut set = dia.clone();
+        set.push(
+            json!({"entity": "agent", "message": "add-firewall-policy", "params": {
+                "id": "p1", "outbound": {"rules": [{
+                    "id": "deny1", "classification": {}, "action": {"permit": "false"}
+                }]}
+            }}),
+        );
+        set.push(
+            json!({"entity": "agent", "message": "add-tunnel", "params": {
+                "tunnel-id": 9, "encryption-mode": "psk",
+                "src": "203.0.113.2", "dst": "198.51.100.2",
+                "loopback-iface": {"addr": "10.100.0.6/31",
+                    "mac": "02:00:27:fd:00:06", "mtu": 1500, "routing": "ospf"}
+            }}),
+        );
+        let err = cradle(&set).unwrap_err().to_string();
+        assert!(err.contains("firewall deny rule deny1"), "{err}");
+        assert!(err.contains("tunnel 9 (encryption-mode psk; F77)"), "{err}");
     }
 
     #[test]
@@ -16749,21 +17032,17 @@ mod tests {
             "{:?}",
             plan.notes
         );
-        // Cradle: same nftables rendering, disclosed.
-        let plan = translate_with_options(
+        // Cradle: refused fail-closed (F76); the saved
+        // shape itself stays plane-shared.
+        let err = translate_with_options(
             &requests,
             &names(),
             ControlPlane::ZebraRs,
             DataPlane::Cradle,
         )
-        .unwrap();
-        assert!(plan.host_commands.contains(
-            &"nft add rule ip reflexion prerouting ip daddr 10.10.1.10/32 dnat to 192.168.50.10/32"
-                .to_string()
-        ), "{:?}", plan.host_commands);
-        assert!(plan.notes.iter().any(|note| note.contains(
-            "cradle data plane: the 1 1:1 rule(s) are rendered into the host nftables table but are NOT enforced"
-        )));
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("LAN-NAT 1:1 policy (1 rule(s); F76)"), "{err}");
         // VPP: the plugin line and the F27 advertisement,
         // no destination line.
         let plan = translate(&requests, &names()).unwrap();

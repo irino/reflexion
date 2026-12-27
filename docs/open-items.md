@@ -3605,6 +3605,10 @@ closes, count stays 21 parents.
   absence is recorded, not counted as disclosure. A6 member/transit IPv4
   0/5 and the B4/B7 lab-side losses carry no finding number (mechanism
   unproven / lab artifact).
+  Guard status: the named fail-closed refusal and the F81 notes wiring
+  are implemented in code (patches 220-221); live re-verification and
+  the bridge-punt probe are tranche 36, after push. F76-F78 stay open
+  until a bridge fix passes live or the restriction is formalised.
 - Carrier-down failover implemented in code
   (patches 172-173, maintainer decision 2026-12-23
   option (a), the host-carrier feed): the agent

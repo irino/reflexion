@@ -1962,6 +1962,89 @@ mod tests {
     }
 
     #[test]
+    fn cradle_fail_closed_guard_never_wedges_retraction_or_plane_switch() {
+        // F76-F78 guard at the sync layer: a refused
+        // desired set leaves the applied state intact,
+        // the same DIA set re-applies as a noop,
+        // retract-to-empty and re-apply converge, and a
+        // tunnel shape applied on the kernel plane can
+        // be retracted after switching to cradle (the
+        // guard judges the desired set, not the old
+        // plan).
+        let dir = tempfile::tempdir().unwrap();
+        let dia = vec![
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": "pci:1", "deviceType": "dpdk", "type": "WAN",
+                "dhcp": "no", "addr": "203.0.113.2/30", "addr6": "",
+                "gateway": "203.0.113.1"
+            }}),
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": "pci:2", "deviceType": "dpdk", "type": "LAN",
+                "dhcp": "no", "addr": "192.168.1.1/24", "addr6": ""
+            }}),
+        ];
+        let tunnel = json!({"entity": "agent", "message": "add-tunnel", "params": {
+            "tunnel-id": 1, "encryption-mode": "none",
+            "src": "203.0.113.2", "dst": "198.51.100.2",
+            "loopback-iface": {"addr": "10.100.0.2/31",
+                "mac": "02:00:27:fd:00:02", "mtu": 1500, "routing": "ospf"}
+        }});
+        let cradle_engine = || {
+            SyncEngine::with_options_and_target(
+                dir.path(),
+                ControlPlane::ZebraRs,
+                DataPlane::Cradle,
+                Box::new(MockTarget::default()),
+            )
+            .unwrap()
+        };
+        let engine = cradle_engine();
+        let report = engine.sync(&dia, false).unwrap();
+        assert_eq!(report.mode, SyncMode::Full);
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|note| note.contains("disclosed-and-watched")),
+            "{:?}",
+            report.notes
+        );
+        // Identical desired state re-applies as noop.
+        assert_eq!(engine.sync(&dia, false).unwrap().mode, SyncMode::Noop);
+        // Adding a tunnel shape refuses by name and the
+        // applied state is untouched.
+        let mut with_tunnel = dia.clone();
+        with_tunnel.push(tunnel.clone());
+        let err = engine.sync(&with_tunnel, false).unwrap_err();
+        assert!(err.contains("fail-closed refusal"), "{err}");
+        assert!(err.contains("tunnel 1"), "{err}");
+        let applied = engine.applier().applied_state().unwrap().unwrap();
+        assert_eq!(applied.requests, dia);
+        assert!(!applied.failed);
+        // Retract to empty, then re-apply the DIA set.
+        engine.sync(&[], false).unwrap();
+        engine.sync(&dia, false).unwrap();
+        // Plane switch: the tunnel shape applies on the
+        // kernel plane over the same state directory,
+        // then cradle refuses to keep it but accepts
+        // the retraction.
+        let kernel = SyncEngine::with_options_and_target(
+            dir.path(),
+            ControlPlane::Frr,
+            DataPlane::Kernel,
+            Box::new(MockTarget::default()),
+        )
+        .unwrap();
+        kernel.sync(&with_tunnel, false).unwrap();
+        let engine = cradle_engine();
+        let err = engine.sync(&with_tunnel, false).unwrap_err();
+        assert!(err.contains("fail-closed refusal"), "{err}");
+        engine.sync(&dia, false).unwrap();
+        engine.sync(&[], false).unwrap();
+        engine.sync(&dia, false).unwrap();
+    }
+
+    #[test]
     fn runtime_reconvergence_bypasses_the_noop_diff() {
         // F61: an overlay-only change leaves the
         // request set identical, so a plain resync is a

@@ -3312,6 +3312,16 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Security
 
+- **cradle fail-closedガード**（F76〜F78、本人決定2026-12-27）：
+  desired集合にfirewall deny（inbound deny-all含む）／LAN-NAT 1:1・
+  port-forward／tunnel（none・psk）／IKEv2（PSK・証明書）を含む
+  cradle applyは、平文・未変換転送の代わりに形状を列挙して名指し
+  拒否します。masquerade単独（`wanNatEnabled`既定含む）は開示＋
+  様子見note付きで適用され、ガード対象と同居した場合のみ拒否
+  されます。outbound permitのみ・空形状・`remove-*`撤回・
+  DIA／IPv6／multilink／bridge形状・他プレーンは影響を受けません。
+  実機再検証と橋渡しpuntプローブは第36弾です。
+
 - **本番トークン秘密鍵の供給**（backend、OP-06）：backend は
   `USER_SECRET_KEY` / `DEVICE_SECRET_KEY`（またはローテーション
   スロット）が公開の開発用プレースホルダに明示設定されていると
