@@ -100,6 +100,22 @@ vnet_feature_init! {
     arc_name: "ip4-unicast",
     node: FwabfNode,
     runs_before: ["ip4-lookup"],
+    // F86: a steered packet leaves the arc by DPO
+    // imposition, so every input-side feature that must
+    // see it (firewall ACL, QoS classify/mark, LAN-NAT,
+    // local-control, NAT out2in) is pinned ahead of
+    // fwabf. Unpinned, fwabf sat ahead of nat-pre-in2out
+    // and steered egress left untranslated (tranche 39);
+    // general NAT now translates at output instead, and
+    // this pin covers the remaining input features.
+    runs_after: [
+        "acl-plugin-in-ip4-fa",
+        "ip4-policer-classify",
+        "reflexion-dscp-mark",
+        "reflexion-lannat",
+        "reflexion-local-control",
+        "nat-pre-out2in",
+    ],
 }
 
 // The IPv6 extension's registration: the same node on the

@@ -266,6 +266,22 @@ pub fn nat44_interface_feature_body(is_add: bool, flags: u8, sw_if_index: u32) -
     body.0
 }
 
+/// The body of `nat44_ed_add_del_output_interface`:
+/// `{bool is_add, vl_api_interface_index_t
+/// sw_if_index}` — postrouting (output-feature) in2out
+/// translation on the egress interface (F86: input-side
+/// in2out is bypassed by multilink steering's DPO
+/// imposition, so steered egress left untranslated;
+/// output translation runs after the steering decision
+/// and selects the egress WAN's pool address, matching
+/// the kernel/cradle nft postrouting form).
+pub fn nat44_output_interface_body(is_add: bool, sw_if_index: u32) -> Vec<u8> {
+    let mut body = BeWriter::default();
+    body.u8(is_add as u8);
+    body.u32(sw_if_index);
+    body.0
+}
+
 /// The body of `nat44_add_del_interface_addr`:
 /// `{bool is_add, vl_api_interface_index_t sw_if_index,
 /// vl_api_nat_config_flags_t flags}` — the interface's

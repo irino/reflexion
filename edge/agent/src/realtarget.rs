@@ -881,6 +881,16 @@ pub trait VppApiOps: Send {
     fn nat44_static_mapping_delete(&mut self, _mapping: &Nat44Mapping) -> Result<(), String> {
         Ok(())
     }
+    /// Enables postrouting NAT44 translation on the
+    /// egress interface (F86 output feature).
+    fn nat44_output_interface(&mut self, _interface: &str) -> Result<(), String> {
+        Ok(())
+    }
+    /// Removes postrouting NAT44 translation (already
+    /// absent is success).
+    fn nat44_output_interface_delete(&mut self, _interface: &str) -> Result<(), String> {
+        Ok(())
+    }
     /// Adds the interface's own address to the NAT44
     /// pool (general outbound NAT, F4).
     fn nat44_interface_address(&mut self, _interface: &str) -> Result<(), String> {
@@ -1812,6 +1822,25 @@ impl ProdVppApiOps {
         )
     }
 
+    fn nat44_output(&mut self, interface: &str, is_add: bool) -> Result<(), String> {
+        self.reassert_nat44_enabled()?;
+        let sw_if_index = match self.if_index(interface) {
+            Ok(index) => index,
+            Err(_) if !is_add => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        let body = vppgen::nat44_output_interface_body(is_add, sw_if_index);
+        self.call_checked(
+            "nat44_ed_add_del_output_interface",
+            if is_add {
+                CallIntent::Add
+            } else {
+                CallIntent::Delete
+            },
+            &body,
+        )
+    }
+
     fn nat44_interface_addr(&mut self, interface: &str, is_add: bool) -> Result<(), String> {
         self.reassert_nat44_enabled()?;
         let sw_if_index = match self.if_index(interface) {
@@ -2050,6 +2079,14 @@ impl VppApiOps for ProdVppApiOps {
 
     fn nat44_interface_feature_delete(&mut self, feature: &Nat44Feature) -> Result<(), String> {
         self.nat44_feature(feature, false)
+    }
+
+    fn nat44_output_interface(&mut self, interface: &str) -> Result<(), String> {
+        self.nat44_output(interface, true)
+    }
+
+    fn nat44_output_interface_delete(&mut self, interface: &str) -> Result<(), String> {
+        self.nat44_output(interface, false)
     }
 
     fn nat44_static_mapping(&mut self, mapping: &Nat44Mapping) -> Result<(), String> {
@@ -3132,6 +3169,12 @@ impl VppApiOps for FakeVppApiOps {
         ))
     }
 
+    fn nat44_output_interface(&mut self, interface: &str) -> Result<(), String> {
+        self.record(format!("nat44_output_interface {interface}"))
+    }
+    fn nat44_output_interface_delete(&mut self, interface: &str) -> Result<(), String> {
+        self.record(format!("nat44_output_interface_delete {interface}"))
+    }
     fn nat44_interface_address(&mut self, interface: &str) -> Result<(), String> {
         self.record(format!("nat44_interface_address {interface}"))
     }
@@ -4009,6 +4052,7 @@ enum ApiOp {
     NatFeature(Nat44Feature),
     NatMapping(Nat44Mapping),
     NatInterfaceAddress(String),
+    NatOutputInterface(String),
     NatIdentity(Nat44Identity),
     Ikev2(Ikev2Op),
     Vrrp(VrrpVr),
@@ -4069,6 +4113,9 @@ fn parse_api_line(line: &str) -> Result<ApiOp, String> {
         }
         ["nat44", "interface", "address", interface] => {
             Ok(ApiOp::NatInterfaceAddress(interface.to_string()))
+        }
+        ["nat44", "output-interface", interface] => {
+            Ok(ApiOp::NatOutputInterface(interface.to_string()))
         }
         ["nat44", "identity-mapping", "address", address] => {
             // Validate here so a malformed mapped
@@ -6986,6 +7033,9 @@ impl RealTarget {
                 ApiOp::NatInterfaceAddress(interface) => {
                     self.vpp.nat44_interface_address(&interface)?
                 }
+                ApiOp::NatOutputInterface(interface) => {
+                    self.vpp.nat44_output_interface(&interface)?
+                }
                 ApiOp::Ikev2(op) => {
                     let added = match &op {
                         Ikev2Op::AddProfile(name) => Some(name.clone()),
@@ -7142,6 +7192,9 @@ impl RealTarget {
                 }
                 Ok(ApiOp::NatInterfaceAddress(interface)) => {
                     self.vpp.nat44_interface_address_delete(&interface)
+                }
+                Ok(ApiOp::NatOutputInterface(interface)) => {
+                    self.vpp.nat44_output_interface_delete(&interface)
                 }
                 // Any retracted ikev2 line naming a
                 // profile the resulting plan no longer
