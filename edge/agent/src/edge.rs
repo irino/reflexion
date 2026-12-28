@@ -7280,7 +7280,7 @@ impl Translator {
             }
         }
         self.notes.push(format!(
-            "add-switch {addr}: cradle data plane: bridge domain {name} is declared in the zebra-rs config and its member ports are enslaved there (forwarding in the eBPF engine); the bridge device and its address are host commands and the SVI addresses are also rendered into the zebra-rs document (F74: absent from zebra-rs's view, the SVI had no datapath local entry and SVI unicast/ARP never reached kernel local delivery; the document form is config-acceptance-probed against the pinned zebra-rs, datapath delivery live-unproven, so both owners stay until a live tranche proves the document address alone)"
+            "add-switch {addr}: cradle data plane: bridge domain {name} is declared in the zebra-rs config and its member ports are enslaved there with cradle eBPF explicitly disabled on the members (F84: member L2/transit runs through the punt into kernel-bridge forwarding; a member that also attaches cradle_tc blackholes IPv4); the bridge device and its address are host commands and the SVI addresses are also rendered into the zebra-rs document (F74: absent from zebra-rs's view, the SVI had no datapath local entry and SVI unicast/ARP never reached kernel local delivery; the document form is config-acceptance-probed against the pinned zebra-rs, datapath delivery live-unproven, so both owners stay until a live tranche proves the document address alone)"
         ));
         self.switches.push(Switch {
             addr: addr.to_string(),
@@ -9348,14 +9348,40 @@ impl Translator {
                     system_config.push("interface:".to_string());
                     for (dev_id, name) in ports {
                         system_config.push(format!("- if-name: {name}"));
-                        if let Some(bridge) = membership.get(dev_id) {
+                        // F84: a bridge member is enslaved
+                        // to the kernel bridge and must not
+                        // also be a cradle eBPF port. The
+                        // document previously rendered both
+                        // the bridge leaf and ebpf enabled,
+                        // and which one zebra-rs honoured
+                        // depended on transition history:
+                        // entering the bridge from an
+                        // unassigned (link DOWN) state
+                        // attached cradle_tc/cradle_egress/
+                        // XDP to the member and member L2 /
+                        // transit IPv4 blackholed, while
+                        // entering from an assigned state
+                        // attached nothing and traffic
+                        // passed (tranche 39; tranche 34
+                        // proved member L2 runs through the
+                        // punt into kernel-bridge flooding).
+                        // Render enabled: false explicitly
+                        // so a previously attached member
+                        // converges off regardless of
+                        // history; the punt still attaches
+                        // ahead of the kernel bridge.
+                        let member = membership.get(dev_id);
+                        if let Some(bridge) = member {
                             system_config.push(format!("  bridge: br{bridge}"));
                         } else {
                             system_config
                                 .push(format!("  vrf: {}", crate::defaultroute::FORWARDING_VRF));
                         }
                         system_config.push("  ebpf:".to_string());
-                        system_config.push("    enabled: true".to_string());
+                        system_config.push(format!(
+                            "    enabled: {}",
+                            if member.is_some() { "false" } else { "true" }
+                        ));
                     }
                     // Bridge SVIs carry the VRF binding
                     // for their members (F66 probe shape)
@@ -15626,11 +15652,11 @@ mod tests {
         let doc = plan.system_config.join("\n");
         assert!(doc.contains("bridge:\n- name: br1"), "{doc}");
         assert!(
-            doc.contains("- if-name: eth1\n  bridge: br1\n  ebpf:"),
+            doc.contains("- if-name: eth1\n  bridge: br1\n  ebpf:\n    enabled: false"),
             "{doc}"
         );
         assert!(
-            doc.contains("- if-name: eth2\n  bridge: br1\n  ebpf:"),
+            doc.contains("- if-name: eth2\n  bridge: br1\n  ebpf:\n    enabled: false"),
             "{doc}"
         );
         assert!(
@@ -16094,7 +16120,7 @@ mod tests {
                 .unwrap();
         let doc = plan.system_config.join("\n");
         assert!(
-            doc.contains("- if-name: eth1\n  bridge: br1\n  ebpf:"),
+            doc.contains("- if-name: eth1\n  bridge: br1\n  ebpf:\n    enabled: false"),
             "{doc}"
         );
         assert!(doc.contains("bridge:\n- name: br1"), "{doc}");
