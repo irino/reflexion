@@ -4879,7 +4879,15 @@ impl Translator {
             .and_then(|outbound| outbound.get("rules"))
             .and_then(Value::as_array)
         {
-            let mut lan_targets: Vec<String> = Vec::new();
+            // F85: one ACL chain per LAN interface.
+            // acl_interface_set_acl_list replaces the
+            // whole input list, so applying each rule's
+            // ACL and then a default-allow ACL left only
+            // the default-allow applied and every deny
+            // unenforced (tranche 39). All entries for an
+            // interface go into a single ACL, in rule
+            // order, ending with the default permit.
+            let mut chains: Vec<(String, String, Vec<String>)> = Vec::new();
             for rule in rules {
                 let id = rule.get("id").and_then(Value::as_str).unwrap_or("?");
                 let classification = rule.get("classification").cloned().unwrap_or(Value::Null);
@@ -4898,16 +4906,15 @@ impl Translator {
                         ))
                     })?,
                 };
-                let tag = format!("fw-{id}");
                 let src = classification.get("source").cloned().unwrap_or(Value::Null);
                 let dst = classification
                     .get("destination")
                     .cloned()
                     .unwrap_or(Value::Null);
-                for proto in acl_protocols(&dst) {
-                    self.vpp_api
-                        .push(acl_entry(&tag, permit, &src, &dst, proto));
-                }
+                let entries: Vec<String> = acl_protocols(&dst)
+                    .into_iter()
+                    .map(|proto| acl_entry("{tag}", permit, &src, &dst, proto))
+                    .collect();
                 let listed: Vec<String> = match rule
                     .get("action")
                     .and_then(|action| action.get("interfaces"))
@@ -4943,26 +4950,34 @@ impl Translator {
                 };
                 for dev_id in &targets {
                     let vpp_name = self.vpp_name_for(names, dev_id, "add-firewall-policy")?;
-                    self.vpp_api
-                        .push(format!("acl-apply {vpp_name} input {tag}"));
-                    if !lan_targets.contains(&vpp_name) {
-                        lan_targets.push(vpp_name);
+                    match chains.iter_mut().find(|(dev, _, _)| dev == dev_id) {
+                        Some((_, _, chain)) => chain.extend(entries.iter().cloned()),
+                        None => chains.push((dev_id.clone(), vpp_name, entries.clone())),
                     }
                 }
             }
-            if !lan_targets.is_empty() {
-                self.vpp_api.push(
-                    "acl fw-default-allow permit src any sport any dst any proto any dport any"
-                        .to_string(),
-                );
-                for vpp_name in &lan_targets {
-                    self.vpp_api
-                        .push(format!("acl-apply {vpp_name} input fw-default-allow"));
+            for (dev_id, vpp_name, entries) in &chains {
+                let tag = fw_chain_tag("out", dev_id);
+                for entry in entries {
+                    self.vpp_api.push(entry.replace("{tag}", &tag));
                 }
+                self.vpp_api.push(format!(
+                    "acl {tag} permit src any sport any dst any proto any dport any"
+                ));
+                self.vpp_api
+                    .push(format!("acl-apply {vpp_name} input {tag}"));
             }
         }
 
         if let Some(inbound) = params.get("inbound").and_then(Value::as_object) {
+            // F85, inbound side: one ACL chain per WAN
+            // interface, deny-all once at the tail.
+            // Per-rule ACLs each ending in deny-all
+            // cannot compose through the replacing
+            // acl_interface_set_acl_list: only the last
+            // applied ACL survived, so earlier inbound
+            // rules were unenforced too.
+            let mut chains: Vec<(String, String, Vec<String>)> = Vec::new();
             let mut groups: Vec<&String> = inbound.keys().collect();
             groups.sort();
             for group in groups {
@@ -4972,8 +4987,19 @@ impl Translator {
                     .cloned()
                     .unwrap_or_default();
                 for rule in &rules {
-                    self.inbound_rule(group, rule, names)?;
+                    self.inbound_rule(group, rule, names, &mut chains)?;
                 }
+            }
+            for (dev_id, vpp_name, entries) in &chains {
+                let tag = fw_chain_tag("in", dev_id);
+                for entry in entries {
+                    self.vpp_api.push(entry.replace("{tag}", &tag));
+                }
+                self.vpp_api.push(format!(
+                    "acl {tag} deny src any sport any dst any proto any dport any"
+                ));
+                self.vpp_api
+                    .push(format!("acl-apply {vpp_name} input {tag}"));
             }
         }
         Ok(())
@@ -5335,6 +5361,7 @@ impl Translator {
         group: &str,
         rule: &Value,
         names: &HashMap<String, String>,
+        chains: &mut Vec<(String, String, Vec<String>)>,
     ) -> Result<(), EdgeError> {
         let id = rule.get("id").and_then(Value::as_str).unwrap_or("?");
         if !matches!(group, "edgeAccess" | "portForward" | "nat1to1") {
@@ -5363,7 +5390,11 @@ impl Translator {
             .and_then(Value::as_str)
             .filter(|value| !value.is_empty());
         let action = rule.get("action").cloned().unwrap_or(Value::Null);
-        let tag = format!("fw-{id}");
+        // Entries are collected with a {tag}
+        // placeholder; the per-interface chain tag is
+        // substituted when the chain renders (F85).
+        let tag = "{tag}";
+        let mut entries: Vec<String> = Vec::new();
 
         // The WAN interfaces the rule attaches to: the
         // named one, or every WAN interface in the set.
@@ -5454,8 +5485,7 @@ impl Translator {
                             "nat44 static-mapping proto {number} external {ext_ip}:{port} local {internal_ip}:{internal_port}"
                         ));
                     }
-                    self.vpp_api
-                        .push(acl_entry(&tag, true, &src, &dst, Some(number)));
+                    entries.push(acl_entry(tag, true, &src, &dst, Some(number)));
                 }
                 self.nat_feature(names)?;
             }
@@ -5475,7 +5505,7 @@ impl Translator {
                 self.vpp_api.push(format!(
                     "nat44 static-mapping local {internal_ip} external {ext_ip}"
                 ));
-                self.vpp_api.push(format!(
+                entries.push(format!(
                     "acl {tag} permit src any sport any dst {ext_ip}/32 proto any dport any"
                 ));
                 self.nat_feature(names)?;
@@ -5490,20 +5520,18 @@ impl Translator {
                     })?,
                 };
                 for proto in acl_protocols(&dst) {
-                    self.vpp_api
-                        .push(acl_entry(&tag, permit, &src, &dst, proto));
+                    entries.push(acl_entry(tag, permit, &src, &dst, proto));
                 }
             }
         }
-        // Every inbound chain ends with a deny-all entry,
-        // as on the original edge.
-        self.vpp_api.push(format!(
-            "acl {tag} deny src any sport any dst any proto any dport any"
-        ));
+        // The deny-all tail and the single acl-apply
+        // render with the chain in the caller (F85).
         for target in &targets {
             let vpp_name = self.vpp_name_for(names, target, "add-firewall-policy")?;
-            self.vpp_api
-                .push(format!("acl-apply {vpp_name} input {tag}"));
+            match chains.iter_mut().find(|(dev, _, _)| dev == target) {
+                Some((_, _, chain)) => chain.extend(entries.iter().cloned()),
+                None => chains.push((target.clone(), vpp_name, entries.clone())),
+            }
         }
         Ok(())
     }
@@ -10908,6 +10936,18 @@ fn has_app_classification(classification: &Value) -> bool {
 /// Renders one ACL entry for the plan's API section.
 /// Absent match fields render as `any`. Entries sharing
 /// a tag form one ACL, in emission order.
+/// The single ACL chain tag for one interface's
+/// firewall entries (F85): direction plus the dev_id
+/// with non-alphanumerics folded to `-`, so the tag is
+/// stable across applies and unique per interface.
+fn fw_chain_tag(direction: &str, dev_id: &str) -> String {
+    let folded: String = dev_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    format!("fw-{direction}-{folded}")
+}
+
 fn acl_entry(tag: &str, permit: bool, src: &Value, dst: &Value, proto: Option<u16>) -> String {
     let ip_port = src.get("ipPort");
     let src_ip = ip_port
@@ -13645,10 +13685,11 @@ mod tests {
         assert_eq!(
             plan.vpp_api,
             vec![
-                "acl fw-r1 deny src 192.168.1.0/24 sport any dst 203.0.113.0/24 proto 6 dport 80-80",
-                "acl-apply GigabitEthernet0/9/0 input fw-r1",
-                "acl fw-default-allow permit src any sport any dst any proto any dport any",
-                "acl-apply GigabitEthernet0/9/0 input fw-default-allow",
+                // F85: one chain ACL per interface,
+                // default permit as its tail, one apply.
+                "acl fw-out-pci-0000-00-09-0 deny src 192.168.1.0/24 sport any dst 203.0.113.0/24 proto 6 dport 80-80",
+                "acl fw-out-pci-0000-00-09-0 permit src any sport any dst any proto any dport any",
+                "acl-apply GigabitEthernet0/9/0 input fw-out-pci-0000-00-09-0",
                 "nat44 interface feature GigabitEthernet0/9/0 in",
                 "nat44 interface feature GigabitEthernet0/8/0 out",
                 "nat44 interface address GigabitEthernet0/8/0",
@@ -13656,6 +13697,46 @@ mod tests {
                 "nat44 identity-mapping address 203.0.113.2",
             ]
         );
+    }
+
+    #[test]
+    fn outbound_rules_share_one_chain_acl_per_interface() {
+        // F85: two outbound rules plus the default
+        // permit are one ACL applied once; a second
+        // acl-apply would replace the input list and
+        // unenforce the first (tranche 39).
+        let rule = |id: &str, port: &str| {
+            json!({
+                "id": id, "priority": 0,
+                "classification": {"destination": {"ipProtoPort": {
+                    "ports": port, "protocols": ["tcp"]}}},
+                "action": {"permit": false}
+            })
+        };
+        let requests = vec![
+            lan_interface(),
+            wan_interface(),
+            json!({"entity": "agent", "message": "add-firewall-policy", "params": {
+                "id": "p1",
+                "outbound": {"rules": [rule("r1", "80"), rule("r2", "443")]}
+            }}),
+        ];
+        let plan = translate(&requests, &names()).unwrap();
+        let applies: Vec<&String> = plan
+            .vpp_api
+            .iter()
+            .filter(|line| line.starts_with("acl-apply"))
+            .collect();
+        assert_eq!(applies.len(), 1, "{:?}", plan.vpp_api);
+        let chain: Vec<&String> = plan
+            .vpp_api
+            .iter()
+            .filter(|line| line.starts_with("acl fw-out-"))
+            .collect();
+        assert_eq!(chain.len(), 3, "{:?}", plan.vpp_api);
+        assert!(chain[0].contains("deny") && chain[0].contains("dport 80-80"));
+        assert!(chain[1].contains("deny") && chain[1].contains("dport 443-443"));
+        assert!(chain[2].contains("permit src any"));
     }
 
     #[test]
@@ -13683,11 +13764,11 @@ mod tests {
             vec![
                 "nat44 static-mapping proto 6 external 203.0.113.2:8080 local 192.168.1.10:80",
                 "nat44 static-mapping proto 6 external 203.0.113.2:8081 local 192.168.1.10:81",
-                "acl fw-pf1 permit src any sport any dst any proto 6 dport 8080-8081",
                 "nat44 interface feature GigabitEthernet0/8/0 out",
                 "nat44 interface feature GigabitEthernet0/9/0 in",
-                "acl fw-pf1 deny src any sport any dst any proto any dport any",
-                "acl-apply GigabitEthernet0/8/0 input fw-pf1",
+                "acl fw-in-pci-0000-00-08-0 permit src any sport any dst any proto 6 dport 8080-8081",
+                "acl fw-in-pci-0000-00-08-0 deny src any sport any dst any proto any dport any",
+                "acl-apply GigabitEthernet0/8/0 input fw-in-pci-0000-00-08-0",
                 "nat44 interface address GigabitEthernet0/8/0",
                 "local-control GigabitEthernet0/8/0",
                 "nat44 identity-mapping address 203.0.113.2",
@@ -13824,7 +13905,7 @@ mod tests {
         );
         assert!(
             plan.vpp_api.iter().any(|line| line.contains(
-                "acl fw-edge1 permit src 198.51.100.0/24 sport any dst 203.0.113.2 proto 6 dport 443-443"
+                "acl fw-in-pci-0000-00-08-0 permit src 198.51.100.0/24 sport any dst 203.0.113.2 proto 6 dport 443-443"
             )),
             "{:?}",
             plan.vpp_api
