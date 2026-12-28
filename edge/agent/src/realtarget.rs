@@ -881,13 +881,18 @@ pub trait VppApiOps: Send {
     fn nat44_static_mapping_delete(&mut self, _mapping: &Nat44Mapping) -> Result<(), String> {
         Ok(())
     }
-    /// Enables postrouting NAT44 translation on the
-    /// egress interface (F86 output feature).
+    /// Enables the NAT44 output registration on the
+    /// egress interface (F86/F87: postrouting in2out
+    /// plus the out2in arc; re-apply and recovery from
+    /// the displaced feature-only state converge).
     fn nat44_output_interface(&mut self, _interface: &str) -> Result<(), String> {
         Ok(())
     }
-    /// Removes postrouting NAT44 translation (already
-    /// absent is success).
+    /// Removes the NAT44 output registration (already
+    /// absent is success; a displaced feature-out
+    /// registration on the same interface is cleared
+    /// too, so retraction converges to no NAT44 outside
+    /// registration).
     fn nat44_output_interface_delete(&mut self, _interface: &str) -> Result<(), String> {
         Ok(())
     }
@@ -1234,6 +1239,23 @@ impl ProdVppApiOps {
             {
                 Ok(())
             }
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
+    /// One binary-API call returning its raw retval:
+    /// the caller decides which retvals are success
+    /// (the F87 output-registration add, whose -81 is
+    /// ambiguous and readback-gated). Transport and
+    /// protocol failures are the named error.
+    fn call_retval(&mut self, name: &str, body: &[u8]) -> Result<i32, String> {
+        let reply = self
+            .client
+            .call(name, body)
+            .map_err(|err| err.to_string())?;
+        match crate::vppapi::check_retval(name, &reply, 6) {
+            Ok(()) => Ok(0),
+            Err(err) if err.retval_code().is_some() => Ok(err.retval_code().unwrap()),
             Err(err) => Err(err.to_string()),
         }
     }
@@ -1822,6 +1844,50 @@ impl ProdVppApiOps {
         )
     }
 
+    /// The `sw_if_index`es holding the NAT44 output
+    /// registration, from the
+    /// `nat44_ed_output_interface_get` readback (F87).
+    fn nat44_output_registered(&mut self) -> Result<Vec<u32>, String> {
+        let rows = self
+            .client
+            .dump_with_reply(
+                "nat44_ed_output_interface_get",
+                "nat44_ed_output_interface_details",
+                &vppgen::nat44_output_interface_get_body(),
+            )
+            .map_err(|err| err.to_string())?;
+        rows.iter()
+            .map(|row| vppgen::nat44_output_interface_details_parse(row))
+            .collect()
+    }
+
+    /// Adds or deletes the NAT44 output registration
+    /// (F86/F87). Probe-measured on the pinned VPP:
+    /// the output registration alone enables both the
+    /// postrouting in2out and out2in arcs; the
+    /// feature-out registration does not enable
+    /// postrouting, and the two are mutually exclusive
+    /// -- whichever is added second answers -81
+    /// `VALUE_EXIST`. So an add's -81 is ambiguous
+    /// (output already registered, safe; or the
+    /// feature-only state patch 232's rendering left
+    /// behind, postrouting absent) and is never
+    /// classified blind: the
+    /// `nat44_ed_output_interface_get` readback decides.
+    /// Registered means success (the convergent
+    /// re-apply). Not registered means the feature-only
+    /// residue: delete the feature-out registration
+    /// (-6 tolerated) and re-add the output
+    /// registration, once -- the only recovery order
+    /// the probe established. Any failure in that
+    /// sequence is a named error, never a silent
+    /// feature-only apply. Delete answers -6 when
+    /// already absent (classified success) and also
+    /// clears a displaced feature-out registration, so
+    /// retraction converges the interface to no NAT44
+    /// outside registration from either state; a cross
+    /// delete alone does not clear the other
+    /// registration (probe-measured).
     fn nat44_output(&mut self, interface: &str, is_add: bool) -> Result<(), String> {
         self.reassert_nat44_enabled()?;
         let sw_if_index = match self.if_index(interface) {
@@ -1829,16 +1895,65 @@ impl ProdVppApiOps {
             Err(_) if !is_add => return Ok(()),
             Err(err) => return Err(err),
         };
-        let body = vppgen::nat44_output_interface_body(is_add, sw_if_index);
-        self.call_checked(
-            "nat44_ed_add_del_output_interface",
-            if is_add {
-                CallIntent::Add
-            } else {
-                CallIntent::Delete
-            },
-            &body,
-        )
+        if !is_add {
+            let body = vppgen::nat44_output_interface_body(false, sw_if_index);
+            self.call_checked(
+                "nat44_ed_add_del_output_interface",
+                CallIntent::Delete,
+                &body,
+            )?;
+            let body =
+                vppgen::nat44_interface_feature_body(false, vppgen::NAT_FLAG_OUTSIDE, sw_if_index);
+            return self.call_checked("nat44_interface_add_del_feature", CallIntent::Delete, &body);
+        }
+        let body = vppgen::nat44_output_interface_body(true, sw_if_index);
+        match self.call_retval("nat44_ed_add_del_output_interface", &body)? {
+            0 => Ok(()),
+            -81 => {
+                let registered = self.nat44_output_registered().map_err(|err| {
+                    format!(
+                        "nat44 output-interface {interface}: add answered -81 \
+                         (VALUE_EXIST) and the nat44_ed_output_interface_get \
+                         readback failed: {err}"
+                    )
+                })?;
+                if registered.contains(&sw_if_index) {
+                    return Ok(());
+                }
+                // The feature-only residue (F87 partial
+                // apply): feature delete, then output
+                // re-add, once.
+                let feature_body = vppgen::nat44_interface_feature_body(
+                    false,
+                    vppgen::NAT_FLAG_OUTSIDE,
+                    sw_if_index,
+                );
+                self.call_checked(
+                    "nat44_interface_add_del_feature",
+                    CallIntent::Delete,
+                    &feature_body,
+                )
+                .map_err(|err| {
+                    format!(
+                        "nat44 output-interface {interface}: recovering the \
+                         feature-only NAT44 registration (F87) failed deleting \
+                         the feature-out registration: {err}"
+                    )
+                })?;
+                match self.call_retval("nat44_ed_add_del_output_interface", &body)? {
+                    0 => Ok(()),
+                    code => Err(format!(
+                        "nat44 output-interface {interface}: recovering the \
+                         feature-only NAT44 registration (F87) failed: output \
+                         re-add after feature delete answered retval {code}"
+                    )),
+                }
+            }
+            code => Err(format!(
+                "vpp api call `nat44_ed_add_del_output_interface` failed with \
+                 retval {code} (nat44 output-interface {interface})"
+            )),
+        }
     }
 
     fn nat44_interface_addr(&mut self, interface: &str, is_add: bool) -> Result<(), String> {
@@ -10537,6 +10652,197 @@ mod tests {
         // The enable body is the fixture-pinned one.
         let received = fake.received.lock().unwrap();
         assert_eq!(received[0].1, vppgen::nat44_ed_plugin_enable_body());
+    }
+
+    /// The F87 registration model, as probe-measured
+    /// on the pinned VPP: per interface exactly one of
+    /// no registration, feature-out, or output; adding
+    /// the other registration answers -81, re-adding
+    /// the output registration -81, re-adding the
+    /// feature 0, deleting an absent or cross
+    /// registration -6 without clearing the held one.
+    /// `seed` is the registration `p6-wan-a/1`
+    /// (sw_if_index 2) starts with ("feature",
+    /// "output", or "none"); the returned state and
+    /// failure switch let a test seed the tranche-40
+    /// partial-apply residue and break the recovery
+    /// re-add.
+    fn nat44_output_fake(
+        seed: &str,
+    ) -> (
+        crate::vppapi::test_support::FakeVpp,
+        Arc<Mutex<Option<&'static str>>>,
+        Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        use crate::vppapi::test_support::{FakeAction, FakeVpp};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let state = Arc::new(Mutex::new(match seed {
+            "feature" => Some("feature"),
+            "output" => Some("output"),
+            _ => None,
+        }));
+        let fail_readd = Arc::new(AtomicBool::new(false));
+        let (fake_state, fake_fail) = (state.clone(), fail_readd.clone());
+        let fake = FakeVpp::start(
+            &[
+                "sw_interface_dump",
+                "sw_interface_details",
+                "nat44_ed_plugin_enable_disable",
+                "nat44_interface_add_del_feature",
+                "nat44_ed_add_del_output_interface",
+                "nat44_ed_output_interface_get",
+                "nat44_ed_output_interface_details",
+            ],
+            move |name, body| {
+                let mut held = fake_state.lock().unwrap();
+                match name {
+                    "sw_interface_dump" => {
+                        let row = |index: u32, ifname: &str| {
+                            let mut row = crate::vppapi::BeWriter::default();
+                            row.u32(index);
+                            row.bytes(&[0u8; 93]);
+                            row.fixed_string(ifname, 64);
+                            row.0
+                        };
+                        FakeAction::Details(vec![row(1, "p6-lan1/0"), row(2, "p6-wan-a/1")])
+                    }
+                    "nat44_ed_plugin_enable_disable" => FakeAction::Retval(0),
+                    "nat44_interface_add_del_feature" => {
+                        // {is_add, flags, sw_if_index}
+                        assert_eq!(body[1], vppgen::NAT_FLAG_OUTSIDE);
+                        assert_eq!(&body[2..6], &2u32.to_be_bytes());
+                        if body[0] == 1 {
+                            if *held == Some("output") {
+                                FakeAction::Retval(-81)
+                            } else {
+                                *held = Some("feature");
+                                FakeAction::Retval(0)
+                            }
+                        } else if *held == Some("feature") {
+                            *held = None;
+                            FakeAction::Retval(0)
+                        } else {
+                            FakeAction::Retval(-6)
+                        }
+                    }
+                    "nat44_ed_add_del_output_interface" => {
+                        // {is_add, sw_if_index}
+                        assert_eq!(&body[1..5], &2u32.to_be_bytes());
+                        if body[0] == 1 {
+                            if held.is_some() {
+                                FakeAction::Retval(-81)
+                            } else if fake_fail.swap(false, Ordering::SeqCst) {
+                                FakeAction::Retval(-73)
+                            } else {
+                                *held = Some("output");
+                                FakeAction::Retval(0)
+                            }
+                        } else if *held == Some("output") {
+                            *held = None;
+                            FakeAction::Retval(0)
+                        } else {
+                            FakeAction::Retval(-6)
+                        }
+                    }
+                    "nat44_ed_output_interface_get" => {
+                        let rows = if *held == Some("output") {
+                            vec![2u32.to_be_bytes().to_vec()]
+                        } else {
+                            Vec::new()
+                        };
+                        FakeAction::GetDetails(rows)
+                    }
+                    other => panic!("unexpected call {other}"),
+                }
+            },
+        );
+        (fake, state, fail_readd)
+    }
+
+    #[test]
+    fn nat44_output_add_minus81_with_readback_is_success() {
+        // F87: -81 with the output registration in the
+        // get readback is the convergent re-apply.
+        let (fake, state, _fail) = nat44_output_fake("output");
+        let mut ops = ProdVppApiOps::new(fake.path.clone());
+        ops.nat44_output_interface("p6-wan-a/1").unwrap();
+        assert_eq!(*state.lock().unwrap(), Some("output"));
+        let names = fake.call_names();
+        assert!(
+            names.contains(&"nat44_ed_output_interface_get".to_string()),
+            "{names:?}"
+        );
+        assert!(
+            !names.contains(&"nat44_interface_add_del_feature".to_string()),
+            "no recovery delete when the readback confirms: {names:?}"
+        );
+    }
+
+    #[test]
+    fn nat44_output_add_recovers_the_feature_only_residue() {
+        // F87: -81 without the output registration in
+        // the readback is patch 232's partial-apply
+        // residue; feature delete then output re-add,
+        // in that order, recovers it.
+        let (fake, state, _fail) = nat44_output_fake("feature");
+        let mut ops = ProdVppApiOps::new(fake.path.clone());
+        ops.nat44_output_interface("p6-wan-a/1").unwrap();
+        assert_eq!(*state.lock().unwrap(), Some("output"));
+        let nat_calls: Vec<String> = fake
+            .call_names()
+            .into_iter()
+            .filter(|name| name.starts_with("nat44") && !name.contains("enable"))
+            .collect();
+        assert_eq!(
+            nat_calls,
+            vec![
+                "nat44_ed_add_del_output_interface",
+                "nat44_ed_output_interface_get",
+                "nat44_interface_add_del_feature",
+                "nat44_ed_add_del_output_interface",
+            ]
+        );
+    }
+
+    #[test]
+    fn nat44_output_recovery_failure_is_a_named_error() {
+        // F87: the recovery is tried once; a failing
+        // re-add stops with the interface and the
+        // recovery named, never a silent feature-only
+        // (or unregistered) apply.
+        let (fake, state, fail) = nat44_output_fake("feature");
+        fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut ops = ProdVppApiOps::new(fake.path.clone());
+        let err = ops.nat44_output_interface("p6-wan-a/1").unwrap_err();
+        assert!(err.contains("p6-wan-a/1"), "{err}");
+        assert!(err.contains("F87"), "{err}");
+        assert!(err.contains("-73"), "{err}");
+        assert_eq!(*state.lock().unwrap(), None);
+    }
+
+    #[test]
+    fn nat44_output_apply_twice_and_retract_twice_converge() {
+        // F87: the identical desired state applied
+        // twice succeeds both times (the second add's
+        // -81 is readback-confirmed), and retraction
+        // deletes converge from the output state, the
+        // feature-only residue, and the empty state.
+        let (fake, state, _fail) = nat44_output_fake("none");
+        let mut ops = ProdVppApiOps::new(fake.path.clone());
+        ops.nat44_output_interface("p6-wan-a/1").unwrap();
+        ops.nat44_output_interface("p6-wan-a/1").unwrap();
+        assert_eq!(*state.lock().unwrap(), Some("output"));
+        ops.nat44_output_interface_delete("p6-wan-a/1").unwrap();
+        assert_eq!(*state.lock().unwrap(), None);
+        ops.nat44_output_interface_delete("p6-wan-a/1").unwrap();
+        assert_eq!(*state.lock().unwrap(), None);
+
+        let (fake, state, _fail) = nat44_output_fake("feature");
+        let mut ops = ProdVppApiOps::new(fake.path.clone());
+        ops.nat44_output_interface_delete("p6-wan-a/1").unwrap();
+        assert_eq!(*state.lock().unwrap(), None);
+        ops.nat44_output_interface_delete("p6-wan-a/1").unwrap();
+        assert_eq!(*state.lock().unwrap(), None);
     }
 
     /// F19 audit: the ACL tag-to-index record is

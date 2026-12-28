@@ -223,9 +223,19 @@ pub enum CallIntent {
 /// -6 is a real missing policer and is not listed);
 /// `qos_mark_enable_disable` disable answers -81 on
 /// re-disable but -54 when the interface was never
-/// marked (only -81 is listed). Calls whose re-apply
-/// already answers 0 in VPP (the NAT44 feature add,
-/// the IKEv2 setters, QoS map update/delete, ACL
+/// marked (only -81 is listed).
+/// `nat44_ed_add_del_output_interface` delete answers
+/// -6 when already absent (listed), but its add
+/// answers -81 both when the output registration
+/// already holds (safe) and when the mutually
+/// exclusive feature-out registration holds instead
+/// (postrouting absent, F87) -- so the add's -81 is
+/// deliberately not listed here; the caller confirms
+/// the registration through the
+/// `nat44_ed_output_interface_get` readback and
+/// recovers the feature-only state explicitly. Calls
+/// whose re-apply already answers 0 in VPP (the NAT44
+/// feature re-add, the IKEv2 setters, QoS map update/delete, ACL
 /// list set/clear, classify session add, the
 /// reflexion plugins' replace-style adds) need no
 /// entry; the fwabf plugin collapses every error to
@@ -234,6 +244,7 @@ pub enum CallIntent {
 const IDEMPOTENT_RETVALS: &[(&str, CallIntent, i32)] = &[
     ("nat44_ed_plugin_enable_disable", CallIntent::Add, -170),
     ("nat44_interface_add_del_feature", CallIntent::Delete, -6),
+    ("nat44_ed_add_del_output_interface", CallIntent::Delete, -6),
     ("nat44_add_del_interface_addr", CallIntent::Add, -81),
     ("nat44_add_del_interface_addr", CallIntent::Delete, -6),
     ("nat44_add_del_static_mapping", CallIntent::Add, -81),
@@ -776,7 +787,28 @@ impl VppApiClient {
         details_name: &str,
         body: &[u8],
     ) -> Result<Vec<Vec<u8>>, VppApiError> {
-        self.with_reconnect(name, |client| client.dump_inner(name, details_name, body))
+        self.with_reconnect(name, |client| {
+            client.dump_inner(name, details_name, body, false)
+        })
+    }
+
+    /// One get-style stream (`nat44_ed_output_interface_get`,
+    /// F87): like [`dump`](Self::dump), but the server
+    /// also sends a `{name}_reply` carrying the retval
+    /// after the details rows. The reply's retval is
+    /// checked when it arrives; the terminating
+    /// `control_ping` still bounds the stream, so a
+    /// server whose table carries no such reply (or
+    /// never sends one) is read the same way.
+    pub fn dump_with_reply(
+        &mut self,
+        name: &str,
+        details_name: &str,
+        body: &[u8],
+    ) -> Result<Vec<Vec<u8>>, VppApiError> {
+        self.with_reconnect(name, |client| {
+            client.dump_inner(name, details_name, body, true)
+        })
     }
 
     fn dump_inner(
@@ -784,10 +816,16 @@ impl VppApiClient {
         name: &str,
         details_name: &str,
         body: &[u8],
+        with_reply: bool,
     ) -> Result<Vec<Vec<u8>>, VppApiError> {
         self.ensure_connected()?;
         let dump_id = self.id(name)?;
         let details_id = self.id(details_name)?;
+        let reply_id = if with_reply {
+            self.ids.get(&format!("{name}_reply")).copied()
+        } else {
+            None
+        };
         let ping_id = self.id("control_ping")?;
         let ping_reply_id = self.id("control_ping_reply")?;
         let context = self.next_context();
@@ -804,6 +842,13 @@ impl VppApiClient {
         loop {
             let frame = self.recv_frame()?;
             let got = BeReader::message_id(&frame)?;
+            if Some(got) == reply_id {
+                // The get reply: {id, context, retval}.
+                // A nonzero retval is the readback
+                // failing, named like any call error.
+                check_retval(name, &frame, 6)?;
+                continue;
+            }
             if got == ping_reply_id {
                 let mut r = BeReader::new(&frame);
                 let _id = r.u16()?;
@@ -883,6 +928,11 @@ pub(crate) mod test_support {
         /// A dump's detail payloads, each the bytes
         /// after the `{u16 id, u32 context}` header.
         Details(Vec<Vec<u8>>),
+        /// A get-style stream's detail payloads (the
+        /// details message is the request name with
+        /// `_get` replaced by `_details`), followed by
+        /// the `{name}_reply` retval 0 (F87).
+        GetDetails(Vec<Vec<u8>>),
         /// Close the connection without replying: the
         /// peer died mid-call (F51).
         Drop,
@@ -1088,6 +1138,21 @@ pub(crate) mod test_support {
                         write_frame(&mut stream, &reply.0);
                     }
                 }
+                FakeAction::GetDetails(rows) => {
+                    let details = format!("{}_details", name.trim_end_matches("_get"));
+                    for row in rows {
+                        let mut reply = super::BeWriter::default();
+                        reply.u16(ids[&details]);
+                        reply.u32(context);
+                        reply.bytes(&row);
+                        write_frame(&mut stream, &reply.0);
+                    }
+                    let mut reply = super::BeWriter::default();
+                    reply.u16(ids[&format!("{name}_reply")]);
+                    reply.u32(context);
+                    reply.u32(0);
+                    write_frame(&mut stream, &reply.0);
+                }
             }
         }
     }
@@ -1192,13 +1257,33 @@ mod tests {
                 "nat44_interface_add_del_feature",
                 Add,
                 &[],
-                "re-add answers 0 in VPP",
+                "re-add answers 0; -81 means the output \
+                 registration holds instead (F87), a real \
+                 conflict, never success",
             ),
             (
                 "nat44_interface_add_del_feature",
                 Delete,
                 &[-6],
-                "re-delete answers -6",
+                "re-delete answers -6; cross delete does \
+                 not clear the output registration (F87)",
+            ),
+            (
+                "nat44_ed_add_del_output_interface",
+                Add,
+                &[],
+                "-81 is ambiguous (F87): output already \
+                 registered (safe) or feature-only state \
+                 (postrouting absent); success only via \
+                 the nat44_ed_output_interface_get \
+                 readback in the caller, never blind",
+            ),
+            (
+                "nat44_ed_add_del_output_interface",
+                Delete,
+                &[-6],
+                "re-delete answers -6; cross delete does \
+                 not clear the feature registration (F87)",
             ),
             (
                 "nat44_add_del_interface_addr",

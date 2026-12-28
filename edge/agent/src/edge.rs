@@ -4829,13 +4829,36 @@ impl Translator {
             })
     }
 
-    /// Emits the NAT44 interface feature lines once:
-    /// WAN interfaces out (out2in) plus postrouting
-    /// output translation (F86). No LAN inside feature:
-    /// input-side in2out is bypassed when multilink
-    /// steering imposes its DPO, so general translation
-    /// runs at output on the egress WAN, as nft
-    /// postrouting does on the kernel/cradle planes.
+    /// Emits the NAT44 output-interface lines once, for
+    /// each VPP WAN interface (the port-forward /
+    /// nat1to1 path). The output registration alone enables both
+    /// arcs -- `ip4-output` postrouting in2out and
+    /// `ip4-unicast` out2in -- on the pinned VPP
+    /// (probe-measured, F87); the WAN feature-out
+    /// registration patch 232 also rendered does not
+    /// enable postrouting, and the two registrations are
+    /// mutually exclusive: rendering both made every
+    /// WAN NAT apply fail with -81 `VALUE_EXIST` on the
+    /// second registration and left the feature-only
+    /// state behind (tranche 40). No LAN inside feature
+    /// either: input-side in2out is bypassed when
+    /// multilink steering imposes its DPO, so general
+    /// translation runs at output on the egress WAN, as
+    /// nft postrouting does on the kernel/cradle planes.
+    ///
+    /// Asymmetry kept deliberately (F87 audit): this
+    /// path renders for a `wanNatEnabled=false` WAN
+    /// too, where the general-NAT rendering in `finish`
+    /// renders only for NAT-enabled WANs -- a
+    /// port-forward / nat1to1 rule needs the out2in arc
+    /// on its WAN regardless of the general WAN NAT
+    /// toggle (pinned by test, recorded as a
+    /// reservation). Kernel-owned WANs are excluded,
+    /// aligning this path with `finish`: VPP has no
+    /// such interface, so the line could only fail
+    /// name resolution at apply; general NAT for a
+    /// kernel-owned WAN is already noted as not
+    /// generated there.
     fn nat_feature(&mut self, names: &HashMap<String, String>) -> Result<(), EdgeError> {
         if self.nat_feature_done {
             return Ok(());
@@ -4843,10 +4866,8 @@ impl Translator {
         self.nat_feature_done = true;
         let ifaces = self.ifaces.clone();
         for iface in &ifaces {
-            if iface.iface_type == "WAN" {
+            if iface.iface_type == "WAN" && !iface.kernel_owned {
                 let vpp_name = self.vpp_name_for(names, &iface.dev_id, "nat44 feature")?;
-                self.vpp_api
-                    .push(format!("nat44 interface feature {vpp_name} out"));
                 self.vpp_api
                     .push(format!("nat44 output-interface {vpp_name}"));
             }
@@ -9056,15 +9077,22 @@ impl Translator {
         } else {
             // VPP planes, general outbound NAT (F4): the
             // same WAN-NAT default the original edge
-            // applies at add-interface — NAT44 feature
-            // out plus postrouting output translation
-            // (F86) on each NAT-enabled WAN, and the WAN
-            // interface address in the NAT pool. Previously the feature lines only
-            // appeared when a port-forward/1:1 rule
-            // existed and the pool address never did, so
-            // general LAN->WAN translation had no
-            // programming at all. Lines already emitted
-            // by the firewall path are not duplicated.
+            // applies at add-interface -- the NAT44
+            // output registration (postrouting in2out
+            // plus the out2in arc, F86/F87) on each
+            // NAT-enabled WAN, and the WAN interface
+            // address in the NAT pool. The feature-out
+            // registration is not rendered beside it: it
+            // does not enable postrouting, and the two
+            // registrations are mutually exclusive in
+            // VPP, so rendering both failed every WAN
+            // NAT apply with -81 (F87, tranche 40).
+            // Previously the NAT lines only appeared when
+            // a port-forward/1:1 rule existed and the
+            // pool address never did, so general LAN->WAN
+            // translation had no programming at all.
+            // Lines already emitted by the firewall path
+            // are not duplicated.
             let nat_wans: Vec<&Iface> = self
                 .ifaces
                 .iter()
@@ -9086,13 +9114,9 @@ impl Translator {
                         continue;
                     }
                     if iface.iface_type == "WAN" && iface.wan_nat_enabled {
-                        for line in [
-                            format!("nat44 interface feature {} out", iface.resolved_name),
-                            format!("nat44 output-interface {}", iface.resolved_name),
-                        ] {
-                            if !vpp_api.contains(&line) {
-                                vpp_api.push(line);
-                            }
+                        let line = format!("nat44 output-interface {}", iface.resolved_name);
+                        if !vpp_api.contains(&line) {
+                            vpp_api.push(line);
                         }
                     }
                 }
@@ -9123,7 +9147,7 @@ impl Translator {
             // interface (`add-vxlan-config`); do the
             // same for the org port and for every
             // tunnel's effective local port, on every
-            // WAN carrying the out feature (general
+            // WAN carrying the output registration (general
             // WAN NAT above, or the firewall
             // port-forward/1:1 path). All tunnel modes
             // ride the VXLAN underlay on VPP planes
@@ -9183,7 +9207,7 @@ impl Translator {
             // re-add -81, re-delete -6). The mapping is
             // address-only, not per interface, so one
             // line per address covers every NAT WAN;
-            // with no WAN carrying the out feature there
+            // with no WAN carrying the output registration there
             // is no out2in to bypass and none is
             // emitted. A mapped prefix wider than
             // LAN_NAT_IDENTITY_MAX addresses is refused
@@ -12471,7 +12495,6 @@ mod tests {
                 "ikev2 initiate tunnel_3",
                 // General WAN NAT (F4) rides every set with
                 // a NAT-enabled WAN interface.
-                "nat44 interface feature GigabitEthernet0/8/0 out",
                 "nat44 output-interface GigabitEthernet0/8/0",
                 "nat44 interface address GigabitEthernet0/8/0",
                 // F24: the VXLAN endpoint bypass, or
@@ -13715,7 +13738,6 @@ mod tests {
                 "acl fw-out-pci-0000-00-09-0 deny src 192.168.1.0/24 sport any dst 203.0.113.0/24 proto 6 dport 80-80",
                 "acl fw-out-pci-0000-00-09-0 permit src any sport any dst any proto any dport any",
                 "acl-apply GigabitEthernet0/9/0 input fw-out-pci-0000-00-09-0",
-                "nat44 interface feature GigabitEthernet0/8/0 out",
                 "nat44 output-interface GigabitEthernet0/8/0",
                 "nat44 interface address GigabitEthernet0/8/0",
                 "local-control GigabitEthernet0/8/0",
@@ -13789,7 +13811,6 @@ mod tests {
             vec![
                 "nat44 static-mapping proto 6 external 203.0.113.2:8080 local 192.168.1.10:80",
                 "nat44 static-mapping proto 6 external 203.0.113.2:8081 local 192.168.1.10:81",
-                "nat44 interface feature GigabitEthernet0/8/0 out",
                 "nat44 output-interface GigabitEthernet0/8/0",
                 "acl fw-in-pci-0000-00-08-0 permit src any sport any dst any proto 6 dport 8080-8081",
                 "acl fw-in-pci-0000-00-08-0 deny src any sport any dst any proto any dport any",
@@ -13798,6 +13819,192 @@ mod tests {
                 "local-control GigabitEthernet0/8/0",
                 "nat44 identity-mapping address 203.0.113.2",
             ]
+        );
+    }
+
+    #[test]
+    fn nat44_output_registration_plan_shapes() {
+        // F87: every WAN NAT shape renders the output
+        // registration only -- never the mutually
+        // exclusive feature-out line patch 232 rendered
+        // beside it (the second registration answered
+        // -81 and left the feature-only state, tranche
+        // 40). Shapes: wanNat DIA alone, multilink +
+        // wanNat, multiple WANs, wanNat off + pf (the
+        // nat_feature asymmetry: a port-forward needs
+        // the out2in arc regardless of the general WAN
+        // NAT toggle), wanNat off alone (no NAT44 lines
+        // at all), and a kernel-owned WAN beside a pf
+        // (no VPP line for an interface VPP does not
+        // have, aligning nat_feature with finish).
+        let nat_lines = |plan: &EdgePlan| -> Vec<String> {
+            plan.vpp_api
+                .iter()
+                .filter(|line| line.starts_with("nat44"))
+                .cloned()
+                .collect()
+        };
+        let no_feature = |plan: &EdgePlan| {
+            assert!(
+                !plan
+                    .vpp_api
+                    .iter()
+                    .any(|line| line.contains("interface feature")),
+                "{:?}",
+                plan.vpp_api
+            );
+        };
+
+        // wanNat DIA alone (absent wanNatEnabled means
+        // enabled, the original's default).
+        let plan = translate(&[lan_interface(), wan_interface()], &names()).unwrap();
+        no_feature(&plan);
+        assert_eq!(
+            nat_lines(&plan),
+            vec![
+                "nat44 output-interface GigabitEthernet0/8/0",
+                "nat44 interface address GigabitEthernet0/8/0",
+                "nat44 identity-mapping address 203.0.113.2",
+            ]
+        );
+
+        // Multiple WANs, and multilink + wanNat over
+        // the same pair.
+        let two_wan_names = HashMap::from([
+            (
+                "pci:0000:00:08.0".to_string(),
+                "GigabitEthernet0/8/0".to_string(),
+            ),
+            (
+                "pci:0000:00:09.0".to_string(),
+                "GigabitEthernet0/9/0".to_string(),
+            ),
+            (
+                "pci:0000:00:0a.0".to_string(),
+                "GigabitEthernet0/a/0".to_string(),
+            ),
+        ]);
+        let wan = |dev_id: &str, addr: &str, gateway: &str, label: &str| {
+            json!({"entity": "agent", "message": "add-interface", "params": {
+                "dev_id": dev_id, "deviceType": "dpdk", "type": "WAN",
+                "dhcp": "no", "addr": addr, "addr6": "",
+                "gateway": gateway, "multilink": {"labels": [label]}
+            }})
+        };
+        let pair = vec![
+            lan_interface(),
+            wan("pci:0000:00:08.0", "203.0.113.2/30", "203.0.113.1", "dia-a"),
+            wan(
+                "pci:0000:00:0a.0",
+                "198.51.100.2/30",
+                "198.51.100.1",
+                "dia-b",
+            ),
+        ];
+        let plan = translate(&pair, &two_wan_names).unwrap();
+        no_feature(&plan);
+        assert_eq!(
+            nat_lines(&plan),
+            vec![
+                "nat44 output-interface GigabitEthernet0/8/0",
+                "nat44 output-interface GigabitEthernet0/a/0",
+                "nat44 interface address GigabitEthernet0/8/0",
+                "nat44 interface address GigabitEthernet0/a/0",
+                "nat44 identity-mapping address 203.0.113.2",
+                "nat44 identity-mapping address 198.51.100.2",
+            ]
+        );
+        let mut ml = pair.clone();
+        ml.push(json!({"entity": "agent", "message": "add-multilink-policy", "params": {
+            "id": "mlp1",
+            "rules": [{
+                "id": "mlr1", "priority": 10,
+                "classification": {"prefix": {"ip": "192.168.60.0/24", "ports": "", "protocols": []}},
+                "apply-on-wan-rx": false, "override-default-route": false,
+                "action": {"links": [{"pathlabels": ["dia-a", "dia-b"], "order": "priority"}],
+                           "fallback": "by-destination", "order": "priority"}
+            }]
+        }}));
+        let plan = translate(&ml, &two_wan_names).unwrap();
+        no_feature(&plan);
+        assert!(
+            plan.vpp_api
+                .iter()
+                .any(|line| line.starts_with("multilink policy rule mlr1")),
+            "{:?}",
+            plan.vpp_api
+        );
+        assert_eq!(
+            nat_lines(&plan)
+                .iter()
+                .filter(|line| line.starts_with("nat44 output-interface"))
+                .count(),
+            2,
+            "{:?}",
+            plan.vpp_api
+        );
+
+        // wanNat off + port-forward: the output
+        // registration and static mapping render (the
+        // out2in arc), the pool address does not.
+        let mut wan_off = wan_interface();
+        wan_off["params"]["wanNatEnabled"] = json!(false);
+        let pf = json!({"entity": "agent", "message": "add-firewall-policy", "params": {
+            "id": "p1",
+            "inbound": {"portForward": {"rules": [{
+                "id": "pf1", "priority": 0,
+                "classification": {"destination": {"ipProtoPort": {
+                    "interface": "pci:0000:00:08.0",
+                    "ports": "8080", "protocols": ["tcp"]
+                }}},
+                "action": {"internalIP": "192.168.1.10", "internalPortStart": 80}
+            }]}}
+        }});
+        let plan = translate(&[wan_off.clone(), lan_interface(), pf.clone()], &names()).unwrap();
+        no_feature(&plan);
+        assert_eq!(
+            nat_lines(&plan),
+            vec![
+                "nat44 static-mapping proto 6 external 203.0.113.2:8080 local 192.168.1.10:80",
+                "nat44 output-interface GigabitEthernet0/8/0",
+                "nat44 identity-mapping address 203.0.113.2",
+            ]
+        );
+
+        // wanNat off alone: no NAT44 lines, no
+        // local-control either.
+        let plan = translate(&[lan_interface(), wan_off], &names()).unwrap();
+        assert!(nat_lines(&plan).is_empty(), "{:?}", plan.vpp_api);
+        assert!(
+            !plan
+                .vpp_api
+                .iter()
+                .any(|line| line.starts_with("local-control")),
+            "{:?}",
+            plan.vpp_api
+        );
+
+        // Kernel-owned WAN beside a port-forward on
+        // the VPP WAN: no output line names the kernel
+        // device.
+        let mut names_lte = names();
+        names_lte.insert("usb:1-2".to_string(), "wwan0".to_string());
+        let lte = json!({"entity": "agent", "message": "add-interface", "params": {
+            "dev_id": "usb:1-2", "deviceType": "lte", "type": "WAN",
+            "dhcp": "no", "addr": "10.10.0.2/24", "addr6": ""
+        }});
+        let plan = translate(&[wan_interface(), lan_interface(), lte, pf], &names_lte).unwrap();
+        no_feature(&plan);
+        assert!(
+            !plan.vpp_api.iter().any(|line| line.contains("wwan0")),
+            "{:?}",
+            plan.vpp_api
+        );
+        assert!(
+            plan.vpp_api
+                .contains(&"nat44 output-interface GigabitEthernet0/8/0".to_string()),
+            "{:?}",
+            plan.vpp_api
         );
     }
 
@@ -14198,7 +14405,6 @@ mod tests {
                 "qos policy gold interface GigabitEthernet0/8/0 inbound-policer high 90 medium 70 low 50 rx-kbps 100000",
                 "qos policy gold interface GigabitEthernet0/8/0 outbound-queue realtimeQueue limit-percent 30 dscp-rewrite CS0",
                 "qos policy gold interface GigabitEthernet0/8/0 outbound-queue bestEffortQueue weight 10 dscp-rewrite CS0",
-                "nat44 interface feature GigabitEthernet0/8/0 out",
                 "nat44 output-interface GigabitEthernet0/8/0",
                 "nat44 interface address GigabitEthernet0/8/0",
                 "local-control GigabitEthernet0/8/0",
@@ -16835,7 +17041,6 @@ mod tests {
             plan.vpp_api,
             vec![
                 "vrrp vr add interface GigabitEthernet0/8/0 vr-id 51 priority 110 interval 100 virtual-ip 203.0.113.1 preempt true accept false",
-                "nat44 interface feature GigabitEthernet0/8/0 out",
                 "nat44 output-interface GigabitEthernet0/8/0",
                 "nat44 interface address GigabitEthernet0/8/0",
                 "local-control GigabitEthernet0/8/0",

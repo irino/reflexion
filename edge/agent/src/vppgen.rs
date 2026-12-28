@@ -268,18 +268,61 @@ pub fn nat44_interface_feature_body(is_add: bool, flags: u8, sw_if_index: u32) -
 
 /// The body of `nat44_ed_add_del_output_interface`:
 /// `{bool is_add, vl_api_interface_index_t
-/// sw_if_index}` — postrouting (output-feature) in2out
-/// translation on the egress interface (F86: input-side
-/// in2out is bypassed by multilink steering's DPO
-/// imposition, so steered egress left untranslated;
-/// output translation runs after the steering decision
-/// and selects the egress WAN's pool address, matching
-/// the kernel/cradle nft postrouting form).
+/// sw_if_index}` -- the NAT44 output registration on
+/// the egress interface. Probe-measured on the pinned
+/// VPP (F87): this registration alone enables both
+/// arcs, `ip4-output` postrouting in2out (F86:
+/// input-side in2out is bypassed by multilink
+/// steering's DPO imposition, so steered egress left
+/// untranslated; output translation runs after the
+/// steering decision, matching the kernel/cradle nft
+/// postrouting form) and `ip4-unicast` out2in
+/// (port-forward replies and unsolicited-drop both
+/// established). The feature-out registration
+/// (`nat44_interface_add_del_feature` with
+/// `NAT_IS_OUTSIDE`) does not enable postrouting, and
+/// the two registrations are mutually exclusive:
+/// whichever is added second answers -81
+/// `VALUE_EXIST`, so -81 on this add means either the
+/// output registration already holds (safe) or the
+/// feature-only state holds (postrouting absent) --
+/// indistinguishable without the
+/// `nat44_ed_output_interface_get` readback below, and
+/// never blindly classified as success. Re-add
+/// answers -81, delete 0, re-delete -6; a cross delete
+/// does not clear the other registration (all
+/// probe-measured, F87). Pool selection is not bound
+/// to the egress interface (the first registered pool
+/// is chosen, F88 candidate), so no egress-pool claim
+/// is made here.
 pub fn nat44_output_interface_body(is_add: bool, sw_if_index: u32) -> Vec<u8> {
     let mut body = BeWriter::default();
     body.u8(is_add as u8);
     body.u32(sw_if_index);
     body.0
+}
+
+/// The body of `nat44_ed_output_interface_get`: no
+/// fields after the standard `{client_index, context}`
+/// header. The reply stream is one
+/// `nat44_ed_output_interface_details` per registered
+/// output interface, closed by
+/// `nat44_ed_output_interface_get_reply` carrying the
+/// retval -- the readback that decides what an output
+/// add's -81 meant (F87).
+pub fn nat44_output_interface_get_body() -> Vec<u8> {
+    Vec::new()
+}
+
+/// Parses one `nat44_ed_output_interface_details`
+/// payload (the whole reply, starting with the message
+/// ID): `{u16 id, u32 context, vl_api_interface_index_t
+/// sw_if_index}` -- one registered output interface.
+pub fn nat44_output_interface_details_parse(reply: &[u8]) -> Result<u32, String> {
+    let mut reader = BeReader::new(reply);
+    let _id = reader.u16().map_err(|err| err.to_string())?;
+    let _context = reader.u32().map_err(|err| err.to_string())?;
+    reader.u32().map_err(|err| err.to_string())
 }
 
 /// The body of `nat44_add_del_interface_addr`:
@@ -2628,6 +2671,24 @@ mod tests {
             nat44_interface_feature_body(true, NAT_FLAG_OUTSIDE, 3),
             vec![1, 16, 0, 0, 0, 3]
         );
+    }
+
+    #[test]
+    fn nat44_output_interface_bodies_match_the_api_definition() {
+        // {bool is_add, u32 sw_if_index} (F86/F87; the
+        // encoding the pinned-VPP probe answered).
+        assert_eq!(nat44_output_interface_body(true, 3), vec![1, 0, 0, 0, 3]);
+        assert_eq!(nat44_output_interface_body(false, 3), vec![0, 0, 0, 0, 3]);
+        // The get readback carries no body fields.
+        assert_eq!(nat44_output_interface_get_body(), Vec::<u8>::new());
+        // One details row: {id, context, sw_if_index}.
+        let mut row = BeWriter::default();
+        row.u16(100);
+        row.u32(7);
+        row.u32(3);
+        assert_eq!(nat44_output_interface_details_parse(&row.0).unwrap(), 3);
+        assert!(nat44_output_interface_details_parse(&row.0[..8]).is_err());
+        assert!(nat44_output_interface_details_parse(&[]).is_err());
     }
 
     #[test]
