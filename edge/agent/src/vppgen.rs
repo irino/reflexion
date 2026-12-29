@@ -302,16 +302,52 @@ pub fn nat44_output_interface_body(is_add: bool, sw_if_index: u32) -> Vec<u8> {
     body.0
 }
 
-/// The body of `nat44_ed_output_interface_get`: no
-/// fields after the standard `{client_index, context}`
-/// header. The reply stream is one
+/// The body of `nat44_ed_output_interface_get`:
+/// `{u32 cursor}` after the standard
+/// `{client_index, context}` header (finding F89:
+/// patch 234 sent an empty body, the pinned VPP
+/// answered no readback at all -- its log records
+/// `Truncated message
+/// 'nat44_ed_output_interface_get' calculated size
+/// 14 is bigger than actual size 10` -- so the -81
+/// readback never proved registration and every
+/// convergent re-apply of a WAN NAT shape wedged at
+/// 502 in tranche 41). The reply stream is one
 /// `nat44_ed_output_interface_details` per registered
-/// output interface, closed by
-/// `nat44_ed_output_interface_get_reply` carrying the
-/// retval -- the readback that decides what an output
-/// add's -81 meant (F87).
-pub fn nat44_output_interface_get_body() -> Vec<u8> {
-    Vec::new()
+/// output interface from `cursor` on, closed by
+/// `nat44_ed_output_interface_get_reply` carrying
+/// `{i32 retval, u32 cursor}` -- the readback that
+/// decides what an output add's -81 meant (F87).
+/// Probe-measured on the pinned VPP (27.02 tree,
+/// three loopback output registrations): cursor 0
+/// streams every registration and the reply cursor
+/// is `u32::MAX` (exhausted); cursor 1 streams from
+/// the second registration on, reply cursor again
+/// `u32::MAX`; an empty table at cursor 0 streams
+/// nothing and the reply cursor is 0; a cursor at
+/// or past the registration count answers retval
+/// -7 with reply cursor `u32::MAX`. A reply cursor
+/// that is neither 0 nor `u32::MAX` is therefore a
+/// continuation point and the caller re-issues from
+/// it (see `nat44_output_registered`); 0 and
+/// `u32::MAX` both end the stream.
+///
+/// Same-shape audit (F89): every dump/get call this
+/// agent makes was checked against its definition
+/// in the pinned tree (or the reflexion plugins'
+/// own `.api` files). `sw_interface_dump` carries
+/// `{sw_if_index, name_filter_valid, name_filter}`
+/// and is sent in that shape; `ikev2_profile_dump`,
+/// `fib_source_dump`, `af_packet_dump`, the fwabf
+/// policy/label/link-state dumps and the reflexion
+/// lannat/dscp-mark/local-control dumps define no
+/// fields after the standard header and are sent
+/// empty. This get was the only call missing a
+/// defined body field.
+pub fn nat44_output_interface_get_body(cursor: u32) -> Vec<u8> {
+    let mut body = BeWriter::default();
+    body.u32(cursor);
+    body.0
 }
 
 /// Parses one `nat44_ed_output_interface_details`
@@ -2679,8 +2715,11 @@ mod tests {
         // encoding the pinned-VPP probe answered).
         assert_eq!(nat44_output_interface_body(true, 3), vec![1, 0, 0, 0, 3]);
         assert_eq!(nat44_output_interface_body(false, 3), vec![0, 0, 0, 0, 3]);
-        // The get readback carries no body fields.
-        assert_eq!(nat44_output_interface_get_body(), Vec::<u8>::new());
+        // The get readback carries {u32 cursor} (F89:
+        // an empty body is truncated by 4 bytes and
+        // the pinned VPP answers nothing).
+        assert_eq!(nat44_output_interface_get_body(0), vec![0, 0, 0, 0]);
+        assert_eq!(nat44_output_interface_get_body(3), vec![0, 0, 0, 3]);
         // One details row: {id, context, sw_if_index}.
         let mut row = BeWriter::default();
         row.u16(100);

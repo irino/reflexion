@@ -1846,19 +1846,44 @@ impl ProdVppApiOps {
 
     /// The `sw_if_index`es holding the NAT44 output
     /// registration, from the
-    /// `nat44_ed_output_interface_get` readback (F87).
+    /// `nat44_ed_output_interface_get` readback
+    /// (F87/F89). The get is cursor-paged: it starts
+    /// at cursor 0 and follows a reply cursor that
+    /// is neither 0 (the empty table's answer) nor
+    /// `u32::MAX` (exhausted, probe-measured on the
+    /// pinned VPP) until the stream ends. A reply
+    /// cursor that does not advance past the cursor
+    /// just sent is a protocol failure, named --
+    /// never an unbounded re-issue loop, and never a
+    /// silently truncated registration list (which
+    /// would misread a registered interface as the
+    /// feature-only residue).
     fn nat44_output_registered(&mut self) -> Result<Vec<u32>, String> {
-        let rows = self
-            .client
-            .dump_with_reply(
-                "nat44_ed_output_interface_get",
-                "nat44_ed_output_interface_details",
-                &vppgen::nat44_output_interface_get_body(),
-            )
-            .map_err(|err| err.to_string())?;
-        rows.iter()
-            .map(|row| vppgen::nat44_output_interface_details_parse(row))
-            .collect()
+        let mut registered = Vec::new();
+        let mut cursor = 0u32;
+        loop {
+            let (rows, reply_cursor) = self
+                .client
+                .dump_with_reply(
+                    "nat44_ed_output_interface_get",
+                    "nat44_ed_output_interface_details",
+                    &vppgen::nat44_output_interface_get_body(cursor),
+                )
+                .map_err(|err| err.to_string())?;
+            for row in &rows {
+                registered.push(vppgen::nat44_output_interface_details_parse(row)?);
+            }
+            match reply_cursor {
+                None | Some(0) | Some(u32::MAX) => return Ok(registered),
+                Some(next) if next > cursor => cursor = next,
+                Some(next) => {
+                    return Err(format!(
+                        "nat44_ed_output_interface_get: reply cursor {next} \
+                         does not advance past the sent cursor {cursor} (F89)"
+                    ));
+                }
+            }
+        }
     }
 
     /// Adds or deletes the NAT44 output registration
@@ -10745,6 +10770,10 @@ mod tests {
                         }
                     }
                     "nat44_ed_output_interface_get" => {
+                        // {u32 cursor} (F89: the empty
+                        // body patch 234 sent was
+                        // truncated and unanswered).
+                        assert_eq!(body.len(), 4, "get body is the cursor");
                         let rows = if *held == Some("output") {
                             vec![2u32.to_be_bytes().to_vec()]
                         } else {
@@ -10843,6 +10872,45 @@ mod tests {
         assert_eq!(*state.lock().unwrap(), None);
         ops.nat44_output_interface_delete("p6-wan-a/1").unwrap();
         assert_eq!(*state.lock().unwrap(), None);
+    }
+
+    #[test]
+    fn nat44_output_readback_follows_the_reply_cursor() {
+        // F89: the get body is {u32 cursor}; a reply
+        // cursor that is neither 0 nor u32::MAX is a
+        // continuation point, and the readback must
+        // collect every page -- a truncated list
+        // would misread a registered interface as
+        // the feature-only residue. The pinned VPP
+        // streams all registrations in one page
+        // (reply cursor u32::MAX; empty table reply
+        // cursor 0), so paging is modelled here.
+        use crate::vppapi::test_support::{FakeAction, FakeVpp};
+        let fake = FakeVpp::start(
+            &[
+                "nat44_ed_output_interface_get",
+                "nat44_ed_output_interface_details",
+            ],
+            move |name, body| {
+                assert_eq!(name, "nat44_ed_output_interface_get");
+                let cursor = u32::from_be_bytes(body.try_into().unwrap());
+                match cursor {
+                    0 => FakeAction::GetDetailsPage(vec![2u32.to_be_bytes().to_vec()], 1),
+                    1 => FakeAction::GetDetails(vec![3u32.to_be_bytes().to_vec()]),
+                    other => panic!("unexpected cursor {other}"),
+                }
+            },
+        );
+        let mut ops = ProdVppApiOps::new(fake.path.clone());
+        assert_eq!(ops.nat44_output_registered().unwrap(), vec![2, 3]);
+        let cursors: Vec<u32> = fake
+            .received
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, body)| u32::from_be_bytes(body.as_slice().try_into().unwrap()))
+            .collect();
+        assert_eq!(cursors, vec![0, 1]);
     }
 
     /// F19 audit: the ACL tag-to-index record is

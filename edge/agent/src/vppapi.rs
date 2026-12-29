@@ -788,15 +788,21 @@ impl VppApiClient {
         body: &[u8],
     ) -> Result<Vec<Vec<u8>>, VppApiError> {
         self.with_reconnect(name, |client| {
-            client.dump_inner(name, details_name, body, false)
+            client
+                .dump_inner(name, details_name, body, false)
+                .map(|(rows, _reply_cursor)| rows)
         })
     }
 
     /// One get-style stream (`nat44_ed_output_interface_get`,
-    /// F87): like [`dump`](Self::dump), but the server
-    /// also sends a `{name}_reply` carrying the retval
-    /// after the details rows. The reply's retval is
-    /// checked when it arrives; the terminating
+    /// F87/F89): like [`dump`](Self::dump), but the
+    /// server also sends a `{name}_reply` carrying
+    /// `{i32 retval, u32 cursor}` after the details
+    /// rows. The reply's retval is checked when it
+    /// arrives and its cursor is returned beside the
+    /// rows (`None` when no reply arrived or it
+    /// carried no cursor field), so a cursor-paged
+    /// get can continue from it; the terminating
     /// `control_ping` still bounds the stream, so a
     /// server whose table carries no such reply (or
     /// never sends one) is read the same way.
@@ -805,7 +811,7 @@ impl VppApiClient {
         name: &str,
         details_name: &str,
         body: &[u8],
-    ) -> Result<Vec<Vec<u8>>, VppApiError> {
+    ) -> Result<(Vec<Vec<u8>>, Option<u32>), VppApiError> {
         self.with_reconnect(name, |client| {
             client.dump_inner(name, details_name, body, true)
         })
@@ -817,7 +823,7 @@ impl VppApiClient {
         details_name: &str,
         body: &[u8],
         with_reply: bool,
-    ) -> Result<Vec<Vec<u8>>, VppApiError> {
+    ) -> Result<(Vec<Vec<u8>>, Option<u32>), VppApiError> {
         self.ensure_connected()?;
         let dump_id = self.id(name)?;
         let details_id = self.id(details_name)?;
@@ -839,14 +845,21 @@ impl VppApiClient {
         self.round_trip_send(dump_id, &full.0)?;
         self.round_trip_send(ping_id, &context.to_be_bytes())?;
         let mut out = Vec::new();
+        let mut reply_cursor = None;
         loop {
             let frame = self.recv_frame()?;
             let got = BeReader::message_id(&frame)?;
             if Some(got) == reply_id {
-                // The get reply: {id, context, retval}.
+                // The get reply: {id, context, retval,
+                // cursor} (F89: the cursor field is part
+                // of the defined reply; a short reply
+                // without it reads as no continuation).
                 // A nonzero retval is the readback
                 // failing, named like any call error.
                 check_retval(name, &frame, 6)?;
+                reply_cursor = frame
+                    .get(10..14)
+                    .map(|raw| u32::from_be_bytes(raw.try_into().unwrap()));
                 continue;
             }
             if got == ping_reply_id {
@@ -858,7 +871,7 @@ impl VppApiClient {
                         "{name}: control_ping_reply for context {ctx}, expected {context}"
                     )));
                 }
-                return Ok(out);
+                return Ok((out, reply_cursor));
             }
             if got != details_id {
                 return Err(VppApiError::Protocol(format!(
@@ -931,8 +944,14 @@ pub(crate) mod test_support {
         /// A get-style stream's detail payloads (the
         /// details message is the request name with
         /// `_get` replaced by `_details`), followed by
-        /// the `{name}_reply` retval 0 (F87).
+        /// the `{name}_reply` retval 0 and reply
+        /// cursor `u32::MAX` -- the exhausted shape
+        /// the pinned VPP answers (F87/F89).
         GetDetails(Vec<Vec<u8>>),
+        /// Like `GetDetails`, with an explicit reply
+        /// cursor: a continuation point the caller
+        /// must re-issue from (F89).
+        GetDetailsPage(Vec<Vec<u8>>, u32),
         /// Close the connection without replying: the
         /// peer died mid-call (F51).
         Drop,
@@ -1151,6 +1170,23 @@ pub(crate) mod test_support {
                     reply.u16(ids[&format!("{name}_reply")]);
                     reply.u32(context);
                     reply.u32(0);
+                    reply.u32(u32::MAX);
+                    write_frame(&mut stream, &reply.0);
+                }
+                FakeAction::GetDetailsPage(rows, cursor) => {
+                    let details = format!("{}_details", name.trim_end_matches("_get"));
+                    for row in rows {
+                        let mut reply = super::BeWriter::default();
+                        reply.u16(ids[&details]);
+                        reply.u32(context);
+                        reply.bytes(&row);
+                        write_frame(&mut stream, &reply.0);
+                    }
+                    let mut reply = super::BeWriter::default();
+                    reply.u16(ids[&format!("{name}_reply")]);
+                    reply.u32(context);
+                    reply.u32(0);
+                    reply.u32(cursor);
                     write_frame(&mut stream, &reply.0);
                 }
             }
