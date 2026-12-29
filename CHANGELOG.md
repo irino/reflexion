@@ -210,6 +210,38 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Changed
 
+- **QoS/appid partial-apply records and name-book
+  data-plane stamps** (finding F90, open item ED-02,
+  patch 237): tranche 41's QoS withdrawal was
+  followed by a VPP SIGSEGV in `policer_plugin.so`
+  on ping (reproduced twice; the crash mechanism
+  itself is unproven and no speculative fix is
+  claimed), and watchdog recovery then dropped the
+  name-book `pci:` records against a restarted
+  VPP's empty dump, wedging every recovery apply.
+  The code-provable parts are fixed: QoS records
+  are written before programming, so a partial
+  apply's attached policer is reachable by the
+  withdrawal converge; the appid record is cloned,
+  not taken, so a failed rebuild keeps the record
+  naming its tables/policers for the retry and the
+  withdrawal; dscp-mark rules clear before
+  classify detach/delete, and stale classify
+  bindings detach before same-named policers are
+  recreated; teardown distinguishes a failed
+  interface dump (fail by name, record kept) from
+  a proven-absent interface instead of deleting
+  possibly-referenced policers/tables; name-book
+  records carry the data plane they were proven
+  on, same-plane records survive an empty or
+  incomplete dump, other-plane records still drop
+  as F29 residue, and legacy records drop only on
+  populated evidence. Live re-verification pending
+  (tranche 42, QoS withdrawal and VPP-restart
+  recovery with policer/classify/mark captures);
+  the SIGSEGV mechanism stays unproven, no pass
+  claimed, guard unchanged, 21 parents unchanged.
+
 - **NAT44 output readback sends its cursor**
   (finding F89, open item ED-02, patch 236): the
   `nat44_ed_output_interface_get` readback that

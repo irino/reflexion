@@ -1129,6 +1129,7 @@ pub struct ProdVppApiOps {
 /// learn their indexes; tables of a previous process
 /// stay behind unattached once the feature is
 /// re-pointed — memory only).
+#[derive(Clone)]
 struct AppIdApplied {
     /// The desired state as applied.
     desired: AppIdDesired,
@@ -1209,13 +1210,30 @@ impl ProdVppApiOps {
     /// through the live dump (the same lookup
     /// `acl_apply` performs inline).
     fn if_index(&mut self, interface: &str) -> Result<u32, String> {
-        self.transport
+        self.if_index_opt(interface)?
+            .ok_or_else(|| format!("interface {interface} not in the dataplane"))
+    }
+
+    /// Like [`if_index`](Self::if_index), but an
+    /// interface absent from a successful dump is
+    /// `Ok(None)` and only a failed dump is `Err`
+    /// (finding F90): teardown paths that delete
+    /// objects an interface may still reference
+    /// (policer input, classify attach) must tell
+    /// "the interface is gone, its references died
+    /// with it" from "the dump failed, the
+    /// references may still be live" -- deleting a
+    /// referenced policer/table on a dump failure
+    /// is how a withdrawal leaves the datapath
+    /// pointing at freed policer state.
+    fn if_index_opt(&mut self, interface: &str) -> Result<Option<u32>, String> {
+        Ok(self
+            .transport
             .interfaces()
             .map_err(String::from)?
             .into_iter()
             .find(|(_, name)| name == interface)
-            .map(|(index, _)| index)
-            .ok_or_else(|| format!("interface {interface} not in the dataplane"))
+            .map(|(index, _)| index))
     }
 
     /// One binary-API call whose standard reply retval
@@ -1703,6 +1721,30 @@ impl ProdVppApiOps {
             .as_ref()
             .map(|applied| applied.policy.classification_attached)
             != Some(policy.classification_attached);
+        // F90: record before programming, not after.
+        // A failure part-way (the tranche-41 shape: a
+        // later section of the same apply wedged at
+        // 502, or a policer call itself failing after
+        // the input attach landed) left an attached
+        // policer no record named, so the withdrawal
+        // converge -- which tears down recorded
+        // interfaces only -- never detached or
+        // deleted it. With the record in place first,
+        // every partial state is reachable by the
+        // next converge: re-apply re-asserts
+        // convergently, withdrawal detaches then
+        // deletes. The deletes below tolerate absence,
+        // so recording an object that was never
+        // created is harmless.
+        self.qos_applied.insert(
+            interface.to_string(),
+            QosApplied {
+                map_id,
+                interface_policer: interface_policer.clone(),
+                classification_policer: classification_policer.clone(),
+                policy: policy.clone(),
+            },
+        );
         if previous_inbound.is_some() && (previous_inbound != policy.inbound || supersede_moved) {
             let applied = previous
                 .as_ref()
@@ -1757,10 +1799,15 @@ impl ProdVppApiOps {
         // The interface may already be gone from the
         // dump (it was removed first); its marking and
         // input-policer state die with it, so an
-        // unresolvable index only skips those two
-        // calls — the policers and the map are deleted
-        // by name/id regardless.
-        if let Ok(sw_if_index) = self.if_index(interface) {
+        // absent index only skips those two calls --
+        // the policers and the map are deleted by
+        // name/id regardless. A failed dump is not
+        // absence (F90): the interface and its
+        // policer-input reference may still be live,
+        // so the teardown fails by name and the
+        // record stays for the next apply instead of
+        // deleting a still-referenced policer.
+        if let Some(sw_if_index) = self.if_index_opt(interface)? {
             let body = vppgen::qos_mark_enable_disable_body(
                 false,
                 sw_if_index,
@@ -2554,13 +2601,38 @@ impl VppApiOps for ProdVppApiOps {
         // success, so a failed rebuild is retried by
         // the next apply (its deletes tolerate absence;
         // tables a failed attempt created before the
-        // failure stay behind unattached and empty —
+        // failure stay behind unattached and empty --
         // memory only, no session points at them and
-        // no interface does).
+        // no interface does). Finding F90: the record
+        // is cloned, not taken -- taking it meant a
+        // rebuild that failed part-way (the
+        // tranche-41 shape, a wedged apply between
+        // detach and recreate) lost the only record
+        // naming the attached tables and policers,
+        // and a later withdrawal with an empty
+        // desired state converged nothing, leaving
+        // classify state pointing at deleted
+        // policers. The dscp-mark rules clear before
+        // any detach/delete for the same reason: the
+        // mark node sits downstream of
+        // policer-classify (F41/F43) and must not
+        // keep consuming a classification whose
+        // tables and policers are being deleted; the
+        // desired rules are reprogrammed at the end
+        // of a successful rebuild.
         let had_record = self.appid_applied.is_some();
-        if let Some(applied) = self.appid_applied.take() {
+        if had_record {
+            self.dscp_mark_converge(&[])?;
+        }
+        if let Some(applied) = self.appid_applied.clone() {
             for (interface, head) in &applied.attached {
-                if let Ok(sw_if_index) = self.if_index(interface) {
+                // F90: a failed dump is not absence --
+                // the attach may still be live, and
+                // deleting its tables/policers under it
+                // is the referenced-object deletion the
+                // teardown must not do. Fail by name;
+                // the record stays for the retry.
+                if let Some(sw_if_index) = self.if_index_opt(interface)? {
                     let body =
                         vppgen::policer_classify_set_interface_body(sw_if_index, *head, false);
                     self.call_checked("policer_classify_set_interface", CallIntent::Delete, &body)?;
@@ -2602,7 +2674,26 @@ impl VppApiOps for ProdVppApiOps {
                 Err(err) if had_record => return Err(err),
                 Err(_) => {}
             }
+            self.appid_applied = None;
             return Ok(());
+        }
+        // F90: detach any stale classify binding on
+        // the desired attach interfaces before
+        // creating policers. Recreating a same-named
+        // policer deletes the leftover first
+        // (`appid_create_policer`), and a binding
+        // left by a previous agent process can still
+        // point classify sessions at that policer;
+        // deleting it under a live binding is the
+        // referenced-object deletion this ordering
+        // avoids. The attach stage below re-reads
+        // the binding and verifies it, as before.
+        for (interface, _scope) in &desired.attaches {
+            if let Some(stale) = self.classify_binding(interface)? {
+                let sw_if_index = self.if_index(interface)?;
+                let body = vppgen::policer_classify_set_interface_body(sw_if_index, stale, false);
+                self.call_checked("policer_classify_set_interface", CallIntent::Delete, &body)?;
+            }
         }
         let mut policer_indexes: HashMap<String, u32> = HashMap::new();
         for (name, config) in &desired.policers {
@@ -3668,6 +3759,26 @@ pub struct NameBook {
     /// it. Absent in books written before patch 102.
     #[serde(default)]
     pub physical: HashMap<String, String>,
+    /// Backend `dev_id` -> the data plane the
+    /// record was proven on (the `--dataplane`
+    /// spelling, finding F90): records are not plane-scoped in
+    /// `records` itself, so the F29 residue drop
+    /// judged a record purely by whether the current
+    /// plane's evidence listed it -- and a VPP
+    /// restart's momentarily empty/incomplete
+    /// interface dump dropped same-plane `pci:`
+    /// records, after which resolution fell back to
+    /// the placeholder and every watchdog recovery
+    /// apply failed `lcp create pci-...` unknown
+    /// input with the interfaces down (tranche 41).
+    /// A record proven on the current data plane
+    /// is kept through an unproven dump; a record
+    /// proven on another data plane is the F29
+    /// residue and drops. Absent in books written
+    /// before patch 237 (legacy records keep the
+    /// evidence rule, with an empty-evidence guard).
+    #[serde(default)]
+    pub families: HashMap<String, String>,
 }
 
 impl NameBook {
@@ -3696,11 +3807,17 @@ impl NameBook {
     /// `pci:… -> p6-…` seed above all — must survive the
     /// real NICs being kernel-visible under the same
     /// dev_ids. Returns whether the book changed.
-    fn seed_from_inventory(&mut self, inventory: &[(String, String)], dev_ids: &[String]) -> bool {
+    fn seed_from_inventory(
+        &mut self,
+        inventory: &[(String, String)],
+        dev_ids: &[String],
+        family: &str,
+    ) -> bool {
         let mut changed = false;
         for (dev_id, name) in inventory {
             if dev_ids.iter().any(|wanted| wanted == dev_id) && !self.records.contains_key(dev_id) {
                 self.records.insert(dev_id.clone(), name.clone());
+                self.families.insert(dev_id.clone(), family.to_string());
                 changed = true;
             }
         }
@@ -3744,6 +3861,7 @@ impl NameBook {
                 continue;
             }
             if self.records.get(&dev_id) != Some(name) {
+                self.families.remove(&dev_id);
                 self.records.insert(dev_id, name.clone());
                 changed = true;
             }
@@ -3756,30 +3874,58 @@ impl NameBook {
     /// on kernel-family planes the evidence is the
     /// host inventory's netdev names, on VPP planes
     /// the live interface dump. Records are not
-    /// plane-scoped, so without this a VPP name
-    /// persisted before a plane switch (`p6-wan-a/1`)
-    /// resolved as a kernel netdev name afterwards —
-    /// tranche 8 needed manual name-book surgery —
-    /// and a kernel name likewise resolved as a VPP
-    /// name on the way back. An explicit operator
-    /// mapping for the same `dev_id` is exempt: it is
-    /// the operator's current provisioning statement
-    /// (F11), re-seeded at every construction, and
-    /// the lab veth it names may not be in the
-    /// inventory evidence. Returns the dropped
-    /// `(dev_id, name)` pairs for the caller's log.
+    /// plane-scoped in `records` itself, so without
+    /// this a VPP name persisted before a plane
+    /// switch (`p6-wan-a/1`) resolved as a kernel
+    /// netdev name afterwards -- tranche 8 needed
+    /// manual name-book surgery -- and a kernel name
+    /// likewise resolved as a VPP name on the way
+    /// back. An explicit operator mapping for the
+    /// same `dev_id` is exempt: it is the operator's
+    /// current provisioning statement (F11),
+    /// re-seeded at every construction, and the lab
+    /// veth it names may not be in the inventory
+    /// evidence.
+    ///
+    /// Finding F90 narrows the drop: a record proven
+    /// on the current data plane (`families`, the
+    /// `--dataplane` spelling -- af-packet host names
+    /// and DPDK names differ within the VPP family,
+    /// so family granularity would keep residue
+    /// across that switch) is
+    /// never dropped for absence from one dump -- a
+    /// VPP restart's dump is empty or incomplete
+    /// until the startup exec recreates the
+    /// interfaces, and tranche 41's watchdog
+    /// recovery dropped the same-plane `pci:`
+    /// records that way, after which placeholder
+    /// resolution wedged every recovery apply. A
+    /// record proven on another data plane is exactly
+    /// the F29 residue and drops. A legacy record
+    /// with no family keeps the evidence rule, but
+    /// evidence that proves nothing beyond the
+    /// always-present loopback (`local0` / `lo`) is
+    /// an empty dump, not proof of residue, and
+    /// drops nothing. A proven record's family is
+    /// (re)stamped here, so legacy records gain
+    /// their family the first time a dump proves
+    /// them. Returns the dropped `(dev_id, name)`
+    /// pairs for the caller's log.
     fn drop_unproven_records(
         &mut self,
         dev_ids: &[String],
         proven: &std::collections::HashSet<String>,
         explicit: &[(String, String)],
+        family: &str,
     ) -> Vec<(String, String)> {
+        let evidence_populated = proven.iter().any(|name| name != "local0" && name != "lo");
         let mut dropped = Vec::new();
         for dev_id in dev_ids {
-            let Some(name) = self.records.get(dev_id) else {
+            let Some(name) = self.records.get(dev_id).cloned() else {
                 continue;
             };
-            if proven.contains(name) {
+            if proven.contains(&name) {
+                self.families.insert(dev_id.clone(), family.to_string());
                 continue;
             }
             if explicit.iter().any(|(mapped_id, mapped_name)| {
@@ -3787,14 +3933,21 @@ impl NameBook {
                 // bare-PCI explicit key still exempts
                 // the record it seeded.
                 normalize_interface_map_key(mapped_id).as_deref() == Ok(dev_id.as_str())
-                    && mapped_name == name
+                    && mapped_name == &name
             }) {
                 continue;
             }
-            dropped.push((dev_id.clone(), name.clone()));
+            match self.families.get(dev_id).map(String::as_str) {
+                Some(proven_family) if proven_family == family => continue,
+                Some(_) => {}
+                None if !evidence_populated => continue,
+                None => {}
+            }
+            dropped.push((dev_id.clone(), name));
         }
         for (dev_id, _) in &dropped {
             self.records.remove(dev_id);
+            self.families.remove(dev_id);
         }
         dropped
     }
@@ -6384,6 +6537,12 @@ impl RealTarget {
         self.names
             .records
             .insert(dev_id.to_string(), name.to_string());
+        // F90: the record is proven on this target's
+        // plane family, so a later empty dump on the
+        // same family cannot drop it.
+        self.names
+            .families
+            .insert(dev_id.to_string(), self.dataplane.as_str().to_string());
         let _ = self.names.save(&self.cfg.state_dir);
     }
 
@@ -10250,9 +10409,12 @@ impl PlanTarget for RealTarget {
             // rendered against a VPP name.
             let proven: std::collections::HashSet<String> =
                 gathered.iter().map(|iface| iface.name.clone()).collect();
-            let dropped =
-                self.names
-                    .drop_unproven_records(dev_ids, &proven, &self.cfg.interface_map);
+            let dropped = self.names.drop_unproven_records(
+                dev_ids,
+                &proven,
+                &self.cfg.interface_map,
+                self.dataplane.as_str(),
+            );
             for (dev_id, name) in &dropped {
                 eprintln!(
                     "reflexion-agent: dropping name-book record \
@@ -10265,7 +10427,11 @@ impl PlanTarget for RealTarget {
                 .into_iter()
                 .filter_map(|iface| iface.dev_id.map(|dev_id| (dev_id, iface.name)))
                 .collect();
-            if !dropped.is_empty() || self.names.seed_from_inventory(&inventory, dev_ids) {
+            if !dropped.is_empty()
+                || self
+                    .names
+                    .seed_from_inventory(&inventory, dev_ids, self.dataplane.as_str())
+            {
                 let _ = self.names.save(&self.cfg.state_dir);
             }
         }
@@ -10295,9 +10461,12 @@ impl PlanTarget for RealTarget {
                 // nothing (the records stay, as before).
                 let proven: std::collections::HashSet<String> =
                     dump.iter().map(|(_, name)| name.clone()).collect();
-                let dropped =
-                    self.names
-                        .drop_unproven_records(dev_ids, &proven, &self.cfg.interface_map);
+                let dropped = self.names.drop_unproven_records(
+                    dev_ids,
+                    &proven,
+                    &self.cfg.interface_map,
+                    self.dataplane.as_str(),
+                );
                 for (dev_id, name) in &dropped {
                     eprintln!(
                         "reflexion-agent: dropping name-book record \
@@ -10362,6 +10531,14 @@ impl PlanTarget for RealTarget {
                         self.names
                             .records
                             .insert(requested.clone(), vpp_name.clone());
+                        changed = true;
+                    }
+                    if self.names.families.get(&requested).map(String::as_str)
+                        != Some("vpp-dpdk-afpacket-wan")
+                    {
+                        self.names
+                            .families
+                            .insert(requested.clone(), "vpp-dpdk-afpacket-wan".to_string());
                         changed = true;
                     }
                     if self.names.physical.get(&requested) != Some(&physical_name) {
@@ -15551,6 +15728,81 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
     }
 
     #[test]
+    fn qos_partial_apply_record_survives_for_withdrawal() {
+        // F90: a QoS apply that fails after the
+        // interface policer is attached (here the
+        // classification policer add fails) must
+        // leave a record the withdrawal converge can
+        // tear down -- detach before delete, in that
+        // order -- instead of an unrecorded attached
+        // policer no later apply removes.
+        use crate::vppapi::test_support::{FakeAction, FakeVpp};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let fail_classification = Arc::new(AtomicBool::new(true));
+        let fake_fail = fail_classification.clone();
+        let mut policer_adds = 0u32;
+        let fake = FakeVpp::start(
+            &[
+                "sw_interface_dump",
+                "sw_interface_details",
+                "qos_egress_map_update",
+                "qos_mark_enable_disable",
+                "policer_add_del",
+                "policer_input",
+                "qos_egress_map_delete",
+            ],
+            move |name, body| match name {
+                "sw_interface_dump" => {
+                    let mut row = crate::vppapi::BeWriter::default();
+                    row.u32(1);
+                    row.bytes(&[0u8; 93]);
+                    row.fixed_string("GigabitEthernet0/8/0", 64);
+                    FakeAction::Details(vec![row.0])
+                }
+                "policer_add_del" if body[0] == 1 => {
+                    policer_adds += 1;
+                    if policer_adds == 2 && fake_fail.swap(false, Ordering::SeqCst) {
+                        FakeAction::Retval(-73)
+                    } else {
+                        FakeAction::Retval(0)
+                    }
+                }
+                _ => FakeAction::Retval(0),
+            },
+        );
+        let policy = QosPolicyIface {
+            policy: "gold".to_string(),
+            interface: "GigabitEthernet0/8/0".to_string(),
+            inbound: Some(QosInbound {
+                high: 90,
+                medium: 70,
+                low: 50,
+                rx_kbps: 100_000,
+            }),
+            queue_dscp: Vec::new(),
+            classification_attached: false,
+        };
+        let mut ops = ProdVppApiOps::new(fake.path.clone());
+        assert!(ops.qos_converge(&[], &[policy]).is_err());
+        // Withdrawal reaches the partial state.
+        ops.qos_converge(&[], &[]).unwrap();
+        let names = fake.call_names();
+        let detach = names
+            .iter()
+            .rposition(|name| name == "policer_input")
+            .expect("withdrawal detaches the interface policer");
+        let delete = names
+            .iter()
+            .rposition(|name| name == "policer_add_del")
+            .expect("withdrawal deletes the policers");
+        assert!(detach < delete, "detach before delete: {names:?}");
+        assert!(
+            names.contains(&"qos_egress_map_delete".to_string()),
+            "{names:?}"
+        );
+    }
+
+    #[test]
     fn lan_nat_lines_converge_with_paired_rules_and_loopback() {
         struct SharedOps(Arc<Mutex<FakeVppApiOps>>);
         impl VppApiOps for SharedOps {
@@ -16298,6 +16550,14 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
             cfg.clone(),
         );
         target.register_interface("pci:0000:00:08.00", "p6-wan-a/1");
+        // The record was proven on the VPP family
+        // before the switch (F90 family stamp); on
+        // the kernel plane it is F29 residue.
+        target
+            .names
+            .families
+            .insert("pci:0000:00:08.00".to_string(), "vpp-af-xdp".to_string());
+        let _ = target.names.save(dir.path());
         let names = target.interface_names(&["pci:0000:00:08.00".to_string()]);
         assert_ne!(names["pci:0000:00:08.00"], "p6-wan-a/1");
         assert!(
@@ -16336,6 +16596,93 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
         );
         let names = target.interface_names(&["pci:0000:00:08.00".to_string()]);
         assert_ne!(names["pci:0000:00:08.00"], "p6-wan-a");
+    }
+
+    #[test]
+    fn name_book_same_family_record_survives_an_empty_dump() {
+        // F90 (tranche 41): a VPP restart's dump is
+        // empty/incomplete until the startup exec
+        // recreates the interfaces; dropping the
+        // same-plane pci: records then wedged every
+        // watchdog recovery apply on placeholder
+        // resolution. Same-family records survive an
+        // unproven dump, legacy records survive
+        // empty evidence, other-family and
+        // legacy-with-populated-evidence records
+        // still drop (F29).
+        let dev = vec!["pci:0000:00:08.00".to_string()];
+        let empty: std::collections::HashSet<String> = ["local0".to_string()].into_iter().collect();
+        let populated: std::collections::HashSet<String> =
+            ["local0".to_string(), "p6-wan-a/1".to_string()]
+                .into_iter()
+                .collect();
+        let book_with = |family: Option<&str>| {
+            let mut book = NameBook::default();
+            book.records
+                .insert(dev[0].clone(), "p6-wan-a/1".to_string());
+            if let Some(family) = family {
+                book.families.insert(dev[0].clone(), family.to_string());
+            }
+            book
+        };
+        // Same family, empty dump: kept.
+        let mut book = book_with(Some("vpp-af-xdp"));
+        assert!(book
+            .drop_unproven_records(&dev, &empty, &[], "vpp-af-xdp")
+            .is_empty());
+        assert!(book.records.contains_key(&dev[0]));
+        // Same family, populated dump without it
+        // (interfaces not yet recreated): kept.
+        let mut book = book_with(Some("vpp-af-xdp"));
+        let other: std::collections::HashSet<String> =
+            ["local0".to_string(), "p6-lan1/0".to_string()]
+                .into_iter()
+                .collect();
+        assert!(book
+            .drop_unproven_records(&dev, &other, &[], "vpp-af-xdp")
+            .is_empty());
+        // Legacy, empty evidence: kept.
+        let mut book = book_with(None);
+        assert!(book
+            .drop_unproven_records(&dev, &empty, &[], "vpp-af-xdp")
+            .is_empty());
+        // Legacy, populated evidence without it:
+        // dropped (F29), family entry with it.
+        let mut book = book_with(None);
+        book.records.insert(dev[0].clone(), "p6-wan-a".to_string());
+        assert_eq!(
+            book.drop_unproven_records(&dev, &populated, &[], "vpp-af-xdp")
+                .len(),
+            1
+        );
+        assert!(!book.records.contains_key(&dev[0]));
+        // Other family: dropped even on empty
+        // evidence (the plane switch is the proof).
+        let mut book = book_with(Some("vpp-af-xdp"));
+        assert_eq!(
+            book.drop_unproven_records(&dev, &empty, &[], "kernel")
+                .len(),
+            1
+        );
+        // Another VPP variant is still residue:
+        // af-packet host names do not exist on the
+        // DPDK plane (the plane-switch test caught
+        // family-granularity keeping them).
+        let mut book = book_with(Some("vpp-dpdk-afpacket-wan"));
+        assert_eq!(
+            book.drop_unproven_records(&dev, &other, &[], "vpp-dpdk")
+                .len(),
+            1
+        );
+        // Proven: kept and family (re)stamped.
+        let mut book = book_with(None);
+        assert!(book
+            .drop_unproven_records(&dev, &populated, &[], "vpp-af-xdp")
+            .is_empty());
+        assert_eq!(
+            book.families.get(&dev[0]).map(String::as_str),
+            Some("vpp-af-xdp")
+        );
     }
 
     #[test]
@@ -16433,13 +16780,16 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
             ("pci:0000:00:09.00".to_string(), "enp0s9".to_string()),
         ];
         let wanted = vec!["pci:0000:00:08.00".to_string()];
-        assert!(book.seed_from_inventory(&inventory, &wanted));
+        assert!(book.seed_from_inventory(&inventory, &wanted, "kernel"));
         assert_eq!(
             book.records.get("pci:0000:00:08.00").map(String::as_str),
             Some("enp0s8")
         );
         assert!(!book.records.contains_key("pci:0000:00:09.00"));
-        assert!(!book.seed_from_inventory(&inventory, &wanted), "idempotent");
+        assert!(
+            !book.seed_from_inventory(&inventory, &wanted, "kernel"),
+            "idempotent"
+        );
     }
 
     #[test]
@@ -16458,7 +16808,7 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
             "pci:0000:00:08.00".to_string(),
             "pci:0000:00:09.00".to_string(),
         ];
-        assert!(book.seed_from_inventory(&inventory, &wanted));
+        assert!(book.seed_from_inventory(&inventory, &wanted, "kernel"));
         assert_eq!(
             book.records.get("pci:0000:00:08.00").map(String::as_str),
             Some("p6-wan-a"),

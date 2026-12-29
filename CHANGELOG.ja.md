@@ -208,6 +208,31 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Changed
 
+- **QoS/appid部分適用記録とname-book dataplane刻印**
+  （欠陥F90、未決事項ED-02、パッチ237）：第41弾では
+  QoS撤回後のpingでVPPが`policer_plugin.so`で
+  SIGSEGVした（2回再現。クラッシュ機構自体は未証明
+  で、推測修正は主張しない）。続くwatchdog復旧は
+  再起動直後VPPの空dumpに対してname-bookの`pci:`
+  記録を脱落させ、復旧applyが全て詰まった。コード
+  側で確定できる部分を修正した：QoS記録は投入前に
+  書き、部分適用で付着したpolicerを撤回収束が
+  到達できるようにした。appid記録はtakeではなく
+  cloneし、失敗した再構築でも表／policerを名指し
+  する記録を再試行と撤回のために残す。dscp-mark
+  ルールはclassify detach／削除の前に消し、陳腐化
+  したclassify bindingは同名policer再作成の前に
+  detachする。撤回はインタフェースdump失敗（名指し
+  失敗、記録保持）と不在証明を区別し、参照中かも
+  しれないpolicer／表を削除しない。name-book記録は
+  証明されたdataplaneを持ち、同dataplane記録は空／
+  不完全dumpでも残り、他dataplane記録はF29残留として
+  脱落し、旧記録は証拠が揃った場合のみ脱落する。
+  実機再検証待ち（第42弾、QoS撤回とVPP再起動復旧を
+  policer／classify／mark捕捉付きで）。SIGSEGV機構は
+  未証明のまま、合格主張なし、ガード不変、未決親
+  21件不変。
+
 - **NAT44 output読み戻しがcursorを送るよう修正**
   （欠陥F89、未決事項ED-02、パッチ236）：output追加の
   -81を判定する`nat44_ed_output_interface_get`読み戻し
