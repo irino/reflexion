@@ -208,6 +208,23 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Changed
 
+- **bpf_link経由のXDP残留detach**（発見事項F90、
+  未決事項ED-02、パッチ243）：第43弾脚0で、パッチ240の
+  detachではVPPのAF-XDPプログラムを外せないことが
+  確定しました。プログラムは`bpf_link`に保持されて
+  いるため`ip link set dev <name> xdp off`は
+  `Can't replace active BPF XDP link`で拒否され、
+  kernel/cradleの全applyが502で詰まりました（連続10回。
+  ガード自体はPASS、脚1以降は未実施）。この拒否形状
+  のときだけlinkのforce-detachへ回します。agentは
+  `bpftool -j link show`を一覧し、対象plan port上の
+  `type:"xdp"` linkだけを選び（管理・`lo`・
+  `tailscale0`は不触、同一netdev上のtcx linkは対象外）、
+  linkごとに`bpftool link detach id <n>`を実行し、
+  `ip -details`読み戻しで検証します。bpftool不在、
+  一覧の解析不能、一致linkなし、detach拒否はいずれも
+  名指しapply失敗のままです。実機再検証待ちで合格
+  主張はなく、未決親21件不変です。
 - **nat1to1 identity抑制とedgeAccess identity描画**
   （発見事項F90、未決事項ED-02、パッチ241）：第42弾の
   nat1to1はWAN NAT有効時にinboundが拒否され、無効時は

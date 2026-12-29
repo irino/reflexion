@@ -414,6 +414,19 @@ pub struct FakeRunner {
     /// answers the no-program shape instead of the
     /// healthy AF-XDP shape below.
     xdp_detached: Vec<String>,
+    /// Netdevs whose XDP program is held by a
+    /// `bpf_link` (finding F90, tranche 43): `ip link
+    /// set dev <name> xdp off` answers the measured
+    /// `Error: Can't replace active BPF XDP link.`
+    /// and only `bpftool link detach id <n>` (the
+    /// `BPF_LINK_DETACH` force-detach) removes it.
+    /// `bpftool -j link show` lists one `type:"xdp"`
+    /// entry per such netdev (prog 42, ifindex 3, as
+    /// the `ip -details` shape below renders), plus
+    /// decoys that must never be detached: a tcx
+    /// link on the first listed netdev (the cradle
+    /// punt shape) and an XDP link on `enp0s17`.
+    xdp_via_link: Vec<String>,
     forwarding_table_rows: Vec<(bool, String, Option<String>, String, u32)>,
 }
 
@@ -457,6 +470,15 @@ impl FakeRunner {
     /// finding F56).
     pub fn fib_missing_until_reassert(mut self, prefix: &str) -> Self {
         self.fib_missing_until_reassert.push(prefix.to_string());
+        self
+    }
+
+    /// Holds `name`'s XDP program through a
+    /// `bpf_link` instead of a legacy attachment
+    /// (builder form, finding F90 tranche 43; see
+    /// [`FakeRunner::xdp_via_link`]).
+    pub fn xdp_via_link(mut self, name: &str) -> Self {
+        self.xdp_via_link.push(name.to_string());
         self
     }
 
@@ -657,18 +679,78 @@ impl CommandRunner for FakeRunner {
                 success: true,
             });
         }
+        // F90 tranche-43 simulation: a bpf_link-held
+        // XDP program refuses the netlink detach with
+        // the kernel extack tranche 43 measured, and
+        // only the link force-detach removes it.
+        if toks.as_slice() == ["bpftool", "-j", "link", "show"] {
+            let mut entries: Vec<String> = self
+                .xdp_via_link
+                .iter()
+                .enumerate()
+                .filter(|(_, name)| !self.xdp_detached.iter().any(|seen| seen == *name))
+                .map(|(index, name)| {
+                    format!(
+                        "{{\"id\":{},\"type\":\"xdp\",\"prog_id\":42,\
+                         \"devname\":\"{name}\",\"ifindex\":{}}}",
+                        100 + index,
+                        3 + index
+                    )
+                })
+                .collect();
+            if let Some(first) = self.xdp_via_link.first() {
+                entries.push(format!(
+                    "{{\"id\":900,\"type\":\"tcx\",\"prog_id\":43,\
+                     \"devname\":\"{first}\",\"ifindex\":3,\
+                     \"attach_type\":\"tcx_ingress\"}}"
+                ));
+            }
+            entries.push(
+                "{\"id\":901,\"type\":\"xdp\",\"prog_id\":44,\
+                 \"devname\":\"enp0s17\",\"ifindex\":2}"
+                    .to_string(),
+            );
+            return Ok(CmdOutput::ok(format!("[{}]", entries.join(","))));
+        }
+        if let ["bpftool", "link", "detach", "id", id] = toks.as_slice() {
+            if let Ok(id) = id.parse::<usize>() {
+                if (100..100 + self.xdp_via_link.len()).contains(&id) {
+                    let name = self.xdp_via_link[id - 100].clone();
+                    if !self.xdp_detached.contains(&name) {
+                        self.xdp_detached.push(name);
+                    }
+                }
+            }
+            return Ok(CmdOutput::default_ok());
+        }
         if let ["ip", "link", "set", "dev", name, mode, "off"] = toks.as_slice() {
-            if matches!(*mode, "xdp" | "xdpgeneric" | "xdpoffload")
-                && !self.xdp_detached.iter().any(|seen| seen == name)
-            {
-                self.xdp_detached.push(name.to_string());
+            if matches!(*mode, "xdp" | "xdpgeneric" | "xdpoffload") {
+                if self.xdp_via_link.iter().any(|seen| seen == name)
+                    && !self.xdp_detached.iter().any(|seen| seen == name)
+                {
+                    return Ok(CmdOutput::failed(
+                        "Error: Can't replace active BPF XDP link.".to_string(),
+                    ));
+                }
+                if !self.xdp_detached.iter().any(|seen| seen == name) {
+                    self.xdp_detached.push(name.to_string());
+                }
             }
         }
         if let ["ip", "-details", "link", "show", "dev", name] = toks.as_slice() {
+            // Link-held netdevs get distinct ifindexes
+            // (3, 4, ... in registration order), as
+            // real netdevs do; the bpftool listing
+            // above renders the same numbers.
+            let ifindex = self
+                .xdp_via_link
+                .iter()
+                .position(|seen| seen == name)
+                .map_or(3, |index| 3 + index);
             if self.xdp_detached.iter().any(|seen| seen == name) {
                 return Ok(CmdOutput {
                     stdout: format!(
-                        "3: {name}: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 \
+                        "{ifindex}: {name}: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 \
                          qdisc noqueue state UP mode DEFAULT group default qlen 1000\n    \
                          link/ether 4a:18:96:eb:83:b2 brd ff:ff:ff:ff:ff:ff\n"
                     ),
@@ -685,7 +767,7 @@ impl CommandRunner for FakeRunner {
             // overrides this with `respond`.
             return Ok(CmdOutput {
                 stdout: format!(
-                    "3: {name}: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 xdp \
+                    "{ifindex}: {name}: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 xdp \
                      qdisc noqueue state UP mode DEFAULT group default qlen 1000\n    \
                      link/ether 4a:18:96:eb:83:b2 brd ff:ff:ff:ff:ff:ff\n    \
                      prog/xdp id 42 tag 06f82af79d0adbd4 jited\n"
@@ -4142,6 +4224,11 @@ struct XdpAttachment {
     mode: Option<String>,
     prog_id: Option<u64>,
     prog_name: Option<String>,
+    /// The header's ifindex (`3: p6-lan1: ...`), the
+    /// join key against `bpftool -j link show` when a
+    /// residual program turns out to be held by a
+    /// `bpf_link` (finding F90, tranche 43).
+    ifindex: Option<u64>,
 }
 
 /// Parses the XDP attachment out of `ip -details link
@@ -4168,10 +4255,15 @@ fn xdp_attachment(text: &str, name: &str) -> Result<Option<XdpAttachment>, Strin
         .split_whitespace()
         .find(|token| matches!(*token, "xdp" | "xdpgeneric" | "xdpoffload" | "xdpmulti"))
         .map(str::to_string);
+    let ifindex = header
+        .split_whitespace()
+        .next()
+        .and_then(|field| field.trim_end_matches(':').parse::<u64>().ok());
     let mut attachment = XdpAttachment {
         mode,
         prog_id: None,
         prog_name: None,
+        ifindex,
     };
     let mut prog_line = false;
     for line in lines {
@@ -4208,6 +4300,55 @@ fn xdp_attachment(text: &str, name: &str) -> Result<Option<XdpAttachment>, Strin
     } else {
         Ok(None)
     }
+}
+
+/// The `bpf_link` ids holding an XDP program on
+/// `name`, out of `bpftool -j link show` (finding
+/// F90, tranche 43). The JSON shape is the documented
+/// bpftool rendering -- an array of
+/// `{"id":16,"type":"xdp","prog_id":2477,
+/// "devname":"enp5s0","ifindex":3}` objects (the
+/// upstream commit adding XDP link show prints
+/// exactly that; a detached link renders
+/// `"devname":"(detached)","ifindex":0`). Only
+/// `type:"xdp"` entries naming this netdev (by
+/// `devname`, or by the ifindex `ip -details`
+/// reported for it) are returned: a tcx link on the
+/// same netdev (the cradle punt) and XDP links on
+/// any other netdev (management included) are never
+/// detach candidates. Malformed output, or a
+/// matching entry with no usable `id`, is an error:
+/// guessing a link id could detach another owner's
+/// attachment.
+fn xdp_link_ids(text: &str, name: &str, attachment: &XdpAttachment) -> Result<Vec<u64>, String> {
+    let value: serde_json::Value = serde_json::from_str(text)
+        .map_err(|err| format!("`bpftool -j link show` output is not JSON: {err}"))?;
+    let entries = value
+        .as_array()
+        .ok_or_else(|| "`bpftool -j link show` output is not a JSON array".to_string())?;
+    let mut ids = Vec::new();
+    for entry in entries {
+        if entry.get("type").and_then(serde_json::Value::as_str) != Some("xdp") {
+            continue;
+        }
+        let devname = entry.get("devname").and_then(serde_json::Value::as_str);
+        let ifindex = entry.get("ifindex").and_then(serde_json::Value::as_u64);
+        let on_this_dev = devname == Some(name)
+            || (attachment.ifindex.is_some() && ifindex.is_some() && ifindex == attachment.ifindex);
+        if !on_this_dev {
+            continue;
+        }
+        let id = entry
+            .get("id")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| {
+                format!("`bpftool -j link show` XDP entry for {name} carries no link id")
+            })?;
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    Ok(ids)
 }
 
 /// Normalizes one explicit interface-map key to the
@@ -9624,7 +9765,14 @@ impl RealTarget {
     /// verifies by readback: a program that is
     /// still attached, or a detach that fails, is
     /// a named apply failure, never a successful
-    /// apply over a blackhole. A netdev the host
+    /// apply over a blackhole. Tranche 43 proved
+    /// the program is `bpf_link`-held (VPP's AF_XDP
+    /// attach), so the netlink detach is refused
+    /// with `Can't replace active BPF XDP link` and
+    /// every kernel/cradle apply wedged at 502;
+    /// that exact refusal routes to the link
+    /// force-detach (`detach_residual_xdp_links`)
+    /// and the same readback. A netdev the host
     /// does not list yet (a bridge SVI the host
     /// commands have not created on a first apply)
     /// proves nothing and is skipped by name in
@@ -9704,14 +9852,31 @@ impl RealTarget {
                 attachment.prog_name,
                 plan.dataplane.as_str()
             );
+            let mut link_held = false;
             for mode in modes {
                 let output = self.run(&["ip", "link", "set", "dev", name, mode, "off"])?;
                 if !output.success {
+                    // Tranche 43: VPP's AF-XDP program is
+                    // held by a `bpf_link`, and the
+                    // netlink detach refuses it with
+                    // exactly this kernel extack, ten
+                    // applies in a row. That shape (and
+                    // only that shape) routes to the
+                    // link force-detach below; every
+                    // other failure stays the named
+                    // apply failure it was.
+                    if output.stderr.contains("Can't replace active BPF XDP link") {
+                        link_held = true;
+                        break;
+                    }
                     return Err(format!(
                         "residual XDP detach on {name} ({mode} off) failed: {} (F90)",
                         output.stderr.trim()
                     ));
                 }
+            }
+            if link_held {
+                self.detach_residual_xdp_links(name, &attachment)?;
             }
             let output = self.run(&["ip", "-details", "link", "show", "dev", name])?;
             if output.success {
@@ -9725,6 +9890,89 @@ impl RealTarget {
                         plan.dataplane.as_str()
                     ));
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Force-detaches the `bpf_link`(s) holding a
+    /// residual XDP program on `name` (finding F90,
+    /// tranche 43). A link-held attachment cannot be
+    /// replaced or removed through netlink -- the
+    /// kernel answers `Can't replace active BPF XDP
+    /// link` and the attachment lives until the last
+    /// link fd closes (VPP holds it) -- but
+    /// `BPF_LINK_DETACH` force-detaches it without
+    /// killing the owner, which is what
+    /// `bpftool link detach id <n>` issues. The ids
+    /// come from `bpftool -j link show` filtered to
+    /// `type:"xdp"` on this netdev alone (see
+    /// [`xdp_link_ids`]); management/`lo`/
+    /// `tailscale0` never reach here (the caller
+    /// excludes them by name) and no other netdev's
+    /// link is a candidate. Every failure -- bpftool
+    /// absent (the Edge Ansible playbook installs
+    /// it), unparseable listing, no matching link,
+    /// a refused detach -- is a named apply failure,
+    /// never a silent pass over the blackhole; the
+    /// caller still verifies by `ip -details`
+    /// readback afterwards.
+    fn detach_residual_xdp_links(
+        &mut self,
+        name: &str,
+        attachment: &XdpAttachment,
+    ) -> Result<(), String> {
+        let output = self
+            .run(&["bpftool", "-j", "link", "show"])
+            .map_err(|err| {
+                format!(
+                    "residual XDP program on {name} is held by a bpf_link \
+                     and `bpftool -j link show` cannot run ({err}); \
+                     install bpftool (the Edge Ansible playbook does) \
+                     or detach the link manually (F90)"
+                )
+            })?;
+        if !output.success {
+            return Err(format!(
+                "residual XDP program on {name} is held by a bpf_link \
+                 and `bpftool -j link show` failed: {} (F90)",
+                output.stderr.trim()
+            ));
+        }
+        let ids = xdp_link_ids(&output.stdout, name, attachment).map_err(|err| {
+            format!(
+                "residual XDP program on {name} is held by a bpf_link \
+                 but its link id cannot be proven: {err} (F90)"
+            )
+        })?;
+        if ids.is_empty() {
+            return Err(format!(
+                "residual XDP detach on {name} was refused as \
+                 link-held but `bpftool -j link show` lists no XDP \
+                 link on {name}; refusing a successful apply over \
+                 the blackhole (F90)"
+            ));
+        }
+        for id in ids {
+            eprintln!(
+                "reflexion-agent: force-detaching residual XDP bpf_link \
+                 id {id} on {name} (F90)"
+            );
+            let id = id.to_string();
+            let output = self
+                .run(&["bpftool", "link", "detach", "id", &id])
+                .map_err(|err| {
+                    format!(
+                        "residual XDP bpf_link detach on {name} \
+                         (bpftool link detach id {id}) cannot run: {err} (F90)"
+                    )
+                })?;
+            if !output.success {
+                return Err(format!(
+                    "residual XDP bpf_link detach on {name} \
+                     (bpftool link detach id {id}) failed: {} (F90)",
+                    output.stderr.trim()
+                ));
             }
         }
         Ok(())
@@ -17012,6 +17260,175 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
     }
 
     #[test]
+    fn link_held_residual_xdp_detaches_via_bpftool_link() {
+        // F90 tranche 43: the residual program is
+        // bpf_link-held, so `xdp off` is refused with
+        // "Can't replace active BPF XDP link" and
+        // every kernel/cradle apply wedged at 502
+        // (ten in a row). The refusal now routes to
+        // `bpftool link detach id <n>` for the XDP
+        // links on the plan ports only -- the tcx
+        // decoy on the same netdev (cradle punt) and
+        // the XDP decoy on enp0s17 (management) are
+        // never detached -- and readback verifies.
+        for dataplane in [DataPlane::Kernel, DataPlane::Cradle] {
+            let dir = tempfile::tempdir().unwrap();
+            let runner = SharedRunner(Arc::new(Mutex::new(
+                FakeRunner::new()
+                    .xdp_via_link("p6-wan-a")
+                    .xdp_via_link("p6-lan1"),
+            )));
+            let mut target = make_target(
+                dir.path(),
+                Box::new(runner.clone()),
+                Box::new(FakeVppApiOps::default()),
+                dataplane,
+            );
+            let plan = EdgePlan {
+                dataplane,
+                physical_interfaces: vec![
+                    crate::edge::PlanInterface {
+                        dev_id: "pci:0000:00:08.00".to_string(),
+                        iface_type: "WAN".to_string(),
+                        resolved_name: "p6-wan-a".to_string(),
+                        kernel_owned: false,
+                    },
+                    crate::edge::PlanInterface {
+                        dev_id: "pci:0000:00:09.00".to_string(),
+                        iface_type: "LAN".to_string(),
+                        resolved_name: "p6-lan1".to_string(),
+                        kernel_owned: false,
+                    },
+                ],
+                ..Default::default()
+            };
+            target
+                .detach_residual_xdp(&plan, &EdgePlan::default())
+                .unwrap();
+            assert_eq!(
+                runner.calls_matching("bpftool link detach id 100"),
+                1,
+                "{dataplane:?} {:?}",
+                runner.calls()
+            );
+            assert_eq!(runner.calls_matching("bpftool link detach id 101"), 1);
+            assert_eq!(runner.calls_matching("bpftool link detach id 900"), 0);
+            assert_eq!(runner.calls_matching("bpftool link detach id 901"), 0);
+            // Second apply: readback proves no
+            // program, no further detach of any form.
+            target
+                .detach_residual_xdp(&plan, &EdgePlan::default())
+                .unwrap();
+            assert_eq!(runner.calls_matching("bpftool link detach"), 2);
+            assert_eq!(runner.calls_matching("xdp off"), 2);
+        }
+    }
+
+    #[test]
+    fn link_held_residual_xdp_failures_are_named() {
+        // No matching link in the listing, and a
+        // failing bpftool, both stay named apply
+        // failures -- never a silent pass over the
+        // blackhole (F90 tranche 43).
+        let plan = |dataplane| EdgePlan {
+            dataplane,
+            physical_interfaces: vec![crate::edge::PlanInterface {
+                dev_id: "pci:0000:00:08.00".to_string(),
+                iface_type: "WAN".to_string(),
+                resolved_name: "p6-wan-a".to_string(),
+                kernel_owned: false,
+            }],
+            ..Default::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner(Arc::new(Mutex::new(
+            FakeRunner::new().xdp_via_link("p6-wan-a"),
+        )));
+        runner.respond("bpftool -j link show", "[]");
+        let mut target = make_target(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::Cradle,
+        );
+        let err = target
+            .detach_residual_xdp(&plan(DataPlane::Cradle), &EdgePlan::default())
+            .unwrap_err();
+        assert!(err.contains("p6-wan-a"), "{err}");
+        assert!(err.contains("no XDP link"), "{err}");
+        assert_eq!(runner.calls_matching("bpftool link detach"), 0);
+
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner(Arc::new(Mutex::new(
+            FakeRunner::new().xdp_via_link("p6-wan-a"),
+        )));
+        runner.fail_on("bpftool");
+        let mut target = make_target(
+            dir.path(),
+            Box::new(runner),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::Kernel,
+        );
+        let err = target
+            .detach_residual_xdp(&plan(DataPlane::Kernel), &EdgePlan::default())
+            .unwrap_err();
+        assert!(err.contains("p6-wan-a"), "{err}");
+        assert!(err.contains("bpftool -j link show"), "{err}");
+    }
+
+    #[test]
+    fn xdp_link_ids_parses_the_bpftool_json_shape() {
+        // The documented `bpftool -j link show`
+        // shape: id/type/prog_id/devname/ifindex.
+        // Only type-xdp entries on this netdev are
+        // candidates; tcx on the same netdev, XDP on
+        // another netdev and a detached link are
+        // not.
+        let attachment = XdpAttachment {
+            mode: Some("xdp".to_string()),
+            prog_id: Some(42),
+            prog_name: None,
+            ifindex: Some(3),
+        };
+        let ids = xdp_link_ids(
+            "[{\"id\":16,\"type\":\"xdp\",\"prog_id\":42,\
+              \"devname\":\"p6-wan-a\",\"ifindex\":3},\
+             {\"id\":17,\"type\":\"tcx\",\"prog_id\":43,\
+              \"devname\":\"p6-wan-a\",\"ifindex\":3,\
+              \"attach_type\":\"tcx_ingress\"},\
+             {\"id\":18,\"type\":\"xdp\",\"prog_id\":44,\
+              \"devname\":\"enp0s17\",\"ifindex\":2},\
+             {\"id\":19,\"type\":\"xdp\",\"prog_id\":45,\
+              \"devname\":\"(detached)\",\"ifindex\":0}]",
+            "p6-wan-a",
+            &attachment,
+        )
+        .unwrap();
+        assert_eq!(ids, vec![16]);
+        // Ifindex alone joins when devname does not
+        // (a renamed netdev between the two reads).
+        let ids = xdp_link_ids(
+            "[{\"id\":16,\"type\":\"xdp\",\"prog_id\":42,\
+              \"devname\":\"old-name\",\"ifindex\":3}]",
+            "p6-wan-a",
+            &attachment,
+        )
+        .unwrap();
+        assert_eq!(ids, vec![16]);
+        // Malformed output and a matching entry
+        // without an id prove nothing and error.
+        assert!(xdp_link_ids("not json", "p6-wan-a", &attachment).is_err());
+        assert!(xdp_link_ids("{}", "p6-wan-a", &attachment).is_err());
+        assert!(xdp_link_ids(
+            "[{\"type\":\"xdp\",\"prog_id\":42,\
+              \"devname\":\"p6-wan-a\",\"ifindex\":3}]",
+            "p6-wan-a",
+            &attachment,
+        )
+        .is_err());
+    }
+
+    #[test]
     fn name_book_same_family_record_survives_an_empty_dump() {
         // F90 (tranche 41): a VPP restart's dump is
         // empty/incomplete until the startup exec
@@ -17752,6 +18169,7 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
         .expect("driver program attached");
         assert_eq!(attached.mode.as_deref(), Some("xdp"));
         assert_eq!(attached.prog_id, Some(42));
+        assert_eq!(attached.ifindex, Some(3));
         assert_eq!(attached.prog_name.as_deref(), Some("xsk_def_prog"));
         // Generic mode: `xdpgeneric` header token, same
         // prog detail line.

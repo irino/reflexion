@@ -210,6 +210,26 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Changed
 
+- **Residual XDP detach through the bpf_link**
+  (finding F90, open item ED-02, patch 243):
+  tranche 43 leg 0 proved patch 240's detach
+  cannot remove VPP's AF-XDP program: it is held
+  by a `bpf_link`, so `ip link set dev <name> xdp
+  off` is refused with `Can't replace active BPF
+  XDP link` and every kernel/cradle apply wedged
+  at 502 (ten in a row; the guard itself passed,
+  legs 1 onward did not run). That exact refusal
+  now routes to the link force-detach: the agent
+  lists `bpftool -j link show`, selects only
+  `type:"xdp"` links on the plan port itself
+  (management/`lo`/`tailscale0` never touched, a
+  tcx link on the same netdev never a candidate),
+  runs `bpftool link detach id <n>` per link, and
+  still verifies by `ip -details` readback.
+  bpftool absent, an unparseable listing, no
+  matching link or a refused detach stays a named
+  apply failure. Live re-verification pending;
+  no pass claimed, 21 parents unchanged.
 - **nat1to1 identity suppression and edgeAccess
   identity rendering** (finding F90, open item
   ED-02, patch 241): tranche 42's nat1to1 with
