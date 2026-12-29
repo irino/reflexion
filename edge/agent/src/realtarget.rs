@@ -408,6 +408,12 @@ pub struct FakeRunner {
     /// `FIB table does not exist` on stderr) instead
     /// of an empty dump.
     forwarding_table_exists: [bool; 2],
+    /// Netdevs whose XDP program the fake detached
+    /// (`ip link set dev <name> <mode> off`, finding
+    /// F90): their `ip -details` readback then
+    /// answers the no-program shape instead of the
+    /// healthy AF-XDP shape below.
+    xdp_detached: Vec<String>,
     forwarding_table_rows: Vec<(bool, String, Option<String>, String, u32)>,
 }
 
@@ -651,7 +657,25 @@ impl CommandRunner for FakeRunner {
                 success: true,
             });
         }
+        if let ["ip", "link", "set", "dev", name, mode, "off"] = toks.as_slice() {
+            if matches!(*mode, "xdp" | "xdpgeneric" | "xdpoffload")
+                && !self.xdp_detached.iter().any(|seen| seen == name)
+            {
+                self.xdp_detached.push(name.to_string());
+            }
+        }
         if let ["ip", "-details", "link", "show", "dev", name] = toks.as_slice() {
+            if self.xdp_detached.iter().any(|seen| seen == name) {
+                return Ok(CmdOutput {
+                    stdout: format!(
+                        "3: {name}: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 \
+                         qdisc noqueue state UP mode DEFAULT group default qlen 1000\n    \
+                         link/ether 4a:18:96:eb:83:b2 brd ff:ff:ff:ff:ff:ff\n"
+                    ),
+                    stderr: String::new(),
+                    success: true,
+                });
+            }
             // The healthy AF_XDP host (finding F23): the
             // netdev VPP attached to carries its driver
             // XDP program, as `bpftool net list` showed
@@ -3776,6 +3800,12 @@ impl Default for TargetConfig {
     }
 }
 
+/// The outcome of name-book validation against a
+/// plane's evidence: dropped `(dev_id, name)` pairs
+/// and converted `(dev_id, old, new)` triples
+/// (finding F90).
+type NameBookValidation = (Vec<(String, String)>, Vec<(String, String, String)>);
+
 /// The agent's own interface records (design 11.5):
 /// `dev_id <-> name` and `name -> sw_if_index`, persisted
 /// in the state directory as `name-book.json`. Populated
@@ -3946,23 +3976,87 @@ impl NameBook {
     /// drops nothing. A proven record's family is
     /// (re)stamped here, so legacy records gain
     /// their family the first time a dump proves
-    /// them. Returns the dropped `(dev_id, name)`
-    /// pairs for the caller's log.
+    /// them.
+    ///
+    /// Finding F90's plane-switch face (tranche 42):
+    /// dropping the other-plane record is not
+    /// enough when nothing re-seeds it. A
+    /// cradle/kernel record (`p6-wan-a`, the host
+    /// netdev name) dropped at AF-XDP startup left
+    /// placeholder resolution (`pci-0000-00-08-00`)
+    /// and every apply wedged at `lcp create`
+    /// unknown input, three times, until manual
+    /// name-book surgery restored the VPP form.
+    /// The AF-XDP VPP name is `<netdev>/<instance>`
+    /// (the carrier feed's list form), so when the
+    /// current evidence proves exactly one such
+    /// counterpart -- `p6-wan-a/1` in the VPP dump
+    /// for a kernel record, `p6-wan-a` in the host
+    /// inventory for a VPP record -- the record
+    /// converts to it and gains the current family
+    /// stamp instead of dropping. An ambiguous or
+    /// absent counterpart keeps the drop: guessing
+    /// an instance would resolve onto the wrong
+    /// interface. Conversion runs before the
+    /// explicit-map exemption, because an explicit
+    /// map written in the other plane's form is
+    /// exactly the record that must convert (it
+    /// re-seeds at construction and converts again
+    /// here, convergently). Returns the dropped
+    /// `(dev_id, name)` pairs and the converted
+    /// `(dev_id, old, new)` triples for the
+    /// caller's log.
     fn drop_unproven_records(
         &mut self,
         dev_ids: &[String],
         proven: &std::collections::HashSet<String>,
         explicit: &[(String, String)],
         family: &str,
-    ) -> Vec<(String, String)> {
+    ) -> NameBookValidation {
         let evidence_populated = proven.iter().any(|name| name != "local0" && name != "lo");
         let mut dropped = Vec::new();
+        let mut converted = Vec::new();
         for dev_id in dev_ids {
             let Some(name) = self.records.get(dev_id).cloned() else {
                 continue;
             };
             if proven.contains(&name) {
                 self.families.insert(dev_id.clone(), family.to_string());
+                continue;
+            }
+            // F90 plane-switch conversion: exactly
+            // one proven counterpart in the other
+            // plane's form (`<netdev>/<instance>`
+            // against `<netdev>`).
+            let counterpart = {
+                let mut candidates: Vec<&String> = proven
+                    .iter()
+                    .filter(|candidate| {
+                        candidate
+                            .strip_prefix(name.as_str())
+                            .and_then(|rest| rest.strip_prefix('/'))
+                            .is_some_and(|instance| {
+                                !instance.is_empty()
+                                    && instance.chars().all(|ch| ch.is_ascii_digit())
+                            })
+                            || name.rsplit_once('/').is_some_and(|(prefix, instance)| {
+                                prefix == candidate.as_str()
+                                    && !instance.is_empty()
+                                    && instance.chars().all(|ch| ch.is_ascii_digit())
+                            })
+                    })
+                    .collect();
+                candidates.sort();
+                candidates.dedup();
+                match candidates.as_slice() {
+                    [only] => Some((*only).clone()),
+                    _ => None,
+                }
+            };
+            if let Some(new_name) = counterpart {
+                self.records.insert(dev_id.clone(), new_name.clone());
+                self.families.insert(dev_id.clone(), family.to_string());
+                converted.push((dev_id.clone(), name, new_name));
                 continue;
             }
             if explicit.iter().any(|(mapped_id, mapped_name)| {
@@ -3986,7 +4080,7 @@ impl NameBook {
             self.records.remove(dev_id);
             self.families.remove(dev_id);
         }
-        dropped
+        (dropped, converted)
     }
 }
 
@@ -9500,6 +9594,142 @@ impl RealTarget {
     /// pre-flight (its stale-socket analogue has no
     /// XDP program to read and is recorded, not fixed
     /// here).
+    /// Detaches residual XDP programs from the
+    /// plan's dataplane netdevs on the kernel and
+    /// cradle planes (finding F90's plane-switch
+    /// face, tranche 42).
+    ///
+    /// Neither plane attaches XDP itself (cradle
+    /// attaches TC, the punt is tcx), so an XDP
+    /// program on a plan port is residue from the
+    /// AF-XDP plane: VPP's driver program stayed
+    /// attached across AF-XDP -> kernel and
+    /// AF-XDP -> cradle switches and blackholed
+    /// all traffic while applies returned 200,
+    /// until a manual detach. The earlier
+    /// AF-XDP -> cradle-only detach (tranche 26)
+    /// missed the kernel plane, relied on the
+    /// displaced plan naming the old plane (a
+    /// switch through an unassigned shape or an
+    /// agent restart loses that), read only the
+    /// cradle system-config names, detached only
+    /// the driver mode, and logged failures
+    /// instead of failing. This runs on every
+    /// kernel/cradle apply, over the plan's
+    /// physical interfaces, system-config ports
+    /// and forwarding interfaces (management, `lo`
+    /// and `tailscale0` never touched), detaches
+    /// the mode `ip -details` actually reports
+    /// (all three modes for `xdpmulti`), and
+    /// verifies by readback: a program that is
+    /// still attached, or a detach that fails, is
+    /// a named apply failure, never a successful
+    /// apply over a blackhole. A netdev the host
+    /// does not list yet (a bridge SVI the host
+    /// commands have not created on a first apply)
+    /// proves nothing and is skipped by name in
+    /// the log; the physical ports exist before
+    /// any apply that names them.
+    fn detach_residual_xdp(&mut self, plan: &EdgePlan, retract: &EdgePlan) -> Result<(), String> {
+        if !matches!(plan.dataplane, DataPlane::Kernel | DataPlane::Cradle) {
+            return Ok(());
+        }
+        // Only the already-known management name is
+        // excluded: probing for it here would run
+        // route lookups on every kernel/cradle apply,
+        // and a plan port is by construction a
+        // dataplane port, never the management
+        // interface the plan does not name.
+        let _ = retract;
+        let management = self
+            .cfg
+            .management_interface
+            .clone()
+            .or_else(|| self.detected_management.clone());
+        let mut names: Vec<String> = Vec::new();
+        let push = |name: &str, names: &mut Vec<String>| {
+            if !name.is_empty()
+                && !name.contains('/')
+                && name != "lo"
+                && name != "tailscale0"
+                && management.as_deref() != Some(name)
+                && !names.iter().any(|seen| seen == name)
+            {
+                names.push(name.to_string());
+            }
+        };
+        for iface in &plan.physical_interfaces {
+            if !iface.kernel_owned {
+                push(&iface.resolved_name.clone(), &mut names);
+            }
+        }
+        for line in &plan.system_config {
+            if let Some(name) = line.strip_prefix("- if-name: ") {
+                push(name.trim(), &mut names);
+            }
+        }
+        for name in &plan.forwarding_interfaces.clone() {
+            push(name, &mut names);
+        }
+        for name in &names {
+            let output = self.run(&["ip", "-details", "link", "show", "dev", name])?;
+            if !output.success {
+                eprintln!(
+                    "reflexion-agent: residual XDP check on {name}: \
+                     `ip -details link show dev {name}` failed ({}); \
+                     skipping (netdev not created yet?)",
+                    output.stderr.trim()
+                );
+                continue;
+            }
+            let attachment = match xdp_attachment(&output.stdout, name) {
+                Ok(attachment) => attachment,
+                Err(err) => {
+                    eprintln!("reflexion-agent: residual XDP check on {name}: {err}; skipping");
+                    continue;
+                }
+            };
+            let Some(attachment) = attachment else {
+                continue;
+            };
+            let modes: Vec<&str> = match attachment.mode.as_deref() {
+                Some("xdpmulti") => vec!["xdp", "xdpgeneric", "xdpoffload"],
+                Some(mode @ ("xdp" | "xdpgeneric" | "xdpoffload")) => vec![mode],
+                _ => vec!["xdp", "xdpgeneric", "xdpoffload"],
+            };
+            eprintln!(
+                "reflexion-agent: detaching residual XDP program on {name} \
+                 (mode {}, prog {:?}) on the {} data plane (F90)",
+                attachment.mode.as_deref().unwrap_or("unknown"),
+                attachment.prog_name,
+                plan.dataplane.as_str()
+            );
+            for mode in modes {
+                let output = self.run(&["ip", "link", "set", "dev", name, mode, "off"])?;
+                if !output.success {
+                    return Err(format!(
+                        "residual XDP detach on {name} ({mode} off) failed: {} (F90)",
+                        output.stderr.trim()
+                    ));
+                }
+            }
+            let output = self.run(&["ip", "-details", "link", "show", "dev", name])?;
+            if output.success {
+                if let Ok(Some(still)) = xdp_attachment(&output.stdout, name) {
+                    return Err(format!(
+                        "residual XDP program on {name} is still attached \
+                         after detach (mode {}) on the {} data plane; \
+                         refusing a successful apply over the \
+                         blackhole (F90)",
+                        still.mode.as_deref().unwrap_or("unknown"),
+                        plan.dataplane.as_str()
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn af_xdp_attachment_check(
         &mut self,
         plan: &EdgePlan,
@@ -10342,22 +10572,10 @@ impl RealTarget {
         let mut effective = plan.clone();
         effective.routing_yaml = merged_routing_yaml.clone();
         self.route_preflight(&effective, &retract)?;
-        // AF-XDP -> cradle: a leftover XDP program
-        // blocks cradle's native attach (tranche 26);
-        // detach on the plan's ports first.
-        if displaced_dataplane == DataPlane::VppAfXdp && plan.dataplane == DataPlane::Cradle {
-            for line in &plan.system_config {
-                if let Some(name) = line.strip_prefix("- if-name: ") {
-                    let output = self.run(&["ip", "link", "set", "dev", name, "xdp", "off"])?;
-                    if !output.success {
-                        eprintln!(
-                            "reflexion-agent: XDP detach on {name} failed: {}",
-                            output.stderr.trim()
-                        );
-                    }
-                }
-            }
-        }
+        // Residual XDP detach (F90 plane-switch
+        // face, tranche 42): see
+        // `detach_residual_xdp`.
+        self.detach_residual_xdp(plan, &retract)?;
         // Cradle punt attach+map (F68/F74): after the
         // host commands created the devices (bridge
         // SVIs) and immediately before the zebra-rs
@@ -10446,7 +10664,7 @@ impl PlanTarget for RealTarget {
             // rendered against a VPP name.
             let proven: std::collections::HashSet<String> =
                 gathered.iter().map(|iface| iface.name.clone()).collect();
-            let dropped = self.names.drop_unproven_records(
+            let (dropped, converted) = self.names.drop_unproven_records(
                 dev_ids,
                 &proven,
                 &self.cfg.interface_map,
@@ -10460,11 +10678,20 @@ impl PlanTarget for RealTarget {
                     self.dataplane.as_str()
                 );
             }
+            for (dev_id, old, new) in &converted {
+                eprintln!(
+                    "reflexion-agent: converting name-book record \
+                     {dev_id} -> {old} to {new} on the {} data \
+                     plane (F90 plane-switch counterpart)",
+                    self.dataplane.as_str()
+                );
+            }
             let inventory: Vec<(String, String)> = gathered
                 .into_iter()
                 .filter_map(|iface| iface.dev_id.map(|dev_id| (dev_id, iface.name)))
                 .collect();
             if !dropped.is_empty()
+                || !converted.is_empty()
                 || self
                     .names
                     .seed_from_inventory(&inventory, dev_ids, self.dataplane.as_str())
@@ -10498,12 +10725,21 @@ impl PlanTarget for RealTarget {
                 // nothing (the records stay, as before).
                 let proven: std::collections::HashSet<String> =
                     dump.iter().map(|(_, name)| name.clone()).collect();
-                let dropped = self.names.drop_unproven_records(
+                let (dropped, converted) = self.names.drop_unproven_records(
                     dev_ids,
                     &proven,
                     &self.cfg.interface_map,
                     self.dataplane.as_str(),
                 );
+                for (dev_id, old, new) in &converted {
+                    eprintln!(
+                        "reflexion-agent: converting name-book record \
+                         {dev_id} -> {old} to {new} on the {} data \
+                         plane (F90 plane-switch counterpart)",
+                        self.dataplane.as_str()
+                    );
+                    names.insert(dev_id.clone(), new.clone());
+                }
                 for (dev_id, name) in &dropped {
                     eprintln!(
                         "reflexion-agent: dropping name-book record \
@@ -16627,12 +16863,14 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
 
     #[test]
     fn name_book_records_are_validated_against_the_plane() {
-        // F29: records are not plane-scoped. A VPP
-        // name persisted before a switch to kernel
-        // must not resolve as a netdev; an explicit
-        // operator mapping still wins; a kernel name
-        // must not resolve into VPP lines on the way
-        // back when the live dump does not list it.
+        // F29/F90: records are not plane-scoped. A
+        // VPP name persisted before a switch to
+        // kernel converts to the proven netdev
+        // counterpart instead of resolving as-is or
+        // dropping into placeholder wedge; an
+        // explicit operator mapping still wins; a
+        // kernel name converts back to the proven
+        // VPP form on the way back.
         let dir = tempfile::tempdir().unwrap();
         let sys = dir.path().join("net");
         std::fs::create_dir_all(sys.join("p6-wan-a")).unwrap();
@@ -16657,12 +16895,14 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
             .insert("pci:0000:00:08.00".to_string(), "vpp-af-xdp".to_string());
         let _ = target.names.save(dir.path());
         let names = target.interface_names(&["pci:0000:00:08.00".to_string()]);
-        assert_ne!(names["pci:0000:00:08.00"], "p6-wan-a/1");
-        assert!(
-            !NameBook::load(dir.path())
+        assert_eq!(names["pci:0000:00:08.00"], "p6-wan-a");
+        assert_eq!(
+            NameBook::load(dir.path())
                 .records
-                .contains_key("pci:0000:00:08.00"),
-            "the residue record is dropped, not just ignored"
+                .get("pci:0000:00:08.00")
+                .map(String::as_str),
+            Some("p6-wan-a"),
+            "the record converts, not just resolves once"
         );
         // The explicit map is the operator's current
         // statement and re-seeds over the residue.
@@ -16679,9 +16919,10 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
         );
         let names = target.interface_names(&["pci:0000:00:08.00".to_string()]);
         assert_eq!(names["pci:0000:00:08.00"], "p6-wan-a");
-        // Back on VPP: the kernel name is not in the
-        // dump, so it drops instead of rendering into
-        // VPP lines.
+        // Back on VPP: the kernel name converts to
+        // the dump's proven VPP form instead of
+        // dropping into placeholder resolution
+        // (tranche 42's wedge).
         let ops = FakeVppApiOps {
             dump_result: Ok(vec![(2, "p6-wan-a/1".to_string())]),
             ..Default::default()
@@ -16693,7 +16934,81 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
             DataPlane::VppAfXdp,
         );
         let names = target.interface_names(&["pci:0000:00:08.00".to_string()]);
-        assert_ne!(names["pci:0000:00:08.00"], "p6-wan-a");
+        assert_eq!(names["pci:0000:00:08.00"], "p6-wan-a/1");
+    }
+
+    #[test]
+    fn kernel_and_cradle_applies_detach_residual_xdp() {
+        // F90 tranche 42: VPP's XDP driver program
+        // stayed attached across AF-XDP -> kernel
+        // and AF-XDP -> cradle switches, blackholing
+        // traffic behind 200 applies. Every
+        // kernel/cradle apply now detaches the
+        // reported mode on the plan ports and
+        // verifies by readback; management is never
+        // touched.
+        for dataplane in [DataPlane::Kernel, DataPlane::Cradle] {
+            let dir = tempfile::tempdir().unwrap();
+            let runner = SharedRunner::default();
+            let mut target = make_target(
+                dir.path(),
+                Box::new(runner.clone()),
+                Box::new(FakeVppApiOps::default()),
+                dataplane,
+            );
+            let plan = EdgePlan {
+                dataplane,
+                physical_interfaces: vec![
+                    crate::edge::PlanInterface {
+                        dev_id: "pci:0000:00:08.00".to_string(),
+                        iface_type: "WAN".to_string(),
+                        resolved_name: "p6-wan-a".to_string(),
+                        kernel_owned: false,
+                    },
+                    crate::edge::PlanInterface {
+                        dev_id: "pci:0000:00:09.00".to_string(),
+                        iface_type: "LAN".to_string(),
+                        resolved_name: "p6-lan1".to_string(),
+                        kernel_owned: false,
+                    },
+                ],
+                ..Default::default()
+            };
+            target
+                .detach_residual_xdp(&plan, &EdgePlan::default())
+                .unwrap();
+            assert_eq!(
+                runner.calls_matching("ip link set dev p6-wan-a xdp off"),
+                1,
+                "{dataplane:?} {:?}",
+                runner.calls()
+            );
+            assert_eq!(runner.calls_matching("ip link set dev p6-lan1 xdp off"), 1);
+            // Second apply: readback proves no
+            // program, no further detach.
+            target
+                .detach_residual_xdp(&plan, &EdgePlan::default())
+                .unwrap();
+            assert_eq!(runner.calls_matching("ip link set dev p6-wan-a xdp off"), 1);
+        }
+        // VPP planes never detach: the program is
+        // theirs.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SharedRunner::default();
+        let mut target = make_target(
+            dir.path(),
+            Box::new(runner.clone()),
+            Box::new(FakeVppApiOps::default()),
+            DataPlane::VppAfXdp,
+        );
+        let plan = EdgePlan {
+            dataplane: DataPlane::VppAfXdp,
+            ..Default::default()
+        };
+        target
+            .detach_residual_xdp(&plan, &EdgePlan::default())
+            .unwrap();
+        assert_eq!(runner.calls_matching("xdp off"), 0);
     }
 
     #[test]
@@ -16727,6 +17042,7 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
         let mut book = book_with(Some("vpp-af-xdp"));
         assert!(book
             .drop_unproven_records(&dev, &empty, &[], "vpp-af-xdp")
+            .0
             .is_empty());
         assert!(book.records.contains_key(&dev[0]));
         // Same family, populated dump without it
@@ -16738,18 +17054,48 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
                 .collect();
         assert!(book
             .drop_unproven_records(&dev, &other, &[], "vpp-af-xdp")
+            .0
             .is_empty());
         // Legacy, empty evidence: kept.
         let mut book = book_with(None);
         assert!(book
             .drop_unproven_records(&dev, &empty, &[], "vpp-af-xdp")
+            .0
             .is_empty());
-        // Legacy, populated evidence without it:
-        // dropped (F29), family entry with it.
+        // Legacy kernel-form record, populated VPP
+        // evidence with exactly one counterpart:
+        // converted and stamped (F90 tranche 42),
+        // not dropped into placeholder wedge.
+        let mut book = book_with(None);
+        book.records.insert(dev[0].clone(), "p6-wan-a".to_string());
+        let (dropped, converted) = book.drop_unproven_records(&dev, &populated, &[], "vpp-af-xdp");
+        assert!(dropped.is_empty(), "{dropped:?}");
+        assert_eq!(
+            converted,
+            vec![(
+                dev[0].clone(),
+                "p6-wan-a".to_string(),
+                "p6-wan-a/1".to_string()
+            )]
+        );
+        assert_eq!(
+            book.records.get(&dev[0]).map(String::as_str),
+            Some("p6-wan-a/1")
+        );
+        // Ambiguous counterpart (two instances):
+        // no guess, the F29 drop stands.
+        let ambiguous: std::collections::HashSet<String> = [
+            "local0".to_string(),
+            "p6-wan-a/1".to_string(),
+            "p6-wan-a/2".to_string(),
+        ]
+        .into_iter()
+        .collect();
         let mut book = book_with(None);
         book.records.insert(dev[0].clone(), "p6-wan-a".to_string());
         assert_eq!(
-            book.drop_unproven_records(&dev, &populated, &[], "vpp-af-xdp")
+            book.drop_unproven_records(&dev, &ambiguous, &[], "vpp-af-xdp")
+                .0
                 .len(),
             1
         );
@@ -16759,6 +17105,7 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
         let mut book = book_with(Some("vpp-af-xdp"));
         assert_eq!(
             book.drop_unproven_records(&dev, &empty, &[], "kernel")
+                .0
                 .len(),
             1
         );
@@ -16769,6 +17116,7 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
         let mut book = book_with(Some("vpp-dpdk-afpacket-wan"));
         assert_eq!(
             book.drop_unproven_records(&dev, &other, &[], "vpp-dpdk")
+                .0
                 .len(),
             1
         );
@@ -16776,6 +17124,7 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
         let mut book = book_with(None);
         assert!(book
             .drop_unproven_records(&dev, &populated, &[], "vpp-af-xdp")
+            .0
             .is_empty());
         assert_eq!(
             book.families.get(&dev[0]).map(String::as_str),

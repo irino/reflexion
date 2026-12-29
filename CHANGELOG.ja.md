@@ -208,6 +208,22 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Changed
 
+- **name-bookプレーン切替変換とXDP残留detach**
+  （発見事項F90、未決事項ED-02、パッチ240）：第42弾の
+  プレーン切替は2通りに詰まりました。cradle/kernel形式の
+  name-book記録（`p6-wan-a`）がAF-XDP起動時にdropされ、
+  placeholder解決で全applyが `lcp create` unknown input
+  で失敗し、手作業手術まで回復しませんでした。記録は
+  他プレーン形式で証明された唯一の対応名（VPP dumpの
+  `p6-wan-a/1`、ホストinventoryの `p6-wan-a`）へ変換
+  され、曖昧・不在の場合はF29 dropのままです。また
+  VPPのXDP driverプログラムがAF-XDP→kernel/cradle切替
+  後も残留し、200 applyの裏で交通をブラックホール
+  していました。kernel/cradle applyは毎回、planポート
+  （管理・`lo`・`tailscale0` は触らない）で
+  `ip -details` が報告するmodeをdetachし読み戻しで
+  検証し、残留すれば名指しで失敗します。実機再検証は
+  第43弾待ちで、合格主張はなく未決親21件不変です。
 - **QoS policer-input の attach 前 detach**（発見事項
   F90、未決事項 ED-02、パッチ239）：第42弾でQoS撤回時の
   VPP SIGSEGV（`policer_plugin.so`）がクリーンなapply後

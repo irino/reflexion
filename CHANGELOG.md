@@ -210,6 +210,28 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Changed
 
+- **Name-book plane-switch conversion and residual
+  XDP detach** (finding F90, open item ED-02,
+  patch 240): tranche 42's plane switches wedged
+  two ways. A cradle/kernel name-book record
+  (`p6-wan-a`) dropped at AF-XDP startup left
+  placeholder resolution and every apply failed
+  `lcp create` unknown input until manual
+  surgery; a record now converts to the exactly
+  one proven counterpart in the other plane's
+  form (`p6-wan-a/1` in the VPP dump, `p6-wan-a`
+  in the host inventory), ambiguous or absent
+  counterparts keep the F29 drop. And VPP's XDP
+  driver program stayed attached across
+  AF-XDP -> kernel/cradle switches, blackholing
+  traffic behind 200 applies; every
+  kernel/cradle apply now detaches the mode
+  `ip -details` reports on the plan ports
+  (management/`lo`/`tailscale0` never touched)
+  and verifies by readback, failing by name if
+  a program remains. Live re-verification
+  pending tranche 43; no pass claimed, 21
+  parents unchanged.
 - **QoS policer-input detach before attach** (finding
   F90, open item ED-02, patch 239): tranche 42
   reproduced the QoS-withdrawal VPP SIGSEGV in
