@@ -833,6 +833,19 @@
         - edge_dataplane == 'vpp-dpdk-afpacket-wan'
         - reflexion_af_packet_wan_verify.rc != 0
 
+    # ------------------------------------------------------ bpftool
+    # F90 (tranche 43): the agent force-detaches a
+    # bpf_link-held residual XDP program with
+    # `bpftool link detach` on kernel/cradle applies
+    # after a plane switch; without the tool every
+    # such apply fails by name. Installed on every
+    # plane, since the switch is when it is needed.
+    - name: Install bpftool (residual XDP link detach, F90)
+      ansible.builtin.apt:
+        name: "{{ bpftool_packages }}"
+        state: present
+        update_cache: true
+
     # ---------------------------------------------------------- FRR
     - name: Install FRR from the Ubuntu 26.04 archive
       ansible.builtin.apt:

@@ -208,6 +208,16 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Changed
 
+- **Edge Ansibleが全プレーンでbpftoolを導入**
+  （発見事項F90、未決事項ED-02、パッチ244）：XDP残留の
+  link force-detach（パッチ243）によりbpftoolが実行時
+  依存になるため、playbookはUbuntu 26.04の`bpftool`
+  パッケージを無条件に導入します
+  （`bpftool_packages`）。teardownでは残します
+  （運用者が独立に所有しうる汎用診断ツールのため）。
+  検証は`scripts/test-bpftool-ansible.sh`
+  （構文と静的形状）までで、実機プレーン切替での
+  detachは第43弾再開待ち、合格主張はありません。
 - **bpf_link経由のXDP残留detach**（発見事項F90、
   未決事項ED-02、パッチ243）：第43弾脚0で、パッチ240の
   detachではVPPのAF-XDPプログラムを外せないことが

@@ -380,3 +380,23 @@ strongswan_packages:
 edge_networkmanager: false
 networkmanager_packages:
   - network-manager
+
+# bpftool (finding F90, Phase 6 tranche 43): VPP's
+# AF-XDP program is held by a bpf_link, so the
+# agent's residual-XDP detach on the kernel/cradle
+# planes cannot use `ip link set dev <name> xdp
+# off` (the kernel refuses it with "Can't replace
+# active BPF XDP link"); it force-detaches the
+# link with `bpftool link detach id <n>` instead.
+# That makes bpftool a runtime dependency of every
+# plane (a plane switch is exactly when the
+# residue exists), not an operator diagnostic:
+# the playbook installs it unconditionally. The
+# agent never installs packages at runtime and
+# fails the apply by name when bpftool is absent.
+# Ubuntu 26.04 ships it as the standalone `bpftool`
+# package in main. Teardown leaves it installed:
+# it is a generic diagnostic an operator may own
+# independently, unlike the pinned data-plane set.
+bpftool_packages:
+  - bpftool

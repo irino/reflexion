@@ -210,6 +210,17 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Changed
 
+- **Edge Ansible installs bpftool on every plane**
+  (finding F90, open item ED-02, patch 244): the
+  residual-XDP link force-detach (patch 243) makes
+  bpftool a runtime dependency, so the playbook
+  installs the Ubuntu 26.04 `bpftool` package
+  unconditionally (`bpftool_packages`); teardown
+  leaves it, as a generic diagnostic an operator
+  may own independently. Verified by
+  `scripts/test-bpftool-ansible.sh` (syntax and
+  static shape); live plane-switch detach is the
+  tranche-43 resume, no pass claimed.
 - **Residual XDP detach through the bpf_link**
   (finding F90, open item ED-02, patch 243):
   tranche 43 leg 0 proved patch 240's detach
