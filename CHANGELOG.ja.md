@@ -208,6 +208,23 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Changed
 
+- **QoS policer-input の attach 前 detach**（発見事項
+  F90、未決事項 ED-02、パッチ239）：第42弾でQoS撤回時の
+  VPP SIGSEGV（`policer_plugin.so`）がクリーンなapply後
+  でも3回再現しました。機構はピン留めVPP 27.02への
+  プローブで確定しました：`policer_input` のapplyは
+  冪等ではなく、収束再applyの2回目のattachがfeature
+  設定を重複させ、1回のdetachで陳腐化した設定項目の下
+  のpolicerが削除され、次のパケットで
+  `policer_input_node` が落ちます。2回目のdetachは
+  -73を返し重複状態は治らないため、QoS applyは毎回
+  attach前にdetachし、前回applyや前agentプロセスが
+  残した状態によらずbindingを1つに正規化します。
+  同型の再主張も同じ方法でプローブしました（qos mark
+  enable 2回、policer-classify attach 2回：クラッシュ
+  なし）。classify attachは読み戻しで証明済みの
+  bindingを再追加しません。実機再検証は第43弾待ちで、
+  合格主張はなく未決親21件不変です。
 - **QoS/appid部分適用記録とname-book dataplane刻印**
   （欠陥F90、未決事項ED-02、パッチ237）：第41弾では
   QoS撤回後のpingでVPPが`policer_plugin.so`で

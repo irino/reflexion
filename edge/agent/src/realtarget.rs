@@ -1763,6 +1763,35 @@ impl ProdVppApiOps {
             let config = vppgen::qos_interface_policer_config(inbound.rx_kbps);
             let body = vppgen::policer_add_del_body(true, &interface_policer, &config);
             self.call_checked("policer_add_del", CallIntent::Add, &body)?;
+            // F90 (tranche 42, mechanism probe-proven on
+            // the pinned VPP 27.02): `policer_input`
+            // apply is not idempotent. Applying the
+            // same policer to the same interface twice
+            // -- exactly what a convergent re-apply
+            // did -- leaves a duplicated feature
+            // configuration; one detach then deletes
+            // the policer under a stale config entry
+            // and the next packet SIGSEGVs in
+            // policer_input_node (policer_plugin.so).
+            // A second detach answers -73 and does not
+            // heal the duplicated state, so the
+            // duplicate must never be created: detach
+            // before every attach, normalising the
+            // binding count to one whatever a previous
+            // apply or agent process left behind. The
+            // detach of a binding that is not there
+            // answers -73 (or -6 when the policer
+            // itself is absent), both classified
+            // success for the delete intent. The
+            // sibling re-asserts were probed the same
+            // way: qos mark enable twice then disable
+            // and map delete, and policer-classify
+            // attach twice then detach and delete, do
+            // not crash; the classify attach below
+            // still skips its add when readback proves
+            // the binding already stands.
+            let body = vppgen::policer_input_body(&interface_policer, sw_if_index, false);
+            self.call_checked("policer_input", CallIntent::Delete, &body)?;
             let body = vppgen::policer_input_body(&interface_policer, sw_if_index, true);
             self.call_checked("policer_input", CallIntent::Add, &body)?;
             if !policy.classification_attached {
@@ -2770,15 +2799,23 @@ impl VppApiOps for ProdVppApiOps {
             // a named apply failure, never a successful
             // apply with classification pointing at a
             // stale table.
-            if let Some(stale) = self.classify_binding(interface)? {
+            let bound = self.classify_binding(interface)?;
+            if let Some(stale) = bound {
                 if stale != head {
                     let body =
                         vppgen::policer_classify_set_interface_body(sw_if_index, stale, false);
                     self.call_checked("policer_classify_set_interface", CallIntent::Delete, &body)?;
                 }
             }
-            let body = vppgen::policer_classify_set_interface_body(sw_if_index, head, true);
-            self.call_checked("policer_classify_set_interface", CallIntent::Add, &body)?;
+            // F90 audit: when readback already proves
+            // this head is bound, the add is not
+            // re-asserted (the policer_input duplicate
+            // above is the proven crash shape; a
+            // proven binding needs no second attach).
+            if bound != Some(head) {
+                let body = vppgen::policer_classify_set_interface_body(sw_if_index, head, true);
+                self.call_checked("policer_classify_set_interface", CallIntent::Add, &body)?;
+            }
             match self.classify_binding(interface)? {
                 Some(bound) if bound == head => {}
                 other => {
@@ -15800,6 +15837,67 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
             names.contains(&"qos_egress_map_delete".to_string()),
             "{names:?}"
         );
+    }
+
+    #[test]
+    fn qos_reapply_detaches_policer_input_before_reattaching() {
+        // F90: policer_input apply twice on one
+        // interface corrupts the feature config on
+        // the pinned VPP (probe-proven SIGSEGV after
+        // detach + delete + packet), so every apply
+        // detaches before it attaches and a
+        // convergent re-apply never duplicates the
+        // binding.
+        use crate::vppapi::test_support::{FakeAction, FakeVpp};
+        let fake = FakeVpp::start(
+            &[
+                "sw_interface_dump",
+                "sw_interface_details",
+                "qos_egress_map_update",
+                "qos_mark_enable_disable",
+                "policer_add_del",
+                "policer_input",
+                "qos_egress_map_delete",
+            ],
+            move |name, _body| match name {
+                "sw_interface_dump" => {
+                    let mut row = crate::vppapi::BeWriter::default();
+                    row.u32(1);
+                    row.bytes(&[0u8; 93]);
+                    row.fixed_string("GigabitEthernet0/8/0", 64);
+                    FakeAction::Details(vec![row.0])
+                }
+                _ => FakeAction::Retval(0),
+            },
+        );
+        let policy = QosPolicyIface {
+            policy: "gold".to_string(),
+            interface: "GigabitEthernet0/8/0".to_string(),
+            inbound: Some(QosInbound {
+                high: 90,
+                medium: 70,
+                low: 50,
+                rx_kbps: 100_000,
+            }),
+            queue_dscp: Vec::new(),
+            classification_attached: false,
+        };
+        let mut ops = ProdVppApiOps::new(fake.path.clone());
+        ops.qos_converge(&[], std::slice::from_ref(&policy))
+            .unwrap();
+        ops.qos_converge(&[], &[policy]).unwrap();
+        ops.qos_converge(&[], &[]).unwrap();
+        // policer_input body: name[64], sw_if_index,
+        // apply byte last.
+        let applies: Vec<u8> = fake
+            .received
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(name, _)| name == "policer_input")
+            .map(|(_, body)| *body.last().expect("apply byte"))
+            .collect();
+        assert_eq!(applies, vec![0, 1, 0, 1, 0]);
     }
 
     #[test]

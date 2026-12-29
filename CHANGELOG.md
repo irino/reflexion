@@ -210,6 +210,27 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Changed
 
+- **QoS policer-input detach before attach** (finding
+  F90, open item ED-02, patch 239): tranche 42
+  reproduced the QoS-withdrawal VPP SIGSEGV in
+  `policer_plugin.so` three times on clean applies.
+  The mechanism is now probe-proven on the pinned
+  VPP 27.02: `policer_input` apply is not
+  idempotent, so the convergent re-apply's second
+  attach duplicated the feature configuration; one
+  detach then deleted the policer under a stale
+  entry and the next packet crashed in
+  `policer_input_node`. A second detach answers
+  -73 and does not heal the duplicated state, so
+  every QoS apply now detaches before it attaches,
+  normalising the binding to one whatever a
+  previous apply or agent process left. The
+  sibling re-asserts were probed the same way
+  (qos mark enable twice, policer-classify attach
+  twice: no crash), and the classify attach no
+  longer re-adds a binding readback already
+  proves. Live re-verification pending tranche 43;
+  no pass claimed, 21 parents unchanged.
 - **QoS/appid partial-apply records and name-book
   data-plane stamps** (finding F90, open item ED-02,
   patch 237): tranche 41's QoS withdrawal was
