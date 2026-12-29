@@ -210,6 +210,28 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Changed
 
+- **QoS policer-input never-attached detach**
+  (finding F90, open item ED-02, patch 245):
+  tranche 43 leg 1 showed every QoS apply,
+  re-apply and withdrawal (with and without WAN
+  NAT) failing 502 with `policer_input` retval
+  -2, the policer left behind unattached and no
+  DSCP marking; no crash. The pinned-VPP probe
+  proves the mechanism: detach answers -2 when
+  the interface has no policer-input feature
+  config at all (never attached), -73 only once
+  a config exists, so patch 239's
+  detach-before-attach wedged the first apply
+  and, the attach never landing, every later one.
+  Delete-intent -2 is now classified success
+  (every detach site's index is dump-proven and
+  the following attach still fails -2 on a wrong
+  index), and the same-shape `qos_mark` disable
+  -54 (never marked, partial-apply teardown) is
+  classified with it; classify detach already
+  answered its classified -65. Live
+  re-verification pending tranche 44; no pass
+  claimed, 21 parents unchanged.
 - **Edge Ansible installs bpftool on every plane**
   (finding F90, open item ED-02, patch 244): the
   residual-XDP link force-detach (patch 243) makes

@@ -1886,9 +1886,20 @@ impl ProdVppApiOps {
             // binding count to one whatever a previous
             // apply or agent process left behind. The
             // detach of a binding that is not there
-            // answers -73 (or -6 when the policer
-            // itself is absent), both classified
-            // success for the delete intent. The
+            // answers -73 when the interface already
+            // has a policer-input feature config, -6
+            // when the policer itself is absent, and
+            // -2 when the interface has no such config
+            // at all -- the first-apply shape, which
+            // tranche 43 wedged at 502 on every QoS
+            // apply, re-apply and withdrawal because
+            // the 239 probe had measured only the
+            // detach-after-detach answer (-73). All
+            // three are classified success for the
+            // delete intent (F90 QoS face, patch 245;
+            // the index here is dump-proven and the
+            // attach below still fails -2 on a wrong
+            // one). The
             // sibling re-asserts were probed the same
             // way: qos mark enable twice then disable
             // and map delete, and policer-classify
@@ -16382,6 +16393,125 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
             .map(|(_, body)| *body.last().expect("apply byte"))
             .collect();
         assert_eq!(applies, vec![0, 1, 0, 1, 0]);
+    }
+
+    #[test]
+    fn qos_first_apply_and_partial_withdrawal_tolerate_never_attached() {
+        // F90 QoS face (tranche 43): on the pinned
+        // VPP, policer_input detach answers -2 when
+        // the interface has no policer-input feature
+        // config at all (never attached), -73 once a
+        // config exists but the policer is not in it,
+        // and qos_mark disable answers -54 when the
+        // interface was never marked. Patch 239's
+        // detach-before-attach therefore wedged the
+        // first QoS apply -- and every re-apply and
+        // withdrawal after it, since the attach never
+        // landed -- at 502. Model that state machine
+        // exactly: first apply, identical re-apply
+        // and withdrawal all converge, and a
+        // withdrawal after an apply that failed
+        // before marking/attach (mark disable -54,
+        // detach -2, policer deletes -6) converges
+        // too instead of wedging.
+        use crate::vppapi::test_support::{FakeAction, FakeVpp};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        // 0 = no feature config, 1 = attached,
+        // 2 = config exists, not attached.
+        let state = Arc::new(Mutex::new(0u8));
+        let marked = Arc::new(AtomicBool::new(false));
+        let fail_map = Arc::new(AtomicBool::new(false));
+        let (fake_state, fake_marked, fake_fail) =
+            (state.clone(), marked.clone(), fail_map.clone());
+        let fake = FakeVpp::start(
+            &[
+                "sw_interface_dump",
+                "sw_interface_details",
+                "qos_egress_map_update",
+                "qos_mark_enable_disable",
+                "policer_add_del",
+                "policer_input",
+                "qos_egress_map_delete",
+            ],
+            move |name, body| match name {
+                "sw_interface_dump" => {
+                    let mut row = crate::vppapi::BeWriter::default();
+                    row.u32(1);
+                    row.bytes(&[0u8; 93]);
+                    row.fixed_string("GigabitEthernet0/8/0", 64);
+                    FakeAction::Details(vec![row.0])
+                }
+                "qos_egress_map_update" => {
+                    if fake_fail.swap(false, Ordering::SeqCst) {
+                        FakeAction::Retval(-73)
+                    } else {
+                        FakeAction::Retval(0)
+                    }
+                }
+                "qos_mark_enable_disable" => {
+                    if body[0] == 1 {
+                        fake_marked.store(true, Ordering::SeqCst);
+                        FakeAction::Retval(0)
+                    } else if fake_marked.swap(false, Ordering::SeqCst) {
+                        FakeAction::Retval(0)
+                    } else {
+                        // Never marked (-54) or
+                        // re-disable; the pinned VPP
+                        // answers -54 then -81, both
+                        // classified success.
+                        FakeAction::Retval(-54)
+                    }
+                }
+                "policer_input" => {
+                    let mut state = fake_state.lock().unwrap();
+                    if *body.last().expect("apply byte") == 1 {
+                        *state = 1;
+                        FakeAction::Retval(0)
+                    } else {
+                        match *state {
+                            0 => FakeAction::Retval(-2),
+                            1 => {
+                                *state = 2;
+                                FakeAction::Retval(0)
+                            }
+                            _ => FakeAction::Retval(-73),
+                        }
+                    }
+                }
+                _ => FakeAction::Retval(0),
+            },
+        );
+        let policy = QosPolicyIface {
+            policy: "gold".to_string(),
+            interface: "GigabitEthernet0/8/0".to_string(),
+            inbound: Some(QosInbound {
+                high: 90,
+                medium: 70,
+                low: 50,
+                rx_kbps: 100_000,
+            }),
+            queue_dscp: Vec::new(),
+            classification_attached: false,
+        };
+        let mut ops = ProdVppApiOps::new(fake.path.clone());
+        // First apply: detach-before-attach meets
+        // the never-attached -2 and still attaches.
+        ops.qos_converge(&[], std::slice::from_ref(&policy))
+            .unwrap();
+        assert_eq!(*state.lock().unwrap(), 1, "attach landed");
+        // Identical re-apply and withdrawal converge.
+        ops.qos_converge(&[], std::slice::from_ref(&policy))
+            .unwrap();
+        ops.qos_converge(&[], &[]).unwrap();
+        assert_eq!(*state.lock().unwrap(), 2, "detached, config remains");
+        // Partial apply failing before marking and
+        // attach, on a fresh interface state, then
+        // withdrawal: mark disable -54 and detach -2
+        // must not wedge the teardown.
+        *state.lock().unwrap() = 0;
+        fail_map.store(true, Ordering::SeqCst);
+        assert!(ops.qos_converge(&[], &[policy]).is_err());
+        ops.qos_converge(&[], &[]).unwrap();
     }
 
     #[test]

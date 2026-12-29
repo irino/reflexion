@@ -217,13 +217,31 @@ pub enum CallIntent {
 /// IKEv2 profile add/delete answer -1 `UNSPECIFIED`
 /// for exists/absent (the call carries only a name,
 /// so no other misconfiguration is expressible);
-/// `policer_input` detach answers -73 when not
-/// attached and -6 when the policer itself is gone
-/// (either way it is not attached; the apply side's
-/// -6 is a real missing policer and is not listed);
-/// `qos_mark_enable_disable` disable answers -81 on
-/// re-disable but -54 when the interface was never
-/// marked (only -81 is listed).
+/// `policer_input` detach answers -73 when the
+/// interface has a policer-input feature config but
+/// this policer is not in it, -6 when the policer
+/// itself is gone, and -2 when the interface has no
+/// policer-input feature config at all -- the
+/// never-attached shape patch 239's detach-before-
+/// attach created on every first QoS apply, which
+/// tranche 43 then wedged at 502 on apply, re-apply
+/// and withdrawal alike (F90 QoS face; the 239 probe
+/// had measured only detach-after-detach, -73).
+/// All three mean not attached. The -2 also answers
+/// a nonexistent sw_if_index, so it is listed only
+/// because every agent detach site takes its index
+/// from the interface dump immediately before, and
+/// the apply side's -2 (and -6) stay real errors:
+/// a wrong index still fails the attach that
+/// follows. `qos_mark_enable_disable` disable
+/// answers -81 on re-disable and -54 when the
+/// interface was never marked; both mean marking
+/// is off, and -54 is the same partial-apply
+/// teardown shape (record written before
+/// programming, mark never enabled), so both are
+/// listed -- its enable side answers 0 even for a
+/// nonexistent index (probed), so no real error is
+/// masked there either.
 /// `nat44_ed_add_del_output_interface` delete answers
 /// -6 when already absent (listed), but its add
 /// answers -81 both when the output registration
@@ -260,7 +278,9 @@ const IDEMPOTENT_RETVALS: &[(&str, CallIntent, i32)] = &[
     ("policer_add_del", CallIntent::Delete, -6),
     ("policer_input", CallIntent::Delete, -73),
     ("policer_input", CallIntent::Delete, -6),
+    ("policer_input", CallIntent::Delete, -2),
     ("qos_mark_enable_disable", CallIntent::Delete, -81),
+    ("qos_mark_enable_disable", CallIntent::Delete, -54),
     ("classify_add_del_table", CallIntent::Delete, -65),
     ("policer_classify_set_interface", CallIntent::Delete, -65),
     ("acl_del", CallIntent::Delete, -6),
@@ -1466,8 +1486,8 @@ mod tests {
             (
                 "policer_input",
                 Delete,
-                &[-73, -6],
-                "re-detach -73, policer gone -6: not attached either way",
+                &[-73, -6, -2],
+                "re-detach -73, policer gone -6, no feature config (never attached) -2: not attached any way; index is dump-proven at every detach site and attach -2 stays real",
             ),
             ("qos_egress_map_update", Set, &[], "re-update answers 0"),
             (
@@ -1480,8 +1500,8 @@ mod tests {
             (
                 "qos_mark_enable_disable",
                 Delete,
-                &[-81],
-                "re-disable -81; never-marked -54 is real",
+                &[-81, -54],
+                "re-disable -81, never-marked -54: marking off either way (partial-apply teardown)",
             ),
             (
                 "classify_add_del_table",

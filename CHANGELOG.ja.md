@@ -208,6 +208,25 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Changed
 
+- **QoS policer-input未attach detach**（発見事項F90、
+  未決事項ED-02、パッチ245）：第43弾脚1で、QoSの
+  有効化・再apply・撤回がwanNat併用・単独とも
+  `policer_input` retval -2で502になり、policerが
+  未attachのまま残留しDSCPマーキングも出ない形が
+  確定しました（クラッシュなし）。ピン留めVPP
+  プローブで機構を証明済みです。detachは
+  インタフェースにpolicer-input feature configが
+  全く無い（未attach）とき-2、configが存在して
+  初めて-73を返すため、パッチ239の
+  detach-before-attachが初回applyを詰まらせ、
+  attachが着地しないまま以降全てが詰まっていました。
+  Delete意図の-2を成功として分類します（detach
+  箇所のindexは全てdumpで証明済みで、続くattachは
+  誤ったindexで依然-2失敗します）。同型の
+  `qos_mark` disable -54（未マーキング、部分apply
+  のteardown）も併せて分類します。classify detachは
+  既に分類済みの-65でした。実機再検証は第44弾待ち、
+  合格主張なし、未決親21件不変。
 - **Edge Ansibleが全プレーンでbpftoolを導入**
   （発見事項F90、未決事項ED-02、パッチ244）：XDP残留の
   link force-detach（パッチ243）によりbpftoolが実行時
