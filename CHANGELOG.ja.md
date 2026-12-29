@@ -208,6 +208,24 @@ Phase 6 の作業で未実施です（未決事項 ED-02）。この状態の
 
 ### Changed
 
+- **nat1to1 identity抑制とedgeAccess identity描画**
+  （発見事項F90、未決事項ED-02、パッチ241）：第42弾の
+  nat1to1はWAN NAT有効時にinboundが拒否され、無効時は
+  成立しました。ピン留めVPPプローブで、VPPは外部
+  アドレスごとにaddress-only mappingを1つだけ保持し、
+  F46のWAN identity mappingがnat1to1 static mappingを
+  無言で覆っていたことが分かりました。identity
+  （WAN・LAN-NAT両形）はnat1to1 externalの傍では
+  note付きで抑制され、port-forwardのproto/port
+  mappingは共存のままです。edgeAccess permitは原典
+  agentのinterface/protocol/portごとのNAT44 identity
+  mappingも描画するようになりました（protocols不在は
+  tcp+udp既定、ポート範囲展開、output registration
+  確保。denyは描画なし）。ACL自体はプローブで一致が
+  証明済みのため、これは原典parity不足であり実機
+  機構の証明ではありません。実機再検証は第43弾待ちで、
+  合格主張はなく未決親21件不変、edgeAccess他WAN
+  意味論は未決定です。
 - **name-bookプレーン切替変換とXDP残留detach**
   （発見事項F90、未決事項ED-02、パッチ240）：第42弾の
   プレーン切替は2通りに詰まりました。cradle/kernel形式の

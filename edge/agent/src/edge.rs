@@ -1147,6 +1147,12 @@ struct Translator {
     lan_nat_dummy_done: bool,
     /// The NAT44 interface feature lines have been emitted.
     nat_feature_done: bool,
+    /// The address-only static mapping external
+    /// addresses (nat1to1) rendered so far: an
+    /// address-only identity mapping for the same
+    /// address must not be rendered beside one
+    /// (finding F90's nat1to1 face, tranche 42).
+    nat1_external_addrs: Vec<String>,
     /// The nftables table has been created in the plan.
     nft_table_done: bool,
     /// The nftables NAT chains have been created.
@@ -1324,6 +1330,7 @@ impl Default for Translator {
             lan_nat_prefixes: Vec::new(),
             lan_nat_dummy_done: false,
             nat_feature_done: false,
+            nat1_external_addrs: Vec::new(),
             nft_table_done: false,
             nft_nat_done: false,
             nft_filter_done: false,
@@ -5525,6 +5532,9 @@ impl Translator {
                         "add-firewall-policy rule {id}: {group} internalIP is not an IP address"
                     )));
                 }
+                if !self.nat1_external_addrs.contains(&ext_ip) {
+                    self.nat1_external_addrs.push(ext_ip.clone());
+                }
                 self.vpp_api.push(format!(
                     "nat44 static-mapping local {internal_ip} external {ext_ip}"
                 ));
@@ -5544,6 +5554,66 @@ impl Translator {
                 };
                 for proto in acl_protocols(&dst) {
                     entries.push(acl_entry(tag, permit, &src, &dst, proto));
+                }
+                if permit {
+                    // Original parity (tranche 42
+                    // edgeAccess face): the original
+                    // agent pairs an edgeAccess permit
+                    // with a NAT44 identity mapping per
+                    // interface/protocol/port
+                    // (fwtranslate_add_firewall_policy.py),
+                    // so traffic the ACL admits to the
+                    // edge itself survives the NAT44
+                    // out2in feature instead of dropping
+                    // as untranslated. Reflexion rendered
+                    // only the ACL and relied on the
+                    // general WAN-address identity; the
+                    // pinned-VPP probe proved the ACL
+                    // itself matches (proto any + dport),
+                    // so this is the parity gap, not a
+                    // proven live mechanism: tranche 43
+                    // re-verifies. Protocols absent/empty
+                    // default to tcp+udp as in the
+                    // original; icmp has no ports and
+                    // gets no identity line. Deny rules
+                    // render no identity.
+                    if let Some(ports) = ip_proto_port
+                        .get("ports")
+                        .and_then(Value::as_str)
+                        .and_then(port_range)
+                    {
+                        let protocols: Vec<&str> = match ip_proto_port.get("protocols") {
+                            Some(Value::Array(items)) if !items.is_empty() => items
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .filter_map(|name| {
+                                    match name.trim().to_ascii_lowercase().as_str() {
+                                        "tcp" => Some("tcp"),
+                                        "udp" => Some("udp"),
+                                        _ => None,
+                                    }
+                                })
+                                .collect(),
+                            _ => vec!["tcp", "udp"],
+                        };
+                        if !protocols.is_empty() {
+                            for target in &targets {
+                                let vpp_name =
+                                    self.vpp_name_for(names, target, "add-firewall-policy")?;
+                                for protocol in &protocols {
+                                    for port in ports.0..=ports.1 {
+                                        let line = format!(
+                                            "nat44 identity-mapping {vpp_name} {protocol} {port}"
+                                        );
+                                        if !self.vpp_api.contains(&line) {
+                                            self.vpp_api.push(line);
+                                        }
+                                    }
+                                }
+                            }
+                            self.nat_feature(names)?;
+                        }
+                    }
                 }
             }
         }
@@ -9221,6 +9291,20 @@ impl Translator {
             if nat_out {
                 for prefix in &self.lan_nat_prefixes {
                     for addr in lan_nat_identity_addresses(prefix)? {
+                        if self.nat1_external_addrs.contains(&addr) {
+                            // F90 tranche 42: one
+                            // address-only mapping per
+                            // external address in VPP;
+                            // the nat1to1 static mapping
+                            // claims every port, so the
+                            // identity is suppressed (see
+                            // the WAN-address identity
+                            // below).
+                            notes.push(format!(
+                                "nat1to1 external {addr}: the LAN NAT identity mapping is suppressed; the 1:1 mapping claims every port of the address (F90)"
+                            ));
+                            continue;
+                        }
                         let line = format!("nat44 identity-mapping address {addr}");
                         if !vpp_api.contains(&line) {
                             vpp_api.push(line);
@@ -9303,6 +9387,33 @@ impl Translator {
                     vpp_api.push(line);
                 }
                 match &iface.addr {
+                    Some(addr) if self.nat1_external_addrs.contains(addr) => {
+                        // F90 tranche 42: VPP keeps
+                        // exactly one address-only
+                        // mapping per external address.
+                        // The F46 WAN identity and the
+                        // nat1to1 static mapping claim
+                        // the same address; probed on
+                        // the pinned VPP, identity first
+                        // makes the static add accepted
+                        // but never appear, so inbound
+                        // local-delivered and refused
+                        // with wanNat on while wanNat
+                        // off (no identity) worked. The
+                        // 1:1 rule claims every port,
+                        // so the identity is suppressed;
+                        // a transition retracts the old
+                        // identity before the static
+                        // mapping applies, and local
+                        // delivery / edgeAccess to that
+                        // address is then claimed by
+                        // the 1:1 mapping (other-WAN
+                        // semantics undecided).
+                        notes.push(format!(
+                            "nat1to1 external {addr} on {}: the WAN identity mapping is suppressed; the 1:1 mapping claims every port of the address (F90)",
+                            iface.resolved_name
+                        ));
+                    }
                     Some(addr) => {
                         let line = format!("nat44 identity-mapping address {addr}");
                         if !vpp_api.contains(&line) {
@@ -14158,6 +14269,110 @@ mod tests {
                 .any(|line| line.contains("dnat to 192.168.1.11")),
             "{:?}",
             kernel.host_commands
+        );
+    }
+
+    #[test]
+    fn nat1to1_suppresses_wan_identity_and_edge_access_renders_identity() {
+        // F90 tranche 42: nat1to1 with wanNat on
+        // refused inbound because the F46 WAN
+        // identity mapping and the address-only
+        // static mapping claim the same external
+        // address and VPP keeps only the first
+        // (pinned-VPP probe). The identity is
+        // suppressed beside a nat1to1 external;
+        // port-forward (proto/port static) coexists
+        // with the identity. An edgeAccess permit
+        // renders the original's per-interface/
+        // protocol/port identity mapping; a deny
+        // renders none.
+        let policy = |inbound: Value| {
+            json!({"entity": "agent", "message": "add-firewall-policy", "params": {
+                "id": "p1", "inbound": inbound
+            }})
+        };
+        let nat1 = policy(json!({"nat1to1": {"rules": [{
+            "id": "nat1", "priority": 0,
+            "classification": {"destination": {"ipProtoPort": {
+                "interface": "pci:0000:00:08.0"}}},
+            "action": {"internalIP": "192.168.1.11"}
+        }]}}));
+        let plan = translate(&[wan_interface(), lan_interface(), nat1], &names()).unwrap();
+        assert!(
+            plan.vpp_api.contains(
+                &"nat44 static-mapping local 192.168.1.11 external 203.0.113.2".to_string()
+            ),
+            "{:?}",
+            plan.vpp_api
+        );
+        assert!(
+            !plan
+                .vpp_api
+                .contains(&"nat44 identity-mapping address 203.0.113.2".to_string()),
+            "{:?}",
+            plan.vpp_api
+        );
+        assert!(
+            plan.notes
+                .iter()
+                .any(|note| note.contains("identity mapping is suppressed")),
+            "{:?}",
+            plan.notes
+        );
+        // Port-forward coexists with the identity.
+        let pf = policy(json!({"portForward": {"rules": [{
+            "id": "pf1", "priority": 0,
+            "classification": {"destination": {"ipProtoPort": {
+                "interface": "pci:0000:00:08.0", "ports": "15201",
+                "protocols": ["tcp"]}}},
+            "action": {"internalIP": "192.168.1.11", "internalPortStart": 5201}
+        }]}}));
+        let plan = translate(&[wan_interface(), lan_interface(), pf], &names()).unwrap();
+        assert!(
+            plan.vpp_api
+                .contains(&"nat44 identity-mapping address 203.0.113.2".to_string()),
+            "{:?}",
+            plan.vpp_api
+        );
+        // edgeAccess permit, protocols absent:
+        // tcp+udp identity per port in the range,
+        // output registration ensured.
+        let edge = policy(json!({"edgeAccess": {"rules": [{
+            "id": "edge1", "priority": 0,
+            "classification": {"destination": {"ipProtoPort": {
+                "interface": "pci:0000:00:08.0", "ports": "5201-5202"}}},
+            "action": {"permit": true}
+        }]}}));
+        let plan = translate(&[wan_interface(), lan_interface(), edge], &names()).unwrap();
+        for line in [
+            "nat44 identity-mapping GigabitEthernet0/8/0 tcp 5201",
+            "nat44 identity-mapping GigabitEthernet0/8/0 tcp 5202",
+            "nat44 identity-mapping GigabitEthernet0/8/0 udp 5201",
+            "nat44 identity-mapping GigabitEthernet0/8/0 udp 5202",
+            "nat44 output-interface GigabitEthernet0/8/0",
+        ] {
+            assert!(
+                plan.vpp_api.contains(&line.to_string()),
+                "{line}: {:?}",
+                plan.vpp_api
+            );
+        }
+        // edgeAccess deny: no identity.
+        let edge_deny = policy(json!({"edgeAccess": {"rules": [{
+            "id": "edge2", "priority": 0,
+            "classification": {"destination": {"ipProtoPort": {
+                "interface": "pci:0000:00:08.0", "ports": "5202",
+                "protocols": ["tcp"]}}},
+            "action": {"permit": false}
+        }]}}));
+        let plan = translate(&[wan_interface(), lan_interface(), edge_deny], &names()).unwrap();
+        assert!(
+            !plan
+                .vpp_api
+                .iter()
+                .any(|line| line.starts_with("nat44 identity-mapping GigabitEthernet")),
+            "{:?}",
+            plan.vpp_api
         );
     }
 

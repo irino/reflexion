@@ -210,6 +210,28 @@ this state and `docs/open-items.md` for everything still open.
 
 ### Changed
 
+- **nat1to1 identity suppression and edgeAccess
+  identity rendering** (finding F90, open item
+  ED-02, patch 241): tranche 42's nat1to1 with
+  WAN NAT on refused inbound while WAN NAT off
+  worked; the pinned-VPP probe shows VPP keeps
+  exactly one address-only mapping per external
+  address, so the F46 WAN identity mapping
+  silently shadowed the nat1to1 static mapping.
+  The identity (WAN and LAN-NAT forms) is now
+  suppressed beside a nat1to1 external, with a
+  note; port-forward proto/port mappings still
+  coexist. An edgeAccess permit now also renders
+  the original agent's per-interface/protocol/
+  port NAT44 identity mapping (protocols absent
+  default tcp+udp, port ranges expanded, output
+  registration ensured; deny renders none) --
+  the ACL itself was probe-proven to match, so
+  this is an original-parity gap, not a proven
+  live mechanism. Live re-verification pending
+  tranche 43; no pass claimed, 21 parents
+  unchanged, other-WAN edgeAccess semantics
+  undecided.
 - **Name-book plane-switch conversion and residual
   XDP detach** (finding F90, open item ED-02,
   patch 240): tranche 42's plane switches wedged
