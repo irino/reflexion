@@ -5753,7 +5753,10 @@ impl Translator {
     /// ever reaches the receive route (F33, the F24
     /// shape): `finish` emits an address-only NAT44
     /// identity mapping per mapped address whenever a
-    /// WAN carries the out feature.
+    /// WAN carries the out feature, paired with a
+    /// per-address /32 rx-ip4 route on this loopback
+    /// so the identity's own nat-low local receive
+    /// entry cannot capture the return traffic (F91).
     fn add_lan_nat_policy(
         &mut self,
         params: &Value,
@@ -9268,18 +9271,36 @@ impl Translator {
             // 1:1 actions were NAT44's own, so out2in
             // knew the mappings; reflexion's plugin is
             // separate, so an address-only identity
-            // mapping per mapped address is the bridge
-            // (probe-verified on the extracted pinned
-            // 27.02 with the combined set: plugin, rx
-            // route, NAT44 in/out and pool, identity —
-            // inbound UDP/ICMP initiation and outbound
-            // both pass with the mapped source intact,
-            // re-add -81, re-delete -6). The mapping is
-            // address-only, not per interface, so one
-            // line per address covers every NAT WAN;
-            // with no WAN carrying the output registration there
-            // is no out2in to bypass and none is
-            // emitted. A mapped prefix wider than
+            // mapping per mapped address is the bridge.
+            // The identity alone is not enough (F91,
+            // tranche 45 KVM lab, mechanism re-probed
+            // on the extracted pinned 27.02 with pg
+            // injection): adding it makes NAT44 install
+            // a nat-low /32 local receive entry for the
+            // mapped address on the NAT interface,
+            // which beats the mapped prefix's rx-ip4
+            // receive route, so return traffic is
+            // local-delivered (ICMP port-unreachable
+            // from the WAN address) and never reaches
+            // the loopback return match. Each identity
+            // therefore pairs with a per-address /32
+            // rx-ip4 route on the LAN NAT loopback:
+            // the CLI source contributes and forwards
+            // to the loopback while the nat-low entry
+            // stays added-only (probe: identity only
+            // local-delivers, /32 rx route only drops
+            // `no translation` in out2in, both together
+            // translate dst back and egress the LAN,
+            // outbound mapped source intact). A mapped
+            // /32 prefix already carries that exact rx
+            // route from `add_lan_nat_policy`, so the
+            // pair line deduplicates against it. The
+            // mapping is address-only, not per
+            // interface, so one line per address covers
+            // every NAT WAN; with no WAN carrying the
+            // output registration there is no out2in
+            // to bypass and neither line is emitted. A
+            // mapped prefix wider than
             // LAN_NAT_IDENTITY_MAX addresses is refused
             // by name rather than silently leaving
             // inbound initiation broken.
@@ -9308,6 +9329,20 @@ impl Translator {
                         let line = format!("nat44 identity-mapping address {addr}");
                         if !vpp_api.contains(&line) {
                             vpp_api.push(line);
+                        }
+                        // F91: pair the identity with
+                        // the /32 rx-ip4 route that
+                        // outranks its nat-low local
+                        // receive entry (see above).
+                        // Suppressed identities (nat1to1
+                        // claims the address) get no pair
+                        // line either: the static mapping
+                        // translates before lookup.
+                        if let Some(loopback) = &self.lan_nat_loopback_name {
+                            let route = format!("ip route add {addr}/32 via rx-ip4 {loopback}");
+                            if !vpp_cli.contains(&route) {
+                                vpp_cli.push(route);
+                            }
                         }
                     }
                 }
@@ -14499,6 +14534,18 @@ mod tests {
         assert!(plan
             .frr_config
             .contains(&"ip route 10.10.1.10/32 fw-lannat0".to_string()));
+        // F91: the mapped /32 already carries its rx
+        // route; the identity pair line deduplicates
+        // against it instead of doubling it.
+        assert_eq!(
+            plan.vpp_cli
+                .iter()
+                .filter(|line| line.as_str() == "ip route add 10.10.1.10/32 via rx-ip4 loop0")
+                .count(),
+            1,
+            "{:?}",
+            plan.vpp_cli
+        );
 
         // A /30 expands to its four addresses.
         let requests = vec![lan_interface(), wan_interface(), policy("10.10.1.8/30")];
@@ -14518,6 +14565,25 @@ mod tests {
                 "nat44 identity-mapping address 203.0.113.2",
             ]
         );
+        // F91: every identity pairs with a /32 rx-ip4
+        // route on the LAN NAT loopback, outranking
+        // the identity's nat-low local receive entry;
+        // the WAN-address identity (F46) gets none --
+        // local delivery is its purpose.
+        let rx32: Vec<&String> = plan
+            .vpp_cli
+            .iter()
+            .filter(|line| line.contains("/32 via rx-ip4"))
+            .collect();
+        assert_eq!(
+            rx32,
+            vec![
+                "ip route add 10.10.1.8/32 via rx-ip4 loop0",
+                "ip route add 10.10.1.9/32 via rx-ip4 loop0",
+                "ip route add 10.10.1.10/32 via rx-ip4 loop0",
+                "ip route add 10.10.1.11/32 via rx-ip4 loop0",
+            ]
+        );
 
         // No NAT on the WAN: no out2in, no identity.
         let mut no_nat_wan = wan_interface();
@@ -14531,6 +14597,18 @@ mod tests {
                 .any(|line| line.starts_with("nat44 identity-mapping")),
             "{:?}",
             plan.vpp_api
+        );
+        // F91: no identity, no paired /32 rx route
+        // beyond the mapped prefix's own receive
+        // route (here the /32 prefix route itself).
+        assert_eq!(
+            plan.vpp_cli
+                .iter()
+                .filter(|line| line.contains("via rx-ip4"))
+                .count(),
+            1,
+            "{:?}",
+            plan.vpp_cli
         );
 
         // Wider than /24 with a NAT WAN: refused, named.
