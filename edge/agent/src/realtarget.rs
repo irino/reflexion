@@ -19656,6 +19656,16 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
         let set = vec![
             wan("pci:1", "203.0.113.2/24", "203.0.113.1", "gold"),
             wan("pci:2", "198.51.100.2/24", "198.51.100.1", "backup"),
+            // The LAN the lan-rx policy steers from
+            // (F92: the steering rule is restricted to
+            // this ingress; without it no rule installs).
+            json!({
+                "entity": "interfaces", "message": "add-interface",
+                "params": {
+                    "dev_id": "pci:3", "deviceType": "dpdk", "type": "LAN",
+                    "addr": "192.168.50.1/24", "isAssigned": true,
+                },
+            }),
             json!({
                 "entity": "agent", "message": "add-multilink-policy",
                 "params": {
@@ -19675,10 +19685,16 @@ local fd00:6::1 dev lo table local proto kernel metric 0 pref medium
         // through the target's runner and persisted its
         // state next to the applied state.
         assert!(
-            runner.calls_matching("ip rule add to 10.50.0.0/16 priority 20000 table 200") >= 1,
+            runner.calls_matching("ip rule add iif pci-3 to 10.50.0.0/16 priority 20000 table 200")
+                >= 1,
             "{:?}",
             runner.calls()
         );
+        // F92: no unrestricted steering rule, and none
+        // restricted to a WAN ingress either.
+        assert_eq!(runner.calls_matching("ip rule add to 10.50.0.0/16"), 0);
+        assert_eq!(runner.calls_matching("ip rule add iif pci-1"), 0);
+        assert_eq!(runner.calls_matching("ip rule add iif pci-2"), 0);
         assert!(dir.path().join("kernel-multilink.json").exists());
         // A second identical sync is a noop and issues
         // no further steering commands.

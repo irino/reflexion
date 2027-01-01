@@ -10,9 +10,24 @@
 //! form steers at route level:
 //!
 //! - one agent-owned routing table and one `ip rule` per
-//!   steered policy rule (`ip rule add to <prefix>
-//!   lookup <table>`), the prefix being the rule's
-//!   classification prefix (its `ml-*` ACL's destination);
+//!   (steered policy rule, ingress interface) pair
+//!   (`ip rule add iif INGRESS to PREFIX lookup
+//!   TABLE`), the prefix being the rule's
+//!   classification prefix (its `ml-*` ACL's destination)
+//!   and the ingress interfaces the plan's forwarding
+//!   interfaces (LAN interfaces and tunnel routing
+//!   devices — the kernel form of the VPP form's lan-rx
+//!   attach set). The `iif` restriction is load-bearing
+//!   (F92): an unrestricted `to PREFIX` rule also
+//!   matches replies arriving on a WAN whose destination
+//!   (the LAN host) lies inside the classification
+//!   prefix — the default prefix always — and steers
+//!   them back out the WAN in a loop, the same mechanism
+//!   tranche 46 measured on the VPP form. A plan with no
+//!   forwarding interface installs no steering rule at
+//!   all, as a lan-rx policy with an empty attach set
+//!   attaches nowhere; locally originated traffic is
+//!   likewise not steered, matching lan-rx;
 //! - the rule priorities and table numbers come from the
 //!   agent's allocated band — priorities
 //!   [`RULE_PRIORITY_BASE`]..+[`MAX_STEERED_RULES`],
@@ -265,6 +280,19 @@ pub struct KernelDesired {
     /// (priority, then rule ID); a rule's index here is
     /// its band allocation (priority and table offsets).
     pub rules: Vec<KernelRule>,
+    /// The ingress interfaces steering applies to (the
+    /// plan's forwarding interfaces; F92). Defaulted
+    /// so state persisted before the restriction loads
+    /// as no ingress — the steering cycle re-derives
+    /// the desired set from the applied plan on every
+    /// tick, so the first cycle after an upgrade
+    /// rewrites it with the plan's list and migrates
+    /// the live rules. The cradle form shares this
+    /// desired set and ignores the field (its steering
+    /// is a main-table static route, where the
+    /// connected LAN route wins by longest prefix).
+    #[serde(default)]
+    pub ingress: Vec<String>,
 }
 
 /// Derives the kernel desired set from a plan's
@@ -321,7 +349,11 @@ pub fn desired_from_plan(plan: &EdgePlan) -> Result<KernelDesired, String> {
             ));
         }
     }
-    Ok(KernelDesired { links, rules })
+    Ok(KernelDesired {
+        links,
+        rules,
+        ingress: plan.forwarding_interfaces.clone(),
+    })
 }
 
 // ----------------------------------------------------------------
@@ -836,6 +868,11 @@ enum TableRoute {
 
 struct LiveRule {
     priority: u32,
+    /// The `iif` ingress restriction, when the live
+    /// rule carries one (F92; rules installed before
+    /// the restriction have none and are migrated by
+    /// retraction + reinstall).
+    iif: Option<String>,
     prefix: Option<String>,
     table: u32,
 }
@@ -850,11 +887,13 @@ fn parse_rules(text: &str) -> Vec<LiveRule> {
             continue;
         };
         let toks: Vec<&str> = rest.split_whitespace().collect();
+        let mut iif = None;
         let mut prefix = None;
         let mut table = None;
         let mut iter = toks.iter().peekable();
         while let Some(tok) = iter.next() {
             match *tok {
+                "iif" => iif = iter.next().map(|s| s.to_string()),
                 "to" => prefix = iter.next().map(|s| s.to_string()),
                 "lookup" => table = iter.next().and_then(|s| s.parse::<u32>().ok()),
                 _ => {}
@@ -863,6 +902,7 @@ fn parse_rules(text: &str) -> Vec<LiveRule> {
         if let Some(table) = table {
             out.push(LiveRule {
                 priority,
+                iif,
                 prefix,
                 table,
             });
@@ -1040,9 +1080,25 @@ fn reconcile_family(
             wanted.push((RULE_PRIORITY_BASE + idx, TABLE_BASE + idx, rule, sel));
         }
     }
-    let wanted_keys: HashSet<(u32, u32, String)> = wanted
+    // Steering applies per ingress interface (F92):
+    // one live rule per (band slot, ingress), all
+    // pointing at the slot's table. An empty ingress
+    // list installs no live rule (the table content
+    // still converges, so a later LAN addition only
+    // adds rules).
+    let mut ingress: Vec<&str> = Vec::new();
+    for name in &desired.ingress {
+        if !ingress.contains(&name.as_str()) {
+            ingress.push(name.as_str());
+        }
+    }
+    let wanted_keys: HashSet<(u32, u32, Option<String>, String)> = wanted
         .iter()
-        .map(|(prio, table, rule, _)| (*prio, *table, rule.prefix.clone()))
+        .flat_map(|(prio, table, rule, _)| {
+            ingress
+                .iter()
+                .map(move |iif| (*prio, *table, Some(iif.to_string()), rule.prefix.clone()))
+        })
         .collect();
     let wanted_tables: HashSet<u32> = wanted.iter().map(|(_, table, _, _)| *table).collect();
 
@@ -1051,8 +1107,10 @@ fn reconcile_family(
     let output = run_checked(runner, &show, "ip rule show")?;
     let live = parse_rules(&output.stdout);
     // Retract agent rules that no longer match a wanted
-    // (priority, table, prefix) triple, and flush
-    // tables no wanted rule uses.
+    // (priority, table, iif, prefix) key -- including
+    // the unrestricted pre-F92 shape, whose iif is
+    // absent and so never matches a wanted key -- and
+    // flush tables no wanted rule uses.
     let mut flushed: HashSet<u32> = HashSet::new();
     for rule in &live {
         if !in_band(rule.priority, rule.table) {
@@ -1061,15 +1119,17 @@ fn reconcile_family(
         let Some(prefix) = &rule.prefix else {
             continue; // not a shape this agent installs
         };
-        if wanted_keys.contains(&(rule.priority, rule.table, prefix.clone())) {
+        if wanted_keys.contains(&(rule.priority, rule.table, rule.iif.clone(), prefix.clone())) {
             continue;
         }
         let prio = rule.priority.to_string();
         let table = rule.table.to_string();
         let mut del: Vec<&str> = prefix_cmd.clone();
-        del.extend([
-            "rule", "del", "to", prefix, "priority", &prio, "table", &table,
-        ]);
+        del.extend(["rule", "del"]);
+        if let Some(iif) = &rule.iif {
+            del.extend(["iif", iif]);
+        }
+        del.extend(["to", prefix, "priority", &prio, "table", &table]);
         run_checked(runner, &del, "ip rule del")?;
         if !wanted_tables.contains(&rule.table) && flushed.insert(rule.table) {
             let mut flush: Vec<&str> = prefix_cmd.clone();
@@ -1081,24 +1141,29 @@ fn reconcile_family(
     for (prio, table, rule, sel) in &wanted {
         let prio_s = prio.to_string();
         let table_s = table.to_string();
-        let present = live.iter().any(|live| {
-            live.priority == *prio
-                && live.table == *table
-                && live.prefix.as_deref() == Some(rule.prefix.as_str())
-        });
-        if !present {
-            let mut add: Vec<&str> = prefix_cmd.clone();
-            add.extend([
-                "rule",
-                "add",
-                "to",
-                &rule.prefix,
-                "priority",
-                &prio_s,
-                "table",
-                &table_s,
-            ]);
-            run_checked(runner, &add, "ip rule add")?;
+        for iif in &ingress {
+            let present = live.iter().any(|live| {
+                live.priority == *prio
+                    && live.table == *table
+                    && live.iif.as_deref() == Some(*iif)
+                    && live.prefix.as_deref() == Some(rule.prefix.as_str())
+            });
+            if !present {
+                let mut add: Vec<&str> = prefix_cmd.clone();
+                add.extend([
+                    "rule",
+                    "add",
+                    "iif",
+                    iif,
+                    "to",
+                    &rule.prefix,
+                    "priority",
+                    &prio_s,
+                    "table",
+                    &table_s,
+                ]);
+                run_checked(runner, &add, "ip rule add")?;
+            }
         }
         let want = match sel {
             SteeringSelection::Drop => TableRoute::Blackhole(rule.prefix.clone()),
@@ -1529,9 +1594,9 @@ mod tests {
     /// from the model, and applies the mutating ones.
     #[derive(Default)]
     struct FakeKernel {
-        rules: Vec<(u32, String, u32)>,
+        rules: Vec<(u32, Option<String>, String, u32)>,
         routes: HashMap<u32, TableRoute>,
-        rules6: Vec<(u32, String, u32)>,
+        rules6: Vec<(u32, Option<String>, String, u32)>,
         routes6: HashMap<u32, TableRoute>,
         calls: Vec<Vec<String>>,
         fail_on: Vec<String>,
@@ -1587,32 +1652,48 @@ mod tests {
                     rules.sort();
                     let text = rules
                         .iter()
-                        .map(|(prio, prefix, table)| {
-                            format!("{prio}:\tfrom all to {prefix} lookup {table}")
+                        .map(|(prio, iif, prefix, table)| match iif {
+                            // iproute2's rendering of an
+                            // iif-restricted rule.
+                            Some(iif) => {
+                                format!("{prio}:\tfrom all iif {iif} to {prefix} lookup {table}")
+                            }
+                            None => {
+                                format!("{prio}:\tfrom all to {prefix} lookup {table}")
+                            }
                         })
                         .collect::<Vec<_>>()
                         .join("\n");
                     Ok(CmdOutput::ok(text))
                 }
-                ["ip", "rule", "add", "to", prefix, "priority", prio, "table", table] => {
+                ["ip", "rule", verb, rest @ ..]
+                    if (*verb == "add" || *verb == "del") && rest.len() >= 6 =>
+                {
+                    // `rule add|del [iif <if>] to <prefix>
+                    // priority <p> table <t>` (F92: the
+                    // iif form is what the agent installs;
+                    // the bare form is the pre-F92 shape a
+                    // migration retracts).
+                    let (iif, rest) = match rest {
+                        ["iif", iif, rest @ ..] => (Some(iif.to_string()), rest),
+                        _ => (None, rest),
+                    };
+                    let ["to", prefix, "priority", prio, "table", table] = rest else {
+                        return Ok(CmdOutput::failed("fake: bad rule argv"));
+                    };
                     let entry = (
                         prio.parse().unwrap(),
+                        iif,
                         prefix.to_string(),
                         table.parse().unwrap(),
                     );
-                    if rules.contains(&entry) {
-                        return Ok(CmdOutput::failed("RTNETLINK answers: File exists"));
-                    }
-                    rules.push(entry);
-                    Ok(CmdOutput::ok(""))
-                }
-                ["ip", "rule", "del", "to", prefix, "priority", prio, "table", table] => {
-                    let entry = (
-                        prio.parse().unwrap(),
-                        prefix.to_string(),
-                        table.parse().unwrap(),
-                    );
-                    if let Some(pos) = rules.iter().position(|r| *r == entry) {
+                    if *verb == "add" {
+                        if rules.contains(&entry) {
+                            return Ok(CmdOutput::failed("RTNETLINK answers: File exists"));
+                        }
+                        rules.push(entry);
+                        Ok(CmdOutput::ok(""))
+                    } else if let Some(pos) = rules.iter().position(|r| *r == entry) {
                         rules.remove(pos);
                         Ok(CmdOutput::ok(""))
                     } else {
@@ -1764,6 +1845,9 @@ mod tests {
             plane: ControlPlane::Frr,
             dataplane: DataPlane::Kernel,
             vpp_api: lines.iter().map(|s| s.to_string()).collect(),
+            // One LAN ingress (F92): steering rules are
+            // installed per forwarding interface.
+            forwarding_interfaces: vec!["lan0".to_string()],
             ..Default::default()
         }
     }
@@ -1832,7 +1916,15 @@ mod tests {
         );
         let mut kernel = FakeKernel::default();
         reconcile(&mut kernel, &desired, &selections).unwrap();
-        assert_eq!(kernel.rules, vec![(20000, "10.50.0.0/16".to_string(), 200)]);
+        assert_eq!(
+            kernel.rules,
+            vec![(
+                20000,
+                Some("lan0".to_string()),
+                "10.50.0.0/16".to_string(),
+                200
+            )]
+        );
         assert_eq!(
             kernel.routes[&200],
             TableRoute::Route(
@@ -2149,8 +2241,15 @@ mod tests {
         let mut kernel = FakeKernel::default();
         // A foreign rule (another owner's band) and an
         // agent rule.
-        kernel.rules.push((1000, "10.0.0.0/8".to_string(), 100));
-        kernel.rules.push((20000, "10.50.0.0/16".to_string(), 200));
+        kernel
+            .rules
+            .push((1000, None, "10.0.0.0/8".to_string(), 100));
+        kernel.rules.push((
+            20000,
+            Some("lan0".to_string()),
+            "10.50.0.0/16".to_string(),
+            200,
+        ));
         kernel.routes.insert(
             200,
             TableRoute::Route(
@@ -2162,8 +2261,72 @@ mod tests {
             ),
         );
         reconcile(&mut kernel, &KernelDesired::default(), &HashMap::new()).unwrap();
-        assert_eq!(kernel.rules, vec![(1000, "10.0.0.0/8".to_string(), 100)]);
+        assert_eq!(
+            kernel.rules,
+            vec![(1000, None, "10.0.0.0/8".to_string(), 100)]
+        );
         assert!(kernel.routes.is_empty());
+    }
+
+    #[test]
+    fn steering_rules_are_restricted_to_the_ingress_interfaces() {
+        // F92, kernel form: the unrestricted pre-F92
+        // rule matched WAN-ingress replies too. One
+        // rule per forwarding interface is installed,
+        // a live unrestricted rule is migrated
+        // (retracted, then the iif forms installed),
+        // and a plan with no forwarding interface
+        // installs no steering rule.
+        let mut plan = two_link_plan("priority:gold,backup", "by-destination", "priority");
+        plan.forwarding_interfaces = vec!["lan0".to_string(), "fwvx1".to_string()];
+        let desired = desired_from_plan(&plan).unwrap();
+        assert_eq!(desired.ingress, vec!["lan0", "fwvx1"]);
+        let mut engine = SteeringEngine::default();
+        let selections = compute_selections(
+            &mut engine,
+            &desired,
+            &HashMap::new(),
+            &usable_all(&desired),
+            (None, None),
+        );
+        let mut kernel = FakeKernel::default();
+        // The live pre-F92 shape: same slot, no iif.
+        kernel
+            .rules
+            .push((20000, None, "10.50.0.0/16".to_string(), 200));
+        reconcile(&mut kernel, &desired, &selections).unwrap();
+        let mut rules = kernel.rules.clone();
+        rules.sort();
+        assert_eq!(
+            rules,
+            vec![
+                (
+                    20000,
+                    Some("fwvx1".to_string()),
+                    "10.50.0.0/16".to_string(),
+                    200
+                ),
+                (
+                    20000,
+                    Some("lan0".to_string()),
+                    "10.50.0.0/16".to_string(),
+                    200
+                ),
+            ]
+        );
+        // Idempotent: no further mutating command.
+        let mutations = kernel.mutating_calls();
+        reconcile(&mut kernel, &desired, &selections).unwrap();
+        assert_eq!(kernel.mutating_calls(), mutations);
+        // No forwarding interface: no steering rule
+        // (the table content still converges).
+        let mut plan = two_link_plan("priority:gold,backup", "by-destination", "priority");
+        plan.forwarding_interfaces = Vec::new();
+        let desired = desired_from_plan(&plan).unwrap();
+        let mut kernel = FakeKernel::default();
+        reconcile(&mut kernel, &desired, &selections).unwrap();
+        assert!(kernel.rules.is_empty(), "{:?}", kernel.rules);
+        assert_eq!(kernel.calls_containing("ip rule add"), 0);
     }
 
     #[test]
@@ -2298,10 +2461,23 @@ mod tests {
         // Each family takes its own slot 0: the same
         // priority and table numbers in separate rule
         // spaces.
-        assert_eq!(kernel.rules, vec![(20000, "10.50.0.0/16".to_string(), 200)]);
+        assert_eq!(
+            kernel.rules,
+            vec![(
+                20000,
+                Some("lan0".to_string()),
+                "10.50.0.0/16".to_string(),
+                200
+            )]
+        );
         assert_eq!(
             kernel.rules6,
-            vec![(20000, "2001:db8:1::/48".to_string(), 200)]
+            vec![(
+                20000,
+                Some("lan0".to_string()),
+                "2001:db8:1::/48".to_string(),
+                200
+            )]
         );
         assert_eq!(
             kernel.routes6[&200],
@@ -2313,11 +2489,8 @@ mod tests {
                 }],
             )
         );
-        assert!(kernel
-            .calls
-            .iter()
-            .any(|argv| argv.join(" ")
-                == "ip -6 rule add to 2001:db8:1::/48 priority 20000 table 200"));
+        assert!(kernel.calls.iter().any(|argv| argv.join(" ")
+            == "ip -6 rule add iif lan0 to 2001:db8:1::/48 priority 20000 table 200"));
         // Idempotent in both families.
         let mutations = kernel.mutating_calls();
         reconcile(&mut kernel, &desired, &selections).unwrap();

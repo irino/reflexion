@@ -1097,6 +1097,7 @@ mod tests {
                     vec!["backup".to_string(), "gold".to_string()],
                 )],
             }],
+            ingress: Vec::new(),
         }
     }
 

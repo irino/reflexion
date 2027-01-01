@@ -587,12 +587,29 @@ fn parse_policy_line(toks: &[&str]) -> Option<PolicyLine> {
 ///   classified, e.g. as WAN by an explicit
 ///   classification);
 /// - a tunnel link line's interface is a tunnel
-///   loopback.
+///   loopback;
+/// - the plan's typed physical-interface records are
+///   authoritative for the interfaces they name: a
+///   type-`WAN` record classifies its resolved name
+///   WAN and a type-`LAN` record LAN, written
+///   unconditionally over the plan-line defaults
+///   above (F92: no plan line distinguishes a WAN
+///   from a LAN — both carry `lcp create` and, when
+///   labelled, a multilink link line — and the
+///   explicit `classify_interface` recording this
+///   inventory originally expected had no caller, so
+///   every WAN classified LAN and a lan-rx policy
+///   attached on WAN ingress, re-steering replies
+///   whose destination matched the classification
+///   prefix back out the WAN). A kernel-owned
+///   interface never enters VPP, so its record does
+///   not enter the inventory.
 ///
 /// The BVI classification is written unconditionally,
 /// so a stale classification persisted by an earlier
 /// version (e.g. a transport loopback recorded as a
-/// switch BVI) is repaired on the next converge.
+/// switch BVI, or a WAN recorded as LAN before F92)
+/// is repaired on the next converge.
 pub(crate) fn update_inventory(plan: &EdgePlan, inventory: &mut HashMap<String, IfKind>) {
     let mut bvi_of: HashMap<String, String> = HashMap::new();
     let mut gre_bridge: HashSet<String> = HashSet::new();
@@ -646,6 +663,27 @@ pub(crate) fn update_inventory(plan: &EdgePlan, inventory: &mut HashMap<String, 
                 inventory.entry(if_name.to_string()).or_insert(IfKind::Lan);
             }
         }
+    }
+    // The typed physical records decide LAN vs WAN
+    // (F92, see the doc comment): unconditional, so a
+    // stale LAN classification of a WAN persisted
+    // before the fix is repaired here, and a type
+    // change in the set reclassifies on the next
+    // converge. Other types (and kernel-owned
+    // interfaces, which never enter VPP) leave the
+    // plan-line classification standing.
+    for iface in &plan.physical_interfaces {
+        if iface.kernel_owned {
+            continue;
+        }
+        let kind = if iface.iface_type.eq_ignore_ascii_case("WAN") {
+            IfKind::Wan
+        } else if iface.iface_type.eq_ignore_ascii_case("LAN") {
+            IfKind::Lan
+        } else {
+            continue;
+        };
+        inventory.insert(iface.resolved_name.clone(), kind);
     }
 }
 
@@ -1763,6 +1801,67 @@ mod tests {
         assert!(!attach_set(&inventory, false).contains(&"loop1".to_string()));
     }
 
+    #[test]
+    fn inventory_classifies_physical_interfaces_by_their_plan_type() {
+        // F92 (tranche 46 leg 1): a WAN interface's
+        // `lcp create` line and multilink link line both
+        // classified it LAN, because nothing recorded
+        // the WAN category the plan's typed physical
+        // records carry. A lan-rx policy therefore
+        // attached on WAN ingress too, and the reply
+        // (destination = the LAN host, inside the
+        // classification prefix) was re-steered out the
+        // WAN in a loop. The typed records are
+        // authoritative and repair a stale LAN
+        // classification persisted by the old code.
+        use crate::edge::PlanInterface;
+        let physical =
+            |dev_id: &str, iface_type: &str, name: &str, kernel_owned: bool| PlanInterface {
+                dev_id: dev_id.to_string(),
+                iface_type: iface_type.to_string(),
+                resolved_name: name.to_string(),
+                kernel_owned,
+            };
+        let plan = EdgePlan {
+            vpp_cli: vec![
+                "lcp create p6-lan1 host-if lan1".into(),
+                "lcp create p6-wan-a host-if wan-a".into(),
+                "lcp create p6-wan-b host-if wan-b".into(),
+            ],
+            vpp_api: vec![
+                "multilink link add pci:1 labels gold via 10.10.1.2 if p6-wan-a".into(),
+                "multilink link add pci:2 labels backup via 10.10.3.2 if p6-wan-b".into(),
+            ],
+            physical_interfaces: vec![
+                physical("pci:0", "LAN", "p6-lan1", false),
+                physical("pci:1", "WAN", "p6-wan-a", false),
+                physical("pci:2", "WAN", "p6-wan-b", false),
+                // A kernel-owned WAN never enters VPP;
+                // its kernel name must not enter the
+                // inventory either.
+                physical("usb:1", "WAN", "wwan0", true),
+            ],
+            ..Default::default()
+        };
+        let mut inventory = HashMap::new();
+        // The stale classification the pre-F92 code
+        // persisted for both WANs.
+        inventory.insert("p6-wan-a".to_string(), IfKind::Lan);
+        inventory.insert("p6-wan-b".to_string(), IfKind::Lan);
+        update_inventory(&plan, &mut inventory);
+        assert_eq!(inventory.get("p6-lan1"), Some(&IfKind::Lan));
+        assert_eq!(inventory.get("p6-wan-a"), Some(&IfKind::Wan));
+        assert_eq!(inventory.get("p6-wan-b"), Some(&IfKind::Wan));
+        assert_eq!(inventory.get("wwan0"), None);
+        // lan-rx attaches on the LAN only; wan-rx adds
+        // both WANs (apply-on-wan-rx semantics).
+        assert_eq!(attach_set(&inventory, false), vec!["p6-lan1"]);
+        assert_eq!(
+            attach_set(&inventory, true),
+            vec!["p6-lan1", "p6-wan-a", "p6-wan-b"]
+        );
+    }
+
     /// A scripted transport: records every call and
     /// maintains the plugin's dump-visible state with
     /// the real plugin's semantics (dump-reconcile
@@ -2322,6 +2421,104 @@ mod tests {
                 .iter()
                 .all(|call| !call.contains("add") && !call.contains("del")),
             "unexpected calls: {new_calls:?}"
+        );
+    }
+
+    #[test]
+    fn converge_attaches_a_lan_rx_policy_on_the_lan_only() {
+        // F92 at the transport surface: the tranche 46
+        // shape (one LAN, two labelled WANs, a lan-rx
+        // policy) must attach on the LAN index only --
+        // before the fix both WAN indexes were attached
+        // too, which is what re-steered the reply. The
+        // wan-rx form of the same policy attaches on
+        // all three (apply-on-wan-rx), and switching
+        // back detaches the WANs.
+        use crate::edge::PlanInterface;
+        let transport = SharedTransport::default();
+        transport.0.lock().unwrap().interfaces = vec![
+            (1, "p6-lan1".into()),
+            (2, "p6-wan-a".into()),
+            (3, "p6-wan-b".into()),
+        ];
+        let shared = transport.clone();
+        let (_dir, mut target) = target(transport);
+        let physical = |dev_id: &str, iface_type: &str, name: &str| PlanInterface {
+            dev_id: dev_id.to_string(),
+            iface_type: iface_type.to_string(),
+            resolved_name: name.to_string(),
+            kernel_owned: false,
+        };
+        let plan = |attach: &str| {
+            let mut plan = plan_with(
+                vec![
+                    "multilink link add pci:1 labels gold via 10.10.1.2 if p6-wan-a",
+                    "multilink link add pci:2 labels backup via 10.10.3.2 if p6-wan-b",
+                    "acl ml-r1 permit src any sport any dst 0.0.0.0/0 proto any dport any",
+                    &format!(
+                        "multilink policy rule r1 priority 10 acl ml-r1 fallback by-destination order priority attach {attach} override-default-route true class default groups priority:gold,backup"
+                    ),
+                ],
+                vec![
+                    "lcp create p6-lan1 host-if lan1",
+                    "lcp create p6-wan-a host-if wan-a",
+                    "lcp create p6-wan-b host-if wan-b",
+                ],
+            );
+            plan.physical_interfaces = vec![
+                physical("pci:0", "LAN", "p6-lan1"),
+                physical("pci:1", "WAN", "p6-wan-a"),
+                physical("pci:2", "WAN", "p6-wan-b"),
+            ];
+            plan
+        };
+        target.apply_full(&plan("lan-rx")).unwrap();
+        assert_eq!(
+            target.state().policies["r1"].attached,
+            vec!["p6-lan1".to_string()]
+        );
+        let calls = shared.calls();
+        assert!(calls.contains(&"attach_add 1 1".to_string()), "{calls:?}");
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c == "attach_add 2 1" || c == "attach_add 3 1"),
+            "{calls:?}"
+        );
+        // apply-on-wan-rx: the WANs join the attach set.
+        target.apply_full(&plan("wan-rx")).unwrap();
+        assert_eq!(
+            target.state().policies["r1"].attached,
+            vec![
+                "p6-lan1".to_string(),
+                "p6-wan-a".to_string(),
+                "p6-wan-b".to_string()
+            ]
+        );
+        // And back: the WAN attachments detach (the
+        // attach-mode change recreates the policy under
+        // a fresh ID, detaching the old one's WAN
+        // attachments first).
+        let before = shared.calls().len();
+        target.apply_full(&plan("lan-rx")).unwrap();
+        assert_eq!(
+            target.state().policies["r1"].attached,
+            vec!["p6-lan1".to_string()]
+        );
+        let new_calls = &shared.calls()[before..];
+        assert!(
+            new_calls.iter().any(|c| c.starts_with("attach_del 2 ")),
+            "{new_calls:?}"
+        );
+        assert!(
+            new_calls.iter().any(|c| c.starts_with("attach_del 3 ")),
+            "{new_calls:?}"
+        );
+        assert!(
+            !new_calls
+                .iter()
+                .any(|c| c.starts_with("attach_add 2 ") || c.starts_with("attach_add 3 ")),
+            "{new_calls:?}"
         );
     }
 
